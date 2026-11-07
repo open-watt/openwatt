@@ -1223,6 +1223,9 @@ role from a concrete deployment need before implementing or advertising it.
 
 ## Sync and peering
 
+- **[in passing, #928] The 64-bit Tiny unittest fails in `manager/sync/peer.d`**: an x86_64
+  `TINY=1` LDC build trips the windowed-fragment `rounds ==` assert, on master too. Tiny boards are
+  32-bit, so this is the unittest, not a shipping target.
 - **RDP allocation-failure coverage**: session, frame and held-frame allocations fail soft (a send is
   refused, a frame cut retries on the session timer, an early frame is dropped for retransmission), but no test injects a
   failure; add it once the fixture can fail an allocation on demand.

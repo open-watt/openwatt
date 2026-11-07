@@ -345,8 +345,8 @@
     <DCompile Include="src\router\stream\usb_serial.d" />
     <DCompile Include="src\tools\protobuf\package.d" />
     <DCompile Include="src\tools\protobuf\parse.d" />
-    <DCompile Include="third_party\urt\config\urt_config.d" />
     <DCompile Include="third_party\urt\src\core\atomic.d" />
+    <DCompile Include="src\urt_config.d" />
     <DCompile Include="third_party\urt\src\object.d" />
     <DCompile Include="third_party\urt\src\std\math.d" />
     <DCompile Include="third_party\urt\src\urt\algorithm.d" />
