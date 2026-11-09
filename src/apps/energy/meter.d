@@ -313,6 +313,32 @@ static BusType get_meter_type(Component meter)
     return BusType.unknown;
 }
 
+// Whether the meter declares enough for get_port_meter_data to give this phase a current, present or not.
+bool meter_reads_current(Component meter, ubyte phase)
+{
+    import urt.string.format : tconcat;
+
+    const type = get_meter_type(meter);
+
+    bool reads(const(char)[] field, bool averaged)
+    {
+        ubyte declared;
+        foreach (j; 0 .. 4)
+            if (meter.find_element(j == 0 ? field : tconcat(field, j)))
+                declared |= 1 << j;
+        if (declared & (1 << phase))
+            return true;
+        if (phase == 0)
+            return declared && (averaged || !(configured_phases(type) & ~declared));
+        return phase == 1 && type == BusType.single_phase && (declared & 1);
+    }
+
+    return reads("current", false) || (reads("power", false) && reads("voltage", true));
+}
+
+ubyte configured_phases(BusType type) pure
+    => is_multi_phase(type) ? 0x0e : type == BusType.split_phase ? 0x06 : 0;
+
 MeterData extract_phase(ref const MeterData raw, BusType type, ubyte meter_phase) pure
 {
     MeterData r;
@@ -488,8 +514,6 @@ static MeterData get_meter_data(Component meter, FieldFlags fields = FieldFlags.
     // Track element-read provenance locally while synthesis mutates r.
     ubyte[num_fields] present;
 
-    const ubyte configured_phases = is_multi_phase(r.type) ? 0x0e :
-                                    (r.type == BusType.split_phase ? 0x06 : 0);
     bool need_calculate_system_pf;
     for (size_t i = 0, bit = 1; i < num_fields; ++i, bit <<= 1)
     {
@@ -545,7 +569,7 @@ static MeterData get_meter_data(Component meter, FieldFlags fields = FieldFlags.
 
         if ((values_present & 1) == 0)
         {
-            const required_phases = configured_phases | (declared & 0x0e);
+            const required_phases = configured_phases(r.type) | (declared & 0x0e);
             if (i == MeterField.power_factor)
                 need_calculate_system_pf = true;
             else if (hasAvg(i) || values_present == required_phases)
