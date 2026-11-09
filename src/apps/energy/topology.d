@@ -75,6 +75,7 @@ nothrow @nogc:
     Component meter;
     ubyte meter_phase;
     MeterSign meter_sign;
+    float measured_amps = float.nan;    // from the port's own meter, before inference
     MeterData meter_data;
     bool root;
     bool implicit;
@@ -332,13 +333,42 @@ float link_current_amps(Link* link) pure
     return float.nan;
 }
 
-float link_headroom_amps(Link* link) pure
+bool link_has_current_meter(Link* link) pure
+{
+    return (!link.port_a_is_hub && declares_current_meter(link.port_a)) ||
+           declares_current_meter(link.port_b);
+}
+
+private bool declares_current_meter(Port* port) pure
+{
+    static bool declares(Component meter, const string[4] fields...) pure
+    {
+        foreach (field; fields)
+            if (meter.find_element(field))
+                return true;
+        return false;
+    }
+
+    return port && port.meter && (declares(port.meter, "current", "current1", "current2", "current3") ||
+                                  declares(port.meter, "power", "power1", "power2", "power3") &&
+                                  declares(port.meter, "voltage", "voltage1", "voltage2", "voltage3"));
+}
+
+float link_measured_amps(Link* link) pure
+{
+    if (link.port_a && !link.port_a_is_hub && link.port_a.measured_amps == link.port_a.measured_amps)
+        return link.port_a.measured_amps;
+    return link.port_b ? link.port_b.measured_amps : float.nan;
+}
+
+float link_headroom_amps(Link* link, out float current) pure
 {
     if (link is null || link.capacity_amps == 0)
         return float.nan;
-    float current = link_current_amps(link);
-    if (current != current)
-        return float.nan;
+    // a link with its own meter is protected by that reading alone; an inferred one can miss an unmetered load
+    current = link_measured_amps(link);
+    if (current != current && !link_has_current_meter(link))
+        current = link_current_amps(link);
     return link.capacity_amps - current;
 }
 
@@ -992,6 +1022,7 @@ private:
             p.meter_data.reset_to_missing();
             if (p.meter)
                 p.meter_data = get_port_meter_data(p.meter, p.meter_phase, p.meter_sign);
+            p.measured_amps = meter_current_amps(p.meter_data);
         }
 
         foreach (a; Collection!Appliance().values)
@@ -1005,14 +1036,15 @@ private:
 
     void update_path_limit(ref ControlPath path, Link* link) pure
     {
-        float headroom = link_headroom_amps(link);
+        float current;
+        float headroom = link_headroom_amps(link, current);
         if (headroom != headroom)
             return;
         if (path.limiting_link is null || headroom < path.headroom_amps)
         {
             path.limiting_link = link;
             path.headroom_amps = headroom;
-            path.limiting_current_amps = link_current_amps(link);
+            path.limiting_current_amps = current;
             path.limiting_capacity_amps = link.capacity_amps;
         }
     }
@@ -1858,5 +1890,63 @@ unittest
         }
         assert(absf(into - out_of) <= 0.01f);
         g2.clear();
+    }
+
+    // a breaker whose own meter goes quiet has no headroom, though inference still fills its port
+    {
+        import urt.si.quantity : Quantity, Watts;
+        import urt.si.unit : Volt;
+        import urt.time : dur, getSysTime;
+        import manager.device : DeviceTable;
+        import manager.series : register_value_format;
+
+        alias Voltage = Quantity!(float, ScaledUnit(Volt));
+        DeviceTable devices;
+        auto builder = devices.create("quiet-breaker");
+        Component feed_meter = builder.component("feed", "EnergyMeter");
+        Element* power = builder.element(feed_meter, "power", register_value_format!Watts());
+        Element* voltage = builder.element(feed_meter, "voltage", register_value_format!Voltage());
+        power.sampling_mode = SamplingMode.poll;
+        voltage.sampling_mode = SamplingMode.poll;
+        Component load_meter = builder.component("load", "EnergyMeter");
+        builder.element(load_meter, "power", register_value_format!Watts()).value(Watts(1200));
+        builder.element(load_meter, "voltage", register_value_format!Voltage()).value(Voltage(240));
+        Component power_only = builder.component("power-only", "EnergyMeter");
+        builder.element(power_only, "power", register_value_format!Watts());
+        builder.commit();
+
+        TopologyGraph g3;
+        Bus* upstream = g3.ensure_bus("upstream");
+        Bus* downstream = g3.ensure_bus("downstream");
+        Port* feed = g3.add_port(null, upstream, PortRole.parent, FlowDomain.bidirectional, feed_meter, 0, MeterSign.normal, "parent", "breaker");
+        Port* child = g3.add_port(null, downstream, PortRole.child, FlowDomain.bidirectional, null, 0, MeterSign.normal, "child", "breaker");
+        Link* quiet = g3.add_link(null, upstream, downstream, feed, child, 16, true, "breaker");
+        PortGroup* contacts = g3.add_group("breaker", PortGroupKind.switchgear, null, quiet);
+        g3.add_to_group(contacts, feed);
+        g3.add_to_group(contacts, child);
+        g3.add_to_group(g3.add_group("load", PortGroupKind.appliance),
+                        g3.add_port(null, downstream, PortRole.connection, FlowDomain.consume, load_meter, 0));
+
+        float current;
+        power.value(Watts(2400));
+        voltage.value(Voltage(240));
+        g3.refresh();
+        assert(absf(link_headroom_amps(quiet, current) - 6) <= 0.01f && absf(current - 10) <= 0.01f);
+
+        power.last_update = getSysTime() - dur!"seconds"(181);
+        voltage.last_update = power.last_update;
+        g3.refresh();
+        assert(feed.meter_data.is_inferred(MeterField.power) && absf(link_current_amps(quiet) - 5) <= 0.01f);
+        float headroom = link_headroom_amps(quiet, current);
+        assert(headroom != headroom && current != current && link_has_current_meter(quiet));
+
+        power.value(Watts(2400));
+        voltage.value(Voltage(240));
+        g3.refresh();
+        assert(absf(link_headroom_amps(quiet, current) - 6) <= 0.01f);
+
+        feed.meter = power_only;
+        assert(!link_has_current_meter(quiet));
+        g3.clear();
     }
 }

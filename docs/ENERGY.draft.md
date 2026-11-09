@@ -192,7 +192,12 @@ Each tick, per island:
 
 **Control paths** make protection structural: for every controllable appliance the graph computes the route from its connection back toward the grid or a source root, and the minimum spare capacity along that route (`headroom`). A command cannot exceed the headroom of its narrowest measured link, minus capacity already committed to higher-ranked policies in the same tick. Boolean loads with a known nameplate are refused when switching on would exceed the route's headroom.
 
-Protection needs a current reading. A link with no meter, or whose reading is missing, does not limit the command. If grid power is missing, `opportunistic` loads are not capped to the surplus either.
+Protection needs a current reading, and a missing reading never lifts a limit:
+
+- **Metered link:** the load holds its last command until the link's own meter reports again; a current worked out from other meters does not count. `off` still acts.
+- **Grid power:** an `opportunistic` load holds its last command only if the allocator issued it and the load's own meter shows it consuming. Any other load the allocator controls is released, and none are started.
+- **State of charge or temperature:** a `floor` policy holds a command it issued itself. Other tiers release their load.
+- **Unmetered link:** it has no reading to lose, so it does not hold the load. A meter that reports power without voltage or current counts as unmetered here.
 
 This is also where topology becomes opportunity: an EVSE behind a 20A inter-building link can still charge hard when the local inverter and battery supply the difference — the path headroom constrains *grid-side* draw, and local sources sit downstream of the constraint.
 
