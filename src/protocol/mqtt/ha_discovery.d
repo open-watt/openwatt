@@ -1167,10 +1167,11 @@ unittest
     assert(HADiscovery.status_alias_path("wifibssid") == "status.network.wifi.bssid");
     assert(HADiscovery.status_alias_path("wifirssi") == "status.network.wifi.rssi");
     assert(HADiscovery.status_alias_path("unrecognised").empty);
+}
 
-    Application app = create_application();
-    scope(exit) shutdown_application();
-
+version (unittest)
+void test_ha_discovery(Application app)
+{
     String translated_source;
     Expression* translated_expression;
     assert(compile_jinja_template("{{ value | int / 10 if value | is_number else none }}", translated_source, translated_expression));
