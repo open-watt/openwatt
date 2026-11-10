@@ -1762,6 +1762,12 @@ children, including children received later over sync. Resolution occurs before
 the next topology rebuild. Device/subtree removal and recreation remain separate
 lifecycle work in `TODO.md`.
 
+### `/apps/ota`
+
+On supported platforms, `reboot-delay` sets the delay between a successful upload and
+the reboot. It defaults to `500ms`. Use `0s` for an immediate reboot. Negative delays
+are rejected when setting or restoring the configuration.
+
 ### `/automation`
 
 A rule that runs a console script when a signal fires (see [AUTOMATION.md](AUTOMATION.md)).
@@ -1770,8 +1776,8 @@ URI containing `?`, `=` or `@`, since the argument parser reserves them.
 
 | Property | Values | Default | Description |
 | --- | --- | --- | --- |
-| `on` | URI list | none | Triggers, comma-separated. `@path` (element change), `every:<dur>[?repeat=false]`, `at:<hh:mm>[?days=mon,wed,fri]`, `when:<datetime>`, `object:<name>?state=online\|offline\|destroyed`. |
-| `schedule` | duration | none | Write-only sugar for `on="every:<dur>"`. Shares the slot with `on`. |
+| `on` | URI list | none | Triggers, comma-separated. `@path` (element change), `every:<dur>[?repeat=false]` (positive duration, or zero for a one-shot with `repeat=false`, `0` or `no`), `at:<hh:mm>[?days=mon,wed,fri]`, `when:<datetime>`, `object:<name>?state=online\|offline\|destroyed`. |
+| `schedule` | duration | none | Write-only sugar for `on="every:<dur>"`. Duration must be positive. Shares the slot with `on`. |
 | `at` | `hh:mm` | none | Write-only sugar for `on="at:<hh:mm>"`. |
 | `when` | datetime | none | Write-only sugar for `on="when:<datetime>"`. |
 | `if` | expression | none | Quoted boolean gate; a falsey result skips the action. Reads elements by `@path`, compares with units. |

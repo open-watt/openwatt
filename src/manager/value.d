@@ -302,6 +302,21 @@ const(char[]) from_variant(T)(ref const Variant v, out T r) nothrow @nogc
     }
 }
 
+struct NonnegativeDuration
+{
+    enum type_name = type_for!Duration;
+    Duration value;
+}
+
+const(char[]) from_variant(ref const Variant v, out NonnegativeDuration r)
+{
+    // Both text and quantities lose the sign of sub-tick delays on conversion.
+    if ((v.isString && v.asString.length && v.asString[0] == '-') || (v.isDuration && v.asDouble < 0))
+        return "negative duration";
+    const(char)[] error = from_variant(v, r.value);
+    return r.value < Duration.zero ? "negative duration" : error;
+}
+
 const(char[]) from_variant(ref const Variant v, out Duration r) nothrow @nogc
 {
     if (v.isDuration)
@@ -674,6 +689,14 @@ unittest
     enum Choice : byte { negative = -1, up = 1 }
     enum WideChoice : ulong { high_bit = 0x8000_0000_0000_0001UL }
     @bitfield enum Permissions : ubyte { read = 1, write = 2 }
+
+    static assert(type_for!NonnegativeDuration == type_for!Duration);
+    NonnegativeDuration delay;
+    Variant ns;
+    assert(ns.fromString("-1ns") == 4 && ns.isDuration);
+    assert(from_variant(ns, delay));
+    assert(from_variant(Variant("-1ns"), delay));
+    assert(!from_variant(Variant("0s"), delay) && delay.value == Duration.zero);
 
     Choice choice;
     assert(!from_variant(Variant("NEGATIVE"), choice) && choice == Choice.negative);

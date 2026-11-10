@@ -93,10 +93,15 @@ final class Automation : ActiveObject
 
     // schedule/at/when are thin write-only shorthands for the matching on= URIs; finer detail
     // (weekday masks, one-shot via ?repeat=false, ...) is expressed with the URI form directly.
-    void schedule(Duration value)
+    StringResult schedule(Duration value)
     {
-        set_time(tconcat("every:", value));
+        const(char)[] uri = tconcat("every:", value);
+        StringResult result = check_uri(uri);
+        if (!result)
+            return result;
+        set_time(uri);
         mark_set!(typeof(this), [ "schedule", "on" ])();
+        return StringResult.success;
     }
     void at(TimeOfDay value)
     {
