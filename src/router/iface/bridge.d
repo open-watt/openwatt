@@ -1120,7 +1120,7 @@ private:
         => _iface;
 
     BridgeInterface bridge_object()
-        => dyn_cast!BridgeInterface(cast(BaseInterface)_bridge.get);
+        => _bridge.get;
 
     const(char)[] check_membership(const(char)[] master, const(char)[] member)
     {
