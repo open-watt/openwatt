@@ -28,6 +28,12 @@ openwatt-web and openwatt-droid should send HELLO before subscriptions, per the
 session contract. This is client hygiene: a valid subscription or any other valid
 inbound Sync message also establishes readiness, so existing clients keep working.
 
+## 2026-11-11: validate automation intervals
+
+Reject negative "every:<duration>" values and zero recurring intervals. Allow zero only
+with "repeat=false" for immediate one-shots. The "schedule" shorthand is recurring and
+requires a positive duration.
+
 ## 2026-11-07: display newly bound scalar sensors as awaiting data
 
 Bindings can announce elements and their formats before the first sample.
