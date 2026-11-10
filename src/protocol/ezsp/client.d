@@ -918,6 +918,19 @@ private:
             return;
         }
     }
+
+    version (unittest)
+    {
+        // Accept requests but keep them in the queue instead of sending them over ASH.
+        package(protocol) void hold_commands_for_test(bool hold)
+        {
+            _draining = hold;
+            _state = hold ? State.running : State.disabled;
+        }
+
+        package(protocol) ushort first_queued_command() const
+            => _queued_requests[0].cmd;
+    }
 }
 
 // Completion contract: every queued request completes exactly once. When no response will ever
