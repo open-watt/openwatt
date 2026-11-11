@@ -988,4 +988,13 @@ unittest
     Array!char json;
     append_element(json, listed, "power", &e);
     assert(json[] == `"power":{"value":null}`);
+
+    Element supply;
+    supply.format = register_value_format!float();
+    supply.sampling_mode = SamplingMode.constant;
+    supply.write_sample(3.2616f);
+    json.resize(0);
+    listed = false;
+    append_element(json, listed, "supply", &supply);
+    assert(json[] == `"supply":{"value":3.2616000175476074}`);
 }
