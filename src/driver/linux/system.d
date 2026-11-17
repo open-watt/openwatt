@@ -6,10 +6,10 @@ import urt.driver.ota : ota_activation_unknown;
 import urt.endian : LittleEndian;
 import urt.file : sync_directory;
 import urt.internal.stdc.errno : errno, ENOENT;
-import urt.internal.sys.posix : open, close, read, write, fsync, unlink, readlink, pread, ssize_t, mode_t, O_RDONLY, O_WRONLY, O_RDWR, O_CREAT, O_TRUNC;
+import urt.internal.sys.posix : open, close, read, write, fsync, unlink, readlink, pread, ssize_t, mode_t, time_t, tm, O_RDONLY, O_WRONLY, O_RDWR, O_CREAT, O_TRUNC;
 import urt.log;
 import urt.string.format : tconcat;
-import urt.time : MonoTime, getTime, msecs;
+import urt.time : Duration, MonoTime, getTime, msecs, seconds;
 
 import driver.system : ResetClass;
 
@@ -56,6 +56,16 @@ const(char)[] reset_reason()
 {
     const(char)* v = getenv("OW_LAST_END");
     return v ? v[0 .. cstrlen(v)] : null;
+}
+
+Duration os_timezone_offset()
+{
+    tzset();
+    time_t now = time(null);
+    tm local;
+    if (!localtime_r(&now, &local))
+        return Duration.zero;
+    return local.tm_gmtoff.seconds;
 }
 
 ResetClass reset_class()
@@ -288,6 +298,9 @@ extern(C) nothrow @nogc
     int chmod(scope const(char)* path, mode_t mode);
     int rename(scope const(char)* oldp, scope const(char)* newp);
     int atoi(scope const(char)* s);
+    time_t time(time_t* t);
+    void tzset();
+    tm* localtime_r(scope const time_t* timep, tm* result);
 }
 
 int begin_slot(int slot, ref uint handle)
