@@ -396,17 +396,20 @@ BUILD_STAMP = $(OBJDIR)/build.stamp
 publish_tmp = { cmp -s "$$tmp" "$(1)" || mv -f "$$tmp" "$(1)" || cmp -s "$$tmp" "$(1)"; }; s=$$?; rm -f "$$tmp"; exit $$s
 make_escape = $(subst $(HASH_SIGN),$$(HASH_SIGN),$(subst $$,$$$$,$(1)))
 
-# Host-side image footprint report, run straight from source by rdmd.
+# Host-side image footprint report, shared by all target configurations.
 # The project ldc2.conf drops the default libraries, so the LDC path restores them.
 ifeq ($(COMPILER),ldc)
-    ldc_binstats = rdmd --compiler=$(1)ldmd2 -defaultlib=phobos2-ldc,druntime-ldc -L-L$(1)../lib tools/binstats.d
-    BINSTATS = $(call ldc_binstats,$(dir $(if $(findstring /,$(DC)),$(DC),$(shell p=$$(command -v $(DC)); cygpath -m "$$p" 2>/dev/null || echo "$$p"))))
+    ldc_binstats_dc = $(1)ldmd2 -defaultlib=phobos2-ldc,druntime-ldc -L-L$(1)../lib
+    BINSTATS_DC = $(call ldc_binstats_dc,$(dir $(if $(findstring /,$(DC)),$(DC),$(shell p=$$(command -v $(DC)); cygpath -m "$$p" 2>/dev/null || echo "$$p"))))
 else ifeq ($(COMPILER),gdc)
-    BINSTATS := rdmd --compiler=gdmd tools/binstats.d
+    BINSTATS_DC := gdmd
 else
-    BINSTATS := rdmd --compiler=$(DC) tools/binstats.d
+    BINSTATS_DC := $(DC)
 endif
 MODLINT_RUN ?= dmd -run
+BINSTATS := obj/host/binstats$(if $(ComSpec)$(COMSPEC),.exe)
+# This optional sub-build must obey the parent dry-run/touch mode.
+BINSTATS_MAKE = $(MAKE)
 BINSTATS_LEDGER = $(if $(filter release,$(CONFIG)),--ledger "$$("$(DC)" --version 2>/dev/null | head -1)" --commit "$$(git rev-parse --short HEAD 2>/dev/null || echo -)" --date "$$(date +%F)")
 BINSTATS_IMAGE := $(if $(filter bl808_d0,$(PLATFORM)),d0fw.bin,$(if $(filter bl618 bk7231n bk7231t rp2350 stm32%,$(PLATFORM)),fw.bin))
 ifeq ($(PLATFORM),mt7621)
@@ -455,6 +458,14 @@ modlint:
 explain-modules:
 	$(mod_explain)@echo builds as FEATURES=$(FEATURES) MODBUS=$(MODBUS) HTTP_CLIENT=$(HTTP_CLIENT) HTTP_FILESERVER=$(HTTP_FILESERVER) IPV6=$(IPV6) GATEWAY=$(GATEWAY) RDP=$(RDP) SFP=$(SFP) HEADLESS=$(HEADLESS)
 
+$(BINSTATS): tools/binstats.d Makefile
+	@mkdir -p $(dir $@)
+	@cache_ready() { test -f "$@" && ! test "$<" -nt "$@" && ! test Makefile -nt "$@"; }; \
+	    tmp=$$(mktemp -d "$(dir $@).binstats.XXXXXX") && \
+	    trap 'rm -f "$$tmp"/*; rmdir "$$tmp"' 0 && \
+	    $(BINSTATS_DC) -of"$$tmp/$(notdir $@)" -od"$$tmp" $< && \
+	    { cache_ready || mv -f "$$tmp/$(notdir $@)" "$@" || cache_ready; }
+
 $(TARGET): $(SOURCES) $(CONF_SOURCES) $(BAREMETAL_OBJS) $(VENDOR_OBJS) $(BAREMETAL_LD) $(BAREMETAL_LD_DEPS) $(BUILD_CONFIG_DIR)/build_id $(BK_BEKEN_LIB) $(BK_UF_ARCHIVE) $(if $(RAM_IMAGE),$(RAM_IMAGE_PACKER))
 # Through the environment: native Windows make truncates a recipe line past 8K and collapses its backslashes.
 $(TARGET): export OW_SOURCES := $(SOURCES)
@@ -474,7 +485,7 @@ ifeq ($(PLATFORM),bl808)
 $(TARGETDIR)/fw.bin: $(TARGET) $(D0_PAYLOAD) $(BL808_IMAGE_TOOL)
 	cp $(TARGETDIR)/m0fw.bin $@
 	python3 $(BL808_IMAGE_TOOL) append --nm $(BAREMETAL_NM) $(TARGET) $@ $(D0_PAYLOAD)
-	-@$(BINSTATS) $(TARGET) --image $@ $(BINSTATS_LEDGER)
+	-@"$(BINSTATS_MAKE)" --no-print-directory $(BINSTATS) && $(BINSTATS) $(TARGET) --image $@ $(BINSTATS_LEDGER)
 endif
 
 ifeq ($(PLATFORM),rp2350)
@@ -509,7 +520,7 @@ $(TARGETDIR)/fw.bin: $(TARGET) $(RAM_IMAGE_PACKER)
 	arm-none-eabi-objcopy -O binary -R .bss -R .tbss -R '.tbss.*' -R .ARM.attributes -R '.debug*' $< $@.tmp
 	python3 $(RAM_IMAGE_PACKER) --nm $(BAREMETAL_NM) --format $(RAM_IMAGE) $< $@.tmp
 	mv -f $@.tmp $@
-	-@$(BINSTATS) $(TARGET) --image $@ $(BINSTATS_LEDGER)
+	-@"$(BINSTATS_MAKE)" --no-print-directory $(BINSTATS) && $(BINSTATS) $(TARGET) --image $@ $(BINSTATS_LEDGER)
 
 # Share one recipe even on GNU Make versions without grouped targets.
 $(EXTRA_ARTEFACTS): | $(BK_IMAGE_STAMP) ;
@@ -554,7 +565,7 @@ ifneq ($(filter esp%,$(PLATFORM)),)
 	@echo "To build flashable firmware:  make esp-idf-build PLATFORM=$(PLATFORM)$(if $(BOARD), BOARD=$(BOARD)) CONFIG=$(CONFIG)"
 	@echo "To flash:                     make esp-flash PLATFORM=$(PLATFORM)$(if $(BOARD), BOARD=$(BOARD))"
 else ifeq ($(filter bl808 bk7231n,$(PLATFORM)),)
-	-@$(BINSTATS) $(TARGET) $(if $(BINSTATS_IMAGE),--image $(TARGETDIR)/$(BINSTATS_IMAGE)) $(BINSTATS_LEDGER)
+	-@"$(BINSTATS_MAKE)" --no-print-directory $(BINSTATS) && $(BINSTATS) $(TARGET) $(if $(BINSTATS_IMAGE),--image $(TARGETDIR)/$(BINSTATS_IMAGE)) $(BINSTATS_LEDGER)
 endif
 	@tmp=$$(mktemp "$(BUILD_STAMP).XXXXXX") && printf 'STAMPED_FLAGS := |%s|\nSTAMPED_SOURCES := %s\n' "$$OW_STAMP_FLAGS" "$$OW_STAMP_SOURCES" > "$$tmp" && $(call publish_tmp,$(BUILD_STAMP))
 
@@ -821,7 +832,7 @@ endif
 	cp "$(ESP_BUILD_DIR)/bootloader/bootloader.bin" "$(TARGETDIR)/bootloader.bin"
 	cp "$(ESP_BUILD_DIR)/partition_table/partition-table.bin" "$(TARGETDIR)/partition-table.bin"
 	cp -f "$(ESP_BUILD_DIR)/ota_data_initial.bin" "$(TARGETDIR)/ota_data_initial.bin" 2>/dev/null || true
-	-@$(BINSTATS) "$(ESP_BUILD_DIR)/openwatt.elf" --image "$(TARGETDIR)/openwatt.bin" --partition-table "$(TARGETDIR)/partition-table.bin" $(BINSTATS_LEDGER)
+	-@"$(BINSTATS_MAKE)" --no-print-directory $(BINSTATS) && $(BINSTATS) "$(ESP_BUILD_DIR)/openwatt.elf" --image "$(TARGETDIR)/openwatt.bin" --partition-table "$(TARGETDIR)/partition-table.bin" $(BINSTATS_LEDGER)
 	@echo ""
 	@echo "=== Firmware ready: $(TARGETDIR)/ ==="
 	@echo "  openwatt.bin"
