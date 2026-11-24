@@ -121,6 +121,11 @@ jobs:
         if: ${{ success() && (matrix.arch == 'x86_64' || matrix.arch == 'x86' || matrix.arch == 'arm64') }}
         run: ./bin/${{ matrix.arch }}_${{ matrix.os }}_unittest/openwatt_test
 
+      - name: Test build stamps
+        if: ${{ matrix.arch == 'x86_64' && matrix.compiler == 'dmd' }}
+        shell: bash
+        run: dmd -run test/build_stamps.d ARCH=x86_64 OS=${{ matrix.os }}
+
   # Hosts drive the kernel stack, so this is the only job that runs the in-tree IP stack's tests.
   internal-ip-stack:
     runs-on: ubuntu-latest
