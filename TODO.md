@@ -1618,6 +1618,15 @@ this is what remains.
   - Linux WiFi's `pre_deinit` sets `_initial_sync_done` to mean "never sync"; give it its own word.
   - Windows discovered adapters are not dynamic yet, so a hot-plug during the first drain waits out
     the bound (the Windows discovery PR fixes this).
+- **Windows native UDP receive buffer** (2026-11-25, #988 review): `RecvFromOp.control` is a plain
+  `ubyte[64]` cast to `WSACMSGHDR*` and is 8-aligned only by the fields before it; give it
+  `align(8)`. `alloc!RecvFromOp` also zero-fills the 64 KiB `buf` on every open although the kernel
+  overwrites it.
+  `IPUDPState` also orders its fields with padding to spare: 80 B where 72 would do, which would
+  take every `UDPEndpoint` from 136 to 128 B.
+- **The native UDP storage test reads a process-wide pool counter** (2026-12-01, #988 review): the
+  Windows adapter watcher thread allocates through urt on its own schedule, so a scan straddling one
+  of the test's samples fails its exact balance asserts. Sample a counter the test owns.
 - **Delete the ClassInfo layout probe ASAP**: urt's `platforms.mk` probes the compiler's druntime
   and sets `ClassInfoNoVtbl`, which drops `vtbl` from `object.d`'s `TypeInfo_Class` and `Interface`
   to bridge dmd#24027. Once DMD 2.115 and an LDC on its frontend are the minimum, drop `vtbl`
