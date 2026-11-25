@@ -1933,6 +1933,67 @@ unittest
     }
     assert(capture.reports == 0, "the log sink must not log its own losses");
     assert(link.mtu(200) is null);
+
+    static struct Reenter
+    {
+        SyncEncoder enc;
+        SyncPeer peer;
+        const(void)* storage;
+        void outgoing(const(Packet)* packet, BaseInterface, PacketDirection, void*) nothrow @nogc
+        {
+            storage = packet.data.ptr;
+            if (SyncEncoder e = enc)
+            {
+                enc = null;
+                e.encode_error(peer, 22, "inner");
+            }
+        }
+    }
+    PacketFilter outgoing = PacketFilter(PacketType.raw, PacketDirection.outgoing);
+    foreach (kind; [SyncEncoderKind.binary, SyncEncoderKind.json])
+    {
+        peer._encoder = kind;
+        SyncEncoder enc = kind == SyncEncoderKind.binary ? alloc!BinaryEncoder(null) : alloc!JsonEncoder(null);
+        scope(exit) free(enc);
+        char[110] first = 'a';
+        char[110] second = 'b';
+        assert(enc.encode_log(peer, first[]) && peer.flush_bundle() == 0);
+        assert(enc.encode_log(peer, second[]) && peer.flush_bundle() == 0);
+        assert(link.frames.length == 2 && link.frames[0][] != link.frames[1][]);
+        auto logs = link.frames.move;
+
+        Reenter reenter;
+        reenter.peer = peer;
+        link.subscribe(&reenter.outgoing, outgoing);
+        scope(exit) link.unsubscribe(&reenter.outgoing);
+        enc.encode_error(peer, 22, "inner");
+        // Direct packets borrow the encoder allocation, so their addresses reveal reuse.
+        auto storage = reenter.storage;
+        enc.encode_error(peer, 11, "outer");
+        assert(storage && reenter.storage is storage);
+        assert(link.frames.length == 2 && link.frames[0][] != link.frames[1][]);
+        auto errors = link.frames.move;
+
+        reenter.enc = enc;
+        enc.encode_error(peer, 11, "outer");
+        assert(link.frames.length == 2);
+        assert(link.frames[0][] == errors[0][], "the nested frame must be sent first");
+        assert(link.frames[1][] == errors[1][], "a nested encode must not overwrite the outer frame");
+        enc.encode_error(peer, 11, "outer");
+        assert(reenter.storage is storage);
+        link.frames.clear();
+
+        // Each log fits alone. The second must keep its bytes while the first flushes.
+        assert(enc.encode_log(peer, first[]) && link.frames.empty);
+        reenter.enc = enc;
+        assert(enc.encode_log(peer, second[]) && link.frames.length == 2);
+        assert(peer.flush_bundle() == 0 && link.frames.length == 3);
+        assert(link.frames[0][] == errors[0][]);
+        assert(link.frames[1][] == logs[0][] && link.frames[2][] == logs[1][]);
+        enc.encode_error(peer, 11, "outer");
+        assert(reenter.storage is storage);
+        link.frames.clear();
+    }
     peer._encoder = SyncEncoderKind.binary;
 
     ubyte[1000] message;
