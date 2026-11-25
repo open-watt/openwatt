@@ -514,34 +514,38 @@ private:
         final switch (ev.kind) with (AdapterEventKind)
         {
             case added:
+                port_add(PortKind.wifi, tconcat("windows:wifi:", ev.name), ev.name, ev.name, ModuleName, ev.description);
+                foreach (r; Collection!WindowsWifiRadio().values)
+                    if (r.adapter == ev.name)
+                        return;
                 // Radio identity == OS adapter identity. The paired WLAN inherits its
                 // adapter via the radio at startup (don't set wlan.adapter directly --
                 // the WLANBaseInterface.radio setter clears adapter as a side-effect).
                 auto base = next_radio_name();
                 log_info(ModuleName, "Found wifi interface: \"", ev.description, "\" (", ev.name, ")");
-                port_add(PortKind.wifi, tconcat("windows:wifi:", ev.name), ev.name, ev.name, ModuleName, ev.description);
 
-                auto radio = Collection!WindowsWifiRadio().create(tconcat(base, "-radio"));
+                auto radio = Collection!WindowsWifiRadio().create(tconcat(base, "-radio"), ObjectFlags.dynamic);
                 radio.adapter = ev.name;
                 radio.comment = ev.description.make_string();
 
-                auto wlan = Collection!WindowsWlan().create(base);
+                auto wlan = Collection!WindowsWlan().create(base, ObjectFlags.dynamic);
                 wlan.radio = radio;
                 return;
             case removed:
+                port_remove(PortKind.wifi, tconcat("windows:wifi:", ev.name));
                 foreach (r; Collection!WindowsWifiRadio().values)
                 {
-                    if (r.adapter != ev.name)
+                    if (!(r.flags & ObjectFlags.dynamic) || r.adapter != ev.name)
                         continue;
                     writeInfo("Wifi adapter gone: ", r.adapter);
-                    port_remove(PortKind.wifi, tconcat("windows:wifi:", ev.name));
                     Array!WindowsWlan paired;
                     foreach (w; Collection!WindowsWlan().values)
-                        if (dyn_cast!WindowsWifiRadio(w.radio) is r)
+                        if ((w.flags & ObjectFlags.dynamic) && dyn_cast!WindowsWifiRadio(w.radio) is r)
                             paired ~= w;
-                    foreach (w; paired[])
-                        Collection!WindowsWlan().remove(w);
-                    Collection!WindowsWifiRadio().remove(r);
+                    foreach (BaseObject w; paired[])
+                        w.destroy();
+                    BaseObject radio = r;
+                    radio.destroy();
                     return;
                 }
                 return;
@@ -594,4 +598,58 @@ private WifiPhyMode to_phy_mode(DOT11_PHY_TYPE type) pure
         default:
             return WifiPhyMode.unknown;
     }
+}
+
+
+unittest
+{
+    WindowsWlanModule mod = alloc!WindowsWlanModule(null);
+    scope(exit) free(mod);
+    WindowsWifiRadio configured_radio = Collection!WindowsWifiRadio().create("test-configured-radio");
+    scope(exit) configured_radio.destroy();
+    WindowsWlan configured_wlan = Collection!WindowsWlan().create("test-configured-wlan");
+    scope(exit) configured_wlan.destroy();
+    enum configured_adapter = "test-configured-wifi-adapter";
+    configured_radio.adapter = configured_adapter;
+    configured_wlan.radio = configured_radio;
+
+    size_t bound(const(char)[] adapter)
+    {
+        size_t n;
+        foreach (r; Collection!WindowsWifiRadio().values)
+            n += r.adapter == adapter;
+        return n;
+    }
+
+    AdapterEvent ev;
+    ev.name_buf[0 .. configured_adapter.length] = configured_adapter;
+    ev.name_len = configured_adapter.length;
+    mod.apply_event(ev);
+    assert(bound(configured_adapter) == 1);
+    ev.kind = AdapterEventKind.removed;
+    mod.apply_event(ev);
+    assert(get_item(configured_radio.id) is configured_radio && get_item(configured_wlan.id) is configured_wlan);
+
+    enum adapter = "test-discovered-wifi-adapter";
+    ev.kind = AdapterEventKind.added;
+    ev.name_buf[0 .. adapter.length] = adapter;
+    ev.name_len = adapter.length;
+    mod.apply_event(ev);
+    mod.apply_event(ev);
+    assert(bound(adapter) == 1);
+    WindowsWifiRadio radio;
+    WindowsWlan wlan;
+    foreach (r; Collection!WindowsWifiRadio().values)
+        if (r.adapter == adapter)
+            radio = r;
+    foreach (w; Collection!WindowsWlan().values)
+        if (dyn_cast!WindowsWifiRadio(w.radio) is radio)
+            wlan = w;
+    assert((radio.flags & ObjectFlags.dynamic) && (wlan.flags & ObjectFlags.dynamic));
+    assert(radio.name("test-discovered-radio-renamed") is null && wlan.name("test-discovered-wlan-renamed") is null);
+    CID radio_id = radio.id, wlan_id = wlan.id;
+
+    ev.kind = AdapterEventKind.removed;
+    mod.apply_event(ev);
+    assert(get_item(radio_id) is null && get_item(wlan_id) is null && bound(adapter) == 0);
 }

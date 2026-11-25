@@ -211,22 +211,26 @@ private:
         final switch (ev.kind) with (AdapterEventKind)
         {
             case added:
+                port_add(PortKind.ethernet, tconcat("windows:ethernet:", ev.name), ev.name, ev.name, ModuleName, ev.description);
+                foreach (e; Collection!WindowsPcapEthernet().values)
+                    if (e.adapter == ev.name)
+                        return;
                 auto iface_name = next_iface_name();
                 log_info(ModuleName, "Found ethernet interface: \"", ev.description, "\" (", ev.name, ")");
-                port_add(PortKind.ethernet, tconcat("windows:ethernet:", ev.name), ev.name, ev.name, ModuleName, ev.description);
-                auto iface = Collection!WindowsPcapEthernet().create(iface_name);
+                auto iface = Collection!WindowsPcapEthernet().create(iface_name, ObjectFlags.dynamic);
                 iface.adapter = ev.name;
                 iface.comment = ev.description.make_string();
                 // TODO: we need to set the MAC for the interface to the NIC MAC address...
                 return;
             case removed:
+                port_remove(PortKind.ethernet, tconcat("windows:ethernet:", ev.name));
                 foreach (e; Collection!WindowsPcapEthernet().values)
                 {
-                    if (e.adapter == ev.name)
+                    if ((e.flags & ObjectFlags.dynamic) && e.adapter == ev.name)
                     {
                         writeInfo("Ethernet adapter gone: ", e.adapter);
-                        port_remove(PortKind.ethernet, tconcat("windows:ethernet:", ev.name));
-                        Collection!WindowsPcapEthernet().remove(e);
+                        BaseObject iface = e;
+                        iface.destroy();
                         return;
                     }
                 }
@@ -254,4 +258,51 @@ private:
         }
         return tconcat("ether", 999);
     }
+}
+
+
+unittest
+{
+    WindowsPcapEthernetModule mod = alloc!WindowsPcapEthernetModule(null);
+    scope(exit) free(mod);
+    WindowsPcapEthernet configured = Collection!WindowsPcapEthernet().create("test-configured-ethernet");
+    scope(exit) configured.destroy();
+    enum configured_adapter = "test-configured-ethernet-adapter";
+    configured.adapter = configured_adapter;
+
+    size_t bound(const(char)[] adapter)
+    {
+        size_t n;
+        foreach (e; Collection!WindowsPcapEthernet().values)
+            n += e.adapter == adapter;
+        return n;
+    }
+
+    AdapterEvent ev;
+    ev.name_buf[0 .. configured_adapter.length] = configured_adapter;
+    ev.name_len = configured_adapter.length;
+    mod.apply_event(ev);
+    assert(bound(configured_adapter) == 1);
+    ev.kind = AdapterEventKind.removed;
+    mod.apply_event(ev);
+    assert(get_item(configured.id) is configured);
+
+    enum adapter = "test-discovered-ethernet-adapter";
+    ev.kind = AdapterEventKind.added;
+    ev.name_buf[0 .. adapter.length] = adapter;
+    ev.name_len = adapter.length;
+    mod.apply_event(ev);
+    mod.apply_event(ev);
+    assert(bound(adapter) == 1);
+    WindowsPcapEthernet discovered;
+    foreach (e; Collection!WindowsPcapEthernet().values)
+        if (e.adapter == adapter)
+            discovered = e;
+    assert(discovered.flags & ObjectFlags.dynamic);
+    assert(discovered.name("test-discovered-ethernet-renamed") is null);
+    CID id = discovered.id;
+
+    ev.kind = AdapterEventKind.removed;
+    mod.apply_event(ev);
+    assert(get_item(id) is null && bound(adapter) == 0);
 }
