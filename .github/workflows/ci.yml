@@ -126,6 +126,11 @@ jobs:
         shell: bash
         run: dmd -run test/build_stamps.d ARCH=x86_64 OS=${{ matrix.os }}
 
+      - name: Test module selection
+        if: ${{ matrix.arch == 'x86_64' && matrix.compiler == 'dmd' }}
+        shell: bash
+        run: dmd -run test/modules.d ARCH=x86_64 OS=${{ matrix.os }}
+
   # Hosts drive the kernel stack, so this is the only job that runs the in-tree IP stack's tests.
   internal-ip-stack:
     runs-on: ubuntu-latest

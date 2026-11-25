@@ -720,11 +720,6 @@ one primitive (most belong in urt) and its copies deleted:
 
 ## Tesla vehicle BLE
 
-- **Fix the `tesla_vehicle` row when modules.mk lands**: the vehicle device schema, VIN decoding
-  and the NHTSA lookup live in `src/protocol/tesla/vehicle_device.d`, and the energy app only
-  reads vehicle devices by template. `tesla_vehicle` requires `ble` and `http_client`, not
-  `energy`; there is no `vehicle` module.
-
 - **Move the Tesla vehicle shape into a profile**: `vehicle_device.d` builds the device from
   static element, type and unit tables because the BLE session writes straight to the data
   model. Every other binding takes its shape from a profile; give the vehicle session one and
