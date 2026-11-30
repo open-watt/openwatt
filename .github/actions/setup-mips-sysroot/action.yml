@@ -1,0 +1,31 @@
+name: Setup MIPS sysroot
+description: Restore or build the bare-metal soft-float libraries for MT7621.
+inputs:
+  gcc:
+    description: MIPS cross-GCC executable
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Configure MIPS sysroot
+      id: configure
+      shell: bash
+      env:
+        MIPSEL_GCC: ${{ inputs.gcc }}
+      run: |
+        echo "MIPSEL_GCC=$MIPSEL_GCC" >> "$GITHUB_ENV"
+        echo "MIPSEL_SYSROOT=$RUNNER_TEMP/picolibc-mipsel" >> "$GITHUB_ENV"
+        echo "gcc_version=$("$MIPSEL_GCC" -dumpfullversion)" >> "$GITHUB_OUTPUT"
+
+    - name: Cache MIPS sysroot
+      id: sysroot
+      uses: actions/cache@v5
+      with:
+        path: ${{ env.MIPSEL_SYSROOT }}
+        key: rb760igs-ubuntu24-${{ steps.configure.outputs.gcc_version }}-${{ hashFiles('.github/actions/setup-mips-sysroot/build.sh') }}
+
+    - name: Build soft-float MIPS sysroot
+      if: steps.sysroot.outputs.cache-hit != 'true'
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/build.sh"
