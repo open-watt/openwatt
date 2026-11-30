@@ -280,8 +280,10 @@ Modules are the top-level organizational unit. Each module registers Collections
 - `pre_update()`: Called before all modules' `update()`
 - `update()`: Per-frame processing
 - `post_update()`: Called after all modules' `update()`
+- `pre_deinit()`: Hosted teardown only. Every object has been asked to destroy; stop whatever would create new objects (discovery, redial, adapter watchers) before the drain
+- `deinit()`: Hosted teardown only, after the drain. Undo `init()`: unregister every handler it registered. The module's state is reset to `.init` afterwards, so it lives exactly as long as its Application
 
-**Module registration:** Modules are manually registered in [src/manager/plugin.d:59-94](src/manager/plugin.d#L59-L94). Each protocol/router layer is a module.
+**Module registration:** Modules are listed in `collect_modules` ([src/manager/plugin.d:100](src/manager/plugin.d#L100)); a stateful module keeps its state in a zero-initialised `module_state`. Each protocol/router layer is a module.
 
 #### 5. Hierarchical Data Model: Device → Component → Element
 

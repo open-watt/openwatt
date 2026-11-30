@@ -88,6 +88,11 @@ nothrow @nogc:
         register_device_lifecycle_handler(&on_device_lifecycle);
     }
 
+    void deinit()
+    {
+        unregister_device_lifecycle_handler(&on_device_lifecycle);
+    }
+
     bool started() const pure
         => _instance !is null;
 

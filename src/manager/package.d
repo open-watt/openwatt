@@ -320,7 +320,20 @@ bool ring_from_isr(ubyte doorbell)
 static if (has_application_shutdown)
 void shutdown_application()
 {
+    enum drain_timeout = 5.seconds;
+
+    MonoTime give_up = getTime() + drain_timeout;
+    // configured objects go first, so an owner retires the dynamic children it holds
+    request_destroy(true);
+    if (!drain_objects(true, give_up))
+        return;
+    request_destroy(false);
+    run_module_phase(ModulePhase.pre_deinit);
+    if (!drain_objects(false, give_up))
+        return;
+
     run_module_phase(ModulePhase.deinit);
+    reset_module_states();
 
     free(g_app);
 
@@ -979,6 +992,13 @@ nothrow @nogc:
         }
         if ((getTime() - flush_start).as!"msecs" >= SlowEventFlushMs)
             log_event_flush(flush_start, worst_event_dur, worst_event_age, worst_event_queue, worst_event_func, worst_event_ctx, priority_count, bulk_count, passes, slices, false);
+    }
+
+    MonoTime iterate(MonoTime deadline)
+    {
+        wait_for_wake(deadline);
+        process_events();
+        return process_due();
     }
 
     void update()
@@ -1952,6 +1972,49 @@ Array!String device_print_suggest(bool is_value, const(char)[] name, const(char)
 
 private:
 
+static if (has_application_shutdown)
+{
+    void request_destroy(bool configured_only)
+    {
+        // a remote proxy belongs to the sync peer holding it, which retires it
+        foreach_object((BaseObject obj) {
+            if (obj.is_remote || (configured_only && !obj.configured))
+                return;
+            if (auto active = dyn_cast!ActiveObject(obj))
+                if (active.destroying)
+                    return;
+            obj.destroy();
+        });
+    }
+
+    bool drain_objects(bool configured_only, MonoTime give_up)
+    {
+        for (MonoTime deadline = getTime(); objects_pending(configured_only); )
+        {
+            if (getTime() >= give_up)
+            {
+                MutableString!0 stuck;
+                foreach_object((BaseObject obj) {
+                    stuck.append(stuck.length ? ", " : "", obj.name[]);
+                    if (auto active = dyn_cast!ActiveObject(obj))
+                        stuck.append(" (", active.status_message(), ")");
+                });
+                version (unittest)
+                    assert(0, tconcat("Application shutdown stalled: ", stuck[]));
+                else
+                {
+                    import urt.io : flush, WriteTarget, writeln_err;
+                    writeln_err("Application shutdown stalled, abandoning teardown: ", stuck[]);
+                    flush!(WriteTarget.stderr)();
+                    return false;
+                }
+            }
+            deadline = g_app.iterate(deadline < give_up ? deadline : give_up);
+        }
+        return true;
+    }
+}
+
 struct PendingEvent
 {
     EventHandler handler;
@@ -1966,6 +2029,16 @@ struct Doorbells
 nothrow @nogc:
     ubyte register(DoorbellHandler handler, EventPriority priority)
     {
+        static if (has_application_shutdown)
+        {
+            foreach (i, h; _handlers[0 .. _count])
+            {
+                if (h !is handler)
+                    continue;
+                assert(((_control >> i) & 1) == (priority == EventPriority.control), "doorbell re-registered at another priority");
+                return cast(ubyte)i;
+            }
+        }
         assert(_count < _handlers.length, "out of doorbells");
         immutable ubyte doorbell = _count++;
         _handlers[doorbell] = handler;
@@ -2691,4 +2764,125 @@ unittest
     }
     thread_join(consumer);
     assert(lost == 0, "a coalesced ring lost the work before it");
+}
+
+
+unittest
+{
+    import manager.plugin : ProbeModule;
+    import manager.sync.encoder : encoder_for, SyncEncoderKind;
+
+    static final class DrainObject : ActiveObject
+    {
+        enum type_name = "test-module-drain";
+        enum collection_id = CollectionType.stream;
+    nothrow @nogc:
+        ~this() {}
+        bool serviced;
+        this(CID id, ObjectFlags flags = ObjectFlags.none)
+        {
+            super(collection_type_info!DrainObject, id, flags);
+        }
+        override CompletionStatus startup()
+            => CompletionStatus.complete;
+        override CompletionStatus shutdown()
+            => serviced ? CompletionStatus.complete : CompletionStatus.continue_;
+    }
+
+    static final class OwnerObject : ActiveObject
+    {
+        enum type_name = "test-module-owner";
+        enum collection_id = CollectionType.telnet_server;
+    nothrow @nogc:
+        ~this() {}
+        DrainObject child;
+        this(CID id, ObjectFlags flags = ObjectFlags.none)
+        {
+            super(collection_type_info!OwnerObject, id, flags);
+        }
+        override CompletionStatus startup()
+        {
+            child = Collection!DrainObject().create("test-owned-child", ObjectFlags.dynamic);
+            return child ? CompletionStatus.complete : CompletionStatus.error;
+        }
+        override CompletionStatus shutdown()
+        {
+            child.serviced = true;
+            child.destroy();
+            child = null;
+            return CompletionStatus.complete;
+        }
+    }
+
+    static struct Drain
+    {
+    nothrow @nogc:
+        __gshared CID owned, retiring, spawned, owner;
+        __gshared bool requested, released;
+        __gshared uint deinits;
+
+        static void update()
+        {
+            assert(!released);
+            assert(encoder_for(SyncEncoderKind.json) !is null);
+            assert(encoder_for(SyncEncoderKind.binary) !is null);
+            foreach (id; [owned, retiring, spawned])
+                if (auto current = get_item!DrainObject(id))
+                    current.serviced = current.destroying;
+            Collection!DrainObject().update_all();
+        }
+        static void pre_deinit()
+        {
+            assert(!requested);
+            assert(get_item(owned) is null && get_item(owner) is null);
+            assert(get_item!DrainObject(spawned).destroying);
+            requested = true;
+        }
+        static void deinit()
+        {
+            assert(requested && ++deinits == 1);
+            assert(get_item(owned) is null && get_item(retiring) is null && get_item(spawned) is null);
+            uint table, slot = 1;
+            assert(next_object(table, slot) is null);
+            assert(encoder_for(SyncEncoderKind.json) is null);
+            assert(encoder_for(SyncEncoderKind.binary) is null);
+            released = true;
+        }
+    }
+
+    create_application();
+    ubyte doorbells = g_doorbells._count;
+    assert(register_doorbell(&Application.pages_freed, EventPriority.control) == g_pages_freed);
+
+    auto obj = Collection!DrainObject().create("test-module-drain");
+    Drain.owned = obj.id;
+    obj.do_update();
+    assert(obj.running);
+    auto pending = Collection!DrainObject().create("test-already-retiring", ObjectFlags.dynamic);
+    Drain.retiring = pending.id;
+    pending.do_update();
+    pending.destroy();
+    assert(pending.destroying);
+    auto child = Collection!DrainObject().create("test-dynamic-drain", ObjectFlags.dynamic);
+    Drain.spawned = child.id;
+    child.do_update();
+    assert(child.running);
+    auto parent = Collection!OwnerObject().create("test-module-owner");
+    Drain.owner = parent.id;
+    parent.do_update();
+    assert(parent.running && parent.child);
+
+    ProbeModule.on_update = &Drain.update;
+    ProbeModule.on_pre_deinit = &Drain.pre_deinit;
+    ProbeModule.on_deinit = &Drain.deinit;
+    shutdown_application();
+    ProbeModule.on_update = null;
+    ProbeModule.on_pre_deinit = null;
+    ProbeModule.on_deinit = null;
+    assert(Drain.released && Drain.deinits == 1);
+    assert(g_app is null);
+
+    create_application();
+    scope(exit) shutdown_application();
+    assert(g_doorbells._count == doorbells);
 }

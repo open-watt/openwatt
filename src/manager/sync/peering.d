@@ -980,4 +980,77 @@ unittest
     }
     foreach (_; 0 .. 4)
         Collection!SyncPeer().update_all();
+
+    static if (has!"rdp")
+    {
+        static final class Hold : ActiveObject
+        {
+            enum type_name = "test-peering-hold";
+            enum collection_id = CollectionType.stream;
+        nothrow @nogc:
+            ~this() {}
+            bool released;
+            this(CID id, ObjectFlags flags = ObjectFlags.none)
+            {
+                super(collection_type_info!Hold, id, flags);
+            }
+            override CompletionStatus startup()
+                => CompletionStatus.complete;
+            override CompletionStatus shutdown()
+                => released ? CompletionStatus.complete : CompletionStatus.continue_;
+        }
+
+        static struct Seen
+        {
+        nothrow @nogc:
+            __gshared CID hold;
+            __gshared bool draining;
+            __gshared uint created, ticks;
+            __gshared Seen instance;
+
+            void on_lifecycle(BaseObject, ObjectLifecycleEvent event)
+            {
+                created += draining && event == ObjectLifecycleEvent.created;
+            }
+            static void pre_deinit()
+            {
+                draining = true;
+                get_module!SyncPeeringModule._next_sweep = MonoTime();
+            }
+            static void update()
+            {
+                if (draining && ++ticks == 3)
+                    get_item!Hold(hold).released = true;
+                Collection!Hold().update_all();
+            }
+        }
+
+        import manager.plugin : ProbeModule;
+
+        create_application();
+        register_object_lifecycle_handler(&Seen.instance.on_lifecycle);
+        ProbeModule.on_update = &Seen.update;
+        ProbeModule.on_pre_deinit = &Seen.pre_deinit;
+
+        Hold hold = Collection!Hold().create("test-peering-hold", ObjectFlags.dynamic);
+        hold.do_update();
+        Seen.hold = hold.id;
+
+        SyncPeeringModule* peering = get_module!SyncPeeringModule;
+        peering._enabled = true;
+        peering._role = PeerRole.member;
+        Neighbor* n = get_module!SyncDiscoveryModule.neighbors.insert(0xB0B, Neighbor(0xB0B));
+        n.name = "test-authority".make_string();
+        n.role = PeerRole.authority;
+        n.last_seen = getTime();
+        n.touch_link(null, InetAddress(IPAddr(127, 0, 0, 1), 0), InetAddress(IPAddr(127, 0, 0, 1), 4900), getTime());
+        assert(n.best_link(getTime()) !is null);
+
+        shutdown_application();
+        ProbeModule.on_update = null;
+        ProbeModule.on_pre_deinit = null;
+        unregister_object_lifecycle_handler(&Seen.instance.on_lifecycle);
+        assert(!get_module!SyncPeeringModule._enabled, "module state ends with its Application");
+        assert(Seen.ticks >= 3 && Seen.created == 0);
+    }
 }
