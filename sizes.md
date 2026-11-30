@@ -1,0 +1,34 @@
+# Binary size ledger
+
+Each cell is flash/static RAM in bytes. A dash means no measurement.
+All builds use `CONFIG=release`. Toolchains are listed as D compiler / GCC.
+
+- `bl808` uses `PLATFORM=bl808`, combined M0+D0 flash image and M0 static RAM.
+- `rp2350` uses `PLATFORM=rp2350`, raw `fw.bin`.
+- `stm32h7` uses `PLATFORM=stm32h7 BOARD=devebox-h7xx-m`, raw `fw.bin`.
+- `bk7231n` uses `PLATFORM=bk7231n`, deflate-packed flash image.
+
+Historical measurements come from [the ad-hoc size ledger](https://github.com/open-watt/openwatt/blob/master/docs/BINARY_SIZE.md).
+Only measurements with an identifiable master revision are included. Historical toolchains are unverified for CI comparisons.
+The four initial bare-metal measurements for `742d15fe` were built locally from that revision.
+The other target columns hold historical measurements and fill in where matching CI builds are added.
+
+- `bl618` is BL618, `make PLATFORM=bl618 CONFIG=release`
+- `esp32-s3-devkit` is ESP32-S3 reference devkit, `make esp-idf-build PLATFORM=esp32-s3 CONFIG=release`
+- `smart-v30` is SmartEVSE v3.0, `make esp-idf-build BOARD=smartevse-v30 CONFIG=release`
+- `waveshare-s3-coredump` is Waveshare ESP32-S3-RS485-CAN with core dumps, `make esp-idf-build BOARD=waveshare-esp32-s3-rs485-can CONFIG=release COREDUMP=1`
+- `windows-x64` is x86_64 Windows, `make COMPILER=ldc CONFIG=release`
+
+| Master SHA | bl808 | rp2350 | stm32h7 | bk7231n | bl618 | esp32-s3-devkit | smart-v30 | waveshare-s3-coredump | windows-x64 | Toolchains |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| fc5efe57b93fe27d440d57fdb510d687e187fa5c | - | - | - | - | - | - | - | 2913664/139459 | - | - |
+| 2de5b0d55ad455286a503999fa5eae2e2daa9a8f | - | 1664172/46812 | - | - | - | - | - | - | - | - |
+| 9f66b503f1f0fe39b500aed1d278cf3a56414a81 | 2646776/186110 | - | - | - | - | - | - | - | - | - |
+| c6e93df0b04b55bd8833af3a01c4b97b1e06e38b | - | 1609292/46412 | - | - | - | - | - | - | - | - |
+| 8a145cbdd1eba95baf6242f2e4dce11ad8d996fc | - | 1609500/46412 | - | - | - | - | - | - | - | - |
+| cd7edf82043ab9e58cf77ad891482b0e5803bb1d | - | - | - | - | - | - | - | - | 3887964/153592 | - |
+| 89ff4a6ee0f6cc319e09cbe49b16ad61fd40cf8a | - | - | - | - | - | - | - | 3010784/- | - | - |
+| 79b58c6d1c22c7c163f4c3e59ed6ab92d625a828 | - | 1601716/46428 | - | - | - | - | - | - | 3878352/153592 | - |
+| c5c2e70bfc7195c9ae688bd14074aa31b4513f82 | - | 1601780/46440 | - | - | - | 2990848/138523 | 1740112/98312 | - | - | - |
+| 096172cebcedd08197cf31e8bd5a19e66040c78c | - | 1535444/46440 | - | - | - | - | - | - | - | - |
+| 742d15fe1d1a35600632e0cc2b51d871e892b31b | 3468534/187874 | 1462156/48056 | 1481304/52240 | 1096049/73172 | 2167792/54428 | - | 1680192/99608 | 2852768/143391 | - | bk7231n=1.43.0/15.3.1; bl808=1.43.0/15.3.0; rp2350=1.43.0/15.3.1; stm32h7=1.43.0/15.3.1 |
