@@ -42,32 +42,33 @@ jobs:
             arch: x86
       fail-fast: false
     steps:
-      - uses: actions/checkout@v5
+      - name: Check out repository
+        uses: actions/checkout@v5
         with:
           submodules: recursive
           fetch-depth: 1
 
-      - name: Setup D Compiler
+      - name: Setup ${{ matrix.compiler == 'ldc' && 'LDC' || 'DMD' }}
         uses: dlang-community/setup-dlang@v2
         with:
           compiler: ${{ matrix.compiler == 'dmd' && 'dmd-master' || matrix.compiler }}
 
       # Linux needs mbedtls for TLS/crypto support
-      - name: Install mbedtls (Linux)
+      - name: Install mbedtls
         if: ${{ matrix.os == 'linux' }}
         uses: ./.github/actions/apt-install
         with:
           key: mbedtls
           packages: libmbedtls-dev
       # 32-bit linux needs libs to link and run tests...
-      - name: Install 32-bit Toolchains (Linux)
+      - name: Install 32-bit x86 dependencies
         if: ${{ matrix.os == 'linux' && matrix.arch == 'x86' }}
         uses: ./.github/actions/apt-install
         with:
           key: multilib-i386
           foreign-arch: i386
           packages: gcc-multilib libmbedtls-dev:i386
-      - name: Install 32-bit ARM Toolchains (Linux)
+      - name: Install 32-bit ARM dependencies
         if: ${{ matrix.os == 'linux' && matrix.arch == 'arm' }}
         uses: ./.github/actions/apt-install
         with:
@@ -128,12 +129,13 @@ jobs:
         compiler: [dmd, ldc]
       fail-fast: false
     steps:
-      - uses: actions/checkout@v5
+      - name: Check out repository
+        uses: actions/checkout@v5
         with:
           submodules: recursive
           fetch-depth: 1
 
-      - name: Setup D Compiler
+      - name: Setup ${{ matrix.compiler == 'ldc' && 'LDC' || 'DMD' }}
         uses: dlang-community/setup-dlang@v2
         with:
           compiler: ${{ matrix.compiler == 'dmd' && 'dmd-master' || matrix.compiler }}
@@ -151,18 +153,30 @@ jobs:
         run: ./bin/x86_64_linux_unittest/openwatt_test
 
   baremetal:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner || 'ubuntu-latest' }}
     outputs:
+      rb760igs: ${{ steps.measure.outputs.rb760igs }}
       bl808: ${{ steps.measure.outputs.bl808 }}
       rp2350: ${{ steps.measure.outputs.rp2350 }}
       devebox-h7xx-m: ${{ steps.measure.outputs.devebox-h7xx-m }}
       bk7231n: ${{ steps.measure.outputs.bk7231n }}
     strategy:
       matrix:
-        platform: [bl808, rp2350, stm32h7, bk7231n]
+        platform: [bl808, rp2350, stm32h7, bk7231n, mt7621]
         include:
           - platform: bl808
             toolchain: riscv64-unknown-elf
+          - platform: mt7621
+            runner: ubuntu-24.04
+            compiler: ldc-1.43.0
+            toolchain: mipsel-linux-gnu
+            apt_key: mipsel
+            packages: gcc-mipsel-linux-gnu meson ninja-build
+            make_args: BOARD=rb760igs
+            build_name: mt7621_rb760igs
+            size_key: rb760igs
+            artifact: rb760igs
+            image: kernel
           - platform: rp2350
             toolchain: arm-none-eabi
           - platform: stm32h7
@@ -176,7 +190,8 @@ jobs:
             make_args: BK_SDK_ROOT=.beken-sdk CC='arm-none-eabi-gcc --specs=picolibc.specs'
       fail-fast: false
     steps:
-      - uses: actions/checkout@v5
+      - name: Check out repository
+        uses: actions/checkout@v5
         with:
           submodules: recursive
           fetch-depth: 1
@@ -184,15 +199,21 @@ jobs:
       - name: Setup LDC
         uses: dlang-community/setup-dlang@v2
         with:
-          compiler: ldc
+          compiler: ${{ matrix.compiler || 'ldc' }}
 
       # arm links newlib's libc.a through the gcc-arm-none-eabi-lib alternative, so newlib
       # is explicit here; its libstdc++-arm-none-eabi-newlib recommend (463MB) is not linked.
       - name: Install cross toolchain
         uses: ./.github/actions/apt-install
         with:
-          key: ${{ matrix.toolchain }}
-          packages: gcc-${{ matrix.toolchain }} picolibc-${{ matrix.toolchain }}${{ matrix.toolchain == 'arm-none-eabi' && ' libnewlib-arm-none-eabi' || '' }}
+          key: ${{ matrix.apt_key || matrix.toolchain }}
+          packages: ${{ matrix.packages || format('gcc-{0} picolibc-{0}', matrix.toolchain) }}${{ matrix.toolchain == 'arm-none-eabi' && ' libnewlib-arm-none-eabi' || '' }}
+
+      - name: Setup MIPS sysroot
+        if: matrix.platform == 'mt7621'
+        uses: ./.github/actions/setup-mips-sysroot
+        with:
+          gcc: ${{ matrix.toolchain }}-gcc
 
       - name: Check out BK7231N SDK
         if: matrix.platform == 'bk7231n'
@@ -218,7 +239,7 @@ jobs:
           timeout 180 make -j$(nproc) PLATFORM="$TARGET" CONFIG=release ${{ matrix.make_args || '' }} 2>&1 \
             | tee "$build_log" || status=$?
           build_failed=false
-          image=(--image "$BIN_DIR/fw.bin")
+          image=(--image "$BIN_DIR/${{ matrix.image || 'fw.bin' }}")
           if [ "$status" -ne 0 ]; then
             if [ "$TARGET" != bk7231n ] || [ "$status" -ne 2 ]; then
               exit "$status"
@@ -238,13 +259,13 @@ jobs:
             echo "packed=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Upload bare-metal firmware
-        if: ${{ github.event_name == 'push' && steps.measure.outputs.packed == 'true' }}
+      - name: Upload firmware
+        if: ${{ (github.event_name == 'push' || matrix.platform == 'mt7621') && steps.measure.outputs.packed == 'true' }}
         uses: actions/upload-artifact@v6
         with:
-          name: firmware_${{ matrix.build_name || matrix.platform }}
+          name: firmware_${{ matrix.artifact || matrix.build_name || matrix.platform }}
           path: |
-            bin/${{ matrix.build_name || matrix.platform }}_release/fw.bin
+            bin/${{ matrix.build_name || matrix.platform }}_release/${{ matrix.image || 'fw.bin' }}
             bin/${{ matrix.build_name || matrix.platform }}_release/fw.uf2
           if-no-files-found: error
           overwrite: true
@@ -254,7 +275,8 @@ jobs:
     needs: [baremetal, cross-esp]
     if: ${{ !cancelled() && github.base_ref == 'master' }}
     steps:
-      - uses: actions/checkout@v5
+      - name: Check out repository
+        uses: actions/checkout@v5
         with:
           fetch-depth: 2
 
@@ -298,7 +320,8 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v5
+      - name: Check out repository
+        uses: actions/checkout@v5
         with:
           fetch-depth: 2
 
@@ -372,7 +395,8 @@ jobs:
       BIN_DIR: bin/${{ matrix.target.name }}${{ matrix.target.board && format('_{0}', matrix.target.board) || '' }}_release${{ matrix.target.coredump && '_coredump' || '' }}
       ARTIFACT: firmware_${{ matrix.target.board || format('{0}_devkit', matrix.target.name) }}${{ matrix.target.coredump && '_coredump' || '' }}
     steps:
-      - uses: actions/checkout@v5
+      - name: Check out repository
+        uses: actions/checkout@v5
         with:
           submodules: recursive
           fetch-depth: 1

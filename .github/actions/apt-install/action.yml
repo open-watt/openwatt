@@ -16,7 +16,7 @@ inputs:
 runs:
   using: composite
   steps:
-    - name: Prepare
+    - name: Configure apt package cache
       id: prep
       shell: bash
       env:
@@ -34,7 +34,7 @@ runs:
             sudo dpkg --add-architecture "$FOREIGN_ARCH"
         fi
 
-    - name: Restore .deb cache
+    - name: Cache apt packages
       id: cache
       uses: actions/cache@v5
       with:
