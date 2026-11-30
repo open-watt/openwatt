@@ -44,11 +44,11 @@ CI tracks bare-metal, ESP-IDF, and shipped host release builds in the
 [automated size ledger](https://github.com/open-watt/openwatt/blob/binary-size-ledger/sizes.md).
 Every master run adds measurements for its revision. PR summaries show deltas
 for embedded targets against the tested merge's base SHA and flag toolchain
-differences. The ledger
-reports the combined BL808 flash image and the measured packed size of BK7231N
-even when it exceeds the flash limit. A measured flash overflow fails the check
-when the exact baseline fit. An already oversized baseline keeps reporting sizes
-and deltas as the image changes.
+differences. Each PR run also uploads a single `binary-size-report` artifact.
+The ledger reports the combined BL808 flash image and the measured packed size
+of BK7231N even when it exceeds the flash limit. A measured flash overflow fails
+the check when the exact baseline fit. An already oversized baseline keeps
+reporting sizes and deltas as the image changes.
 
 The target legend lists current flash limits and toolchains. Ledger cells show
 remaining flash against the current limit, with negative values for overflow.

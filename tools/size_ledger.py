@@ -1,6 +1,7 @@
 """Record CI firmware sizes in the shared Markdown ledger."""
 
 import argparse
+import html
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,15 @@ import re
 import sys
 
 
+TARGET_RENAMES = {
+    "waveshare-s3-coredump": "waveshare-s3-din",
+    "stm32h7": "devebox-h7xx-m",
+}
+REPOSITORY = "https://github.com/open-watt/openwatt"
+REVISION_LINK = re.compile(
+    rf"\[[0-9a-f]{{8}}(?::\d+)?\]\({re.escape(REPOSITORY)}/"
+    r"(?:commit/([0-9a-f]{40})|blob/([0-9a-f]{40})/docs/BINARY_SIZE\.md#L(\d+))\)"
+)
 HOST_TARGETS = {
     "windows-x64": "`OS=windows ARCH=x86_64 COMPILER=ldc`, loaded PE sections and static RAM.",
     "linux-x64": "`OS=linux ARCH=x86_64 COMPILER=ldc`, loaded ELF sections and static RAM.",
@@ -15,15 +25,16 @@ HOST_TARGETS = {
 }
 ESP_TARGETS = {
     "smart-v30": "`esp-idf-build BOARD=smartevse-v30`.",
-    "waveshare-s3-coredump": "`esp-idf-build BOARD=waveshare-esp32-s3-rs485-can COREDUMP=1`.",
+    "waveshare-s3-din": "`esp-idf-build BOARD=waveshare-esp32-s3-rs485-can COREDUMP=1`.",
     "esp32-c5": "`esp-idf-build PLATFORM=esp32-c5`.",
     "esp32-c6": "`esp-idf-build PLATFORM=esp32-c6`.",
-    "esp32-p4": "`esp-idf-build PLATFORM=esp32-p4`.",
+    "wt99p4c5-s1": "`esp-idf-build BOARD=wt99p4c5-s1`.",
 }
+RETIRED_TARGETS = {"esp32-h2-switch", "esp32-p4", "esp32-p4x"}
 TARGETS = {
     "bl808": "`PLATFORM=bl808`, combined M0+D0 flash image and M0 static RAM.",
     "rp2350": "`PLATFORM=rp2350`, raw `fw.bin`.",
-    "stm32h7": "`PLATFORM=stm32h7 BOARD=devebox-h7xx-m`, raw `fw.bin`.",
+    "devebox-h7xx-m": "`BOARD=devebox-h7xx-m`, raw `fw.bin`.",
     "bk7231n": "`PLATFORM=bk7231n`, deflate-packed flash image.",
     **HOST_TARGETS,
     **ESP_TARGETS,
@@ -47,6 +58,13 @@ def table_row(cells):
     return "| " + " | ".join(cells) + " |"
 
 
+def revision_cell(revision):
+    sha, _, line = revision.partition(":")
+    if line:
+        return f"[{sha[:8]}:{line}]({REPOSITORY}/blob/{sha}/docs/BINARY_SIZE.md#L{line})"
+    return f"[{sha[:8]}]({REPOSITORY}/commit/{sha})"
+
+
 def load_ledger(path):
     if not path.exists():
         return INTRO, ["Master SHA", *TARGETS], {}
@@ -57,14 +75,30 @@ def load_ledger(path):
             table.append([cell.strip() for cell in line.strip("|").split("|")])
         else:
             intro.append(line)
-    columns = table[0]
-    if columns[0] != "Master SHA" or any(not re.fullmatch(r"[\w-]+", key) for key in columns[1:]):
+    source_columns = table[0]
+    if source_columns[0] != "Master SHA" or any(not re.fullmatch(r"[\w-]+", key) for key in source_columns[1:]):
         raise ValueError("unexpected size ledger columns")
+    columns = [
+        TARGET_RENAMES.get(key, key)
+        for key in source_columns
+        if TARGET_RENAMES.get(key) not in source_columns
+    ]
     rows = {}
     for row in table[2:]:
-        if len(row) != len(columns) or row[0] in rows:
-            raise ValueError(f"invalid size ledger row for {row[0]}")
-        rows[row[0]] = dict(zip(columns[1:], row[1:]))
+        revision = row[0]
+        match = REVISION_LINK.fullmatch(revision)
+        if match:
+            revision = match[1] or f"{match[2]}:{match[3]}"
+        if len(row) != len(source_columns) or revision in rows:
+            raise ValueError(f"invalid size ledger row for {revision}")
+        values = dict(zip(source_columns[1:], row[1:]))
+        # An older publisher can recreate an old column after a rename.
+        for old, new in TARGET_RENAMES.items():
+            if old in values:
+                old_value = values.pop(old)
+                if values.get(new, "-") == "-":
+                    values[new] = old_value
+        rows[revision] = values
     return intro, columns, rows
 
 
@@ -92,6 +126,9 @@ def target_specs(intro):
         if match:
             limit = int((match["limit"] or "0").replace(",", ""))
             specs[match["key"]] = match["definition"], limit, match["tools"] or ""
+    for old, new in TARGET_RENAMES.items():
+        if old in specs:
+            specs.setdefault(new, specs.pop(old))
     return specs
 
 
@@ -115,13 +152,16 @@ def size_cell(size, limit):
     return size
 
 
-def update(path, metrics, sha, keep_target_specs=False):
+def update(path, metrics, sha, keep_target_specs=False, branch=""):
     intro, columns, rows = load_ledger(path)
-    columns.extend(key for key in TARGETS if key not in columns)
+    targets = [key for key in columns[1:] if key != "Branch" and key not in RETIRED_TARGETS]
+    targets.extend(key for key in TARGETS if key not in targets)
     specs = target_specs(intro)
     for key, build in TARGETS.items():
         specs.setdefault(key, (f"uses {build}", 0, ""))
     row = rows.setdefault(sha, {})
+    if branch:
+        row["Branch"] = html.escape(branch).replace("|", "&#124;").replace("`", "&#96;")
     for key, (size, versions, limit) in metrics.items():
         row[key] = size
         if not keep_target_specs:
@@ -131,15 +171,21 @@ def update(path, metrics, sha, keep_target_specs=False):
     while intro and not intro[-1]:
         intro.pop()
     limits = {key: spec[1] for key, spec in specs.items()}
+    columns = ["Master SHA", "Branch", *targets]
     table = [
         table_row(columns),
         table_row(["---"] * len(columns)),
         *(
-            table_row([commit, *(size_cell(values.get(key, "-"), limits.get(key, 0)) for key in columns[1:])])
+            table_row([
+                revision_cell(commit),
+                values.get("Branch", "-"),
+                *(size_cell(values.get(key, "-"), limits.get(key, 0)) for key in targets),
+            ])
             for commit, values in rows.items()
+            if ":" not in commit or any(values.get(key, "-") != "-" for key in targets)
         ),
     ]
-    legend = [target_line(key, *specs[key]) for key in columns[1:] if key in specs]
+    legend = [target_line(key, *specs[key]) for key in targets if key in specs]
     path.write_text("\n".join([*intro, "", *legend, "", *table, ""]), encoding="utf-8", newline="\n")
 
 
@@ -222,6 +268,7 @@ def main():
         subparser.add_argument("sha")
         if command == "update":
             subparser.add_argument("--keep-target-specs", action="store_true")
+            subparser.add_argument("--branch", default="")
     subparser = commands.add_parser("measure")
     subparser.add_argument("target", choices=TARGETS)
     subparser.add_argument("build_failed", choices=("true", "false"))
@@ -234,7 +281,7 @@ def main():
             parser.error("expected a full Git commit SHA")
         metrics = measurements()
         if args.command == "update":
-            return update(args.ledger, metrics, args.sha, args.keep_target_specs)
+            return update(args.ledger, metrics, args.sha, args.keep_target_specs, args.branch)
         return report(args.ledger, metrics, args.sha)
 
 

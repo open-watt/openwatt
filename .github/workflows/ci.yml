@@ -155,7 +155,7 @@ jobs:
     outputs:
       bl808: ${{ steps.measure.outputs.bl808 }}
       rp2350: ${{ steps.measure.outputs.rp2350 }}
-      stm32h7: ${{ steps.measure.outputs.stm32h7 }}
+      devebox-h7xx-m: ${{ steps.measure.outputs.devebox-h7xx-m }}
       bk7231n: ${{ steps.measure.outputs.bk7231n }}
     strategy:
       matrix:
@@ -169,6 +169,7 @@ jobs:
             toolchain: arm-none-eabi
             make_args: BOARD=devebox-h7xx-m
             build_name: stm32h7_devebox-h7xx-m
+            size_key: devebox-h7xx-m
           - platform: bk7231n
             toolchain: arm-none-eabi
             # The vendor SDK needs the same C library headers as the firmware.
@@ -203,25 +204,27 @@ jobs:
           sparse-checkout: platforms/bk7231n/bk7231n_os/beken378
           persist-credentials: false
 
-      - name: Build
-        id: baremetal-build
-        # A packed Beken image can be measured even when it exceeds flash.
-        continue-on-error: ${{ matrix.platform == 'bk7231n' }}
-        shell: bash
-        run: |
-          timeout 180 make -j$(nproc) PLATFORM=${{ matrix.platform }} CONFIG=release ${{ matrix.make_args || '' }} 2>&1 | tee "$RUNNER_TEMP/firmware-build.log"
-
-      - name: Measure image
+      - name: Build and measure image
         id: measure
         shell: bash
         env:
           TARGET: ${{ matrix.platform }}
+          SIZE_KEY: ${{ matrix.size_key || matrix.platform }}
           BIN_DIR: bin/${{ matrix.build_name || matrix.platform }}_release
           GCC: ${{ matrix.toolchain }}-gcc
-          BUILD_FAILED: ${{ steps.baremetal-build.outcome == 'failure' }}
         run: |
+          build_log="$RUNNER_TEMP/firmware-build.log"
+          status=0
+          timeout 180 make -j$(nproc) PLATFORM="$TARGET" CONFIG=release ${{ matrix.make_args || '' }} 2>&1 \
+            | tee "$build_log" || status=$?
+          build_failed=false
           image=(--image "$BIN_DIR/fw.bin")
-          if [ "$BUILD_FAILED" = true ]; then
+          if [ "$status" -ne 0 ]; then
+            if [ "$TARGET" != bk7231n ] || [ "$status" -ne 2 ]; then
+              exit "$status"
+            fi
+            # The measurement script recognizes the packer's overflow and rejects other failures.
+            build_failed=true
             image=()
           fi
           ldc_version="$(ldc2 --version | sed -n '1s/.*(\([^)]*\)):.*/\1/p')"
@@ -230,10 +233,13 @@ jobs:
           ldc_bin="$(dirname "$(command -v ldc2)")"
           rdmd --compiler="$ldc_bin/ldmd2" -defaultlib=phobos2-ldc,druntime-ldc \
             "-L-L$ldc_bin/../lib" tools/binstats.d "$BIN_DIR/openwatt" "${image[@]}" \
-            | python3 tools/size_ledger.py measure "$TARGET" "$BUILD_FAILED" "$RUNNER_TEMP/firmware-build.log"
+            | python3 tools/size_ledger.py measure "$SIZE_KEY" "$build_failed" "$build_log"
+          if [ "$build_failed" = false ]; then
+            echo "packed=true" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Upload bare-metal firmware
-        if: ${{ github.event_name == 'push' && steps.baremetal-build.outcome == 'success' }}
+        if: ${{ github.event_name == 'push' && steps.measure.outputs.packed == 'true' }}
         uses: actions/upload-artifact@v4
         with:
           name: firmware_${{ matrix.build_name || matrix.platform }}
@@ -253,6 +259,7 @@ jobs:
           fetch-depth: 2
 
       - name: Compare with the merge base
+        id: compare
         shell: bash
         env:
           BAREMETAL_SIZES: ${{ toJSON(needs.baremetal.outputs) }}
@@ -266,7 +273,23 @@ jobs:
           else
             test "$?" = 2
           fi
-          python3 tools/size_ledger.py report "$ledger" "$(git rev-parse HEAD^1)" | tee -a "$GITHUB_STEP_SUMMARY"
+          report="$RUNNER_TEMP/binary-size-report.md"
+          status=0
+          python3 tools/size_ledger.py report "$ledger" "$(git rev-parse HEAD^1)" \
+            | tee -a "$GITHUB_STEP_SUMMARY" "$report" || status=$?
+          if [ -s "$report" ]; then
+            echo "report-written=true" >> "$GITHUB_OUTPUT"
+          fi
+          exit "$status"
+
+      - name: Upload binary size report
+        if: ${{ !cancelled() && steps.compare.outputs.report-written == 'true' }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: binary-size-report
+          path: ${{ runner.temp }}/binary-size-report.md
+          if-no-files-found: error
+          overwrite: true
 
   publish-binary-sizes:
     runs-on: ubuntu-latest
@@ -289,6 +312,10 @@ jobs:
           cp tools/size_ledger.py "$script"
           branch=refs/heads/binary-size-ledger
           base=$(git rev-parse HEAD^1)
+          source_branch=
+          if git rev-parse --verify -q HEAD^2 >/dev/null; then
+            source_branch=$(git log -1 --format=%s | sed -nE 's|^Merge pull request #[0-9]+ from [^/]+/([^[:space:]]+)$|\1|p')
+          fi
           status=0
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
@@ -303,7 +330,7 @@ jobs:
             if [ "${master%%[[:space:]]*}" != "$GITHUB_SHA" ]; then
               update_args=(--keep-target-specs)
             fi
-            python3 "$script" update sizes.md "$GITHUB_SHA" "${update_args[@]}"
+            python3 "$script" update sizes.md "$GITHUB_SHA" --branch="$source_branch" "${update_args[@]}"
             git add sizes.md
             git diff --cached --quiet && exit "$status"
             git commit -m "Record binary sizes for $GITHUB_SHA"
@@ -317,20 +344,20 @@ jobs:
     timeout-minutes: 40
     outputs:
       smart-v30: ${{ steps.measure.outputs.smart-v30 }}
-      waveshare-s3-coredump: ${{ steps.measure.outputs.waveshare-s3-coredump }}
+      waveshare-s3-din: ${{ steps.measure.outputs.waveshare-s3-din }}
       esp32-c5: ${{ steps.measure.outputs.esp32-c5 }}
       esp32-c6: ${{ steps.measure.outputs.esp32-c6 }}
-      esp32-p4: ${{ steps.measure.outputs.esp32-p4 }}
+      wt99p4c5-s1: ${{ steps.measure.outputs.wt99p4c5-s1 }}
     strategy:
       matrix:
         target:
           # Where a board ships on the chip, build the board: one job covers the
           # platform and the deployed configuration.
           - { name: esp32,    arch: xtensa, board: smartevse-v30, size_key: smart-v30 }                # LX6
-          - { name: esp32-s3, arch: xtensa, board: waveshare-esp32-s3-rs485-can, size_key: waveshare-s3-coredump, coredump: 1 }  # LX7
+          - { name: esp32-s3, arch: xtensa, board: waveshare-esp32-s3-rs485-can, size_key: waveshare-s3-din, coredump: 1 }  # LX7
           - { name: esp32-c5, arch: riscv  }
           - { name: esp32-c6, arch: riscv  }
-          - { name: esp32-p4, arch: riscv  }  # RV32IMAFDCV
+          - { name: esp32-p4, arch: riscv, board: wt99p4c5-s1, size_key: wt99p4c5-s1 }  # RV32IMAFDCV
       fail-fast: false
     env:
       IDF_REF: v6.1
