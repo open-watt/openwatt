@@ -810,7 +810,7 @@ nothrow @nogc:
         // session handle to it. No proxy yet - bind is what materialises one.
         if (!from.adoptable(handle))
         {
-            log.warning("add_name from '", from.name[], "' with unusable handle ", handle);
+            warn_unusable_handle(from, "add_name from '", handle);
             return;
         }
         // an accepted handle always advances the table, even when the name can't be
@@ -823,7 +823,7 @@ nothrow @nogc:
                 log.warning("add_name from '", from.name[], "' with unknown type '", type, "'");
         }
         else if (rt.type_info.is_abstract)
-            log.warning("add_name from '", from.name[], "' for abstract type '", type, "'");
+            warn_abstract_type(from, "add_name from '", type);
         else
         {
             ubyte type_idx = cast(ubyte)rt.type_info.collection_id;
@@ -854,7 +854,7 @@ nothrow @nogc:
             const(CollectionTypeInfo)* ti = rt.type_info;
             if (ti.is_abstract)
             {
-                log.warning("bind from '", from.name[], "' for abstract type '", type, "'");
+                warn_abstract_type(from, "bind from '", type);
                 return;
             }
 
@@ -931,7 +931,7 @@ nothrow @nogc:
         BaseObject proxy = get_item(target);
         if (!proxy)
         {
-            log.warning("unbind from '", from.name[], "' for unknown CID ", target.raw);
+            warn_unknown_cid(from, "unbind from '", target);
             return;
         }
         auto pp = target in authority;
@@ -1070,7 +1070,7 @@ nothrow @nogc:
         BaseObject proxy = get_item(target);
         if (!proxy)
         {
-            log.warning("state from '", from.name[], "' for unknown CID ", target.raw);
+            warn_unknown_cid(from, "state from '", target);
             return;
         }
 
@@ -1099,7 +1099,7 @@ nothrow @nogc:
         BaseObject obj = get_item(target);
         if (!obj)
         {
-            log.warning("set from '", from.name[], "' for unknown CID ", target.raw);
+            warn_unknown_cid(from, "set from '", target);
             if (seq)
                 encoder_for(from._encoder).encode_error(from, seq, "unknown target");
             return;
@@ -1174,7 +1174,7 @@ nothrow @nogc:
         BaseObject obj = get_item(target);
         if (!obj)
         {
-            log.warning("reset from '", from.name[], "' for unknown CID ", target.raw);
+            warn_unknown_cid(from, "reset from '", target);
             if (seq)
                 encoder_for(from._encoder).encode_error(from, seq, "unknown target");
             return;
@@ -1774,7 +1774,7 @@ nothrow @nogc:
         }
         if (!from.adoptable(handle))
         {
-            log.warning("add from '", from.name[], "' with unusable handle ", handle);
+            warn_unusable_handle(from, "add from '", handle);
             return;
         }
         // Failed materialisation must still advance the announced handle high-water.
@@ -2941,6 +2941,21 @@ package void collect_superseded(SyncPeer[] peers, SyncPeer from, ulong node_id, 
 
 
 private:
+
+void warn_unknown_cid(SyncPeer peer, const(char)[] prefix, CID target)
+{
+    SyncModule.log.warning(prefix, peer.name[], "' for unknown CID ", target.raw);
+}
+
+void warn_abstract_type(SyncPeer peer, const(char)[] prefix, const(char)[] type)
+{
+    SyncModule.log.warning(prefix, peer.name[], "' for abstract type '", type, "'");
+}
+
+void warn_unusable_handle(SyncPeer peer, const(char)[] prefix, SyncHandle handle)
+{
+    SyncModule.log.warning(prefix, peer.name[], "' with unusable handle ", handle);
+}
 
 enum max_model_time_ms = ulong.max / 1_000_000;
 
