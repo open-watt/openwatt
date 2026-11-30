@@ -382,19 +382,6 @@ private:
     ushort packet_page_offset() const
         => (cast(const(ushort)*)&this)[-1];
 
-    ref T init(T)(const(void)[] payload, MonoTime create_time = getTime())
-    {
-        static assert(T.sizeof <= embed.length);
-        assert(payload.length <= ushort.max, "Payload too large");
-        creation_time = create_time;
-        type = T.Type;
-        vlan = 0;
-        _flags = 0;
-        _length = cast(ushort)payload.length;
-        _ptr = payload.ptr;
-        return *cast(T*)embed.ptr;
-    }
-
     void take_metadata(const(Packet)* from)
     {
         creation_time = from.creation_time;
@@ -413,8 +400,9 @@ nothrow @nogc:
 
     ref T init(T)(const(void)[] bytes, MonoTime create_time = getTime())
     {
-        lend();
-        return packet.init!T(bytes, create_time);
+        static assert(T.sizeof <= packet.embed.length);
+        init_payload(T.Type, bytes, create_time);
+        return *cast(T*)packet.embed.ptr;
     }
 
     // the source's bytes under metadata of its own
@@ -445,6 +433,18 @@ public:
     Packet packet;
 
 private:
+    void init_payload(PacketType type, const(void)[] bytes, MonoTime create_time)
+    {
+        lend();
+        assert(bytes.length <= ushort.max, "Payload too large");
+        packet.creation_time = create_time;
+        packet.type = type;
+        packet.vlan = 0;
+        packet._flags = 0;
+        packet._length = cast(ushort)bytes.length;
+        packet._ptr = bytes.ptr;
+    }
+
     void lend()
     {
         _page.page();
