@@ -69,6 +69,11 @@ endif
 include $(URT_DIR)/platforms.mk
 include features.mk
 
+ifneq ($(filter esp32%,$(PLATFORM)),)
+    # LDC only compiles the OpenWatt object. ESP-IDF uses its own linker driver.
+    DFLAGS := $(filter-out -gcc=%,$(DFLAGS))
+endif
+
 # A board's own version idents stay apart from VERSIONS, which a caller may set on the command line.
 ifdef BOARD_VERSIONS
     board_comma := ,

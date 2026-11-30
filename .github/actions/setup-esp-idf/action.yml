@@ -8,10 +8,15 @@ inputs:
   targets:
     description: Comma-separated IDF targets to install toolchains for (install.sh argument).
     required: true
-  clang:
-    description: Also install esp-clang; Xtensa two-stage codegen runs its llc.
+  llc:
+    description: Extract the esp-clang llc executable for the Xtensa codegen stage.
     required: false
     default: 'false'
+
+outputs:
+  llc:
+    description: Path to the cached Xtensa llc, when requested.
+    value: ${{ steps.prep.outputs.llc }}
 
 runs:
   using: composite
@@ -22,13 +27,18 @@ runs:
       env:
         REF: ${{ inputs.ref }}
         TARGETS: ${{ inputs.targets }}
-        CLANG: ${{ inputs.clang }}
+        LLC: ${{ inputs.llc }}
       run: |
         image="${ImageOS:-$( . /etc/os-release && echo "$ID$VERSION_ID" )}"
         # The python env bakes absolute interpreter paths, so a runner python bump invalidates it.
-        hash=$(printf '%s|%s|%s' "$TARGETS" "$CLANG" "$(python3 -V)" | sha256sum | cut -c1-12)
+        hash=$(printf '%s|%s|%s' "$TARGETS" "$LLC" "$(python3 -V)" | sha256sum | cut -c1-12)
+        suffix=
+        if [ "$LLC" = 'true' ]; then
+            suffix=-llc-only
+            echo "llc=$HOME/.espressif/esp-llc" >> "$GITHUB_OUTPUT"
+        fi
         echo "idf=$HOME/.espressif/$REF/esp-idf" >> "$GITHUB_OUTPUT"
-        echo "key=esp-idf-$REF-$image-$hash" >> "$GITHUB_OUTPUT"
+        echo "key=esp-idf-$REF-$image-$hash$suffix" >> "$GITHUB_OUTPUT"
 
     - name: Restore ESP-IDF cache
       id: cache
@@ -43,24 +53,16 @@ runs:
       env:
         REF: ${{ inputs.ref }}
         TARGETS: ${{ inputs.targets }}
-        CLANG: ${{ inputs.clang }}
         IDF: ${{ steps.prep.outputs.idf }}
+        LLC: ${{ steps.prep.outputs.llc }}
       run: |
         git clone --depth 1 --branch "$REF" --recurse-submodules --shallow-submodules \
             https://github.com/espressif/esp-idf.git "$IDF"
         "$IDF/install.sh" "$TARGETS"
-        if [ "$CLANG" = 'true' ]; then
-            "$IDF/tools/idf_tools.py" install esp-clang
+        if [ -n "$LLC" ]; then
+            clang_tools="$RUNNER_TEMP/esp-clang-install"
+            IDF_TOOLS_PATH="$clang_tools" "$IDF/tools/idf_tools.py" install esp-clang
+            install "$clang_tools"/tools/esp-clang/*/esp-clang/bin/llc "$LLC"
         fi
         rm -rf "$HOME/.espressif/dist"
         du -sh "$HOME/.espressif"
-
-    - name: Report environment
-      shell: bash
-      env:
-        IDF: ${{ steps.prep.outputs.idf }}
-      run: |
-        . "$IDF/export.sh" > /dev/null 2>&1
-        echo "IDF_PATH=$IDF_PATH"
-        idf.py --version
-        ls -d "$HOME"/.espressif/tools/*/ | sed 's|.*/tools/|  tool: |'
