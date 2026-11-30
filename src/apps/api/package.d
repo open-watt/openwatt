@@ -715,11 +715,11 @@ void emit_collection(ref Array!char json, ref const Application.RegisteredType c
             json ~= '\"';
         }
 
-        if (prop.init_val)
+        Variant scratch;
+        if (auto def = prop.default_value(scratch))
         {
-            Variant def = prop.init_val();
             json ~= ",\"default\":";
-            append_json(json, def);
+            append_json(json, *def);
         }
 
         json ~= '}';

@@ -12,7 +12,7 @@ import urt.result;
 import urt.string;
 import urt.string.format : FormatArg;
 import urt.time;
-import urt.traits : Parameters, ReturnType, Unqual;
+import urt.traits : is_some_int, Parameters, ReturnType, Unqual;
 import urt.util : min;
 import urt.variant;
 
@@ -39,8 +39,8 @@ nothrow @nogc:
 // the next, the second line will fail unless the first object has already
 // reached Running. We currently paper over this in
 // `manager/console/collection_commands.d` (CollectionAddCommand.execute) by
-// synchronously ticking the state machine of every newly-created ActiveObject
-// — see the "HACK: synchronous state-machine tick" block there.
+// synchronously ticking the state machine of every newly-created ActiveObject.
+// See the "HACK: synchronous state-machine tick" block there.
 //
 // That fix only works for one-tick startups; anything that waits on a
 // dependency (return CompletionStatus.continue_ from startup) still races the
@@ -52,7 +52,7 @@ nothrow @nogc:
 // when a property setter takes a name that resolves to nothing, we should
 // retain the unresolved name and have the relevant Collection wake the
 // pending reference up when the named target is created. ObjectRef already
-// supports detached state and try_reattach() — we just need creation to
+// supports detached state and try_reattach(). We just need creation to
 // notify pending refs rather than relying on synchronous ordering.
 //
 // Until that lands, do NOT add code paths that depend on construction
@@ -158,7 +158,7 @@ struct Property
     alias GetFun = Variant function(BaseObject i, ref const Property p) nothrow @nogc;
     alias SetFun = StringResult function(ref const Variant value, BaseObject i, ref const Property p) nothrow @nogc;
     alias ResetFun = void function(BaseObject i) nothrow @nogc;
-    alias DefaultFun = Variant function() nothrow @nogc;
+    alias DefaultFun = void function(Variant* dest) nothrow @nogc;
     alias SuggestFun = Array!String function(const(char)[] arg) nothrow @nogc;
     alias FormatFun = FormatId function() nothrow @nogc;
     alias ChangeFun = void function(BaseObject i, ref const SampleUpdate u) nothrow @nogc;
@@ -169,7 +169,11 @@ struct Property
     String category;
     GetFun get;
     SetFun set;
-    DefaultFun init_val;
+    union
+    {
+        immutable(Variant)* default_literal;
+        DefaultFun make_default;
+    }
     SuggestFun suggest;
     FormatFun elem_format;  // non-null = element-backed; interns the format on first call
     ChangeFun on_change;
@@ -177,7 +181,22 @@ struct Property
     ushort index;           // == element slot in the property block
     ubyte flags;
     // not `set is null` like a legacy read-only property: the owner still writes through it
-    bool read_only;
+    enum read_only_bit = 1;
+    enum function_default_bit = 2;
+    ubyte options;
+
+    bool read_only() const pure nothrow @nogc
+        => (options & read_only_bit) != 0;
+
+    const(Variant)* default_value(return scope out Variant scratch) const nothrow @nogc
+    {
+        if (options & function_default_bit)
+        {
+            make_default(&scratch);
+            return &scratch;
+        }
+        return default_literal;
+    }
 
     static Property create(string name, alias member, string category = null, string flags = null)()
     {
@@ -208,7 +227,13 @@ struct Property
 
             // default value reflects what get() returns on a freshly-constructed
             // object, derived from the getter's return type's init value.
-            prop.init_val = &SynthDefault!(Unqual!(ReturnType!(Getters[0])));
+            alias U = Unqual!(ReturnType!(Getters[0]));
+            static if (is_some_int!U)
+                prop.default_literal = &legacy_integer_default;
+            else static if (is(U == Variant) || is(U == String) || is(U : BaseObject) || !__traits(compiles, { U v = U.init; return to_variant(v); }))
+                prop.default_literal = &null_default;
+            else
+                set_default!(U, U.init, true)(prop);
         }
 
         // synthesise setter
@@ -249,7 +274,8 @@ struct Property
         static if (Fl.length)
             prop.flags = parse_prop_flags(Fl[0].value);
 
-        prop.read_only = FindElemOpt!("read_only", Decl.opts).length != 0;
+        static if (FindElemOpt!("read_only", Decl.opts).length)
+            prop.options |= read_only_bit;
 
         enum type = type_for!T;
         static if (type)
@@ -270,7 +296,13 @@ struct Property
         }
         else
             prop.set = &elem_set!T;
-        prop.init_val = &ElemDefault!Decl;
+        alias Def = FindElemOpt!("default", Decl.opts);
+        static if (Def.length)
+            set_default!(T, Def[0].value)(prop);
+        else static if (is(T : BaseObject) || is(T == String) || !__traits(compiles, { T v = T.init; return to_variant(v); }))
+            prop.default_literal = &null_default;
+        else
+            set_default!(T, T.init, true)(prop);
         prop.elem_format = &ElemFormat!Decl;
 
         static if (is(typeof(suggest_completion!T)))
@@ -574,8 +606,12 @@ nothrow @nogc:
             {
                 if (p.read_only)
                     return;
-                if (p.set && p.init_val)
-                    p.set(p.init_val(), this, *p);
+                if (p.set)
+                {
+                    Variant scratch;
+                    if (auto def = p.default_value(scratch))
+                        p.set(*def, this, *p);
+                }
                 _props_set &= ~(ulong(1) << i);
                 mark_dirty(i);
                 return;
@@ -778,12 +814,10 @@ private:
             e.format = p.elem_format();
             e.access = p.read_only ? Access.read : Access.read_write;
             e.sampling_mode = SamplingMode.config;
-            if (p.init_val)
-            {
-                Variant def = p.init_val();
-                if (!def.isNull)
-                    e.try_set(def);
-            }
+            Variant scratch;
+            const(Variant)* def = p.default_value(scratch);
+            if (def && !def.isNull)
+                e.try_set(*def);
             e.subscribe(&prop_element_changed); // after the default write: defaults are not changes
         }
     }
@@ -1700,17 +1734,44 @@ const(char)[] CheckShim(alias fn, T)(BaseObject item, void* value) nothrow @nogc
     }
 }
 
-Variant ElemDefault(alias Decl)() nothrow @nogc
+alias null_default = Variant.string_literal!"";
+immutable Variant empty_array_default = Variant((Variant[]).init);
+immutable Variant legacy_integer_default = Variant(0);
+
+void set_default(T, alias value, bool type_init = false)(ref Property prop) nothrow @nogc
 {
-    alias Def = FindElemOpt!("default", Decl.opts);
-    static if (Def.length)
-        return to_variant(cast(Decl.T)Def[0].value);
-    else static if (is(Decl.T : BaseObject))
-        return Variant(); // references default to unset
-    else static if (__traits(compiles, { Decl.T v = Decl.T.init; return to_variant(v); }))
-        return to_variant(Decl.T.init);
+    static if (is(T == String) && is(typeof(value) : const(char)[]))
+        prop.default_literal = &Variant.string_literal!value;
+    else static if (is(T == E[], E) && !is(T : const(char)[]) && (cast(T)value).length == 0)
+        prop.default_literal = &empty_array_default;
+    else static if (type_init && !is(T == ObjectRef!C, C) && __traits(compiles, &Variant.embedded_init!T))
+        prop.default_literal = &Variant.embedded_init!T;
+    else static if ((!type_init || !ValidUserType!T) && __traits(compiles, { enum boxed = to_variant(cast(T)value); }))
+    {
+        static immutable Variant literal = to_variant(cast(T)value);
+        prop.default_literal = &literal;
+    }
     else
-        return Variant();
+    {
+        prop.options |= Property.function_default_bit;
+        prop.make_default = &make_default_value!(T, value);
+    }
+}
+
+void make_default_value(T, alias value)(Variant* dest) nothrow @nogc
+{
+    // Field initialization passes the destination straight through to the boxer.
+    struct Storage
+    {
+        Variant boxed;
+
+        pragma(inline, true) this(T initial) nothrow @nogc
+        {
+            boxed = to_variant(initial);
+        }
+    }
+
+    (cast(Storage*)dest).__ctor(cast(T)value);
 }
 
 FormatId ElemFormat(alias Decl)() nothrow @nogc
@@ -1758,26 +1819,6 @@ void ElemOnChange(alias fn)(BaseObject item, ref const SampleUpdate update) noth
     else
         __traits(child, instance, fn)();
 }
-
-template SynthDefault(U)
-{
-    import urt.traits : is_some_int;
-
-    static if (is_some_int!U)
-        alias SynthDefault = synth_integer_default;
-    else static if (is(U == Variant) || !__traits(compiles, { U v = U.init; return to_variant(v); }))
-        alias SynthDefault = synth_null_default;
-    else
-        Variant SynthDefault() nothrow @nogc
-            => to_variant(U.init);
-}
-
-Variant synth_integer_default() nothrow @nogc
-    => Variant(0);
-
-Variant synth_null_default() nothrow @nogc
-    => Variant();
-
 
 template SynthSuggest(Setters...)
 {
@@ -1851,6 +1892,17 @@ unittest
 
     assert(BaseObject.check_name("7") && BaseObject.check_name("a:b") && BaseObject.check_name("") is null && BaseObject.check_name("eth7") is null && BaseObject.check_name("7a") is null);
 
+    Property missing, bytes, words, string_prop;
+    Variant scratch;
+    assert(missing.default_value(scratch) is null);
+    set_default!(ubyte[], null)(bytes);
+    set_default!(ushort[], null)(words);
+    set_default!(const(char)[], null)(string_prop);
+    const(Variant)* empty = bytes.default_value(scratch);
+    assert(empty is bytes.default_literal && empty is words.default_value(scratch));
+    assert(empty.isArray && empty.length == 0);
+    assert(string_prop.default_value(scratch).isNull);
+
     enum TestMode : ubyte { idle, run, fault }
 
     static abstract class ElemTestBase : BaseObject
@@ -1899,7 +1951,7 @@ unittest
         alias Properties = AliasSeq!(Elem!("gain", uint, Default!7, Min!1, Max!10, OnChange!bump),
                                      Elem!("checked", uint, Check!checked_check),
                                      Elem!("mode", TestMode, Default!(TestMode.idle), OnChange!mode_changed),
-                                     Elem!("label", String),
+                                     Elem!("label", String, Default!"initial charger label"),
                                      Elem!("link", bool, ReadOnly),
                                      Elem!("offset", uint),
                                      Elem!("timeout", Duration, Default!(msecs(800))),
@@ -2044,9 +2096,13 @@ unittest
     assert(o.last_previous[] == "idle");
 
     // text properties store through the same path
+    assert(o.prop_read!(ElemTestObject, "label") == "initial charger label");
     Variant label = Variant("charger");
     assert(o.set("label", label));
     assert(o.prop_read!(ElemTestObject, "label") == "charger");
+
+    o.reset("label");
+    assert(o.prop_read!(ElemTestObject, "label") == "initial charger label");
 
     // typed internal writes ride the same path
     o.prop_write!(ElemTestObject, "gain")(9u);

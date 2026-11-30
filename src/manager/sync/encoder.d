@@ -152,14 +152,17 @@ bool value_type_from_wire(const(char)[] s, out ValueType t, out const(char)[] us
 // Reset frames carry no value - the contract is that the receiver knows the
 // init value from the type's properties. This assert proves the contract holds
 // at the moment we omit the value: the local prop value at emit time must
-// equal what init_val() reports. Divergence here would silently desync mirrors.
+// equal the declared default. Divergence here would silently desync mirrors.
 debug void assert_reset_matches_init(BaseObject obj, ref const Property p) nothrow @nogc
 {
-    if (!p.get || !p.init_val)
+    if (!p.get)
         return;
-    Variant cur = p.get(obj, p);
-    Variant iv = p.init_val();
-    assert(cur == iv, "encode_reset: prop value diverges from init_val - receiver assumes init");
+    Variant scratch;
+    if (auto def = p.default_value(scratch))
+    {
+        Variant cur = p.get(obj, p);
+        assert(cur == *def, "encode_reset: prop value diverges from declared default");
+    }
 }
 
 
