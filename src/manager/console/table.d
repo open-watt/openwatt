@@ -973,12 +973,23 @@ unittest
 
         MonoTime later = getTime() + seconds(3600);
         TxStatus status;
-        static immutable uint[3][3] shapes = [[6, 2, 2], [2, 12, 6], [1, 1, 60]];
-        static immutable size_t[3] chunk_sizes = [512, 700, 1600];
+        version (Tiny)
+        {
+            // Scale the trees and pulls together so cuts still fall between devices, components and elements.
+            enum reference_size = 1024;
+            static immutable uint[3][3] shapes = [[8, 1, 2], [1, 6, 4], [1, 1, 30]];
+            static immutable size_t[3] chunk_sizes = [208, 224, 256];
+        }
+        else
+        {
+            enum reference_size = 16_384;
+            static immutable uint[3][3] shapes = [[6, 2, 2], [2, 12, 6], [1, 1, 60]];
+            static immutable size_t[3] chunk_sizes = [512, 700, 1600];
+        }
         foreach (ref shape; shapes)
         {
             TreePrint whole = alloc!TreePrint(session, shape[0], shape[1], shape[2]);
-            char[16384] full_buf = void;
+            char[reference_size] full_buf = void;
             const(char)[] full = full_buf[0 .. whole.produce(full_buf[], later, status)];
             assert(status == TxStatus.end && full.length > 0);
             free(whole);
@@ -988,7 +999,8 @@ unittest
             {
                 TreePrint paged = alloc!TreePrint(session, shape[0], shape[1], shape[2]);
                 Array!char joined;
-                char[1600] chunk = void;
+                char[chunk_sizes[$ - 1]] chunk = void;
+                uint cuts;
                 for (status = TxStatus.more; status != TxStatus.end; )
                 {
                     size_t n = paged.produce(chunk[0 .. chunk_size], later, status);
@@ -998,6 +1010,7 @@ unittest
                     size_t cut = joined.length;
                     if (status == TxStatus.end || at == 0)
                         continue;
+                    ++cuts;
                     // a device that fits whole is never split from the chunk before it
                     bool device_cut = ends_at(full, "device", cut);
                     bool component_cut = device_cut || ends_at(full, "  component", cut);
@@ -1005,7 +1018,11 @@ unittest
                         assert(device_cut);
                     else if ((shape[2] + 2) * 32 < chunk_size)
                         assert(component_cut);
+                    else
+                        assert(ends_at(full, "    element", cut));
                 }
+                version (Tiny)
+                    assert(cuts >= 2);
                 assert(joined[] == full);
                 free(paged);
             }
@@ -1014,7 +1031,7 @@ unittest
             // least a row and stops, and the rows still arrive whole and in order
             TreePrint hurried = alloc!TreePrint(session, shape[0], shape[1], shape[2]);
             Array!char joined;
-            char[1600] chunk = void;
+            char[chunk_sizes[$ - 1]] chunk = void;
             uint pulls;
             for (status = TxStatus.more; status != TxStatus.end; )
             {
