@@ -757,3 +757,9 @@ ifneq ($(FLAGS_CHANGED),)
 flags_changed:
 $(TARGET): flags_changed
 endif
+
+.PHONY: release unittest
+release unittest:
+	@echo "$@ build started"
+	@$(MAKE) --no-print-directory CONFIG=$@ build
+	@echo "$@ build finished"

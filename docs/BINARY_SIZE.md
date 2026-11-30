@@ -40,6 +40,27 @@ bin/host/binstats bin/<outdir>/openwatt [--image bin/<outdir>/fw.bin]
 
 ## Row format
 
+CI tracks bare-metal, ESP-IDF, and shipped host release builds in the
+[automated size ledger](https://github.com/open-watt/openwatt/blob/binary-size-ledger/sizes.md).
+Every master run adds measurements for its revision. PR summaries show deltas
+for embedded targets against the tested merge's base SHA and flag toolchain
+differences. The ledger
+reports the combined BL808 flash image and the measured packed size of BK7231N
+even when it exceeds the flash limit. A measured flash overflow fails the check
+when the exact baseline fit. An already oversized baseline keeps reporting sizes
+and deltas as the image changes.
+
+The target legend lists current flash limits and toolchains. Ledger cells show
+remaining flash against the current limit, with negative values for overflow.
+
+Master and release push runs upload Windows x64, Linux x64, and Linux ARM64
+release binaries. Each run's artifacts are associated with its Git revision.
+Host flash values in the ledger are loaded executable section sizes.
+Run `make -j2 release unittest` to build both host configurations locally. CI
+defaults to two slots and accepts a job count through `MAKEFLAGS`.
+Successful bare-metal builds on those branches also upload their `fw.bin` and
+any generated `fw.uf2`.
+
 Each configuration has its own table, keyed by the exact make invocation. Columns:
 
 | column | meaning |

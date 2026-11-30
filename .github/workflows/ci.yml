@@ -13,6 +13,10 @@ permissions:
 jobs:
   build-and-test:
     runs-on: ${{ startsWith(matrix.arch, 'arm') && 'ubuntu-24.04-arm' || format('{0}-latest', matrix.os == 'linux' && 'ubuntu' || matrix.os) }}  # GitHub-hosted runners
+    outputs:
+      windows-x64: ${{ steps.measure.outputs.windows-x64 }}
+      linux-x64: ${{ steps.measure.outputs.linux-x64 }}
+      pi: ${{ steps.measure.outputs.pi }}
     strategy:
       matrix:
         os: [windows, linux]
@@ -71,22 +75,50 @@ jobs:
           foreign-arch: armhf
           packages: libstdc++6:armhf
 
-      - name: Build release
-        if: ${{ github.ref == 'refs/heads/release' }}
-        run: make ARCH=${{ matrix.arch }} CONFIG=release OS=${{ matrix.os }} COMPILER=${{ matrix.compiler }}
-      - name: Build unittest
-        run: make ARCH=${{ matrix.arch }} CONFIG=unittest OS=${{ matrix.os }} COMPILER=${{ matrix.compiler }}
+      - name: Build host binaries
+        shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
+          HOST_OS: ${{ matrix.os }}
+          COMPILER: ${{ matrix.compiler }}
+          BUILD_RELEASE: ${{ github.ref == 'refs/heads/release' || (github.ref == 'refs/heads/master' && matrix.compiler == 'ldc') }}
+        run: |
+          targets=(unittest)
+          if [ "$BUILD_RELEASE" = true ]; then
+            targets=(release unittest)
+          fi
+          MAKEFLAGS="${MAKEFLAGS:--j2}" make ARCH="$ARCH" OS="$HOST_OS" COMPILER="$COMPILER" "${targets[@]}" \
+            2>&1 | tee "$RUNNER_TEMP/host-build.log"
+
+      - name: Measure host release
+        id: measure
+        if: ${{ github.ref == 'refs/heads/master' && matrix.compiler == 'ldc' }}
+        shell: bash
+        env:
+          TARGET: ${{ matrix.arch == 'arm64' && 'pi' || format('{0}-x64', matrix.os) }}
+          HOST_OS: ${{ matrix.os }}
+        run: |
+          ldc_version="$(ldc2 --version | sed -n '1s/.*(\([^)]*\)):.*/\1/p')"
+          test -n "$ldc_version"
+          export TOOLCHAIN="$ldc_version"
+          if [ "$HOST_OS" = linux ]; then
+            TOOLCHAIN="$TOOLCHAIN/$(cc -dumpfullversion)"
+          fi
+          log="$RUNNER_TEMP/host-build.log"
+          python tools/size_ledger.py measure "$TARGET" false "$log" < "$log"
+
+      - name: Upload release binary
+        if: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/release') && matrix.compiler == 'ldc' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: openwatt_${{ matrix.os }}_${{ matrix.arch }}
+          path: ./bin/${{ matrix.arch }}_${{ matrix.os }}_release/openwatt${{ matrix.os == 'windows' && '.exe' || '' }}
+          if-no-files-found: error
+          overwrite: true
 
       - name: Test
         if: ${{ success() && (matrix.arch == 'x86_64' || matrix.arch == 'x86' || matrix.arch == 'arm64') }}
         run: ./bin/${{ matrix.arch }}_${{ matrix.os }}_unittest/openwatt_test
-
-      - name: Upload release binary
-        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/release' && matrix.compiler == 'ldc' }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: openwatt_${{ matrix.os }}_${{ matrix.arch }}
-          path: ./bin/${{ matrix.arch }}_${{ matrix.os }}_release/openwatt
 
   # Hosts drive the kernel stack, so this is the only job that runs the in-tree IP stack's tests.
   internal-ip-stack:
@@ -120,9 +152,14 @@ jobs:
 
   baremetal:
     runs-on: ubuntu-latest
+    outputs:
+      bl808: ${{ steps.measure.outputs.bl808 }}
+      rp2350: ${{ steps.measure.outputs.rp2350 }}
+      stm32h7: ${{ steps.measure.outputs.stm32h7 }}
+      bk7231n: ${{ steps.measure.outputs.bk7231n }}
     strategy:
       matrix:
-        platform: [bl808, rp2350, stm32h7]
+        platform: [bl808, rp2350, stm32h7, bk7231n]
         include:
           - platform: bl808
             toolchain: riscv64-unknown-elf
@@ -131,6 +168,11 @@ jobs:
           - platform: stm32h7
             toolchain: arm-none-eabi
             make_args: BOARD=devebox-h7xx-m
+            build_name: stm32h7_devebox-h7xx-m
+          - platform: bk7231n
+            toolchain: arm-none-eabi
+            # The vendor SDK needs the same C library headers as the firmware.
+            make_args: BK_SDK_ROOT=.beken-sdk CC='arm-none-eabi-gcc --specs=picolibc.specs'
       fail-fast: false
     steps:
       - uses: actions/checkout@v5
@@ -151,19 +193,141 @@ jobs:
           key: ${{ matrix.toolchain }}
           packages: gcc-${{ matrix.toolchain }} picolibc-${{ matrix.toolchain }}${{ matrix.toolchain == 'arm-none-eabi' && ' libnewlib-arm-none-eabi' || '' }}
 
+      - name: Check out BK7231N SDK
+        if: matrix.platform == 'bk7231n'
+        uses: actions/checkout@v5
+        with:
+          repository: openshwprojects/OpenBK7231N
+          ref: 244bdfe86a1dd4324038814f3ebb8ebb24117dfb
+          path: .beken-sdk/sdk/OpenBK7231N
+          sparse-checkout: platforms/bk7231n/bk7231n_os/beken378
+          persist-credentials: false
+
       - name: Build
-        run: timeout 180 make -j$(nproc) PLATFORM=${{ matrix.platform }} CONFIG=release ${{ matrix.make_args || '' }}
+        id: baremetal-build
+        # A packed Beken image can be measured even when it exceeds flash.
+        continue-on-error: ${{ matrix.platform == 'bk7231n' }}
+        shell: bash
+        run: |
+          timeout 180 make -j$(nproc) PLATFORM=${{ matrix.platform }} CONFIG=release ${{ matrix.make_args || '' }} 2>&1 | tee "$RUNNER_TEMP/firmware-build.log"
+
+      - name: Measure image
+        id: measure
+        shell: bash
+        env:
+          TARGET: ${{ matrix.platform }}
+          BIN_DIR: bin/${{ matrix.build_name || matrix.platform }}_release
+          GCC: ${{ matrix.toolchain }}-gcc
+          BUILD_FAILED: ${{ steps.baremetal-build.outcome == 'failure' }}
+        run: |
+          image=(--image "$BIN_DIR/fw.bin")
+          if [ "$BUILD_FAILED" = true ]; then
+            image=()
+          fi
+          ldc_version="$(ldc2 --version | sed -n '1s/.*(\([^)]*\)):.*/\1/p')"
+          test -n "$ldc_version"
+          export TOOLCHAIN="$ldc_version/$("$GCC" -dumpfullversion)"
+          ldc_bin="$(dirname "$(command -v ldc2)")"
+          rdmd --compiler="$ldc_bin/ldmd2" -defaultlib=phobos2-ldc,druntime-ldc \
+            "-L-L$ldc_bin/../lib" tools/binstats.d "$BIN_DIR/openwatt" "${image[@]}" \
+            | python3 tools/size_ledger.py measure "$TARGET" "$BUILD_FAILED" "$RUNNER_TEMP/firmware-build.log"
+
+      - name: Upload bare-metal firmware
+        if: ${{ github.event_name == 'push' && steps.baremetal-build.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware_${{ matrix.build_name || matrix.platform }}
+          path: |
+            bin/${{ matrix.build_name || matrix.platform }}_release/fw.bin
+            bin/${{ matrix.build_name || matrix.platform }}_release/fw.uf2
+          if-no-files-found: error
+          overwrite: true
+
+  report-binary-sizes:
+    runs-on: ubuntu-latest
+    needs: [baremetal, cross-esp]
+    if: ${{ !cancelled() && github.base_ref == 'master' }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 2
+
+      - name: Compare with the merge base
+        shell: bash
+        env:
+          BAREMETAL_SIZES: ${{ toJSON(needs.baremetal.outputs) }}
+          ESP_SIZES: ${{ toJSON(needs.cross-esp.outputs) }}
+        run: |
+          branch=refs/heads/binary-size-ledger
+          ledger="$RUNNER_TEMP/sizes.md"
+          if git ls-remote --exit-code origin "$branch"; then
+            git fetch --no-tags --depth=1 origin "$branch"
+            git show FETCH_HEAD:sizes.md > "$ledger"
+          else
+            test "$?" = 2
+          fi
+          python3 tools/size_ledger.py report "$ledger" "$(git rev-parse HEAD^1)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  publish-binary-sizes:
+    runs-on: ubuntu-latest
+    needs: [baremetal, build-and-test, cross-esp]
+    if: ${{ !cancelled() && github.ref == 'refs/heads/master' }}
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 2
+
+      - name: Publish measurements
+        env:
+          BAREMETAL_SIZES: ${{ toJSON(needs.baremetal.outputs) }}
+          ESP_SIZES: ${{ toJSON(needs.cross-esp.outputs) }}
+          HOST_SIZES: ${{ toJSON(needs.build-and-test.outputs) }}
+        run: |
+          script="$RUNNER_TEMP/size_ledger.py"
+          cp tools/size_ledger.py "$script"
+          branch=refs/heads/binary-size-ledger
+          base=$(git rev-parse HEAD^1)
+          status=0
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          for attempt in 1 2 3 4 5; do
+            git fetch --no-tags --depth=1 origin "$branch"
+            git switch --detach FETCH_HEAD
+            if [ "$attempt" = 1 ]; then
+              python3 "$script" report sizes.md "$base" >> "$GITHUB_STEP_SUMMARY" || status=$?
+            fi
+            master=$(git ls-remote origin refs/heads/master)
+            update_args=()
+            if [ "${master%%[[:space:]]*}" != "$GITHUB_SHA" ]; then
+              update_args=(--keep-target-specs)
+            fi
+            python3 "$script" update sizes.md "$GITHUB_SHA" "${update_args[@]}"
+            git add sizes.md
+            git diff --cached --quiet && exit "$status"
+            git commit -m "Record binary sizes for $GITHUB_SHA"
+            git push origin "HEAD:$branch" && exit "$status"
+            sleep "$attempt"
+          done
+          exit 1
 
   cross-esp:
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    outputs:
+      smart-v30: ${{ steps.measure.outputs.smart-v30 }}
+      waveshare-s3-coredump: ${{ steps.measure.outputs.waveshare-s3-coredump }}
+      esp32-c5: ${{ steps.measure.outputs.esp32-c5 }}
+      esp32-c6: ${{ steps.measure.outputs.esp32-c6 }}
+      esp32-p4: ${{ steps.measure.outputs.esp32-p4 }}
     strategy:
       matrix:
         target:
           # Where a board ships on the chip, build the board: one job covers the
           # platform and the deployed configuration.
-          - { name: esp32,    arch: xtensa, board: smartevse-v30 }                # LX6
-          - { name: esp32-s3, arch: xtensa, board: waveshare-esp32-s3-rs485-can }  # LX7
+          - { name: esp32,    arch: xtensa, board: smartevse-v30, size_key: smart-v30 }                # LX6
+          - { name: esp32-s3, arch: xtensa, board: waveshare-esp32-s3-rs485-can, size_key: waveshare-s3-coredump, coredump: 1 }  # LX7
           - { name: esp32-c5, arch: riscv  }
           - { name: esp32-c6, arch: riscv  }
           - { name: esp32-p4, arch: riscv  }  # RV32IMAFDCV
@@ -175,10 +339,11 @@ jobs:
       CCACHE_BASEDIR: ${{ github.workspace }}
       CCACHE_COMPILERCHECK: content
       CCACHE_MAXSIZE: 128M
+      COREDUMP: ${{ matrix.target.coredump || '0' }}
       # A board selects its own platform; bare platforms build the devkit reference config.
       MAKE_TARGET: ${{ matrix.target.board && format('BOARD={0}', matrix.target.board) || format('PLATFORM={0}', matrix.target.name) }}
-      BIN_DIR: bin/${{ matrix.target.name }}${{ matrix.target.board && format('_{0}', matrix.target.board) || '' }}_release
-      ARTIFACT: firmware_${{ matrix.target.board || format('{0}_devkit', matrix.target.name) }}
+      BIN_DIR: bin/${{ matrix.target.name }}${{ matrix.target.board && format('_{0}', matrix.target.board) || '' }}_release${{ matrix.target.coredump && '_coredump' || '' }}
+      ARTIFACT: firmware_${{ matrix.target.board || format('{0}_devkit', matrix.target.name) }}${{ matrix.target.coredump && '_coredump' || '' }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -229,6 +394,7 @@ jobs:
           restore-keys: ${{ env.IDF_OBJECT_CACHE }}
 
       - name: Build firmware
+        shell: bash
         env:
           ESP_IDF_LLC: ${{ steps.esp-idf.outputs.llc }}
         run: |
@@ -244,7 +410,18 @@ jobs:
           if [ -n "$ESP_IDF_LLC" ]; then
             args+=("ESPRESSIF_LLC=$ESP_IDF_LLC")
           fi
-          make esp-idf-build $MAKE_TARGET CONFIG=release "${args[@]}"
+          make esp-idf-build $MAKE_TARGET CONFIG=release "${args[@]}" 2>&1 | tee "$RUNNER_TEMP/esp-firmware.log"
+
+      - name: Measure ESP release
+        id: measure
+        env:
+          TARGET: ${{ matrix.target.size_key || matrix.target.name }}
+        run: |
+          ldc_version="$(ldc2 --version | sed -n '1s/.*(\([^)]*\)):.*/\1/p')"
+          test -n "$ldc_version"
+          export TOOLCHAIN="LDC $ldc_version / ESP-IDF ${IDF_REF#v}"
+          log="$RUNNER_TEMP/esp-firmware.log"
+          python3 tools/size_ledger.py measure "$TARGET" false "$log" < "$log"
 
       - name: Report ESP-IDF cache statistics
         if: ${{ !cancelled() && steps.idf-objects.outcome == 'success' }}
