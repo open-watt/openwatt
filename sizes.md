@@ -10,7 +10,7 @@ All builds use `CONFIG=release`. Toolchains are listed as D compiler / GCC.
 
 Historical measurements come from [the ad-hoc size ledger](https://github.com/open-watt/openwatt/blob/master/docs/BINARY_SIZE.md).
 Only measurements with an identifiable master revision are included. Historical toolchains are unverified for CI comparisons.
-The four initial bare-metal measurements for `742d15fe` were built locally from that revision.
+The four bare-metal baselines for `742d15fe` come from [PR #1013's CI run](https://github.com/open-watt/openwatt/actions/runs/46335045952). The tested merge changed only CI tooling and documentation. The RP2350 and STM32H7 limits come from their linker scripts.
 The other target columns hold historical measurements and fill in where matching CI builds are added.
 
 - `bl618` is BL618, `make PLATFORM=bl618 CONFIG=release`
@@ -31,4 +31,4 @@ The other target columns hold historical measurements and fill in where matching
 | 79b58c6d1c22c7c163f4c3e59ed6ab92d625a828 | - | 1601716/46428 | - | - | - | - | - | - | 3878352/153592 | rp2350=4194304 | - |
 | c5c2e70bfc7195c9ae688bd14074aa31b4513f82 | - | 1601780/46440 | - | - | - | 2990848/138523 | 1740112/98312 | - | - | esp32-s3-devkit=4194304; rp2350=4194304; smart-v30=1769472 | - |
 | 096172cebcedd08197cf31e8bd5a19e66040c78c | - | 1535444/46440 | - | - | - | - | - | - | - | rp2350=4194304 | - |
-| 742d15fe1d1a35600632e0cc2b51d871e892b31b | 3468534/187874 | 1462156/48056 | 1481304/52240 | 1096077/73148 | 2167792/54428 | - | 1680192/99608 | 2852768/143391 | - | bk7231n=1083040; bl808=4190208; rp2350=4194304; smart-v30=1769472; stm32h7=2097152; waveshare-s3-coredump=4194304 | bk7231n=1.43.0/15.3.1; bl808=1.43.0/15.3.0; rp2350=1.43.0/15.3.1; stm32h7=1.43.0/15.3.1 |
+| 742d15fe1d1a35600632e0cc2b51d871e892b31b | 3440507/187734 | 1454708/48020 | 1473560/52180 | 1086556/73140 | 2167792/54428 | - | 1680192/99608 | 2852768/143391 | - | bk7231n=1083040; bl808=4190208; rp2350=4194304; smart-v30=1769472; stm32h7=2097152; waveshare-s3-coredump=4194304 | bk7231n=1.43.0/14.2.1; bl808=1.43.0/14.2.0; rp2350=1.43.0/14.2.1; stm32h7=1.43.0/14.2.1 |
