@@ -69,7 +69,7 @@ template function_command_desc(alias fun, string command_name = null)
 private:
     enum FunctionName = transform_command_name(__traits(identifier, fun));
 
-    static const(char)[] function_adapter(Session session, out CommandState state, void* buffer, void* _instance, bool ready)
+    static const(char)[] function_adapter(Session session, ref CommandState state, void* buffer, void* _instance, bool ready)
     {
         auto _args = cast(ArgTuple*)buffer;
         // Argument conversion can leave owned values in the tuple even when a later field fails.
@@ -354,7 +354,7 @@ private:
 
 struct FunctionCommandDesc
 {
-    alias GenericCall = const(char)[] function(Session session, out CommandState state, void* args, void* instance, bool ready) nothrow @nogc;
+    alias GenericCall = const(char)[] function(Session session, ref CommandState state, void* args, void* instance, bool ready) nothrow @nogc;
     alias CustomSuggestFn = Array!String function(bool is_value, const(char)[] name, const(char)[] value) nothrow @nogc;
 
     CommandDesc command;
