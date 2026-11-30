@@ -8,7 +8,7 @@
 - `pi` uses `OS=linux ARCH=arm64 COMPILER=ldc`, loaded ELF sections and static RAM. Toolchain `1.43.0/13.3.0`.
 - `smart-v30` uses `esp-idf-build BOARD=smartevse-v30`. Flash limit `1,769,472` bytes. Toolchain `LDC 1.42.0 / ESP-IDF 6.1`.
 - `esp32-s3-devkit` uses `esp-idf-build PLATFORM=esp32-s3`. Flash limit `4,194,304` bytes. Toolchain `LDC 1.42.0 / ESP-IDF 6.1`.
-- `waveshare-s3-coredump` uses `esp-idf-build BOARD=waveshare-esp32-s3-rs485-can COREDUMP=1`. Flash limit `4,194,304` bytes. Toolchain `LDC 1.42.0 / ESP-IDF 6.1`.
+- `waveshare-s3-din` uses `esp-idf-build BOARD=waveshare-esp32-s3-rs485-can COREDUMP=1`. Flash limit `4,194,304` bytes. Toolchain `LDC 1.42.0 / ESP-IDF 6.1`.
 - `esp32-s31` uses `make esp-idf-build BOARD=esp32-s31-function-coreboard-1`. Flash limit `3,670,016` bytes.
 - `esp32-c5` uses `esp-idf-build PLATFORM=esp32-c5`. Flash limit `3,670,016` bytes. Toolchain `LDC 1.43.0 / ESP-IDF 6.1`.
 - `esp32-c6` uses `esp-idf-build PLATFORM=esp32-c6`. Flash limit `3,670,016` bytes. Toolchain `LDC 1.43.0 / ESP-IDF 6.1`.
@@ -23,7 +23,7 @@
 - `bk7231n` uses `PLATFORM=bk7231n`, deflate-packed flash image. Flash limit `1,083,040` bytes. Toolchain `1.43.0/14.2.1`.
 - `rb760igs` uses `make BOARD=rb760igs`. Flash limit `16,515,072` bytes.
 
-| Master SHA | windows-x64 | linux-x64 | pi | smart-v30 | esp32-s3-devkit | waveshare-s3-coredump | esp32-s31 | esp32-c5 | esp32-c6 | esp32-h2-switch | esp32-p4 | wt99p4c5-s1 | esp32-p4x | rp2350 | stm32h7 | bl618 | bl808 | bk7231n | rb760igs |
+| Master SHA | windows-x64 | linux-x64 | pi | smart-v30 | esp32-s3-devkit | waveshare-s3-din | esp32-s31 | esp32-c5 | esp32-c6 | esp32-h2-switch | esp32-p4 | wt99p4c5-s1 | esp32-p4x | rp2350 | stm32h7 | bl618 | bl808 | bk7231n | rb760igs |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | 20b8f3ddc5ed0802ba5a628874d04a9608b5fc42:76 | - | - | - | - | - | 3190272/150049 (1,004,032) | - | - | - | - | - | - | - | - | - | - | - | - | - |
 | 20b8f3ddc5ed0802ba5a628874d04a9608b5fc42:77 | - | - | - | - | - | 2831712/129561 (1,362,592) | - | - | - | - | - | - | - | - | - | - | - | - | - |
