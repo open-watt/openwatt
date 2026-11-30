@@ -352,20 +352,26 @@ const(char[]) from_variant(T)(ref const Variant v, out T r) nothrow @nogc
 {
     import urt.meta.enuminfo : enum_info, is_bitfield_enum;
 
-    Variant parsed;
-    long flags;
-    if (const(char)[] error = read_enum_value(v, enum_info!T.make_void(), parsed, is_bitfield_enum!T ? &flags : null))
-        return error;
-    static if (is_bitfield_enum!T)
+    auto info = enum_info!T.make_void();
+    static if (is_some_int!(EnumType!T) && !is_bitfield_enum!T)
+        return read_integer_enum(v, info, &r);
+    else
     {
-        if (parsed.isNull)
+        Variant parsed;
+        long flags;
+        if (const(char)[] error = read_enum_value(v, info, parsed, is_bitfield_enum!T ? &flags : null))
+            return error;
+        static if (is_bitfield_enum!T)
         {
-            r = cast(T)flags;
-            return null;
+            if (parsed.isNull)
+            {
+                r = cast(T)flags;
+                return null;
+            }
         }
+        r = cast(T)parsed.as!(EnumType!T);
+        return null;
     }
-    r = cast(T)parsed.as!(EnumType!T);
-    return null;
 }
 
 const(char[]) from_variant(U)(ref const Variant v, out Array!U r) nothrow @nogc
@@ -605,6 +611,21 @@ bool parse_integer_token(const(char)[] s, out long value)
     return taken == s.length;
 }
 
+const(char)[] read_integer_enum(ref const Variant v, const(VoidEnumInfo)* info, void* result)
+{
+    if (!v.isString)
+        return "Invalid value";
+    const(char)[] text = v.asString;
+    if (!text)
+        return "No value";
+
+    size_t index = enum_index_icase(info, text);
+    if (index == info.count)
+        return "Invalid value";
+    info.copy_value_by_sorted_index(index, result);
+    return null;
+}
+
 const(char)[] read_enum_value(ref const Variant v, const(VoidEnumInfo)* info, ref Variant parsed, long* flags)
 {
     if (!v.isString)
@@ -628,14 +649,19 @@ const(char)[] read_enum_value(ref const Variant v, const(VoidEnumInfo)* info, re
 
 Variant enum_value_icase(const(VoidEnumInfo)* info, const(char)[] value)
 {
+    size_t index = enum_index_icase(info, value);
+    return index < info.count ? info.value_for(info.key_by_sorted_index(index)) : Variant();
+}
+
+size_t enum_index_icase(const(VoidEnumInfo)* info, const(char)[] value)
+{
     import urt.string.ascii : ieq;
     foreach (i; 0 .. info.count)
     {
-        const(char)[] key = info.key_by_sorted_index(i);
-        if (ieq(key, value))
-            return info.value_for(key);
+        if (ieq(info.key_by_sorted_index(i), value))
+            return i;
     }
-    return Variant();
+    return info.count;
 }
 
 
@@ -643,12 +669,18 @@ unittest
 {
     import urt.meta.enuminfo : bitfield;
 
-    enum Choice : byte { negative = -1, positive = 1 }
+    enum Choice : byte { negative = -1, up = 1 }
+    enum WideChoice : ulong { high_bit = 0x8000_0000_0000_0001UL }
     @bitfield enum Permissions : ubyte { read = 1, write = 2 }
 
     Choice choice;
     assert(!from_variant(Variant("NEGATIVE"), choice) && choice == Choice.negative);
+    assert(!from_variant(Variant("UP"), choice) && choice == Choice.up);
     assert(from_variant(Variant(1), choice) == "Invalid value");
+    assert(from_variant(Variant(""), choice) == "Invalid value");
+
+    WideChoice wide;
+    assert(!from_variant(Variant("HIGH_BIT"), wide) && wide == WideChoice.high_bit);
 
     Permissions permissions;
     assert(!from_variant(Variant("READ"), permissions) && permissions == Permissions.read);
