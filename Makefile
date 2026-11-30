@@ -11,6 +11,9 @@
 # ESP-IDF firmware, .bin via objcopy).
 # =======================================================================
 
+# A failed recipe leaves no partial target behind; build.stamp relies on it.
+.DELETE_ON_ERROR:
+
 URT_DIR    := third_party/urt
 URT_SRCDIR := $(URT_DIR)/src
 
@@ -246,7 +249,7 @@ ifdef CONF_DIR
     CONF_SOURCES := $(wildcard $(CONF_DIR)/system.conf $(CONF_DIR)/default.conf)
 endif
 
-# RouterOS marker drives container packaging at the end of $(TARGET) build
+# RouterOS marker adds the container tarball as a build artefact
 ifeq ($(PLATFORM),routeros)
     ROUTEROS_BUILD = 1
 endif
@@ -345,7 +348,10 @@ endif
 
 # -- Main target -------------------------------------------------------
 
-FLAGSTAMP = $(OBJDIR)/build.flags
+BUILD_STAMP = $(OBJDIR)/build.stamp
+# Replaces $(1) with "$$tmp" when the content differs; a concurrent build may publish the same content.
+publish_tmp = { cmp -s "$$tmp" "$(1)" || mv -f "$$tmp" "$(1)" || cmp -s "$$tmp" "$(1)"; }; s=$$?; rm -f "$$tmp"; exit $$s
+make_escape = $(subst $(HASH_SIGN),$$(HASH_SIGN),$(subst $$,$$$$,$(1)))
 
 # Host-side image footprint report, run straight from source by rdmd.
 # The project ldc2.conf drops the default libraries, so the LDC path restores them.
@@ -375,11 +381,18 @@ ifeq ($(PLATFORM),bl808)
     endif
     EXTRA_ARTEFACTS := $(TARGETDIR)/fw.bin
 endif
+ifeq ($(ROUTEROS_BUILD),1)
+    EXTRA_ARTEFACTS := $(TARGETDIR)/openwatt.tar
+endif
 
 .PHONY: build
 build: $(TARGET) $(EXTRA_ARTEFACTS)
 
 $(TARGET): $(SOURCES) $(CONF_SOURCES) $(BAREMETAL_OBJS) $(VENDOR_OBJS) $(BAREMETAL_LD) $(BAREMETAL_LD_DEPS) $(BUILD_CONFIG_DIR)/build_id $(BK_BEKEN_LIB) $(if $(RAM_IMAGE),$(RAM_IMAGE_PACKER))
+# Through the environment: native Windows make truncates a recipe line past 8K and collapses its backslashes.
+$(TARGET): export OW_SOURCES := $(SOURCES)
+$(TARGET): export OW_STAMP_FLAGS = $(call make_escape,$(BUILD_FLAGS))
+$(TARGET): export OW_STAMP_SOURCES = $(call make_escape,$(SOURCES))
 
 ifdef D0_PAYLOAD
 # D0 is its own build; its make decides whether anything needs relinking.
@@ -399,7 +412,7 @@ endif
 
 ifeq ($(PLATFORM),rp2350)
 $(TARGETDIR)/fw.uf2: $(TARGET)
-	@if command -v picotool >/dev/null 2>&1; then picotool uf2 convert -t elf $< $@ || { rm -f $@; exit 1; }; else rm -f $@; echo "picotool not found; no UF2 produced"; fi
+	@if command -v picotool >/dev/null 2>&1; then picotool uf2 convert -t elf $< $@; else rm -f $@; echo "picotool not found; no UF2 produced"; fi
 endif
 
 # The part must already sit in its ROM DFU bootloader: BOOT0 at reset, the board's DFU button,
@@ -426,8 +439,7 @@ endif
 
 $(TARGET):
 	mkdir -p $(OBJDIR) $(TARGETDIR)
-	echo $(APP_SOURCES) > $(RSPFILE)
-	echo $(URT_SOURCES) >> $(RSPFILE)
+	@tmp=$$(mktemp "$(RSPFILE).XXXXXX") && echo $$OW_SOURCES > "$$tmp" && $(call publish_tmp,$(RSPFILE))
 	$(COMPILE_CMD)
 ifeq ($(PLATFORM),bl808)
 	riscv64-unknown-elf-objcopy -O binary $(TARGET) $(TARGETDIR)/m0fw.bin
@@ -457,17 +469,19 @@ ifneq ($(filter esp%,$(PLATFORM)),)
 else ifneq ($(PLATFORM),bl808)
 	-@$(BINSTATS) $(TARGET) $(if $(BINSTATS_IMAGE),--image $(TARGETDIR)/$(BINSTATS_IMAGE)) $(BINSTATS_LEDGER)
 endif
-	@printf '%s' '$(BUILD_FLAGS)' > $(FLAGSTAMP)
-ifeq ($(ROUTEROS_BUILD),1)
-	@$(MAKE) --no-print-directory routeros-container
-	@$(MAKE) --no-print-directory routeros-tar
-endif
+	@tmp=$$(mktemp "$(BUILD_STAMP).XXXXXX") && printf 'STAMPED_FLAGS := |%s|\nSTAMPED_SOURCES := %s\n' "$$OW_STAMP_FLAGS" "$$OW_STAMP_SOURCES" > "$$tmp" && $(call publish_tmp,$(BUILD_STAMP))
 
 # =======================================================================
 # Platform packaging: RouterOS container
 # =======================================================================
 
 .PHONY: routeros-container routeros-tar routeros-clean
+
+ROUTEROS_TAR = $(TARGETDIR)/openwatt.tar
+
+$(ROUTEROS_TAR): $(TARGET)
+	@$(MAKE) --no-print-directory routeros-container
+	@$(MAKE) --no-print-directory routeros-tar
 
 CONTAINER_ENGINE := $(shell command -v podman 2>/dev/null || command -v docker 2>/dev/null || echo "")
 
@@ -488,7 +502,7 @@ else
 	@echo "  Image: openwatt:routeros"
 	@echo ""
 	@echo "To export for MikroTik deployment:"
-	@echo "  make routeros-tar"
+	@echo "  make PLATFORM=routeros CONFIG=$(CONFIG) routeros-tar"
 	@echo ""
 endif
 
@@ -497,14 +511,14 @@ ifeq ($(CONTAINER_ENGINE),)
 	@echo "Error: Neither podman nor docker found."
 	@exit 1
 else
-	@echo "Exporting container to $(TARGETDIR)/openwatt.tar..."
-	@$(CONTAINER_ENGINE) save openwatt:routeros -o $(TARGETDIR)/openwatt.tar
+	@echo "Exporting container to $(ROUTEROS_TAR)..."
+	@mkdir -p $(TARGETDIR) && stage=$$(mktemp -d "$(ROUTEROS_TAR).XXXXXX") || exit 1; $(CONTAINER_ENGINE) save openwatt:routeros -o "$$stage/openwatt.tar" && mv -f "$$stage/openwatt.tar" $(ROUTEROS_TAR); s=$$?; rm -rf "$$stage"; exit $$s
 	@echo ""
 	@echo "=== Build complete! ==="
-	@echo "Container: $(TARGETDIR)/openwatt.tar ($$(du -h $(TARGETDIR)/openwatt.tar | cut -f1))"
+	@echo "Container: $(ROUTEROS_TAR) ($$(du -h $(ROUTEROS_TAR) | cut -f1))"
 	@echo ""
 	@echo "Upload to router:"
-	@echo "  scp $(TARGETDIR)/openwatt.tar admin@192.168.88.1:/openwatt.tar"
+	@echo "  scp $(ROUTEROS_TAR) admin@192.168.88.1:/openwatt.tar"
 	@echo ""
 	@echo "Or use deployment script:"
 	@echo "  ./deploy-mikrotik.sh 192.168.88.1 admin"
@@ -762,12 +776,17 @@ ifeq ($(ROUTEROS_BUILD),1)
 endif
 
 BUILD_FLAGS := $(DFLAGS) $(RAM_IMAGE) $(RAM_IMAGE_PACKER)
-FLAGS_CHANGED := $(shell printf '%s' '$(BUILD_FLAGS)' | cmp -s - $(FLAGSTAMP) || echo 1)
 
-ifneq ($(FLAGS_CHANGED),)
-.PHONY: flags_changed
-flags_changed:
-$(TARGET): flags_changed
+# What the last successful build compiled; the bars keep the flags' whitespace exact.
+HASH_SIGN := \#
+-include $(BUILD_STAMP)
+$(BUILD_STAMP): ;
+STAMP_WAS := $(STAMPED_FLAGS)$(strip $(STAMPED_SOURCES))
+STAMP_NOW := |$(BUILD_FLAGS)|$(strip $(SOURCES))
+ifneq ($(STAMP_WAS),$(STAMP_NOW))
+.PHONY: FORCE
+FORCE:
+$(TARGET): FORCE
 endif
 
 .PHONY: release unittest

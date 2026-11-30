@@ -1439,6 +1439,24 @@ this is what remains.
 
 ## Infrastructure
 
+- **The source list rides in the environment**: `$(TARGET)` exports `OW_SOURCES` and its
+  Make-escaped twin `OW_STAMP_SOURCES` (about 20 KB each on a host build) because native Windows
+  make truncates recipe lines past 8K. Every prerequisite's recipe and sub-make inherits both, and
+  Windows caps one variable at 32,767 characters, so a port with a much larger source list will
+  hit the cap. Move the lists into files written at parse time if they grow.
+- **Gaps in `build.stamp`**:
+  - It covers the D flags and D sources only. Baremetal and vendor C objects, their `*_CFLAGS`
+    and `$(CONF_SOURCES)` are outside it, so dropping a vendor C file or changing C flags does
+    not relink or recompile. Stamp them, or give the C objects their own flag stamp.
+  - The compiler is not stamped: pointing `DC=` at another DMD or LDC does not rebuild. Add
+    `$(DC)` or its version line to `BUILD_FLAGS`.
+  - Make killed mid-recipe (SIGKILL, a cancelled CI job) leaves a new target beside an old
+    stamp that may match. Publishing the target itself by rename after the stamp is invalidated
+    would close it.
+  - Windows CI's make is not GnuWin32 3.81, the make most Windows checkouts use, so the 3.81
+    path of `test/build_stamps.d` (which skips the `make -n` checks there) runs only locally.
+  - `test/build_stamps.d` writes its probe sources into `src/manager`; a killed run leaves them
+    behind for the next real build. Its stub compiler also ignores `sources.rsp`.
 - **Delete the ClassInfo layout probe ASAP**: urt's `platforms.mk` probes the compiler's druntime
   and sets `ClassInfoNoVtbl`, which drops `vtbl` from `object.d`'s `TypeInfo_Class` and `Interface`
   to bridge dmd#24027. Once DMD 2.115 and an LDC on its frontend are the minimum, drop `vtbl`
