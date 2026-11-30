@@ -169,10 +169,12 @@ jobs:
           - { name: esp32-p4, arch: riscv  }  # RV32IMAFDCV
       fail-fast: false
     env:
-      # The IDF link is minutes per target, so only builds that ship binaries pay for it.
-      BUILD_FIRMWARE: ${{ github.ref == 'refs/heads/release' || github.event_name == 'workflow_dispatch' }}
       IDF_REF: v6.1
-      IDF_TARGETS: esp32,esp32s3,esp32c5,esp32c6,esp32p4
+      IDF_TARGETS: ${{ matrix.target.arch == 'xtensa' && 'esp32,esp32s3' || 'esp32c5,esp32c6,esp32p4' }}
+      IDF_CCACHE_ENABLE: 1
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_COMPILERCHECK: content
+      CCACHE_MAXSIZE: 128M
       # A board selects its own platform; bare platforms build the devkit reference config.
       MAKE_TARGET: ${{ matrix.target.board && format('BOARD={0}', matrix.target.board) || format('PLATFORM={0}', matrix.target.name) }}
       BIN_DIR: bin/${{ matrix.target.name }}${{ matrix.target.board && format('_{0}', matrix.target.board) || '' }}_release
@@ -189,34 +191,76 @@ jobs:
         with:
           compiler: ${{ matrix.target.arch == 'xtensa' && 'ldc-1.42.0' || 'ldc' }}
 
-      - name: Install RISC-V toolchain
-        if: ${{ matrix.target.arch == 'riscv' }}
-        uses: ./.github/actions/apt-install
-        with:
-          key: riscv64-unknown-elf
-          packages: gcc-riscv64-unknown-elf picolibc-riscv64-unknown-elf
+      - name: Start OpenWatt release compile
+        run: |
+          # The D compiler does not need ESP-IDF to produce the bitcode or object.
+          (
+            status=0
+            timeout 180 make $MAKE_TARGET CONFIG=release || status=$?
+            printf '%s\n' "$status" > "$RUNNER_TEMP/esp-d-build.exit"
+          ) > "$RUNNER_TEMP/esp-d-build.log" 2>&1 < /dev/null &
+          echo "ESP_D_BUILD_PID=$!" >> "$GITHUB_ENV"
 
-      - name: Build
-        run: make $MAKE_TARGET CONFIG=unittest
-
-      # One IDF install serves every target here, so all these jobs share a cache entry.
       - name: Setup ESP-IDF
-        if: ${{ env.BUILD_FIRMWARE == 'true' }}
+        id: esp-idf
         uses: ./.github/actions/setup-esp-idf
         with:
           ref: ${{ env.IDF_REF }}
           targets: ${{ env.IDF_TARGETS }}
-          clang: true
+          llc: ${{ matrix.target.arch == 'xtensa' }}
 
-      # Embedded is release-only; a unittest image overflows flash.
+      - name: Install ccache
+        uses: ./.github/actions/apt-install
+        with:
+          key: ccache
+          packages: ccache
+
+      - name: Configure ESP-IDF object cache
+        run: |
+          echo "CCACHE_DIR=$RUNNER_TEMP/esp-idf-ccache" >> "$GITHUB_ENV"
+          echo "IDF_OBJECT_CACHE=esp-idf-objects-v1-$ImageOS-$ARTIFACT-$IDF_REF-" >> "$GITHUB_ENV"
+
+      - name: Restore ESP-IDF objects
+        id: idf-objects
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ env.IDF_OBJECT_CACHE }}${{ hashFiles('platforms/**/sdkconfig*', 'platforms/**/CMakeLists.txt', 'platforms/esp32-common/*.cmake', 'Makefile', 'features.mk') }}
+          restore-keys: ${{ env.IDF_OBJECT_CACHE }}
+
       - name: Build firmware
-        if: ${{ env.BUILD_FIRMWARE == 'true' }}
-        run: make esp-idf-build $MAKE_TARGET CONFIG=release
+        env:
+          ESP_IDF_LLC: ${{ steps.esp-idf.outputs.llc }}
+        run: |
+          status_file="$RUNNER_TEMP/esp-d-build.exit"
+          while [ ! -s "$status_file" ] && kill -0 "$ESP_D_BUILD_PID" 2>/dev/null; do
+            sleep 1
+          done
+          cat "$RUNNER_TEMP/esp-d-build.log"
+          test -s "$status_file"
+          test "$(cat "$status_file")" = 0
+          ccache --zero-stats
+          args=()
+          if [ -n "$ESP_IDF_LLC" ]; then
+            args+=("ESPRESSIF_LLC=$ESP_IDF_LLC")
+          fi
+          make esp-idf-build $MAKE_TARGET CONFIG=release "${args[@]}"
+
+      - name: Report ESP-IDF cache statistics
+        if: ${{ !cancelled() && steps.idf-objects.outcome == 'success' }}
+        run: ccache --show-stats
+
+      - name: Save ESP-IDF objects
+        if: ${{ !cancelled() && github.event_name != 'pull_request' && steps.idf-objects.outcome == 'success' && steps.idf-objects.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ steps.idf-objects.outputs.cache-primary-key }}
 
       # A _devkit artifact carries the reference-board config; flashing one to a
       # deployed unit strands it. Board artifacts are the flashable ones.
       - name: Upload firmware
-        if: ${{ env.BUILD_FIRMWARE == 'true' }}
+        if: ${{ github.event_name != 'pull_request' }}
         uses: actions/upload-artifact@v4
         with:
           name: ${{ env.ARTIFACT }}
