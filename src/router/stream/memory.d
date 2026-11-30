@@ -39,11 +39,11 @@ enum fifo_overhead = 8;
 
 final class MemoryStream : Stream
 {
-    alias Properties = AliasSeq!(Prop!("tx-mode", tx_mode),
-                                 Prop!("tx-ptr", tx_ptr),
+    alias Properties = AliasSeq!(Elem!("tx-mode", MemoryMode, OnChange!restart),
+                                 Prop!("tx-ptr",  tx_ptr),
                                  Prop!("tx-size", tx_size),
-                                 Prop!("rx-mode", rx_mode),
-                                 Prop!("rx-ptr", rx_ptr),
+                                 Elem!("rx-mode", MemoryMode, OnChange!restart),
+                                 Prop!("rx-ptr",  rx_ptr),
                                  Prop!("rx-size", rx_size));
 nothrow @nogc:
 
@@ -59,15 +59,9 @@ nothrow @nogc:
 
     // Properties
 
-    final MemoryMode tx_mode() const pure => _tx_mode;
+    final MemoryMode tx_mode() const pure => prop_read!(MemoryStream, "tx-mode");
     final void tx_mode(MemoryMode value)
-    {
-        if (value == _tx_mode)
-            return;
-        _tx_mode = value;
-        mark_set!(typeof(this), "tx-mode")();
-        restart();
-    }
+        => prop_write!(MemoryStream, "tx-mode")(value);
 
     final size_t tx_ptr() const pure => cast(size_t)_tx.ptr;
     final void tx_ptr(size_t value)
@@ -90,15 +84,9 @@ nothrow @nogc:
         restart();
     }
 
-    final MemoryMode rx_mode() const pure => _rx_mode;
+    final MemoryMode rx_mode() const pure => prop_read!(MemoryStream, "rx-mode");
     final void rx_mode(MemoryMode value)
-    {
-        if (value == _rx_mode)
-            return;
-        _rx_mode = value;
-        mark_set!(typeof(this), "rx-mode")();
-        restart();
-    }
+        => prop_write!(MemoryStream, "rx-mode")(value);
 
     final size_t rx_ptr() const pure => cast(size_t)_rx.ptr;
     final void rx_ptr(size_t value)
@@ -131,7 +119,7 @@ protected:
     // a full buffer drops what does not fit; a full FIFO waits for its reader
     override ptrdiff_t transmit(const(void)[] data)
     {
-        final switch (_tx_mode)
+        final switch (tx_mode)
         {
             case MemoryMode.none:
                 return data.length;
@@ -151,11 +139,14 @@ protected:
 
     // the writer of a shared FIFO raises nothing, so the RX side is polled
     override Duration rx_poll_interval() const
-        => _rx_mode == MemoryMode.fifo || (_rx_mode == MemoryMode.buffer && _rx_cursor < _rx.length) ? msecs(10) : Duration.zero;
+    {
+        immutable mode = rx_mode;
+        return mode == MemoryMode.fifo || (mode == MemoryMode.buffer && _rx_cursor < _rx.length) ? msecs(10) : Duration.zero;
+    }
 
     override void poll_rx(MonoTime now)
     {
-        if (_rx_mode == MemoryMode.buffer)
+        if (rx_mode == MemoryMode.buffer)
         {
             const(ubyte)[] rest = (cast(const(ubyte)[])_rx)[_rx_cursor .. $];
             _rx_cursor = _rx.length;
@@ -169,22 +160,24 @@ protected:
 
     override bool validate() const pure
     {
-        if (_tx_mode == MemoryMode.none && _rx_mode == MemoryMode.none)
+        immutable tx = tx_mode;
+        immutable rx = rx_mode;
+        if (tx == MemoryMode.none && rx == MemoryMode.none)
             return false;
-        if (_rx_mode == MemoryMode.dynamic)
+        if (rx == MemoryMode.dynamic)
             return false;
-        if (_tx_mode == MemoryMode.buffer || _tx_mode == MemoryMode.fifo)
+        if (tx == MemoryMode.buffer || tx == MemoryMode.fifo)
         {
             if (_tx.ptr is null || _tx.length == 0)
                 return false;
-            if (_tx_mode == MemoryMode.fifo && _tx.length <= fifo_overhead)
+            if (tx == MemoryMode.fifo && _tx.length <= fifo_overhead)
                 return false;
         }
-        if (_rx_mode == MemoryMode.buffer || _rx_mode == MemoryMode.fifo)
+        if (rx == MemoryMode.buffer || rx == MemoryMode.fifo)
         {
             if (_rx.ptr is null || _rx.length == 0)
                 return false;
-            if (_rx_mode == MemoryMode.fifo && _rx.length <= fifo_overhead)
+            if (rx == MemoryMode.fifo && _rx.length <= fifo_overhead)
                 return false;
         }
         return true;
@@ -204,8 +197,6 @@ protected:
     }
 
 private:
-    MemoryMode _tx_mode;
-    MemoryMode _rx_mode;
 
     void[] _tx;
     void[] _rx;

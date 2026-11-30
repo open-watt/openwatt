@@ -37,7 +37,7 @@ final class Automation : ActiveObject
                                  Prop!("at", at),
                                  Prop!("when", when),
                                  Prop!("if", condition),
-                                 Prop!("edge", edge),
+                                 Elem!("edge", Edge, OnChange!reset_condition_state),
                                  Prop!("for", hold),
                                  Prop!("do", script),
                                  Prop!("debounce", debounce),
@@ -129,14 +129,15 @@ final class Automation : ActiveObject
     // edge/for complete the condition leg: edge picks which transitions of if= fire, for requires
     // the qualifying state to hold for the window before firing (once per qualifying episode).
     // Both hot-apply; changing them resets any episode in progress.
-    Edge edge() const { return _edge; }
+    Edge edge() const pure
+        => prop_read!(Automation, "edge");
     void edge(Edge value)
+        => prop_write!(Automation, "edge")(value);
+
+    void reset_condition_state()
     {
-        if (_edge == value)
-            return;
-        _edge = value;
-        mark_set!(typeof(this), "edge")();
-        reset_condition_state();
+        cancel_hold();
+        _last_condition = _condition_expr ? condition_holds() : true;
     }
 
     Duration hold() const { return _hold; }
@@ -260,7 +261,7 @@ protected:
         }
 
         // without a condition there is no truth value to edge-detect or hold
-        if ((_edge != Edge.level || _hold != Duration()) && _condition.length == 0)
+        if ((edge != Edge.level || _hold != Duration()) && _condition.length == 0)
         {
             writeError("automation '", name, "': edge=/for= require if=");
             return false;
@@ -316,13 +317,13 @@ protected:
         _tokens = _burst;
         _tokens_stamp = getTime();
 
-        if (_condition_expr && (_edge != Edge.level || _hold != Duration()))
+        if (_condition_expr && (edge != Edge.level || _hold != Duration()))
         {
             // seed the tracker so an already-true condition doesn't read as an edge on arm
             _last_condition = condition_holds();
             // a level for= qualifies from state, so "open for 5m" spans a restart;
             // rising/falling qualify only from an observed transition
-            if (_hold != Duration() && _edge == Edge.level && _last_condition)
+            if (_hold != Duration() && edge == Edge.level && _last_condition)
             {
                 SignalEvent seed;
                 arm_hold(getTime(), seed);
@@ -390,7 +391,6 @@ private:
     String _condition;           // if= source expression
     Expression* _condition_expr; // parsed from _condition at startup
 
-    Edge _edge;
     Duration _hold;              // for=: the qualifying state must hold this long before firing
     bool _last_condition;        // condition as last observed; seeded at arm
     bool _hold_armed;
@@ -452,7 +452,7 @@ private:
 
     void attempt_run(MonoTime when, ref const SignalEvent ev)
     {
-        if (_edge == Edge.level && _hold == Duration())
+        if (edge == Edge.level && _hold == Duration())
         {
             // plain level gate: shaping peeks first so bursts drop before the condition is
             // evaluated; commit_run stamps the lockout / spends the token only on a real run
@@ -469,11 +469,12 @@ private:
         bool cond = _condition_expr ? condition_holds() : true;
         bool was = _last_condition;
         _last_condition = cond;
-        bool qualifying = _edge == Edge.falling ? !cond : cond;
+        const mode = edge;
+        bool qualifying = mode == Edge.falling ? !cond : cond;
 
         if (_hold == Duration())
         {
-            bool transition = _edge == Edge.rising ? (cond && !was) : (!cond && was);
+            bool transition = mode == Edge.rising ? (cond && !was) : (!cond && was);
             if (!transition || !shaping_available(when))
                 return;
             commit_run(when, ev);
@@ -488,9 +489,9 @@ private:
         }
         if (_hold_armed || _hold_satisfied)
             return;
-        bool begin = _edge == Edge.level ? true
-                   : _edge == Edge.rising ? (cond && !was)
-                                          : (!cond && was);
+        bool begin = mode == Edge.level ? true
+                   : mode == Edge.rising ? (cond && !was)
+                                         : (!cond && was);
         if (begin)
             arm_hold(when, ev);
     }
@@ -561,7 +562,7 @@ private:
         // final authoritative check: catches a silent drop since the last observed trigger
         bool cond = _condition_expr ? condition_holds() : true;
         _last_condition = cond;
-        bool qualifying = _edge == Edge.falling ? !cond : cond;
+        bool qualifying = edge == Edge.falling ? !cond : cond;
         if (qualifying)
         {
             _hold_satisfied = true;   // the episode qualified, even if shaping vetoes the run
@@ -575,12 +576,6 @@ private:
         }
         _hold_value = Variant();
         _hold_source = String();
-    }
-
-    void reset_condition_state()
-    {
-        cancel_hold();
-        _last_condition = _condition_expr ? condition_holds() : true;
     }
 
     bool condition_holds()

@@ -113,13 +113,10 @@ nothrow @nogc:
 
     static if (has_tls)
     bool https_redirect() const pure
-        => _https_redirect;
+        => prop_read!(HTTPServer, "https-redirect");
     static if (has_tls)
     void https_redirect(bool value)
-    {
-        _https_redirect = value;
-        mark_set!(typeof(this), "https-redirect")();
-    }
+        => prop_write!(HTTPServer, "https-redirect")(value);
 
     size_t max_request_body() const pure
         => _max_request_body;
@@ -164,16 +161,15 @@ nothrow @nogc:
     }
 
     static if (has_tls)
-        alias Properties = AliasSeq!(Prop!("port", port),
-                                     Prop!("tls-port", tls_port),
-                                     Prop!("certificates", certificates),
-                                     Prop!("https-redirect", https_redirect),
-                                     Prop!("max-request-body", max_request_body),
-                                     Prop!("allowed-origin", allowed_origin));
+        alias TLSProperties = AliasSeq!(Prop!("tls-port",       tls_port),
+                                        Prop!("certificates",   certificates),
+                                        Elem!("https-redirect", bool));
     else
-        alias Properties = AliasSeq!(Prop!("port", port),
-                                     Prop!("max-request-body", max_request_body),
-                                     Prop!("allowed-origin", allowed_origin));
+        alias TLSProperties = AliasSeq!();
+    alias Properties = AliasSeq!(Prop!("port",             port),
+                                 TLSProperties,
+                                 Prop!("max-request-body", max_request_body),
+                                 Prop!("allowed-origin",   allowed_origin));
 
     void set_default_request_handler(RequestHandler default_request_handler)
     {
@@ -404,7 +400,6 @@ private:
     static if (has_tls)
     {
         ushort _tls_port;
-        bool _https_redirect;
         bool _cert_subscribed;
         TCPServer _tls_server;
         Array!(ObjectRef!Certificate) _certificates;
@@ -459,7 +454,7 @@ private:
         log.info("new HTTP session from ", remote);
         RequestHandler redirect;
         static if (has_tls)
-            redirect = (_https_redirect && _tls_port != 0) ? &http_redirect_handler : null;
+            redirect = (https_redirect && _tls_port != 0) ? &http_redirect_handler : null;
         _sessions.emplaceBack(alloc!Session(this, stream, redirect));
     }
 

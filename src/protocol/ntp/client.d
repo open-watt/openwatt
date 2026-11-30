@@ -17,8 +17,8 @@ nothrow @nogc:
 final class NTPClient : ActiveObject
 {
     alias Properties = AliasSeq!(Prop!("server",   server),
-                                 Prop!("port",     port),
-                                 Prop!("interval", interval),
+                                 Elem!("port",     ushort, Default!123, OnChange!restart),
+                                 Elem!("interval", Duration, Default!(seconds(17 * 60))),
                                  Prop!("offset",   offset));
 nothrow @nogc:
 
@@ -31,8 +31,6 @@ nothrow @nogc:
     this(CID id, ObjectFlags flags = ObjectFlags.none)
     {
         super(collection_type_info!NTPClient, id, flags);
-        _port = 123;
-        _interval = seconds(17 * 60);
     }
 
     // Properties
@@ -49,23 +47,14 @@ nothrow @nogc:
     }
 
     final ushort port() const pure
-        => _port;
+        => prop_read!(NTPClient, "port");
     final void port(ushort value)
-    {
-        if (_port == value)
-            return;
-        _port = value;
-        mark_set!(typeof(this), "port")();
-        restart();
-    }
+        => prop_write!(NTPClient, "port")(value);
 
     final Duration interval() const pure
-        => _interval;
+        => prop_read!(NTPClient, "interval");
     final void interval(Duration value)
-    {
-        _interval = value;
-        mark_set!(typeof(this), "interval")();
-    }
+        => prop_write!(NTPClient, "interval")(value);
 
     final Duration offset() const pure
         => _last_offset;
@@ -84,7 +73,7 @@ protected:
             log.warning("invalid server address '", _server[], "'");
             return CompletionStatus.error;
         }
-        _addr = InetAddress(ip, _port);
+        _addr = InetAddress(ip, port);
 
         Result r = create_socket(AddressFamily.ipv4, SocketType.datagram, Protocol.udp, _socket);
         if (r)
@@ -133,12 +122,12 @@ protected:
                 if (apply_response(buf[0 .. bytes]))
                 {
                     _pending = false;
-                    _next_poll = now + _interval;
+                    _next_poll = now + interval;
                 }
             }
             else if (now - _request_time > response_timeout)
             {
-                log.warning("no response from ", _server[], ':', _port);
+                log.warning("no response from ", _server[], ':', port);
                 _pending = false;
                 _next_poll = now + retry_interval;
             }
@@ -149,8 +138,6 @@ protected:
 
 private:
     String   _server;
-    ushort   _port;
-    Duration _interval;
     Duration _last_offset;
 
     Socket      _socket = Socket.invalid;
@@ -174,7 +161,7 @@ private:
         size_t sent;
         if (!_socket.send(pkt[], MsgFlags.none, &sent))
         {
-            log.warning("send to ", _server[], ':', _port, " failed");
+            log.warning("send to ", _server[], ':', port, " failed");
             _next_poll = now + retry_interval;
             return;
         }

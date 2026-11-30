@@ -37,8 +37,8 @@ alias ModbusSnoopHandler = void delegate(ubyte server_address, ref const ModbusP
 final class ModbusNode : ActiveObject
 {
     alias Properties = AliasSeq!(Prop!("interface", iface),
-                                 Prop!("address", address),
-                                 Prop!("snoop", snoop));
+                                 Prop!("address",   address),
+                                 Elem!("snoop",     bool, OnChange!restart));
 nothrow @nogc:
 
     ~this() {}
@@ -83,15 +83,9 @@ nothrow @nogc:
     }
 
     bool snoop() const pure
-        => _snooping;
+        => prop_read!(ModbusNode, "snoop");
     void snoop(bool value)
-    {
-        if (_snooping == value)
-            return;
-        _snooping = value;
-        mark_set!(typeof(this), "snoop")();
-        restart();
-    }
+        => prop_write!(ModbusNode, "snoop")(value);
 
     // API
 
@@ -109,11 +103,11 @@ nothrow @nogc:
     }
 
     bool isSnooping() const
-        => _snooping;
+        => snoop;
 
     bool sendRequest(ubyte server_address, ref const ModbusPDU request, ModbusResponseHandler response_handler, ModbusErrorHandler error_handler = null, ubyte num_retries = 0, ushort timeout = 500, PCP pcp = PCP.be, bool dei = false) nothrow @nogc
     {
-        if (_snooping)
+        if (snoop)
         {
             log.warning("can't send requests while snooping bus: ", _iface.name[]);
             return false;
@@ -167,7 +161,7 @@ protected:
                 _address = mod.allocate_universal_address(0, true);
         }
 
-        if (_snooping)
+        if (snoop)
             _pending.pushBack(); // temp storage for snooped requests
 
         _iface.subscribe(&incoming_packet, PacketFilter(type: PacketType.modbus));
@@ -205,7 +199,7 @@ protected:
 
     override void update()
     {
-        if (_snooping)
+        if (snoop)
             return;
 
         // backstop timeout; primary timeout/failure handling is via queue callbacks (send_status)
@@ -272,7 +266,6 @@ private:
     }
 
     ObjectRef!BaseInterface _iface;
-    bool _snooping;
     bool _subscribed;
     ubyte _address;
     ubyte _requested_address;
@@ -318,7 +311,7 @@ private:
             ModbusPDU request = ModbusPDU(cast(FunctionCode)pdu[0], pdu[1 .. $]);
             requestHandler(hdr.src_address, hdr.sequence_number, request, p.creation_time);
         }
-        else if (!_snooping)
+        else if (!snoop)
         {
             foreach (i, ref PendingRequest req; _pending)
             {

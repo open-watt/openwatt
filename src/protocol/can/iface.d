@@ -99,18 +99,16 @@ struct CANFrame
 
 final class CANInterface : BaseInterface
 {
-    version(HasGPIO)
-        alias Properties = AliasSeq!(Prop!("stream", stream),
-                                     Prop!("protocol", protocol),
-                                     Prop!("adapter", adapter),
-                                     Prop!("baud-rate", baud_rate),
-                                     Prop!("tx-gpio", tx_gpio),
-                                     Prop!("rx-gpio", rx_gpio));
+    version (HasGPIO)
+        alias Pins = AliasSeq!(Elem!("tx-gpio", ubyte, OnChange!restart),
+                               Elem!("rx-gpio", ubyte, OnChange!restart));
     else
-        alias Properties = AliasSeq!(Prop!("stream", stream),
-                                     Prop!("protocol", protocol),
-                                     Prop!("adapter", adapter),
-                                     Prop!("baud-rate", baud_rate));
+        alias Pins = AliasSeq!();
+    alias Properties = AliasSeq!(Prop!("stream",    stream),
+                                 Prop!("protocol",  protocol),
+                                 Prop!("adapter",   adapter),
+                                 Prop!("baud-rate", baud_rate),
+                                 Pins);
 
 nothrow @nogc:
 
@@ -201,35 +199,17 @@ nothrow @nogc:
         restart();
     }
 
-    version(HasGPIO)
+    version (HasGPIO)
     {
         final ubyte tx_gpio() const pure
-            => _tx_gpio;
+            => prop_read!(CANInterface, "tx-gpio");
         final void tx_gpio(ubyte value)
-        {
-            if (_tx_gpio == value)
-            {
-                mark_assigned!(typeof(this), "tx-gpio")();
-                return;
-            }
-            _tx_gpio = value;
-            mark_set!(typeof(this), "tx-gpio")();
-            restart();
-        }
+            => prop_write!(CANInterface, "tx-gpio")(value);
 
         final ubyte rx_gpio() const pure
-            => _rx_gpio;
+            => prop_read!(CANInterface, "rx-gpio");
         final void rx_gpio(ubyte value)
-        {
-            if (_rx_gpio == value)
-            {
-                mark_assigned!(typeof(this), "rx-gpio")();
-                return;
-            }
-            _rx_gpio = value;
-            mark_set!(typeof(this), "rx-gpio")();
-            restart();
-        }
+            => prop_write!(CANInterface, "rx-gpio")(value);
     }
 
 
@@ -289,8 +269,8 @@ protected:
                 cfg.bitrate = _baud_rate;
                 version(HasGPIO)
                 {
-                    cfg.tx_gpio = _tx_gpio;
-                    cfg.rx_gpio = _rx_gpio;
+                    cfg.tx_gpio = tx_gpio;
+                    cfg.rx_gpio = rx_gpio;
                 }
                 ubyte port = cast(ubyte)_can_port;
                 if (_native_interfaces[port] !is null && _native_interfaces[port] !is this)
@@ -486,12 +466,6 @@ private:
     ubyte[LargestProtocolFrame] _tail;
     ushort _tail_bytes;
     bool _resyncing;
-
-    version(HasGPIO)
-    {
-        ubyte _tx_gpio;
-        ubyte _rx_gpio;
-    }
 
     Can _can;
 

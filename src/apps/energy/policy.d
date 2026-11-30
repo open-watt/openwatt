@@ -65,9 +65,9 @@ nothrow @nogc:
 
 final class Policy : ActiveObject
 {
-    alias Properties = AliasSeq!(Prop!("target", target),
-                                 Prop!("tier", tier),
-                                 Prop!("goal", goal),
+    alias Properties = AliasSeq!(Prop!("target",   target),
+                                 Elem!("tier",     PolicyTier),
+                                 Prop!("goal",     goal),
                                  Prop!("deadline", deadline));
 nothrow @nogc:
 
@@ -112,14 +112,10 @@ nothrow @nogc:
         return null;
     }
 
-    PolicyTier tier() const pure { return _tier; }
+    PolicyTier tier() const pure
+        => prop_read!(Policy, "tier");
     void tier(PolicyTier value)
-    {
-        if (_tier == value)
-            return;
-        _tier = value;
-        mark_set!(typeof(this), "tier")();
-    }
+        => prop_write!(Policy, "tier")(value);
 
     const(char)[] goal() const pure { return _goal_text[]; }
     const(char)[] goal(const(char)[] value)
@@ -180,7 +176,6 @@ private:
     String _published_as;
     String _target_name;
     ObjectRef!Appliance _target_appliance;
-    PolicyTier _tier;
     String _goal_text;
     Goal _goal;
     TimeOfDay _deadline;

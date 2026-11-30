@@ -652,11 +652,11 @@ enum LogLineEnding : ubyte
 
 final class LogSink : ActiveObject
 {
-    alias Properties = AliasSeq!(Prop!("stream", stream),
-                                 Prop!("format", format),
-                                 Prop!("line-ending", line_ending),
-                                 Prop!("max-severity", max_severity),
-                                 Prop!("tag", tag));
+    alias Properties = AliasSeq!(Prop!("stream",       stream),
+                                 Elem!("format",       LogFormat),
+                                 Elem!("line-ending",  LogLineEnding),
+                                 Elem!("max-severity", Severity, Default!(Severity.info), OnChange!update_filter),
+                                 Prop!("tag",          tag));
 nothrow @nogc:
 
     ~this() {}
@@ -683,35 +683,19 @@ nothrow @nogc:
     }
 
     final LogFormat format() const pure
-        => _format;
+        => prop_read!(LogSink, "format");
     final void format(LogFormat value)
-    {
-        if (_format == value)
-            return;
-        _format = value;
-        mark_set!(typeof(this), "format")();
-    }
+        => prop_write!(LogSink, "format")(value);
 
     final LogLineEnding line_ending() const pure
-        => _line_ending;
+        => prop_read!(LogSink, "line-ending");
     final void line_ending(LogLineEnding value)
-    {
-        if (_line_ending == value)
-            return;
-        _line_ending = value;
-        mark_set!(typeof(this), "line-ending")();
-    }
+        => prop_write!(LogSink, "line-ending")(value);
 
     final Severity max_severity() const pure
-        => _max_severity;
+        => prop_read!(LogSink, "max-severity");
     final void max_severity(Severity value)
-    {
-        if (_max_severity == value)
-            return;
-        _max_severity = value;
-        mark_set!(typeof(this), "max-severity")();
-        update_filter();
-    }
+        => prop_write!(LogSink, "max-severity")(value);
 
     final ref const(String) tag() const pure
         => _tag;
@@ -781,44 +765,41 @@ nothrow @nogc:
         }
     }
 
-private:
-    ObjectRef!Stream _stream;
-    LogConsumerHandle _consumer;
-    String _tag;
-    Array!(char, 0) _line;
-    LogFormat _format;
-    LogLineEnding _line_ending;
-    Severity _max_severity = Severity.info;
-    bool _subscribed;
-
-    LogFilter filter() const
-    {
-        LogFilter f;
-        f.max_severity = _max_severity;
-        f.tag_prefix = _tag[];
-        return f;
-    }
-
+package(manager):
     void update_filter()
     {
         if (_consumer.valid)
             get_module!LogModule.set_consumer_filter(_consumer, filter());
     }
 
+private:
+    ObjectRef!Stream _stream;
+    LogConsumerHandle _consumer;
+    String _tag;
+    Array!(char, 0) _line;
+    bool _subscribed;
+
+    LogFilter filter() const
+    {
+        LogFilter f;
+        f.max_severity = max_severity;
+        f.tag_prefix = _tag[];
+        return f;
+    }
+
     void format_message(scope ref const LogMessage msg)
     {
         _line.clear();
-        final switch (_format)
+        final switch (format)
         {
             case LogFormat.text:
                 _line ~= format_log_text(msg);
+                _line ~= line_ending == LogLineEnding.crlf ? "\r\n" : "\n";
                 break;
             case LogFormat.syslog:
                 _line ~= format_syslog(msg);
                 break;
         }
-        if (_format != LogFormat.syslog)
-            _line ~= _line_ending == LogLineEnding.crlf ? "\r\n" : "\n";
     }
 
     void stream_state_change(ActiveObject, StateSignal signal)

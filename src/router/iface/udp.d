@@ -106,11 +106,11 @@ enum ushort udp_carrier_ether = 14;
 
 final class UDPInterface : BaseInterface
 {
-    alias CommonProperties = AliasSeq!(Prop!("interface", iface),
-                                       Prop!("local-host", local_host),
-                                       Prop!("local-port", local_port),
+    alias CommonProperties = AliasSeq!(Prop!("interface",   iface),
+                                       Prop!("local-host",  local_host),
+                                       Elem!("local-port",  ushort, OnChange!restart),
                                        Prop!("remote-host", remote_host),
-                                       Prop!("remote-port", remote_port));
+                                       Elem!("remote-port", ushort, OnChange!restart));
 nothrow @nogc:
 
     ~this() {}
@@ -154,15 +154,9 @@ nothrow @nogc:
     }
 
     final ushort local_port() const pure
-        => _local_port;
+        => prop_read!(UDPInterface, "local-port");
     final void local_port(ushort value)
-    {
-        if (value == _local_port)
-            return;
-        _local_port = value;
-        mark_set!(typeof(this), "local-port")();
-        restart();
-    }
+        => prop_write!(UDPInterface, "local-port")(value);
 
     final ref const(String) remote_host() const pure
         => _remote_host;
@@ -176,28 +170,16 @@ nothrow @nogc:
     }
 
     final ushort remote_port() const pure
-        => _remote_port;
+        => prop_read!(UDPInterface, "remote-port");
     final void remote_port(ushort value)
-    {
-        if (value == _remote_port)
-            return;
-        _remote_port = value;
-        mark_set!(typeof(this), "remote-port")();
-        restart();
-    }
+        => prop_write!(UDPInterface, "remote-port")(value);
 
     static if (has_rdp)
     {
         final bool reliable() const pure
-            => _reliable;
+            => prop_read!(UDPInterface, "reliable");
         final void reliable(bool value)
-        {
-            if (value == _reliable)
-                return;
-            _reliable = value;
-            mark_set!(typeof(this), "reliable")();
-            restart();
-        }
+            => prop_write!(UDPInterface, "reliable")(value);
 
         override ubyte tx_floor() const
             => !_rdp || _remote.family == AddressFamily.unspecified ? 0 : _rdp.tx_floor(_remote);
@@ -211,7 +193,7 @@ nothrow @nogc:
         override MessageState msg_state(int msg_handle) const
             => _rdp ? _rdp.msg_state(msg_handle) : MessageState.complete;
 
-        alias ReliableProperties = AliasSeq!(Prop!("reliable", reliable));
+        alias ReliableProperties = AliasSeq!(Elem!("reliable", bool, OnChange!restart));
     }
     else
         alias ReliableProperties = AliasSeq!();
@@ -228,7 +210,7 @@ nothrow @nogc:
 protected:
 
     override bool validate() const pure
-        => _remote_host.empty == (_remote_port == 0) && (!_remote_host.empty || _local_port != 0);
+        => _remote_host.empty == (remote_port == 0) && (!_remote_host.empty || local_port != 0);
 
     override CompletionStatus startup()
     {
@@ -237,7 +219,7 @@ protected:
         bool multidrop = false;
         if (!_remote_host.empty)
         {
-            if (!resolve(_remote_host[], _remote_port, _remote))
+            if (!resolve(_remote_host[], remote_port, _remote))
             {
                 log.error("failed to resolve remote '", _remote_host, "'");
                 return CompletionStatus.error;
@@ -255,16 +237,16 @@ protected:
         bool have_local = false;
         if (!_local_host.empty)
         {
-            if (!resolve(_local_host[], _local_port, local))
+            if (!resolve(_local_host[], local_port, local))
             {
                 log.error("failed to resolve local '", _local_host, "'");
                 return CompletionStatus.error;
             }
             have_local = true;
         }
-        else if (_local_port != 0 || multidrop)
+        else if (local_port != 0 || multidrop)
         {
-            local = wildcard_local(_remote.family, _local_port);
+            local = wildcard_local(_remote.family, local_port);
             have_local = true;
         }
 
@@ -287,7 +269,7 @@ protected:
         const(InetAddress)* peer = have_remote && !multidrop ? &_remote : null;
         static if (has_rdp)
         {
-            if (_reliable)
+            if (reliable)
             {
                 if (multidrop)
                 {
@@ -451,11 +433,7 @@ private:
     bool _subscribed;
     String _local_host;
     String _remote_host;
-    ushort _local_port;
-    ushort _remote_port;
     bool _broadcast;
-    static if (has_rdp)
-        bool _reliable;
     InetAddress _remote;
     UDPEndpoint* _ep;
     static if (has_rdp)

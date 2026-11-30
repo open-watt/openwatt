@@ -589,6 +589,26 @@ bool append_json(ref Array!char json, ref const Variant v, const(char)[] fallbac
 }
 
 
+package(manager):
+
+// Keep the lookup shared when -O3 can specialize it for each enum table.
+pragma(inline, false)
+const(char)[] read_integer_enum(ref const Variant v, const(VoidEnumInfo)* info, void* result)
+{
+    if (!v.isString)
+        return "Invalid value";
+    const(char)[] text = v.asString;
+    if (!text)
+        return "No value";
+
+    size_t index = enum_index_icase(info, text);
+    if (index == info.count)
+        return "Invalid value";
+    info.copy_value_by_sorted_index(index, result);
+    return null;
+}
+
+
 private:
 
 bool parse_integer_token(const(char)[] s, out long value)
@@ -609,23 +629,6 @@ bool parse_integer_token(const(char)[] s, out long value)
     size_t taken;
     value = base != 10 ? cast(long)s.parse_uint(&taken, base) : s.parse_int(&taken);
     return taken == s.length;
-}
-
-// Keep the lookup shared when -O3 can specialize it for each enum table.
-pragma(inline, false)
-const(char)[] read_integer_enum(ref const Variant v, const(VoidEnumInfo)* info, void* result)
-{
-    if (!v.isString)
-        return "Invalid value";
-    const(char)[] text = v.asString;
-    if (!text)
-        return "No value";
-
-    size_t index = enum_index_icase(info, text);
-    if (index == info.count)
-        return "Invalid value";
-    info.copy_value_by_sorted_index(index, result);
-    return null;
 }
 
 const(char)[] read_enum_value(ref const Variant v, const(VoidEnumInfo)* info, ref Variant parsed, long* flags)

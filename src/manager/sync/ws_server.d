@@ -40,7 +40,7 @@ final class WebSocketSyncServer : ActiveObject
 {
     alias Properties = AliasSeq!(Prop!("http-server", http_server),
                                  Prop!("uri",         uri),
-                                 Prop!("encoder",     encoder));
+                                 Elem!("encoder",     SyncEncoderKind, Default!(SyncEncoderKind.json), OnChange!restart));
 nothrow @nogc:
 
     ~this() {}
@@ -79,15 +79,9 @@ nothrow @nogc:
     }
 
     final SyncEncoderKind encoder() const pure
-        => _encoder;
+        => prop_read!(WebSocketSyncServer, "encoder");
     final void encoder(SyncEncoderKind value)
-    {
-        if (_encoder == value)
-            return;
-        _encoder = value;
-        mark_set!(typeof(this), "encoder")();
-        restart();
-    }
+        => prop_write!(WebSocketSyncServer, "encoder")(value);
 
 protected:
 
@@ -129,7 +123,6 @@ protected:
 private:
     ObjectRef!HTTPServer _http_server;
     String               _uri;
-    SyncEncoderKind      _encoder = SyncEncoderKind.json;
     WebSocketServer      _ws_server;
     Array!SyncPeer       _peers;
     uint                 _next_conn_id;
@@ -144,7 +137,7 @@ private:
             return;
         }
         peer.transport(ws);
-        peer.encoder(_encoder);
+        peer.encoder(encoder);
         peer.subscribe_transport();
         peer.subscribe(&on_peer_state);
         _peers ~= peer;

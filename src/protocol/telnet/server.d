@@ -25,7 +25,7 @@ nothrow @nogc:
 
 final class TelnetServer : ActiveObject
 {
-    alias Properties = AliasSeq!(Prop!("port", port));
+    alias Properties = AliasSeq!(Elem!("port", ushort, OnChange!restart));
 nothrow @nogc:
 
     ~this() {}
@@ -40,18 +40,12 @@ nothrow @nogc:
     }
 
     ushort port() const pure
-        => _port;
+        => prop_read!(TelnetServer, "port");
     final void port(ushort value)
-    {
-        if (_port == value)
-            return;
-        _port = value;
-        mark_set!(typeof(this), "port")();
-        restart();
-    }
+        => prop_write!(TelnetServer, "port")(value);
 
     override bool validate() const
-        => _port != 0;
+        => port != 0;
 
     override CompletionStatus startup()
     {
@@ -59,7 +53,7 @@ nothrow @nogc:
         _server = Collection!TCPServer().create(server_name, ObjectFlags.dynamic);
         if (!_server)
             return CompletionStatus.error;
-        _server.port = _port;
+        _server.port = port;
         _server.set_connection_callback(&accept_connection, null);
         return CompletionStatus.complete;
     }
@@ -84,7 +78,6 @@ nothrow @nogc:
     }
 
 private:
-    ushort _port;
     TCPServer _server;
     Array!Session _sessions;
 

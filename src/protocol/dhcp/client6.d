@@ -40,10 +40,10 @@ nothrow @nogc:
 // it by name. The default route still comes from RA; DHCPv6 carries none.
 class DHCP6Client : ActiveObject
 {
-    alias Properties = AliasSeq!(Prop!("interface", iface),
-                                 Prop!("request-address", request_address),
-                                 Prop!("request-prefix", request_prefix),
-                                 Prop!("pool-name", pool_name));
+    alias Properties = AliasSeq!(Prop!("interface",       iface),
+                                 Elem!("request-address", bool, Default!true, OnChange!restart),
+                                 Elem!("request-prefix",  bool, OnChange!restart),
+                                 Prop!("pool-name",       pool_name));
 nothrow @nogc:
 
     ~this() {}
@@ -82,26 +82,14 @@ nothrow @nogc:
     }
 
     final bool request_address() const pure
-        => _request_address;
+        => prop_read!(DHCP6Client, "request-address");
     final void request_address(bool value)
-    {
-        if (_request_address == value)
-            return;
-        _request_address = value;
-        mark_set!(typeof(this), "request-address")();
-        restart();
-    }
+        => prop_write!(DHCP6Client, "request-address")(value);
 
     final bool request_prefix() const pure
-        => _request_prefix;
+        => prop_read!(DHCP6Client, "request-prefix");
     final void request_prefix(bool value)
-    {
-        if (_request_prefix == value)
-            return;
-        _request_prefix = value;
-        mark_set!(typeof(this), "request-prefix")();
-        restart();
-    }
+        => prop_write!(DHCP6Client, "request-prefix")(value);
 
     final ref const(String) pool_name() const pure
         => _pool_name;
@@ -115,7 +103,7 @@ nothrow @nogc:
 protected:
 
     override bool validate() const pure
-        => _iface !is null && (_request_address || _request_prefix);
+        => _iface !is null && (request_address || request_prefix);
 
     override CompletionStatus startup()
     {
@@ -184,8 +172,6 @@ private:
     enum long min_renew_interval_ms = 10_000;
 
     ObjectRef!BaseInterface _iface;
-    bool _request_address = true;
-    bool _request_prefix;
     bool _subscribed;
     bool _retransmit_armed;
     bool _lease_timer_armed;
@@ -369,7 +355,7 @@ private:
         b.add_oro(cast(ushort)Dhcp6Option.dns_servers);
 
         bool offered = _phase == Phase.requesting;
-        if (_request_address)
+        if (request_address)
         {
             size_t body_ = b.begin_ia(Dhcp6Option.ia_na, iaid, 0, 0);
             if (offered)
@@ -384,7 +370,7 @@ private:
             }
             b.end_option(body_);
         }
-        if (_request_prefix)
+        if (request_prefix)
         {
             size_t body_ = b.begin_ia(Dhcp6Option.ia_pd, iaid, 0, 0);
             if (offered)
@@ -464,9 +450,9 @@ private:
                     return;
                 _na_hints.clear();
                 _pd_hints.clear();
-                if (_request_address)
+                if (request_address)
                     Lease6.live_identities(p, Dhcp6Option.ia_na, _na_hints);
-                if (_request_prefix)
+                if (request_prefix)
                     Lease6.live_identities(p, Dhcp6Option.ia_pd, _pd_hints);
                 if (_na_hints.length == 0 && _pd_hints.length == 0)
                     return;
@@ -482,7 +468,7 @@ private:
                     return;
                 bool renewal = _phase != Phase.requesting;
                 bool complete;
-                if (!_lease.commit(p, _request_address, _request_prefix, renewal, now, complete))
+                if (!_lease.commit(p, request_address, request_prefix, renewal, now, complete))
                 {
                     abandon("server declined our bindings");
                     return;

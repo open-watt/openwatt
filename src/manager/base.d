@@ -7,12 +7,12 @@ import urt.map;
 import urt.mem.alloc : alloc, free;
 import urt.mem.temp;
 import urt.meta;
-import urt.meta.enuminfo : bitfield;
+import urt.meta.enuminfo : bitfield, is_bitfield_enum, VoidEnumInfo;
 import urt.result;
 import urt.string;
 import urt.string.format : FormatArg;
 import urt.time;
-import urt.traits : is_some_int, Parameters, ReturnType, Unqual;
+import urt.traits : is_some_float, is_some_int, Parameters, ReturnType, Unqual;
 import urt.util : min;
 import urt.variant;
 
@@ -294,6 +294,8 @@ struct Property
                           "reference properties take no Default/Min/Max/Check");
             prop.set = &elem_ref_set;
         }
+        else static if (is(T Native == enum) && is_some_int!Native && !is_bitfield_enum!T && FindElemOpt!("check", Decl.opts).length == 0)
+            prop.set = &elem_integer_enum_set;
         else
             prop.set = &elem_set!T;
         alias Def = FindElemOpt!("default", Decl.opts);
@@ -303,7 +305,10 @@ struct Property
             prop.default_literal = &null_default;
         else
             set_default!(T, T.init, true)(prop);
-        prop.elem_format = &ElemFormat!Decl;
+        static if (FindElemOpt!("min", Decl.opts).length || FindElemOpt!("max", Decl.opts).length)
+            prop.elem_format = &ElemFormat!Decl;
+        else
+            prop.elem_format = &plain_elem_format!T;
 
         static if (is(typeof(suggest_completion!T)))
             prop.suggest = &suggest_completion!T;
@@ -1720,6 +1725,9 @@ StringResult elem_set(T)(ref const Variant value, BaseObject item, ref const Pro
     return elem_apply(item, p, arg.move);
 }
 
+StringResult elem_integer_enum_set(ref const Variant value, BaseObject item, ref const Property p) nothrow @nogc
+    => StringResult(item._prop_elements[p.index].try_set_integer_enum(value));
+
 StringResult elem_ref_set(ref const Variant value, BaseObject item, ref const Property p) nothrow @nogc
     => StringResult(item._prop_elements[p.index].try_set(value));
 
@@ -1775,6 +1783,42 @@ void make_default_value(T, alias value)(Variant* dest) nothrow @nogc
     (cast(Storage*)dest).__ctor(cast(T)value);
 }
 
+FormatId plain_elem_format(T)() nothrow @nogc
+{
+    import manager.series : value_type_of;
+
+    __gshared FormatId cached = FormatId.invalid;
+    static if (is(T Native == enum))
+    {
+        import urt.meta.enuminfo : enum_info;
+        return cache_scalar_format(cached, value_type_of!Native, enum_info!T.make_void());
+    }
+    else static if (is(T == bool) || is_some_int!T || is_some_float!T)
+        return cache_scalar_format(cached, value_type_of!T, null);
+    else
+    {
+        if (!cached.valid)
+            cached = register_format(element_data_format!T());
+        return cached;
+    }
+}
+
+FormatId cache_scalar_format(ref FormatId cached, ValueType type, const(VoidEnumInfo)* info) nothrow @nogc
+{
+    if (!cached.valid)
+        cached = register_format(DataFormat(type, SeriesKind.held, info));
+    return cached;
+}
+
+DataFormat element_data_format(T)()
+{
+    import manager.series : data_format_of;
+    static if (is(T : BaseObject))
+        return DataFormat(ValueType.u64, SeriesKind.held, collection_type_info!T());
+    else
+        return data_format_of!T();
+}
+
 FormatId ElemFormat(alias Decl)() nothrow @nogc
 {
     __gshared FormatId cached = FormatId.invalid;
@@ -1782,12 +1826,9 @@ FormatId ElemFormat(alias Decl)() nothrow @nogc
         return cached;
 
     import manager.sample : register_constraint;
-    import manager.series : Constraint, data_format_of, Scalar;
+    import manager.series : Constraint, Scalar;
 
-    static if (is(Decl.T : BaseObject))
-        DataFormat format = DataFormat(ValueType.u64, SeriesKind.held, collection_type_info!(Decl.T)());
-    else
-        DataFormat format = data_format_of!(Decl.T)();
+    DataFormat format = element_data_format!(Decl.T)();
 
     alias Mn = FindElemOpt!("min", Decl.opts);
     alias Mx = FindElemOpt!("max", Decl.opts);
@@ -2129,10 +2170,15 @@ unittest
     assert(o.prop_read!(ElemTestObject, "ratio") == 0.5f);
 
     // enums arrive as strings from the console; change handlers see the previous value
-    Variant mode = Variant("run");
+    Variant mode = Variant("RUN");
     assert(o.set("mode", mode));
     assert(o.prop_read!(ElemTestObject, "mode") == TestMode.run);
     assert(o.last_previous[] == "idle");
+    Variant bad_mode = Variant(0);
+    assert(o.set("mode", bad_mode).message == "Invalid value");
+    assert(o.prop_read!(ElemTestObject, "mode") == TestMode.run);
+    o.reset("mode");
+    assert(o.prop_read!(ElemTestObject, "mode") == TestMode.idle);
 
     // text properties store through the same path
     assert(o.prop_read!(ElemTestObject, "label") == "initial charger label");
@@ -2270,6 +2316,7 @@ unittest
     gain_element.unsubscribe(&observer.receive);
     // The first observer sees both a later property's owner and the owner of a
     // write it triggers. The explicit nested scope must not flush early.
+    o.prop_write!(ElemTestObject, "mode")(TestMode.run);
     o.last_previous = String();
     o.cascade = true;
     enum offset_element = prop_index!(ElemTestObject, "offset");

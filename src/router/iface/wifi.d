@@ -585,7 +585,7 @@ private:
 
 abstract class WLANInterface : WLANBaseInterface
 {
-    alias Properties = AliasSeq!(Prop!("bssid-filter",   bssid_filter,   "configuration"),
+    alias Properties = AliasSeq!(Elem!("bssid-filter",   MACAddress,     Category!"configuration"),
                                  Prop!("bssid",          bssid,          "configuration"),
                                  Prop!("rssi",           rssi,           "configuration"),
                                  Prop!("signal-quality", signal_quality, "configuration"));
@@ -601,12 +601,9 @@ nothrow @nogc:
     // Properties
 
     final MACAddress bssid_filter() const pure
-        => _bssid_filter;
+        => prop_read!(WLANInterface, "bssid-filter");
     final void bssid_filter(MACAddress value)
-    {
-        _bssid_filter = value;
-        mark_set!(typeof(this), "bssid-filter")();
-    }
+        => prop_write!(WLANInterface, "bssid-filter")(value);
 
     MACAddress bssid() const
         => MACAddress();
@@ -616,19 +613,16 @@ nothrow @nogc:
 
     ubyte signal_quality() const
         => 0; // 0..100
-
-private:
-    MACAddress _bssid_filter;
 }
 
 
 abstract class APInterface : WLANBaseInterface
 {
-    alias Properties = AliasSeq!(Prop!("auth",             auth,             "configuration"),
-                                 Prop!("client-isolation", client_isolation, "configuration"),
+    alias Properties = AliasSeq!(Elem!("auth",             WifiAuth,         Category!"configuration"),
+                                 Elem!("client-isolation", bool,             Category!"configuration"),
                                  Prop!("max-clients",      max_clients,      "configuration"),
-                                 Prop!("hidden",           hidden,           "configuration"),
-                                 Prop!("installation",     installation,     "configuration"));
+                                 Elem!("hidden",           bool,             Category!"configuration"),
+                                 Elem!("installation",     WifiInstallation, Category!"configuration"));
 nothrow @nogc:
 
     ~this() {}
@@ -641,20 +635,14 @@ nothrow @nogc:
     // Properties
 
     final WifiAuth auth() const pure
-        => _auth;
+        => prop_read!(APInterface, "auth");
     final void auth(WifiAuth value)
-    {
-        _auth = value;
-        mark_set!(typeof(this), "auth")();
-    }
+        => prop_write!(APInterface, "auth")(value);
 
     final bool client_isolation() const pure
-        => _client_isolation;
+        => prop_read!(APInterface, "client-isolation");
     final void client_isolation(bool value)
-    {
-        _client_isolation = value;
-        mark_set!(typeof(this), "client-isolation")();
-    }
+        => prop_write!(APInterface, "client-isolation")(value);
 
     final ubyte max_clients() const pure
         => _max_clients;
@@ -666,30 +654,20 @@ nothrow @nogc:
     }
 
     final bool hidden() const pure
-        => _hidden;
+        => prop_read!(APInterface, "hidden");
     final void hidden(bool value)
-    {
-        _hidden = value;
-        mark_set!(typeof(this), "hidden")();
-    }
+        => prop_write!(APInterface, "hidden")(value);
 
     final WifiInstallation installation() const pure
-        => _installation;
+        => prop_read!(APInterface, "installation");
     final void installation(WifiInstallation value)
-    {
-        _installation = value;
-        mark_set!(typeof(this), "installation")();
-    }
+        => prop_write!(APInterface, "installation")(value);
 
 protected:
     void on_max_clients_changed(ubyte value) {}
 
 private:
-    WifiAuth _auth;
     ubyte _max_clients;
-    bool _client_isolation;
-    bool _hidden;
-    WifiInstallation _installation;
 }
 
 

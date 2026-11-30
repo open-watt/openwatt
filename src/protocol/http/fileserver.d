@@ -42,11 +42,11 @@ enum FileServerAccess : ubyte
 // (davfs2, rclone, Explorer, Finder) can mount.
 final class FileServer : ActiveObject
 {
-    alias Properties = AliasSeq!(Prop!("http-server", http_server),
-                                 Prop!("uri", uri),
-                                 Prop!("root", root),
-                                 Prop!("access", access),
-                                 Prop!("auth-required", auth_required),
+    alias Properties = AliasSeq!(Prop!("http-server",    http_server),
+                                 Prop!("uri",            uri),
+                                 Prop!("root",           root),
+                                 Elem!("access",         FileServerAccess, OnChange!restart),
+                                 Elem!("auth-required",  bool),
                                  Prop!("allowed-origin", allowed_origin));
 nothrow @nogc:
 
@@ -116,25 +116,16 @@ nothrow @nogc:
     }
 
     FileServerAccess access() const pure
-        => _access;
+        => prop_read!(FileServer, "access");
     void access(FileServerAccess value)
-    {
-        if (_access == value)
-            return;
-        _access = value;
-        mark_set!(typeof(this), "access")();
-        restart();
-    }
+        => prop_write!(FileServer, "access")(value);
 
     // Requests must carry Basic credentials naming a Secret that is allowed
     // the "http" service. Pair with TLS: Basic credentials are plaintext.
     bool auth_required() const pure
-        => _auth_required;
+        => prop_read!(FileServer, "auth-required");
     void auth_required(bool value)
-    {
-        _auth_required = value;
-        mark_set!(typeof(this), "auth-required")();
-    }
+        => prop_write!(FileServer, "auth-required")(value);
 
 protected:
 
@@ -151,22 +142,22 @@ protected:
 
         version (WebDAV) {} else
         {
-            if (_access == FileServerAccess.webdav)
+            if (access == FileServerAccess.webdav)
                 writeWarning("fileserver: webdav is not in this build; serving read-write");
         }
 
         HTTPMethodSet methods = HTTPMethodSet.GET | HTTPMethodSet.HEAD | HTTPMethodSet.OPTIONS;
-        if (_access >= FileServerAccess.write)
+        if (access >= FileServerAccess.write)
             methods |= HTTPMethodSet.DELETE;
         version (WebDAV)
         {
-            if (_access == FileServerAccess.webdav)
+            if (access == FileServerAccess.webdav)
                 methods |= HTTPMethodSet.PROPFIND | HTTPMethodSet.MKCOL | HTTPMethodSet.COPY |
                            HTTPMethodSet.MOVE | HTTPMethodSet.LOCK | HTTPMethodSet.UNLOCK;
         }
 
         bool ok = server.add_uri_handler(methods, _uri[], &handle_request);
-        if (ok && _access >= FileServerAccess.write)
+        if (ok && access >= FileServerAccess.write)
         {
             // PUT is registered apart from the rest: it streams its body
             ok = server.add_uri_handler(HTTPMethod.PUT, _uri[], &begin_upload);
@@ -374,8 +365,6 @@ private:
     String _root;
     String _allowed_origin;
     bool _registered;
-    bool _auth_required;
-    FileServerAccess _access;
     version (WebDAV)
         uint _lock_seq;
     Array!(Upload*) _uploads;
@@ -400,7 +389,7 @@ private:
 
     bool authorised(ref const HTTPMessage request)
     {
-        if (!_auth_required)
+        if (!auth_required)
             return true;
         if (!request.username)
             return false;
@@ -452,7 +441,7 @@ private:
         {
             version (WebDAV)
             {
-                if (_access == FileServerAccess.webdav)
+                if (access == FileServerAccess.webdav)
                 {
                     Directory probe;
                     if (probe.open(fs_path[]))
@@ -519,11 +508,11 @@ private:
         HTTPMessage response = create_response(request.http_version, 204, String(), null);
 
         String allow = StringLit!"GET, HEAD, OPTIONS";
-        if (_access >= FileServerAccess.write)
+        if (access >= FileServerAccess.write)
             allow = StringLit!"GET, HEAD, PUT, DELETE, OPTIONS";
         version (WebDAV)
         {
-            if (_access == FileServerAccess.webdav)
+            if (access == FileServerAccess.webdav)
             {
                 allow = StringLit!"GET, HEAD, PUT, DELETE, OPTIONS, PROPFIND, MKCOL, COPY, MOVE, LOCK, UNLOCK";
                 response.headers ~= HTTPParam(StringLit!"DAV", StringLit!"1, 2");

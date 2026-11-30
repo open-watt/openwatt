@@ -33,11 +33,11 @@ alias SNMPClientErrorHandler = void delegate(SNMPClientErrorType err, ref PDU re
 
 final class SNMPClient : ActiveObject
 {
-    alias Properties = AliasSeq!(Prop!("remote", remote),
+    alias Properties = AliasSeq!(Prop!("remote",    remote),
                                  Prop!("community", community),
-                                 Prop!("version", version_),
-                                 Prop!("timeout", timeout),
-                                 Prop!("retries", retries));
+                                 Elem!("version",   SNMPVersion, Default!(SNMPVersion.v2c)),
+                                 Elem!("timeout",   Duration, Default!(1.seconds)),
+                                 Prop!("retries",   retries));
 nothrow @nogc:
 
     ~this() {}
@@ -50,7 +50,6 @@ nothrow @nogc:
     {
         super(collection_type_info!SNMPClient, id, flags);
         _community = StringLit!"public";
-        _timeout = 1.seconds;
     }
 
     InetAddress remote() const pure
@@ -85,20 +84,14 @@ nothrow @nogc:
     }
 
     SNMPVersion version_() const pure
-        => _version;
+        => prop_read!(SNMPClient, "version");
     void version_(SNMPVersion value)
-    {
-        _version = value;
-        mark_set!(typeof(this), "version")();
-    }
+        => prop_write!(SNMPClient, "version")(value);
 
     Duration timeout() const pure
-        => _timeout;
+        => prop_read!(SNMPClient, "timeout");
     void timeout(Duration value)
-    {
-        _timeout = value;
-        mark_set!(typeof(this), "timeout")();
-    }
+        => prop_write!(SNMPClient, "timeout")(value);
 
     int retries() const pure
         => _retries;
@@ -219,7 +212,7 @@ protected:
         for (size_t i = 0; i < _pending.length;)
         {
             ref PendingRequest req = _pending[i];
-            if (now - req.send_time < _timeout)
+            if (now - req.send_time < timeout)
             {
                 ++i;
                 continue;
@@ -249,8 +242,6 @@ protected:
 private:
     InetAddress _remote;
     String _community;
-    SNMPVersion _version = SNMPVersion.v2c;
-    Duration _timeout;
     int _retries = 3;
 
     Socket _socket;
@@ -286,7 +277,7 @@ private:
     {
         ubyte[1500] buffer = void;
         size_t length;
-        if (!encode_message(_version, _community[], pdu, buffer[], length))
+        if (!encode_message(version_, _community[], pdu, buffer[], length))
             return false;
         size_t sent;
         Result r = _socket.sendto(buffer[0 .. length], MsgFlags.none, &_remote, &sent);

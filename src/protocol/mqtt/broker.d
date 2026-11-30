@@ -38,12 +38,12 @@ nothrow @nogc:
 
 final class MQTTBroker : ActiveObject
 {
-    alias Properties = AliasSeq!(Prop!("port", port),
-                                 Prop!("tls-port", tls_port),
-                                 Prop!("certificates", certificates),
-                                 Prop!("allow-anonymous", allow_anonymous),
-                                 Prop!("client-timeout", client_timeout),
-                                 Prop!("discover", discover));
+    alias Properties = AliasSeq!(Elem!("port",            ushort, OnChange!apply_port),
+                                 Elem!("tls-port",        ushort, OnChange!apply_tls_port),
+                                 Prop!("certificates",    certificates),
+                                 Elem!("allow-anonymous", bool),
+                                 Elem!("client-timeout",  Duration),
+                                 Prop!("discover",        discover));
 nothrow @nogc:
 
     ~this() {}
@@ -58,27 +58,25 @@ nothrow @nogc:
     }
 
     ushort port() const pure
-        => _port;
+        => prop_read!(MQTTBroker, "port");
     void port(ushort value)
+        => prop_write!(MQTTBroker, "port")(value);
+
+    void apply_port()
     {
-        if (_port == value)
-            return;
-        _port = value;
-        mark_set!(typeof(this), "port")();
         if (_server)
-            _server.port = _port;
+            _server.port = port;
     }
 
     ushort tls_port() const pure
-        => _tls_port;
+        => prop_read!(MQTTBroker, "tls-port");
     void tls_port(ushort value)
+        => prop_write!(MQTTBroker, "tls-port")(value);
+
+    void apply_tls_port()
     {
-        if (_tls_port == value)
-            return;
-        _tls_port = value;
-        mark_set!(typeof(this), "tls-port")();
         if (_tls_server)
-            _tls_server.port = _tls_port;
+            _tls_server.port = tls_port;
     }
 
     const(char)[][] certificates() const
@@ -109,20 +107,15 @@ nothrow @nogc:
         restart();
     }
 
-    bool allow_anonymous() const pure => _allow_anonymous;
+    bool allow_anonymous() const pure
+        => prop_read!(MQTTBroker, "allow-anonymous");
     void allow_anonymous(bool value)
-    {
-        _allow_anonymous = value;
-        mark_set!(typeof(this), "allow-anonymous")();
-    }
+        => prop_write!(MQTTBroker, "allow-anonymous")(value);
 
     Duration client_timeout() const pure
-        => _client_timeout;
+        => prop_read!(MQTTBroker, "client-timeout");
     void client_timeout(Duration value)
-    {
-        _client_timeout = value;
-        mark_set!(typeof(this), "client-timeout")();
-    }
+        => prop_write!(MQTTBroker, "client-timeout")(value);
 
     const(char)[][] discover() const
         => discovery_prefixes();
@@ -436,7 +429,7 @@ nothrow @nogc:
         sub.subscription_id = subscription_id;
         _trie.register(filter, sub);
 
-        // retain_handling: 0=always, 1=only-if-new-subscription, 2=never (MQTT v5 §3.8.3.1).
+        // retain_handling: 0=always, 1=only-if-new-subscription, 2=never (MQTT v5 Â§3.8.3.1).
         bool send_retained = (retain_handling == 0) || (retain_handling == 1 && was_new);
         if (send_retained && s.connection !is null)
             (cast(Connection*)s.connection).replay_retained(filter_str, granted);
@@ -463,16 +456,16 @@ nothrow @nogc:
 protected:
 
     override bool validate() const pure
-        => _port != 0 || _tls_port != 0;
+        => port != 0 || tls_port != 0;
 
     override CompletionStatus startup()
     {
-        if (_port != 0 && !_server)
+        if (port != 0 && !_server)
         {
             if (!try_start_tcp())
                 return CompletionStatus.error;
         }
-        if (_tls_port != 0 && !_tls_server)
+        if (tls_port != 0 && !_tls_server)
             try_start_tls();
 
         if (!_cert_subscribed && _certificates.length > 0)
@@ -484,8 +477,8 @@ protected:
         }
 
         // Running = at least one configured listener is actually accepting.
-        bool tcp_up = (_port != 0) && _server && _server.running;
-        bool tls_up = (_tls_port != 0) && _tls_server && _tls_server.running;
+        bool tcp_up = (port != 0) && _server && _server.running;
+        bool tls_up = (tls_port != 0) && _tls_server && _tls_server.running;
         if (tcp_up || tls_up)
         {
             _ha_discovery.resume(&discovery_publish);
@@ -575,11 +568,7 @@ protected:
     }
 
 private:
-    ushort _port;
-    ushort _tls_port;
-    bool _allow_anonymous;
     bool _cert_subscribed;
-    Duration _client_timeout;
     Array!String _discover;
     HADiscovery _ha_discovery;
 
@@ -859,7 +848,7 @@ private:
     bool try_start_tcp()
     {
         const(char)[] tcp_name = Collection!TCPServer().generate_name(tconcat(name[], "_tcp"));
-        _server = Collection!TCPServer().create(tcp_name, ObjectFlags.dynamic, NamedArgument("port", _port));
+        _server = Collection!TCPServer().create(tcp_name, ObjectFlags.dynamic, NamedArgument("port", port));
         if (!_server)
         {
             log.error("failed to create MQTT TCP listener");
@@ -867,7 +856,7 @@ private:
         }
         _server.set_connection_callback(&new_connection, null);
         _server.subscribe(&server_state_change);
-        log.notice("listening on MQTT port ", _port);
+        log.notice("listening on MQTT port ", port);
         return true;
     }
 
@@ -883,7 +872,7 @@ private:
                 certs[num_certs++] = cert;
 
         const(char)[] tls_name = Collection!TLSServer().generate_name(tconcat(name[], "_tls"));
-        _tls_server = Collection!TLSServer().create(tls_name, ObjectFlags.dynamic, NamedArgument("port", _tls_port), NamedArgument("certificates", certs[0 .. num_certs]));
+        _tls_server = Collection!TLSServer().create(tls_name, ObjectFlags.dynamic, NamedArgument("port", tls_port), NamedArgument("certificates", certs[0 .. num_certs]));
         if (!_tls_server)
         {
             log.error("failed to create MQTTS listener");
@@ -891,7 +880,7 @@ private:
         }
         _tls_server.set_connection_callback(&new_connection, null);
         _tls_server.subscribe(&server_state_change);
-        log.notice("listening on MQTTS port ", _tls_port);
+        log.notice("listening on MQTTS port ", tls_port);
     }
 
     bool any_cert_valid()
@@ -912,7 +901,7 @@ private:
             _tls_server.destroy();
             _tls_server = null;
         }
-        if (_tls_port != 0 && any_cert_valid())
+        if (tls_port != 0 && any_cert_valid())
             try_start_tls();
     }
 
@@ -924,14 +913,14 @@ private:
             {
                 log.warning("MQTT listener destroyed externally, recreating");
                 _server = null;
-                if (running && _port != 0)
+                if (running && port != 0)
                     try_start_tcp();
             }
             else if (obj is _tls_server)
             {
                 log.warning("MQTTS listener destroyed externally, recreating");
                 _tls_server = null;
-                if (running && _tls_port != 0)
+                if (running && tls_port != 0)
                     try_start_tls();
             }
         }

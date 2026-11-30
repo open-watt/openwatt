@@ -228,12 +228,12 @@ static assert(WpanFrame.sizeof == 24);
 
 abstract class WpanInterface : BaseInterface
 {
-    alias Properties = AliasSeq!(Prop!("channel",          channel,          "radio"),
-                                 Prop!("tx-power",         tx_power,         "radio"),
-                                 Prop!("pan-id",           pan_id,           "radio"),
-                                 Prop!("short-address",    short_address,    "radio"),
+    alias Properties = AliasSeq!(Elem!("channel",          ubyte,            Category!"radio", OnChange!apply_channel),
+                                 Elem!("tx-power",         byte,             Category!"radio", OnChange!apply_tx_power),
+                                 Elem!("pan-id",           ushort,           Default!wpan_broadcast_pan, Category!"radio", OnChange!apply_pan_id),
+                                 Elem!("short-address",    ushort,           Default!wpan_no_short_address, Category!"radio", OnChange!apply_short_address),
                                  Prop!("extended-address", extended_address, "radio"),
-                                 Prop!("promiscuous",      promiscuous,      "radio"));
+                                 Elem!("promiscuous",      bool,             Category!"radio", OnChange!apply_promiscuous));
 nothrow @nogc:
 
     ~this() {}
@@ -245,51 +245,24 @@ nothrow @nogc:
     }
 
     final ubyte channel() const pure
-        => _channel;
+        => prop_read!(WpanInterface, "channel");
     final void channel(ubyte value)
-    {
-        if (_channel == value)
-            return;
-        _channel = value;
-        mark_set!(typeof(this), "channel")();
-        if (channel_valid)
-            on_channel_changed(value);
-        else
-            restart();
-    }
+        => prop_write!(WpanInterface, "channel")(value);
 
     final byte tx_power() const pure
-        => _tx_power;
+        => prop_read!(WpanInterface, "tx-power");
     final void tx_power(byte value)
-    {
-        if (_tx_power == value)
-            return;
-        _tx_power = value;
-        mark_set!(typeof(this), "tx-power")();
-        on_tx_power_changed(value);
-    }
+        => prop_write!(WpanInterface, "tx-power")(value);
 
     final ushort pan_id() const pure
-        => _pan_id;
+        => prop_read!(WpanInterface, "pan-id");
     final void pan_id(ushort value)
-    {
-        if (_pan_id == value)
-            return;
-        _pan_id = value;
-        mark_set!(typeof(this), "pan-id")();
-        on_pan_id_changed(value);
-    }
+        => prop_write!(WpanInterface, "pan-id")(value);
 
     final ushort short_address() const pure
-        => _short_address;
+        => prop_read!(WpanInterface, "short-address");
     final void short_address(ushort value)
-    {
-        if (_short_address == value)
-            return;
-        _short_address = value;
-        mark_set!(typeof(this), "short-address")();
-        on_short_address_changed(value);
-    }
+        => prop_write!(WpanInterface, "short-address")(value);
 
     final EUI64 extended_address() const pure
         => _extended_address;
@@ -303,26 +276,42 @@ nothrow @nogc:
     }
 
     final bool promiscuous() const pure
-        => _promiscuous;
+        => prop_read!(WpanInterface, "promiscuous");
     final void promiscuous(bool value)
+        => prop_write!(WpanInterface, "promiscuous")(value);
+
+    final void apply_channel()
     {
-        if (_promiscuous == value)
-            return;
-        _promiscuous = value;
-        mark_set!(typeof(this), "promiscuous")();
-        on_promiscuous_changed(value);
+        immutable value = channel;
+        if (channel_valid(value))
+            on_channel_changed(value);
+        else
+            restart();
     }
+
+    final void apply_tx_power()
+        => on_tx_power_changed(tx_power);
+
+    final void apply_pan_id()
+        => on_pan_id_changed(pan_id);
+
+    final void apply_short_address()
+        => on_short_address_changed(short_address);
+
+    final void apply_promiscuous()
+        => on_promiscuous_changed(promiscuous);
 
 protected:
 
     override bool validate() const
-        => channel_valid && super.validate();
+        => channel_valid(channel) && super.validate();
 
     override const(char)[] status_message() const
     {
-        if (_channel == 0)
+        immutable value = channel;
+        if (value == 0)
             return "channel is not set";
-        if (!channel_valid)
+        if (!channel_valid(value))
             return "channel must be 11 to 26";
         return super.status_message();
     }
@@ -357,14 +346,9 @@ protected:
 
 private:
     EUI64 _extended_address;
-    ushort _pan_id = wpan_broadcast_pan;
-    ushort _short_address = wpan_no_short_address;
-    ubyte _channel;
-    byte _tx_power;
-    bool _promiscuous;
 
-    bool channel_valid() const pure
-        => _channel >= 11 && _channel <= 26;
+    static bool channel_valid(ubyte value) pure
+        => value >= 11 && value <= 26;
 }
 
 

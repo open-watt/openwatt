@@ -34,7 +34,7 @@ static if (has_all && num_ble > 0):
 
 final class BuiltinBLEInterface : BLEInterface
 {
-    alias Properties = AliasSeq!(Prop!("port", port));
+    alias Properties = AliasSeq!(Elem!("port", ubyte, OnChange!restart));
 nothrow @nogc:
 
     ~this() {}
@@ -50,15 +50,9 @@ nothrow @nogc:
     // Properties...
 
     final ubyte port() const pure
-        => _port;
+        => prop_read!(BuiltinBLEInterface, "port");
     final void port(ubyte value)
-    {
-        if (_port == value)
-            return;
-        _port = value;
-        mark_set!(typeof(this), "port")();
-        restart();
-    }
+        => prop_write!(BuiltinBLEInterface, "port")(value);
 
     override void heartbeat(MonoTime now)
     {
@@ -92,7 +86,7 @@ nothrow @nogc:
 protected:
 
     override bool validate() const
-        => _port < num_ble;
+        => port < num_ble;
 
     override CompletionStatus startup()
     {
@@ -101,7 +95,7 @@ protected:
             return s;
 
         BLEConfig cfg;
-        auto r = ble_open(_ble, _port, cfg);
+        auto r = ble_open(_ble, port, cfg);
         if (!r)
         {
             log.error("BLE radio init failed");
@@ -116,7 +110,7 @@ protected:
         ble_set_notify_callback(_ble, &notify_dispatch);
         ble_set_ready_callback(_ble, &ready_dispatch);
 
-        _active_radios[_port] = this;
+        _active_radios[port] = this;
 
         BLEScanConfig scan_cfg;
         ble_scan_start(_ble, scan_cfg);
@@ -190,7 +184,6 @@ private:
     }
 
     BLE _ble;
-    ubyte _port;
 
     // pending connect state
     enum Duration pending_connect_timeout = 10.seconds;

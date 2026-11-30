@@ -42,7 +42,7 @@ static if (has_all):
 
 final class LinuxBLEInterface : BLEInterface
 {
-    alias Properties = AliasSeq!(Prop!("hci-index", hci_index));
+    alias Properties = AliasSeq!(Elem!("hci-index", ushort, Default!mgmt_index_none, OnChange!restart));
 nothrow @nogc:
 
     ~this() {}
@@ -58,15 +58,9 @@ nothrow @nogc:
     // Properties...
 
     final ushort hci_index() const pure
-        => _index;
+        => prop_read!(LinuxBLEInterface, "hci-index");
     final void hci_index(ushort value)
-    {
-        if (_index == value)
-            return;
-        _index = value;
-        mark_set!(typeof(this), "hci-index")();
-        restart();
-    }
+        => prop_write!(LinuxBLEInterface, "hci-index")(value);
 
     override const(char)[] status_message() const
     {
@@ -78,7 +72,7 @@ nothrow @nogc:
 protected:
 
     override bool validate() const
-        => _index != mgmt_index_none;
+        => hci_index != mgmt_index_none;
 
     override CompletionStatus startup()
     {
@@ -92,7 +86,7 @@ protected:
         _conflict = bluetoothd_running();
         if (_conflict)
         {
-            log.warning("bluetoothd is running; refusing to claim hci", _index);
+            log.warning("bluetoothd is running; refusing to claim hci", hci_index);
             return CompletionStatus.error;
         }
 
@@ -105,7 +99,7 @@ protected:
             if (!_info_requested)
             {
                 _info_requested = true;
-                m.cmd_read_info(_index);
+                m.cmd_read_info(hci_index);
             }
             return CompletionStatus.continue_;
         }
@@ -115,7 +109,7 @@ protected:
             if (!_power_requested)
             {
                 _power_requested = true;
-                m.cmd_set_powered(_index, true);
+                m.cmd_set_powered(hci_index, true);
             }
             return CompletionStatus.continue_;
         }
@@ -123,10 +117,10 @@ protected:
         if (!_discovering)
         {
             _discovering = true;
-            m.cmd_start_discovery(_index);
+            m.cmd_start_discovery(hci_index);
         }
 
-        log.info("BLE started on interface '", name, "' (hci", _index, ")");
+        log.info("BLE started on interface '", name, "' (hci", hci_index, ")");
         return CompletionStatus.complete;
     }
 
@@ -143,9 +137,9 @@ protected:
         if (m.mgmt_available)
         {
             if (_discovering)
-                m.cmd_stop_discovery(_index);
+                m.cmd_stop_discovery(hci_index);
             if (_adv_instances.length > 0)
-                m.cmd_remove_advertising(_index, 0); // 0 = all instances
+                m.cmd_remove_advertising(hci_index, 0); // 0 = all instances
         }
 
         _info_requested = false;
@@ -229,7 +223,6 @@ protected:
 
 package:
 
-    ushort _index = mgmt_index_none;
     MACAddress _bdaddr;
     bool _conflict;
     bool _info_valid;
@@ -299,7 +292,7 @@ package:
         // kernel discovery sessions time out; re-arm to scan continuously
         // (unless paused while a connection attempt is in flight)
         if (!discovering && running && _discovering && !_scan_paused)
-            get_module!LinuxBLEModule.cmd_start_discovery(_index);
+            get_module!LinuxBLEModule.cmd_start_discovery(hci_index);
     }
 
     void on_device_found(ref const MgmtDeviceFound ev, const(ubyte)[] eir)
@@ -367,7 +360,7 @@ private:
         }
 
         bool connectable = f.code == BLEAdvPDU.adv_ind || f.code == BLEAdvPDU.adv_direct_ind;
-        get_module!LinuxBLEModule.cmd_add_advertising(_index, instance, connectable, adv_data);
+        get_module!LinuxBLEModule.cmd_add_advertising(hci_index, instance, connectable, adv_data);
 
         register_adv_source(f.src, f.src);
         _queue.complete(frame.tag, MessageState.complete);
@@ -382,7 +375,7 @@ private:
             return;
         _scan_paused = true;
         if (_discovering)
-            get_module!LinuxBLEModule.cmd_stop_discovery(_index);
+            get_module!LinuxBLEModule.cmd_stop_discovery(hci_index);
     }
 
     void resume_scanning()
@@ -391,7 +384,7 @@ private:
             return;
         _scan_paused = false;
         if (running && _discovering)
-            get_module!LinuxBLEModule.cmd_start_discovery(_index);
+            get_module!LinuxBLEModule.cmd_start_discovery(hci_index);
     }
 
     bool submit_connect(QueuedFrame* frame, ref BLEFrame f)
@@ -725,7 +718,7 @@ private:
     {
         foreach (e; Collection!LinuxBLEInterface().values)
         {
-            if (e._index == index)
+            if (e.hci_index == index)
                 return e;
         }
         return null;

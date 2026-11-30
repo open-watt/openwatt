@@ -332,7 +332,7 @@ enum ServerOptions
 
 class TCPServer : ActiveObject
 {
-    alias Properties = AliasSeq!(Prop!("port", port));
+    alias Properties = AliasSeq!(Elem!("port", ushort, OnChange!restart));
 
 nothrow @nogc:
 
@@ -351,15 +351,9 @@ nothrow @nogc:
 
     // Properties
     final ushort port() const pure
-        => _port;
+        => prop_read!(TCPServer, "port");
     final void port(ushort value)
-    {
-        if (_port == value)
-            return;
-        _port = value;
-        mark_set!(typeof(this), "port")();
-        restart();
-    }
+        => prop_write!(TCPServer, "port")(value);
 
     // API...
 
@@ -370,18 +364,18 @@ nothrow @nogc:
     }
 
     override bool validate() const pure
-        => _port != 0;
+        => port != 0;
 
     override CompletionStatus startup()
     {
         assert(_listener is null);
-        _listener = tcp_listen(_port, &on_accept);
+        _listener = tcp_listen(port, &on_accept);
         if (_listener is null)
         {
-            debug log.error("failed to listen on port ", _port);
+            debug log.error("failed to listen on port ", port);
             return CompletionStatus.error;
         }
-        debug log.info("listening on port ", _port);
+        debug log.info("listening on port ", port);
         return CompletionStatus.complete;
     }
 
@@ -397,7 +391,6 @@ nothrow @nogc:
 
 protected:
 //    ServerOptions _options;
-    ushort _port;
     NewConnection _connection_callback;
     void* _user_data;
     TCPListener* _listener;

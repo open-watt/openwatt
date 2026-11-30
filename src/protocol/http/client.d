@@ -30,9 +30,9 @@ nothrow @nogc:
 
 final class HTTPClient : ActiveObject
 {
-    alias Properties = AliasSeq!(Prop!("remote", remote),
-                                 Prop!("stream", stream),
-                                 Prop!("timeout", timeout));
+    alias Properties = AliasSeq!(Prop!("remote",  remote),
+                                 Prop!("stream",  stream),
+                                 Elem!("timeout", Duration, Default!(5.seconds)));
 nothrow @nogc:
 
     ~this() {}
@@ -101,12 +101,9 @@ nothrow @nogc:
     }
 
     Duration timeout() const pure
-        => _timeout;
+        => prop_read!(HTTPClient, "timeout");
     void timeout(Duration value)
-    {
-        _timeout = value;
-        mark_set!(typeof(this), "timeout")();
-    }
+        => prop_write!(HTTPClient, "timeout")(value);
 
     // API...
 
@@ -184,7 +181,7 @@ protected:
         for (size_t i = 0; i < requests.length; )
         {
             HTTPMessage* r = requests[i];
-            if (now - r.timestamp > _timeout)
+            if (now - r.timestamp > timeout)
             {
                 sendNext |= i == 0;
                 HTTPMessage empty;
@@ -203,7 +200,6 @@ protected:
 private:
     ObjectRef!Stream _stream;
     IPClient _conn;
-    Duration _timeout = 5.seconds;
     bool _tls;
     bool _dispatching;
     bool _subscribed;

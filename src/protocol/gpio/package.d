@@ -91,19 +91,19 @@ final class GpioBinding : ProtocolBinding
     }
     else
         alias CaptureProperties = AliasSeq!();
-    alias Properties = AliasSeq!(Prop!("kind", kind),
-                                 Prop!("chip", chip),
-                                 Prop!("gpio", gpio),
-                                 Prop!("component", component),
-                                 Prop!("active", active),
-                                 Prop!("pull", pull),
-                                 Prop!("debounce", debounce),
-                                 Prop!("hold", hold),
-                                 Prop!("click-gap", click_gap),
-                                 Prop!("drive", drive),
-                                 Prop!("index", index),
+    alias Properties = AliasSeq!(Elem!("kind",        GpioKind, OnChange!restart),
+                                 Elem!("chip",        uint, OnChange!restart),
+                                 Elem!("gpio",        uint, Default!(uint.max), OnChange!restart),
+                                 Prop!("component",   component),
+                                 Elem!("active",      ActiveLevel, OnChange!restart),
+                                 Elem!("pull",        Pull, OnChange!restart),
+                                 Prop!("debounce",    debounce),
+                                 Elem!("hold",        Duration, Default!(1.seconds)),
+                                 Elem!("click-gap",   Duration, Default!(300.msecs)),
+                                 Elem!("drive",       LightDrive, OnChange!restart),
+                                 Elem!("index",       ubyte, OnChange!restart),
                                  Prop!("pwm-channel", pwm_channel, "status"),
-                                 Prop!("backend", backend, "status", "d"),
+                                 Prop!("backend",     backend, "status", "d"),
                                  CaptureProperties);
 nothrow @nogc:
 
@@ -124,37 +124,19 @@ nothrow @nogc:
     }
 
     final GpioKind kind() const pure
-        => _kind;
+        => prop_read!(GpioBinding, "kind");
     final void kind(GpioKind value)
-    {
-        if (_kind == value)
-            return;
-        _kind = value;
-        mark_set!(typeof(this), "kind")();
-        restart();
-    }
+        => prop_write!(GpioBinding, "kind")(value);
 
     final uint chip() const pure
-        => _chip;
+        => prop_read!(GpioBinding, "chip");
     final void chip(uint value)
-    {
-        if (_chip == value)
-            return;
-        _chip = value;
-        mark_set!(typeof(this), "chip")();
-        restart();
-    }
+        => prop_write!(GpioBinding, "chip")(value);
 
     final uint gpio() const pure
-        => _gpio;
+        => prop_read!(GpioBinding, "gpio");
     final void gpio(uint value)
-    {
-        if (_gpio == value)
-            return;
-        _gpio = value;
-        mark_set!(typeof(this), "gpio")();
-        restart();
-    }
+        => prop_write!(GpioBinding, "gpio")(value);
 
     final ref const(String) component() const pure
         => _component;
@@ -168,29 +150,17 @@ nothrow @nogc:
     }
 
     final ActiveLevel active() const pure
-        => _active;
+        => prop_read!(GpioBinding, "active");
     final void active(ActiveLevel value)
-    {
-        if (_active == value)
-            return;
-        _active = value;
-        mark_set!(typeof(this), "active")();
-        restart();
-    }
+        => prop_write!(GpioBinding, "active")(value);
 
     final Pull pull() const pure
-        => _pull;
+        => prop_read!(GpioBinding, "pull");
     final void pull(Pull value)
-    {
-        if (_pull == value)
-            return;
-        _pull = value;
-        mark_set!(typeof(this), "pull")();
-        restart();
-    }
+        => prop_write!(GpioBinding, "pull")(value);
 
     final Duration debounce() const pure
-        => (_props_set & (1UL << prop_index!(GpioBinding, "debounce"))) ? _debounce : msecs(default_debounce_ms[_kind]);
+        => (_props_set & (1UL << prop_index!(GpioBinding, "debounce"))) ? _debounce : msecs(default_debounce_ms[kind]);
     final void debounce(Duration value)
     {
         if (_debounce == value)
@@ -201,53 +171,31 @@ nothrow @nogc:
     }
 
     final Duration hold() const pure
-        => _hold;
+        => prop_read!(GpioBinding, "hold");
     final void hold(Duration value)
-    {
-        if (_hold == value)
-            return;
-        _hold = value;
-        mark_set!(typeof(this), "hold")();
-    }
+        => prop_write!(GpioBinding, "hold")(value);
 
     final Duration click_gap() const pure
-        => _click_gap;
+        => prop_read!(GpioBinding, "click-gap");
     final void click_gap(Duration value)
-    {
-        if (_click_gap == value)
-            return;
-        _click_gap = value;
-        mark_set!(typeof(this), "click-gap")();
-    }
+        => prop_write!(GpioBinding, "click-gap")(value);
 
     final LightDrive drive() const pure
-        => _drive;
+        => prop_read!(GpioBinding, "drive");
     final void drive(LightDrive value)
-    {
-        if (_drive == value)
-            return;
-        _drive = value;
-        mark_set!(typeof(this), "drive")();
-        restart();
-    }
+        => prop_write!(GpioBinding, "drive")(value);
 
     final ubyte index() const pure
-        => _index;
+        => prop_read!(GpioBinding, "index");
     final void index(ubyte value)
-    {
-        if (_index == value)
-            return;
-        _index = value;
-        mark_set!(typeof(this), "index")();
-        restart();
-    }
+        => prop_write!(GpioBinding, "index")(value);
 
     final PwmChannel pwm_channel() const
         => !_pwm.is_open ? PwmChannel.none : _pwm.is_hardware ? PwmChannel.hardware : PwmChannel.software;
 
     final const(char)[] backend() const pure
     {
-        if (_kind == GpioKind.button)
+        if (kind == GpioKind.button)
             return _link.is_open ? "interrupt" : "sampled";
         static if (has_gpio_sampler)
             return _sampler.backend_name();
@@ -260,23 +208,23 @@ nothrow @nogc:
 
     final override bool validate() const
     {
-        if (_device.empty || _gpio == uint.max)
+        if (_device.empty || gpio == uint.max)
             return false;
-        if (_kind == GpioKind.capture)
+        if (kind == GpioKind.capture)
             return true;
-        if (_component.empty || _chip != 0 || _gpio >= gpio_count())
+        if (_component.empty || chip != 0 || gpio >= gpio_count())
             return false;
-        if ((_pull == Pull.up && !has_pull_up) || (_pull == Pull.down && !has_pull_down))
+        if ((pull == Pull.up && !has_pull_up) || (pull == Pull.down && !has_pull_down))
             return false;
-        return _kind != GpioKind.button || debounce > Duration.zero;
+        return kind != GpioKind.button || debounce > Duration.zero;
     }
 
     override bool materialise()
     {
         DeviceBuilder builder = g_app.devices.open(_device[]);
         _bound_device = builder.device;
-        Component c = _component.empty ? _bound_device : builder.component(_component[], templates[_kind]);
-        final switch (_kind)
+        Component c = _component.empty ? _bound_device : builder.component(_component[], templates[kind]);
+        final switch (kind)
         {
             case GpioKind.capture:
                 static if (has_gpio_sampler)
@@ -319,30 +267,30 @@ nothrow @nogc:
 
     override CompletionStatus startup()
     {
-        if (_kind == GpioKind.light)
+        if (kind == GpioKind.light)
         {
-            final switch (_drive)
+            final switch (drive)
             {
                 case LightDrive.io:
                     break;
                 case LightDrive.pwm:
-                    if (!pwm_acquire(_pwm, PwmConfig(GpioLine(_chip, _gpio), pwm_frequency, pwm_period, 0, _active == ActiveLevel.low)))
-                        log.warning("no PWM channel for gpio ", _gpio, "; it switches on and off only");
+                    if (!pwm_acquire(_pwm, PwmConfig(GpioLine(chip, gpio), pwm_frequency, pwm_period, 0, active == ActiveLevel.low)))
+                        log.warning("no PWM channel for gpio ", gpio, "; it switches on and off only");
                     mark_set!(typeof(this), "pwm-channel")();
                     break;
                 case LightDrive.ws2812:
-                    if (!ws2812_open(_ws, GpioLine(_chip, _gpio)))
+                    if (!ws2812_open(_ws, GpioLine(chip, gpio)))
                     {
-                        log.error("cannot drive a WS2812 chain on gpio ", _gpio);
+                        log.error("cannot drive a WS2812 chain on gpio ", gpio);
                         return CompletionStatus.error;
                     }
-                    _pixel = _index;
+                    _pixel = index;
                     break;
             }
         }
         if (!materialise())
             return CompletionStatus.error;
-        final switch (_kind)
+        final switch (kind)
         {
             case GpioKind.capture:
                 return start_capture();
@@ -406,7 +354,7 @@ nothrow @nogc:
     {
         override void update()
         {
-            if (_kind != GpioKind.capture)
+            if (kind != GpioKind.capture)
                 return;
             MonoTime now = getTime();
             if (now - _window_start >= 1.seconds)
@@ -467,23 +415,14 @@ private:
     }
     String _component;
     Duration _debounce;
-    Duration _hold = 1.seconds;
-    Duration _click_gap = 300.msecs;
-    uint _chip = 0;
-    uint _gpio = uint.max;
     uint _claimed = uint.max;
     Link _link;
     Pwm _pwm;
     Ws2812 _ws;
     shared uint _signalled;
-    GpioKind _kind;
-    ActiveLevel _active;
-    Pull _pull;
     LightEffect _pattern;
     ubyte _clicks;
     ubyte _step;
-    LightDrive _drive;
-    ubyte _index;
     ubyte _pixel;
     bool _indicating;
     bool _pressed;
@@ -501,10 +440,10 @@ private:
     {
         static if (has_gpio_sampler)
         {
-            Result r = gpio_sampler_open(_chip, _gpio, _sampler, _pull, cast(uint)debounce.as!"usecs");
+            Result r = gpio_sampler_open(chip, gpio, _sampler, pull, cast(uint)debounce.as!"usecs");
             if (r.failed)
             {
-                log.error("failed to open gpio sampler chip=", _chip, " line=", _gpio, " (error ", r.system_code, ")");
+                log.error("failed to open gpio sampler chip=", chip, " line=", gpio, " (error ", r.system_code, ")");
                 return CompletionStatus.error;
             }
             if (!g_app.reactor.watch_fd(_sampler.fd, false, &on_ready))
@@ -514,7 +453,7 @@ private:
                 return CompletionStatus.error;
             }
             _watched = true;
-            log.info("gpio sampler backend=", _sampler.backend_name(), " chip=", _chip, " line=", _gpio);
+            log.info("gpio sampler backend=", _sampler.backend_name(), " chip=", chip, " line=", gpio);
             _element.ensure_history();   // scaffold retains everything; retention policy TODO
             _edges_at_window = _element.record_count;
             _window_start = getTime();
@@ -537,8 +476,8 @@ private:
     {
         static if (has_gpio)
         {
-            gpio_input_init(_gpio, _pull);
-            _claimed = _gpio;
+            gpio_input_init(gpio, pull);
+            _claimed = gpio;
             g_app.schedule(getTime() + debounce, &baseline);
             set_device_online(true);
             return CompletionStatus.complete;
@@ -556,14 +495,14 @@ private:
         _pressed = read_pressed();
         _element.value(_pressed);
         _observing = true;
-        if (!link_acquire(_link, gpio_event(GpioLine(_chip, _gpio), GpioInterruptTrigger.change), isr_task!input_edge(cast(void*)this)))
+        if (!link_acquire(_link, gpio_event(GpioLine(chip, gpio), GpioInterruptTrigger.change), isr_task!input_edge(cast(void*)this)))
             g_app.schedule(now + debounce, &sample);
     }
 
     bool read_pressed()
     {
         static if (has_gpio)
-            return gpio_input_read(_gpio) != (_active == ActiveLevel.low);
+            return gpio_input_read(gpio) != (active == ActiveLevel.low);
         else
             return false;
     }
@@ -621,14 +560,14 @@ private:
         if (pressed)
         {
             g_app.cancel(&gap_elapsed);
-            g_app.schedule(now + _hold, &hold_elapsed);
+            g_app.schedule(now + hold, &hold_elapsed);
         }
         else if (!g_app.cancel(&hold_elapsed))
             _event.value(ButtonEvent.release);
         else if (++_clicks == click_events.length)
             gap_elapsed(now);
         else
-            g_app.schedule(now + _click_gap, &gap_elapsed);
+            g_app.schedule(now + click_gap, &gap_elapsed);
     }
 
     void hold_elapsed(MonoTime)
@@ -649,7 +588,7 @@ private:
         {
             if (_element.value.isNull)
                 _element.value(false);
-            if (_kind == GpioKind.light)
+            if (kind == GpioKind.light)
             {
                 if (_effect.value.isNull)
                     _effect.value(LightEffect.none);
@@ -675,8 +614,8 @@ private:
             _element.subscribe(&output_changed);
             if (!_pwm.is_open && !_ws.is_open)
             {
-                gpio_output_init(_gpio, _active == ActiveLevel.low);
-                _claimed = _gpio;
+                gpio_output_init(gpio, active == ActiveLevel.low);
+                _claimed = gpio;
             }
             render();
             set_device_online(true);
@@ -723,7 +662,7 @@ private:
         g_app.cancel(&rainbow_step);
         bool lit = _element.value.asBool;
         _pattern = LightEffect.none;
-        if (_kind == GpioKind.light)
+        if (kind == GpioKind.light)
         {
             LightEffect indicate = cast(LightEffect)_indicate.value.asLong;
             _indicating = indicate != LightEffect.none;
@@ -810,7 +749,7 @@ private:
         else if (_pwm.is_open)
             pwm_set_duty(_pwm, intensity);
         else static if (has_gpio)
-            gpio_output_set(_gpio, (intensity != 0) != (_active == ActiveLevel.low));
+            gpio_output_set(gpio, (intensity != 0) != (active == ActiveLevel.low));
     }
 
     void pixel(Colour c, uint intensity)
