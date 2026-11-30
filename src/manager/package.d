@@ -689,7 +689,14 @@ nothrow @nogc:
 
         import urt.meta.enuminfo : enum_info;
         import manager.sample : register_enum_info;
-        register_enum_info(StringLit!(E.stringof)[], enum_info!E.make_void(), false);
+        import manager.value : type_for;
+
+        // Reuse the name bytes already stored in the property type label (enum_Foo or bf_Foo).
+        enum label = type_for!E;
+        enum prefix_length = label.length - E.stringof.length;
+        static assert(label[prefix_length .. $] == E.stringof);
+        enum name = StringLit!label.ptr + prefix_length;
+        register_enum_info(name[0 .. E.stringof.length], enum_info!E.make_void(), false);
     }
 
     void register_bitfield(E)()
