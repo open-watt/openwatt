@@ -433,6 +433,8 @@ protected:
 
 private:
     enum resolve_interval = 5.seconds;
+    enum report_name_capacity = 63;
+    enum report_header_capacity = 5 + report_name_capacity;
     enum report_capacity = 432;     // address bytes per report; head + addresses must fit the control frame
     enum report_jitter_ms = 250;
 
@@ -548,8 +550,8 @@ private:
         import manager.system : hostname;
 
         const(char)[] name = hostname[];
-        if (name.length > 63)
-            name = name[0 .. 63];
+        if (name.length > report_name_capacity)
+            name = name[0 .. report_name_capacity];
         if (buffer.length < 5 + name.length)
             return 0;
         buffer[0] = cfm_tlv_sender_id;
@@ -619,8 +621,8 @@ private:
                 ulong address = content[0 .. 8].bigEndianToNative!ulong;
                 if (!station_owns(address))
                     return;
-                ubyte[5 + 63 + 8] report = void;
-                size_t offset = write_report_head(report, 0);
+                ubyte[report_header_capacity + 8] report = void;
+                size_t offset = write_report_head(report[0 .. report_header_capacity], 0);
                 report[offset .. offset + 8] = content[0 .. 8];
                 station_send_control(OWControl.addr_report, src, report[0 .. offset + 8]);
                 return;
@@ -679,13 +681,13 @@ private:
 
     void send_addr_report(MACAddress dst, uint txid, PacketType type)
     {
-        ubyte[5 + 63 + report_capacity] report = void;   // TODO: segment reports that exceed one frame
-        size_t offset = write_report_head(report, txid);
+        ubyte[report_header_capacity + report_capacity] report = void;   // TODO: segment reports that exceed one frame
+        size_t offset = write_report_head(report[0 .. report_header_capacity], txid);
         size_t len = offset;
         station_list(type, (ulong address) {
             if (len + 8 <= report.length)
             {
-                report[len .. len + 8] = address.nativeToBigEndian;
+                report.ptr[len .. len + 8] = address.nativeToBigEndian;
                 len += 8;
             }
         });
@@ -694,13 +696,13 @@ private:
     }
 
     // [txid:u32][name_len:u8][name]; returns the offset where addresses begin
-    static size_t write_report_head(ubyte[] buffer, uint txid)
+    static size_t write_report_head(ref ubyte[report_header_capacity] buffer, uint txid)
     {
         import manager.system : hostname;
 
         const(char)[] name = hostname[];
-        if (name.length > 63)
-            name = name[0 .. 63];
+        if (name.length > report_name_capacity)
+            name = name[0 .. report_name_capacity];
         buffer[0 .. 4] = txid.nativeToBigEndian;
         buffer[4] = cast(ubyte)name.length;
         buffer[5 .. 5 + name.length] = cast(const(ubyte)[])name[];
@@ -918,7 +920,7 @@ unittest
 
     // a report head round-trips through the addr_report field layout
     ubyte[76] report = void;
-    size_t offset = EthernetStation.write_report_head(report, 0x12345678);
+    size_t offset = EthernetStation.write_report_head(report[0 .. EthernetStation.report_header_capacity], 0x12345678);
     assert(report[0 .. 4].bigEndianToNative!uint == 0x12345678);
     assert(report[4] == hostname.length);
     assert(cast(const(char)[])report[5 .. offset] == hostname[]);

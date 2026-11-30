@@ -477,8 +477,10 @@ nothrow @nogc:
         // clipped fill fractions of series i within this cell
         bool clipped(uint i, out double lf, out double rf)
         {
-            double hl = edges[i * (plot_cols + 1) + col];
-            double hr = edges[i * (plot_cols + 1) + col + 1];
+            size_t offset = i * (plot_cols + 1) + col;
+            auto pair = edges[offset .. offset + 2];
+            double hl = pair[0];
+            double hr = pair[1];
             if (hl != hl || hr != hr)
                 return false;
             double raw_lf = (hl - cell_bot) * plot_rows;

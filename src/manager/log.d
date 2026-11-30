@@ -156,15 +156,8 @@ nothrow @nogc:
 
     void init()
     {
-        g_app.console.register_command("/log", Command(&log_desc!("emergency", Severity.emergency)));
-        g_app.console.register_command("/log", Command(&log_desc!("alert", Severity.alert)));
-        g_app.console.register_command("/log", Command(&log_desc!("critical", Severity.critical)));
-        g_app.console.register_command("/log", Command(&log_desc!("error", Severity.error)));
-        g_app.console.register_command("/log", Command(&log_desc!("warning", Severity.warning)));
-        g_app.console.register_command("/log", Command(&log_desc!("notice", Severity.notice)));
-        g_app.console.register_command("/log", Command(&log_desc!("info", Severity.info)));
-        g_app.console.register_command("/log", Command(&log_desc!("debug", Severity.debug_)));
-        g_app.console.register_command("/log", Command(&log_desc!("trace", Severity.trace)));
+        foreach (ref command; log_commands)
+            g_app.console.register_command("/log", Command(&command.command));
         g_app.console.register_command!(log_print, "print")("/log", &this);
         g_app.console.register_command!(history_get, "get")("/log/history", &this);
         g_app.console.register_command!(history_set, "set")("/log/history", &this);
@@ -1284,28 +1277,53 @@ private:
 }
 
 
-template log_desc(string name, Severity severity)
-{
-    static immutable CommandClass log_class = {
-        exec: &log_exec!severity,
-    };
+private:
 
-    static immutable CommandDesc log_desc = {
-        cls: &log_class,
-        name: StringLit!name,
-        help_text: StringLit!("Write a message to the log at this severity.\nUsage: " ~ name ~ " <message>"),
-    };
+struct LogCommandDesc
+{
+    CommandDesc command;
+    Severity severity;
 }
 
-CommandState log_exec(Severity severity)(ref Command, Session session, Scope*, const Variant[] args, const NamedArgument[] named_args, out Variant result)
+static assert(LogCommandDesc.command.offsetof == 0);
+
+immutable CommandClass log_command_class = {
+    exec: &log_exec,
+};
+
+immutable LogCommandDesc[9] log_commands = [
+    log_command!("emergency", Severity.emergency),
+    log_command!("alert", Severity.alert),
+    log_command!("critical", Severity.critical),
+    log_command!("error", Severity.error),
+    log_command!("warning", Severity.warning),
+    log_command!("notice", Severity.notice),
+    log_command!("info", Severity.info),
+    log_command!("debug", Severity.debug_),
+    log_command!("trace", Severity.trace),
+];
+
+LogCommandDesc log_command(string name, Severity severity)()
 {
-    if (args.length == 0 || args.length > 1)
+    LogCommandDesc desc;
+    desc.command.cls = &log_command_class;
+    desc.command.name = StringLit!name;
+    version (ExcludeHelpText) {} else
+        desc.command.help_text = StringLit!("Write a message to the log at this severity.\nUsage: " ~ name ~ " <message>");
+    desc.severity = severity;
+    return desc;
+}
+
+CommandState log_exec(ref Command cmd, Session session, Scope*, const Variant[] args, const NamedArgument[], out Variant)
+{
+    if (args.length != 1)
     {
         session.write_line("/log command expected string argument");
         return null;
     }
 
-    write_log(severity, "console", null, args[0]);
+    const auto desc = cast(immutable(LogCommandDesc)*)cmd.desc;
+    write_log(desc.severity, "console", null, args[0]);
     return null;
 }
 
