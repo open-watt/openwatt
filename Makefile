@@ -286,6 +286,10 @@ ifdef BAREMETAL_DIR
 
   ifdef BAREMETAL_LD
     DFLAGS := $(DFLAGS) -L-T$(BAREMETAL_LD)
+    ifeq ($(CONFIG)/$(COMPILER),release/ldc)
+      # Use --keep-unique for functions whose addresses serve as identities.
+      DFLAGS += --addrsig -L--icf=all
+    endif
   endif
 
   # BK7231: link vendor runtime, drivers and WiFi/BLE blobs
@@ -354,7 +358,7 @@ else
     BINSTATS := rdmd --compiler=$(DC) tools/binstats.d
 endif
 BINSTATS_LEDGER = $(if $(filter release,$(CONFIG)),--ledger "$$("$(DC)" --version 2>/dev/null | head -1)" --commit "$$(git rev-parse --short HEAD 2>/dev/null || echo -)" --date "$$(date +%F)")
-BINSTATS_IMAGE := $(if $(filter bl808,$(PLATFORM)),m0fw.bin,$(if $(filter bl808_d0,$(PLATFORM)),d0fw.bin,$(if $(filter bl618 bk7231n bk7231t rp2350 stm32%,$(PLATFORM)),fw.bin)))
+BINSTATS_IMAGE := $(if $(filter bl808_d0,$(PLATFORM)),d0fw.bin,$(if $(filter bl618 bk7231n bk7231t rp2350 stm32%,$(PLATFORM)),fw.bin))
 
 ifeq ($(PLATFORM),rp2350)
     EXTRA_ARTEFACTS := $(TARGETDIR)/fw.uf2
@@ -387,6 +391,7 @@ ifeq ($(PLATFORM),bl808)
 $(TARGETDIR)/fw.bin: $(TARGET) $(D0_PAYLOAD) $(BL808_IMAGE_TOOL)
 	cp $(TARGETDIR)/m0fw.bin $@
 	python3 $(BL808_IMAGE_TOOL) append --nm $(BAREMETAL_NM) $(TARGET) $@ $(D0_PAYLOAD)
+	-@$(BINSTATS) $(TARGET) --image $@ $(BINSTATS_LEDGER)
 endif
 
 ifeq ($(PLATFORM),rp2350)
@@ -446,7 +451,7 @@ ifneq ($(filter esp%,$(PLATFORM)),)
 	@echo "=== D object ready: $(TARGET) ==="
 	@echo "To build flashable firmware:  make esp-idf-build PLATFORM=$(PLATFORM)$(if $(BOARD), BOARD=$(BOARD)) CONFIG=$(CONFIG)"
 	@echo "To flash:                     make esp-flash PLATFORM=$(PLATFORM)$(if $(BOARD), BOARD=$(BOARD))"
-else
+else ifneq ($(PLATFORM),bl808)
 	-@$(BINSTATS) $(TARGET) $(if $(BINSTATS_IMAGE),--image $(TARGETDIR)/$(BINSTATS_IMAGE)) $(BINSTATS_LEDGER)
 endif
 	@printf '%s' '$(BUILD_FLAGS)' > $(FLAGSTAMP)
@@ -669,6 +674,10 @@ ifdef ESP_PROJECT_DIR
 endif
 
 ifeq ($(XTENSA_TWO_STAGE),1)
+ifeq ($(CONFIG),release)
+    # ESP-IDF's GNU linker cannot fold identical functions.
+    DFLAGS += --enable-merge-functions
+endif
 ESP_LINK_OBJ := $(TARGET).o
 # IDF backtraces on Xtensa use the window-ABI walker, so the DWARF tables have no
 # reader once exceptions are off; llc emits them for the whole app if asked.
