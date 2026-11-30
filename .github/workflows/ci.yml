@@ -109,7 +109,7 @@ jobs:
 
       - name: Upload release binary
         if: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/release') && matrix.compiler == 'ldc' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: openwatt_${{ matrix.os }}_${{ matrix.arch }}
           path: ./bin/${{ matrix.arch }}_${{ matrix.os }}_release/openwatt${{ matrix.os == 'windows' && '.exe' || '' }}
@@ -240,7 +240,7 @@ jobs:
 
       - name: Upload bare-metal firmware
         if: ${{ github.event_name == 'push' && steps.measure.outputs.packed == 'true' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: firmware_${{ matrix.build_name || matrix.platform }}
           path: |
@@ -465,7 +465,7 @@ jobs:
       # deployed unit strands it. Board artifacts are the flashable ones.
       - name: Upload firmware
         if: ${{ github.event_name != 'pull_request' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: ${{ env.ARTIFACT }}
           path: |
