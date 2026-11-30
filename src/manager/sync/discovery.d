@@ -783,16 +783,6 @@ ubyte[] encode_announce(ref const NodeAnnounce a, ubyte[] buffer)
         return null;
     buffer[0 .. announce_magic.length] = announce_magic[];
     size_t offset = announce_magic.length;
-    bool put(AnnounceTag tag, scope const(ubyte)[] value)
-    {
-        if (value.length > 255 || offset + 2 + value.length > buffer.length)
-            return false;
-        buffer[offset++] = tag;
-        buffer[offset++] = cast(ubyte)value.length;
-        buffer[offset .. offset + value.length] = value[];
-        offset += value.length;
-        return true;
-    }
 
     if (offset + 10 > buffer.length)
         return null;
@@ -801,6 +791,21 @@ ubyte[] encode_announce(ref const NodeAnnounce a, ubyte[] buffer)
     buffer[offset .. offset + 4] = uint(a.node_id >> 32).nativeToBigEndian;
     buffer[offset + 4 .. offset + 8] = (cast(uint)a.node_id).nativeToBigEndian;
     offset += 8;
+
+    ubyte[] remaining = buffer[offset .. $];
+    bool put(AnnounceTag tag, scope const(ubyte)[] value)
+    {
+        auto output = remaining;
+        size_t size = 2 + value.length;
+        if (value.length > ubyte.max || size > output.length)
+            return false;
+        output[0] = tag;
+        output[1] = cast(ubyte)value.length;
+        output[2 .. size] = value[];
+        remaining = output[size .. $];
+        return true;
+    }
+
     if (!put(AnnounceTag.name, cast(const(ubyte)[])a.name))
         return null;
     if (a.role != PeerRole.none)
@@ -819,7 +824,7 @@ ubyte[] encode_announce(ref const NodeAnnounce a, ubyte[] buffer)
         if (!put(AnnounceTag.sync_port, port[]))
             return null;
     }
-    return buffer[0 .. offset];
+    return buffer[0 .. $ - remaining.length];
 }
 
 bool decode_announce(scope return const(ubyte)[] tlv, out NodeAnnounce a)
@@ -964,6 +969,12 @@ unittest
         assert(!decode_announce(encoded[0 .. $ - 1], received));
         buffer[encoded.length] = 0;
         assert(!decode_announce(buffer[0 .. encoded.length + 1], received));
+
+        size_t size = encoded.length;
+        assert(encode_announce(sent, buffer[0 .. size]).length == size);
+        buffer[size - 1] = 0xa5;
+        assert(!encode_announce(sent, buffer[0 .. size - 1]));
+        assert(buffer[size - 1] == 0xa5);
 
         ubyte[12] short_buffer = void;
         assert(!encode_announce(sent, short_buffer));
