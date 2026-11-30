@@ -424,34 +424,8 @@ nothrow @nogc:
 
         register_signal_provider(StringLit!"element", signal_provider(this));
 
-        register_intrinsic(StringLit!"select", &select);
-        register_intrinsic(StringLit!"to_int", &to_int);
-        register_intrinsic(StringLit!"to_float", &to_float);
-        register_intrinsic(StringLit!"to_bool", &to_bool);
-        register_intrinsic(StringLit!"to_string", &to_string);
-        register_intrinsic(StringLit!"is_number", &is_number);
-        register_intrinsic(StringLit!"abs", &intrinsic_abs);
-        register_intrinsic(StringLit!"round", &intrinsic_round);
-        register_intrinsic(StringLit!"min", &intrinsic_min);
-        register_intrinsic(StringLit!"max", &intrinsic_max);
-        register_intrinsic(StringLit!"is_null", &intrinsic_is_null);
-        register_intrinsic(StringLit!"truthy", &intrinsic_truthy);
-        register_intrinsic(StringLit!"lower", &intrinsic_lower);
-        register_intrinsic(StringLit!"upper", &intrinsic_upper);
-        register_intrinsic(StringLit!"trim", &intrinsic_trim);
-        register_intrinsic(StringLit!"length", &intrinsic_length);
-        import urt.math : pow, sqrt, sin, cos, tan, asin, acos, atan, atan2;
-        register_intrinsic(StringLit!"math.pow", &intrin_shim_2!pow);
-        register_intrinsic(StringLit!"math.sqrt", &intrin_shim_1!sqrt);
-        register_intrinsic(StringLit!"math.sin", &intrin_shim_1!sin);
-        register_intrinsic(StringLit!"math.cos", &intrin_shim_1!cos);
-        register_intrinsic(StringLit!"math.tan", &intrin_shim_1!tan);
-        register_intrinsic(StringLit!"math.asin", &intrin_shim_1!asin);
-        register_intrinsic(StringLit!"math.acos", &intrin_shim_1!acos);
-        register_intrinsic(StringLit!"math.atan", &intrin_shim_1!atan);
-        register_intrinsic(StringLit!"math.atan2", &intrin_shim_2!atan2);
-        register_intrinsic(StringLit!"energy.apparent", &apparent);
-        register_intrinsic(StringLit!"energy.reactive", &reactive);
+        foreach (ref intrinsic; builtin_intrinsics)
+            register_intrinsic(intrinsic.name, intrinsic.call);
 
         console = Console(this, StringLit!"console");
 
@@ -2511,18 +2485,10 @@ Variant intrinsic_length(Variant[] args)
 }
 
 Variant intrin_shim_1(alias fn)(Variant[] args)
-{
-    if (args.length != 1 || !args[0].isNumber)
-        return Variant();
-    return Variant(fn(args[0].asDouble()));
-}
+    => call_unary_math(args, &fn);
 
 Variant intrin_shim_2(alias fn)(Variant[] args)
-{
-    if (args.length != 2 || !args[0].isNumber || !args[1].isNumber)
-        return Variant();
-    return Variant(fn(args[0].asDouble(), args[1].asDouble()));
-}
+    => call_binary_math(args, &fn);
 
 Variant apparent(Variant[] args)
     => reactive_shift(args, true);
@@ -2547,8 +2513,84 @@ Variant reactive_shift(Variant[] args, bool add)
 }
 
 
+private:
+
+extern(C) alias UnaryMath = double function(double) nothrow @nogc;
+extern(C) alias BinaryMath = double function(double, double) nothrow @nogc;
+
+Variant call_unary_math(Variant[] args, UnaryMath fn)
+{
+    if (args.length != 1 || !args[0].isNumber)
+        return Variant();
+    return Variant(fn(args[0].asDouble()));
+}
+
+Variant call_binary_math(Variant[] args, BinaryMath fn)
+{
+    if (args.length != 2 || !args[0].isNumber || !args[1].isNumber)
+        return Variant();
+    return Variant(fn(args[0].asDouble(), args[1].asDouble()));
+}
+
+extern(C) double intrinsic_math_pow(double base, double exponent)
+{
+    import urt.math : pow;
+    return pow(base, exponent);
+}
+
+struct IntrinsicRegistration
+{
+    String name;
+    IntrinsicFunction call;
+}
+
+immutable IntrinsicRegistration[] builtin_intrinsics = () {
+    import urt.math : sqrt, sin, cos, tan, asin, acos, atan, atan2;
+
+    return [
+        IntrinsicRegistration(StringLit!"select", &select),
+        IntrinsicRegistration(StringLit!"to_int", &to_int),
+        IntrinsicRegistration(StringLit!"to_float", &to_float),
+        IntrinsicRegistration(StringLit!"to_bool", &to_bool),
+        IntrinsicRegistration(StringLit!"to_string", &to_string),
+        IntrinsicRegistration(StringLit!"is_number", &is_number),
+        IntrinsicRegistration(StringLit!"abs", &intrinsic_abs),
+        IntrinsicRegistration(StringLit!"round", &intrinsic_round),
+        IntrinsicRegistration(StringLit!"min", &intrinsic_min),
+        IntrinsicRegistration(StringLit!"max", &intrinsic_max),
+        IntrinsicRegistration(StringLit!"is_null", &intrinsic_is_null),
+        IntrinsicRegistration(StringLit!"truthy", &intrinsic_truthy),
+        IntrinsicRegistration(StringLit!"lower", &intrinsic_lower),
+        IntrinsicRegistration(StringLit!"upper", &intrinsic_upper),
+        IntrinsicRegistration(StringLit!"trim", &intrinsic_trim),
+        IntrinsicRegistration(StringLit!"length", &intrinsic_length),
+        IntrinsicRegistration(StringLit!"math.pow", &intrin_shim_2!intrinsic_math_pow),
+        IntrinsicRegistration(StringLit!"math.sqrt", &intrin_shim_1!sqrt),
+        IntrinsicRegistration(StringLit!"math.sin", &intrin_shim_1!sin),
+        IntrinsicRegistration(StringLit!"math.cos", &intrin_shim_1!cos),
+        IntrinsicRegistration(StringLit!"math.tan", &intrin_shim_1!tan),
+        IntrinsicRegistration(StringLit!"math.asin", &intrin_shim_1!asin),
+        IntrinsicRegistration(StringLit!"math.acos", &intrin_shim_1!acos),
+        IntrinsicRegistration(StringLit!"math.atan", &intrin_shim_1!atan),
+        IntrinsicRegistration(StringLit!"math.atan2", &intrin_shim_2!atan2),
+        IntrinsicRegistration(StringLit!"energy.apparent", &apparent),
+        IntrinsicRegistration(StringLit!"energy.reactive", &reactive),
+    ];
+}();
+
+
 unittest
 {
+    import urt.math : sqrt;
+
+    Variant[2] operands = [Variant(2), Variant(3)];
+    assert(intrin_shim_2!intrinsic_math_pow(operands[]).asDouble() == 8);
+    assert(intrin_shim_2!intrinsic_math_pow(operands[0 .. 1]).isNull);
+    operands[0] = Variant(9);
+    assert(intrin_shim_1!sqrt(operands[0 .. 1]).asDouble() == 3);
+    operands[0] = Variant();
+    assert(intrin_shim_1!sqrt(operands[0 .. 1]).isNull);
+
     static struct Log
     {
         static __gshared char[16] seen;
