@@ -1,0 +1,242 @@
+"""Record CI firmware sizes in the shared Markdown ledger."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import sys
+
+
+HOST_TARGETS = {
+    "windows-x64": "`OS=windows ARCH=x86_64 COMPILER=ldc`, loaded PE sections and static RAM.",
+    "linux-x64": "`OS=linux ARCH=x86_64 COMPILER=ldc`, loaded ELF sections and static RAM.",
+    "pi": "`OS=linux ARCH=arm64 COMPILER=ldc`, loaded ELF sections and static RAM.",
+}
+ESP_TARGETS = {
+    "smart-v30": "`esp-idf-build BOARD=smartevse-v30`.",
+    "waveshare-s3-coredump": "`esp-idf-build BOARD=waveshare-esp32-s3-rs485-can COREDUMP=1`.",
+    "esp32-c5": "`esp-idf-build PLATFORM=esp32-c5`.",
+    "esp32-c6": "`esp-idf-build PLATFORM=esp32-c6`.",
+    "esp32-p4": "`esp-idf-build PLATFORM=esp32-p4`.",
+}
+TARGETS = {
+    "bl808": "`PLATFORM=bl808`, combined M0+D0 flash image and M0 static RAM.",
+    "rp2350": "`PLATFORM=rp2350`, raw `fw.bin`.",
+    "stm32h7": "`PLATFORM=stm32h7 BOARD=devebox-h7xx-m`, raw `fw.bin`.",
+    "bk7231n": "`PLATFORM=bk7231n`, deflate-packed flash image.",
+    **HOST_TARGETS,
+    **ESP_TARGETS,
+}
+INTRO = [
+    "# Binary size ledger",
+    "",
+    "`CONFIG=release`. Cells show flash/static RAM (remaining flash), in bytes.",
+    "",
+    *(f"- `{key}` uses {build}" for key, build in TARGETS.items()),
+    "",
+]
+TARGET_SPEC = re.compile(
+    r"^- `(?P<key>[\w-]+)` (?P<definition>.*?)"
+    r"(?: Flash limit `(?P<limit>[\d,]+)` bytes\.)?"
+    r"(?: Toolchain `(?P<tools>[^`]+)`\.)?$"
+)
+
+
+def table_row(cells):
+    return "| " + " | ".join(cells) + " |"
+
+
+def load_ledger(path):
+    if not path.exists():
+        return INTRO, ["Master SHA", *TARGETS], {}
+    intro = []
+    table = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.startswith("|"):
+            table.append([cell.strip() for cell in line.strip("|").split("|")])
+        else:
+            intro.append(line)
+    columns = table[0]
+    if columns[0] != "Master SHA" or any(not re.fullmatch(r"[\w-]+", key) for key in columns[1:]):
+        raise ValueError("unexpected size ledger columns")
+    rows = {}
+    for row in table[2:]:
+        if len(row) != len(columns) or row[0] in rows:
+            raise ValueError(f"invalid size ledger row for {row[0]}")
+        rows[row[0]] = dict(zip(columns[1:], row[1:]))
+    return intro, columns, rows
+
+
+def measurements():
+    outputs = {}
+    for variable in ("BAREMETAL_SIZES", "ESP_SIZES", "HOST_SIZES"):
+        outputs.update(json.loads(os.environ.get(variable, "{}")) or {})
+    result = {}
+    for key, value in outputs.items():
+        size, tools, limit = value.split("\t")
+        if key not in TARGETS or not re.fullmatch(r"\d+/\d+", size):
+            raise ValueError(f"invalid size measurement for {key}")
+        if not re.fullmatch(r"[\w .+:/()_-]+", tools):
+            raise ValueError(f"invalid toolchain for {key}")
+        if not limit.isdigit():
+            raise ValueError(f"invalid flash limit for {key}")
+        result[key] = size, tools, int(limit)
+    return result
+
+
+def target_specs(intro):
+    specs = {}
+    for line in intro:
+        match = TARGET_SPEC.fullmatch(line)
+        if match:
+            limit = int((match["limit"] or "0").replace(",", ""))
+            specs[match["key"]] = match["definition"], limit, match["tools"] or ""
+    return specs
+
+
+def target_line(key, definition, limit, tools):
+    text = f"- `{key}` {definition}"
+    if limit:
+        text += f" Flash limit `{limit:,}` bytes."
+    if tools:
+        text += f" Toolchain `{tools}`."
+    return text
+
+
+def flash_bytes(size):
+    return int(size.split("/", 1)[0])
+
+
+def size_cell(size, limit):
+    size = size.split(" ", 1)[0]
+    if size != "-" and limit:
+        return f"{size} ({limit - flash_bytes(size):,})"
+    return size
+
+
+def update(path, metrics, sha, keep_target_specs=False):
+    intro, columns, rows = load_ledger(path)
+    columns.extend(key for key in TARGETS if key not in columns)
+    specs = target_specs(intro)
+    for key, build in TARGETS.items():
+        specs.setdefault(key, (f"uses {build}", 0, ""))
+    row = rows.setdefault(sha, {})
+    for key, (size, versions, limit) in metrics.items():
+        row[key] = size
+        if not keep_target_specs:
+            definition, old_limit, _ = specs[key]
+            specs[key] = definition, limit or old_limit, versions
+    intro = [line for line in intro if not TARGET_SPEC.fullmatch(line)]
+    while intro and not intro[-1]:
+        intro.pop()
+    limits = {key: spec[1] for key, spec in specs.items()}
+    table = [
+        table_row(columns),
+        table_row(["---"] * len(columns)),
+        *(
+            table_row([commit, *(size_cell(values.get(key, "-"), limits.get(key, 0)) for key in columns[1:])])
+            for commit, values in rows.items()
+        ),
+    ]
+    legend = [target_line(key, *specs[key]) for key in columns[1:] if key in specs]
+    path.write_text("\n".join([*intro, "", *legend, "", *table, ""]), encoding="utf-8", newline="\n")
+
+
+def report(path, metrics, sha):
+    intro, _, rows = load_ledger(path)
+    specs = target_specs(intro)
+    base = rows.get(sha, {})
+    print(f"## Firmware sizes against `{sha}`")
+    print()
+    if not base:
+        print("This master revision has no ledger row yet. Rerun after the master build publishes it.")
+        print()
+    print("| Target | Base flash/RAM | Built flash/RAM | Delta flash/RAM (bytes) |")
+    print("| --- | ---: | ---: | ---: |")
+    regressions = []
+    for key in TARGETS:
+        if key in HOST_TARGETS and key not in metrics:
+            continue
+        before = base.get(key, "-").split(" ", 1)[0]
+        after, tools, limit = metrics.get(key, ("-", "", 0))
+        _, base_limit, base_tools = specs.get(key, ("", 0, ""))
+        limit = limit or base_limit
+        delta = "-"
+        if before != "-" and after != "-":
+            delta = "/".join(
+                f"{int(new) - int(old):+,}" if old.isdigit() else "-"
+                for old, new in zip(before.split("/"), after.split("/"))
+            )
+            if base_tools and base_tools != tools:
+                delta += " (toolchain changed)"
+        print(table_row([key, size_cell(before, base_limit), size_cell(after, limit), delta]))
+        if after != "-" and limit and flash_bytes(after) > limit:
+            if before != "-" and base_limit and flash_bytes(before) <= base_limit:
+                regressions.append(f"{key} exceeds its {limit:,}-byte flash limit. The base image fit.")
+    for regression in regressions:
+        print(f"\n{regression}")
+        print(f"::error::{regression}", file=sys.stderr)
+    return int(bool(regressions))
+
+
+def measure(key, build_failed, build_log):
+    stats = sys.stdin.read()
+    if key in HOST_TARGETS or key in ESP_TARGETS:
+        row = next((line.split("|") for line in stats.splitlines() if line.startswith("  ledger |")), ())
+        if len(row) != 9:
+            raise ValueError(f"missing release ledger row for {key}")
+        flash, ram, limit = (field.strip() for field in row[4:7])
+    else:
+        flash_match = re.search(r"^  flash +([\d,]+)(?: +of +([\d,]+))?", stats, re.M)
+        ram_match = re.search(r"^  ram +([\d,]+)$", stats, re.M)
+        if not flash_match or not ram_match:
+            raise ValueError(f"missing binary footprint for {key}")
+        flash, limit = flash_match.groups()
+        ram = ram_match[1]
+    flash_bytes = int(flash.replace(",", ""))
+    limit = int(limit.replace(",", "")) if limit and limit != "-" else 0
+    if build_failed == "true":
+        # The packer reports the exact overflow, then leaves fw.bin in its raw form.
+        overflow = re.search(
+            r"^ValueError: packed image exceeds limit by (\d+) bytes$",
+            build_log.read_text(encoding="utf-8"),
+            re.M,
+        )
+        if key != "bk7231n" or not overflow or not limit:
+            raise ValueError(f"no packed image size for failed {key} build")
+        flash_bytes = limit + int(overflow[1])
+        print(f"::warning::{key} packed image exceeds flash by {overflow[1]} bytes")
+    size = f"{flash_bytes}/{ram.replace(',', '')}"
+    print(f"{key} flash/RAM: {size}")
+    with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+        output.write(f"{key}={size}\t{os.environ['TOOLCHAIN']}\t{limit}\n")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for command in ("report", "update"):
+        subparser = commands.add_parser(command)
+        subparser.add_argument("ledger", type=Path)
+        subparser.add_argument("sha")
+        if command == "update":
+            subparser.add_argument("--keep-target-specs", action="store_true")
+    subparser = commands.add_parser("measure")
+    subparser.add_argument("target", choices=TARGETS)
+    subparser.add_argument("build_failed", choices=("true", "false"))
+    subparser.add_argument("build_log", type=Path)
+    args = parser.parse_args()
+    if args.command == "measure":
+        measure(args.target, args.build_failed, args.build_log)
+    else:
+        if not re.fullmatch(r"[0-9a-f]{40}", args.sha):
+            parser.error("expected a full Git commit SHA")
+        metrics = measurements()
+        if args.command == "update":
+            return update(args.ledger, metrics, args.sha, args.keep_target_specs)
+        return report(args.ledger, metrics, args.sha)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

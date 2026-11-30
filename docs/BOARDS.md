@@ -75,6 +75,8 @@ make esp-idf-build PLATFORM=esp32-s3 CONFIG=debug COREDUMP=1
 Use this only for a board compatible with that partition layout, and flash the
 partition table together with the coredump-enabled image. The normal
 `COREDUMP=0` build keeps the full storage partition.
+CI builds the Waveshare ESP32-S3-RS485-CAN with `COREDUMP=1` to match the
+deployed core-dump partition layout.
 
 ## Supported boards
 
