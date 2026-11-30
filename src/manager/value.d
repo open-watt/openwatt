@@ -611,6 +611,8 @@ bool parse_integer_token(const(char)[] s, out long value)
     return taken == s.length;
 }
 
+// Keep the lookup shared when -O3 can specialize it for each enum table.
+pragma(inline, false)
 const(char)[] read_integer_enum(ref const Variant v, const(VoidEnumInfo)* info, void* result)
 {
     if (!v.isString)
