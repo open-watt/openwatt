@@ -260,7 +260,7 @@ jobs:
           fi
 
       - name: Upload firmware
-        if: ${{ (github.event_name == 'push' || matrix.platform == 'mt7621') && steps.measure.outputs.packed == 'true' }}
+        if: ${{ github.event_name == 'push' && steps.measure.outputs.packed == 'true' }}
         uses: actions/upload-artifact@v6
         with:
           name: firmware_${{ matrix.artifact || matrix.build_name || matrix.platform }}
