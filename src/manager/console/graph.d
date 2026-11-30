@@ -106,6 +106,7 @@ void render_graph(S)(ref Array!(MutableString!0) lines, GraphSeries!S[] series, 
     {
         const(S)[] samples;
         size_t idx;
+        int prev_y;
 
         // sample-and-hold; `t` must not decrease between calls
         bool eval(ulong t, out double v) nothrow @nogc
@@ -249,14 +250,9 @@ void render_graph(S)(ref Array!(MutableString!0) lines, GraphSeries!S[] series, 
     }
 
     // rasterise
-    Array!int prev_py;
-    prev_py.resize(n);
-    prev_py[][] = int.min;
-    Array!bool had_value;
-    had_value.resize(n);
-    foreach (i; 0 .. n)
-        had_value[][i] = cursors[][i].samples.length &&
-            cursors[][i].samples[0].time <= t0;
+    // Filled plots use prev_y only to tell whether the series has started.
+    foreach (ref cursor; cursors[])
+        cursor.prev_y = opt.fill && cursor.samples.length && cursor.samples[0].time <= t0 ? 0 : int.min;
 
     foreach (x; 0 .. pw)
     {
@@ -276,34 +272,32 @@ void render_graph(S)(ref Array!(MutableString!0) lines, GraphSeries!S[] series, 
                 y_prev = y;
             }
         }
-        else foreach (i; 0 .. n)
+        else foreach (i, ref cursor; cursors[])
         {
             double v;
-            if (!cursors[][i].eval(t, v))
+            if (!cursor.eval(t, v))
             {
-                prev_py[][i] = int.min;
-                had_value[][i] = false;
+                cursor.prev_y = int.min;
                 continue;
             }
             int py = value_to_py(v);
             if (opt.fill)
             {
-                if (!had_value[i])
+                if (cursor.prev_y == int.min)
                 {
-                    had_value[][i] = true;
+                    cursor.prev_y = 0;
                     continue;
                 }
                 bmp.vfill(x, py, ph - 1, colors[i], n > 1);
             }
             else
             {
-                int prev = prev_py[i];
+                int prev = cursor.prev_y;
                 if (prev != int.min && (py > prev + 1 || py < prev - 1))
                     bmp.line(cast(int)x - 1, prev, x, py, colors[i]);
                 else
                     bmp.set(x, py < 0 ? 0 : py, colors[i]);
-                prev_py[][i] = py;
-                had_value[][i] = true;
+                cursor.prev_y = py;
             }
         }
     }
