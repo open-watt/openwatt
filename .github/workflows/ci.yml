@@ -1,4 +1,4 @@
-name: Beken checkout order probe
+name: Beken checkout directory probe
 
 on:
   workflow_dispatch:
@@ -7,61 +7,19 @@ permissions:
   contents: read
 
 jobs:
-  beken-order:
+  directory-order:
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        replica: [1, 2]
-      fail-fast: false
     steps:
-      - name: Check out the measured master revision
-        uses: actions/checkout@v5
+      - uses: actions/checkout@v5
         with:
           ref: 046552ddd4a89fc898473ed3e9e55efae286a224
           submodules: recursive
           fetch-depth: 1
           persist-credentials: false
-
-      - name: Setup LDC
-        uses: dlang-community/setup-dlang@v2
-        with:
-          compiler: ldc
-
-      - name: Install cross toolchain
-        uses: ./.github/actions/apt-install
-        with:
-          key: arm-none-eabi
-          packages: gcc-arm-none-eabi picolibc-arm-none-eabi libnewlib-arm-none-eabi
-
-      - name: Check out BK7231N SDK
-        uses: actions/checkout@v5
-        with:
-          repository: openshwprojects/OpenBK7231N
-          ref: 244bdfe86a1dd4324038814f3ebb8ebb24117dfb
-          path: .beken-sdk/sdk/OpenBK7231N
-          sparse-checkout: platforms/bk7231n/bk7231n_os/beken378
-          persist-credentials: false
-
-      - name: Build Beken as on master
+      - name: Inspect directory enumeration and file creation order
         run: |
-          git rev-parse HEAD
-          ldc2 --version
-          arm-none-eabi-gcc -dumpfullversion
-          stat -f -c 'Filesystem %T' .
-          timeout 180 make -j$(nproc) PLATFORM=bk7231n CONFIG=release BK_SDK_ROOT=.beken-sdk CC='arm-none-eabi-gcc --specs=picolibc.specs'
-          wc -c bin/bk7231n_release/fw.bin
-
-      - name: Print the compiler source list in order
-        if: always()
-        run: |
-          sha256sum obj/bk7231n_release/sources.rsp
-          xargs -n 1 < obj/bk7231n_release/sources.rsp
-
-      - name: Upload source list
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: beken-source-order-${{ matrix.replica }}
-          path: obj/bk7231n_release/sources.rsp
-          if-no-files-found: error
-          retention-days: 3
+          git config --show-origin --get-regexp '^checkout[.]' || true
+          for dir in src/manager src/manager/console src/manager/sample third_party/urt/src/urt/driver/bk7231; do
+            echo "$dir"
+            find "$dir" -mindepth 1 -maxdepth 1 -exec stat -c '%i %w %n' {} +
+          done
