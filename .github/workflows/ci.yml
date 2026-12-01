@@ -1,4 +1,4 @@
-name: Beken checkout directory probe
+name: BL808 checkout order probe
 
 on:
   workflow_dispatch:
@@ -7,8 +7,12 @@ permissions:
   contents: read
 
 jobs:
-  directory-order:
+  bl808-order:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        replica: [1, 2]
+      fail-fast: false
     steps:
       - uses: actions/checkout@v5
         with:
@@ -16,10 +20,18 @@ jobs:
           submodules: recursive
           fetch-depth: 1
           persist-credentials: false
-      - name: Inspect directory enumeration and file creation order
+
+      - uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ldc
+
+      - uses: ./.github/actions/apt-install
+        with:
+          key: riscv64-unknown-elf
+          packages: gcc-riscv64-unknown-elf picolibc-riscv64-unknown-elf
+
+      - name: Build BL808 without sorting
         run: |
-          git config --show-origin --get-regexp '^checkout[.]' || true
-          for dir in src/manager src/manager/console src/manager/sample third_party/urt/src/urt/driver/bk7231; do
-            echo "$dir"
-            find "$dir" -mindepth 1 -maxdepth 1 -exec stat -c '%i %w %n' {} +
-          done
+          timeout 180 make -j$(nproc) PLATFORM=bl808 CONFIG=release
+          wc -c bin/bl808_release/fw.bin bin/bl808_d0_release/d0fw.bin
+          sha256sum obj/bl808_release/sources.rsp obj/bl808_d0_release/sources.rsp bin/bl808_release/fw.bin bin/bl808_d0_release/d0fw.bin
