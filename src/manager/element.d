@@ -28,6 +28,7 @@ import urt.time;
 import urt.traits : Unqual;
 import urt.variant;
 
+import manager.base : BaseObject;
 import manager.component;
 import manager.device;
 public import manager.series;
@@ -95,8 +96,8 @@ nothrow @nogc:
 // A commit scope defers subscriber delivery: writes between begin_commit and end_commit apply
 // to their elements immediately through the normal write paths, and their updates deliver when
 // the outermost scope closes, so subscribers only ever run against a fully applied frame.
-// Writes made by subscribers during the flush queue into a follow-up wave, so cascades
-// (links, computations) also deliver whole frames.
+// Property owners apply their side effects, including cascaded property writes, before
+// observers run. Writes made by observers form the next frame.
 // Batch record/time slices written inside a scope are borrowed until the scope closes;
 // single-sample writes travel as their boxed value.
 void begin_commit()
@@ -227,7 +228,14 @@ nothrow @nogc:
 
     package EID _eid;
 
-    Component parent;
+    inout(Component) parent() inout pure
+        => has_property_owner ? null : cast(inout(Component))_parent;
+
+    void parent(Component component)
+    {
+        assert(!has_property_owner);
+        _parent = cast(void*)component;
+    }
 
     static assert(Access.max <= 3 && SamplingMode.max <= 7 && Flags.min >= 1 << 5,
                   "the status byte is full");
@@ -473,7 +481,7 @@ nothrow @nogc:
             return;
         SysTime previous_timestamp = last_update;
         last_update = timestamp;
-        if (!_subs)
+        if (!has_subscribers)
             return;
 
         Variant current = record_value();
@@ -688,10 +696,8 @@ public:
                 return;
         Subscription* n = alloc!Subscription();
         n.callback = callback;
-        // A property subscribes its owner first so its change handler runs before observers.
-        Subscription** slot = _subs ? &_subs.next : &_subs;
-        n.next = *slot;
-        *slot = n;
+        n.next = _subs;
+        _subs = n;
     }
 
     // a write enlists in the dirty sweep while any sync peer has the element armed, and its
@@ -734,6 +740,8 @@ public:
             {
                 Subscription* dead = *p;
                 *p = dead.next;
+                if (g_delivery && g_delivery.next == dead)
+                    g_delivery.next = dead.next;
                 free(dead);
                 return;
             }
@@ -861,12 +869,16 @@ public:
             g_dirty_elements.removeFirstSwapLast(&this);
             _status &= ~Flags.dirty_listed;
         }
-        for (size_t i = 0; i < g_pending_updates.length; )
+        foreach (ref update; g_pending_updates[])
+            if (update.element is &this)
+                update.element = null;
+        if (g_delivery)
         {
-            if (g_pending_updates[i].element is &this)
-                g_pending_updates.remove(i);
-            else
-                ++i;
+            if (g_delivery.immediate && g_delivery.immediate.element is &this)
+                g_delivery.immediate.element = null;
+            foreach (ref update; g_delivery.observers)
+                if (update.element is &this)
+                    update.element = null;
         }
 
         release_register();
@@ -879,6 +891,8 @@ public:
             free((cast(void*)_history)[0 .. SeriesStore.sizeof]);
             _history = null;
         }
+        if (has_property_owner)
+            _parent = null;
         while (_subs)
         {
             Subscription* dead = _subs;
@@ -967,7 +981,24 @@ package:
         _bindings[] = binding_end;
     }
 
+package(manager):
+    void bind_property_owner(BaseObject owner)
+    {
+        debug assert(owner && (cast(size_t)cast(void*)owner & 1) == 0 && !_parent && !_subs);
+        _parent = cast(void*)(cast(size_t)cast(void*)owner | 1);
+    }
+
 private:
+    // Component elements and property elements have mutually exclusive parents.
+    // A tagged parent is the BaseObject whose change handler precedes all subscribers.
+    void* _parent;
+
+    bool has_property_owner() const pure
+        => (cast(size_t)_parent & 1) != 0;
+
+    bool has_subscribers() const pure
+        => _subs !is null || has_property_owner;
+
     String _id;
     enum Flags : ubyte
     {
@@ -1038,7 +1069,7 @@ private:
     // Boxed values only serve subscriber payloads; unwatched elements never box.
     void prepare_before(ref SampleUpdate update)
     {
-        if (!_subs)
+        if (!has_subscribers)
             return;
         update.previous = record_value();
         update.previous_timestamp = last_update;
@@ -1050,7 +1081,7 @@ private:
         if (t > last_update)
             last_update = t;
         update.timestamp = t;
-        if (!_subs)
+        if (!has_subscribers)
             return;
         update.value = record_value();
         update.value_ready = true;
@@ -1137,7 +1168,7 @@ private:
         if (held_repeat(text_value() == v, t))
             return;
         Variant previous;
-        if (_subs)
+        if (has_subscribers)
             previous = record_value();
         SysTime previous_timestamp = last_update;
 
@@ -1668,11 +1699,21 @@ __gshared Array!ElementLifecycleHandler _on_element_lifecycle;
 __gshared Array!(Element*) g_historical_elements;
 __gshared uint g_commit_depth;
 __gshared Array!SampleUpdate g_pending_updates;
+__gshared Delivery* g_delivery;
+
+struct Delivery
+{
+    SampleUpdate* immediate;
+    SampleUpdate[] observers;
+    Subscription* next;
+}
 
 // batch updates keep their record/time slices (borrowed until the scope closes); single
 // updates reference write-path temporaries, so deferred they travel as their boxed value
 void submit(ref SampleUpdate update, bool batch)
 {
+    if (!update.element.has_subscribers)
+        return;
     if (g_commit_depth)
     {
         if (!batch)
@@ -1684,33 +1725,66 @@ void submit(ref SampleUpdate update, bool batch)
         g_pending_updates ~= update;
         return;
     }
-    ++g_commit_depth;
-    deliver(update);
-    --g_commit_depth;
-    flush_pending();
+    flush_pending(&update);
 }
 
-void flush_pending()
+void flush_pending(SampleUpdate* immediate = null)
 {
-    while (!g_pending_updates.empty)
+    Delivery frame = Delivery(immediate);
+    g_delivery = &frame;
+    ++g_commit_depth;
+    while (frame.immediate || !g_pending_updates.empty)
     {
-        Array!SampleUpdate updates = g_pending_updates.move;
-        ++g_commit_depth;
-        foreach (ref update; updates)
-            deliver(update);
-        --g_commit_depth;
+        if (frame.immediate)
+            notify_owner(*frame.immediate);
+
+        // Owners can append writes and reallocate the queue. Keep their callback
+        // argument stable and drain those writes before exposing the frame.
+        for (size_t i = 0; i < g_pending_updates.length; ++i)
+        {
+            Element* e = g_pending_updates[i].element;
+            if (e && e.has_property_owner)
+            {
+                SampleUpdate update = g_pending_updates[i];
+                notify_owner(update);
+            }
+        }
+
+        Array!SampleUpdate ready = g_pending_updates.move;
+        frame.observers = ready[];
+        if (frame.immediate && frame.immediate.element)
+            notify_observers(*frame.immediate, frame);
+        frame.immediate = null;
+        foreach (ref update; frame.observers)
+            if (update.element)
+                notify_observers(update, frame);
+        frame.observers = null;
+    }
+    --g_commit_depth;
+    g_delivery = null;
+}
+
+void notify_owner(ref SampleUpdate update)
+{
+    Element* e = update.element;
+    if (e.has_property_owner)
+    {
+        BaseObject owner = cast(BaseObject)cast(void*)(cast(size_t)e._parent & ~size_t(1));
+        if (update.who != &owner.prop_element_changed)
+            owner.prop_element_changed(update);
     }
 }
 
-void deliver(ref SampleUpdate update)
+void notify_observers(ref SampleUpdate update, ref Delivery frame)
 {
-    for (Subscription* s = update.element._subs; s; )
+    for (Subscription* s = update.element._subs; s && update.element; s = frame.next)
     {
-        Subscription* next = s.next;    // a callback may unsubscribe itself
+        // unsubscribe can advance this cursor while the callback is running.
+        frame.next = s.next;
         if (s.callback != update.who)
             s.callback(update);
-        s = next;
     }
+    frame.next = null;
 }
 
 unittest
@@ -2690,15 +2764,79 @@ unittest
     // teardown mid-commit: the dying element's pending updates and dirty listing must vanish
     Element dying;
     dying.format = register_format(f64_held);
+    static struct RemovedObserver
+    {
+        void receive(ref const SampleUpdate) nothrow @nogc { assert(false); }
+    }
+    RemovedObserver removed;
+    dying.subscribe(&removed.receive);
     dying.sync_arm();
     begin_commit();
     dying.write_sample(1.0, from_unix_time_ns(1_000_000));
     assert(g_pending_updates.length == 1);
     assert(g_dirty_elements[].contains(&dying));
     dying.teardown();
-    assert(g_pending_updates.empty);
+    assert(g_pending_updates[0].element is null);
     assert(!g_dirty_elements[].contains(&dying));
     end_commit();
+
+    static struct RetiringObserver
+    {
+        Element* victim;
+        uint calls;
+        void receive(ref const SampleUpdate) nothrow @nogc
+        {
+            ++calls;
+            victim.teardown();
+            victim.subscribe(&receive);
+        }
+    }
+    Element first, later, survivor;
+    first.format = register_format(f64_held);
+    later.format = first.format;
+    survivor.format = first.format;
+    RetiringObserver retiring = RetiringObserver(&later);
+    RetiringObserver surviving = RetiringObserver(&survivor);
+    first.subscribe(&retiring.receive);
+    later.subscribe(&removed.receive);
+    survivor.subscribe(&removed.receive);
+    survivor.subscribe(&surviving.receive);
+    begin_commit();
+    first.write_sample(1.0, from_unix_time_ns(1_000_000));
+    later.write_sample(2.0, from_unix_time_ns(1_000_000));
+    survivor.write_sample(3.0, from_unix_time_ns(1_000_000));
+    end_commit();
+    assert(retiring.calls == 1 && surviving.calls == 1);
+    first.teardown();
+    later.teardown();
+    survivor.teardown();
+
+    static struct RemovingObserver
+    {
+        Element* element;
+        uint visits;
+        uint writes;
+        void remove_next(ref const SampleUpdate) nothrow @nogc
+        {
+            if (++writes == 1)
+            {
+                element.unsubscribe(&skip);
+                element.write_sample(2.0, from_unix_time_ns(2_000_000));
+                assert(visits == 0);
+            }
+        }
+        void skip(ref const SampleUpdate) nothrow @nogc { assert(false); }
+        void visit(ref const SampleUpdate) nothrow @nogc { ++visits; }
+    }
+    Element changing;
+    RemovingObserver removing = RemovingObserver(&changing);
+    changing.format = register_format(f64_held);
+    changing.subscribe(&removing.visit);
+    changing.subscribe(&removing.skip);
+    changing.subscribe(&removing.remove_next);
+    changing.write_sample(1.0, from_unix_time_ns(1_000_000));
+    assert(removing.visits == 2 && removing.writes == 2);
+    changing.teardown();
 
     // TODO: regular-series test returns once regular write_records() and rate-aware tick() are built
 }
