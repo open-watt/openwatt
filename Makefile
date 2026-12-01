@@ -111,9 +111,19 @@ endif
 # Sources (URT_SOURCES already populated by platforms.mk)
 # =======================================================================
 
-APP_SOURCES := $(SRCDIR)/main.d \
-    $(filter-out $(addprefix $(SRCDIR)/,$(FEATURE_EXCLUDES)),$(foreach d,$(FEATURE_DIRS),$(shell find "$(SRCDIR)/$(d)" -type f -name '*.d')))
-SOURCES := $(APP_SOURCES) $(URT_SOURCES)
+# Filesystem enumeration order affects the link layout and packed firmware size.
+APP_SOURCES := $(filter-out $(addprefix $(SRCDIR)/,$(FEATURE_EXCLUDES)),$(foreach d,$(FEATURE_DIRS),$(shell find "$(SRCDIR)/$(d)" -type f -name '*.d')))
+ifeq ($(PLATFORM),bk7231n)
+    # Keep the router and protocols together, and group OpenWatt and uRT drivers.
+    MANAGER_SOURCES := $(filter $(SRCDIR)/manager/%,$(APP_SOURCES))
+    NETWORK_SOURCES := $(filter $(SRCDIR)/router/% $(SRCDIR)/protocol/%,$(APP_SOURCES))
+    DRIVER_SOURCES := $(filter $(SRCDIR)/driver/% $(URT_SRCDIR)/urt/driver/%,$(APP_SOURCES) $(URT_SOURCES))
+    SOURCES := $(SRCDIR)/main.d $(sort $(MANAGER_SOURCES)) $(sort $(NETWORK_SOURCES)) \
+        $(sort $(filter-out $(MANAGER_SOURCES) $(NETWORK_SOURCES) $(DRIVER_SOURCES),$(APP_SOURCES))) \
+        $(sort $(DRIVER_SOURCES)) $(sort $(filter-out $(DRIVER_SOURCES),$(URT_SOURCES)))
+else
+    SOURCES := $(SRCDIR)/main.d $(sort $(APP_SOURCES)) $(sort $(URT_SOURCES))
+endif
 
 DFLAGS := $(DFLAGS) $(FEATURE_DFLAGS)
 
