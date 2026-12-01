@@ -11,8 +11,8 @@ import urt.time;
 
 import apps.energy.appliance;
 import apps.energy.model : read_in_unit;
+import apps.energy.session : ChargeSessionTracker;
 import apps.energy.topology;
-import apps.energy.vehicle;
 
 import manager.collection;
 import manager.component;
@@ -177,7 +177,7 @@ nothrow @nogc:
     }
 
     // TODO: replace the per-tick scan with appliance and component-tree dirtiness.
-    void resync_all(ref TopologyGraph graph)
+    void resync_all(ref TopologyGraph graph, ref ChargeSessionTracker sessions)
     {
         auto col = Collection!Appliance();
 
@@ -191,7 +191,7 @@ nothrow @nogc:
                 continue;
 
             Control synth;
-            synthesize(a, source, synth);
+            synthesize(a, source, sessions, synth);
 
             if (Control* existing = a.id in by_owner)
             {
@@ -204,7 +204,7 @@ nothrow @nogc:
             survivors ~= a.id;
         }
 
-        synthesize_graph_controls(graph, composite_survivors);
+        synthesize_graph_controls(graph, sessions, composite_survivors);
 
         // TODO: O(N*M). Fine at our scale; revisit if appliance count explodes.
         Array!CID to_remove;
@@ -251,7 +251,7 @@ nothrow @nogc:
     }
 
 private:
-    void synthesize_graph_controls(ref TopologyGraph graph, ref Array!CID survivors)
+    void synthesize_graph_controls(ref TopologyGraph graph, ref ChargeSessionTracker sessions, ref Array!CID survivors)
     {
         foreach (link; graph.links[])
         {
@@ -289,14 +289,14 @@ private:
                 Component target_state = target.state_ref;
                 if (target_state is null)
                     target_state = target.device_ref;
-                if (target_state is null && target.vin.length != 0)
-                    target_state = vehicle_for(target.vin);
 
                 if (target_state !is null)
                 {
                     synth.state_e = pick_state_element(target_state);
                     synth.enable_e = pick_enable_element(target_state);
                 }
+                if (synth.state_e is null)
+                    synth.state_e = sessions.soc_floor_element(target);
                 if (synth.state_e is null)
                     synth.state_e = actuator.state_e;
                 if (synth.enable_e is null)
@@ -332,7 +332,7 @@ private:
         return root.find_first_component_by_template_recursive("Light");
     }
 
-    void synthesize(Appliance owner, Component source, ref Control ctl)
+    void synthesize(Appliance owner, Component source, ref ChargeSessionTracker sessions, ref Control ctl)
     {
         ctl.owner = owner;
         ctl.source = source;
@@ -351,6 +351,8 @@ private:
             ctl.state_e = pick_state_element(owner.state_ref);
         if (ctl.state_e is null && owner.device_ref !is null)
             ctl.state_e = pick_state_element(owner.device_ref);
+        if (ctl.state_e is null)
+            ctl.state_e = sessions.soc_floor_element(owner);
     }
 
     void populate_from_power_control(ref Control ctl, Component pc)
@@ -403,9 +405,6 @@ private:
         {
             if (Element* e = bat.find_element("soc"))
                 return e;
-            // Prefer real SOC; soc_floor is only a pessimistic fallback.
-            if (Element* e = bat.find_element("soc_floor"))
-                return e;
             if (Element* e = bat.find_element("state"))
                 return e;
         }
@@ -453,4 +452,92 @@ Duration read_duration(const(Element)* e)
         return Duration.zero;
     // Bare duration constants are already seconds; typed values normalise to them.
     return seconds(cast(long)e.normalised_value());
+}
+
+
+unittest
+{
+    import urt.mem : alloc, free;
+    import urt.si.quantity : Quantity;
+    import urt.si.unit : KilowattHour, Percent;
+    import manager.series : register_value_format;
+    import apps.energy.model : absf;
+
+    alias Energy = Quantity!(float, KilowattHour);
+
+    DeviceTable devices;
+    Device energy, evse_device, car_device;
+    Element* counter;
+    {
+        DeviceBuilder b = devices.create("session-energy");
+        energy = b.device;
+        b.component("vehicle");
+    }
+    scope(exit) free(energy);
+    {
+        DeviceBuilder b = devices.create("session-evse");
+        evse_device = b.device;
+        Component meter = b.component("grid", "EnergyMeter");
+        counter = b.element(meter, "import", register_value_format!Energy());
+        counter.value(Energy(100));
+        b.element(b.component("control", "PowerControl"), "setpoint", register_value_format!float());
+    }
+    scope(exit) free(evse_device);
+
+    Appliance evse = Collection!Appliance().alloc("session-evse");
+    Collection!Appliance().add(evse);
+    Appliance car = Collection!Appliance().alloc("session-car");
+    Collection!Appliance().add(car);
+    scope(exit)
+    {
+        Collection!Appliance().remove(car);
+        free(car);
+        Collection!Appliance().remove(evse);
+        free(evse);
+    }
+    // device= resolves through g_app; vin= binds by id against the local table
+    evse.kind("evse");
+    evse.vin("session-evse");
+    assert(evse.resolve_refs(devices));
+    car.kind("car");
+    car.vin("SESSIONVIN");
+    car.capacity(50);
+
+    TopologyGraph graph;
+    scope(exit) graph.clear();
+    Bus* site = graph.ensure_bus("site");
+    Bus* plug = graph.ensure_bus("plug");
+    Port* grid_side = graph.add_port(evse, site, PortRole.grid, FlowDomain.consume, evse_device.find_component("grid"), 0);
+    Port* car_side = graph.add_port(evse, plug, PortRole.car, FlowDomain.supply, null, 0);
+    graph.add_link(evse, site, plug, grid_side, car_side, 32);
+    graph.add_port(car, plug, PortRole.connection, FlowDomain.consume, null, 0);
+    graph.refresh();
+
+    ChargeSessionTracker sessions;
+    sessions.tick(energy, graph);
+    counter.value(Energy(110));
+    graph.refresh();
+    sessions.tick(energy, graph);
+
+    Element* floor = sessions.soc_floor_element(car);
+    assert(floor && floor is energy.find_element("vehicle.SESSIONVIN.soc_floor"));
+    assert(absf(read_in_unit(floor, Percent) - 17.6f) < 0.01f);
+    assert(read_in_unit(energy.find_element("vehicle.SESSIONVIN.session_delivered"), KilowattHour) == 10);
+
+    ControlRegistry registry = alloc!ControlRegistry();
+    scope(exit) free(registry);
+    registry.resync_all(graph, sessions);
+    Control* composite = car.id in registry.by_target;
+    assert(composite && composite.state_e is floor);
+
+    {
+        DeviceBuilder b = devices.create("SESSIONVIN");
+        car_device = b.device;
+        b.element(b.component(b.component("charge"), "control", "PowerControl"), "setpoint", register_value_format!float());
+    }
+    scope(exit) free(car_device);
+    assert(car.resolve_refs(devices));
+    registry.resync_all(graph, sessions);
+    Control* direct = car.id in registry.by_owner;
+    assert(direct && direct.state_e is floor);
 }

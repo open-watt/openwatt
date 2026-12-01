@@ -74,8 +74,8 @@ Appliances with no device and no meter are valid: they are intent anchors. `cabi
 
 ### Cars
 
-Cars are appliances that move. A vehicle source creates a root Device and a
-dynamic Appliance for each VIN, both named by that VIN. A car then attaches to a
+Cars are appliances that move. A vehicle source creates a root Device for each
+VIN and the energy app adopts it as a dynamic Appliance, both named by that VIN. A car then attaches to a
 circuit named by its VIN. An EVSE that can identify the plugged-in car (e.g.
 Tesla Wall Connector) reports the same VIN as its `car` port's circuit, so the
 pairing is an ordinary circuit join and reshapes automatically on plug/unplug:

@@ -21,6 +21,7 @@ Quick reference for standard component templates and their expected elements.
 | `VehicleDrive` | Vehicle propulsion state and controls | - |
 | `VehicleTyres` | Per-wheel tyre pressure and warnings | - |
 | `Port` | Energy topology connection point | `role`, `flow` |
+| `ChargeSession` | Energy counted over one plug-in | - |
 | `HVAC` | Climate control system | - |
 | `MediaPlayback` | Audio/video playback state and durable controls | - |
 | `WaterHeater` | Hot water tank | `temperature` |
@@ -422,6 +423,9 @@ ports into appliance rows so user-visible devices are the primary objects.
   override them without editing the element. The Tesla TWC exposes `status.vin`
   as the reported identity and aliases `car.circuit` to it.
 - `capacity: A` - Port or conversion/link current limit.
+- `plugged: bool` - A cable is connected at this terminal, for terminals that
+  are plugged and unplugged (EVSE `car`, vehicle `charge`). Its edges bound a
+  [`ChargeSession`](#chargesession).
 - `closed: bool` - Whether this port/link is electrically closed. Missing means
   closed.
 - `phase: int` - Per-phase meter slot to project into this port when a shared
@@ -446,6 +450,8 @@ ports into appliance rows so user-visible devices are the primary objects.
   semantics come from the owning appliance.
 - `solar: Solar` - PV/string data visible through this terminal.
 - `vehicle: Vehicle` - Vehicle data visible through an EVSE car port.
+- `session: ChargeSession` - Energy through this terminal since it was last
+  plugged in.
 
 ### Multi-Port Devices
 
@@ -830,6 +836,28 @@ Static inverter configuration and ratings (analogous to BatteryConfig / SolarCon
 
 ---
 
+## ChargeSession
+
+Energy through a pluggable [`Port`](#port) over one connection, from plug-in to
+unplug. A pause in charging does not end a session; unplugging does, since that
+is the only point where the vehicle can have been driven. It is a separate
+template from `EnergyMeter` because its counters restart at every session:
+`meter` holds the terminal's lifetime counters and power, never reset.
+
+While no session is open, or the source has lost track of it, every field is
+unknown, so a finished session's totals are the last values recorded before the
+gap.
+
+### Optional
+- `start: systime` - When the session opened, or when it was first observed if
+  it was already open. A new value means the counters restarted, or that the
+  source lost track of the session and is observing it afresh.
+- `import: kWh` - Energy into the terminal's device since `start`, in the port's
+  meter sign convention.
+- `export: kWh` - Energy out of the terminal's device since `start`.
+
+---
+
 ## EVSE
 
 Electric Vehicle Supply Equipment (EV charger).
@@ -868,11 +896,14 @@ config can otherwise bind `car=<vehicle-circuit>`.
 
 ## Vehicle
 
-Connected vehicle. Every vehicle is a root Device and a dynamic energy
-Appliance with the same VIN id. The VIN is the canonical cross-source
-identifier shared by Tesla BLE, OVMS, BlueLink, and other vehicle sources.
-The scanner or other source that knows a VIN materialises both objects; users
-do not create a second hand-authored Appliance for it.
+Connected vehicle. Every vehicle is a root Device whose id is its VIN, the
+canonical cross-source identifier shared by Tesla BLE, OVMS, BlueLink, and other
+vehicle sources. Only the source that knows a VIN materialises the Device;
+consumers read it and never create one. When the energy app is present it adopts
+every global Vehicle whose `info.serial_number` is its id as a dynamic Appliance
+with the same id, and keeps its own charge-session figures on the `energy`
+device rather than on the vehicle. Users do not create a second hand-authored
+Appliance for it.
 Removing the source stops live sessions but does not delete the Device,
 Appliance, or recorded series. Once observed, that dataset belongs to the
 installation rather than to the binding that first discovered it.
@@ -914,15 +945,21 @@ willingness-to-accept which the energy app reads when choosing a new setpoint.)
   link status if reported)
 - `battery: Battery` - At minimum populates `soc`; vehicle-specific extension is
   `full_capacity` in kWh (semantically energy capacity, not chemistry Ah) and
-  `usable_soc` (%) excluding the reserve buffer
+  `usable_soc` (%) excluding the reserve buffer. A source either reports
+  `full_capacity` or leaves it to be derived, never both. When the source does
+  not report it, the energy app estimates it from `soc` against
+  `charge.session.import` and publishes `capacity_confidence` (0..1) beside it;
+  `capacity_confidence` is present only on a derived `full_capacity`
 - `charge: Port` - The charge terminal, `role=connection`, `flow=consume`.
   Its `circuit` element publishes the VIN, so a car plugged into an EVSE that
   publishes the same VIN on its `car` port shares a circuit and the two join with
   no configuration.
 - `charge.meter: EnergyMeter` (type: `single-phase` or `three-phase` for typical
   home/destination charging, `dc` for Supercharger / CCS DC fast charging) -
-  `voltage`, `current`, `power`, `import` =
-  current-session energy delivered, `absolute` = lifetime energy delivered to this VIN
+  `voltage`, `current`, `power`, and lifetime `import`/`export` where the
+  source reports them
+- `charge.plugged: bool` - Charge cable connected; see [`Port`](#port)
+- `charge.session: ChargeSession` - Energy since the charge cable was plugged in
 - `charge.control: PowerControl` - Energy-app charge-rate actuator. Charge-only vehicles:
   `kind=continuous, direction=consume, unit=A, min=6, max=<max_amps>, step=1`.
   V2G-capable vehicles: `direction=bidirectional` with the setpoint range extended

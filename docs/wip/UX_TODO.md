@@ -3,6 +3,25 @@
 Client-visible changes land here as dated task sections; UX clients (sync consumers) work
 through them and remove sections as they are absorbed.
 
+## 2026-12-01: charge-session estimates move from the vehicle to the energy device
+
+- `battery.session_delivered` and `battery.soc_floor` no longer appear on a `Vehicle` device.
+  The energy app publishes them on its own `energy` device as `vehicle.<VIN>.session_delivered`
+  (kWh) and `vehicle.<VIN>.soc_floor` (%). Both are NaN between sessions, as before.
+- The energy app no longer creates a `Vehicle` device for an appliance configured with `vin=`;
+  only a vehicle source (the Tesla BLE scanner) does. An appliance whose VIN no source has
+  reported has no vehicle device until one does, so show its session figures from the energy
+  device rather than expecting a vehicle tree.
+- `battery.full_capacity` and `battery.capacity_confidence` stay on the vehicle. When
+  `capacity_confidence` is present, `full_capacity` was estimated by the energy app, not reported
+  by the car; show it as an estimate.
+- A Tesla vehicle's session energy moves from `charge.meter.import` to the new `charge.session`
+  component (template `ChargeSession`): `charge.session.import` (kWh since plug-in) and
+  `charge.session.start` (when the session opened). Both read as unknown while the car is
+  unplugged or a report omits the counter, so a finished session's total is the last value before
+  that gap; a new `start` means the counter restarted or the session is being observed afresh. `charge.meter.import` is gone, since the car reports no lifetime counter.
+- A Tesla vehicle publishes `charge.plugged` (bool), the charge cable state.
+
 ## 2026-11-24: send HELLO first on Sync sessions
 
 openwatt-web and openwatt-droid should send HELLO before subscriptions, per the

@@ -23,7 +23,6 @@ import apps.energy.policy;
 import apps.energy.session;
 import apps.energy.state;
 import apps.energy.topology;
-import apps.energy.vehicle;
 
 import manager;
 import manager.collection;
@@ -74,7 +73,6 @@ nothrow @nogc:
         g_app.register_enum!BusType();
         g_app.register_enum!Coverage();
         g_app.register_enum!PolicyTier();
-        init_vehicle_formats();
 
         g_app.console.register_collection!Appliance();
         g_app.console.register_collection!EnergyLink();
@@ -125,7 +123,10 @@ nothrow @nogc:
         instance.last_topology_rebuild = MonoTime.init;
         _instance = instance;
         foreach (Device d; g_app.devices.values)
+        {
+            adopt_vehicle(d);
             watch_device(d);
+        }
         return true;
     }
 
@@ -168,10 +169,10 @@ nothrow @nogc:
         }
         log_slow_phase("publish_topology", getTime() - t);
         t = getTime();
-        registry.resync_all(manager.graph);
+        registry.resync_all(manager.graph, sessions);
         log_slow_phase("registry.resync_all", getTime() - t);
         t = getTime();
-        sessions.tick(manager.graph);
+        sessions.tick(energy_device, manager.graph);
         log_slow_phase("sessions.tick", getTime() - t);
         t = getTime();
         Collection!Policy().update_all();
@@ -199,6 +200,9 @@ nothrow @nogc:
 
     void on_device_lifecycle(Device d, DeviceLifecycleEvent event)
     {
+        if (event == DeviceLifecycleEvent.destroyed)
+            return;
+        adopt_vehicle(d);
         if (event == DeviceLifecycleEvent.created && started)
             watch_device(d);
     }
@@ -228,7 +232,10 @@ nothrow @nogc:
             return;
         }
         if (event == ComponentEvent.tree_changed || event == ComponentEvent.materialised)
+        {
+            adopt_vehicle(d);
             topology_dirty = true;
+        }
     }
 
     bool consume_topology_rebuild_request()
@@ -237,11 +244,7 @@ nothrow @nogc:
         {
             topology_dirty = false;
             foreach (a; Collection!Appliance().values)
-            {
-                if (a.vin.length != 0 && a.device.length == 0)
-                    vehicle_for(a.vin);
                 a.resolve_refs(g_app.devices);
-            }
             return true;
         }
         return last_topology_rebuild == MonoTime.init;

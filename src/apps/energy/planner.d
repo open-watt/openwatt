@@ -16,7 +16,6 @@ import apps.energy.control;
 import apps.energy.meter;
 import apps.energy.policy;
 import apps.energy.topology;
-import apps.energy.vehicle;
 
 import manager;
 import manager.collection;
@@ -395,10 +394,7 @@ float appliance_battery_capacity_kwh(Appliance a, TopologyGraph* graph = null)
         if (graph_capacity == graph_capacity)
             return graph_capacity;
     }
-    Component c = a.device_ref;
-    if (c is null && a.vin.length != 0)
-        c = vehicle_for(a.vin);
-    return battery_capacity_kwh(c);
+    return battery_capacity_kwh(a.device_ref);
 }
 
 bool sum_battery_stores(Island* island, ref TopologyGraph graph, ref IslandBudget b)

@@ -969,7 +969,7 @@ private void publish_meter_value(ref DeviceBuilder energy, const(char)[] base, c
 
 private:
 
-__gshared const String[7] energy_component_ids = [
+__gshared const String[8] energy_component_ids = [
     StringLit!"topology",
     StringLit!"circuit",
     StringLit!"islands",
@@ -977,6 +977,7 @@ __gshared const String[7] energy_component_ids = [
     StringLit!"allocation",
     StringLit!"control_path",
     StringLit!"config",
+    StringLit!"vehicle",
 ];
 
 unittest

@@ -1,19 +1,13 @@
-module apps.energy.vehicle;
+module protocol.tesla.vehicle_device;
 
 import urt.format.json;
-import urt.lifetime;
-import urt.log : writeError;
-import urt.map;
 import urt.mem;
 import urt.meta : Alias;
 import urt.si.unit;
 import urt.string;
 import urt.time : dur, getTime, MonoTime, SysTime;
 
-import apps.energy.appliance;
-
 import manager;
-import manager.collection;
 import manager.component;
 import manager.device;
 import manager.element;
@@ -25,7 +19,7 @@ import protocol.http.message;
 nothrow @nogc:
 
 
-void init_vehicle_formats()
+void register_vehicle_formats()
 {
     foreach (i, ref f; vehicle_element_formats)
     {
@@ -44,31 +38,7 @@ void init_vehicle_formats()
     }
 }
 
-void add_capacity_sample(const(char)[] vin, float estimate_kwh, float weight)
-{
-    if (!(estimate_kwh >= 40.0f && estimate_kwh <= 150.0f) || !(weight > 0))
-        return;
-
-    CapacityEstimate* estimate = vin in g_capacity_estimates;
-    if (!estimate)
-    {
-        String key = vin.make_string();
-        estimate = &g_capacity_estimates.replace(key.move, CapacityEstimate.init);
-    }
-    estimate.sum_weighted += estimate_kwh * weight;
-    estimate.weight_total += weight;
-    ++estimate.sample_count;
-
-    if (Device* vehicle = vin in g_app.devices)
-    {
-        float confidence = estimate.sample_count >= 10 ? 1.0f : estimate.sample_count / 10.0f;
-        vehicle.write_element("battery.full_capacity", estimate.mean_kwh);
-        vehicle.write_element("battery.capacity_confidence", confidence);
-    }
-}
-
-
-Component vehicle_for(const(char)[] vin)
+Device vehicle_for(const(char)[] vin)
 {
     DeviceBuilder builder = g_app.devices.open(vin);
     Device vehicle = builder.device;
@@ -83,44 +53,6 @@ Component vehicle_for(const(char)[] vin)
         enrich_from_nhtsa(vehicle, vin);
     }
     return vehicle;
-}
-
-
-Appliance vehicle_appliance_for(const(char)[] vin)
-{
-    Component vehicle = vehicle_for(vin);
-
-    auto appliances = Collection!Appliance();
-    Appliance appliance = appliances.get(vin);
-    if (!appliance)
-    {
-        // TODO: remove compatibility lookup after configured vehicle appliances migrate to VIN IDs.
-        foreach (Appliance candidate; appliances.values)
-        {
-            if (candidate.vin == vin)
-            {
-                appliance = candidate;
-                Element* friendly_name = vehicle.find_element("info.name");
-                if (friendly_name && friendly_name.record_update() == SysTime())
-                    friendly_name.value(candidate.name[]);
-                break;
-            }
-        }
-    }
-    if (!appliance)
-    {
-        appliance = appliances.alloc(vin, ObjectFlags.dynamic);
-        if (!appliance)
-        {
-            writeError("could not create vehicle appliance for VIN '", vin, "'");
-            return null;
-        }
-        appliances.add(appliance);
-    }
-
-    appliance.vin(vin);
-    appliance.resolve_refs(g_app.devices);
-    return appliance;
 }
 
 
@@ -148,18 +80,7 @@ struct VINInfo
     int model_year;
 }
 
-struct CapacityEstimate
-{
-    float sum_weighted;
-    float weight_total;
-    uint sample_count;
-
-    float mean_kwh() const pure nothrow @nogc
-        => weight_total > 0 ? sum_weighted / weight_total : float.nan;
-}
-
 __gshared FormatId[vehicle_elements.length] vehicle_element_formats;
-__gshared Map!(String, CapacityEstimate) g_capacity_estimates;
 
 static immutable vehicle_components = make_table!([
     "info", "DeviceInfo",
@@ -168,6 +89,7 @@ static immutable vehicle_components = make_table!([
     "charge", "Port",
     "charge.meter", "EnergyMeter",
     "charge.control", "PowerControl",
+    "charge.session", "ChargeSession",
     "charging", "VehicleCharging",
     "hvac", "HVAC",
     "access", "VehicleAccess",
@@ -206,7 +128,7 @@ static immutable vehicle_elements = make_table!([
     "charge.meter.voltage",
     "charge.meter.current",
     "charge.meter.power",
-    "charge.meter.import",
+    "charge.session.import",
     "charge.meter.type",
     "charge.control.kind",
     "charge.control.direction",
@@ -254,8 +176,6 @@ static immutable vehicle_elements = make_table!([
     "tyres.front_right.warning",
     "tyres.rear_left.warning",
     "tyres.rear_right.warning",
-    "battery.session_delivered",
-    "battery.soc_floor",
     "hvac.steering_wheel.heating_level",
     "hvac.steering_wheel.heater",
     "hvac.seats.front_left.heating_level",
@@ -269,6 +189,8 @@ static immutable vehicle_elements = make_table!([
     "hvac.seats.third_row_right.heating_level",
     "hvac.seats.front_left.cooling_level",
     "hvac.seats.front_right.cooling_level",
+    "charge.plugged",
+    "charge.session.start",
 ]);
 
 static immutable VehicleElementType[vehicle_elements.length] vehicle_element_types =
@@ -285,7 +207,8 @@ static immutable VehicleElementType[vehicle_elements.length] vehicle_element_typ
     Type.float_, Type.int_, Type.float_, Type.float_, Type.float_, Type.float_, Type.float_,
     Type.float_, Type.float_, Type.float_, Type.float_, Type.bool_, Type.bool_, Type.bool_,
     Type.bool_,
-    Type.float_, Type.float_, Type.int_, Type.bool_, Type.int_, Type.int_, Type.int_, Type.int_, Type.int_, Type.int_, Type.int_, Type.int_, Type.int_, Type.int_, Type.int_,
+    Type.int_, Type.bool_, Type.int_, Type.int_, Type.int_, Type.int_, Type.int_, Type.int_, Type.int_, Type.int_, Type.int_, Type.int_, Type.int_,
+    Type.bool_, Type.time,
 ];
 
 static immutable ubyte['Y' - '1' + 1] vin_year_ordinals =
@@ -324,7 +247,8 @@ static immutable ScaledUnit[vehicle_elements.length] vehicle_element_units =
     ScaledUnits.kilometre_per_hour, ScaledUnits.kilowatt, ScaledUnits.kilometre, ScaledUnits.degree,
     ScaledUnits.degree, ScaledUnits.degree, ScaledUnits.metre, ScaledUnit(Pascal, 5), ScaledUnit(Pascal, 5),
     ScaledUnit(Pascal, 5), ScaledUnit(Pascal, 5), none, none, none, none,
-    ScaledUnits.kilowatt_hour, ScaledUnits.percent, none, none, none, none, none, none, none, none, none, none, none, none, none,
+    none, none, none, none, none, none, none, none, none, none, none, none, none,
+    none, none,
 ];
 
 
