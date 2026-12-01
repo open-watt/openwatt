@@ -779,6 +779,17 @@ protected:
         sync_state_free(slot);
     }
 
+package(manager):
+    final void prop_element_changed(ref const SampleUpdate update)
+    {
+        size_t index = update.element - _prop_elements;
+        ref const Property p = *_typeInfo.properties[index];
+        // a proxy's elements carry the authority's echo; reacting locally would drive absent hardware
+        if (p.on_change && !_is_remote)
+            p.on_change(this, update);
+        mark_dirty(index);
+    }
+
 private:
     package CID _id;
     String _comment;
@@ -818,18 +829,8 @@ private:
             const(Variant)* def = p.default_value(scratch);
             if (def && !def.isNull)
                 e.try_set(*def);
-            e.subscribe(&prop_element_changed); // after the default write: defaults are not changes
+            e.bind_property_owner(this); // after the default write: defaults are not changes
         }
-    }
-
-    void prop_element_changed(ref const SampleUpdate update)
-    {
-        size_t index = update.element - _prop_elements;
-        ref const Property p = *_typeInfo.properties[index];
-        // a proxy's elements carry the authority's echo; reacting locally would drive absent hardware
-        if (p.on_change && !_is_remote)
-            p.on_change(this, update);
-        mark_dirty(index);
     }
 }
 
@@ -1963,6 +1964,10 @@ unittest
 
         ~this() {}
 
+        bool cascade;
+        Element* retire;
+        ElemTestObject retire_owner;
+        uint stale_deliveries;
         uint changes;
         uint checks;
         String last_previous;
@@ -1975,6 +1980,24 @@ unittest
         void bump()
         {
             ++changes;
+            if (retire_owner)
+            {
+                item_table(0).remove(retire_owner.id);
+                free(retire_owner);
+                retire_owner = null;
+            }
+            if (retire)
+            {
+                retire.teardown();
+                retire.subscribe(&replacement);
+            }
+            if (cascade)
+                prop_write!(ElemTestObject, "mode")(TestMode.idle);
+        }
+
+        void replacement(ref const SampleUpdate)
+        {
+            ++stale_deliveries;
         }
 
         const(char)[] checked_check(ref uint value)
@@ -2063,10 +2086,12 @@ unittest
     {
         ElemTestObject owner;
         uint observed_changes;
+        String observed_previous;
 
         void receive(ref const SampleUpdate update) nothrow @nogc
         {
             observed_changes = owner.changes;
+            observed_previous = owner.last_previous;
         }
     }
     Observer observer = Observer(o);
@@ -2228,6 +2253,54 @@ unittest
     table.remove(target3.id);
     free(target2);
     free(target3);
+
+    // The originator is skipped independently of the property owner, including in a batch.
+    import manager.element : begin_commit, end_commit;
+    Element* gain_element = &o.prop_element(gain);
+    assert(gain_element.parent is null);
+    gain_element.subscribe(&observer.receive);
+    uint changes = o.changes;
+    uint observed = observer.observed_changes;
+    begin_commit();
+    assert(gain_element.try_write(8u, getSysTime(), &observer.receive) is null);
+    assert(o.changes == changes);
+    end_commit();
+    assert(o.changes == changes + 1 && observer.observed_changes == observed);
+
+    gain_element.unsubscribe(&observer.receive);
+    // The first observer sees both a later property's owner and the owner of a
+    // write it triggers. The explicit nested scope must not flush early.
+    o.last_previous = String();
+    o.cascade = true;
+    enum offset_element = prop_index!(ElemTestObject, "offset");
+    o.prop_element(offset_element).subscribe(&observer.receive);
+    begin_commit();
+    o.prop_write!(ElemTestObject, "offset")(3u);
+    begin_commit();
+    o.prop_write!(ElemTestObject, "gain")(9u);
+    end_commit();
+    assert(o.changes == changes + 1 && !observer.observed_previous);
+    end_commit();
+    assert(observer.observed_changes == changes + 2 && observer.observed_previous[] == "run");
+    o.prop_element(offset_element).unsubscribe(&observer.receive);
+    o.cascade = false;
+    assert(gain_element.try_write(6u) is null);
+    assert(o.changes == changes + 3);
+
+    // Reusing the subscriber list makes a stale delivery observable after teardown.
+    ElemTestObject doomed = alloc!ElemTestObject(table.allocate("doomed", 0));
+    table.bind(doomed.id, doomed);
+    doomed.prop_element(gain).subscribe(&o.replacement);
+    begin_commit();
+    o.prop_write!(ElemTestObject, "gain")(8u);
+    doomed.prop_write!(ElemTestObject, "gain")(9u);
+    o.retire_owner = doomed;
+    end_commit();
+    assert(o.retire_owner is null && o.stale_deliveries == 0);
+
+    o.retire = gain_element;
+    assert(gain_element.try_write(7u) is null);
+    assert(o.changes == changes + 5 && o.stale_deliveries == 0);
 
     table.remove(o.id);
     free(o);
