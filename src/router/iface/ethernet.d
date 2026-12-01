@@ -954,7 +954,7 @@ unittest
     import manager.console : Console, Session;
     import urt.string : StringLit;
 
-    static class Link : EthernetStation
+    static class MacPingTestLink : EthernetStation
     {
         enum type_name = "mac-ping-test-link";
     nothrow @nogc:
@@ -962,13 +962,13 @@ unittest
         ~this() {}
         this(CID id, ObjectFlags flags = ObjectFlags.none)
         {
-            super(collection_type_info!Link, id, flags);
+            super(collection_type_info!MacPingTestLink, id, flags);
             _state = State.running;
         }
         override void medium_tx(Packet* packet) { packet_free(packet); }
     }
-    Link first = Collection!Link().create("mac-ping-test-first");
-    Link second = Collection!Link().create("mac-ping-test-second");
+    auto first = Collection!MacPingTestLink().create("mac-ping-test-first");
+    auto second = Collection!MacPingTestLink().create("mac-ping-test-second");
     scope(exit)
     {
         first.destroy();
