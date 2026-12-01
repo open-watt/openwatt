@@ -1,4 +1,4 @@
-name: BL808 checkout order probe
+name: Scoped source order reproducibility probe
 
 on:
   workflow_dispatch:
@@ -7,31 +7,56 @@ permissions:
   contents: read
 
 jobs:
-  bl808-order:
+  firmware:
     runs-on: ubuntu-latest
     strategy:
       matrix:
+        target: [bl808, bk7231n]
         replica: [1, 2]
+        include:
+          - target: bl808
+            toolchain: riscv64-unknown-elf
+          - target: bk7231n
+            toolchain: arm-none-eabi
       fail-fast: false
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: 046552ddd4a89fc898473ed3e9e55efae286a224
+          ref: 66eadf6a31abc3d4e4e717dd2b72d8ea9925e31b
           submodules: recursive
           fetch-depth: 1
           persist-credentials: false
 
       - uses: dlang-community/setup-dlang@v2
         with:
-          compiler: ldc
+          compiler: ldc-1.43.0
 
       - uses: ./.github/actions/apt-install
         with:
-          key: riscv64-unknown-elf
-          packages: gcc-riscv64-unknown-elf picolibc-riscv64-unknown-elf
+          key: ${{ matrix.toolchain }}
+          packages: gcc-${{ matrix.toolchain }} picolibc-${{ matrix.toolchain }}${{ matrix.target == 'bk7231n' && ' libnewlib-arm-none-eabi' || '' }}
 
-      - name: Build BL808 without sorting
+      - uses: actions/checkout@v5
+        if: matrix.target == 'bk7231n'
+        with:
+          repository: openshwprojects/OpenBK7231N
+          ref: 244bdfe86a1dd4324038814f3ebb8ebb24117dfb
+          path: .beken-sdk/sdk/OpenBK7231N
+          sparse-checkout: platforms/bk7231n/bk7231n_os/beken378
+          persist-credentials: false
+
+      - name: Build and hash exact PR firmware
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
-          timeout 180 make -j$(nproc) PLATFORM=bl808 CONFIG=release
-          wc -c bin/bl808_release/fw.bin bin/bl808_d0_release/d0fw.bin
-          sha256sum obj/bl808_release/sources.rsp obj/bl808_d0_release/sources.rsp bin/bl808_release/fw.bin bin/bl808_d0_release/d0fw.bin
+          git rev-parse HEAD
+          args=()
+          outputs=("obj/${TARGET}_release/sources.rsp" "bin/${TARGET}_release/fw.bin")
+          if [[ "$TARGET" == bk7231n ]]; then
+            args=(BK_SDK_ROOT=.beken-sdk "CC=arm-none-eabi-gcc --specs=picolibc.specs")
+          else
+            outputs+=(obj/bl808_d0_release/sources.rsp bin/bl808_d0_release/d0fw.bin)
+          fi
+          timeout 180 make -j$(nproc) PLATFORM="$TARGET" CONFIG=release "${args[@]}"
+          wc -c "${outputs[@]}"
+          sha256sum "${outputs[@]}"
