@@ -205,10 +205,13 @@ jobs:
             build_name: stm32h7_devebox-h7xx-m
             size_key: devebox-h7xx-m
           - platform: bk7231n
+            runner: ubuntu-24.04
             toolchain: arm-none-eabi
+            packages: gcc-arm-none-eabi picolibc-arm-none-eabi python3.12-venv
             sdk_ref: 244bdfe86a1dd4324038814f3ebb8ebb24117dfb
             uf_ref: 0eff617610cc97e0d134bb8136cebb518a2a403b
             uf_sha256: de97f124582080a59e2640cf59831fe18562af3779c40325dbd23bd85be5173e
+            packer_version: '4.14.4'
             # The vendor SDK needs the same C library headers as the firmware.
             make_args: BK_SDK_ROOT=.beken-sdk BK_TUYA_UF_LIB=.beken-sdk/libtuya_iot.a CC='arm-none-eabi-gcc --specs=picolibc.specs'
       fail-fast: false
@@ -244,7 +247,7 @@ jobs:
         uses: actions/cache@v5
         with:
           path: .beken-sdk
-          key: beken-sdk-v2-${{ runner.os }}-${{ runner.arch }}-${{ matrix.sdk_ref }}-uf-${{ matrix.uf_sha256 }}
+          key: beken-sdk-v2-${{ matrix.runner }}-${{ runner.arch }}-${{ matrix.sdk_ref }}-uf-${{ matrix.uf_sha256 }}-ltchiptool-${{ matrix.packer_version }}-py312
 
       - name: Prepare BK7231N SDK
         if: matrix.platform == 'bk7231n' && steps.beken-sdk.outputs.cache-hit != 'true'
@@ -253,6 +256,7 @@ jobs:
           SDK_REF: ${{ matrix.sdk_ref }}
           UF_REF: ${{ matrix.uf_ref }}
           UF_SHA256: ${{ matrix.uf_sha256 }}
+          PACKER_VERSION: ${{ matrix.packer_version }}
         run: |
           sdk=.beken-sdk/sdk/OpenBK7231N
           git init -q "$sdk"
@@ -263,6 +267,8 @@ jobs:
           curl -fsSL --retry 3 -o .beken-sdk/libtuya_iot.a \
             "https://raw.githubusercontent.com/tuya/tuya-iotos-embeded-sdk-wifi-ble-bk7231n/$UF_REF/sdk/lib/libtuya_iot.a"
           printf '%s  .beken-sdk/libtuya_iot.a\n' "$UF_SHA256" | sha256sum --check
+          /usr/bin/python3.12 -m venv .beken-sdk/pack-venv
+          .beken-sdk/pack-venv/bin/python -m pip install "ltchiptool==$PACKER_VERSION"
 
       - name: Build and measure image
         id: measure
@@ -272,6 +278,7 @@ jobs:
           SIZE_KEY: ${{ matrix.size_key || matrix.platform }}
           BIN_DIR: bin/${{ matrix.build_name || matrix.platform }}_release
           GCC: ${{ matrix.toolchain }}-gcc
+          BK_PACK_PYTHON: ${{ matrix.platform == 'bk7231n' && '.beken-sdk/pack-venv/bin/python' || 'python3' }}
         run: |
           build_log="$RUNNER_TEMP/firmware-build.log"
           status=0
@@ -299,13 +306,31 @@ jobs:
           fi
 
       - name: Upload firmware
-        if: ${{ github.event_name == 'push' && steps.measure.outputs.packed == 'true' }}
+        if: ${{ github.event_name == 'push' && matrix.platform != 'bk7231n' && steps.measure.outputs.packed == 'true' }}
         uses: actions/upload-artifact@v6
         with:
           name: firmware_${{ matrix.artifact || matrix.build_name || matrix.platform }}
           path: |
             bin/${{ matrix.build_name || matrix.platform }}_release/${{ matrix.image || 'fw.bin' }}
             bin/${{ matrix.build_name || matrix.platform }}_release/fw.uf2
+          if-no-files-found: error
+          overwrite: true
+
+      - name: Upload BK7231N UART image
+        if: ${{ matrix.platform == 'bk7231n' && steps.measure.outputs.packed == 'true' }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: firmware_bk7231n
+          path: bin/${{ matrix.build_name || matrix.platform }}_release/openwatt.bin
+          if-no-files-found: error
+          overwrite: true
+
+      - name: Upload BK7231N OTA image
+        if: ${{ matrix.platform == 'bk7231n' && steps.measure.outputs.packed == 'true' }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: firmware_bk7231n_ota
+          path: bin/${{ matrix.build_name || matrix.platform }}_release/openwatt.rbl
           if-no-files-found: error
           overwrite: true
 

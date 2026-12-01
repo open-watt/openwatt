@@ -409,6 +409,12 @@ endif
 ifeq ($(PLATFORM),rp2350)
     EXTRA_ARTEFACTS := $(TARGETDIR)/fw.uf2
 endif
+ifeq ($(PLATFORM),bk7231n)
+    BK_PACK_PYTHON ?= python3
+    BK_IMAGE_TOOL := tools/pack_bk7231n.py
+    BK_IMAGE_STAMP := $(TARGETDIR)/.bk7231n-images
+    EXTRA_ARTEFACTS := $(TARGETDIR)/openwatt.bin $(TARGETDIR)/openwatt.rbl
+endif
 BL808_IMAGE_TOOL := $(URT_DIR)/tools/bl808_image.py
 # D0=0 leaves out the D0 expansion core: the image carries an empty payload and D0 stays halted.
 D0 ?= 1
@@ -491,6 +497,26 @@ bk7231-clean:
 $(BK_BEKEN_LIB): bk7231-sdk
 endif
 
+ifeq ($(PLATFORM),bk7231n)
+$(TARGETDIR)/fw.bin: $(TARGET) $(RAM_IMAGE_PACKER)
+	arm-none-eabi-objcopy -O binary -R .bss -R .tbss -R '.tbss.*' -R .ARM.attributes -R '.debug*' $< $@.tmp
+	python3 $(RAM_IMAGE_PACKER) --nm $(BAREMETAL_NM) --format $(RAM_IMAGE) $< $@.tmp
+	mv -f $@.tmp $@
+	-@$(BINSTATS) $(TARGET) --image $@ $(BINSTATS_LEDGER)
+
+# Share one recipe even on GNU Make versions without grouped targets.
+$(EXTRA_ARTEFACTS): | $(BK_IMAGE_STAMP) ;
+
+ifneq ($(words $(wildcard $(EXTRA_ARTEFACTS))),2)
+.PHONY: bk7231n-repack
+$(BK_IMAGE_STAMP): bk7231n-repack
+endif
+
+$(BK_IMAGE_STAMP): $(TARGETDIR)/fw.bin $(BK_IMAGE_TOOL)
+	$(BK_PACK_PYTHON) $(BK_IMAGE_TOOL) $(TARGETDIR)/fw.bin $(TARGETDIR)/openwatt.bin $(TARGETDIR)/openwatt.rbl
+	@echo packed > "$@"
+endif
+
 $(TARGET):
 	mkdir -p $(OBJDIR) $(TARGETDIR)
 	@tmp=$$(mktemp "$(RSPFILE).XXXXXX") && echo $$OW_SOURCES > "$$tmp" && $(call publish_tmp,$(RSPFILE))
@@ -504,7 +530,7 @@ endif
 ifeq ($(PLATFORM),bl618)
 	riscv64-unknown-elf-objcopy -O binary $(TARGET) $(TARGETDIR)/fw.bin
 endif
-ifneq ($(filter bk7231n bk7231t,$(PLATFORM)),)
+ifeq ($(PLATFORM),bk7231t)
 	arm-none-eabi-objcopy -O binary -R .bss -R .tbss -R '.tbss.*' -R .ARM.attributes -R '.debug*' $(TARGET) $(TARGETDIR)/fw.bin
 	python3 $(RAM_IMAGE_PACKER) --nm $(BAREMETAL_NM) --format $(RAM_IMAGE) $(TARGET) $(TARGETDIR)/fw.bin
 endif
@@ -520,7 +546,7 @@ ifneq ($(filter esp%,$(PLATFORM)),)
 	@echo "=== D object ready: $(TARGET) ==="
 	@echo "To build flashable firmware:  make esp-idf-build PLATFORM=$(PLATFORM)$(if $(BOARD), BOARD=$(BOARD)) CONFIG=$(CONFIG)"
 	@echo "To flash:                     make esp-flash PLATFORM=$(PLATFORM)$(if $(BOARD), BOARD=$(BOARD))"
-else ifneq ($(PLATFORM),bl808)
+else ifeq ($(filter bl808 bk7231n,$(PLATFORM)),)
 	-@$(BINSTATS) $(TARGET) $(if $(BINSTATS_IMAGE),--image $(TARGETDIR)/$(BINSTATS_IMAGE)) $(BINSTATS_LEDGER)
 endif
 	@tmp=$$(mktemp "$(BUILD_STAMP).XXXXXX") && printf 'STAMPED_FLAGS := |%s|\nSTAMPED_SOURCES := %s\n' "$$OW_STAMP_FLAGS" "$$OW_STAMP_SOURCES" > "$$tmp" && $(call publish_tmp,$(BUILD_STAMP))
