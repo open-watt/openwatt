@@ -1401,7 +1401,7 @@ protected:
     }
 
 private:
-    protected override const(char)[] apply_mac(ref MACAddress value)
+    protected override const(char)[] apply_mac(ref const MACAddress value)
     {
         auto r = dyn_cast!LinuxWifiRadio(radio);
         if (!r)
@@ -1784,7 +1784,7 @@ protected:
         return super.status_message();
     }
 
-    protected override const(char)[] apply_mac(ref MACAddress value)
+    protected override const(char)[] apply_mac(ref const MACAddress value)
     {
         auto vif = current_vif();
         if (vif.length == 0)

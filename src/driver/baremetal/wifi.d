@@ -764,7 +764,7 @@ protected:
     }
 
 protected:
-    override const(char)[] apply_mac(ref MACAddress value)
+    override const(char)[] apply_mac(ref const MACAddress value)
     {
         if (value == MACAddress.init || value.is_multicast)
             return "not a valid unicast hardware address";
@@ -1054,7 +1054,7 @@ protected:
     }
 
 protected:
-    override const(char)[] apply_mac(ref MACAddress value)
+    override const(char)[] apply_mac(ref const MACAddress value)
     {
         if (value == MACAddress.init || value.is_multicast)
             return "not a valid unicast hardware address";

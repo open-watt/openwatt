@@ -118,15 +118,15 @@ nothrow @nogc:
     final float actual_rx_gap() const
         => uart_rx_timing(_uart).gap / 10.0f;
 
-    static const(char)[] data_bits_check(ref ubyte value)
+    static const(char)[] data_bits_check(ubyte value)
         => (uart_data_bits >> value) & 1 ? null : "the UART does not take that many data bits";
-    static const(char)[] parity_check(ref Parity value)
+    static const(char)[] parity_check(Parity value)
         => (uart_parities >> value) & 1 ? null : "the UART does not support that parity";
-    static const(char)[] stop_bits_check(ref StopBits value)
+    static const(char)[] stop_bits_check(StopBits value)
         => (uart_stop_bits >> value) & 1 ? null : "the UART does not support that many stop bits";
-    static const(char)[] flow_control_check(ref FlowControl value)
+    static const(char)[] flow_control_check(FlowControl value)
         => (uart_flow_controls >> value) & 1 ? null : "the UART does not support that flow control";
-    static const(char)[] rx_latency_check(ref Duration value)
+    static const(char)[] rx_latency_check(Duration value)
         => value > Duration.zero && value <= usecs(uint.max) ? null : "rx-latency must be positive";
 
     // An open port takes new settings in place, so a peer watching its modem lines sees no reopen; a frame the change

@@ -91,7 +91,7 @@ protected:
     override int wire_send(const(ubyte)[] frame)
         => port_send(_port, frame);
 
-    override const(char)[] apply_mac(ref MACAddress value)
+    override const(char)[] apply_mac(ref const MACAddress value)
         => port_apply_mac(_port, value);
 
     override bool carrier() const

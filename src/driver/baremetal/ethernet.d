@@ -235,7 +235,7 @@ protected:
         return super.shutdown();
     }
 
-    override const(char)[] apply_mac(ref MACAddress value)
+    override const(char)[] apply_mac(ref const MACAddress value)
         => port_apply_mac(_port, value);
 
     override int wire_send(const(ubyte)[] frame)
@@ -407,7 +407,7 @@ bool port_address(ref MacPort p, out MACAddress hardware)
     return eth_get_hardware_address(p.eth.mac, p.eth.port, hardware.b).succeeded;
 }
 
-const(char)[] port_apply_mac(ref MacPort p, ref MACAddress value)
+const(char)[] port_apply_mac(ref MacPort p, ref const MACAddress value)
 {
     if (value == MACAddress.init || value.is_multicast)
         return "not a valid unicast hardware address";

@@ -108,7 +108,7 @@ nothrow @nogc:
         return super.shutdown();
     }
 
-    protected override const(char)[] apply_mac(ref MACAddress value)
+    protected override const(char)[] apply_mac(ref const MACAddress value)
     {
         int ifindex = _raw.valid ? _raw.ifindex : netlink_ifindex(_adapter[]);
         if (ifindex == 0)
