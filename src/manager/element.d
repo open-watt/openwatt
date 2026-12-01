@@ -688,8 +688,10 @@ public:
                 return;
         Subscription* n = alloc!Subscription();
         n.callback = callback;
-        n.next = _subs;
-        _subs = n;
+        // A property subscribes its owner first so its change handler runs before observers.
+        Subscription** slot = _subs ? &_subs.next : &_subs;
+        n.next = *slot;
+        *slot = n;
     }
 
     // a write enlists in the dirty sweep while any sync peer has the element armed, and its

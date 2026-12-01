@@ -2059,8 +2059,22 @@ unittest
     assert(!(o.props_set & (ulong(1) << gain)));
 
     // console-shaped writes convert, validate, store, and notify
+    static struct Observer
+    {
+        ElemTestObject owner;
+        uint observed_changes;
+
+        void receive(ref const SampleUpdate update) nothrow @nogc
+        {
+            observed_changes = owner.changes;
+        }
+    }
+    Observer observer = Observer(o);
+    o.prop_element(gain).subscribe(&observer.receive);
     Variant v = Variant(5);
     assert(o.set("gain", v));
+    assert(observer.observed_changes == 1);
+    o.prop_element(gain).unsubscribe(&observer.receive);
     assert(o.prop_read!(ElemTestObject, "gain") == 5);
     assert(o.changes == 1);
     assert(o.props_set & (ulong(1) << gain));
