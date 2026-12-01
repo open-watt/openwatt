@@ -72,7 +72,6 @@
     <DCompile Include="src\apps\energy\session.d" />
     <DCompile Include="src\apps\energy\state.d" />
     <DCompile Include="src\apps\energy\topology.d" />
-    <DCompile Include="src\apps\energy\vehicle.d" />
     <DCompile Include="src\apps\ota\package.d" />
     <DCompile Include="src\devices\goodwe\scanner.d" />
     <DCompile Include="src\driver\baremetal\ble.d" />
@@ -298,6 +297,7 @@
     <DCompile Include="src\protocol\tesla\twc.d" />
     <DCompile Include="src\protocol\tesla\vehicle_codec.d" />
     <DCompile Include="src\protocol\tesla\vehicle_crypto.d" />
+    <DCompile Include="src\protocol\tesla\vehicle_device.d" />
     <DCompile Include="src\protocol\tesla\vehicle_retry.d" />
     <DCompile Include="src\protocol\tesla\vehicle_scanner.d" />
     <DCompile Include="src\protocol\tesla\vehicle_session.d" />

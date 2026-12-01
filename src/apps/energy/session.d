@@ -2,6 +2,7 @@ module apps.energy.session;
 
 import urt.map;
 import urt.mem;
+import urt.mem.temp : tconcat;
 import urt.si.quantity : Quantity;
 import urt.si.unit : KilowattHour, Percent;
 import urt.string;
@@ -10,12 +11,12 @@ import urt.time;
 import apps.energy.appliance;
 import apps.energy.meter : MeterField;
 import apps.energy.model : read_in_unit;
+import apps.energy.state : PublishSlot;
 import apps.energy.topology;
-import apps.energy.vehicle : vehicle_for;
 
 import manager.collection;
-import manager.device : DeviceBuilder;
 import manager.component;
+import manager.device : Device;
 import manager.element;
 
 nothrow @nogc:
@@ -34,7 +35,13 @@ nothrow @nogc:
 
     enum session_gap_grace = dur!"seconds"(15);
 
-    void tick(ref TopologyGraph graph)
+    Element* soc_floor_element(Appliance car)
+    {
+        Session* s = car.vin in sessions;
+        return s ? s.soc_floor.element : null;
+    }
+
+    void tick(Device energy, ref TopologyGraph graph)
     {
         foreach (Appliance a; Collection!Appliance().values)
         {
@@ -58,7 +65,7 @@ nothrow @nogc:
                     {
                         s.active = false;
                         s.nan_since = MonoTime.init;
-                        publish(a, float.nan, float.nan);
+                        publish(energy, a.vin, *s, float.nan);
                     }
                 }
                 continue;
@@ -93,7 +100,7 @@ nothrow @nogc:
                 if (soc_floor > 100)
                     soc_floor = 100;
             }
-            publish(a, s.delivered_kwh, soc_floor);
+            publish(energy, a.vin, *s, soc_floor);
         }
     }
 
@@ -104,6 +111,8 @@ private:
         float last_import_kwh = float.nan;
         float delivered_kwh = 0;
         MonoTime nan_since;
+        PublishSlot session_delivered;
+        PublishSlot soc_floor;
     }
 
     Map!(String, Session) sessions;
@@ -139,7 +148,7 @@ private:
 
     float capacity_kwh(Appliance car)
     {
-        if (Component v = vehicle_for(car.vin))
+        if (Component v = car.device_ref)
         {
             if (Element* e = v.find_element("battery.full_capacity"))
             {
@@ -154,13 +163,12 @@ private:
         return car.capacity;
     }
 
-    void publish(Appliance car, float delivered_kwh, float soc_floor)
+    void publish(Device energy, const(char)[] vin, ref Session s, float soc_floor)
     {
-        Component v = vehicle_for(car.vin);
-        if (v is null)
-            return;
-        v.write_element("battery.session_delivered", delivered_kwh);
+        SysTime now = getSysTime();
+        float delivered_kwh = s.active ? s.delivered_kwh : float.nan;
+        s.session_delivered.write(energy, tconcat("vehicle.", vin, ".session_delivered"), Quantity!(float, KilowattHour)(delivered_kwh), now);
         // Bare 0..100 values are ratios, so synthetic SOC must retain Percent.
-        v.write_element("battery.soc_floor", Quantity!(double, Percent)(soc_floor));
+        s.soc_floor.write(energy, tconcat("vehicle.", vin, ".soc_floor"), Quantity!(float, Percent)(soc_floor), now);
     }
 }

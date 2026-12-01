@@ -20,6 +20,7 @@ static if (has_tesla_vehicle)
     import manager.console.session;
 
     import protocol.tesla.vehicle_codec;
+    import protocol.tesla.vehicle_device : register_vehicle_formats;
     import protocol.tesla.vehicle_scanner;
     import protocol.tesla.vehicle_session;
 }
@@ -45,6 +46,7 @@ nothrow @nogc:
 
         static if (has_tesla_vehicle)
         {
+            register_vehicle_formats();
             g_app.register_enum!TeslaSteeringWheelHeatLevel();
             g_app.console.register_collection!TeslaVehicleScanner();
             g_app.console.register_collection!TeslaVehicleSession();

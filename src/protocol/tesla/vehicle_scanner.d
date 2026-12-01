@@ -20,6 +20,7 @@ import protocol.ble.iface;
 import protocol.tesla.vehicle_codec;
 import protocol.tesla.vehicle_session;
 import protocol.tesla.vehicle_retry;
+import protocol.tesla.vehicle_device : vehicle_for;
 
 import router.iface;
 import router.iface.mac;
@@ -95,9 +96,8 @@ nothrow @nogc:
         restart();
     }
 
-    // Comma-separated list of known VINs. Each VIN materialises a root Device
-    // and matching dynamic Appliance; adverts whose hashed local name matches
-    // it trigger a session spawn.
+    // Comma-separated list of known VINs. Each VIN materialises a root vehicle
+    // Device; adverts whose hashed local name matches it trigger a session spawn.
     Array!String vins() const
     {
         auto r = Array!String(Reserve, _vins.length);
@@ -107,8 +107,6 @@ nothrow @nogc:
     }
     void vins(const(char)[][] value...)
     {
-        import apps.energy.vehicle : vehicle_appliance_for;
-
         Array!VinEntry updated;
         foreach (v; value)
         {
@@ -133,16 +131,12 @@ nothrow @nogc:
             ubyte[8] hash;
             tesla_vin_hash(t[], hash);
 
-            if (!vehicle_appliance_for(t[]))
-                continue;
-            Device* vehicle = t[] in g_app.devices;
-            if (!vehicle)
-                continue;
+            Device vehicle = vehicle_for(t[]);
             version (DebugTeslaScanner)
                 log.trace("registered VIN '", t[], "' -> hash [ ", cast(void[])hash[], " ]");
-            DeviceBuilder builder = (*vehicle).edit();
+            DeviceBuilder builder = vehicle.edit();
             builder.constant("charge.control.min", Quantity!(int, ScaledUnits.ampere)(minimum_charge_amps));
-            updated ~= VinEntry(String(t.move), hash, *vehicle);
+            updated ~= VinEntry(String(t.move), hash, vehicle);
             foreach (ref existing; _vins[])
                 if (existing.vin == updated[$ - 1].vin)
                 {
@@ -156,7 +150,7 @@ nothrow @nogc:
         mark_set!(typeof(this), "vins")();
 
         // VIN configuration owns live discovery sessions, not the persistent
-        // Device, Appliance, or recorded series. Removing a VIN stops access to
+        // Device or recorded series. Removing a VIN stops access to
         // that vehicle while leaving the collected dataset intact.
         foreach (session; Collection!TeslaVehicleSession().values)
             if (session.scanner is this && !device_for_vin(session.vin))

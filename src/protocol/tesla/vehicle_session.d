@@ -264,7 +264,6 @@ protected:
         _climate_state = TeslaClimateState.init;
         _has_charge_state = false;
         _has_climate_state = false;
-        _cap = CapacitySamplerState.init;
         _last_poll_time = MonoTime.init;
         _last_climate_poll_time = MonoTime.init;
         _last_vehicle_poll_time = MonoTime.init;
@@ -272,6 +271,8 @@ protected:
         if (Device* vehicle = name[] in g_app.devices)
         {
             (*vehicle).write_element("connected", false);
+            if (Element* power = (*vehicle).find_element("charge.meter.power"))
+                power.invalidate();
             (*vehicle).remove_online_source(cast(void*)this);
         }
         _routing_seeded = false;
@@ -648,14 +649,6 @@ private:
     bool _has_charge_state;
     bool _has_climate_state;
     ubyte _vehicle_category;
-
-    struct CapacitySamplerState
-    {
-        bool anchored;
-        int soc_anchor;
-        float energy_anchor;  // kWh
-    }
-    CapacitySamplerState _cap;
 
     Array!ubyte _rx_buffer;
     Array!ubyte _rx_frame;
@@ -1157,13 +1150,13 @@ private:
         if (cs.usable_battery_level.present)
             v.write_element("battery.usable_soc", Quantity!(int, Percent)(cs.usable_battery_level.value), now);
 
+        int state = cs.charging_state.present ? charging_state_kind(cs.charging_state.value) : 0;
         if (cs.charging_state.present)
         {
             static immutable string[9] names = [
                 "unknown", "unknown", "disconnected", "no_power", "starting",
                 "charging", "complete", "stopped", "calibrating"
             ];
-            int state = charging_state_kind(cs.charging_state.value);
             uint idx = state >= 0 && state < names.length ? state : 0;
             v.write_element("charging_state", names[idx], now);
             if (state == 4 || state == 5)
@@ -1191,16 +1184,36 @@ private:
             v.write_element("charge.meter.current", Quantity!(int, ScaledUnits.ampere)(cs.charger_actual_current.value), now);
         if (cs.charger_power.present)
             v.write_element("charge.meter.power", Quantity!(int, ScaledUnits.watt)(cs.charger_power.value * 1000), now);
-        if (cs.charge_energy_added.present)
-            v.write_element("charge.meter.import", Quantity!(float, KilowattHour)(cs.charge_energy_added.value), now);
+        else if (Element* power = v.find_element("charge.meter.power"))
+            power.invalidate(now);
+        publish_session(v, cs, state, now);
 
         if (cs.charge_current_request_max.present)
             v.write_element("charge.control.max", Quantity!(int, ScaledUnits.ampere)(cs.charge_current_request_max.value), now);
         if (cs.charging_amps.present)
             v.write_element("charge.control.setpoint", Quantity!(int, ScaledUnits.ampere)(cs.charging_amps.value), now, &vehicle_control_change);
+    }
 
-        if (cs.battery_level.present && cs.charge_energy_added.present)
-            capacity_sample(cs.battery_level.value, cs.charge_energy_added.value);
+    // charge_energy_added counts from plug-in, so it is the session's import
+    void publish_session(Device v, ref const TeslaChargeState cs, int state, SysTime now)
+    {
+        Element* plugged = v.find_element("charge.plugged");
+        Element* start = v.find_element("charge.session.start");
+        Element* added = v.find_element("charge.session.import");
+        if (!plugged || !start || !added)
+            return;
+        if (state >= 2)
+            v.write_element("charge.plugged", state != 2, now);
+        if ((plugged.has_value && !plugged.value.asBool) || !cs.charge_energy_added.present)
+        {
+            start.invalidate(now);
+            added.invalidate(now);
+            return;
+        }
+        float kwh = cs.charge_energy_added.value;
+        if (!start.has_value || (added.has_value && kwh < added.scaled_value(ScaledUnits.kilowatt_hour)))
+            v.write_element("charge.session.start", now, now);
+        v.write_element("charge.session.import", Quantity!(float, KilowattHour)(kwh), now);
     }
 
     void publish_climate_state(ref const TeslaClimateState climate)
@@ -1386,48 +1399,6 @@ private:
     {
         static immutable string[6] names = ["unknown", "unknown", "off", "on", "dog", "party"];
         return mode > 0 && mode < names.length ? names[mode] : names[0];
-    }
-
-    // Estimate capacity from 5%-SOC windows in the BMS's linear region.
-    void capacity_sample(int soc, float energy_added)
-    {
-        import apps.energy.vehicle : add_capacity_sample;
-
-        // charge_energy_added resets for each charging session.
-        if (_cap.anchored && energy_added < _cap.energy_anchor)
-            _cap.anchored = false;
-
-        if (!_cap.anchored)
-        {
-            // The top and bottom BMS buffers produce noisy estimates.
-            if (soc >= 15 && soc <= 85)
-            {
-                _cap.soc_anchor = soc;
-                _cap.energy_anchor = energy_added;
-                _cap.anchored = true;
-            }
-            return;
-        }
-
-        if (soc > 85)
-        {
-            _cap.anchored = false;
-            return;
-        }
-
-        int delta_soc = soc - _cap.soc_anchor;
-        if (delta_soc < 5)
-            return;  // wait for a meaningful window
-
-        float delta_energy = energy_added - _cap.energy_anchor;
-        if (delta_energy <= 0)
-            return;  // wonky reading, ignore
-
-        float estimate_kwh = delta_energy / (delta_soc / 100.0f);
-        add_capacity_sample(name[], estimate_kwh, cast(float)delta_soc);
-
-        _cap.soc_anchor = soc;
-        _cap.energy_anchor = energy_added;
     }
 
     bool send_signed_action(TeslaDomain domain, const(ubyte)[] plaintext, VehicleCommandKind kind)

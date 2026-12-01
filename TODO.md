@@ -528,6 +528,44 @@ one primitive (most belong in urt) and its copies deleted:
 
 ## Energy
 
+- **Charge sessions without the energy app**: `ChargeSession` (COMPONENT_TEMPLATES) is the
+  per-connection counter on a pluggable `Port`, bounded by the port's `plugged`. Only Tesla
+  vehicles publish it, directly from the car's own session counter. Build a data-model helper a
+  binding attaches with a device, a `plugged` element and a mode: *snapshot* (`import`/`export`
+  as the change in the port meter's lifetime counters since plug-in) or *integrate* (`meter.power`
+  split by sign, never across a stale or missing sample). Its baseline or running totals and
+  `start` must survive a restart mid-session; check whether element persistence covers that.
+  Let a profile declare it so profile-only EVSEs get sessions. Then move the EVSE template's
+  top-level `session_energy` and `connected` to `car.session` and `car.plugged`, publish them
+  from the SmartEVSE and TWC bindings, and replace the energy app's `ChargeSessionTracker`
+  (`src/apps/energy/session.d`) and `energy.vehicle.<VIN>.session_delivered` with the attached
+  EVSE's or car's `charge.session`. `soc_floor` stays energy-internal and works from net
+  `import - export`. A vehicle and its EVSE each keep their own session; attachment decides which
+  one energy trusts.
+- **Capacity estimate stalls after a backward clock step**: after the vehicle goes offline, the
+  estimator in `src/apps/energy/appliance.d` waits for `charge.meter.power` to be reported again,
+  which it sees as the element's record time moving past the pre-outage mark. A held repeat never
+  moves an element's record time backwards, so after a backward UTC step a reconnected source
+  that repeats its power learns nothing until the wall clock passes the old time. No bias, only
+  lost samples for the size of the step. A per-element write generation would make freshness
+  clock-independent; weigh its per-element cost first.
+- **Capacity from discharge windows**: the vehicle capacity estimator in
+  `src/apps/energy/appliance.d` only learns from charging (`charge.session.import` climbing).
+  A bidirectional source could also pair SoC falls with `charge.session.export`, weighted for
+  discharge losses, once such a source exists.
+
+- **Attachment belongs to the port, not to energy config**: a car joins an EVSE when both ports
+  publish the same `circuit`. When the EVSE cannot report the VIN, the manual fallback is the
+  `car=<circuit>` port binding on an energy `Appliance`, so which car is on which charger lives
+  in energy configuration and vanishes without the energy app. Make a port's `circuit` writable
+  on the device itself, and infer attachment (a car's `charging_state` starting with an EVSE's
+  `state` going to C) outside energy, writing that same element.
+
+- **Appliances from capability, not vehicle type**: `adopt_vehicle` and `Appliance.vin` exist only
+  for vehicles. A vehicle's device id is its VIN, so `vin=` is `device=` by another name; and an
+  implicit appliance should come from any device with a controllable charge port and a battery,
+  and capacity learning from any `Battery` with an SOC and an energy counter.
+
 - **The topology publisher dominates the synced model**: measured on the prod Pi 2026-09-16,
   the `energy` device is 5298 of the node's 6613 tree nodes, 80% of everything sync carries.
   Every bus and every port emits all nine meter fields plus a `_source` provenance element each,
@@ -665,8 +703,8 @@ one primitive (most belong in urt) and its copies deleted:
   already-running master's heartbeat replies without a fresh slave announcement.
 
 - **Allow satisfied charging to turn fully off**: the vehicle model now carries
-  `charging.enabled` (`src/apps/energy/vehicle.d`), but `pick_enable_element`
-  (`src/apps/energy/control.d:427`) searches the control component and does not find it. Wire
+  `charging.enabled` (`src/protocol/tesla/vehicle_device.d`), but `pick_enable_element`
+  (`src/apps/energy/control.d:415`) searches the control component and does not find it. Wire
   the two together. Until then, release bottoms out at 5 A instead of disabling charging.
 
 - **Verify recovery on hardware**: confirm that a slave answers master heartbeats without a
@@ -681,6 +719,20 @@ one primitive (most belong in urt) and its copies deleted:
   start. Needs a presence timeout that evicts the record and its dynamic binding.
 
 ## Tesla vehicle BLE
+
+- **Fix the `tesla_vehicle` row when modules.mk lands**: the vehicle device schema, VIN decoding
+  and the NHTSA lookup live in `src/protocol/tesla/vehicle_device.d`, and the energy app only
+  reads vehicle devices by template. `tesla_vehicle` requires `ble` and `http_client`, not
+  `energy`; there is no `vehicle` module.
+
+- **Move the Tesla vehicle shape into a profile**: `vehicle_device.d` builds the device from
+  static element, type and unit tables because the BLE session writes straight to the data
+  model. Every other binding takes its shape from a profile; give the vehicle session one and
+  delete the tables and `register_vehicle_formats`.
+
+- **Persist the vehicle capacity estimate**: the energy app's per-VIN accumulator
+  (`src/apps/energy/appliance.d`) lives in RAM, so `battery.full_capacity` restarts from
+  no samples after every reboot.
 
 - **[#683] Validate vehicle write-back on hardware**: from the web UI, exercise charging
   enable, current setpoint (including 5 A), HVAC power and target temperature on the S3.
@@ -894,10 +946,11 @@ decisions are in [docs/wip/SYSTEM_IO.draft.md](docs/wip/SYSTEM_IO.draft.md). The
   was created by something other than the user, is excluded from saved config, and is managed
   by its creator - so its creator must destroy it. Most spawners comply (sync `ws_server` and
   `peering`, the Tesla vehicle scanner, the Linux enumeration drivers, and now the TWC master),
-  but `vehicle_appliance_for` (`src/apps/energy/vehicle.d`) allocs a dynamic `Appliance` from a
-  free function with no owning object at all. Decide who owns a VIN-keyed appliance (the
-  observer that saw the VIN, or durable like the Device it wraps) and sweep the remaining
-  `ObjectFlags.dynamic` sites for the same question.
+  but `adopt_vehicle` (`src/apps/energy/appliance.d`) allocs a dynamic `Appliance` from
+  the energy app's device-lifecycle handler with no owning object at all, and nothing removes it
+  when the vehicle device goes. Decide who owns a VIN-keyed appliance (the energy app, or durable
+  like the Device it wraps) and sweep the remaining `ObjectFlags.dynamic` sites for the same
+  question.
 
 - **A user disable of a creator-managed dynamic object is silently undone**: disabling the ASH
   interface the EZSP client spawned takes it offline, the client restarts, destroys it and
