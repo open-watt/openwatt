@@ -1581,6 +1581,10 @@ this is what remains.
   make truncates recipe lines past 8K. Every prerequisite's recipe and sub-make inherits both, and
   Windows caps one variable at 32,767 characters, so a port with a much larger source list will
   hit the cap. Move the lists into files written at parse time if they grow.
+- **Parse-time spawns left**: goals in `URT_NOBUILD_GOALS` spawn nothing and a build spawns
+  `build_facts.sh` once, except: MT7621's `BAREMETAL_CFLAGS` still asks the mipsel gcc for its
+  include dirs on every invocation, and uRT's own Makefile still pipes its flags through `cmp` at
+  parse time.
 - **Gaps in `build.stamp`**:
   - It covers the D flags and D sources only. Baremetal and vendor C objects, their `*_CFLAGS`
     and `$(CONF_SOURCES)` are outside it, so dropping a vendor C file or changing C flags does
