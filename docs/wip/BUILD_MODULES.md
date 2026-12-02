@@ -453,7 +453,7 @@ Each `version (Tiny)` site today:
 - The Tesla vehicle command gate is deleted: a product that cannot afford those commands does not select
   `tesla_vehicle`.
 - `GATEWAY=0` and `RDP=0` as TINY defaults go. Until step 6, the boards and bare platforms that had them
-  drop the gateway modules from their own sets.
+  set `GATEWAY ?= 0` themselves.
 - The RAM budgets in `log.d`, `element.d`, `sync/package.d`, `sync/peer.d`, `ip/pool.d` and `mqtt/broker.d`
   are not a size concern and need their own knob. `MEM_CLASS` (from `BOARD_RAM_SIZE` and PSRAM) is the
   candidate, but whether it is a few classes or numeric budgets needs investigation (PR 8). Until then
@@ -545,9 +545,10 @@ direction per ref, and its ledger rows go into BINARY_SIZE.md.
    Accept: `evse` and `bl808` grow by the DHCP server only, others identical; a client gets a lease from the
    SmartEVSE setup AP (hardware).
 7. **Tiny becomes a size hint only** (#1057): `webdav` is an untiered module requiring `http_files`.
-   esp8266, esp32-c2 and esp32-h2 drop `webdav` and the gateway modules from their default set in
-   `features.mk`, SmartEVSE the gateway modules and BLE in its `board.mk`; urt's `USE_BLE` defaults by
-   platform (urt#453). `rdp` was already off Tiny; the Tesla gate goes with its split (#1050). The MQTT
+   The targets that were Tiny by default (esp8266, bk7231n/t, esp32-c2 and esp32-h2 in `features.mk`,
+   SmartEVSE and JZ-F407VET6 in their `board.mk`) set `GATEWAY ?= 0` and `BOARD_WITHOUT += webdav`
+   themselves, so legacy overrides keep working; SmartEVSE also leaves out BLE, as urt's `USE_BLE` now
+   defaults by platform (urt#453). `rdp` was already off Tiny; the Tesla gate goes with its split (#1050). The MQTT
    broker cache stays on Tiny as a capacity, for step 8.
    Accept, as measured: every ref identical; `make -n` differs only by `-version=webdav` where WebDAV was
    already built.
