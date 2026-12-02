@@ -19,7 +19,7 @@ import manager.collection;
 import manager.config : ConfItem;
 import manager.console;
 import manager.expression : NamedArgument;
-import manager.features : has_http_client, has_http_file_server;
+import manager.features : has;
 import manager.plugin;
 import manager.profile;
 import manager.sample.spec : stream_le_context;
@@ -216,17 +216,17 @@ nothrow @nogc:
         g_app.register_enum!HTTPMethod();
         g_app.register_enum!FileServerAccess();
 
-        static if (has_http_client)
+        static if (has!"http_client")
             g_app.console.register_collection!HTTPClient();
         g_app.console.register_collection!HTTPServer();
-        static if (has_http_file_server)
+        static if (has!"http_files")
             g_app.console.register_collection!FileServer();
         g_app.console.register_collection!WebSocketServer();
         g_app.console.register_collection!WebSocket();
-        static if (has_http_client)
+        static if (has!"http_client")
             g_app.console.register_collection!HTTPClientBinding();
 
-        static if (has_http_client)
+        static if (has!"http_client")
             g_app.console.register_command!request("/protocol/http", &this);
     }
 
@@ -429,9 +429,9 @@ nothrow @nogc:
     void update()
     {
         Collection!HTTPServer().update_all();
-        static if (has_http_client)
+        static if (has!"http_client")
             Collection!HTTPClient().update_all();
-        static if (has_http_file_server)
+        static if (has!"http_files")
             Collection!FileServer().update_all();
         Collection!WebSocketServer().update_all();
     }

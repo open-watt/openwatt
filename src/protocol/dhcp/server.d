@@ -1,6 +1,6 @@
 module protocol.dhcp.server;
 
-version (NoGateway) {} else:
+version (dhcp_server):
 
 import urt.array;
 import urt.inet;

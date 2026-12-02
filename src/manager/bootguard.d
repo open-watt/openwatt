@@ -10,6 +10,7 @@ import urt.string.format : tconcat;
 import urt.time;
 
 import manager : g_app;
+import manager.features : has;
 
 import driver.system : ResetClass, ImageId, OtaImage, reset_class, reset_reason, ota_running_image, ota_accept_image, ota_previous_image, ota_revert, system_reboot;
 
@@ -133,12 +134,6 @@ const(char)[] boot_guard_status()
 
 
 private:
-
-version (Windows)         enum has_boot_store = true;
-else version (Posix)      enum has_boot_store = true;
-else version (UseLittleFS) enum has_boot_store = true;
-else version (UseSpiffs)   enum has_boot_store = true;
-else                      enum has_boot_store = has_nvs;
 
 struct Trial
 {
@@ -296,7 +291,7 @@ void checkpoint()
 {
     static if (has_reset_record)
         reset_record_scratch([trial.strikes, trial.rung]);
-    static if (!has_boot_store)
+    static if (!has!"fs" && !has_nvs)
         return;
     g_app.cancel(&_timers.retry);
     if (commit_transition())

@@ -10,7 +10,7 @@ import urt.mem;
 import urt.time;
 
 import manager.base : ObjectRef;
-import manager.features : has_ipv6;
+import manager.features : has;
 
 import router.iface;
 import router.iface.endpoint : UdpHeader;
@@ -22,7 +22,7 @@ import protocol.ip.icmp;
 import protocol.ip.igmp : igmp_join, igmp_leave;
 import protocol.ip.stack;
 
-static if (has_ipv6)
+static if (has!"inet6")
 {
     import protocol.ip : IPv6Header, pseudo_header_checksum_v6;
     import protocol.ip.icmp6;
@@ -40,7 +40,7 @@ struct UdpDatagram
     ubyte[] data;
 }
 
-static if (has_ipv6)
+static if (has!"inet6")
 struct UdpGroup6
 {
     IPv6Addr group;
@@ -63,7 +63,7 @@ struct UdpPcb
     Array!IPAddr multicast_interfaces;
     enum size_t max_queued = 16;
 
-    static if (has_ipv6)
+    static if (has!"inet6")
     {
         IPv6Addr local_addr6;
         IPv6Addr remote_addr6;
@@ -119,7 +119,7 @@ bool udp_bind(UdpPcb* pcb, ref const InetAddress local)
 {
     if (local.family != pcb.family)
         return false;
-    static if (has_ipv6)
+    static if (has!"inet6")
     {
         if (pcb.family == AddressFamily.ipv6)
         {
@@ -148,7 +148,7 @@ bool udp_connect(UdpPcb* pcb, ref const InetAddress remote)
 {
     if (remote.family != pcb.family)
         return false;
-    static if (has_ipv6)
+    static if (has!"inet6")
     {
         if (pcb.family == AddressFamily.ipv6)
         {
@@ -170,7 +170,7 @@ bool udp_connect(UdpPcb* pcb, ref const InetAddress remote)
 
 InetAddress udp_local(const UdpPcb* pcb)
 {
-    static if (has_ipv6)
+    static if (has!"inet6")
     {
         if (pcb.family == AddressFamily.ipv6)
             return InetAddress(pcb.local_addr6, pcb.local_port, 0, pcb.local_scope6);
@@ -180,7 +180,7 @@ InetAddress udp_local(const UdpPcb* pcb)
 
 InetAddress udp_remote(const UdpPcb* pcb)
 {
-    static if (has_ipv6)
+    static if (has!"inet6")
     {
         if (pcb.family == AddressFamily.ipv6)
             return InetAddress(pcb.remote_addr6, pcb.remote_port, 0, pcb.remote_scope6);
@@ -195,7 +195,7 @@ bool udp_port_available(const UdpPcb* self, ushort port)
     {
         if (pcb is self || pcb.family != self.family || pcb.local_port != port)
             continue;
-        static if (has_ipv6)
+        static if (has!"inet6")
         {
             if (self.family == AddressFamily.ipv6)
             {
@@ -255,7 +255,7 @@ void udp_leave_all(ref IPStack stack, UdpPcb* pcb)
 {
     foreach (local; pcb.multicast_interfaces[])
         igmp_leave(stack, pcb.multicast_group, local);
-    static if (has_ipv6)
+    static if (has!"inet6")
     {
         foreach (ref membership; pcb.groups6[])
             if (BaseInterface iface = membership.iface.get)
@@ -269,7 +269,7 @@ bool udp_send(ref IPStack stack, UdpPcb* pcb, ref const InetAddress dst, const(u
 {
     if (dst.family != pcb.family)
         return false;
-    static if (has_ipv6)
+    static if (has!"inet6")
     {
         if (pcb.family == AddressFamily.ipv6)
         {
@@ -291,7 +291,7 @@ bool udp_send(ref IPStack stack, UdpPcb* pcb, ref const InetAddress dst, const(u
     return udp_output(stack, local, pcb.local_port, remote, dst.port, payload, pcp);
 }
 
-static if (has_ipv6)
+static if (has!"inet6")
 {
     bool udp_bindings_overlap(IPv6Addr a, uint zone_a, IPv6Addr b, uint zone_b) pure
         => a == IPv6Addr.any || b == IPv6Addr.any || (a == b && (!zone_a || !zone_b || zone_a == zone_b));
@@ -380,7 +380,7 @@ void udp_input(ref IPStack stack, const(Packet)* pkt, BaseInterface iface, bool 
         icmp_send_error(stack, IcmpType.dest_unreachable, IcmpDestUnreachableCode.port, pkt);
 }
 
-static if (has_ipv6)
+static if (has!"inet6")
 {
     // Demux a locally-delivered v6 UDP datagram; l4_offset is past any extension headers.
     void udp_input6(ref IPStack stack, const(Packet)* pkt, size_t l4_offset, BaseInterface iface)
@@ -484,7 +484,7 @@ bool udp_output(ref IPStack stack, IPAddr src_addr, ushort src_port, IPAddr dst_
     return true;
 }
 
-static if (has_ipv6)
+static if (has!"inet6")
 {
     // `iface` pins the link for link-local and multicast destinations; it is derived from
     // `src_addr` when null, and global destinations are routed normally.
@@ -632,7 +632,7 @@ void deliver_to_pcb(UdpPcb* pcb, ref InetAddress src, ref InetAddress dst, BaseI
     pcb.recv_queue ~= dgm;
 }
 
-static if (has_ipv6)
+static if (has!"inet6")
 {
     bool zone_of(ref const InetAddress.IPv6 a, out uint zone)
     {
@@ -658,7 +658,7 @@ unittest
     assert(udp_bindings_overlap(a, a));
     assert(!udp_bindings_overlap(a, b));
 
-    static if (has_ipv6)
+    static if (has!"inet6")
     {
         IPv6Addr src = IPv6AddrLit!"fe80::1";
         IPv6Addr dst = IPv6AddrLit!"ff02::fb";

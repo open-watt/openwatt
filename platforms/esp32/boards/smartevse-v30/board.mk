@@ -14,4 +14,5 @@ PRESERVE_NVS ?= 1
 USE_SPIFFS := 1
 BOARD_OTA_FILENAME := firmware.bin
 
-BOARD_VERSIONS := SmartEVSE,SmartEVSE_v30,NoECSecret,Iram8BitSlowMemory
+BOARD_WITHOUT := ecdsa
+BOARD_VERSIONS := SmartEVSE,SmartEVSE_v30,Iram8BitSlowMemory

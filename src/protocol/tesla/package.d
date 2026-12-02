@@ -2,7 +2,7 @@ module protocol.tesla;
 
 import manager;
 import manager.collection;
-import manager.features : has_tesla_vehicle;
+import manager.features : has;
 import manager.plugin;
 
 import protocol.tesla.iface;
@@ -12,7 +12,7 @@ import protocol.tesla.twc;
 
 import router.iface;
 
-static if (has_tesla_vehicle)
+static if (has!"tesla_vehicle")
 {
     import urt.meta.nullable;
     import urt.time;
@@ -44,7 +44,7 @@ nothrow @nogc:
         g_app.console.register_collection!TeslaTWCMaster();
         g_app.console.register_collection!TeslaTWCBinding();
 
-        static if (has_tesla_vehicle)
+        static if (has!"tesla_vehicle")
         {
             register_vehicle_formats();
             g_app.register_enum!TeslaSteeringWheelHeatLevel();
@@ -72,14 +72,14 @@ nothrow @nogc:
     {
         Collection!TeslaTWCMaster().update_all();
 
-        static if (has_tesla_vehicle)
+        static if (has!"tesla_vehicle")
         {
             Collection!TeslaVehicleScanner().update_all();
             Collection!TeslaVehicleSession().update_all();
         }
     }
 
-    static if (has_tesla_vehicle):
+    static if (has!"tesla_vehicle"):
     void vehicle_backoff(Session session, TeslaVehicleScanner scanner, const(char)[] vin)
     {
         const(VehicleRetryState)* retry = scanner.retry_state(vin);

@@ -49,7 +49,7 @@ nothrow @nogc:
 
     ~this()
     {
-        static if (has_ec_secret)
+        static if (has!"ecdsa")
             clear_key();
     }
 
@@ -61,20 +61,20 @@ nothrow @nogc:
     {
         if (_kind != value)
         {
-            static if (has_ec_secret)
+            static if (has!"ecdsa")
                 if (_kind == SecretKind.ec_p256)
                     clear_key();
             _kind = value;
-            static if (has_ec_secret)
+            static if (has!"ecdsa")
                 maybe_load_key();
         }
         mark_set!(typeof(this), "kind")();
     }
 
-    static if (has_ec_secret)
+    static if (has!"ecdsa")
     ref const(String) key_file() const pure
         => _key_file;
-    static if (has_ec_secret)
+    static if (has!"ecdsa")
     void key_file(String value)
     {
         if (value != _key_file)
@@ -88,7 +88,7 @@ nothrow @nogc:
         mark_set!(typeof(this), "key_file")();
     }
 
-    static if (has_ec_secret)
+    static if (has!"ecdsa")
         alias Properties = AliasSeq!(Prop!("kind", kind),
                                      Prop!("key_file", key_file),
                                      Prop!("password", password),
@@ -228,7 +228,7 @@ nothrow @nogc:
 
     override bool validate() const
     {
-        static if (has_ec_secret)
+        static if (has!"ecdsa")
             return _kind != SecretKind.ec_p256 || !_key_file.empty;
         else
             return _kind != SecretKind.ec_p256;
@@ -300,7 +300,7 @@ nothrow @nogc:
 
     // 64-byte uncompressed public point (X || Y), no leading 0x04.
     // Returns empty slice if the key isn't loaded.
-    static if (has_ec_secret)
+    static if (has!"ecdsa")
     const(ubyte)[] public_key_raw() const pure
     {
         if (_kind != SecretKind.ec_p256 || !_pubkey_cached)
@@ -309,7 +309,7 @@ nothrow @nogc:
     }
 
     // Sign a hash (typically SHA-256). Output is DER-encoded ECDSA signature.
-    static if (has_ec_secret)
+    static if (has!"ecdsa")
     Result sign_hash(const(ubyte)[] hash, out Array!ubyte signature)
     {
         if (_kind != SecretKind.ec_p256 || !_keypair.valid)
@@ -319,7 +319,7 @@ nothrow @nogc:
 
     // Compute ECDH-P256 shared secret with peer_xy (64-byte uncompressed point).
     // Writes 32 bytes of the shared X coordinate into shared_x.
-    static if (has_ec_secret)
+    static if (has!"ecdsa")
     Result ecdh_compute_shared(const(ubyte)[] peer_xy, ubyte[] shared_x)
     {
         if (_kind != SecretKind.ec_p256 || !_keypair.valid || !_pubkey_cached)
@@ -341,7 +341,7 @@ private:
     Array!ubyte _hash;
     Array!ubyte _plaintext;     // retained for outbound use; persisted in the side store, never in config
 
-    static if (has_ec_secret)
+    static if (has!"ecdsa")
     {
         KeyPair _keypair;
         ubyte[32] _privkey_d;
@@ -349,7 +349,7 @@ private:
         bool _pubkey_cached;
     }
 
-    static if (has_ec_secret)
+    static if (has!"ecdsa")
         String _key_file;
 
     Map!(String, Service) _services;
@@ -417,7 +417,7 @@ private:
         return true;
     }
 
-    static if (has_ec_secret)
+    static if (has!"ecdsa")
     void maybe_load_key()
     {
         if (_kind != SecretKind.ec_p256 || _key_file.empty)
@@ -496,7 +496,7 @@ private:
         _pubkey_cached = true;
     }
 
-    static if (has_ec_secret)
+    static if (has!"ecdsa")
     void clear_key()
     {
         if (_keypair.valid)

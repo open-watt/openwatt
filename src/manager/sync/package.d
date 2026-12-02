@@ -78,9 +78,9 @@ import manager.sync.encoder;
 import manager.sync.json_encoder;
 import manager.sync.peering : SyncPeeringModule;
 import manager.sync.peer;
-static if (has_rdp)
+static if (has!"rdp")
     import manager.sync.udp_server;
-static if (has_http)
+static if (has!"websocket")
     import manager.sync.ws_server;
 
 nothrow @nogc:
@@ -166,9 +166,9 @@ nothrow @nogc:
         g_encoders[SyncEncoderKind.binary] = g_binary_encoder;
 
         g_app.console.register_collection!SyncPeer();
-        static if (has_rdp)
+        static if (has!"rdp")
             g_app.console.register_collection!UDPSyncServer();
-        static if (has_http)
+        static if (has!"websocket")
             g_app.console.register_collection!WebSocketSyncServer();
 
         g_app.console.register_command!(sync_log_sub, "log-sub")("/sync", &this);
@@ -191,9 +191,9 @@ nothrow @nogc:
 
     void update()
     {
-        static if (has_rdp)
+        static if (has!"rdp")
             Collection!UDPSyncServer().update_all();
-        static if (has_http)
+        static if (has!"websocket")
             Collection!WebSocketSyncServer().update_all();
         Collection!SyncPeer().update_all();
 

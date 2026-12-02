@@ -40,7 +40,7 @@ import driver.linux.ethernet : LinuxRawEthernet;
 import driver.linux.netlink_write;
 import driver.linux.raw;
 
-static if (has_ip)
+static if (has!"ip_stack")
     import protocol.ip.linux_mirror : mirror_refresh_interface;
 
 nothrow @nogc:
@@ -292,7 +292,7 @@ private:
         // The bridge now owns a kernel netdev; let the IP mirror place its IP/routes
         // on br-<name> (they exist already and won't otherwise re-trigger a push).
         bridge.set_kernel_ifindex(br_ifindex);
-        static if (has_ip)
+        static if (has!"ip_stack")
             mirror_refresh_interface(bridge);
 
         log_info(ModuleName, "bridge '", bridge.name[], "' offloaded to kernel ", brname, " (", netdev_members, " ports)");

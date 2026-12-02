@@ -19,7 +19,7 @@ import manager.base;
 import manager.collection;
 import manager.features;
 
-static if (has_tls)
+static if (has!"tls")
     import protocol.tls : Certificate;
 
 import protocol.http;
@@ -66,10 +66,10 @@ nothrow @nogc:
         return null;
     }
 
-    static if (has_tls)
+    static if (has!"tls")
     ushort tls_port() const pure
         => _tls_port;
-    static if (has_tls)
+    static if (has!"tls")
     const(char)[] tls_port(ushort value)
     {
         if (_tls_port == value)
@@ -82,7 +82,7 @@ nothrow @nogc:
         return null;
     }
 
-    static if (has_tls)
+    static if (has!"tls")
     const(char)[][] certificates() const
     {
         auto buf = talloc_array!(const(char)[])(_certificates.length);
@@ -94,7 +94,7 @@ nothrow @nogc:
         }
         return buf[0 .. n];
     }
-    static if (has_tls)
+    static if (has!"tls")
     void certificates(Certificate[] value)
     {
         if (_cert_subscribed)
@@ -111,10 +111,10 @@ nothrow @nogc:
         restart();
     }
 
-    static if (has_tls)
+    static if (has!"tls")
     bool https_redirect() const pure
         => _https_redirect;
-    static if (has_tls)
+    static if (has!"tls")
     void https_redirect(bool value)
     {
         _https_redirect = value;
@@ -163,7 +163,7 @@ nothrow @nogc:
         return true;
     }
 
-    static if (has_tls)
+    static if (has!"tls")
         alias Properties = AliasSeq!(Prop!("port", port),
                                      Prop!("tls-port", tls_port),
                                      Prop!("certificates", certificates),
@@ -265,7 +265,7 @@ protected:
     {
         if (_port != 0)
             return true;
-        static if (has_tls)
+        static if (has!"tls")
             return _tls_port != 0;
         else
             return false;
@@ -275,7 +275,7 @@ protected:
     {
         version (DebugHTTPServer)
         {
-            static if (has_tls)
+            static if (has!"tls")
                 log.trace("startup, port=", _port, " tls-port=", _tls_port, " certs=", _certificates.length);
             else
                 log.trace("startup, port=", _port);
@@ -287,7 +287,7 @@ protected:
                 return CompletionStatus.error;
         }
 
-        static if (has_tls)
+        static if (has!"tls")
         {
             if (_tls_port != 0 && !_tls_server)
                 try_start_tls();
@@ -304,7 +304,7 @@ protected:
         }
 
         bool http_up = (_port != 0) && _server && _server.running;
-        static if (has_tls)
+        static if (has!"tls")
         {
             bool tls_up = (_tls_port != 0) && _tls_server && _tls_server.running;
             http_up = http_up || tls_up;
@@ -317,7 +317,7 @@ protected:
         version (DebugHTTPServer)
             log.trace("shutdown, sessions=", _sessions.length);
 
-        static if (has_tls)
+        static if (has!"tls")
         {
             if (_cert_subscribed)
             {
@@ -401,7 +401,7 @@ private:
     Array!Handler _handlers;
     Array!(Session*) _sessions;
 
-    static if (has_tls)
+    static if (has!"tls")
     {
         ushort _tls_port;
         bool _https_redirect;
@@ -458,18 +458,18 @@ private:
     {
         log.info("new HTTP session from ", remote);
         RequestHandler redirect;
-        static if (has_tls)
+        static if (has!"tls")
             redirect = (_https_redirect && _tls_port != 0) ? &http_redirect_handler : null;
         _sessions.emplaceBack(alloc!Session(this, stream, redirect));
     }
 
-    static if (has_tls)
+    static if (has!"tls")
     void accept_tls_connection(Stream stream, ref const InetAddress remote, void*)
     {
         _sessions.emplaceBack(alloc!Session(this, stream, null));
     }
 
-    static if (has_tls)
+    static if (has!"tls")
     bool any_cert_valid()
     {
         foreach (ref c; _certificates)
@@ -479,7 +479,7 @@ private:
         return false;
     }
 
-    static if (has_tls)
+    static if (has!"tls")
     void push_certs_to_tls()
     {
         import protocol.tls : TLSServer;
@@ -502,7 +502,7 @@ private:
         return true;
     }
 
-    static if (has_tls)
+    static if (has!"tls")
     void try_start_tls()
     {
         import protocol.tls : TLSServer;
@@ -540,7 +540,7 @@ private:
                 _server = null;
                 try_start_http();
             }
-            static if (has_tls)
+            static if (has!"tls")
             {
                 if (obj is _tls_server)
                 {
@@ -552,7 +552,7 @@ private:
         }
     }
 
-    static if (has_tls)
+    static if (has!"tls")
     void cert_state_change(ActiveObject obj, StateSignal signal)
     {
         version (DebugHTTPServer)
@@ -582,7 +582,7 @@ private:
         }
     }
 
-    static if (has_tls)
+    static if (has!"tls")
     int http_redirect_handler(ref const HTTPMessage request, ref Stream stream, const(ubyte)[] leftover)
     {
         // allow ACME challenge paths

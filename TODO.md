@@ -105,8 +105,9 @@ until it is running on a device.
 The Tesla and TLS unit tests are gated on `has_crypto` to keep the suite moving. That is a
 holding action, not an answer. Options, cheapest first:
 
-- let `has_crypto` gate the features themselves, so an image that cannot do AES-GCM fails
-  to build rather than failing on a customer's device;
+- let a crypto cap gate the features themselves, so an image that cannot do AES-GCM fails
+  to build rather than failing on a customer's device (`tesla_vehicle` already requires the
+  `aes_gcm` module, which platforms without a backend drop; `tls` does not yet require one);
 - add a software AES-GCM to urt, which serves every bare-metal target;
 - bring a trimmed mbedtls to bare metal if ECDH is genuinely needed there.
 
@@ -1487,6 +1488,10 @@ this is what remains.
 
 ## Infrastructure
 
+- **A Linux build without IP does not link**: `driver/linux/wifi.d` calls
+  `protocol.ip.linux_mirror.mirror_refresh_interface` under `KernelMirror` alone, so
+  `FEATURES=switch` (or any set without `ip_stack`) on Linux fails at link. Gate the mirror calls on
+  `ip_stack` as `driver/linux/bridge.d` does.
 - **The source list rides in the environment**: `$(TARGET)` exports `OW_SOURCES` and its
   Make-escaped twin `OW_STAMP_SOURCES` (about 20 KB each on a host build) because native Windows
   make truncates recipe lines past 8K. Every prerequisite's recipe and sub-make inherits both, and

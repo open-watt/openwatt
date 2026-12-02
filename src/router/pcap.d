@@ -22,7 +22,7 @@ import manager.console;
 import router.iface;
 import protocol.ip.tcp_stream;
 
-static if (has_ip)
+static if (has!"tcp")
     import router.pcap_server;
 
 nothrow @nogc:
@@ -280,13 +280,13 @@ nothrow @nogc:
     void init()
     {
         g_app.console.register_command!add("/tools/pcap", &this);
-        static if (has_ip)
+        static if (has!"tcp")
             g_app.console.register_collection!PCAPServer();
     }
 
     void update()
     {
-        static if (has_ip)
+        static if (has!"tcp")
             Collection!PCAPServer().update_all();
     }
 

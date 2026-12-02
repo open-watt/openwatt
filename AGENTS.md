@@ -53,6 +53,7 @@ make CONFIG=unittest                    # Build with unit tests enabled
 - `OS`: Target OS (`windows`, `linux`, `freertos`) - usually auto-detected
 - `MODULES`, `WITH`, `WITHOUT`: module selection, command line only. [modules.mk](modules.mk) is the registry: each module's requires are closed over, and `WITHOUT` of a module that a selected module requires is an error naming the chain. A transport such as `udp` or `tcp` adapts to the carriers in the set (`ethernet`, `inet`, `inet6`) and requires none. With no carrier in the set make warns; the module will do nothing once the code is boxed per module, and until then it behaves as the projected legacy tier builds it. `MODULES` replaces the default set, `WITH` adds to it, `WITHOUT` removes from it. Until the code is boxed per module, a set builds as the smallest legacy tier that compiles it; `explain-modules` prints both.
 - Legacy selection (`FEATURES`, `HEADLESS`, `MODBUS`, `HTTP_CLIENT`, `HTTP_FILESERVER`, `IPV6`, `GATEWAY`, `RDP`, `SFP`): still the default set's source, set by platforms and `board.mk`; deprecated on the command line. `GATEWAY=0` removes `ip_forward`, `ipv6_ra` and `dhcp_server`, and TINY targets default to it. `SFP` defaults to `1` on Windows, Linux and unittest builds. See [features.mk](features.mk).
+- `PLATFORM_WITHOUT`, `BOARD_WITHOUT`: what urt provides (`aes_gcm`, `ecdsa`, `fs`) is a module in the standard set. A platform whose urt port lacks it drops it with `PLATFORM_WITHOUT`, computed in [features.mk](features.mk), and naming one is an error. A `board.mk` drops more from its default set with `BOARD_WITHOUT`, and `WITH` restores those. A module that requires a dropped one is an error naming the chain when selected by name, and is skipped when only `full` asks for it.
 - `TINY`: `0`/`1`, set by [third_party/urt/platforms.mk](third_party/urt/platforms.mk) for <~350KB-RAM / <2MB-flash targets. Forces `-Oz` under LDC, strips verbose strings, drops heavy helpers.
 
 **Output directories:**
@@ -396,13 +397,13 @@ Protocol implementations. Several protocols carry their own packet interface (`i
 
 **IP stack and transports:**
 - **IP** (`protocol/ip/`): in-tree IPv4/IPv6 stack — `stack.d`, `address.d`, `route.d`, `arp.d`, `neighbour.d`, `icmp.d`, `firewall.d`, `pool.d`, `socket.d`. `tcp.d` / `udp.d` are the transports; `tcp_stream.d` / `udp_stream.d` expose them as router Streams. `client.d` is the `IPClient` helper used by protocols that need a TCP (or, when TLS is built, TLS-over-TCP) outbound connection.
-- **TLS** (`protocol/tls/`): `certificate.d` for cert management, `stream.d` wraps any byte stream as a TLSStream. Fully gated by the `has_tls` feature flag — protocols that opt-in (HTTP, IPClient) gracefully degrade when TLS is compiled out.
+- **TLS** (`protocol/tls/`): `certificate.d` for cert management, `stream.d` wraps any byte stream as a TLSStream. Fully gated by the `tls` module — protocols that opt-in (HTTP, IPClient) gracefully degrade when TLS is compiled out.
 - **DHCP** (`protocol/dhcp/`): client + server, lease store, option codec, message decoder.
 - **DNS** (`protocol/dns/`): server (mDNS-capable) + message codec.
 - **PPP** (`protocol/ppp/`): client and server.
 
 **Application protocols:**
-- **HTTP** (`protocol/http/`): client and server (`server.d` self-adapts to HTTPS when `has_tls`), HTTP message codec, WebSocket (`websocket.d`), and an HTTP-polling `binding.d`.
+- **HTTP** (`protocol/http/`): client and server (`server.d` self-adapts to HTTPS when `tls` is selected), HTTP message codec, WebSocket (`websocket.d`), and an HTTP-polling `binding.d`.
 - **MQTT** (`protocol/mqtt/`): client, full broker (`broker.d` + `session.d` + `topic.d`), wire codec, connection state machine, `binding.d` for topic-driven Element bindings.
 - **Telnet** (`protocol/telnet/`): client, server (spawns console sessions), and a `stream.d` wrapper that handles IAC sequences and terminal channel negotiation.
 - **SNMP** (`protocol/snmp/`): agent + MIB tree; exposes Device/Component/Element values as OIDs and accepts SET writes on managed properties.
@@ -633,6 +634,7 @@ this(I)(const I i)
 - Keep one definition of each function and struct. Put `version` blocks *inside* at the exact point of divergence -- never duplicate the entire function or struct across version blocks.
 - When a version flag is needed in multiple places within a function, compute it once as an `enum` at the top (e.g. `version (X) enum hw = true; else enum hw = false;`) and branch with `static if`.
 - Declare local `version` identifiers (e.g. `version = Foo;`) at the top of a `version` block to create derived flags that simplify downstream conditionals.
+- Module selection is never a hand-written flag. Make passes each built [modules.mk](modules.mk) key as `-version=<key>` (`version (mqtt)`). Lowercase snake is always a module, PascalCase a platform or board fact. Where a selection feeds an expression, use `has!"key"` from `manager.features`: `static if (has!"inet6" && !has!"ip_forward")`.
 
 **Property patterns:**
 - **Mutually exclusive properties**: Later-set properties overwrite state of earlier ones. Don't validate mutual exclusion; instead, have each property setter update internal state to indicate which option is active.

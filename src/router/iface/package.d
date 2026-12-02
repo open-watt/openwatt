@@ -1346,7 +1346,7 @@ nothrow @nogc:
             }
             selected = zone;
         }
-        static if (has_ip)
+        static if (has!"ip_stack")
         version (UseInternalIPStack)
         {
             import protocol.ip : IPModule;

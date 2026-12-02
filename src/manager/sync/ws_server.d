@@ -1,7 +1,6 @@
 module manager.sync.ws_server;
 
-import manager.features;
-static if (has_http):
+version (websocket):
 
 // WebSocketSyncServer - binds a URI on an HTTPServer and spawns one SyncPeer
 // per accepted WebSocket connection. Each peer's transport is the WebSocket

@@ -13,7 +13,7 @@ import urt.util : ctz, log2;
 import manager;
 import manager.base;
 import manager.collection;
-import manager.features : has_ipv6, is_tiny;
+import manager.features : is_tiny, has;
 
 nothrow @nogc:
 
@@ -198,7 +198,7 @@ private:
 }
 
 
-static if (has_ipv6)
+static if (has!"inet6")
 {
 
 class IPv6Pool : ActiveObject

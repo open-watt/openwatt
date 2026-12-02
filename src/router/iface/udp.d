@@ -33,14 +33,14 @@ import urt.time;
 import manager;
 import manager.base;
 import manager.collection;
-import manager.features : has_ipv6, has_rdp;
+import manager.features : has;
 import manager.plugin;
 
 import router.iface;
 import router.iface.endpoint;
 import router.iface.ethernet;
 
-static if (has_rdp)
+static if (has!"rdp")
     import router.iface.rdp;
 
 nothrow @nogc:
@@ -186,7 +186,7 @@ nothrow @nogc:
         restart();
     }
 
-    static if (has_rdp)
+    static if (has!"rdp")
     {
         final bool reliable() const pure
             => _reliable;
@@ -285,7 +285,7 @@ protected:
         }
 
         const(InetAddress)* peer = have_remote && !multidrop ? &_remote : null;
-        static if (has_rdp)
+        static if (has!"rdp")
         {
             if (_reliable)
             {
@@ -336,7 +336,7 @@ protected:
                 return CompletionStatus.error;
             }
         }
-        static if (has_ipv6)
+        static if (has!"inet6")
         {
             if (_remote.family == AddressFamily.ipv6 && _remote._a.ipv6.addr.is_multicast)
             {
@@ -363,7 +363,7 @@ protected:
         return CompletionStatus.complete;
     }
 
-    static if (has_rdp)
+    static if (has!"rdp")
     {
         override bool carrier() const
             => !_rdp || _remote.family == AddressFamily.unspecified || _rdp.established(_remote);
@@ -392,7 +392,7 @@ protected:
             _ep.close();
             _ep = null;
         }
-        static if (has_rdp)
+        static if (has!"rdp")
         {
             if (_rdp)
             {
@@ -421,7 +421,7 @@ protected:
         int result = -1;
         if (dst.family > AddressFamily.unspecified)
         {
-            static if (has_rdp)
+            static if (has!"rdp")
             {
                 if (_rdp)
                 {
@@ -454,11 +454,11 @@ private:
     ushort _local_port;
     ushort _remote_port;
     bool _broadcast;
-    static if (has_rdp)
+    static if (has!"rdp")
         bool _reliable;
     InetAddress _remote;
     UDPEndpoint* _ep;
-    static if (has_rdp)
+    static if (has!"rdp")
         RDPEndpoint* _rdp;
 
     void watch_station(EthernetStation station)
@@ -510,7 +510,7 @@ private:
         incoming_packet(&packet.packet);
     }
 
-    static if (has_rdp)
+    static if (has!"rdp")
     {
         void on_message(RDPEndpoint*, const(void)[] message, PCP lane, ref UDPReceiveInfo info)
         {

@@ -1,6 +1,6 @@
 module protocol.dhcp.lease;
 
-version (NoGateway) {} else:
+version (dhcp_server):
 
 import urt.inet;
 import urt.lifetime;

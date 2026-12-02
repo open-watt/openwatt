@@ -1,7 +1,6 @@
 module protocol.tls.stream;
 
-version (NoTLS) {}
-else
+version (tls)
 {
 
 // =============================================================================

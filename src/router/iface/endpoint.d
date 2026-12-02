@@ -16,7 +16,7 @@ import router.iface.ethernet;
 import router.iface.mac;
 import router.iface.packet;
 
-static if (has_ip)
+static if (has!"ip_stack")
     import protocol.ip : IPUDPState;
 
 nothrow @nogc:
@@ -192,7 +192,7 @@ UDPEndpoint* udp_open(const(InetAddress)* local, const(InetAddress)* remote, UDP
     }
     if (family == AddressFamily.unspecified)
     {
-        static if (has_ip)
+        static if (has!"ip_stack")
             family = AddressFamily.ipv4;
         else
             return null;
@@ -214,7 +214,7 @@ UDPEndpoint* udp_open(const(InetAddress)* local, const(InetAddress)* remote, UDP
     }
     else
     {
-        static if (has_ip)
+        static if (has!"ip_stack")
         {
             ep._ip = IPUDPState.init;
             if (!ep._ip.open(ep, local, remote))
@@ -245,7 +245,7 @@ nothrow @nogc:
     {
         if (_family == AddressFamily.ether)
             return _ether.local_address();
-        static if (has_ip)
+        static if (has!"ip_stack")
             return _ip.local_address();
         else
             return InetAddress();
@@ -259,7 +259,7 @@ nothrow @nogc:
     {
         if (_family == AddressFamily.ether)
             return _ether.egress_iface(destination);
-        static if (has_ip)
+        static if (has!"ip_stack")
             return _ip.egress_iface(destination);
         else
             return null;
@@ -279,7 +279,7 @@ nothrow @nogc:
 
     bool join(IPAddr group, IPAddr interface_ = IPAddr.any)
     {
-        static if (has_ip)
+        static if (has!"ip_stack")
             return _family != AddressFamily.ether && _ip.join(group, interface_);
         else
             return false;
@@ -287,13 +287,13 @@ nothrow @nogc:
 
     bool outbound_interface(IPAddr interface_)
     {
-        static if (has_ip)
+        static if (has!"ip_stack")
             return _family != AddressFamily.ether && _ip.outbound_interface(interface_);
         else
             return false;
     }
 
-    static if (has_ipv6)
+    static if (has!"inet6")
     {
         bool join(IPv6Addr group, BaseInterface iface)
             => _family == AddressFamily.ipv6 && _ip.join(group, iface);
@@ -307,7 +307,7 @@ nothrow @nogc:
     {
         if (_family == AddressFamily.ether)
             return _ether.enable_broadcast();
-        static if (has_ip)
+        static if (has!"ip_stack")
             return _ip.enable_broadcast();
         else
             return false;
@@ -358,7 +358,7 @@ nothrow @nogc:
         _closing = true;
         if (_family == AddressFamily.ether)
             _ether.close();
-        else static if (has_ip)
+        else static if (has!"ip_stack")
             _ip.close();
     }
 
@@ -562,7 +562,7 @@ nothrow @nogc:
     {
         if (_family == AddressFamily.ether)
             return _ether.reclaimable();
-        static if (has_ip)
+        static if (has!"ip_stack")
             return _ip.reclaimable();
         else
             return true;
@@ -572,7 +572,7 @@ nothrow @nogc:
     {
         if (_family == AddressFamily.ether)
             _ether.release();
-        else static if (has_ip)
+        else static if (has!"ip_stack")
             _ip.release();
     }
 
@@ -582,7 +582,7 @@ nothrow @nogc:
     {
         if (_family == AddressFamily.ether)
             return _ether.sendto(data, dst, pcp);
-        static if (has_ip)
+        static if (has!"ip_stack")
             return _ip.sendto(data, dst, pcp);
         else
             return 0;
@@ -596,7 +596,7 @@ nothrow @nogc:
     union
     {
         EtherUDPState _ether;
-        static if (has_ip)
+        static if (has!"ip_stack")
             IPUDPState _ip;
     }
 }

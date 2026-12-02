@@ -3,7 +3,7 @@ module protocol.dhcp;
 import manager;
 import manager.collection;
 import manager.console;
-import manager.features : has_gateway, has_ipv6;
+import manager.features : has;
 import manager.plugin;
 
 import protocol.dhcp.client;
@@ -26,10 +26,10 @@ nothrow @nogc:
 
         g_app.console.register_collection!DHCPClient();
         version (UseInternalIPStack)
-        static if (has_ipv6)
+        static if (has!"inet6")
             g_app.console.register_collection!DHCP6Client();
         g_app.console.register_collection!DHCPOption();
-        static if (has_gateway)
+        static if (has!"dhcp_server")
         {
             g_app.console.register_collection!DHCPLease();
             g_app.console.register_collection!DHCPServer();
@@ -40,9 +40,9 @@ nothrow @nogc:
     {
         Collection!DHCPClient().update_all();
         version (UseInternalIPStack)
-        static if (has_ipv6)
+        static if (has!"inet6")
             Collection!DHCP6Client().update_all();
-        static if (has_gateway)
+        static if (has!"dhcp_server")
             Collection!DHCPServer().update_all();
     }
 }

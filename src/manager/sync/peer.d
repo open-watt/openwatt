@@ -18,7 +18,7 @@ import manager.collection;
 import manager.console.session : Session;
 import manager.device : Device, DeviceBuilder, DeviceTable;
 import manager.element : Access, Element;
-import manager.features : has_rdp, is_tiny;
+import manager.features : is_tiny, has;
 import manager.id : EID;
 import manager.log;
 import manager.series : FormatId;
@@ -35,7 +35,7 @@ import router.iface.endpoint : UDPReceiveInfo;
 import router.iface.packet;
 import router.stream : max_tx_page;
 
-static if (has_rdp)
+static if (has!"rdp")
     import router.iface.rdp;
 
 nothrow @nogc:
@@ -71,7 +71,7 @@ enum TxQueue : ubyte
 
 class SyncPeer : ActiveObject
 {
-    version (HasRDP)
+    version (rdp)
         alias Properties = AliasSeq!(Prop!("transport",      transport),
                                      Prop!("remote",         remote),
                                      Prop!("encoder",        encoder),
@@ -113,7 +113,7 @@ nothrow @nogc:
         close_rdp();
         _peer_flags &= ~(PeerFlags.uses_rdp | PeerFlags.owns_rdp);
         _transport = value;
-        static if (has_rdp)
+        static if (has!"rdp")
         {
             _remote = InetAddress();
             mark_set!(typeof(this), [ "transport", "remote" ])();
@@ -123,7 +123,7 @@ nothrow @nogc:
         restart();
     }
 
-    version (HasRDP)
+    version (rdp)
     {
         final InetAddress remote() const pure
             => _remote;
@@ -179,7 +179,7 @@ nothrow @nogc:
         restart();
     }
 
-    static if (has_rdp)
+    static if (has!"rdp")
     {
         // a dialled endpoint, opened with this peer's handlers; the peer owns it from here
         final package void adopt_rdp(RDPEndpoint* endpoint, ref const InetAddress remote)
@@ -223,7 +223,7 @@ nothrow @nogc:
     // the largest sync frame one message carries from here
     final uint local_segment()
     {
-        static if (has_rdp)
+        static if (has!"rdp")
             if (uses_rdp)
                 return _rdp ? _rdp.message_limit(_remote) : rdp_max_message;
         BaseInterface transport = _transport;
@@ -506,7 +506,7 @@ protected:
 
     override CompletionStatus startup()
     {
-        static if (has_rdp)
+        static if (has!"rdp")
             if (owns_rdp && !_rdp && !open_rdp())
                 return CompletionStatus.error;
         subscribe_transport();
@@ -589,7 +589,7 @@ protected:
         {
             _tx_waiter.cancel();
             // the RDP session ends with this one, so the remote rebuilds too; a dialled endpoint reopens itself
-            static if (has_rdp)
+            static if (has!"rdp")
                 if (owns_rdp && _rdp && _rdp.established(_remote))
                     _rdp.close_session(_remote);
         }
@@ -741,7 +741,7 @@ package:
     // producers stop at bulk's floor, so the session's control frames always find room above it
     final bool control_room()
     {
-        static if (has_rdp)
+        static if (has!"rdp")
             if (uses_rdp)
                 return _rdp && _rdp.tx_ready(_remote, PCP.be);
         return _transport.tx_ready;
@@ -993,11 +993,11 @@ private:
     union
     {
         ObjectRef!BaseInterface _transport;
-        static if (has_rdp)
+        static if (has!"rdp")
             RDPEndpoint* _rdp;
     }
     TxWaiter                _tx_waiter;
-    version (HasRDP)
+    version (rdp)
         InetAddress         _remote;
     Array!ubyte             _frag_tx;        // the pending fragmented message, behind two spare bytes
     Array!ubyte             _frag_rx;        // the message being reassembled
@@ -1010,7 +1010,7 @@ private:
     {
         StackPacket p;
         ref hdr = p.init!RawFrame(bytes);
-        static if (has_rdp)
+        static if (has!"rdp")
         {
             if (uses_rdp)
             {
@@ -1120,13 +1120,13 @@ private:
 
     bool transport_ready()
     {
-        static if (has_rdp)
+        static if (has!"rdp")
             if (uses_rdp)
                 return _rdp && _rdp.established(_remote);
         return _transport && _transport.link_up;
     }
 
-    static if (has_rdp)
+    static if (has!"rdp")
     {
         bool open_rdp()
         {
@@ -1137,7 +1137,7 @@ private:
 
     void close_rdp()
     {
-        static if (has_rdp)
+        static if (has!"rdp")
         {
             if (uses_rdp && _rdp)
             {
@@ -1355,7 +1355,7 @@ unittest
     assert(c._pre_start.empty && c._pre_start_overflow);
 
     // a dialled session that closes before the peer attaches takes its held frames and its refusal with it
-    static if (has_rdp)
+    static if (has!"rdp")
     {
         InetAddress dialled = InetAddress(IPAddr(10, 0, 0, 1), 4827);
         ubyte[2] reopened = [7, 7];
@@ -2154,7 +2154,7 @@ unittest
     }
 
     // over RDP: sends wait for the session, one lane keeps add before val, bulk stops at its floor until room returns
-    static if (has_rdp)
+    static if (has!"rdp")
     {
         import router.iface.bridge : BridgeInterface;
         import router.iface.endpoint : UDPReceiveInfo;

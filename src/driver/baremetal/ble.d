@@ -29,7 +29,7 @@ import urt.driver.ble;
 
 nothrow @nogc:
 
-static if (has_all && num_ble > 0):
+static if (has!"ble" && num_ble > 0):
 
 
 final class BuiltinBLEInterface : BLEInterface

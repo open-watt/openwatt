@@ -10,7 +10,7 @@ import manager;
 import manager.base;
 import manager.collection;
 import manager.device;
-import manager.features : has_tesla_vehicle;
+import manager.features : has;
 import manager.secret;
 
 import protocol.ble;
@@ -28,7 +28,7 @@ import router.iface.packet;
 
 //version = DebugTeslaScanner;
 
-static assert(has_tesla_vehicle, "Tesla vehicle BLE requires an AES-GCM/ECDH P-256 crypto backend");
+static assert(has!"tesla_vehicle", "Tesla vehicle BLE requires an AES-GCM/ECDH P-256 crypto backend");
 
 nothrow @nogc:
 

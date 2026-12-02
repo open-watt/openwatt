@@ -7,7 +7,7 @@ import urt.string;
 import manager;
 import manager.base;
 import manager.collection;
-import manager.features : has_ipv6;
+import manager.features : has;
 
 import router.iface;
 
@@ -110,7 +110,7 @@ bool is_broadcast_for_interface(BaseInterface iface, IPAddr address)
     return false;
 }
 
-static if (has_ipv6)
+static if (has!"inet6")
 BaseInterface interface_for_address6(IPv6Addr address)
 {
     if (!address)
@@ -121,7 +121,7 @@ BaseInterface interface_for_address6(IPv6Addr address)
     return null;
 }
 
-static if (has_ipv6)
+static if (has!"inet6")
 final class IPv6Address : BaseObject
 {
     alias Properties = AliasSeq!(Prop!("address", address),

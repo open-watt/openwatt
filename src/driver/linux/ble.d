@@ -23,7 +23,6 @@ import urt.string;
 import manager;
 import manager.collection;
 import manager.console;
-import manager.features;
 import manager.plugin;
 
 import driver.linux.fdwatch;
@@ -37,7 +36,7 @@ import urt.internal.sys.posix;
 
 nothrow @nogc:
 
-static if (has_all):
+version (ble):
 
 
 final class LinuxBLEInterface : BLEInterface

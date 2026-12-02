@@ -6,7 +6,7 @@ import manager.console;
 import manager.features;
 import manager.plugin;
 
-static if (has_tls)
+static if (has!"tls")
 {
     public import protocol.tls.certificate;
     public import protocol.tls.stream;
@@ -15,7 +15,7 @@ static if (has_tls)
 nothrow @nogc:
 
 
-static if (has_tls)
+static if (has!"tls")
 {
     struct TLSModule
     {
