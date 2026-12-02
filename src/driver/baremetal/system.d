@@ -1,22 +1,11 @@
 module driver.baremetal.system;
 
-import urt.driver.reset : ResetCause, ResetMark, has_reset_record, has_system_reset, has_watchdog_cause, reset_cause, reset_record_mark,
-    reset_record_take, system_reset;
-import urt.log;
+import urt.driver.reset : ResetCause, ResetMark, has_reset_record, reset_cause, reset_record_take;
 
-import driver.system : ResetClass, ImageId, OtaImage;
+import driver.system : ResetClass;
 
 nothrow @nogc:
 
-
-void system_reboot()
-{
-    reset_record_mark(ResetMark.deliberate);
-    static if (has_system_reset)
-        system_reset();
-    else
-        log_notice("system", "system_reboot: not implemented on this platform");
-}
 
 ulong unique_device_id()
 {
@@ -61,71 +50,8 @@ ResetClass reset_class()
     return g_class;
 }
 
-version (RP2350)
-{
-    enum bool has_download_mode = true;
-
-    // urt has no USB device stack, so ROM BOOTSEL is this part's only update path.
-    bool system_reboot_to_bootloader(uint)
-    {
-        import urt.driver.rp2350.bootrom : rom_reboot, RebootType;
-        return rom_reboot(RebootType.bootsel);
-    }
-}
-else version (STM32)
-{
-    enum bool has_download_mode = true;
-
-    // The ROM bootloader speaks USB DFU; urt has no USB device stack of its own yet.
-    bool system_reboot_to_bootloader(uint)
-    {
-        import urt.driver.reset : ResetMark, reset_record_mark;
-        import urt.driver.stm32 : reboot_to_bootloader;
-        reset_record_mark(ResetMark.deliberate);
-        return reboot_to_bootloader();
-    }
-}
-else version (BL808)
-{
-    enum bool has_download_mode = true;
-
-    // The boot ROM's UART/USB download mode, the one the vendor flash tools speak.
-    bool system_reboot_to_bootloader(uint)
-    {
-        import urt.driver.bl808.reset : por_reset;
-        reset_record_mark(ResetMark.deliberate);
-        por_reset(true);
-    }
-}
-else version (RouterBoot)
-{
-    enum bool has_download_mode = true;
-
-    // RouterBOOT asks BOOTP/TFTP for an image once and boots flash when nobody answers.
-    bool system_reboot_to_bootloader(uint)
-    {
-        import urt.driver.routerboot : netboot_once;
-        if (!netboot_once())
-            return false;
-        system_reboot();
-        return true;
-    }
-}
-else
-    enum bool has_download_mode = false;
-
-bool   reboot_pending() => false;
-bool   ota_supported() => false;
-size_t ota_partition_size() => 0;
-int    ota_begin(size_t image_size, ref uint handle) { handle = 0; return -1; }
-int    ota_write(uint handle, const(ubyte)[] data) => -1;
-int    ota_end(uint handle) => -1;
-void   ota_abort(uint handle) {}
-bool ota_running_image(out OtaImage image) => false;
-bool ota_accept_image() => false;
-bool ota_previous_image(out ImageId image) => false;
-bool ota_revert(ref const ImageId image) => false;
-void   ota_push_policy(uint commit_secs, uint watchdog_ms, uint max_fail) {}
+bool reboot_pending()
+    => false;
 
 
 private:
@@ -142,22 +68,35 @@ void classify()
     g_classified = true;
     ResetMark mark = reset_record_take();
     immutable ResetCause cause = reset_cause();
-    // a watchdog bite is a hang, whatever the run before it managed to record
-    if (cause == ResetCause.watchdog)
-        return set_class(ResetClass.crash, "watchdog");
+    immutable Classified observed = by_cause[cause];
+    if (cause == ResetCause.pin || cause == ResetCause.brownout || cause == ResetCause.power_glitch || cause == ResetCause.debugger)
+        return set_class(observed.cls, observed.reason);
+
+    immutable bool watchdog = cause == ResetCause.watchdog || cause == ResetCause.independent_watchdog || cause == ResetCause.window_watchdog;
+    if (observed.cls == ResetClass.crash && cause != ResetCause.crash && !watchdog)
+        return set_class(observed.cls, observed.reason);
+
     static if (has_reset_record) final switch (mark)
     {
-        case ResetMark.none:       return set_class(ResetClass.power, "power-on");
-        case ResetMark.deliberate: return set_class(ResetClass.deliberate, "software");
-        case ResetMark.crashed:    return set_class(ResetClass.crash, "fault");
+        case ResetMark.none:
+            // Preserve the power-cycle gesture on boards that can only detect loss of the record.
+            if (cause == ResetCause.unknown)
+                return set_class(ResetClass.power, "unknown (reset record lost)");
+            break;
+        case ResetMark.deliberate:
+            version (BK7231N) {}
+            else if (watchdog)
+                break;
+            return set_class(ResetClass.deliberate, "requested software reset");
+        case ResetMark.crashed:    return set_class(ResetClass.crash, "crash");
+        case ResetMark.suspected_oom: return set_class(ResetClass.crash, "suspected OOM");
         case ResetMark.updated:    return set_class(ResetClass.deliberate, "firmware update");
         case ResetMark.running:
-            // a reset line pressed by hand counts as a power cycle does; a debugger's reset is deliberate
             if (cause == ResetCause.unknown)
-                return set_class(ResetClass.crash, has_watchdog_cause ? "unknown" : "watchdog");
+                return set_class(ResetClass.crash, "unexpected reset");
             break;
     }
-    set_class(by_cause[cause].cls, by_cause[cause].reason);
+    set_class(observed.cls, observed.reason);
 }
 
 struct Classified
@@ -167,8 +106,24 @@ struct Classified
 }
 
 static immutable Classified[ResetCause.max + 1] by_cause = [
-    Classified(ResetClass.unknown, null), Classified(ResetClass.power, "power-on"), Classified(ResetClass.power, "reset pin"),
-    Classified(ResetClass.deliberate, "software"), Classified(ResetClass.crash, "watchdog"),
+    ResetCause.unknown:              Classified(ResetClass.unknown, "unknown"),
+    ResetCause.power:                Classified(ResetClass.power, "power-on"),
+    ResetCause.pin:                  Classified(ResetClass.power, "reset pin"),
+    ResetCause.software:             Classified(ResetClass.unknown, "unclassified software reset"),
+    ResetCause.watchdog:             Classified(ResetClass.crash, "watchdog"),
+    ResetCause.crash:                Classified(ResetClass.crash, "crash"),
+    ResetCause.brownout:             Classified(ResetClass.power, "brownout"),
+    ResetCause.power_glitch:         Classified(ResetClass.power, "power glitch"),
+    ResetCause.debugger:             Classified(ResetClass.deliberate, "debugger reset"),
+    ResetCause.independent_watchdog: Classified(ResetClass.crash, "independent watchdog"),
+    ResetCause.window_watchdog:      Classified(ResetClass.crash, "window watchdog"),
+    ResetCause.low_power_fault:      Classified(ResetClass.crash, "low-power security reset"),
+    ResetCause.cpu_reset:            Classified(ResetClass.unknown, "CPU-only reset"),
+    ResetCause.gpio_wake:            Classified(ResetClass.deliberate, "GPIO wake"),
+    ResetCause.rtc_wake:             Classified(ResetClass.deliberate, "RTC wake"),
+    ResetCause.invalid_instruction: Classified(ResetClass.crash, "undefined instruction"),
+    ResetCause.instruction_fault:   Classified(ResetClass.crash, "instruction fetch fault"),
+    ResetCause.data_fault:           Classified(ResetClass.crash, "data access fault"),
 ];
 
 void set_class(ResetClass cls, const(char)[] reason)

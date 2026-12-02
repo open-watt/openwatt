@@ -1,6 +1,7 @@
 module manager.system;
 
 import urt.array;
+import urt.driver.reset : has_download_mode, system_reset_to_bootloader;
 import urt.log;
 import urt.mem;
 import urt.mem.pagepool;
@@ -13,9 +14,7 @@ import urt.variant : Variant;
 
 import manager.bootguard : boot_guard_status;
 
-import driver.system : has_download_mode, reset_reason, system_reboot;
-static if (has_download_mode)
-    import driver.system : system_reboot_to_bootloader;
+import driver.system : reset_reason, system_reboot;
 
 import manager : get_module, g_app;
 import manager.console.session;
@@ -297,7 +296,7 @@ void reboot(Session session, Nullable!uint bootloader, Nullable!bool crash, Null
         static if (has_download_mode)
         {
             session.write_line("reboot: entering bootloader...");
-            if (!system_reboot_to_bootloader(bootloader.value))
+            if (!system_reset_to_bootloader())
                 session.write_line("reboot: could not enter the bootloader");
             return;
         }

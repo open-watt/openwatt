@@ -637,6 +637,7 @@
       <ExcludedFromBuild>true</ExcludedFromBuild>
     </DCompile>
     <DCompile Include="third_party\urt\src\urt\driver\nvs.d" />
+    <DCompile Include="third_party\urt\src\urt\driver\ota.d" />
     <DCompile Include="third_party\urt\src\urt\driver\package.d" />
     <DCompile Include="third_party\urt\src\urt\driver\posix\alloc.d">
       <ExcludedFromBuild>true</ExcludedFromBuild>

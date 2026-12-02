@@ -275,7 +275,11 @@ SRCS += $(S)/app/app_bk.c
 SRCS += $(S)/app/config/param_config.c
 
 ifneq ($(BK_TUYA_UF_LIB),)
-SHIM_SRCS += $(URT_BK)/tuya_uf.c
+override CPPFLAGS += -DURT_BEKEN_TUYA_UF
+endif
+
+ifeq ($(PLATFORM),bk7231n)
+SHIM_SRCS += $(URT_BK)/ota_flash.c
 endif
 
 OBJS := $(patsubst $(S)/%.c,$(BUILDDIR)/%.o,$(SRCS))

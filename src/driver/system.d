@@ -1,8 +1,6 @@
 module driver.system;
 
-// Platform-selected system driver. Exposes free functions for system-level
-// capabilities (reboot, OTA) that have platform-specific implementations.
-// Add entries below as new backends land.
+public import urt.driver.ota : ImageId, OtaImage, ota_running_image, ota_accept_image, ota_previous_image, ota_revert;
 
 enum ResetClass : ubyte
 {
@@ -12,15 +10,33 @@ enum ResetClass : ubyte
     deliberate,     // a reset we or the operator asked for
 }
 
-alias ImageId = ubyte[32];
-
-struct OtaImage
-{
-    ImageId id;
-    bool pending;
-}
-
 version (Windows)        public import driver.windows.system;
 else version (linux)     public import driver.linux.system;
 else version (Espressif) public import driver.esp32.system;
 else                     public import driver.baremetal.system;
+
+version (linux)
+    enum bool has_ota = true;
+else
+{
+    public import urt.driver.ota : has_ota, ota_supported, ota_partition_size, ota_begin, ota_write, ota_end, ota_abort;
+
+    void ota_push_policy(uint commit_secs, uint watchdog_ms, uint max_fail) nothrow @nogc {}
+}
+
+version (Windows) {}
+else version (linux) {}
+else
+{
+    void system_reboot() nothrow @nogc
+    {
+        import urt.driver.reset : ResetMark, has_system_reset, reset_record_mark, system_reset;
+        import urt.log : log_notice;
+
+        reset_record_mark(ResetMark.deliberate);
+        static if (has_system_reset)
+            system_reset();
+        else
+            log_notice("system", "system_reboot: not implemented on this platform");
+    }
+}

@@ -2,6 +2,8 @@ module manager.plugin;
 
 import manager.features;
 
+import driver.system : has_ota;
+
 nothrow:
 
 version (unittest) enum has_application_shutdown = true;
@@ -239,8 +241,11 @@ ModuleRegistration[] collect_modules()
         import apps.energy;
         result ~= collect_module!(apps.energy)();
 
-        import apps.ota;
-        result ~= collect_module!(apps.ota)();
+        static if (has!"ota" && has_ota)
+        {
+            import apps.ota;
+            result ~= collect_module!(apps.ota)();
+        }
     }
     else
     {
@@ -264,11 +269,14 @@ ModuleRegistration[] collect_modules()
             result ~= collect_module!(protocol.tls)();
         }
 
-        static if (has!"ota")
+        static if (has!"automation")
         {
             import apps.automation;
             result ~= collect_module!(apps.automation)();
+        }
 
+        static if (has!"ota" && has_ota)
+        {
             import apps.ota;
             result ~= collect_module!(apps.ota)();
         }
