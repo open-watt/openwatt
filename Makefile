@@ -64,6 +64,19 @@ ifeq ($(COREDUMP),1)
     BUILD_VARIANT_SUFFIX := _coredump
 endif
 
+BK_SDK_FLAVOR ?= openbeken
+ifeq ($(BK_SDK_FLAVOR),bdk)
+    ifneq ($(PLATFORM),bk7231n)
+        $(error BK_SDK_FLAVOR=bdk requires PLATFORM=bk7231n)
+    endif
+    ifeq ($(wildcard $(BK_BDK_ROOT)/lib/librwnx_bk7231n.a),)
+        $(error Set BK_BDK_ROOT to the BDK checkout)
+    endif
+    override BUILD_VARIANT_SUFFIX := $(BUILD_VARIANT_SUFFIX)_bdk
+else ifneq ($(BK_SDK_FLAVOR),openbeken)
+    $(error Unknown BK_SDK_FLAVOR=$(BK_SDK_FLAVOR))
+endif
+
 # Deferred, and set before platforms.mk so its vendor compile rules see the final paths. A board
 # bakes its system.conf into the D object, so boards need isolated outputs.
 OBJDIR    = obj/$(BUILDNAME)$(if $(BOARD),_$(BOARD))_$(CONFIG)$(BUILD_VARIANT_SUFFIX)
@@ -338,13 +351,21 @@ ifdef BAREMETAL_DIR
   # BK7231: link vendor runtime, drivers and WiFi/BLE blobs
   ifneq ($(filter bk7231n bk7231t,$(PLATFORM)),)
     BK_SDK_ROOT  ?= ../OpenBK7231T_App
-    BK_BEKEN_LIB := $(BK_PLATFORM_DIR)/build/$(PLATFORM)/libbeken.a
-    ifeq ($(PLATFORM),bk7231n)
+    BK_VENDOR_BUILDDIR := build/$(PLATFORM)$(if $(filter bdk,$(BK_SDK_FLAVOR)),-bdk)
+    BK_BEKEN_LIB := $(BK_PLATFORM_DIR)/$(BK_VENDOR_BUILDDIR)/libbeken.a
+    ifeq ($(BK_SDK_FLAVOR),bdk)
+      BK_BLOBS := $(addprefix $(abspath $(BK_BDK_ROOT))/lib/,librwnx_bk7231n.a libble_bk7231n.a \
+          libcal_bk7231n.a libsupplicant_bk7231n.a libuart_debug_bk7231n.a librf_test_bk7231n.a librf_use_bk7231n.a)
+      DFLAGS += $(VERSION_FLAG)BekenBdk -L--wrap=bk_flash_get_info
+    else ifeq ($(PLATFORM),bk7231n)
       BK_BLOB_DIR := $(BK_SDK_ROOT)/sdk/OpenBK7231N/platforms/bk7231n/bk7231n_os/beken378/lib
     else
       BK_BLOB_DIR := $(BK_SDK_ROOT)/sdk/OpenBK7231T/platforms/bk7231t/bk7231t_os/beken378/lib
     endif
-    DFLAGS := $(DFLAGS) -L$(BK_BEKEN_LIB) -L$(BK_BLOB_DIR)/librwnx.a -L$(BK_BLOB_DIR)/libble.a
+    ifneq ($(BK_SDK_FLAVOR),bdk)
+      BK_BLOBS := $(addprefix $(BK_BLOB_DIR)/,librwnx.a libble.a)
+    endif
+    DFLAGS += -L$(BK_BEKEN_LIB) $(addprefix -L,$(BK_BLOBS))
     ifneq ($(BK_UF_ARCHIVE),)
       DFLAGS += $(VERSION_FLAG)UseTuyaUF -L$(BK_UF_ARCHIVE) -L--wrap=strcmp -L--wrap=strncpy
     endif
@@ -503,11 +524,12 @@ ifneq ($(filter bk7231n bk7231t,$(PLATFORM)),)
 .PHONY: bk7231-sdk bk7231-clean
 
 bk7231-sdk:
-	$(MAKE) -C $(BK_PLATFORM_DIR) PLATFORM=$(PLATFORM) BK_TUYA_UF_LIB=$(BK_UF_ARCHIVE) BK_NATIVE_AP=$(BK_NATIVE_AP_ENABLED) $(if $(BK_SDK_ROOT),BK_SDK_ROOT=$(abspath $(BK_SDK_ROOT)))
+	$(MAKE) -C $(BK_PLATFORM_DIR) PLATFORM=$(PLATFORM) BK_TUYA_UF_LIB=$(BK_UF_ARCHIVE) BK_NATIVE_AP=$(BK_NATIVE_AP_ENABLED) BK_SDK_FLAVOR=$(BK_SDK_FLAVOR) BUILDDIR=$(BK_VENDOR_BUILDDIR) $(if $(BK_BDK_ROOT),BK_BDK_ROOT=$(abspath $(BK_BDK_ROOT))) $(if $(BK_SDK_ROOT),BK_SDK_ROOT=$(abspath $(BK_SDK_ROOT)))
 
 bk7231-clean:
 	$(MAKE) -C $(BK_PLATFORM_DIR) clean
 
+$(TARGET): $(BK_BLOBS)
 $(BK_BEKEN_LIB): bk7231-sdk
 endif
 
