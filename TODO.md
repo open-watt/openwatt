@@ -196,7 +196,7 @@ holding action, not an answer. Options, cheapest first:
     reset/power-loss behavior on hardware.
 - **The BK7231N `switch-ip` build no longer fits**: `make PLATFORM=bk7231n CONFIG=release
   FEATURES=switch-ip HEADLESS=1 MODBUS=0` links but the packed image is 157,830 bytes over
-  `_image_limit` on master (2026-09-22); the last ledger row (2026-09-09) had 4,640 bytes spare.
+  `_image_limit` on master (2026-09-22); on 2026-09-09 it had 4,640 bytes spare.
 
 ## Driver audit (2026-09-30): STM32, RP2350, serial, panel
 
@@ -1488,6 +1488,20 @@ this is what remains.
 
 ## Infrastructure
 
+- **Driver bring-up still outside the boot hook** (epic #919, step 13). urt's `main` calls
+  `app_init_drivers()` and OpenWatt's calls `urt_standard_init()`, which owns the console UART
+  refcount, WinSock, ESP's NVS, event loop and lwIP, and MT7621's frame engine.
+  - Beken's `sys_init` still runs the SDK's `driver_init()` and `func_init_basic()`, which register
+    every SDK driver. They run before the timer and IRQ enable, so moving them behind the hook needs
+    a board to boot.
+  - OpenWatt's Windows drivers load `iphlpapi`, `npcap` and `wlanapi` from `pragma(crt_constructor)`,
+    so they load in any build that links them, used or not.
+  - Bouffalo's `sys_init` still starts the TRNG for every build. Its reads never start it, and starting
+    it from the read path races a concurrent read (both BL808 cores share SEC_ENG); it moves once
+    the start is serialised.
+  - Nothing calls urt's posix `install_crash_handlers()`.
+  - The hook brings up every driver; once modules are boxed, it can bring up only the ones the
+    selection uses.
 - **Module seams `tools/modlint.d --report` lists** (epic #919, steps 5 to 11). No file is boxed as the
   module that owns it yet, and these top-level imports cross into a module the importer does not
   require (`a+b` is a file boxed or placed under both). Each is cut, or moved behind `has!`, by the step

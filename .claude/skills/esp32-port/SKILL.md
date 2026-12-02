@@ -83,12 +83,13 @@ Key settings for the ESP32-S3 board (other variants may differ):
 
 ## Architecture: app_main and D main
 
-ESP-IDF calls `app_main()` after FreeRTOS starts. Our `app_main` in `main.c`:
+ESP-IDF calls `app_main()` after FreeRTOS starts. Our `app_main` in urt's `driver/esp32/main.c`:
 
-1. Initializes NVS (required by WiFi for calibration data)
-2. Initializes lwIP (`esp_netif_init`) and event loop (`esp_event_loop_create_default`)
-3. Starts the software watchdog task
-4. Calls D `main()` which never returns (runs the OpenWatt main loop)
+1. Configures the task watchdog
+2. Calls urt's C `main()`, which calls OpenWatt's `app_init_drivers()` (in `src/main.d`)
+3. That calls `urt_standard_init()`, which on ESP runs `urt_esp_standard_init()` in `main.c`: NVS (WiFi
+   calibration data), the default event loop, and lwIP (`esp_netif_init`)
+4. urt's `main()` then runs the D `main()`, which never returns (the OpenWatt main loop)
 
 The D main loop calls `ow_watchdog_feed()` each frame. If the feed stops for 5 seconds, the watchdog aborts (crash + reboot).
 

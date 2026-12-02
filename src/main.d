@@ -32,6 +32,12 @@ else version (linux) version = SoftwareWatchdogFeed;
 nothrow @nogc:
 
 
+extern(C) void app_init_drivers()
+{
+    import urt.driver : urt_standard_init;
+    urt_standard_init();
+}
+
 int main(string[] args)
 {
     version (linux)
