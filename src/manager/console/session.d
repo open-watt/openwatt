@@ -55,32 +55,35 @@ enum ClientFeatures : ushort
 }
 
 
-enum TerminalProfile : ubyte
+version (cli)
 {
-    dumb,
-    nvt,
-    vt100,
-    ansi,
-    xterm,
-    windows,
-}
-
-
-ClientFeatures terminal_features(TerminalProfile profile) pure
-{
-    final switch (profile)
+    enum TerminalProfile : ubyte
     {
-        case TerminalProfile.dumb:
-        case TerminalProfile.nvt:
-            return ClientFeatures.nvt;
-        case TerminalProfile.vt100:
-            return cast(ClientFeatures)(ClientFeatures.vt100 | ClientFeatures.crlf);
-        case TerminalProfile.ansi:
-            return cast(ClientFeatures)(ClientFeatures.ansi | ClientFeatures.crlf);
-        case TerminalProfile.xterm:
-            return cast(ClientFeatures)(ClientFeatures.xterm | ClientFeatures.crlf);
-        case TerminalProfile.windows:
-            return ClientFeatures.windows;
+        dumb,
+        nvt,
+        vt100,
+        ansi,
+        xterm,
+        windows,
+    }
+
+
+    ClientFeatures terminal_features(TerminalProfile profile) pure
+    {
+        final switch (profile)
+        {
+            case TerminalProfile.dumb:
+            case TerminalProfile.nvt:
+                return ClientFeatures.nvt;
+            case TerminalProfile.vt100:
+                return cast(ClientFeatures)(ClientFeatures.vt100 | ClientFeatures.crlf);
+            case TerminalProfile.ansi:
+                return cast(ClientFeatures)(ClientFeatures.ansi | ClientFeatures.crlf);
+            case TerminalProfile.xterm:
+                return cast(ClientFeatures)(ClientFeatures.xterm | ClientFeatures.crlf);
+            case TerminalProfile.windows:
+                return ClientFeatures.windows;
+        }
     }
 }
 
@@ -160,10 +163,11 @@ unittest
 
 class Session : ActiveObject
 {
-    alias Properties = AliasSeq!(Prop!("stream", stream),
-                                 Prop!("profile", profile),
-                                 Prop!("history", history),
-                                 Prop!("initial-command", initial_command));
+    version (cli)
+        alias Properties = AliasSeq!(Prop!("stream", stream),
+                                     Prop!("profile", profile),
+                                     Prop!("history", history),
+                                     Prop!("initial-command", initial_command));
 nothrow @nogc:
 
     ~this() {}
@@ -183,9 +187,11 @@ nothrow @nogc:
     {
         super(collection_type_info!Session, id, flags);
         _console = &console;
-        _prompt_suffix = "> ";
+        version (cli)
+            _prompt_suffix = "> ";
         _cur_scope = console.root;
-        set_prompt(console.get_prompt());
+        version (cli)
+            set_prompt(console.get_prompt());
     }
 
     final inout(Stream) stream() inout pure
@@ -196,41 +202,45 @@ nothrow @nogc:
             return;
         unsubscribe_stream();
         _stream = value;
-        mark_set!(typeof(this), "stream")();
+        version (cli)
+            mark_set!(typeof(this), "stream")();
         restart();
     }
 
-    final TerminalProfile profile() const pure
-        => _profile;
-    final void profile(TerminalProfile value)
+    version (cli)
     {
-        _profile = value;
-        _profile_set = true;
-        _features = terminal_features(value);
-        _features_override = true;
-        mark_set!(typeof(this), "profile")();
-    }
+        final TerminalProfile profile() const pure
+            => _profile;
+        final void profile(TerminalProfile value)
+        {
+            _profile = value;
+            _profile_set = true;
+            _features = terminal_features(value);
+            _features_override = true;
+            mark_set!(typeof(this), "profile")();
+        }
 
-    final ref const(String) history() const pure
-        => _history_path;
-    final void history(String value)
-    {
-        if (_history_path == value)
-            return;
-        _history_path = value.move;
-        mark_set!(typeof(this), "history")();
-        restart();
-    }
+        final ref const(String) history() const pure
+            => _history_path;
+        final void history(String value)
+        {
+            if (_history_path == value)
+                return;
+            _history_path = value.move;
+            mark_set!(typeof(this), "history")();
+            restart();
+        }
 
-    final ref const(String) initial_command() const pure
-        => _initial_command;
-    final void initial_command(String value)
-    {
-        if (_initial_command == value)
-            return;
-        _initial_command = value.move;
-        mark_set!(typeof(this), "initial-command")();
-        restart();
+        final ref const(String) initial_command() const pure
+            => _initial_command;
+        final void initial_command(String value)
+        {
+            if (_initial_command == value)
+                return;
+            _initial_command = value.move;
+            mark_set!(typeof(this), "initial-command")();
+            restart();
+        }
     }
 
     final bool attached() const pure
@@ -240,7 +250,12 @@ nothrow @nogc:
         => attached();
 
     final override bool validate() const pure
-        => (_stream !is null && _profile_set) || (_flags & ObjectFlags.dynamic);
+    {
+        version (cli)
+            return (_stream !is null && _profile_set) || (_flags & ObjectFlags.dynamic);
+        else
+            return (_flags & ObjectFlags.dynamic) != 0;
+    }
 
     final override CompletionStatus startup()
     {
@@ -258,40 +273,49 @@ nothrow @nogc:
         _destroy_requested = false;
         _closing = false;
         _started = true;
-        _show_prompt = false;
-
-        static if (has!"telnet")
+        version (cli)
         {
-            import protocol.telnet.stream : TelnetStream;
-            _nvt_input = dyn_cast!TelnetStream(s) !is null;
-        }
-        rebuild_prompt();
+            _show_prompt = false;
 
-        if (s)
-        {
-            auto term = s.terminal_channel();
-            if (term)
+            static if (has!"telnet")
             {
-                if (!_profile_set)
-                    _features = term.features;
-                _width = cast(ushort)term.width;
-                _height = cast(ushort)term.height;
+                import protocol.telnet.stream : TelnetStream;
+                _nvt_input = dyn_cast!TelnetStream(s) !is null;
             }
-        }
+            rebuild_prompt();
 
-        if (!_history_path.empty)
-            load_history(_history_path[]);
-        if (!_initial_command.empty)
-        {
-            Array!char command;
-            command ~= _initial_command[];
-            if (!_console.execute_script(this, command.move))
-                return CompletionStatus.error;
+            if (s)
+            {
+                auto term = s.terminal_channel();
+                if (term)
+                {
+                    if (!_profile_set)
+                        _features = term.features;
+                    _width = cast(ushort)term.width;
+                    _height = cast(ushort)term.height;
+                }
+            }
+
+            if (!_history_path.empty)
+                load_history(_history_path[]);
+            if (!_initial_command.empty)
+            {
+                Array!char command;
+                command ~= _initial_command[];
+                if (!_console.execute_script(this, command.move))
+                    return CompletionStatus.error;
+            }
+            if (!(_flags & ObjectFlags.dynamic))
+                show_prompt(true);
+            if (s)
+                s.rx_handler(&stream_rx);
         }
-        if (!(_flags & ObjectFlags.dynamic))
-            show_prompt(true);
-        if (s)
+        else if (s)
+        {
+            if (auto term = s.terminal_channel())
+                take_terminal(term);
             s.rx_handler(&stream_rx);
+        }
         return CompletionStatus.complete;
     }
 
@@ -308,13 +332,22 @@ nothrow @nogc:
             _current_command = null;
         }
 
-        close_history();
-        _buffer.clear();
-        _position = 0;
-        _suggestion_pending = false;
-        _history.clear();
-        _history_cursor = 0;
-        _history_head.clear();
+        version (cli)
+        {
+            close_history();
+            _buffer.clear();
+            _position = 0;
+            _suggestion_pending = false;
+            _history.clear();
+            _history_cursor = 0;
+            _history_head.clear();
+        }
+        else
+        {
+            _line.clear();
+            _input.clear();
+            _discarding = false;
+        }
         _cur_scope = _console.root;
         _executing_context = null;
         _session_locals.clear();
@@ -333,8 +366,22 @@ nothrow @nogc:
 
     final override void update()
     {
-        if (_stream)
-            poll_terminal_events();
+        version (cli)
+        {
+            if (_stream)
+                poll_terminal_events();
+        }
+        else if (_stream)
+        {
+            auto term = _stream.terminal_channel();
+            if (term && term.pending_events)
+            {
+                if ((term.pending_events & TerminalEvents.interrupt) && _current_command)
+                    _current_command.request_cancel();
+                term.pending_events = TerminalEvents.none;
+                take_terminal(term);
+            }
+        }
 
         // Poll async command completion
         if (_current_command)
@@ -346,7 +393,8 @@ nothrow @nogc:
                 _current_command = null;
 
                 echo_result(commandData.result);
-                command_finished(commandData, state);
+                version (cli)
+                    command_finished(commandData, state);
                 free(commandData);
 
                 if (_closing)
@@ -356,8 +404,13 @@ nothrow @nogc:
                     return;
                 }
 
-                MutableString!0 input = take_input();
-                receive_input(input[]);
+                version (cli)
+                {
+                    MutableString!0 input = take_input();
+                    receive_input(input[]);
+                }
+                else
+                    run_input();
             }
         }
     }
@@ -518,27 +571,30 @@ nothrow @nogc:
     final bool output_busy() const
         => _text !is null || _producer !is null || _output_continuing || (_stream && _stream.tx_queued() != 0);
 
-    final bool show_prompt(bool show)
+    version (cli)
     {
-        bool old = _show_prompt.swap(show);
-        if (show && !old)
-            poll_terminal_events();
-        if ((_features & ClientFeatures.escape) && !_current_command)
+        final bool show_prompt(bool show)
         {
+            bool old = _show_prompt.swap(show);
             if (show && !old)
-                send_prompt_and_buffer(true);
-            else if (!show && old)
-                clear_line();
+                poll_terminal_events();
+            if ((_features & ClientFeatures.escape) && !_current_command)
+            {
+                if (show && !old)
+                    send_prompt_and_buffer(true);
+                else if (!show && old)
+                    clear_line();
+            }
+            return old;
         }
-        return old;
-    }
 
-    final const(char)[] set_prompt(const(char)[] prompt)
-    {
-        const(char)[] old = _prompt_suffix.swap(prompt);
-        if (prompt[] != old[])
-            rebuild_prompt();
-        return old;
+        final const(char)[] set_prompt(const(char)[] prompt)
+        {
+            const(char)[] old = _prompt_suffix.swap(prompt);
+            if (prompt[] != old[])
+                rebuild_prompt();
+            return old;
+        }
     }
 
     package final void set_scope(Scope* s)
@@ -546,138 +602,142 @@ nothrow @nogc:
         if (_cur_scope is s)
             return;
         _cur_scope = s;
-        rebuild_prompt();
+        version (cli)
+            rebuild_prompt();
     }
 
-    final ptrdiff_t read_input(char[] buffer)
+    version (cli)
     {
-        import urt.util : min;
-
-        size_t n = min(buffer.length, _buffer.length);
-        if (n == 0)
-            return 0;
-        buffer[0 .. n] = _buffer[0 .. n];
-        _buffer.erase(0, n);
-        _position = cast(uint)min(_position, _buffer.length);
-        return cast(ptrdiff_t)n;
-    }
-
-    final const(char)[] get_input()
-        => _buffer[];
-
-    final void feed_input(const(char)[] text)
-    {
-        receive_input(text);
-    }
-
-    final void feed_input(Array!char text)
-    {
-        receive_input(text[]);
-    }
-
-    final ptrdiff_t append_input(const(char)[] text)
-    {
-        assert(_console != null, "Session was closed!");
-        assert(!_current_command);
-
-        assert(_buffer.length + text.length <= MaxStringLen, "Exceeds max string length");
-        _buffer.reserve(cast(ushort)(_buffer.length + text.length));
-
-        MutableString!0 before = _buffer;
-        uint before_pos = _position;
-
-        const(char)* t = text.ptr;
-        size_t len = text.length;
-        size_t i = 0;
-        while (i < len)
+        final ptrdiff_t read_input(char[] buffer)
         {
-            size_t take = 1;
+            import urt.util : min;
 
-            if (t[i] == '\x7f')
-                goto erase_char;
-            if (size_t ansiLen = parse_ansi_code(t[i .. len]))
-            {
-                take = ansiLen;
-                handle_ansi_sequence(t[i .. i + ansiLen]);
-            }
-            else if (t[i] < '\x20')
-            {
-                if (t[i] == '\x03')
-                {
-                    i += 1;
-                    goto close_session;
-                }
-                else if (t[i] == '\n')
-                {
-                    len = i;
-                    break;
-                }
-                else if (t[i] == '\r')
-                {
-                    // Normalize: consume \n or \0 (NVT stuffing) after \r
-                    if (i + 1 < len && (t[i + 1] == '\n' || (_nvt_input && t[i + 1] == '\0')))
-                        ++i;
-                    len = i;
-                    break;
-                }
-                else if (t[i] == '\b')
-                {
-                erase_char:
-                    if (_position > 0)
-                        _buffer.erase(--_position, 1);
-                }
-                else if (t[i] == '\x17') // Ctrl+W / Ctrl+Backspace
-                {
-                    uint start = word_boundary_left();
-                    if (_position > start)
-                    {
-                        _buffer.erase(start, _position - start);
-                        _position = start;
-                    }
-                }
-                else if (t[i] == '\t')
-                {
-                    handle_tab_completion();
-                    if (_suggestion_pending)
-                    {
-                        i += take;
-                        continue;
-                    }
-                }
-                else if (t[i] == '\x15') // Ctrl+U - kill line
-                {
-                    _buffer.clear();
-                    _position = 0;
-                }
-                else if (t[i] == '\a')
-                    do_bell();
-            }
-            else
-            {
-                _buffer.insert(_position, t[i .. i + take]);
-                _position += take;
-            }
-
-            i += take;
-            _suggestion_pending = false;
+            size_t n = min(buffer.length, _buffer.length);
+            if (n == 0)
+                return 0;
+            buffer[0 .. n] = _buffer[0 .. n];
+            _buffer.erase(0, n);
+            _position = cast(uint)min(_position, _buffer.length);
+            return cast(ptrdiff_t)n;
         }
 
-        echo_diff(before[], before_pos);
+        final const(char)[] get_input()
+            => _buffer[];
 
-        return len;
+        final void feed_input(const(char)[] text)
+        {
+            receive_input(text);
+        }
 
-    close_session:
-        close_session();
-        _buffer = text[i .. $];
-        return -1;
-    }
+        final void feed_input(Array!char text)
+        {
+            receive_input(text[]);
+        }
 
-    final MutableString!0 take_input()
-    {
-        MutableString!0 take = _buffer.move;
-        _buffer = null;
-        _position = 0;
-        return take.move;
+        final ptrdiff_t append_input(const(char)[] text)
+        {
+            assert(_console != null, "Session was closed!");
+            assert(!_current_command);
+
+            assert(_buffer.length + text.length <= MaxStringLen, "Exceeds max string length");
+            _buffer.reserve(cast(ushort)(_buffer.length + text.length));
+
+            MutableString!0 before = _buffer;
+            uint before_pos = _position;
+
+            const(char)* t = text.ptr;
+            size_t len = text.length;
+            size_t i = 0;
+            while (i < len)
+            {
+                size_t take = 1;
+
+                if (t[i] == '\x7f')
+                    goto erase_char;
+                if (size_t ansiLen = parse_ansi_code(t[i .. len]))
+                {
+                    take = ansiLen;
+                    handle_ansi_sequence(t[i .. i + ansiLen]);
+                }
+                else if (t[i] < '\x20')
+                {
+                    if (t[i] == '\x03')
+                    {
+                        i += 1;
+                        goto close_session;
+                    }
+                    else if (t[i] == '\n')
+                    {
+                        len = i;
+                        break;
+                    }
+                    else if (t[i] == '\r')
+                    {
+                        // Normalize: consume \n or \0 (NVT stuffing) after \r
+                        if (i + 1 < len && (t[i + 1] == '\n' || (_nvt_input && t[i + 1] == '\0')))
+                            ++i;
+                        len = i;
+                        break;
+                    }
+                    else if (t[i] == '\b')
+                    {
+                    erase_char:
+                        if (_position > 0)
+                            _buffer.erase(--_position, 1);
+                    }
+                    else if (t[i] == '\x17') // Ctrl+W / Ctrl+Backspace
+                    {
+                        uint start = word_boundary_left();
+                        if (_position > start)
+                        {
+                            _buffer.erase(start, _position - start);
+                            _position = start;
+                        }
+                    }
+                    else if (t[i] == '\t')
+                    {
+                        handle_tab_completion();
+                        if (_suggestion_pending)
+                        {
+                            i += take;
+                            continue;
+                        }
+                    }
+                    else if (t[i] == '\x15') // Ctrl+U - kill line
+                    {
+                        _buffer.clear();
+                        _position = 0;
+                    }
+                    else if (t[i] == '\a')
+                        do_bell();
+                }
+                else
+                {
+                    _buffer.insert(_position, t[i .. i + take]);
+                    _position += take;
+                }
+
+                i += take;
+                _suggestion_pending = false;
+            }
+
+            echo_diff(before[], before_pos);
+
+            return len;
+
+        close_session:
+            close_session();
+            _buffer = text[i .. $];
+            return -1;
+        }
+
+        final MutableString!0 take_input()
+        {
+            MutableString!0 take = _buffer.move;
+            _buffer = null;
+            _position = 0;
+            return take.move;
+        }
     }
 
 
@@ -685,16 +745,19 @@ nothrow @nogc:
     final ushort height() => _height;
     final ClientFeatures features() => _features;
 
-    final void set_features(ClientFeatures f, ushort w = 0, ushort h = 0)
+    version (cli)
     {
-        _features = f;
-        _features_override = true;
-        if (w) _width = w;
-        if (h) _height = h;
-    }
+        final void set_features(ClientFeatures f, ushort w = 0, ushort h = 0)
+        {
+            _features = f;
+            _features_override = true;
+            if (w) _width = w;
+            if (h) _height = h;
+        }
 
-    final Array!String suggest(const(char)[] text)
-        => _console.suggest(text, _cur_scope);
+        final Array!String suggest(const(char)[] text)
+            => _console.suggest(text, _cur_scope);
+    }
 
     final void set_local(const(char)[] name, ref const Variant value)
     {
@@ -734,220 +797,223 @@ protected:
         }
     }
 
-    final void enter_command(const(char)[])
+    version (cli)
     {
-        if (_features & ClientFeatures.escape)
-            write_output("", true);
-    }
-
-    final void command_finished(CommandState, CommandCompletionState)
-    {
-        if (_show_prompt && (_features & ClientFeatures.escape))
-            write_output(_prompt[], false);
-    }
-
-    final void show_suggestions(const(String)[] suggestions)
-    {
-        if (_features & ClientFeatures.escape)
-            write_output("", true);
-
-        size_t max = 0;
-        foreach (ref s; suggestions)
-            max = max < s.length ? s.length : max;
-
-        MutableString!0 text;
-        size_t line_offset = 0;
-        foreach (ref s; suggestions)
+        final void enter_command(const(char)[])
         {
-            if (line_offset + max + 3 > _width)
-            {
-                text ~= "\n";
-                line_offset = 0;
-            }
-            text.append_format("   {0, *1}", s[], max);
-            line_offset += max + 3;
+            if (_features & ClientFeatures.escape)
+                write_output("", true);
         }
 
-        write_line(text);
-
-        if (_show_prompt && (_features & ClientFeatures.escape))
-            send_prompt_and_buffer(false);
-    }
-
-    final void receive_input(const(char)[] input)
-    {
-        if (_current_command)
+        final void command_finished(CommandState, CommandCompletionState)
         {
-            import urt.string : findFirst;
-            size_t ctrl_c = input.findFirst('\x03');
-            if (ctrl_c < input.length)
-            {
-                _current_command.request_cancel();
-                _buffer.clear();
-                _position = 0;
-                _buffer ~= input[ctrl_c + 1 .. $];
-            }
-            else
-                _buffer ~= input;
-            return;
+            if (_show_prompt && (_features & ClientFeatures.escape))
+                write_output(_prompt[], false);
         }
 
-        MutableString!0 input_backup;
-        while (!_current_command && !input.empty)
+        final void show_suggestions(const(String)[] suggestions)
         {
-            ptrdiff_t taken = append_input(input);
+            if (_features & ClientFeatures.escape)
+                write_output("", true);
 
-            if (taken < 0)
+            size_t max = 0;
+            foreach (ref s; suggestions)
+                max = max < s.length ? s.length : max;
+
+            MutableString!0 text;
+            size_t line_offset = 0;
+            foreach (ref s; suggestions)
             {
-                // session was termianted...
+                if (line_offset + max + 3 > _width)
+                {
+                    text ~= "\n";
+                    line_offset = 0;
+                }
+                text.append_format("   {0, *1}", s[], max);
+                line_offset += max + 3;
+            }
+
+            write_line(text);
+
+            if (_show_prompt && (_features & ClientFeatures.escape))
+                send_prompt_and_buffer(false);
+        }
+
+        final void receive_input(const(char)[] input)
+        {
+            if (_current_command)
+            {
+                import urt.string : findFirst;
+                size_t ctrl_c = input.findFirst('\x03');
+                if (ctrl_c < input.length)
+                {
+                    _current_command.request_cancel();
+                    _buffer.clear();
+                    _position = 0;
+                    _buffer ~= input[ctrl_c + 1 .. $];
+                }
+                else
+                    _buffer ~= input;
                 return;
             }
-            else if (taken < input.length)
+
+            MutableString!0 input_backup;
+            while (!_current_command && !input.empty)
             {
-                import manager.expression : skip_whitespace_and_newlines;
-                MutableString!0 cmdInput = take_input();
-                const(char)[] command = cmdInput[];
-                skip_whitespace_and_newlines(command);
-                _buffer = input[taken + 1 .. $];
+                ptrdiff_t taken = append_input(input);
 
-                Variant result;
-                if (command.empty || execute(command, result))
+                if (taken < 0)
                 {
-                    // possible the command terminated the session
-                    if (!is_attached())
-                        return;
-
-                    // command was instantaneous; take leftover input and continue
-                    input_backup = take_input();
-                    input = input_backup[];
+                    // session was termianted...
+                    return;
                 }
-            }
-            else
-                break;
-        }
-    }
-
-    public final void load_history(const char[] filename)
-    {
-        // TODO: probably should store a history file per user... (pending user login?)
-
-        Result result = open(_history_file, filename, FileOpenMode.ReadWrite);
-        if (result.failed)
-        {
-            writeError("Error opening history:", result.file_result);
-            return;
-        }
-
-        ulong size = _history_file.get_size();
-
-        // TODO: maybe we should specify a "MAX_ALLOC" or something...
-        assert(size <= size_t.max, "File too large to read into memory");
-        size_t file_size = cast(size_t)size;
-
-        char[] mem = cast(char[])alloc(file_size);
-        if (mem == null)
-        {
-            writeError("Error allocating memory for history");
-            return;
-        }
-
-        scope(exit)
-            free(mem);
-
-        _history_file.read(mem, file_size);
-
-        char[] buff = mem.trim;
-        while (!buff.empty)
-        {
-            // take the next line
-            const(char)[] line = buff.split!('\n', false);
-            if (!line.empty)
-            {
-                _history ~= MutableString!0(line);
-                trim_history();
-            }
-        }
-        _history_cursor = cast(uint)_history.length;
-    }
-
-    final void close_history()
-    {
-        if (_history_file.is_open())
-            _history_file.close();
-    }
-
-    final void add_to_history(const(char)[] line)
-    {
-        if (!line.empty && (_history.empty || line[] != _history[$-1][]))
-        {
-            _history.pushBack(MutableString!0(line));
-            trim_history();
-
-            if (_history_file.is_open)
-            {
-                static bool write_to_file(char[] text, ref File file)
+                else if (taken < input.length)
                 {
-                    size_t bytes_written;
-                    Result result = file.write(text, bytes_written);
-                    if (result.succeeded && bytes_written == text.length)
-                        return true;
+                    import manager.expression : skip_whitespace_and_newlines;
+                    MutableString!0 cmdInput = take_input();
+                    const(char)[] command = cmdInput[];
+                    skip_whitespace_and_newlines(command);
+                    _buffer = input[taken + 1 .. $];
 
-                    writeError("Error writing session history.");
-                    return false;
+                    Variant result;
+                    if (command.empty || execute(command, result))
+                    {
+                        // possible the command terminated the session
+                        if (!is_attached())
+                            return;
+
+                        // command was instantaneous; take leftover input and continue
+                        input_backup = take_input();
+                        input = input_backup[];
+                    }
                 }
-
-                _history_file.set_pos(0);
-                size_t total_size;
-                bool success = true;
-                foreach (entry; _history)
-                {
-                    success = write_to_file(entry[], _history_file);
-                    if (!success)
-                        break;
-
-                    total_size += entry.length;
-
-                    success = write_to_file(cast(char[])"\n", _history_file);
-                    if (!success)
-                        break;
-
-                    total_size += 1;
-                }
-
-                if (success)
-                    _history_file.set_size(total_size);
                 else
-                    _history_file.close();
+                    break;
             }
         }
-        _history_cursor = cast(uint)_history.length;
-    }
 
-    final void do_bell()
-    {
-    }
-
-    final bool execute(const(char)[] command, out Variant result)
-    {
-        add_to_history(command);
-        _history_head.clear();
-
-        enter_command(command);
-
-        _current_command = _console.execute(this, command, result);
-
-        if (!is_attached())
+        public final void load_history(const char[] filename)
         {
-            assert(_current_command is null);
-            return true;
+            // TODO: probably should store a history file per user... (pending user login?)
+
+            Result result = open(_history_file, filename, FileOpenMode.ReadWrite);
+            if (result.failed)
+            {
+                writeError("Error opening history:", result.file_result);
+                return;
+            }
+
+            ulong size = _history_file.get_size();
+
+            // TODO: maybe we should specify a "MAX_ALLOC" or something...
+            assert(size <= size_t.max, "File too large to read into memory");
+            size_t file_size = cast(size_t)size;
+
+            char[] mem = cast(char[])alloc(file_size);
+            if (mem == null)
+            {
+                writeError("Error allocating memory for history");
+                return;
+            }
+
+            scope(exit)
+                free(mem);
+
+            _history_file.read(mem, file_size);
+
+            char[] buff = mem.trim;
+            while (!buff.empty)
+            {
+                // take the next line
+                const(char)[] line = buff.split!('\n', false);
+                if (!line.empty)
+                {
+                    _history ~= MutableString!0(line);
+                    trim_history();
+                }
+            }
+            _history_cursor = cast(uint)_history.length;
         }
 
-        if (!_current_command)
+        final void close_history()
         {
-            echo_result(result);
-            command_finished(null, CommandCompletionState.finished);
+            if (_history_file.is_open())
+                _history_file.close();
         }
-        return _current_command is null;
+
+        final void add_to_history(const(char)[] line)
+        {
+            if (!line.empty && (_history.empty || line[] != _history[$-1][]))
+            {
+                _history.pushBack(MutableString!0(line));
+                trim_history();
+
+                if (_history_file.is_open)
+                {
+                    static bool write_to_file(char[] text, ref File file)
+                    {
+                        size_t bytes_written;
+                        Result result = file.write(text, bytes_written);
+                        if (result.succeeded && bytes_written == text.length)
+                            return true;
+
+                        writeError("Error writing session history.");
+                        return false;
+                    }
+
+                    _history_file.set_pos(0);
+                    size_t total_size;
+                    bool success = true;
+                    foreach (entry; _history)
+                    {
+                        success = write_to_file(entry[], _history_file);
+                        if (!success)
+                            break;
+
+                        total_size += entry.length;
+
+                        success = write_to_file(cast(char[])"\n", _history_file);
+                        if (!success)
+                            break;
+
+                        total_size += 1;
+                    }
+
+                    if (success)
+                        _history_file.set_size(total_size);
+                    else
+                        _history_file.close();
+                }
+            }
+            _history_cursor = cast(uint)_history.length;
+        }
+
+        final void do_bell()
+        {
+        }
+
+        final bool execute(const(char)[] command, out Variant result)
+        {
+            add_to_history(command);
+            _history_head.clear();
+
+            enter_command(command);
+
+            _current_command = _console.execute(this, command, result);
+
+            if (!is_attached())
+            {
+                assert(_current_command is null);
+                return true;
+            }
+
+            if (!_current_command)
+            {
+                echo_result(result);
+                command_finished(null, CommandCompletionState.finished);
+            }
+            return _current_command is null;
+        }
     }
 
     final void echo_result(ref const Variant result)
@@ -970,30 +1036,50 @@ private:
     }
 
     ObjectRef!Stream _stream;
-    String _history_path;
-    String _initial_command;
+    version (cli)
+    {
+        String _history_path;
+        String _initial_command;
+    }
 
     ClientFeatures _features;
     ushort _width = 80;
     ushort _height = 24;
-    TerminalProfile _profile;
+    version (cli)
+        TerminalProfile _profile;
 
-    bool _show_prompt = false;
-    bool _suggestion_pending = false;
+    version (cli)
+    {
+        bool _show_prompt = false;
+        bool _suggestion_pending = false;
+    }
     bool _started = false;
     bool _closing = false;
     bool _close_requested = false;
     bool _destroy_requested = false;
-    bool _nvt_input = false;
+    version (cli)
+        bool _nvt_input = false;
     bool _stream_subscribed = false;
-    bool _features_override = false;
-    bool _profile_set = false;
+    version (cli)
+    {
+        bool _features_override = false;
+        bool _profile_set = false;
+    }
     bool _output_continuing;    // a stream-less pull resumes on the next loop pass
 
-    const(char)[] _prompt_suffix;
-    MutableString!0 _prompt;
-    MutableString!0 _buffer;
-    uint _position = 0;
+    version (cli)
+    {
+        const(char)[] _prompt_suffix;
+        MutableString!0 _prompt;
+        MutableString!0 _buffer;
+        uint _position = 0;
+    }
+    else
+    {
+        MutableString!0 _line;
+        MutableString!0 _input;     // arrived while a command ran; taken when it finishes
+        bool _discarding;
+    }
 
     CommandState _current_command = null;
     SendHandler _producer;
@@ -1082,10 +1168,13 @@ private:
             pull_output();
     }
 
-    Array!(MutableString!0) _history;
-    uint _history_cursor = 0;
-    MutableString!0 _history_head;
-    File _history_file;
+    version (cli)
+    {
+        Array!(MutableString!0) _history;
+        uint _history_cursor = 0;
+        MutableString!0 _history_head;
+        File _history_file;
+    }
 
     void stream_state_change(ActiveObject, StateSignal signal)
     {
@@ -1114,13 +1203,148 @@ private:
         }
     }
 
-    void stream_rx(Stream, const(void)[] data, MonoTime)
+    version (cli)
     {
-        const(char)[] text = cast(const(char)[])data;
-        if (_current_command && _current_command.consumes_input())
-            _current_command.receive_input(text);
-        else
-            receive_input(text);
+        void stream_rx(Stream, const(void)[] data, MonoTime)
+        {
+            const(char)[] text = cast(const(char)[])data;
+            if (_current_command && _current_command.consumes_input())
+                _current_command.receive_input(text);
+            else
+                receive_input(text);
+        }
+    }
+    else
+    {
+        // without the cli a terminal runs each line as it arrives: echoed, never edited
+        void stream_rx(Stream, const(void)[] data, MonoTime)
+        {
+            const(char)[] text = cast(const(char)[])data;
+            if (_current_command)
+            {
+                if (_current_command.consumes_input())
+                {
+                    _current_command.receive_input(text);
+                    return;
+                }
+                size_t ctrl_c = text.findFirst('\x03');
+                if (ctrl_c < text.length)
+                {
+                    interrupt();
+                    text = text[ctrl_c + 1 .. $];
+                }
+                queue_input(text);
+                return;
+            }
+            queue_input(text);
+            run_input();
+        }
+
+        // input that overflows is dropped up to a line break, so no command runs cut short or joined to another
+        void queue_input(const(char)[] text)
+        {
+            if (_input.length + text.length <= MaxStringLen)
+            {
+                _input ~= text;
+                return;
+            }
+            write_output("input overflow: dropped up to the next line", true);
+            _input.clear();
+            _line.clear();
+            size_t last = text.length;
+            while (last > 0 && text[last - 1] != '\r' && text[last - 1] != '\n')
+                --last;
+            _discarding = last == 0 || text.length - last > MaxStringLen;
+            if (!_discarding)
+                _input ~= text[last .. $];
+        }
+
+        // Ctrl-C cancels the running command, and what follows it starts afresh
+        void interrupt()
+        {
+            _current_command.request_cancel();
+            _input.clear();
+            _line.clear();
+            _discarding = false;
+        }
+
+        void take_terminal(TerminalChannel* term)
+        {
+            _features = term.features;
+            _width = cast(ushort)term.width;
+            _height = cast(ushort)term.height;
+        }
+
+        void run_input()
+        {
+            MutableString!0 echo;
+            size_t i = 0;
+            while (i < _input.length && !_current_command)
+            {
+                char c = _input[i++];
+                if (echo.length >= 512)
+                {
+                    write_output(echo[], false);
+                    echo.clear();
+                }
+                if (_discarding)
+                {
+                    _discarding = c != '\r' && c != '\n';
+                    continue;
+                }
+                if (c == '\r' || c == '\n')
+                {
+                    if (_line.empty)
+                        continue;
+                    echo ~= '\n';
+                    write_output(echo[], false);
+                    echo.clear();
+                    MutableString!0 line = _line.move;
+                    _line = null;
+                    Variant result;
+                    _current_command = _console.execute(this, line[], result);
+                    if (!_current_command)
+                        echo_result(result);
+                    if (!is_attached())
+                        return;
+                }
+                else if (c == '\b' || c == '\x7f')
+                {
+                    if (_line.empty)
+                        continue;
+                    _line.erase(_line.length - 1, 1);
+                    echo ~= "\b \b";
+                }
+                else if (c >= ' ')
+                {
+                    if (_line.length == MaxStringLen)
+                    {
+                        echo ~= '\n';
+                        write_output(echo[], false);
+                        echo.clear();
+                        write_output("line too long: dropped", true);
+                        _line.clear();
+                        _discarding = true;
+                        continue;
+                    }
+                    _line ~= c;
+                    echo ~= c;
+                }
+            }
+            _input.erase(0, i);
+            if (echo.length)
+                write_output(echo[], false);
+            if (_current_command)
+            {
+                size_t ctrl_c = _input[].findFirst('\x03');
+                if (ctrl_c < _input.length)
+                {
+                    MutableString!0 rest = _input[ctrl_c + 1 .. $];
+                    interrupt();
+                    _input = rest.move;
+                }
+            }
+        }
     }
 
     // held text first, then the producer; starved while held text waits for a page
@@ -1163,314 +1387,317 @@ private:
             restart();
     }
 
-    void poll_terminal_events()
+    version (cli)
     {
-        if (!_stream)
-            return;
-        auto term = _stream.terminal_channel();
-        if (!term)
-            return;
-        if (term.pending_events & TerminalEvents.resized)
+        void poll_terminal_events()
         {
-            _width = cast(ushort)term.width;
-            _height = cast(ushort)term.height;
-            term.pending_events &= ~TerminalEvents.resized;
+            if (!_stream)
+                return;
+            auto term = _stream.terminal_channel();
+            if (!term)
+                return;
+            if (term.pending_events & TerminalEvents.resized)
+            {
+                _width = cast(ushort)term.width;
+                _height = cast(ushort)term.height;
+                term.pending_events &= ~TerminalEvents.resized;
+            }
+            if (term.pending_events & TerminalEvents.features_changed)
+            {
+                if (!_features_override)
+                    _features = term.features;
+                term.pending_events &= ~TerminalEvents.features_changed;
+                if (_show_prompt && (_features & ClientFeatures.escape))
+                    send_prompt_and_buffer(true);
+            }
+            if (term.pending_events & TerminalEvents.interrupt)
+            {
+                term.pending_events &= ~TerminalEvents.interrupt;
+                char[1] ctrl_c = ['\x03'];
+                if (_current_command && _current_command.consumes_input())
+                    _current_command.receive_input(ctrl_c[]);
+                else
+                    receive_input(ctrl_c[]);
+            }
         }
-        if (term.pending_events & TerminalEvents.features_changed)
+
+        import urt.string.ascii : is_alpha_numeric, is_whitespace;
+
+        static bool is_word_char(char c)
+            => is_alpha_numeric(c) || c == '_' || c == '-';
+
+        // TODO: this skipping logic is not great
+        uint word_boundary_right()
         {
-            if (!_features_override)
-                _features = term.features;
-            term.pending_events &= ~TerminalEvents.features_changed;
-            if (_show_prompt && (_features & ClientFeatures.escape))
+            uint p = _position;
+            uint len = cast(uint)_buffer.length;
+            while (p < len && is_whitespace(_buffer[p]))
+                ++p;
+            while (p < len && is_word_char(_buffer[p]))
+                ++p;
+            while (p < len && !is_word_char(_buffer[p]) && !is_whitespace(_buffer[p]))
+                ++p;
+            while (p < len && is_whitespace(_buffer[p]))
+                ++p;
+            return p;
+        }
+
+        // TODO: this skipping logic is not great
+        uint word_boundary_left()
+        {
+            uint p = _position;
+            while (p > 0 && is_whitespace(_buffer[p - 1]))
+                --p;
+            while (p > 0 && !is_word_char(_buffer[p - 1]) && !is_whitespace(_buffer[p - 1]))
+                --p;
+            while (p > 0 && is_word_char(_buffer[p - 1]))
+                --p;
+            while (p > 0 && is_whitespace(_buffer[p - 1]))
+                --p;
+            return p;
+        }
+
+        void handle_ansi_sequence(const(char)[] seq)
+        {
+            if (seq[] == ANSI_DEL)
+            {
+                if (_position < _buffer.length)
+                    _buffer.erase(_position, 1);
+            }
+            else if (seq[] == ANSI_ARROW_UP)
+                history_prev();
+            else if (seq[] == ANSI_ARROW_DOWN)
+                history_next();
+            else if (seq[] == ANSI_ARROW_LEFT)
+            {
+                if (_position > 0)
+                    --_position;
+            }
+            else if (seq[] == ANSI_ARROW_RIGHT)
+            {
+                if (_position < _buffer.length)
+                    ++_position;
+            }
+            else if (seq[] == "\x1b[1;5D" || seq[] == "\x1bOD") // Ctrl+Left
+                _position = word_boundary_left();
+            else if (seq[] == "\x1b[1;5C" || seq[] == "\x1bOC") // Ctrl+Right
+                _position = word_boundary_right();
+            else if (seq[] == "\x1b[3;5~") // Ctrl+Delete
+            {
+                uint end = word_boundary_right();
+                if (end > _position)
+                    _buffer.erase(_position, end - _position);
+            }
+            else if (seq[] == ANSI_HOME1 || seq[] == ANSI_HOME2 || seq[] == ANSI_HOME3)
+                _position = 0;
+            else if (seq[] == ANSI_END1 || seq[] == ANSI_END2 || seq[] == ANSI_END3)
+                _position = cast(uint)_buffer.length;
+        }
+
+        void history_prev()
+        {
+            if (_history_cursor > 0)
+            {
+                if (_history_cursor == _history.length)
+                    _history_head = _buffer.move;
+                --_history_cursor;
+                _buffer = _history[_history_cursor][];
+                _position = cast(uint)_buffer.length;
+            }
+        }
+
+        void history_next()
+        {
+            if (_history_cursor < _history.length)
+            {
+                ++_history_cursor;
+                if (_history_cursor != _history.length)
+                    _buffer = _history[_history_cursor];
+                else
+                {
+                    _buffer = _history_head.move;
+                    _history_head.clear();
+                }
+                _position = cast(uint)_buffer.length;
+            }
+        }
+
+        ReclaimResult reclaim_history(size_t bytes_needed, out bool reclaimed)
+        {
+            reclaimed = false;
+            if (!bytes_needed)
+                return ReclaimResult.exhausted;
+            foreach (i, ref entry; _history[])
+            {
+                if (!entry.ptr || entry.capacity + 4 < bytes_needed)
+                    continue;
+                size_t count = i + 1;
+                _history.remove(0, count);
+                _history_cursor = _history_cursor >= count ? _history_cursor - cast(uint)count : 0;
+                reclaimed = true;
+                return ReclaimResult.more;
+            }
+
+            bool satisfied = _history.ptr && _history.capacity * MutableString!0.sizeof >= bytes_needed;
+            // Moving into locals is the back door to free the backing allocations on scope exit.
+            Array!(MutableString!0) history = _history.move;
+            reclaimed = history.ptr !is null;
+            _history_cursor = 0;
+            if (satisfied)
+                return _history_head.ptr ? ReclaimResult.more : ReclaimResult.exhausted;
+
+            MutableString!0 head = _history_head.move;
+            reclaimed |= head.ptr !is null;
+            return ReclaimResult.exhausted;
+        }
+
+        bool has_reclaimable_history() const pure
+            => _history.ptr !is null || _history_head.ptr !is null;
+
+        void trim_history()
+        {
+            while (_history.length > max_history_entries)
+            {
+                _history.popFront();
+                if (_history_cursor > 0)
+                    --_history_cursor;
+            }
+        }
+
+        void handle_tab_completion()
+        {
+            if (_suggestion_pending)
+            {
+                Array!String suggestions = _console.suggest(_buffer[], _cur_scope);
+                if (!suggestions.empty)
+                    show_suggestions(suggestions[]);
+                _suggestion_pending = false;
+            }
+            else
+            {
+                const(char)[] completeFrom = _buffer[0 .. _position];
+                MutableString!0 completed = _console.complete(completeFrom, _cur_scope);
+                if (completed[] != completeFrom[])
+                {
+                    uint oldPos = _position;
+                    _position = cast(uint)completed.length;
+                    completed ~= _buffer[oldPos .. $];
+                    _buffer = completed.move;
+                }
+                else
+                    _suggestion_pending = true;
+            }
+        }
+
+        void echo_diff(const(char)[] before, uint before_pos)
+        {
+            import urt.util : min;
+
+            if (!(_features & ClientFeatures.escape))
+                return;
+
+            size_t diff_offset = 0;
+            size_t dlen = min(_buffer.length, before.length);
+            while (diff_offset < dlen && before[diff_offset] == _buffer[diff_offset])
+                ++diff_offset;
+            bool no_change = _buffer.length == before.length && diff_offset == _buffer.length;
+
+            MutableString!0 echo;
+            if (no_change)
+            {
+                if (before_pos != _position)
+                {
+                    if (_position < before_pos)
+                        echo.concat("\x1b[", before_pos - _position, 'D');
+                    else
+                        echo.concat("\x1b[", _position - before_pos, 'C');
+                }
+            }
+            else
+            {
+                if (diff_offset != before_pos)
+                {
+                    if (diff_offset < before_pos)
+                        echo.concat("\x1b[", before_pos - diff_offset, 'D');
+                    else
+                        echo.concat("\x1b[", diff_offset - before_pos, 'C');
+                }
+
+                if (diff_offset < _buffer.length)
+                    echo.append(_buffer[diff_offset .. $]);
+
+                if (_buffer.length < before.length)
+                    echo.append("\x1b[K");
+
+                if (echo.length && _position != _buffer.length)
+                {
+                    assert(_position < _buffer.length);
+                    echo.append("\x1b[", _buffer.length - _position, 'D');
+                }
+            }
+
+            if (echo.length)
+                write_output(echo[], false);
+        }
+
+        void clear_line()
+        {
+            write_output("\r\x1b[K", false);
+        }
+
+        void send_prompt_and_buffer(bool with_clear = false)
+        {
+            import urt.string.format;
+
+            if (_features & ClientFeatures.escape)
+            {
+                char[] prompt = tformat("{0, ?1}{2}{3}\x1b[K{@5, ?4}", "\r", with_clear, _prompt[], _buffer, _position < _buffer.length, "\x1b[{6}D", _buffer.length - _position);
+                write_output(prompt, false);
+            }
+            else
+            {
+                if (with_clear)
+                    write_output("\r", false);
+                char[] prompt = tformat("{0}{1}", _prompt[], _buffer);
+                write_output(prompt, false);
+            }
+        }
+
+        void rebuild_prompt()
+        {
+            MutableString!0 buf;
+            buf ~= '[';
+            append_scope_path(buf, _cur_scope);
+            buf ~= ']';
+            buf ~= _prompt_suffix;
+
+            if (buf[] == _prompt[])
+                return;
+            _prompt = buf.move;
+
+            if ((_features & ClientFeatures.escape) && !_current_command && _executing_context is null && _show_prompt)
                 send_prompt_and_buffer(true);
         }
-        if (term.pending_events & TerminalEvents.interrupt)
-        {
-            term.pending_events &= ~TerminalEvents.interrupt;
-            char[1] ctrl_c = ['\x03'];
-            if (_current_command && _current_command.consumes_input())
-                _current_command.receive_input(ctrl_c[]);
-            else
-                receive_input(ctrl_c[]);
-        }
-    }
 
-    import urt.string.ascii : is_alpha_numeric, is_whitespace;
-
-    static bool is_word_char(char c)
-        => is_alpha_numeric(c) || c == '_' || c == '-';
-
-    // TODO: this skipping logic is not great
-    uint word_boundary_right()
-    {
-        uint p = _position;
-        uint len = cast(uint)_buffer.length;
-        while (p < len && is_whitespace(_buffer[p]))
-            ++p;
-        while (p < len && is_word_char(_buffer[p]))
-            ++p;
-        while (p < len && !is_word_char(_buffer[p]) && !is_whitespace(_buffer[p]))
-            ++p;
-        while (p < len && is_whitespace(_buffer[p]))
-            ++p;
-        return p;
-    }
-
-    // TODO: this skipping logic is not great
-    uint word_boundary_left()
-    {
-        uint p = _position;
-        while (p > 0 && is_whitespace(_buffer[p - 1]))
-            --p;
-        while (p > 0 && !is_word_char(_buffer[p - 1]) && !is_whitespace(_buffer[p - 1]))
-            --p;
-        while (p > 0 && is_word_char(_buffer[p - 1]))
-            --p;
-        while (p > 0 && is_whitespace(_buffer[p - 1]))
-            --p;
-        return p;
-    }
-
-    void handle_ansi_sequence(const(char)[] seq)
-    {
-        if (seq[] == ANSI_DEL)
+        void append_scope_path(ref MutableString!0 buf, Scope* s)
         {
-            if (_position < _buffer.length)
-                _buffer.erase(_position, 1);
-        }
-        else if (seq[] == ANSI_ARROW_UP)
-            history_prev();
-        else if (seq[] == ANSI_ARROW_DOWN)
-            history_next();
-        else if (seq[] == ANSI_ARROW_LEFT)
-        {
-            if (_position > 0)
-                --_position;
-        }
-        else if (seq[] == ANSI_ARROW_RIGHT)
-        {
-            if (_position < _buffer.length)
-                ++_position;
-        }
-        else if (seq[] == "\x1b[1;5D" || seq[] == "\x1bOD") // Ctrl+Left
-            _position = word_boundary_left();
-        else if (seq[] == "\x1b[1;5C" || seq[] == "\x1bOC") // Ctrl+Right
-            _position = word_boundary_right();
-        else if (seq[] == "\x1b[3;5~") // Ctrl+Delete
-        {
-            uint end = word_boundary_right();
-            if (end > _position)
-                _buffer.erase(_position, end - _position);
-        }
-        else if (seq[] == ANSI_HOME1 || seq[] == ANSI_HOME2 || seq[] == ANSI_HOME3)
-            _position = 0;
-        else if (seq[] == ANSI_END1 || seq[] == ANSI_END2 || seq[] == ANSI_END3)
-            _position = cast(uint)_buffer.length;
-    }
-
-    void history_prev()
-    {
-        if (_history_cursor > 0)
-        {
-            if (_history_cursor == _history.length)
-                _history_head = _buffer.move;
-            --_history_cursor;
-            _buffer = _history[_history_cursor][];
-            _position = cast(uint)_buffer.length;
-        }
-    }
-
-    void history_next()
-    {
-        if (_history_cursor < _history.length)
-        {
-            ++_history_cursor;
-            if (_history_cursor != _history.length)
-                _buffer = _history[_history_cursor];
-            else
+            if (s is null || s.parent(*_console) is null)
             {
-                _buffer = _history_head.move;
-                _history_head.clear();
+                buf ~= '/';
+                return;
             }
-            _position = cast(uint)_buffer.length;
-        }
-    }
-
-    ReclaimResult reclaim_history(size_t bytes_needed, out bool reclaimed)
-    {
-        reclaimed = false;
-        if (!bytes_needed)
-            return ReclaimResult.exhausted;
-        foreach (i, ref entry; _history[])
-        {
-            if (!entry.ptr || entry.capacity + 4 < bytes_needed)
-                continue;
-            size_t count = i + 1;
-            _history.remove(0, count);
-            _history_cursor = _history_cursor >= count ? _history_cursor - cast(uint)count : 0;
-            reclaimed = true;
-            return ReclaimResult.more;
+            walk_scope_path(buf, s);
         }
 
-        bool satisfied = _history.ptr && _history.capacity * MutableString!0.sizeof >= bytes_needed;
-        // Moving into locals is the back door to free the backing allocations on scope exit.
-        Array!(MutableString!0) history = _history.move;
-        reclaimed = history.ptr !is null;
-        _history_cursor = 0;
-        if (satisfied)
-            return _history_head.ptr ? ReclaimResult.more : ReclaimResult.exhausted;
-
-        MutableString!0 head = _history_head.move;
-        reclaimed |= head.ptr !is null;
-        return ReclaimResult.exhausted;
-    }
-
-    bool has_reclaimable_history() const pure
-        => _history.ptr !is null || _history_head.ptr !is null;
-
-    void trim_history()
-    {
-        while (_history.length > max_history_entries)
+        void walk_scope_path(ref MutableString!0 buf, Scope* s)
         {
-            _history.popFront();
-            if (_history_cursor > 0)
-                --_history_cursor;
-        }
-    }
-
-    void handle_tab_completion()
-    {
-        if (_suggestion_pending)
-        {
-            Array!String suggestions = _console.suggest(_buffer[], _cur_scope);
-            if (!suggestions.empty)
-                show_suggestions(suggestions[]);
-            _suggestion_pending = false;
-        }
-        else
-        {
-            const(char)[] completeFrom = _buffer[0 .. _position];
-            MutableString!0 completed = _console.complete(completeFrom, _cur_scope);
-            if (completed[] != completeFrom[])
-            {
-                uint oldPos = _position;
-                _position = cast(uint)completed.length;
-                completed ~= _buffer[oldPos .. $];
-                _buffer = completed.move;
-            }
-            else
-                _suggestion_pending = true;
-        }
-    }
-
-    void echo_diff(const(char)[] before, uint before_pos)
-    {
-        import urt.util : min;
-
-        if (!(_features & ClientFeatures.escape))
-            return;
-
-        size_t diff_offset = 0;
-        size_t dlen = min(_buffer.length, before.length);
-        while (diff_offset < dlen && before[diff_offset] == _buffer[diff_offset])
-            ++diff_offset;
-        bool no_change = _buffer.length == before.length && diff_offset == _buffer.length;
-
-        MutableString!0 echo;
-        if (no_change)
-        {
-            if (before_pos != _position)
-            {
-                if (_position < before_pos)
-                    echo.concat("\x1b[", before_pos - _position, 'D');
-                else
-                    echo.concat("\x1b[", _position - before_pos, 'C');
-            }
-        }
-        else
-        {
-            if (diff_offset != before_pos)
-            {
-                if (diff_offset < before_pos)
-                    echo.concat("\x1b[", before_pos - diff_offset, 'D');
-                else
-                    echo.concat("\x1b[", diff_offset - before_pos, 'C');
-            }
-
-            if (diff_offset < _buffer.length)
-                echo.append(_buffer[diff_offset .. $]);
-
-            if (_buffer.length < before.length)
-                echo.append("\x1b[K");
-
-            if (echo.length && _position != _buffer.length)
-            {
-                assert(_position < _buffer.length);
-                echo.append("\x1b[", _buffer.length - _position, 'D');
-            }
-        }
-
-        if (echo.length)
-            write_output(echo[], false);
-    }
-
-    void clear_line()
-    {
-        write_output("\r\x1b[K", false);
-    }
-
-    void send_prompt_and_buffer(bool with_clear = false)
-    {
-        import urt.string.format;
-
-        if (_features & ClientFeatures.escape)
-        {
-            char[] prompt = tformat("{0, ?1}{2}{3}\x1b[K{@5, ?4}", "\r", with_clear, _prompt[], _buffer, _position < _buffer.length, "\x1b[{6}D", _buffer.length - _position);
-            write_output(prompt, false);
-        }
-        else
-        {
-            if (with_clear)
-                write_output("\r", false);
-            char[] prompt = tformat("{0}{1}", _prompt[], _buffer);
-            write_output(prompt, false);
-        }
-    }
-
-    void rebuild_prompt()
-    {
-        MutableString!0 buf;
-        buf ~= '[';
-        append_scope_path(buf, _cur_scope);
-        buf ~= ']';
-        buf ~= _prompt_suffix;
-
-        if (buf[] == _prompt[])
-            return;
-        _prompt = buf.move;
-
-        if ((_features & ClientFeatures.escape) && !_current_command && _executing_context is null && _show_prompt)
-            send_prompt_and_buffer(true);
-    }
-
-    void append_scope_path(ref MutableString!0 buf, Scope* s)
-    {
-        if (s is null || s.parent(*_console) is null)
-        {
+            Scope* p = s.parent(*_console);
+            if (p is null)
+                return;
+            walk_scope_path(buf, p);
             buf ~= '/';
-            return;
+            buf ~= s.name[];
         }
-        walk_scope_path(buf, s);
-    }
-
-    void walk_scope_path(ref MutableString!0 buf, Scope* s)
-    {
-        Scope* p = s.parent(*_console);
-        if (p is null)
-            return;
-        walk_scope_path(buf, p);
-        buf ~= '/';
-        buf ~= s.name[];
     }
 
 package:
@@ -1597,18 +1824,21 @@ struct ConsoleSessionModule
     mixin DeclareStaticModule!"console.session";
 nothrow @nogc:
 
-    static void init()
+    version (cli)
     {
-        g_app.register_enum!TerminalProfile();
-        g_app.console.register_collection!Session();
+        static void init()
+        {
+            g_app.register_enum!TerminalProfile();
+            g_app.console.register_collection!Session();
 
-        bool registered = register_reclaimer(&reclaim_history, 180, false);
-        debug assert(registered, "console history reclaimer registration failed");
-    }
+            bool registered = register_reclaimer(&reclaim_history, 180, false);
+            debug assert(registered, "console history reclaimer registration failed");
+        }
 
-    static void deinit()
-    {
-        unregister_reclaimer(&reclaim_history);
+        static void deinit()
+        {
+            unregister_reclaimer(&reclaim_history);
+        }
     }
 
     static void update()
@@ -1617,6 +1847,7 @@ nothrow @nogc:
     }
 
 private:
+    version (cli)
     static ReclaimResult reclaim_history(size_t bytes_needed)
     {
         foreach (session; Collection!Session().values)
@@ -1637,7 +1868,42 @@ private:
 }
 
 
+version (cli) {} else
+unittest
+{
+    Console* console = alloc!Console(null, StringLit!"test.plain-session");
+    auto sessions = Collection!Session();
+    Session session = alloc!Session(sessions.allocate_id("plain-session-test"), ObjectFlags.dynamic, *console);
+    sessions.add(session);
+    session.do_update();
+
+    session._input = ":put a\n:put b";
+    session.run_input();
+    assert(session._input.empty && session._line[] == ":put b", "a complete line runs and the partial one waits");
+
+    char[MaxStringLen] big = 'x';
+    session.queue_input("1");
+    session.queue_input(big[]);
+    assert(session._input.empty && session._line.empty && session._discarding, "an overflow drops the partial line it would have cut");
+    session.queue_input("y\n:put c");
+    session.run_input();
+    assert(!session._discarding && session._line[] == ":put c", "discarding ends at the next line break");
+
+    session._line.clear();
+    session._input = big[];
+    session.run_input();
+    assert(session._line.length == MaxStringLen);
+    session._input = "zz\n:put d";
+    session.run_input();
+    assert(session._line[] == ":put d", "a line past the limit is dropped whole, never run");
+
+    session.destroy();
+    sessions.update_all();
+}
+
+
 version (unittest):
+version (cli):
 
 private final class SessionTestStream : Stream
 {
@@ -1900,4 +2166,3 @@ unittest
     stream.destroy();
     Collection!Stream().update_all();
 }
-

@@ -20,7 +20,7 @@ module = $(eval MODULE_KEYS += $(strip $1))$(eval MOD_REQ_$(strip $1) := $(strip
 umbrella = $(call module,$1,$2)$(eval MOD_UMBRELLAS += $(strip $1))
 owns = $(eval MOD_OWNS_$(strip $1) := $(strip $2))
 
-$(call module, shell,         )
+$(call module, cli,           )
 $(call module, sync,          )
 $(call module, profile,       )
 $(call module, automation,    )
@@ -57,7 +57,7 @@ $(call module, dns,           tcp inet)
 $(call module, ntp,           udp inet)
 $(call module, snmp,          udp inet)
 $(call module, ppp,           inet)
-$(call module, telnet,        tcp)
+$(call module, telnet,        tcp cli)
 $(call module, tls,           tcp ecdsa)
 
 $(call module, http_server,   tcp)
@@ -100,7 +100,7 @@ $(call umbrella, full,        $(addsuffix ?,$(filter-out $(MOD_UMBRELLAS),$(MODU
 # joins to one with its directories), then this table, then a directory named after a key. tools/modlint.d
 # reports any row a convention already covers; each remaining row goes with a planned move or rename.
 
-$(call owns, shell,         manager/console/live_view.d manager/console/graph.d manager/console/tree_view.d manager/console/bitmap.d)
+$(call owns, cli,           manager/console/live_view.d manager/console/graph.d manager/console/tree_view.d manager/console/bitmap.d)
 $(call owns, serial,        router/stream/usb_serial.d)
 $(call owns, sfp,           router/iface/sff8472.d)
 $(call owns, udp,           router/iface/endpoint.d)

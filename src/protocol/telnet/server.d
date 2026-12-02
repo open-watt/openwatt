@@ -1,5 +1,7 @@
 module protocol.telnet.server;
 
+version (telnet):
+
 import urt.array;
 import urt.inet;
 import urt.lifetime;

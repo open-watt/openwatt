@@ -21,10 +21,10 @@ import manager.base;
 import manager.collection;
 import manager.component;
 import manager.console;
-import manager.console.bitmap;
+version (cli) import manager.console.bitmap;
 import manager.console.command : CommandState, CommandCompletionState;
-import manager.console.graph;
-import manager.console.live_view;
+version (cli) import manager.console.graph;
+version (cli) import manager.console.live_view;
 import manager.device;
 import manager.element;
 import manager.features : has;
@@ -722,56 +722,59 @@ nothrow @nogc:
 }
 
 
-// Render already-fetched series into terminal lines. `panels` mode renders one
-// chart per series, stacked vertically with a shared time range.
-void render_fetch(ref Array!(MutableString!0) lines, ref SeriesFetch f, uint cols, uint rows, ref GraphOptions opt)
+version (cli)
 {
-    lines.clear();
-    uint n = cast(uint)f.labels.length;
-    if (n == 0)
+    // Render already-fetched series into terminal lines. `panels` mode renders one
+    // chart per series, stacked vertically with a shared time range.
+    void render_fetch(ref Array!(MutableString!0) lines, ref SeriesFetch f, uint cols, uint rows, ref GraphOptions opt)
     {
-        lines.pushBack() ~= "no record streams match";
-        return;
-    }
-
-    Array!(GraphSeries!Sample) series;
-    foreach (i; 0 .. n)
-        series ~= GraphSeries!Sample(f.data[][i][], 0, f.labels[][i][]);
-
-    if (opt.mode == GraphMode.panels && n > 1)
-    {
-        uint per = rows / n;
-        if (per < 5)
+        lines.clear();
+        uint n = cast(uint)f.labels.length;
+        if (n == 0)
         {
-            lines.pushBack() ~= "graph: too many panels for the area";
+            lines.pushBack() ~= "no record streams match";
             return;
         }
 
-        Array!(MutableString!0) sub;
+        Array!(GraphSeries!Sample) series;
         foreach (i; 0 .. n)
+            series ~= GraphSeries!Sample(f.data[][i][], 0, f.labels[][i][]);
+
+        if (opt.mode == GraphMode.panels && n > 1)
         {
-            bool last_panel = i + 1 == n;
-            uint panel_rows = per - 1 + (last_panel ? rows % n : 0);
-            Pixel c = graph_palette[i % graph_palette.length];
+            uint per = rows / n;
+            if (per < 5)
+            {
+                lines.pushBack() ~= "graph: too many panels for the area";
+                return;
+            }
 
-            ref MutableString!0 title = lines.pushBack();
-            title.append("\x1b[38;2;", (c >> 16) & 0xFF, ';', (c >> 8) & 0xFF, ';', c & 0xFF, 'm');
-            append_utf8(title, 0x25A0);
-            title.append("\x1b[0m ", f.labels[][i][]);
+            Array!(MutableString!0) sub;
+            foreach (i; 0 .. n)
+            {
+                bool last_panel = i + 1 == n;
+                uint panel_rows = per - 1 + (last_panel ? rows % n : 0);
+                Pixel c = graph_palette[i % graph_palette.length];
 
-            GraphOptions po = opt;
-            po.mode = GraphMode.overlay;
-            po.legend = false;
-            po.x_axis = last_panel;
-            po.color = c;
-            render_graph(sub, series[i].samples, f.t0, f.t1, cols, panel_rows, po);
-            foreach (ref l; sub[])
-                lines ~= l.move;
+                ref MutableString!0 title = lines.pushBack();
+                title.append("\x1b[38;2;", (c >> 16) & 0xFF, ';', (c >> 8) & 0xFF, ';', c & 0xFF, 'm');
+                append_utf8(title, 0x25A0);
+                title.append("\x1b[0m ", f.labels[][i][]);
+
+                GraphOptions po = opt;
+                po.mode = GraphMode.overlay;
+                po.legend = false;
+                po.x_axis = last_panel;
+                po.color = c;
+                render_graph(sub, series[i].samples, f.t0, f.t1, cols, panel_rows, po);
+                foreach (ref l; sub[])
+                    lines ~= l.move;
+            }
+            return;
         }
-        return;
-    }
 
-    render_graph(lines, series[], f.t0, f.t1, cols, rows, opt);
+        render_graph(lines, series[], f.t0, f.t1, cols, rows, opt);
+    }
 }
 
 
@@ -842,31 +845,34 @@ private:
 }
 
 
-final class RecordGraphCommand : RecordFetchCommand
+version (cli)
 {
-nothrow @nogc:
-
-    ~this() {}
-
-    this(Session session, uint cols, uint rows, GraphOptions opt)
+    final class RecordGraphCommand : RecordFetchCommand
     {
-        super(session);
-        _cols = cols;
-        _rows = rows;
-        _opt = opt;
-    }
+    nothrow @nogc:
 
-    override void render()
-    {
-        Array!(MutableString!0) lines;
-        render_fetch(lines, fetch, _cols, _rows, _opt);
-        foreach (ref l; lines[])
-            session.write_line(l[]);
-    }
+        ~this() {}
 
-private:
-    uint _cols, _rows;
-    GraphOptions _opt;
+        this(Session session, uint cols, uint rows, GraphOptions opt)
+        {
+            super(session);
+            _cols = cols;
+            _rows = rows;
+            _opt = opt;
+        }
+
+        override void render()
+        {
+            Array!(MutableString!0) lines;
+            render_fetch(lines, fetch, _cols, _rows, _opt);
+            foreach (ref l; lines[])
+                session.write_line(l[]);
+        }
+
+    private:
+        uint _cols, _rows;
+        GraphOptions _opt;
+    }
 }
 
 
@@ -880,7 +886,8 @@ nothrow @nogc:
     {
         g_app.console.register_collection!Recorder();
         g_app.console.register_command!(query_cmd, "query")("/record", &this);
-        g_app.console.register_command!(graph_cmd, "graph")("/record", &this);
+        version (cli)
+            g_app.console.register_command!(graph_cmd, "graph")("/record", &this);
     }
 
     void update()
@@ -933,42 +940,46 @@ nothrow @nogc:
             if (RecordStream* rs = find_stream(buf[0 .. len]))
                 add_unique(result, rs);
         }
-        if (result.length > graph_palette.length)
-            result.resize(graph_palette.length);
+        version (cli)
+            if (result.length > graph_palette.length)
+                result.resize(graph_palette.length);
     }
 
-    // /record/graph path=<elem>[,<elem>...] [last=][from=][to=] [mode=] [style=] [height=] [live=yes]
-    CommandState graph_cmd(Session session, const(char)[][] path, Nullable!Duration last,
-                           Nullable!SysTime from, Nullable!SysTime to, Nullable!GraphMode mode,
-                           Nullable!bool live, Nullable!GraphStyle style, Nullable!uint height)
+    version (cli)
     {
-        GraphOptions opt;
-        if (style)
-            apply_style(opt, style.value);
-        if (mode)
-            opt.mode = mode.value;
-
-        if (live && live.value)
+        // /record/graph path=<elem>[,<elem>...] [last=][from=][to=] [mode=] [style=] [height=] [live=yes]
+        CommandState graph_cmd(Session session, const(char)[][] path, Nullable!Duration last,
+                               Nullable!SysTime from, Nullable!SysTime to, Nullable!GraphMode mode,
+                               Nullable!bool live, Nullable!GraphStyle style, Nullable!uint height)
         {
-            Duration span = last ? last.value : 120.seconds;
-            Array!String paths;
-            foreach (p; path)
-                paths ~= p.make_string();
-            return alloc!GraphViewState(session, &this, paths.move, span, opt, height ? height.value : 0);
+            GraphOptions opt;
+            if (style)
+                apply_style(opt, style.value);
+            if (mode)
+                opt.mode = mode.value;
+
+            if (live && live.value)
+            {
+                Duration span = last ? last.value : 120.seconds;
+                Array!String paths;
+                foreach (p; path)
+                    paths ~= p.make_string();
+                return alloc!GraphViewState(session, &this, paths.move, span, opt, height ? height.value : 0);
+            }
+
+            ulong t1 = unixTimeNs(to ? to.value : getSysTime());
+            ulong span_ns = cast(ulong)(last ? last.value : 3600.seconds).as!"nsecs";
+            ulong t0 = from ? unixTimeNs(from.value) : (t1 > span_ns ? t1 - span_ns : 0);
+
+            uint w = session.width();
+            if (w == 0)
+                w = 80;
+            uint h = height ? height.value : 16;
+
+            auto cmd = alloc!RecordGraphCommand(session, w, h, opt);
+            cmd.fetch.begin(&this, path, t0, t1, w * 2, QueryMode.graph);
+            return cmd;
         }
-
-        ulong t1 = unixTimeNs(to ? to.value : getSysTime());
-        ulong span_ns = cast(ulong)(last ? last.value : 3600.seconds).as!"nsecs";
-        ulong t0 = from ? unixTimeNs(from.value) : (t1 > span_ns ? t1 - span_ns : 0);
-
-        uint w = session.width();
-        if (w == 0)
-            w = 80;
-        uint h = height ? height.value : 16;
-
-        auto cmd = alloc!RecordGraphCommand(session, w, h, opt);
-        cmd.fetch.begin(&this, path, t0, t1, w * 2, QueryMode.graph);
-        return cmd;
     }
 
     CommandState query_cmd(Session session, const(char)[] path, Nullable!Duration last, Nullable!uint max)
@@ -984,120 +995,123 @@ nothrow @nogc:
 }
 
 
-// Live graph: re-fetches a sliding [now - span, now] window a few times a
-// second, so short spans scroll in realtime. +/- halve/double the span.
-final class GraphViewState : LiveViewState
+version (cli)
 {
-    import urt.mem.temp : tconcat;
-    import manager.console.command : CommandCompletionState;
-nothrow @nogc:
-
-    ~this() {}
-
-    this(Session session, RecordModule* mod, Array!String paths, Duration span, GraphOptions opt, uint height)
+    // Live graph: re-fetches a sliding [now - span, now] window a few times a
+    // second, so short spans scroll in realtime. +/- halve/double the span.
+    final class GraphViewState : LiveViewState
     {
-        super(session, null, height ? LiveViewMode.inline_ : LiveViewMode.fullscreen);
-        _mod = mod;
-        _paths = paths.move;
-        _span = span;
-        _opt = opt;
-        _height = height;
-    }
+        import urt.mem.temp : tconcat;
+        import manager.console.command : CommandCompletionState;
+    nothrow @nogc:
 
-    override uint content_height()
-        => cast(uint)_lines.length;
+        ~this() {}
 
-    override void render_content(uint offset, uint count, uint width)
-    {
-        foreach (i; offset .. offset + count)
+        this(Session session, RecordModule* mod, Array!String paths, Duration span, GraphOptions opt, uint height)
         {
-            session.write_output("\r", false);
-            if (i < _lines.length)
-                session.write_output(_lines[i][], false);
-            session.write_output("\x1b[K\r\n", false);
+            super(session, null, height ? LiveViewMode.inline_ : LiveViewMode.fullscreen);
+            _mod = mod;
+            _paths = paths.move;
+            _span = span;
+            _opt = opt;
+            _height = height;
         }
-    }
 
-protected:
-    override bool continuous_redraw()
-        => false;
+        override uint content_height()
+            => cast(uint)_lines.length;
 
-    override void poll()
-    {
-        if (_last_build && getTime() - _last_build < 250.msecs)
-            return;
-        start_fetch();
-        build_lines();
-        request_redraw();
-        _last_build = getTime();
-    }
-
-    override bool handle_key(const(char)[] seq)
-    {
-        if (seq[] == "+" || seq[] == "=")
+        override void render_content(uint offset, uint count, uint width)
         {
-            if (_span > 10.seconds)
+            foreach (i; offset .. offset + count)
             {
-                _span = (_span.as!"msecs" / 2).msecs;
-                start_fetch();
+                session.write_output("\r", false);
+                if (i < _lines.length)
+                    session.write_output(_lines[i][], false);
+                session.write_output("\x1b[K\r\n", false);
             }
-            return true;
         }
-        if (seq[] == "-")
+
+    protected:
+        override bool continuous_redraw()
+            => false;
+
+        override void poll()
         {
-            if (_span < 86_400.seconds)
-            {
-                _span = (_span.as!"msecs" * 2).msecs;
-                start_fetch();
-            }
-            return true;
+            if (_last_build && getTime() - _last_build < 250.msecs)
+                return;
+            start_fetch();
+            build_lines();
+            request_redraw();
+            _last_build = getTime();
         }
-        return false;
-    }
 
-    override const(char)[] status_text()
-    {
-        const(char)[] first = _paths.length ? _paths[0][] : null;
-        if (_paths.length > 1)
-            return tconcat(first, " +", _paths.length - 1, " | span=", _span, " | +/- zoom");
-        return tconcat(first, " | span=", _span, " | +/- zoom");
-    }
+        override bool handle_key(const(char)[] seq)
+        {
+            if (seq[] == "+" || seq[] == "=")
+            {
+                if (_span > 10.seconds)
+                {
+                    _span = (_span.as!"msecs" / 2).msecs;
+                    start_fetch();
+                }
+                return true;
+            }
+            if (seq[] == "-")
+            {
+                if (_span < 86_400.seconds)
+                {
+                    _span = (_span.as!"msecs" * 2).msecs;
+                    start_fetch();
+                }
+                return true;
+            }
+            return false;
+        }
 
-private:
-    RecordModule* _mod;
-    Array!String _paths;
-    Duration _span;
-    GraphOptions _opt;
-    uint _height;
-    uint _cols, _rows;
-    MonoTime _last_build;
-    SeriesFetch _fetch;
-    Array!(MutableString!0) _lines;
+        override const(char)[] status_text()
+        {
+            const(char)[] first = _paths.length ? _paths[0][] : null;
+            if (_paths.length > 1)
+                return tconcat(first, " +", _paths.length - 1, " | span=", _span, " | +/- zoom");
+            return tconcat(first, " | span=", _span, " | +/- zoom");
+        }
 
-    void start_fetch()
-    {
-        uint w = session.width();
-        uint h = session.height();
-        if (w == 0)
-            w = 80;
-        if (h == 0)
-            h = 24;
-        _cols = w;
-        _rows = _height ? _height : (h > 2 ? h - 1 : 1);
+    private:
+        RecordModule* _mod;
+        Array!String _paths;
+        Duration _span;
+        GraphOptions _opt;
+        uint _height;
+        uint _cols, _rows;
+        MonoTime _last_build;
+        SeriesFetch _fetch;
+        Array!(MutableString!0) _lines;
 
-        ulong t1 = unixTimeNs(getSysTime());
-        ulong span_ns = cast(ulong)_span.as!"nsecs";
-        ulong t0 = t1 > span_ns ? t1 - span_ns : 0;
+        void start_fetch()
+        {
+            uint w = session.width();
+            uint h = session.height();
+            if (w == 0)
+                w = 80;
+            if (h == 0)
+                h = 24;
+            _cols = w;
+            _rows = _height ? _height : (h > 2 ? h - 1 : 1);
 
-        Array!(const(char)[]) pats;
-        foreach (ref p; _paths[])
-            pats ~= p[];
-        _fetch.begin(_mod, pats[], t0, t1, _cols * 2, QueryMode.graph);
-    }
+            ulong t1 = unixTimeNs(getSysTime());
+            ulong span_ns = cast(ulong)_span.as!"nsecs";
+            ulong t0 = t1 > span_ns ? t1 - span_ns : 0;
 
-    void build_lines()
-    {
-        GraphOptions po = _opt;
-        render_fetch(_lines, _fetch, _cols, _rows, po);
+            Array!(const(char)[]) pats;
+            foreach (ref p; _paths[])
+                pats ~= p[];
+            _fetch.begin(_mod, pats[], t0, t1, _cols * 2, QueryMode.graph);
+        }
+
+        void build_lines()
+        {
+            GraphOptions po = _opt;
+            render_fetch(_lines, _fetch, _cols, _rows, po);
+        }
     }
 }

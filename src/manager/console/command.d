@@ -16,8 +16,8 @@ import urt.string.format : tconcat;
 import urt.variant;
 
 
-//version = ExcludeAutocomplete;
-//version = ExcludeHelpText;
+version (Tiny) { version = ExcludeAutocomplete; version = ExcludeHelpText; }
+version (cli) {} else { version = ExcludeAutocomplete; version = ExcludeHelpText; }
 
 
 enum CommandCompletionState : ubyte
@@ -99,7 +99,7 @@ nothrow @nogc:
     MutableString!0 complete(ref Console console, const(char)[] cmd_line, Scope* _scope, Scope* user_scope = null)
     {
         version (ExcludeAutocomplete)
-            return null;
+            return MutableString!0();
         else
         {
             if (desc.cls.complete)
@@ -459,6 +459,23 @@ bool front_is(const(char)[] s, char c) pure
 bool front_is(const(char)[] s, const(char)[] s2) pure
 {
     return s.length >= s2.length && s[0..s2.length] == s2[];
+}
+
+
+F completion(F)(F fn)
+{
+    version (ExcludeAutocomplete)
+        return null;
+    else
+        return fn;
+}
+
+CommandDesc command_desc(string name, string help)(immutable(CommandClass)* cls)
+{
+    CommandDesc desc = { cls: cls, name: StringLit!name };
+    version (ExcludeHelpText) {} else
+        desc.help_text = StringLit!help;
+    return desc;
 }
 
 

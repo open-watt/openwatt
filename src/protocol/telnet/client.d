@@ -1,5 +1,7 @@
 module protocol.telnet.client;
 
+version (telnet):
+
 import urt.array;
 import urt.conv : parse_uint;
 import urt.mem;

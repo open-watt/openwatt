@@ -21,8 +21,8 @@ int main(string[] args)
 {
     make = [environment.get("MAKE", "make"), "--no-print-directory", "-s"] ~ args[1 .. $];
 
-    expect("default", [], ["full", "mqtt", "tcp", "shell"]);
-    expect("closure", ["MODULES=mqtt"], ["mqtt", "tcp", "profile", "ip_stack"], ["http_server", "inet", "shell"], null,
+    expect("default", [], ["full", "mqtt", "tcp", "cli", "telnet"]);
+    expect("closure", ["MODULES=mqtt"], ["mqtt", "tcp", "profile", "ip_stack"], ["http_server", "inet", "cli"], null,
            "module tcp adapts to inet or inet6 and none is selected; it does nothing");
     expect("carried", ["MODULES=mqtt inet"], ["tcp", "ip_stack"]);
     if (explain("MODULES=mqtt inet").err.canFind("carrier"))
@@ -56,6 +56,9 @@ int main(string[] args)
     expect("tesla without http", ["MODULES=tesla_vehicle"], ["tesla_vehicle", "aes_gcm", "ecdsa"], ["http_client"]);
     expect("legacy http client", ["HTTP_CLIENT=0"], ["tesla_vehicle", "ble"], ["http_client"]);
     expect("ecdsa removed", ["BOARD_WITHOUT=ecdsa", "MODULES=tesla_vehicle tls"], [], [], "BOARD_WITHOUT=ecdsa: required by tesla_vehicle (MODULES)");
+    expect("cli left out", ["WITHOUT=cli"], ["tcp"], ["cli", "telnet"]);
+    expect("telnet needs the cli", ["WITH=telnet", "WITHOUT=cli"], [], [], "WITHOUT=cli: required by telnet (WITH)");
+    expect("board cli restored", ["BOARD_WITHOUT=cli", "WITH=cli"], ["cli", "telnet"]);
 
     if (failures.length)
     {

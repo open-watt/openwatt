@@ -173,7 +173,8 @@ nothrow @nogc:
 
         g_app.console.register_command!(sync_log_sub, "log-sub")("/sync", &this);
         g_app.console.register_command!(sync_model_sub, "model-sub")("/sync", &this);
-        g_app.console.register_command!(sync_console, "console")("/sync", &this);
+        static if (has!"cli")
+            g_app.console.register_command!(sync_console, "console")("/sync", &this);
 
         set_log_hostname(hostname[]);
 
@@ -1309,7 +1310,8 @@ nothrow @nogc:
                 }
                 from._console_session = session;
                 from._console_seq = seq;
-                session.show_prompt(true);
+                version (cli)
+                    session.show_prompt(true);
                 break;
             }
             case SyncConsoleEvent.input:

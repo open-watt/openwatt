@@ -31,7 +31,7 @@ import manager.collection;
 import manager.component;
 import manager.device;
 import manager.console.command;
-import manager.console.live_view;
+version (cli) import manager.console.live_view;
 import manager.console.session;
 import manager.console.table;
 import manager.element;
@@ -85,7 +85,8 @@ nothrow @nogc:
         g_app.console.register_command!(circuit_print, "circuit")("/apps/energy", &this);
         g_app.console.register_command!(control_print, "control")("/apps/energy", &this);
         g_app.console.register_command!(why, "why")("/apps/energy", &this);
-        g_app.console.register_command!(live, "live")("/apps/energy", &this);
+        version (cli)
+            g_app.console.register_command!(live, "live")("/apps/energy", &this);
 
         register_device_lifecycle_handler(&on_device_lifecycle);
     }
@@ -258,11 +259,14 @@ nothrow @nogc:
             topology_dirty = true;
     }
 
-    CommandState live(Session session, const(Variant)[] args)
+    version (cli)
     {
-        if (!require_started(session))
-            return null;
-        return alloc!EnergyLiveView(session, &this);
+        CommandState live(Session session, const(Variant)[] args)
+        {
+            if (!require_started(session))
+                return null;
+            return alloc!EnergyLiveView(session, &this);
+        }
     }
 
     Table build_island_table()
@@ -485,8 +489,9 @@ nothrow @nogc:
                 watch = true;
         }
 
-        if (watch)
-            return alloc!TopologyWatchState(session, &this);
+        version (cli)
+            if (watch)
+                return alloc!TopologyWatchState(session, &this);
 
         Table table = build_topology_table(session);
         return print_table(session, table);
@@ -505,8 +510,9 @@ nothrow @nogc:
                 watch = true;
         }
 
-        if (watch)
-            return alloc!CircuitWatchState(session, &this);
+        version (cli)
+            if (watch)
+                return alloc!CircuitWatchState(session, &this);
 
         Table table = build_circuit_table(session);
         return print_table(session, table);
@@ -1242,123 +1248,127 @@ nothrow @nogc:
     MonoTime last_topology_rebuild;
 }
 
-abstract class EnergyTableView : LiveViewState
+version (cli)
 {
-nothrow @nogc:
-
-    ~this() {}
-
-    this(Session session, EnergyAppModule* mod)
+    abstract class EnergyTableView : LiveViewState
     {
-        super(session, null);
-        _mod = mod;
-    }
+    nothrow @nogc:
 
-    final override uint header_rows()
-        => 1;
+        ~this() {}
 
-    final override void render_content(uint offset, uint count, uint width)
-    {
-        if (width != _prev_width)
+        this(Session session, EnergyAppModule* mod)
         {
-            _sticky_widths[] = 0;
-            _prev_width = width;
+            super(session, null);
+            _mod = mod;
         }
-        build_table().render_viewport(session, offset, count, _sticky_widths[]);
+
+        final override uint header_rows()
+            => 1;
+
+        final override void render_content(uint offset, uint count, uint width)
+        {
+            if (width != _prev_width)
+            {
+                _sticky_widths[] = 0;
+                _prev_width = width;
+            }
+            build_table().render_viewport(session, offset, count, _sticky_widths[]);
+        }
+
+    protected:
+        abstract Table build_table();
+
+        EnergyAppModule* _mod;
+
+    private:
+        size_t[Table.max_cols] _sticky_widths;
+        uint _prev_width;
     }
 
-protected:
-    abstract Table build_table();
 
-    EnergyAppModule* _mod;
+    final class EnergyLiveView : EnergyTableView
+    {
+    nothrow @nogc:
 
-private:
-    size_t[Table.max_cols] _sticky_widths;
-    uint _prev_width;
+        ~this() {}
+
+        this(Session session, EnergyAppModule* mod)
+        {
+            super(session, mod);
+        }
+
+        override uint content_height()
+            => cast(uint)_mod.manager.islands.length;
+
+        override const(char)[] status_text()
+        {
+            import urt.mem.temp : tconcat;
+            size_t n = _mod.manager.islands.length;
+            if (n == 0)
+                return "no islands";
+            return tconcat(n, n == 1 ? " island" : " islands");
+        }
+
+    protected:
+        override Table build_table()
+            => _mod.build_island_table();
+    }
+
+
+    final class TopologyWatchState : EnergyTableView
+    {
+    nothrow @nogc:
+
+        ~this() {}
+
+        this(Session session, EnergyAppModule* mod)
+        {
+            super(session, mod);
+        }
+
+        override uint content_height()
+        {
+            return cast(uint)(_mod.manager.graph.bus_list.length + _mod.manager.graph.links.length + _mod.manager.graph.ports.length);
+        }
+
+        override const(char)[] status_text()
+        {
+            import urt.mem.temp : tconcat;
+            return tconcat(_mod.manager.graph.bus_list.length, " buses");
+        }
+
+    protected:
+        override Table build_table()
+            => _mod.build_topology_table(session);
+    }
+
+
+    final class CircuitWatchState : EnergyTableView
+    {
+    nothrow @nogc:
+
+        ~this() {}
+
+        this(Session session, EnergyAppModule* mod)
+        {
+            super(session, mod);
+        }
+
+        override uint content_height()
+            => _mod.build_circuit_table(session).num_rows;
+
+        override const(char)[] status_text()
+        {
+            import urt.mem.temp : tconcat;
+            return tconcat(_mod.build_circuit_table(session).num_rows, " circuit rows");
+        }
+
+    protected:
+        override Table build_table()
+            => _mod.build_circuit_table(session);
+    }
 }
 
-
-final class EnergyLiveView : EnergyTableView
-{
-nothrow @nogc:
-
-    ~this() {}
-
-    this(Session session, EnergyAppModule* mod)
-    {
-        super(session, mod);
-    }
-
-    override uint content_height()
-        => cast(uint)_mod.manager.islands.length;
-
-    override const(char)[] status_text()
-    {
-        import urt.mem.temp : tconcat;
-        size_t n = _mod.manager.islands.length;
-        if (n == 0)
-            return "no islands";
-        return tconcat(n, n == 1 ? " island" : " islands");
-    }
-
-protected:
-    override Table build_table()
-        => _mod.build_island_table();
-}
-
-
-final class TopologyWatchState : EnergyTableView
-{
-nothrow @nogc:
-
-    ~this() {}
-
-    this(Session session, EnergyAppModule* mod)
-    {
-        super(session, mod);
-    }
-
-    override uint content_height()
-    {
-        return cast(uint)(_mod.manager.graph.bus_list.length + _mod.manager.graph.links.length + _mod.manager.graph.ports.length);
-    }
-
-    override const(char)[] status_text()
-    {
-        import urt.mem.temp : tconcat;
-        return tconcat(_mod.manager.graph.bus_list.length, " buses");
-    }
-
-protected:
-    override Table build_table()
-        => _mod.build_topology_table(session);
-}
-
-
-final class CircuitWatchState : EnergyTableView
-{
-nothrow @nogc:
-
-    ~this() {}
-
-    this(Session session, EnergyAppModule* mod)
-    {
-        super(session, mod);
-    }
-
-    override uint content_height()
-        => _mod.build_circuit_table(session).num_rows;
-
-    override const(char)[] status_text()
-    {
-        import urt.mem.temp : tconcat;
-        return tconcat(_mod.build_circuit_table(session).num_rows, " circuit rows");
-    }
-
-protected:
-    override Table build_table()
-        => _mod.build_circuit_table(session);
-}
 unittest
 {
     import urt.mem.temp : tconcat;

@@ -195,7 +195,7 @@ holding action, not an answer. Options, cheapest first:
   - Wire up retained wall time on BK7231, BL618 and STM32; verify counter registers and
     reset/power-loss behavior on hardware.
 - **The BK7231N `switch-ip` build no longer fits**: `make PLATFORM=bk7231n CONFIG=release
-  FEATURES=switch-ip HEADLESS=1 MODBUS=0` links but the packed image is 157,830 bytes over
+  FEATURES=switch-ip MODBUS=0` links but the packed image is 157,830 bytes over
   `_image_limit` on master (2026-09-22); on 2026-09-09 it had 4,640 bytes spare.
 
 ## Driver audit (2026-09-30): STM32, RP2350, serial, panel
@@ -453,7 +453,7 @@ one primitive (most belong in urt) and its copies deleted:
   dropping T from CI if it fails; its current uRT cross job passes. The local
   T packaging failure is separate from N support. The tested T firmware links, but `pack_ram_image.py` rejects the image as 2,006 bytes too large
   (about 2 KB, not 2 MB). Both N and T builds used `CONFIG=release`, `TINY=1`,
-  `FEATURES=switch`, `HEADLESS=1`, `-Oz`, no RTTI, exceptions, IP or TLS.
+  `FEATURES=switch`, `-Oz`, no RTTI, exceptions, IP or TLS.
   BK7231N now packs successfully at 1,079,206 bytes after the minimal-state audit. Evidence uses LDC 1.43,
   arm-none-eabi GCC 15 and the SDK revisions above. Rebuilding the SDK with
   `-Oz` instead of `-Os` produces the same overflow; that experiment was not
@@ -1519,15 +1519,14 @@ Step 5 boxed the clean modules and compiles all of `src/`; these are what it lef
 - **Registered under their key but not boxed** (core imports them): `sync` (discovery and peering
   also use `udp`), `pcap`, `serial`, `bridge`, `wpan`, `ethernet`, `fs` (`/stream/file`).
   `vlan` and `udp` still register from `router.iface` init. Steps 10 and 11 cut these.
-- **`telnet` and tesla are excluded by make** (`features.mk`) when not selected, because they are not
-  boxed: telnet goes with the shell split (step 9), tesla with its `twc/` and `vehicle/` split. Until the split, a
-  `tesla_vehicle` build without `tesla_twc` still carries TWC, as master does. Drop the exclusions
-  when they land. `tools/protobuf` (used by esphome and tesla_vehicle) has no key and builds
+- **tesla is excluded by make** (`features.mk`) when not selected, because it is not boxed: it goes
+  with its `twc/` and `vehicle/` split. Until the split, a `tesla_vehicle` build without `tesla_twc`
+  still carries TWC, as master does. Drop the exclusion when it lands. `tools/protobuf` (used by esphome and tesla_vehicle) has no key and builds
   everywhere; give it one with the tesla split.
 - **DNS listeners**: the v6, mDNS and LLMNR listeners in `protocol/dns/server.d` have no `inet6`
   gate. DoT and DoH adapt to `tls` and `http_server`.
 - **Registry rows still loose**: `http_files` should require `fs`; `ppp` requires `inet` but IPCP is
-  a TODO; `goodwe` opens a UDP socket and polls it every frame; `telnet` should require `shell`; `tcp` should carry `ethernet`,
+  a TODO; `goodwe` opens a UDP socket and polls it every frame; `tcp` should carry `ethernet`,
   `wifi_sta` and `wifi_ap`; `spi` and `aes_gcm` own no D code.
 - **SNMP is boxed but not registered**: `protocol.snmp`'s registration in `plugin.d` stays commented
   out as on master; registering it is its own change, since it adds about 34 KB to every full build.
@@ -1540,6 +1539,9 @@ Step 5 boxed the clean modules and compiles all of `src/`; these are what it lef
 
 ## Infrastructure
 
+- **The rdp reborn-session unittest is intermittent**: `router/iface/rdp.d:2260` (the assert after a
+  reborn session reopens) failed once on the linux/ldc unittest job for #1049 and passed on rerun, with no
+  change to `router/`. Find what in the simulated clock or the wire pump is order- or timing-dependent.
 - **Driver bring-up left in platform boot** (epic #919, step 13). `sys_init` keeps chip-core
   bring-up, every urt driver has its own init, and OpenWatt's `app_init_drivers()` calls the ones
   its modules select (open-watt/urt#462).
@@ -1575,6 +1577,19 @@ Step 5 boxed the clean modules and compiles all of `src/`; these are what it lef
 - **binstats links with the target's `CC`**: rdmd builds `tools/binstats.d` from the recipe, which
   inherits a command-line `CC`. With a cold rdmd cache, a bk7231n build (`CC=arm-none-eabi-gcc`)
   links the host tool with the ARM compiler, the step fails as ignored, and no size summary prints.
+- **Sync's outbound console is unboxed**: `pending_sync_consoles`, `open_console`,
+  `has_open_console` and `PeerConsoleCommand` serve only `/sync/console`, which is `cli`, yet build
+  without it. Box them with the command.
+- **The terminal side channel is core**: `TerminalChannel`, `TerminalEvents` and `ClientFeatures`
+  stay in `manager/console/session.d` because `Stream.terminal_channel()` returns one and every
+  terminal-aware stream overrides it. They belong to `cli`; moving them boxes that override too.
+- **The plain `/log/print` does not replay log history**: `LogTailState` (Tiny, or `WITHOUT=cli`) prints
+  only records that arrive after it starts. Tiny defaults history to 0, but one enabled with
+  `/log/history set` then has no reader in that build. Replaying it needs a cursor that survives
+  `trim_history()` between pages, since the output is pulled.
+- **An empty history file fails to load**: `Session.load_history` allocates the file's size,
+  so a zero-length `.telnet_history` gets `alloc(0)` = null and logs "Error allocating memory for
+  history" on every telnet login until something is written.
 - **Module seams `tools/modlint.d --report` lists** (epic #919, steps 6 to 11). These top-level imports
   cross into a module the importer does not require (`a+b` is a file boxed or placed under both). Each
   is cut, or moved behind `has!`, by the step that boxes the module; modlint turns the report into
@@ -1587,7 +1602,6 @@ Step 5 boxed the clean modules and compiles all of `src/`; these are what it lef
   - core -> ethernet: router/iface/package.d
   - core -> profile: manager/binding.d, manager/device.d, manager/package.d
   - core -> serial: router/stream/package.d
-  - core -> shell: manager/console/collection_commands.d, manager/console/package.d, manager/log.d, manager/record.d
   - core -> sync: manager/panel.d
   - core -> udp: router/iface/package.d
   - core -> vlan: router/iface/package.d
@@ -1597,7 +1611,6 @@ Step 5 boxed the clean modules and compiles all of `src/`; these are what it lef
   - dhcp_client+inet6 -> ethernet: protocol/dhcp/message6.d
   - dhcp_server -> dhcp_client: protocol/dhcp/option.d, protocol/dhcp/server.d
   - dhcp_server -> ethernet: protocol/dhcp/server.d
-  - energy -> shell: apps/energy/package.d
   - ip_stack -> ethernet: protocol/ip/package.d
   - ip_stack -> udp: protocol/ip/package.d
   - sfp -> ethernet: router/iface/sfp.d
@@ -2213,7 +2226,7 @@ The DevEBox H7 boots and runs OpenWatt with a console, per-bank TLSF pools and D
 
 - **The JZ-F407VET6 image is ~70 KB over its 512 KB flash** (`BOARD=jz-f407vet6`, `switch`,
   TINY). Candidates: CLI helpers (~76 KB), the element catalogue (15.5 KB), libm trig (~15 KB),
-  the two sync encoders; `HEADLESS=1` gates almost nothing. The APM32's ROM DFU reports a 1 MB
+  the two sync encoders; `WITHOUT=cli` drops the terminal, help text and live views. The APM32's ROM DFU reports a 1 MB
   sector layout, so read the factory flash-size register before trimming: the part may be a VG.
 - **F4 and F7 have never run on hardware.** The APM32F407 board is the first F4 candidate.
 - **No stack guard.** The stack sits at the top of core RAM with statics below it; an overflow

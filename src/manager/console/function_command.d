@@ -19,6 +19,8 @@ public import manager.expression : NamedArgument;
 import manager.expression : ScriptCommand, parse_arguments, free_script_command;
 import manager.value;
 
+version (Tiny) { version = ExcludeAutocomplete; version = ExcludeHelpText; }
+version (cli) {} else { version = ExcludeAutocomplete; version = ExcludeHelpText; }
 
 // UDA to attach custom tab completion to a command function
 struct TabComplete
@@ -169,8 +171,11 @@ private:
                         enum TypeName = ParamIsNullable ? "?" ~ ArgTy.stringof : ArgTy.stringof;
                         args[n].type_name = StringLit!TypeName;
                     }
-                    static if (is(typeof(&suggest_completion!ArgTy)))
-                        args[n].suggest = &suggest_completion!ArgTy;
+                    version (ExcludeAutocomplete) {} else
+                    {
+                        static if (is(typeof(&suggest_completion!ArgTy)))
+                            args[n].suggest = &suggest_completion!ArgTy;
+                    }
                     ++n;
                 }}
             }
@@ -210,10 +215,13 @@ private:
                 d.named_args_offset = ushort(ArgTuple.expand[j].offsetof);
             }
         }
-        static foreach (attr; __traits(getAttributes, fun))
+        version (ExcludeAutocomplete) {} else
         {
-            static if (is(typeof(attr) == TabComplete))
-                d.custom_suggest = attr.suggest;
+            static foreach (attr; __traits(getAttributes, fun))
+            {
+                static if (is(typeof(attr) == TabComplete))
+                    d.custom_suggest = attr.suggest;
+            }
         }
         return d;
     }
@@ -223,12 +231,16 @@ private:
 }
 
 
-static immutable CommandClass function_command_class = {
-    exec: &function_command_exec,
-    suggest: &function_command_suggest,
-    complete: &function_command_complete,
-    help_fn: &function_command_help,
-};
+static immutable CommandClass function_command_class = () {
+    CommandClass c = {
+        exec: &function_command_exec,
+        suggest: completion(&function_command_suggest),
+        complete: completion(&function_command_complete),
+    };
+    version (ExcludeHelpText) {} else
+        c.help_fn = &function_command_help;
+    return c;
+}();
 
 
 CommandState function_command_exec(ref Command cmd, Session session, Scope*, const Variant[] args, const NamedArgument[] named_args, out Variant result)
@@ -256,7 +268,7 @@ CommandState function_command_exec(ref Command cmd, Session session, Scope*, con
 MutableString!0 function_command_complete(ref Command cmd, ref Console console, const(char)[] cmd_line, Scope*, Scope*)
 {
     version (ExcludeAutocomplete)
-        return null;
+        return MutableString!0();
     else
     {
         MutableString!0 result = cmd_line;
