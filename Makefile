@@ -325,7 +325,20 @@ endif
 RSPFILE := $(OBJDIR)/sources.rsp
 
 ifeq ($(COMPILER),ldc)
-    COMPILE_CMD = "$(DC)" $(DFLAGS) -of$(TARGET) -od$(OBJDIR) -deps=$(DEPFILE) $(BAREMETAL_OBJS) $(VENDOR_OBJS) @$(RSPFILE)
+    COMPACT_CLASS_INIT ?= $(if $(and $(filter bk7231n rp2350,$(PLATFORM)),$(filter --fno-rtti,$(DFLAGS))),1,0)
+    ifeq ($(COMPACT_CLASS_INIT),1)
+      ifeq ($(filter --fno-rtti,$(DFLAGS)),)
+        $(error COMPACT_CLASS_INIT requires --fno-rtti)
+      endif
+      DFLAGS += $(VERSION_FLAG)CompactClassInit
+      CLASS_INIT_TOOL := $(URT_DIR)/tools/compact_class_init.py
+      CLASS_INIT_OBJ := $(OBJDIR)/$(TARGETNAME)-compact.o
+      COMPILE_CMD = "$(DC)" $(DFLAGS) -singleobj -c -of$(OBJDIR)/$(TARGETNAME)-raw.o -od$(OBJDIR) -deps=$(DEPFILE) @$(RSPFILE) && \
+          python3 "$(CLASS_INIT_TOOL)" "$(OBJDIR)/$(TARGETNAME)-raw.o" "$(CLASS_INIT_OBJ)" --link-flags "$(CLASS_INIT_OBJ).rsp" && \
+          "$(DC)" $(DFLAGS) -of$(TARGET) "$(CLASS_INIT_OBJ)" $(BAREMETAL_OBJS) $(VENDOR_OBJS) @$(CLASS_INIT_OBJ).rsp
+    else
+      COMPILE_CMD = "$(DC)" $(DFLAGS) -of$(TARGET) -od$(OBJDIR) -deps=$(DEPFILE) $(BAREMETAL_OBJS) $(VENDOR_OBJS) @$(RSPFILE)
+    endif
 else
     COMPILE_CMD = "$(DC)" $(DFLAGS) -of$(TARGET) -od$(OBJDIR) -makedeps @$(RSPFILE) > $(DEPFILE)
 endif
@@ -416,7 +429,7 @@ modlint:
 explain-modules:
 	$(mod_explain)@echo builds as FEATURES=$(FEATURES) MODBUS=$(MODBUS) HTTP_CLIENT=$(HTTP_CLIENT) HTTP_FILESERVER=$(HTTP_FILESERVER) IPV6=$(IPV6) GATEWAY=$(GATEWAY) RDP=$(RDP) SFP=$(SFP) HEADLESS=$(HEADLESS)
 
-$(TARGET): $(SOURCES) $(CONF_SOURCES) $(BAREMETAL_OBJS) $(VENDOR_OBJS) $(BAREMETAL_LD) $(BAREMETAL_LD_DEPS) $(BUILD_CONFIG_DIR)/build_id $(BK_BEKEN_LIB) $(if $(RAM_IMAGE),$(RAM_IMAGE_PACKER))
+$(TARGET): $(SOURCES) $(CONF_SOURCES) $(BAREMETAL_OBJS) $(VENDOR_OBJS) $(BAREMETAL_LD) $(BAREMETAL_LD_DEPS) $(CLASS_INIT_TOOL) $(BUILD_CONFIG_DIR)/build_id $(BK_BEKEN_LIB) $(if $(RAM_IMAGE),$(RAM_IMAGE_PACKER))
 # Through the environment: native Windows make truncates a recipe line past 8K and collapses its backslashes.
 $(TARGET): export OW_SOURCES := $(SOURCES)
 $(TARGET): export OW_STAMP_FLAGS = $(call make_escape,$(BUILD_FLAGS))

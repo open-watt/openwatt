@@ -205,7 +205,7 @@ private:
     uint _seq;
     bool _notify_close = true;
     ubyte _carry_length;
-    char[4] _carry;
+    char[4] _carry = '\0';
 
     // a full transport invites the peer back; a full control window waits for the ack that frees it
     size_t stop_short(SyncPeer peer, size_t taken)

@@ -375,7 +375,7 @@ private:
     MonoTime _other_master_heard;
     MonoTime _listen_deadline;
     MonoTime _last_tx;
-    char[44] _status_buf;
+    char[44] _status_buf = '\0';
     const(char)[] _standby_status;
 
     int _round_robin_index;
