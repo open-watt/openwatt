@@ -432,13 +432,17 @@ They stay for one release as shims that map onto `WITH`/`WITHOUT` and print a wa
 
 ## 5. Tiny is a size hint, not a selection
 
-`TINY` survives with one meaning: make this binary as small as possible. It never selects or removes a
-module; that is the module set's job. A module that is selected tightens itself locally under `Tiny`:
+`Tiny` does not affect functionality; it affects the user experience of that functionality (Manu). A Tiny
+device is rarely driven from its CLI by hand, so every feature behaves the same and what shrinks is how it
+presents to a person, plus capacities and code. It never selects or removes a module; a capability a board
+or user would choose is a module, and a site that changes what the device does is not Tiny's to decide. A
+module that is selected tightens itself locally under `Tiny`:
 
-- `-Oz` instead of `-O2`/`-O3`;
-- terse error strings and enum display names;
-- less detailed error parsing and handling;
-- no help text and no tab completion (`ExcludeHelpText`, `ExcludeAutocomplete`); the shell itself stays.
+- `-Oz` instead of `-O2`/`-O3`, out-of-line helpers, urt's smaller paths;
+- terse error strings, log messages and enum display names;
+- less detailed error reporting;
+- no help text, tab completion or convenience output (`ExcludeHelpText`, `ExcludeAutocomplete`); the
+  shell itself stays.
 
 Each `version (Tiny)` site today:
 
