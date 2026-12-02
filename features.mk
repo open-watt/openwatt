@@ -121,6 +121,7 @@ LEGACY_BARRED = $(if $(filter 0,$(MODBUS)),modbus) $(if $(filter 0,$(HTTP_CLIENT
     $(if $(filter 0,$(SFP)),sfp) $(if $(filter 1,$(HEADLESS)),shell)
 
 mod_comma := ,
+MOD_SELECTORS := MODULES WITH WITHOUT BOARD BOARD_WITHOUT PLATFORM_WITHOUT TINY FEATURES HEADLESS MODBUS HTTP_CLIENT HTTP_FILESERVER IPV6 GATEWAY RDP SFP
 LEGACY_CLI := $(foreach v,FEATURES HEADLESS MODBUS HTTP_CLIENT HTTP_FILESERVER IPV6 GATEWAY RDP SFP,$(if $(filter command line,$(origin $v)),$v))
 $(foreach v,$(LEGACY_CLI),$(warning $v= is deprecated; select modules with MODULES$(mod_comma) WITH and WITHOUT))
 $(foreach v,MODULES WITH WITHOUT PLATFORM_WITHOUT BOARD_WITHOUT,$(foreach t,$($v),$(if $(findstring %,$t)$(findstring ?,$t),$(error $v: '$t' is not a module name))))

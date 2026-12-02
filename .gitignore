@@ -41,7 +41,8 @@ user.conf
 
 # folders
 .vs
-build
+**/build/*
+!/build/windows.props
 bin
 obj
 Win32
