@@ -14,6 +14,14 @@
 # A failed recipe leaves no partial target behind; build.stamp relies on it.
 .DELETE_ON_ERROR:
 
+# No built-in rules: make would otherwise search them for every source file on every run.
+.SUFFIXES:
+%:: %,v
+%:: RCS/%,v
+%:: RCS/%
+%:: s.%
+%:: SCCS/s.%
+
 URT_DIR    := third_party/urt
 URT_SRCDIR := $(URT_DIR)/src
 
@@ -69,6 +77,7 @@ ifneq ($(filter bk7231n bk7231t,$(PLATFORM)),)
     RAM_IMAGE ?= deflate
 endif
 
+URT_NOBUILD_GOALS := explain-modules module-versions windows-props modlint release unittest routeros-clean bk7231-clean esp-monitor esp-check-isr
 include $(URT_DIR)/platforms.mk
 include features.mk
 
@@ -112,7 +121,9 @@ endif
 # =======================================================================
 
 # Filesystem enumeration order affects the link layout and packed firmware size.
-APP_SOURCES := $(filter-out $(addprefix $(SRCDIR)/,$(FEATURE_EXCLUDES)),$(foreach d,$(FEATURE_DIRS),$(shell find "$(SRCDIR)/$(d)" -type f -name '*.d')))
+ifneq ($(URT_BUILDING),)
+    APP_SOURCES := $(filter-out $(addprefix $(SRCDIR)/,$(FEATURE_EXCLUDES)),$(call urt_find_d,$(addprefix $(SRCDIR)/,$(FEATURE_DIRS))))
+endif
 ifeq ($(PLATFORM),bk7231n)
     # Keep the router and protocols together, and group OpenWatt and uRT drivers.
     MANAGER_SOURCES := $(filter $(SRCDIR)/manager/%,$(APP_SOURCES))
@@ -141,6 +152,7 @@ endif
 
 ifeq ($(COMPILER),ldc)
   ifneq ($(CONFIG),unittest)
+  ifneq ($(URT_BUILDING),)
     # Make counts literal parentheses inside $(shell), even when quoted.
     lparen := (
     MODULE_CTORS := $(shell grep -rlE '(^|[^_[:alnum:]])static[[:space:]]+~?this[[:space:]]*[$(lparen)]' \
@@ -155,6 +167,7 @@ ifeq ($(COMPILER),ldc)
         DFLAGS := $(DFLAGS) --fno-rtti
       endif
     endif
+  endif
   endif
 endif
 
@@ -366,8 +379,8 @@ make_escape = $(subst $(HASH_SIGN),$$(HASH_SIGN),$(subst $$,$$$$,$(1)))
 # Host-side image footprint report, run straight from source by rdmd.
 # The project ldc2.conf drops the default libraries, so the LDC path restores them.
 ifeq ($(COMPILER),ldc)
-    LDC_BIN := $(dir $(if $(findstring /,$(DC)),$(DC),$(shell p=$$(command -v $(DC)); cygpath -m "$$p" 2>/dev/null || echo "$$p")))
-    BINSTATS := rdmd --compiler=$(LDC_BIN)ldmd2 -defaultlib=phobos2-ldc,druntime-ldc -L-L$(LDC_BIN)../lib tools/binstats.d
+    ldc_binstats = rdmd --compiler=$(1)ldmd2 -defaultlib=phobos2-ldc,druntime-ldc -L-L$(1)../lib tools/binstats.d
+    BINSTATS = $(call ldc_binstats,$(dir $(if $(findstring /,$(DC)),$(DC),$(shell p=$$(command -v $(DC)); cygpath -m "$$p" 2>/dev/null || echo "$$p"))))
 else ifeq ($(COMPILER),gdc)
     BINSTATS := rdmd --compiler=gdmd tools/binstats.d
 else
@@ -511,7 +524,9 @@ $(ROUTEROS_TAR): $(TARGET)
 	@$(MAKE) --no-print-directory routeros-container
 	@$(MAKE) --no-print-directory routeros-tar
 
-CONTAINER_ENGINE := $(shell command -v podman 2>/dev/null || command -v docker 2>/dev/null || echo "")
+ifneq ($(filter routeros-%,$(MAKECMDGOALS)),)
+    CONTAINER_ENGINE := $(shell command -v podman 2>/dev/null || command -v docker 2>/dev/null || echo "")
+endif
 
 routeros-container:
 ifeq ($(CONTAINER_ENGINE),)
@@ -676,16 +691,12 @@ ifdef ESP_PROJECT_DIR
         ifeq ($(ESP_BOARD_SDKCONFIG),)
             $(error Espressif BOARD='$(BOARD)' is missing $(BOARD_CONFIG_DIR)/sdkconfig.defaults)
         endif
-        ifeq ($(call esp_config_has_line,$(ESP_BOARD_SDKCONFIG),CONFIG_ESPTOOLPY_FLASHSIZE_$(BOARD_FLASH_SIZE)=y),0)
-            $(error BOARD_FLASH_SIZE=$(BOARD_FLASH_SIZE) disagrees with $(ESP_BOARD_SDKCONFIG))
-        endif
-        ifeq ($(BOARD_PSRAM_SIZE),0MB)
-            ifeq ($(call esp_config_has_line,$(ESP_BOARD_SDKCONFIG),CONFIG_SPIRAM=n),0)
-                $(error BOARD_PSRAM_SIZE=0MB requires CONFIG_SPIRAM=n in $(ESP_BOARD_SDKCONFIG))
+        ifneq ($(URT_BUILDING),)
+            ifeq ($(call esp_config_has_line,$(ESP_BOARD_SDKCONFIG),CONFIG_ESPTOOLPY_FLASHSIZE_$(BOARD_FLASH_SIZE)=y),0)
+                $(error BOARD_FLASH_SIZE=$(BOARD_FLASH_SIZE) disagrees with $(ESP_BOARD_SDKCONFIG))
             endif
-        else
-            ifeq ($(call esp_config_has_line,$(ESP_BOARD_SDKCONFIG),CONFIG_SPIRAM=y),0)
-                $(error BOARD_PSRAM_SIZE=$(BOARD_PSRAM_SIZE) requires CONFIG_SPIRAM=y in $(ESP_BOARD_SDKCONFIG))
+            ifeq ($(call esp_config_has_line,$(ESP_BOARD_SDKCONFIG),CONFIG_SPIRAM=$(if $(filter 0MB,$(BOARD_PSRAM_SIZE)),n,y)),0)
+                $(error BOARD_PSRAM_SIZE=$(BOARD_PSRAM_SIZE) requires CONFIG_SPIRAM=$(if $(filter 0MB,$(BOARD_PSRAM_SIZE)),n,y) in $(ESP_BOARD_SDKCONFIG))
             endif
         endif
         ESP_SDKCONFIG_DEFAULTS := $(ESP_SDKCONFIG_DEFAULTS);$(abspath $(ESP_BOARD_SDKCONFIG))
