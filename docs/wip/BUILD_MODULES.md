@@ -517,19 +517,20 @@ direction per ref, and its ledger rows go into BINARY_SIZE.md.
    Accept: identical.
 4. **modlint** in make and CI, plus the generated `build/windows.props`.
    Accept: a planted violation of each rule fails CI; `vs` builds with the windows default set.
-5. **Box the clean modules and compile all of `src/`** (#1054): energy, zigbee+ezsp, tesla (split into TWC
-   and vehicle module structs), esphome, obd, can, cpc, spinel, snmp, goodwe, gpio, ppp, ntp, dns, ip_stack,
+5. **Box the clean modules and compile all of `src/`** (#1054): energy, zigbee+ezsp, esphome, obd, can, cpc, spinel, snmp, goodwe, gpio, ppp, ntp, dns, ip_stack,
    the dhcp and http halves, tls, mqtt, modbus, sunspec, i2c, rdp, sfp, api, ota and automation get their
    box. The http binding's profile sections move to `binding.d` under `http_binding`. Files shared by two
    halves (`protocol/http/{package,message}.d`, `protocol/dhcp/{package,message}.d`) open with an OR of
    both keys until each codec gets a key. `FEATURE_DIRS`, the rdp/sfp/tesla_vehicle exclusions and the tier
-   projection go; telnet stays excluded by make until step 9 boxes it. `plugin.d` imports and registers
+   projection go; telnet and tesla stay excluded by make until step 9 and the tesla twc/vehicle split box
+   them. `plugin.d` imports and registers
    every module, and the `full_tier` tree goes; modules core still imports register under `has!`. New keys
-   `protobuf`, `pcf85063`, `power_regulator`. `tcp` requires `ip_stack` until step 11 moves TCP out of the
-   IP package, and `tls` requires `http_server` `http_client` `ecdsa` until ACME splits out. Registering
+   `pcf85063`, `power_regulator`. `tcp` requires `ip_stack` until step 11 moves TCP out of the
+   IP package, and ACME builds only with `http_server` and `http_client` until it splits out of `tls`; `dns`, `ntp` and
+   `snmp` require `inet`. Registering
    modbus on the switch tier overflowed BK7231N, so bk7231n/t default to `MODBUS=0`. modlint's register and
    carrier rules are still to come.
-   Accept, as measured: evse -13,936, bk -17,080; h2 +63,232 (modbus now registered); host, pi, bl808 and c6
+   Accept, as measured: evse -13,344, bk -17,078; h2 +63,824 (modbus now registered); host, pi, bl808 and c6
    grow 0.5-1.0% (snmp now registered). `explain-modules` gains the three new keys.
 6. **Dissolve `gateway`**: `forward.d`, `ip_forward`, `ipv6_ra`, `dhcp_server`, and the `gateway` umbrella.
    SmartEVSE and M0 regain their setup-AP DHCP server.
