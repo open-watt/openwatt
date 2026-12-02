@@ -35,14 +35,14 @@ struct PortCircuitBinding
 
 final class Appliance : ActiveObject
 {
-    alias Properties = AliasSeq!(Prop!("kind", kind),
-                                 Prop!("vin", vin),
-                                 Prop!("capacity", capacity),
-                                 Prop!("root", root),
-                                 Prop!("device", device),
-                                 Prop!("meter", meter),
+    alias Properties = AliasSeq!(Prop!("kind",       kind),
+                                 Prop!("vin",        vin),
+                                 Prop!("capacity",   capacity),
+                                 Elem!("root",       bool, OnChange!restart),
+                                 Prop!("device",     device),
+                                 Prop!("meter",      meter),
                                  Prop!("meter-sign", meter_sign),
-                                 Prop!("state", state));
+                                 Prop!("state",      state));
 nothrow @nogc:
 
     ~this() {}
@@ -96,15 +96,10 @@ nothrow @nogc:
         mark_set!(typeof(this), "capacity")();
     }
 
-    bool root() const pure { return _root; }
+    bool root() const pure
+        => prop_read!(Appliance, "root");
     void root(bool value)
-    {
-        if (_root == value)
-            return;
-        _root = value;
-        mark_set!(typeof(this), "root")();
-        restart();
-    }
+        => prop_write!(Appliance, "root")(value);
 
     ref const(Array!PortCircuitBinding) port_bindings() const pure
     {
@@ -261,7 +256,6 @@ private:
     String _kind;
     String _vin;
     float _capacity = float.nan;
-    bool _root;
     Array!PortCircuitBinding _port_bindings;
     String _device_path;
     Component _device;

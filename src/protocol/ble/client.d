@@ -31,7 +31,7 @@ alias DiscoveryDoneDelegate = void delegate() nothrow @nogc;
 class BLEClient : ActiveObject
 {
     alias Properties = AliasSeq!(Prop!("interface", iface),
-                                 Prop!("peer", peer));
+                                 Elem!("peer",      MACAddress, OnChange!restart));
 nothrow @nogc:
 
     ~this() {}
@@ -64,15 +64,9 @@ nothrow @nogc:
     }
 
     final MACAddress peer() const pure
-        => _peer;
+        => prop_read!(BLEClient, "peer");
     final void peer(MACAddress value)
-    {
-        if (_peer == value)
-            return;
-        _peer = value;
-        mark_set!(typeof(this), "peer")();
-        restart();
-    }
+        => prop_write!(BLEClient, "peer")(value);
 
     // API
 
@@ -200,7 +194,7 @@ nothrow @nogc:
 protected:
 
     override bool validate() const
-        => _iface !is null && cast(bool)_peer && dyn_cast!BLEInterface(_iface.get) !is null;
+        => _iface !is null && cast(bool)peer && dyn_cast!BLEInterface(_iface.get) !is null;
 
     override CompletionStatus startup()
     {
@@ -219,12 +213,12 @@ protected:
             _connect_handle = -1;
             if (r != MessageState.complete)
             {
-                log.error("connection to ", _peer, " failed");
+                log.error("connection to ", peer, " failed");
                 _fail_reason = "Could not connect to peer";
                 return CompletionStatus.error;
             }
             _connected = true;
-            log.info("connected to ", _peer);
+            log.info("connected to ", peer);
             att_start(_iface.mtu);
         }
 
@@ -248,7 +242,7 @@ protected:
         StackPacket p;
         ref f = p.init!BLEFrame(null);
         f.src = local_mac;
-        f.dst = _peer;
+        f.dst = peer;
         f.kind = BLEFrameKind.advert;
         f.code = BLEAdvPDU.connect_ind;
 
@@ -281,7 +275,7 @@ protected:
             StackPacket p;
             ref f = p.init!BLEFrame(null);
             f.src = local_mac;
-            f.dst = _peer;
+            f.dst = peer;
             f.kind = BLEFrameKind.control;
             f.code = BLEControl.disconnect;
             _iface.forward(&p.packet);
@@ -314,7 +308,7 @@ protected:
         StackPacket p;
         ref f = p.init!BLEFrame(pdu);
         f.src = local_mac;
-        f.dst = _peer;
+        f.dst = peer;
         f.kind = BLEFrameKind.att;
         f.code = pdu[0];
         return _iface.forward(&p.packet) >= 0;
@@ -328,7 +322,6 @@ private:
     }
 
     ObjectRef!BaseInterface _iface;
-    MACAddress _peer;
     MACAddress _local_mac;
     int _connect_handle = -1;
     MessageState _connect_result;   // queued = no result yet
@@ -378,7 +371,7 @@ private:
                 if (f.code == BLEControl.disconnected)
                 {
                     _connected = false;
-                    log.info("disconnected from ", _peer);
+                    log.info("disconnected from ", peer);
                     restart();
                 }
                 break;
@@ -561,7 +554,7 @@ private:
             if (op.cb)
                 op.cb(null, ATTError.send_failed);
         }
-        log.error("ATT failure on connection to ", _peer);
+        log.error("ATT failure on connection to ", peer);
     }
 
     const(GattChar)* find_char_by_handle(ushort value_handle) const

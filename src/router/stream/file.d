@@ -75,7 +75,7 @@ final class FileStream : Stream
 {
     alias Properties = AliasSeq!(Prop!("tx-file", tx_file),
                                  Prop!("rx-file", rx_file),
-                                 Prop!("tx-mode", tx_mode));
+                                 Elem!("tx-mode", FileMode, OnChange!restart));
 nothrow @nogc:
 
     enum type_name = "file";
@@ -113,15 +113,9 @@ nothrow @nogc:
         restart();
     }
 
-    final FileMode tx_mode() const pure => _tx_mode;
+    final FileMode tx_mode() const pure => prop_read!(FileStream, "tx-mode");
     final void tx_mode(FileMode value)
-    {
-        if (value == _tx_mode)
-            return;
-        _tx_mode = value;
-        mark_set!(typeof(this), "tx-mode")();
-        restart();
-    }
+        => prop_write!(FileStream, "tx-mode")(value);
 
     // API
 
@@ -144,7 +138,7 @@ protected:
     {
         if (_tx_path.length)
         {
-            FileOpenMode mode = (_tx_mode == FileMode.append) ? FileOpenMode.WriteAppend : FileOpenMode.WriteTruncate;
+            FileOpenMode mode = (tx_mode == FileMode.append) ? FileOpenMode.WriteAppend : FileOpenMode.WriteTruncate;
             Result r = _tx.open(_tx_path[], mode, FileOpenFlags.Sequential);
             if (!r)
                 return CompletionStatus.error;
@@ -183,7 +177,6 @@ protected:
 private:
     String _tx_path;
     String _rx_path;
-    FileMode _tx_mode;
     File _tx;
     File _rx;
 

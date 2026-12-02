@@ -43,11 +43,11 @@ struct ElementDesc_Modbus
 
 final class ModbusBinding : ProfileBinding
 {
-    alias Properties = AliasSeq!(Prop!("node", node),
-                                 Prop!("slave", slave),
+    alias Properties = AliasSeq!(Prop!("node",    node),
+                                 Prop!("slave",   slave),
                                  Prop!("profile", binding_profile),
-                                 Prop!("model", binding_model),
-                                 Prop!("serve", serve));
+                                 Prop!("model",   binding_model),
+                                 Elem!("serve",   bool, OnChange!restart));
 nothrow @nogc:
 
     ~this() {}
@@ -109,15 +109,9 @@ nothrow @nogc:
     }
 
     final bool serve() const pure
-        => _serve;
+        => prop_read!(ModbusBinding, "serve");
     final void serve(bool value)
-    {
-        if (_serve == value)
-            return;
-        _serve = value;
-        mark_set!(typeof(this), "serve")();
-        restart();
-    }
+        => prop_write!(ModbusBinding, "serve")(value);
 
     // Lifecycle...
 
@@ -145,7 +139,7 @@ nothrow @nogc:
                         return CompletionStatus.continue_;
                     foreach (ModbusBinding b; Collection!ModbusBinding().values())
                     {
-                        if (b is this || !b._serve || b._profile_name_explicit.empty)
+                        if (b is this || !b.serve || b._profile_name_explicit.empty)
                             continue;
                         if (b._node.get !is local)
                             continue;
@@ -190,7 +184,7 @@ nothrow @nogc:
             c.setSnoopHandler(&snoop_handler);
         }
 
-        if (_serve && !_snooping)
+        if (serve && !_snooping)
         {
             c.setRequestHandler(&request_handler);
             _serving_active = true;
@@ -346,7 +340,7 @@ protected:
         if (!super.materialise())
             return false;
 
-        if (!_serve_profile_data && _serve && _slave_server && _profile_name_explicit.length > 0 && _profile_name_explicit[] != _slave_server.profile[])
+        if (!_serve_profile_data && serve && _slave_server && _profile_name_explicit.length > 0 && _profile_name_explicit[] != _slave_server.profile[])
         {
             const(char)[] pname = _profile_name_explicit[];
             _serve_profile_data = g_app.acquire_profile(pname);
@@ -409,7 +403,6 @@ private:
     ServerMap _local_slave; // HACK: synthesized when slave= resolves to a local ModbusNode
     String _profile_name_explicit;
     String _model_name_explicit;
-    bool _serve;
 
     Profile* _serve_profile_data;
     Pass _current_pass;

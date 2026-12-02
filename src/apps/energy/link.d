@@ -19,16 +19,16 @@ nothrow @nogc:
 
 final class EnergyLink : ActiveObject
 {
-    alias Properties = AliasSeq!(Prop!("kind", kind),
-                                 Prop!("parent", parent_circuit),
-                                 Prop!("child", child_circuit),
-                                 Prop!("circuit", circuit),
-                                 Prop!("role", role),
-                                 Prop!("capacity", capacity),
-                                 Prop!("closed", closed),
-                                 Prop!("meter-phase", meter_phase),
-                                 Prop!("meter-sign", meter_sign),
-                                 Prop!("meter", meter));
+    alias Properties = AliasSeq!(Prop!("kind",        kind),
+                                 Prop!("parent",      parent_circuit),
+                                 Prop!("child",       child_circuit),
+                                 Prop!("circuit",     circuit),
+                                 Prop!("role",        role),
+                                 Prop!("capacity",    capacity),
+                                 Elem!("closed",      bool, Default!true, OnChange!restart),
+                                 Elem!("meter-phase", ubyte, OnChange!restart),
+                                 Elem!("meter-sign",  MeterSign, OnChange!restart),
+                                 Prop!("meter",       meter));
 nothrow @nogc:
 
     ~this() {}
@@ -40,7 +40,6 @@ nothrow @nogc:
     this(CID id, ObjectFlags flags = ObjectFlags.none)
     {
         super(collection_type_info!EnergyLink, id, flags);
-        _closed = true;
     }
 
     const(char)[] kind() const pure
@@ -113,35 +112,20 @@ nothrow @nogc:
         restart();
     }
 
-    bool closed() const pure { return _closed; }
+    bool closed() const pure
+        => prop_read!(EnergyLink, "closed");
     void closed(bool value)
-    {
-        if (_closed == value)
-            return;
-        _closed = value;
-        mark_set!(typeof(this), "closed")();
-        restart();
-    }
+        => prop_write!(EnergyLink, "closed")(value);
 
-    ubyte meter_phase() const pure { return _meter_phase; }
+    ubyte meter_phase() const pure
+        => prop_read!(EnergyLink, "meter-phase");
     void meter_phase(ubyte value)
-    {
-        if (_meter_phase == value)
-            return;
-        _meter_phase = value;
-        mark_set!(typeof(this), "meter-phase")();
-        restart();
-    }
+        => prop_write!(EnergyLink, "meter-phase")(value);
 
-    MeterSign meter_sign() const pure { return _meter_sign; }
+    MeterSign meter_sign() const pure
+        => prop_read!(EnergyLink, "meter-sign");
     void meter_sign(MeterSign value)
-    {
-        if (_meter_sign == value)
-            return;
-        _meter_sign = value;
-        mark_set!(typeof(this), "meter-sign")();
-        restart();
-    }
+        => prop_write!(EnergyLink, "meter-sign")(value);
 
     const(char)[] meter() const pure { return _meter_path[]; }
     const(char)[] meter(const(char)[] value)
@@ -196,9 +180,6 @@ private:
     String _circuit;
     String _role;
     float _capacity = 0;
-    bool _closed;
-    ubyte _meter_phase;
-    MeterSign _meter_sign;
     String _meter_path;
     Component _meter;
 }

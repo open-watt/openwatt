@@ -52,8 +52,8 @@ CommandState sync_console(Session session, SyncPeer peer)
 
 final package class SyncConsoleStream : Stream
 {
-    alias Properties = AliasSeq!(Prop!("peer", peer),
-                                 Prop!("sequence", sequence));
+    alias Properties = AliasSeq!(Prop!("peer",     peer),
+                                 Elem!("sequence", uint));
 nothrow @nogc:
 
     ~this() {}
@@ -75,12 +75,9 @@ nothrow @nogc:
     }
 
     final uint sequence() const pure
-        => _seq;
+        => prop_read!(SyncConsoleStream, "sequence");
     final void sequence(uint value)
-    {
-        _seq = value;
-        mark_set!(typeof(this), "sequence")();
-    }
+        => prop_write!(SyncConsoleStream, "sequence")(value);
 
     final void receive_input(const(char)[] data)
     {
@@ -125,7 +122,7 @@ nothrow @nogc:
 
 protected:
     override bool validate() const pure
-        => _peer !is null && _seq != 0;
+        => _peer !is null && sequence != 0;
 
     override CompletionStatus startup()
         => _peer.running ? CompletionStatus.complete : CompletionStatus.continue_;
@@ -145,6 +142,7 @@ protected:
             return -1;
         }
         const(char)[] text = cast(const(char)[])data;
+        immutable seq = sequence;
         size_t taken;
         if (_carry_length)
         {
@@ -161,7 +159,7 @@ protected:
                 _carry_length = cast(ubyte)length;
                 return taken;
             }
-            if (encoder.encode_console(peer, _seq, SyncConsoleEvent.output, point[0 .. length]) < 0)
+            if (encoder.encode_console(peer, seq, SyncConsoleEvent.output, point[0 .. length]) < 0)
                 return stop_short(peer, 0);
             _carry_length = 0;
         }
@@ -171,7 +169,7 @@ protected:
                 return stop_short(peer, taken);
             size_t end = text.length - taken < payload ? text.length : taken + payload;
             size_t cut = incomplete_tail(text[taken .. end]);
-            if (end - cut > taken && encoder.encode_console(peer, _seq, SyncConsoleEvent.output, text[taken .. end - cut]) < 0)
+            if (end - cut > taken && encoder.encode_console(peer, seq, SyncConsoleEvent.output, text[taken .. end - cut]) < 0)
                 return stop_short(peer, taken);
             taken = end - cut;
             // a code point cut by the page's end completes from the next page
@@ -192,7 +190,7 @@ protected:
     {
         SyncPeer peer = _peer;
         _peer = null;
-        get_module!SyncModule.console_stream_closed(peer, _seq, _notify_close);
+        get_module!SyncModule.console_stream_closed(peer, sequence, _notify_close);
         return CompletionStatus.complete;
     }
 
@@ -202,7 +200,6 @@ private:
     SyncPeer _peer;
     TerminalChannel _terminal;
     String _terminal_type;
-    uint _seq;
     bool _notify_close = true;
     ubyte _carry_length;
     char[4] _carry;

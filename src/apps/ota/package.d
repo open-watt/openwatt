@@ -25,13 +25,13 @@ nothrow @nogc:
 
 final class OTAUpdater : ActiveObject
 {
-    alias Properties = AliasSeq!(Prop!("http-server", http_server),
-                                 Prop!("uri", uri),
-                                 Prop!("method", method),
-                                 Prop!("reboot-delay", reboot_delay),
-                                 Prop!("commit-time", commit_time),
-                                 Prop!("watchdog", watchdog),
-                                 Prop!("max-fail", max_fail));
+    alias Properties = AliasSeq!(Prop!("http-server",  http_server),
+                                 Prop!("uri",          uri),
+                                 Elem!("method",       HTTPMethod, Default!(HTTPMethod.PUT), OnChange!restart),
+                                 Elem!("reboot-delay", Duration, Default!(500.msecs)),
+                                 Elem!("commit-time",  Duration, Default!(30.seconds)),
+                                 Elem!("watchdog",     Duration, Default!(5.seconds)),
+                                 Elem!("max-fail",     uint,     Default!3));
 nothrow @nogc:
 
     ~this() {}
@@ -43,10 +43,6 @@ nothrow @nogc:
     this(CID id, ObjectFlags flags = ObjectFlags.none)
     {
         super(collection_type_info!OTAUpdater, id, flags);
-        _reboot_delay = 500.msecs;
-        _commit_time = 30.seconds;
-        _watchdog = 5.seconds;
-        _max_fail = 3;
     }
 
     inout(HTTPServer) http_server() inout pure
@@ -75,47 +71,29 @@ nothrow @nogc:
     }
 
     HTTPMethod method() const pure
-        => _method;
+        => prop_read!(OTAUpdater, "method");
     void method(HTTPMethod value)
-    {
-        if (_method == value)
-            return;
-        _method = value;
-        mark_set!(typeof(this), "method")();
-        restart();
-    }
+        => prop_write!(OTAUpdater, "method")(value);
 
     Duration reboot_delay() const pure
-        => _reboot_delay;
+        => prop_read!(OTAUpdater, "reboot-delay");
     void reboot_delay(Duration value)
-    {
-        _reboot_delay = value;
-        mark_set!(typeof(this), "reboot-delay")();
-    }
+        => prop_write!(OTAUpdater, "reboot-delay")(value);
 
     Duration commit_time() const pure
-        => _commit_time;
+        => prop_read!(OTAUpdater, "commit-time");
     void commit_time(Duration value)
-    {
-        _commit_time = value;
-        mark_set!(typeof(this), "commit-time")();
-    }
+        => prop_write!(OTAUpdater, "commit-time")(value);
 
     Duration watchdog() const pure
-        => _watchdog;
+        => prop_read!(OTAUpdater, "watchdog");
     void watchdog(Duration value)
-    {
-        _watchdog = value;
-        mark_set!(typeof(this), "watchdog")();
-    }
+        => prop_write!(OTAUpdater, "watchdog")(value);
 
     uint max_fail() const pure
-        => _max_fail;
+        => prop_read!(OTAUpdater, "max-fail");
     void max_fail(uint value)
-    {
-        _max_fail = value;
-        mark_set!(typeof(this), "max-fail")();
-    }
+        => prop_write!(OTAUpdater, "max-fail")(value);
 
 protected:
 
@@ -127,7 +105,7 @@ protected:
         if (!_http_server || !_http_server.running)
             return CompletionStatus.continue_;
 
-        if (!_http_server.add_uri_handler(_method, _uri[], &begin_request))
+        if (!_http_server.add_uri_handler(method, _uri[], &begin_request))
         {
             log.error("failed to register handler at ", _uri);
             return CompletionStatus.error;
@@ -136,7 +114,7 @@ protected:
         _http_server.subscribe(&server_state_change);
         _subscribed = true;
 
-        ota_push_policy(cast(uint)_commit_time.as!"seconds", cast(uint)_watchdog.as!"msecs", _max_fail);
+        ota_push_policy(cast(uint)commit_time.as!"seconds", cast(uint)watchdog.as!"msecs", max_fail);
         return CompletionStatus.complete;
     }
 
@@ -149,7 +127,7 @@ protected:
         }
         if (_registered)
         {
-            _http_server.remove_uri_handler(_method, &begin_request);
+            _http_server.remove_uri_handler(method, &begin_request);
             _registered = false;
         }
         if (_handle != 0)
@@ -166,11 +144,6 @@ private:
 
     ObjectRef!HTTPServer _http_server;
     String _uri;
-    HTTPMethod _method = HTTPMethod.PUT;
-    Duration _reboot_delay;
-    Duration _commit_time;
-    Duration _watchdog;
-    uint _max_fail;
     bool _registered;
     bool _subscribed;
     Indication _upgrading;
@@ -261,8 +234,8 @@ private:
             }
 
             send_response(stream, req, 200, "OTA accepted, rebooting");
-            log.notice("complete, rebooting in ", _reboot_delay);
-            get_module!AutomationModule.schedule_oneshot(_reboot_delay, "/system/reboot");
+            log.notice("complete, rebooting in ", reboot_delay);
+            get_module!AutomationModule.schedule_oneshot(reboot_delay, "/system/reboot");
         }
         return 0;
     }

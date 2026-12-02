@@ -34,12 +34,12 @@ nothrow @nogc:
 
 final class DHCPServer : ActiveObject
 {
-    alias Properties = AliasSeq!(Prop!("interface", iface),
-                                 Prop!("pool", pool),
-                                 Prop!("lease-time", lease_time),
-                                 Prop!("mac-limit", mac_limit),
-                                 Prop!("add-default-gateway", add_default_gateway),
-                                 Prop!("options", options));
+    alias Properties = AliasSeq!(Prop!("interface",           iface),
+                                 Prop!("pool",                pool),
+                                 Elem!("lease-time",          Duration, Default!((24 * 60 * 60).seconds)),
+                                 Elem!("mac-limit",           uint),
+                                 Elem!("add-default-gateway", bool, Default!true),
+                                 Prop!("options",             options));
 nothrow @nogc:
 
     ~this() {}
@@ -51,7 +51,6 @@ nothrow @nogc:
     this(CID id, ObjectFlags flags = ObjectFlags.none)
     {
         super(collection_type_info!DHCPServer, id, flags);
-        _lease_time = (24 * 60 * 60).seconds;
     }
 
     // Properties...
@@ -90,28 +89,19 @@ nothrow @nogc:
     }
 
     final Duration lease_time() const pure
-        => _lease_time;
+        => prop_read!(DHCPServer, "lease-time");
     final void lease_time(Duration value)
-    {
-        _lease_time = value;
-        mark_set!(typeof(this), "lease-time")();
-    }
+        => prop_write!(DHCPServer, "lease-time")(value);
 
     final uint mac_limit() const pure
-        => _mac_limit;
+        => prop_read!(DHCPServer, "mac-limit");
     final void mac_limit(uint value)
-    {
-        _mac_limit = value;
-        mark_set!(typeof(this), "mac-limit")();
-    }
+        => prop_write!(DHCPServer, "mac-limit")(value);
 
     final bool add_default_gateway() const pure
-        => _add_default_gateway;
+        => prop_read!(DHCPServer, "add-default-gateway");
     final void add_default_gateway(bool value)
-    {
-        _add_default_gateway = value;
-        mark_set!(typeof(this), "add-default-gateway")();
-    }
+        => prop_write!(DHCPServer, "add-default-gateway")(value);
 
     final inout(ObjectRef!DHCPOption)[] options() inout pure
         => _options[];
@@ -222,10 +212,7 @@ private:
     EthernetStation station()
         => dyn_cast!EthernetStation(_iface.get);
     ObjectRef!IPPool _pool;
-    Duration _lease_time;       // initialised in ctor; default = 1 day
-    uint _mac_limit;        // 0 = unlimited
     bool _subscribed;
-    bool _add_default_gateway = true;
     Array!(ObjectRef!DHCPOption) _options;
 
     IPAddr _server_ip;
@@ -318,7 +305,7 @@ private:
             }
             if (over_mac_limit(client_mac))
             {
-                log.info("refused ", client_mac, ": at mac-limit of ", _mac_limit);
+                log.info("refused ", client_mac, ": at mac-limit of ", mac_limit);
                 return;
             }
 
@@ -391,11 +378,11 @@ private:
 
         // Bind / extend.
         if (!lease.is_static_lease())
-            lease.expire_in(_lease_time);
+            lease.expire_in(lease_time);
 
         log.info("issued lease ", target, " to ", client_mac,
                  lease.hostname[].length ? tconcat(" (", lease.hostname[], ")") : "",
-                 lease.is_static_lease() ? " (static)" : tconcat(" for ", _lease_time.as!"seconds", "s"));
+                 lease.is_static_lease() ? " (static)" : tconcat(" for ", lease_time.as!"seconds", "s"));
 
         send_reply(req, client_mac, target, DhcpMessageType.ack);
     }
@@ -474,7 +461,8 @@ private:
 
     bool over_mac_limit(MACAddress mac)
     {
-        if (_mac_limit == 0)
+        uint limit = mac_limit;
+        if (limit == 0)
             return false;
         uint count = 0;
         foreach (l; Collection!DHCPLease().values)
@@ -483,7 +471,7 @@ private:
             if (matches(lease, mac))
                 ++count;
         }
-        return count >= _mac_limit;
+        return count >= limit;
     }
 
     bool user_option_set(DhcpOption code) const
@@ -510,10 +498,10 @@ private:
         b.add_addr_option(DhcpOption.server_id, _server_ip);
         b.add_addr_option(DhcpOption.subnet_mask, _subnet_mask);
         if (type == DhcpMessageType.ack || type == DhcpMessageType.offer)
-            b.add_uint_option(DhcpOption.lease_time, cast(uint)_lease_time.as!"seconds");
+            b.add_uint_option(DhcpOption.lease_time, cast(uint)lease_time.as!"seconds");
 
         // Auto-advertise ourselves as the gateway unless the user supplied an explicit option 3.
-        if (_add_default_gateway && !user_option_set(DhcpOption.router))
+        if (add_default_gateway && !user_option_set(DhcpOption.router))
             b.add_addr_option(DhcpOption.router, _server_ip);
 
         // User-configured options (router, dns, domain, vendor-specific, ...).

@@ -41,16 +41,16 @@ static if (has_gateway)
 
 class RAService : ActiveObject
 {
-    alias Properties = AliasSeq!(Prop!("interface", iface),
-                                 Prop!("pool", pool),
-                                 Prop!("prefix", prefix),
-                                 Prop!("interval", interval),
-                                 Prop!("router-lifetime", router_lifetime),
-                                 Prop!("valid-lifetime", valid_lifetime),
+    alias Properties = AliasSeq!(Prop!("interface",          iface),
+                                 Prop!("pool",               pool),
+                                 Prop!("prefix",             prefix),
+                                 Prop!("interval",           interval),
+                                 Prop!("router-lifetime",    router_lifetime),
+                                 Prop!("valid-lifetime",     valid_lifetime),
                                  Prop!("preferred-lifetime", preferred_lifetime),
-                                 Prop!("managed", managed),
-                                 Prop!("other-config", other_config),
-                                 Prop!("dns", dns));
+                                 Elem!("managed",            bool),
+                                 Elem!("other-config",       bool),
+                                 Prop!("dns",                dns));
 nothrow @nogc:
 
     ~this() {}
@@ -158,20 +158,14 @@ nothrow @nogc:
     }
 
     final bool managed() const pure
-        => _managed;
+        => prop_read!(RAService, "managed");
     final void managed(bool value)
-    {
-        _managed = value;
-        mark_set!(typeof(this), "managed")();
-    }
+        => prop_write!(RAService, "managed")(value);
 
     final bool other_config() const pure
-        => _other_config;
+        => prop_read!(RAService, "other-config");
     final void other_config(bool value)
-    {
-        _other_config = value;
-        mark_set!(typeof(this), "other-config")();
-    }
+        => prop_write!(RAService, "other-config")(value);
 
     final IPv6Addr[] dns() pure
         => _dns[];
@@ -312,8 +306,6 @@ private:
     MonoTime _next_ra;
     Array!IPv6Addr _dns;
     ubyte _initial_left;
-    bool _managed;
-    bool _other_config;
     bool _subscribed;
     bool _joined;
 
@@ -403,7 +395,7 @@ private:
         message[0 .. message_length] = 0;
         message[0] = Icmp6Type.router_advert;
         message[4] = 64;
-        message[5] = cast(ubyte)((_managed ? 0x80 : 0) | (_other_config ? 0x40 : 0));
+        message[5] = cast(ubyte)((managed ? 0x80 : 0) | (other_config ? 0x40 : 0));
         storeBigEndian(cast(ushort*)(message + 6), lifetime);
 
         ubyte* option = message + 16;

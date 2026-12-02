@@ -47,8 +47,8 @@ enum ConsoleOutput : ubyte
 
 final class ConsoleStream : Stream
 {
-    alias Properties = AliasSeq!(Prop!("input", input),
-                                 Prop!("output", output));
+    alias Properties = AliasSeq!(Elem!("input",  ConsoleInput, Default!(ConsoleInput.stdin), OnChange!restart),
+                                 Elem!("output", ConsoleOutput, OnChange!restart));
 nothrow @nogc:
 
     ~this() {}
@@ -62,29 +62,17 @@ nothrow @nogc:
     }
 
     final ConsoleInput input() const pure
-        => _input;
+        => prop_read!(ConsoleStream, "input");
     final void input(ConsoleInput value)
-    {
-        if (_input == value)
-            return;
-        _input = value;
-        mark_set!(typeof(this), "input");
-        restart();
-    }
+        => prop_write!(ConsoleStream, "input")(value);
 
     final ConsoleOutput output() const pure
-        => _output;
+        => prop_read!(ConsoleStream, "output");
     final void output(ConsoleOutput value)
-    {
-        if (_output == value)
-            return;
-        _output = value;
-        mark_set!(typeof(this), "output");
-        restart();
-    }
+        => prop_write!(ConsoleStream, "output")(value);
 
     override TerminalChannel* terminal_channel()
-        => _input == ConsoleInput.stdin ? &_terminal : null;
+        => input == ConsoleInput.stdin ? &_terminal : null;
 
     override ptrdiff_t transmit(const(void)[] data)
         => write_console(cast(const(char)[])data);
@@ -96,7 +84,7 @@ nothrow @nogc:
             _h_stdout = GetStdHandle(STD_OUTPUT_HANDLE);
             _h_stderr = GetStdHandle(STD_ERROR_HANDLE);
         }
-        if (_input == ConsoleInput.stdin)
+        if (input == ConsoleInput.stdin)
         {
             setup_terminal();
             _terminal.pending_events |= TerminalEvents.features_changed | TerminalEvents.resized;
@@ -106,7 +94,7 @@ nothrow @nogc:
 
     override CompletionStatus shutdown()
     {
-        if (_input == ConsoleInput.stdin)
+        if (input == ConsoleInput.stdin)
             restore_terminal();
         return CompletionStatus.complete;
     }
@@ -117,7 +105,7 @@ nothrow @nogc:
         version (Embedded)
             return Duration.zero;
         else
-            return _input == ConsoleInput.stdin ? msecs(20) : Duration.zero;
+            return input == ConsoleInput.stdin ? msecs(20) : Duration.zero;
     }
 
     override void poll_rx(MonoTime now)
@@ -145,8 +133,6 @@ nothrow @nogc:
 
 private:
     TerminalChannel _terminal;
-    ConsoleInput _input = ConsoleInput.stdin;
-    ConsoleOutput _output = ConsoleOutput.stdout;
     bool _terminal_restored;
 
     version (Windows)
@@ -242,7 +228,7 @@ private:
         version (Windows)
         {
             DWORD written, mode;
-            HANDLE output = _output == ConsoleOutput.stderr ? _h_stderr : _h_stdout;
+            HANDLE output = this.output == ConsoleOutput.stderr ? _h_stderr : _h_stdout;
             if (GetConsoleMode(output, &mode))
             {
                 if (!WriteConsoleA(output, text.ptr, cast(DWORD)text.length, &written, null))
@@ -253,7 +239,7 @@ private:
             return cast(ptrdiff_t)written;
         }
         else version (Posix)
-            return urt.internal.sys.posix.write(_output == ConsoleOutput.stderr ? STDERR_FILENO : STDOUT_FILENO, text.ptr, text.length);
+            return urt.internal.sys.posix.write(output == ConsoleOutput.stderr ? STDERR_FILENO : STDOUT_FILENO, text.ptr, text.length);
         else
             return urt.io.write(text);
     }

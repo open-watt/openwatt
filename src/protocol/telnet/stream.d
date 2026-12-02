@@ -47,7 +47,7 @@ enum TelnetRole : ubyte
 final class TelnetStream : Stream
 {
     alias Properties = AliasSeq!(Prop!("transport", transport),
-                                 Prop!("role", role));
+                                 Elem!("role",      TelnetRole, OnChange!restart));
 nothrow @nogc:
 
     ~this() {}
@@ -81,16 +81,10 @@ nothrow @nogc:
     }
 
     TelnetRole role() const pure
-        => _role;
+        => prop_read!(TelnetStream, "role");
 
     final void role(TelnetRole value)
-    {
-        if (_role == value)
-            return;
-        _role = value;
-        mark_set!(typeof(this), "role")();
-        restart();
-    }
+        => prop_write!(TelnetStream, "role")(value);
 
     override TerminalChannel* terminal_channel()
     {
@@ -113,7 +107,7 @@ nothrow @nogc:
         }
         _terminal_aware = true;
 
-        if (_role != TelnetRole.client || !_inner || !_inner.running)
+        if (role != TelnetRole.client || !_inner || !_inner.running)
             return;
 
         if (first)
@@ -160,7 +154,7 @@ protected:
         if (!_inner.running)
             return CompletionStatus.continue_;
 
-        final switch (_role)
+        final switch (role)
         {
             case TelnetRole.server:
                 will(TelnetOptions.ECHO);
@@ -388,7 +382,6 @@ private:
             incoming(out_buf[0 .. out_pos], rx_time);
         }
     }
-    TelnetRole _role;
 
     ulong _server_state;
     ulong _server_state_req;
@@ -564,7 +557,7 @@ private:
                 if (activated)
                 {
                     // only the server side of TERMINAL_TYPE solicits the value
-                    if (_role == TelnetRole.server && opt == TelnetOptions.TERMINAL_TYPE)
+                    if (role == TelnetRole.server && opt == TelnetOptions.TERMINAL_TYPE)
                     {
                         ubyte[6] t = [NVT.IAC, NVT.SB, TelnetOptions.TERMINAL_TYPE, 0x01, NVT.IAC, NVT.SE];
                         _inner.send_bytes(t);
@@ -596,7 +589,7 @@ private:
                 {
                     ulong supported = SupportedOptions;
                     // naked client streams have no terminal state to source
-                    if (_role == TelnetRole.client && !_terminal_aware)
+                    if (role == TelnetRole.client && !_terminal_aware)
                         supported &= ~((1UL << TelnetOptions.TERMINAL_TYPE) | (1UL << TelnetOptions.WINDOW_SIZE));
                     if (supported & (1UL << opt))
                     {

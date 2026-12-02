@@ -988,6 +988,20 @@ package(manager):
         _parent = cast(void*)(cast(size_t)cast(void*)owner | 1);
     }
 
+    const(char)[] try_set_integer_enum(ref const Variant value, SysTime timestamp = getSysTime())
+    {
+        import manager.value : read_integer_enum;
+
+        if (value.is_enum)
+            return try_set(value, timestamp);
+        const(DataFormat)* f = data_format;
+        debug assert(f.is_scalar && f.desc == DataFormat.Desc.enum_ && !f.enum_info.bitfield);
+        Scalar scalar;
+        if (const(char)[] error = read_integer_enum(value, f.enum_info, scalar.raw.ptr))
+            return error;
+        return try_write_scalar(scalar, f.type, 0, timestamp, null);
+    }
+
 private:
     // Component elements and property elements have mutually exclusive parents.
     // A tagged parent is the BaseObject whose change handler precedes all subscribers.

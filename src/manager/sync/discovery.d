@@ -144,18 +144,15 @@ nothrow @nogc:
 final class UDPDiscovery : ActiveObject
 {
     version (HasRDP)
-        alias Properties = AliasSeq!(Prop!("bind", bind),
-                                     Prop!("interface", interfaces),
-                                     Prop!("port", port),
-                                     Prop!("sync-port", sync_port),
-                                     Prop!("multicast", multicast),
-                                     Prop!("interval", interval));
+        alias SyncPort = AliasSeq!(Elem!("sync-port", ushort, Default!default_sync_port, OnChange!restart));
     else
-        alias Properties = AliasSeq!(Prop!("bind", bind),
-                                     Prop!("interface", interfaces),
-                                     Prop!("port", port),
-                                     Prop!("multicast", multicast),
-                                     Prop!("interval", interval));
+        alias SyncPort = AliasSeq!();
+    alias Properties = AliasSeq!(Prop!("bind",      bind),
+                                 Prop!("interface", interfaces),
+                                 Elem!("port",      ushort, Default!default_discovery_port, OnChange!restart),
+                                 SyncPort,
+                                 Elem!("multicast", bool, Default!true, OnChange!restart),
+                                 Elem!("interval",  Duration, Default!(30.seconds)));
 nothrow @nogc:
 
     ~this() {}
@@ -188,50 +185,27 @@ nothrow @nogc:
     }
 
     final ushort port() const pure
-        => _port;
+        => prop_read!(UDPDiscovery, "port");
     final void port(ushort value)
-    {
-        if (_port == value)
-            return;
-        _port = value;
-        mark_set!(typeof(this), "port")();
-        restart();
-    }
+        => prop_write!(UDPDiscovery, "port")(value);
 
     version (HasRDP)
     {
         final ushort sync_port() const pure
-            => _sync_port;
+            => prop_read!(UDPDiscovery, "sync-port");
         final void sync_port(ushort value)
-        {
-            if (_sync_port == value)
-                return;
-            _sync_port = value;
-            mark_set!(typeof(this), "sync-port")();
-            restart();
-        }
+            => prop_write!(UDPDiscovery, "sync-port")(value);
     }
 
     final bool multicast() const pure
-        => _multicast;
+        => prop_read!(UDPDiscovery, "multicast");
     final void multicast(bool value)
-    {
-        if (_multicast == value)
-            return;
-        _multicast = value;
-        mark_set!(typeof(this), "multicast")();
-        restart();
-    }
+        => prop_write!(UDPDiscovery, "multicast")(value);
 
     final Duration interval() const pure
-        => _interval;
+        => prop_read!(UDPDiscovery, "interval");
     final void interval(Duration value)
-    {
-        if (_interval == value)
-            return;
-        _interval = value;
-        mark_set!(typeof(this), "interval")();
-    }
+        => prop_write!(UDPDiscovery, "interval")(value);
 
 protected:
 
@@ -240,14 +214,14 @@ protected:
         bool source = _interfaces.length != 0;
         foreach (ref address; _bind[])
             source = source || supports_family(address.family);
-        if (!source || _port == 0 || _interval <= Duration.zero)
+        if (!source || port == 0 || interval <= Duration.zero)
             return false;
         static if (has_rdp)
         {
-            if (_sync_port == 0 || _sync_port == _port)
+            if (sync_port == 0 || sync_port == port)
                 return false;
             foreach (ref address; _bind[])
-                if (address.port == _sync_port)
+                if (address.port == sync_port)
                     return false;
         }
         return true;
@@ -295,13 +269,7 @@ private:
     Array!UDPBindEndpoint _multicast_bindings;
     EndpointSet _endpoint_set;
     static if (has_rdp)
-    {
         UDPSyncServer _server;
-        ushort _sync_port = default_sync_port;
-    }
-    bool _multicast = true;
-    ushort _port = default_discovery_port;
-    Duration _interval = 30.seconds;
     MonoTime _next_announce;
 
     static if (has_ip)
@@ -327,7 +295,7 @@ private:
 
     void send_announce()
     {
-        _next_announce = getTime() + _interval;
+        _next_announce = getTime() + interval;
         foreach (ref endpoint; _endpoint_set.endpoints[])
         {
             if (endpoint.binding.local.family == AddressFamily.ether)
@@ -339,7 +307,7 @@ private:
             {
                 if (endpoint.binding.local.family != AddressFamily.ipv4)
                     continue;
-                if (_multicast)
+                if (multicast)
                 {
                     ushort port = endpoint.binding.local.port;
                     InetAddress destination = InetAddress(discovery_ipv4_group, port);
@@ -371,13 +339,13 @@ private:
     bool refresh_endpoints()
     {
         EndpointHooks hooks = endpoint_hooks();
-        return _endpoint_set.refresh(_bind[], _interfaces[], _port, hooks, &prepare_bindings);
+        return _endpoint_set.refresh(_bind[], _interfaces[], port, hooks, &prepare_bindings);
     }
 
     bool prepare_bindings(ref Array!UDPBindEndpoint bindings)
     {
         static if (has_ip)
-            if (_multicast)
+            if (multicast)
                 return prepare_multicast_bindings(bindings);
         for (size_t i = bindings.length; i-- > 0; )
             if (!supports_family(bindings[i].local.family))
@@ -416,7 +384,7 @@ private:
         static if (has_ip)
             if (binding.local.family == AddressFamily.ipv4)
             {
-                if (_multicast)
+                if (multicast)
                 {
                     bool joined;
                     bool success = true;
@@ -550,7 +518,7 @@ private:
                     log.error("failed to create sync server for discovery domain '", name, "'");
                     return false;
                 }
-                server.configure_slave(_bind[], _interfaces[], _sync_port);
+                server.configure_slave(_bind[], _interfaces[], sync_port);
                 server.subscribe(&server_state_change);
                 _server = server;
             }
@@ -594,7 +562,7 @@ private:
             InetAddress local = bound.binding.local;
             static if (has_ip)
             {
-                if (_multicast && local.family == AddressFamily.ipv4)
+                if (multicast && local.family == AddressFamily.ipv4)
                 {
                     IPAddr destination = info.destination._a.ipv4.addr;
                     local = selected_local(destination, iface, local.port, destination == discovery_ipv4_group);

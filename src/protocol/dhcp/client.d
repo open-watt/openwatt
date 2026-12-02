@@ -31,8 +31,8 @@ nothrow @nogc:
 
 final class DHCPClient : ActiveObject
 {
-    alias Properties = AliasSeq!(Prop!("interface", iface),
-                                 Prop!("add-default-route", add_default_route));
+    alias Properties = AliasSeq!(Prop!("interface",         iface),
+                                 Elem!("add-default-route", bool, Default!true, OnChange!restart));
 nothrow @nogc:
 
     ~this() {}
@@ -71,15 +71,9 @@ nothrow @nogc:
     }
 
     final bool add_default_route() const pure
-        => _add_default_route;
+        => prop_read!(DHCPClient, "add-default-route");
     final void add_default_route(bool value)
-    {
-        if (_add_default_route == value)
-            return;
-        _add_default_route = value;
-        mark_set!(typeof(this), "add-default-route")();
-        restart();
-    }
+        => prop_write!(DHCPClient, "add-default-route")(value);
 
     // HACK: poll the hostname; manager.system has no change signal yet. A change while bound renews early so the server sees the new option 12.
     void heartbeat(MonoTime now)
@@ -154,7 +148,6 @@ private:
     // TODO: delete this hack, promote _iface to EthernetStation...
     EthernetStation station()
         => dyn_cast!EthernetStation(_iface.get);
-    bool _add_default_route = true;
     bool _subscribed;
     bool _retransmit_armed;
     bool _lease_timer_armed;
@@ -607,7 +600,7 @@ private:
                 log.error("failed to create dynamic network route");
         }
 
-        bool want_default = _add_default_route && _gateway != IPAddr.any;
+        bool want_default = add_default_route && _gateway != IPAddr.any;
         if (IPRoute r = _default_route.get)
         {
             if (!want_default)

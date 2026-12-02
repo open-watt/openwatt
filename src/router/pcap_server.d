@@ -28,8 +28,8 @@ nothrow @nogc:
 
 final class PCAPServer : ActiveObject
 {
-    alias Properties = AliasSeq!(Prop!("port", port),
-                                 Prop!("allow-anonymous", allow_anonymous));
+    alias Properties = AliasSeq!(Prop!("port",            port),
+                                 Elem!("allow-anonymous", bool));
 nothrow @nogc:
 
     ~this() {}
@@ -62,12 +62,9 @@ nothrow @nogc:
     }
 
     bool allow_anonymous() const pure
-        => _allow_anonymous;
+        => prop_read!(PCAPServer, "allow-anonymous");
     void allow_anonymous(bool value)
-    {
-        _allow_anonymous = value;
-        mark_set!(typeof(this), "allow-anonymous")();
-    }
+        => prop_write!(PCAPServer, "allow-anonymous")(value);
 
     // API...
 
@@ -122,7 +119,6 @@ protected:
 private:
 
     ushort _port = 2002;
-    bool _allow_anonymous;
     TCPServer _server;
     Array!(Session*) _sessions;
 

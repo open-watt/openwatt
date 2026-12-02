@@ -28,7 +28,7 @@ nothrow @nogc:
 
 final class BuiltinWpan : WpanInterface
 {
-    alias Properties = AliasSeq!(Prop!("cca", cca, "radio"));
+    alias Properties = AliasSeq!(Elem!("cca", bool, Default!true, Category!"radio"));
 nothrow @nogc:
 
     ~this() {}
@@ -42,12 +42,9 @@ nothrow @nogc:
     }
 
     final bool cca() const pure
-        => _cca;
+        => prop_read!(BuiltinWpan, "cca");
     final void cca(bool value)
-    {
-        _cca = value;
-        mark_set!(typeof(this), "cca")();
-    }
+        => prop_write!(BuiltinWpan, "cca")(value);
 
     override int transmit(Packet* packet, MessageCallback callback, const(QueuePolicy)* policy)
     {
@@ -168,7 +165,6 @@ private:
     PriorityPacketQueue _queue;
     int _in_flight = -1;
     Wpan _wpan;
-    bool _cca = true;
     bool _deadline_armed;
 
     __gshared BuiltinWpan[num_wpan] _active_radios;
@@ -196,7 +192,7 @@ private:
             QueuedFrame* frame = _queue.dequeue();
             if (frame is null)
                 return;
-            if (wpan_tx(_wpan, cast(const(ubyte)[])frame.packet.data, _cca).succeeded)
+            if (wpan_tx(_wpan, cast(const(ubyte)[])frame.packet.data, cca).succeeded)
             {
                 _in_flight = frame.tag;
                 return;

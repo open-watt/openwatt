@@ -25,10 +25,10 @@ alias log = Log!"sync.udp-server";
 
 final class UDPSyncServer : ActiveObject
 {
-    alias Properties = AliasSeq!(Prop!("bind", bind),
+    alias Properties = AliasSeq!(Prop!("bind",      bind),
                                  Prop!("interface", interfaces),
-                                 Prop!("port", port),
-                                 Prop!("encoder", encoder));
+                                 Prop!("port",      port),
+                                 Elem!("encoder",   SyncEncoderKind, Default!(SyncEncoderKind.binary), OnChange!restart));
 nothrow @nogc:
 
     ~this() {}
@@ -72,15 +72,9 @@ nothrow @nogc:
     }
 
     final SyncEncoderKind encoder() const pure
-        => _encoder;
+        => prop_read!(UDPSyncServer, "encoder");
     final void encoder(SyncEncoderKind value)
-    {
-        if (_encoder == value)
-            return;
-        _encoder = value;
-        mark_set!(typeof(this), "encoder")();
-        restart();
-    }
+        => prop_write!(UDPSyncServer, "encoder")(value);
 
 protected:
 
@@ -185,7 +179,6 @@ private:
     bool _accepting = true;
     uint _next_conn_id;
     ushort _port = default_sync_port;
-    SyncEncoderKind _encoder = SyncEncoderKind.binary;
 
     bool refresh_endpoints()
     {
@@ -251,7 +244,7 @@ private:
             log.warning("failed to create sync peer for ", addr);
             return endpoint.close_session(addr, false);
         }
-        peer.encoder(_encoder);
+        peer.encoder(encoder);
         peer.bind_rdp_session(endpoint, addr);
         peer.subscribe(&on_peer_state);
         _peers ~= Spawned(endpoint, addr, peer);

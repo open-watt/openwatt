@@ -8,7 +8,7 @@ import urt.string;
 import urt.time : Duration, MonoTime, dur, getSysTime, getTime;
 
 import manager : g_app;
-import manager.base : ActiveObject, CompletionStatus, ObjectFlags, Prop;
+import manager.base : ActiveObject, CompletionStatus, Default, Elem, ObjectFlags, OnChange, Prop;
 import manager.binding : ProtocolBinding;
 import manager.collection : CID, Collection, CollectionTypeInfo, collection_type_info;
 import manager.component : Component, ComponentEvent;
@@ -37,19 +37,19 @@ enum ZcEdge : ubyte
 
 class PowerRegulator : ProtocolBinding
 {
-    alias Properties = AliasSeq!(Prop!("psm-pin", psm_pin),
-                                 Prop!("zc-pin", zc_pin),
-                                 Prop!("psm-invert", psm_invert),
-                                 Prop!("zc-edge", zc_edge),
-                                 Prop!("zc-pull", zc_pull),
-                                 Prop!("mode", mode),
-                                 Prop!("level", level),
-                                 Prop!("enable", enable),
-                                 Prop!("droop-start", droop_start),
-                                 Prop!("droop-full", droop_full),
-                                 Prop!("frequency", frequency, "status", "d"),
+    alias Properties = AliasSeq!(Elem!("psm-pin",       uint, Default!(uint.max), OnChange!restart),
+                                 Elem!("zc-pin",        uint, Default!(uint.max), OnChange!restart),
+                                 Elem!("psm-invert",    bool, OnChange!restart),
+                                 Elem!("zc-edge",       ZcEdge, OnChange!restart),
+                                 Elem!("zc-pull",       Pull, OnChange!restart),
+                                 Prop!("mode",          mode),
+                                 Prop!("level",         level),
+                                 Prop!("enable",        enable),
+                                 Prop!("droop-start",   droop_start),
+                                 Prop!("droop-full",    droop_full),
+                                 Prop!("frequency",     frequency, "status", "d"),
                                  Prop!("applied-level", applied_level, "status", "d"),
-                                 Prop!("zc-ok", zc_ok, "status", "d"));
+                                 Prop!("zc-ok",         zc_ok, "status", "d"));
 nothrow @nogc:
 
     ~this() {}
@@ -63,59 +63,29 @@ nothrow @nogc:
     }
 
     final uint psm_pin() const pure
-        => _psm_pin;
+        => prop_read!(PowerRegulator, "psm-pin");
     final void psm_pin(uint value)
-    {
-        if (_psm_pin == value)
-            return;
-        _psm_pin = value;
-        mark_set!(typeof(this), "psm-pin")();
-        restart();
-    }
+        => prop_write!(PowerRegulator, "psm-pin")(value);
 
     final uint zc_pin() const pure
-        => _zc_pin;
+        => prop_read!(PowerRegulator, "zc-pin");
     final void zc_pin(uint value)
-    {
-        if (_zc_pin == value)
-            return;
-        _zc_pin = value;
-        mark_set!(typeof(this), "zc-pin")();
-        restart();
-    }
+        => prop_write!(PowerRegulator, "zc-pin")(value);
 
     final bool psm_invert() const pure
-        => _psm_invert;
+        => prop_read!(PowerRegulator, "psm-invert");
     final void psm_invert(bool value)
-    {
-        if (_psm_invert == value)
-            return;
-        _psm_invert = value;
-        mark_set!(typeof(this), "psm-invert")();
-        restart();
-    }
+        => prop_write!(PowerRegulator, "psm-invert")(value);
 
     final ZcEdge zc_edge() const pure
-        => _zc_edge;
+        => prop_read!(PowerRegulator, "zc-edge");
     final void zc_edge(ZcEdge value)
-    {
-        if (_zc_edge == value)
-            return;
-        _zc_edge = value;
-        mark_set!(typeof(this), "zc-edge")();
-        restart();
-    }
+        => prop_write!(PowerRegulator, "zc-edge")(value);
 
     final Pull zc_pull() const pure
-        => _zc_pull;
+        => prop_read!(PowerRegulator, "zc-pull");
     final void zc_pull(Pull value)
-    {
-        if (_zc_pull == value)
-            return;
-        _zc_pull = value;
-        mark_set!(typeof(this), "zc-pull")();
-        restart();
-    }
+        => prop_write!(PowerRegulator, "zc-pull")(value);
 
     final FireMode mode() const pure
         => _mode;
@@ -199,7 +169,7 @@ nothrow @nogc:
 
     final override bool validate() const pure
     {
-        if (_device.empty || _psm_pin == uint.max || _zc_pin == uint.max || _psm_pin == _zc_pin)
+        if (_device.empty || psm_pin == uint.max || zc_pin == uint.max || psm_pin == zc_pin)
             return false;
         if ((_droop_start != 0 || _droop_full != 0) && _droop_full <= _droop_start)
             return false;
@@ -218,11 +188,11 @@ nothrow @nogc:
                 return CompletionStatus.error;
 
             FireConfig config;
-            config.psm_gpio = _psm_pin;
-            config.zc_gpio = _zc_pin;
-            config.zc_trigger = cast(GpioInterruptTrigger)_zc_edge;
-            config.zc_pull = _zc_pull;
-            config.psm_invert = _psm_invert;
+            config.psm_gpio = psm_pin;
+            config.zc_gpio = zc_pin;
+            config.zc_trigger = cast(GpioInterruptTrigger)zc_edge;
+            config.zc_pull = zc_pull;
+            config.psm_invert = psm_invert;
             if (!fire_open(*_engine, config))
             {
                 free(_engine);
@@ -300,15 +270,10 @@ private:
     enum telemetry_period = dur!"seconds"(1);
 
     FireEngine* _engine;    // ISRs touch this with the flash cache off; keep it out of PSRAM
-    uint _psm_pin = uint.max;
-    uint _zc_pin = uint.max;
     float _level = 0;
     float _droop_start = 0;
     float _droop_full = 0;
     FireMode _mode;
-    ZcEdge _zc_edge;
-    Pull _zc_pull;
-    bool _psm_invert;
     bool _enable = true;
     bool _subscribed;
     bool _scheduled;

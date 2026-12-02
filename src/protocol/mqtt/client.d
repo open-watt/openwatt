@@ -28,18 +28,18 @@ nothrow @nogc:
 
 final class MQTTClient : ActiveObject
 {
-    alias Properties = AliasSeq!(Prop!("host", host),
-                                 Prop!("port", port),
-                                 Prop!("protocol-version", protocol_version),
-                                 Prop!("client-id", client_id),
-                                 Prop!("clean-start", clean_start),
-                                 Prop!("keep-alive", keep_alive),
-                                 Prop!("username", username),
-                                 Prop!("password", password),
-                                 Prop!("will-topic", will_topic),
-                                 Prop!("will-payload", will_payload),
-                                 Prop!("will-qos", will_qos),
-                                 Prop!("will-retain", will_retain));
+    alias Properties = AliasSeq!(Prop!("host",             host),
+                                 Elem!("port",             ushort, Default!1883, OnChange!restart),
+                                 Elem!("protocol-version", ProtocolLevel, Default!(ProtocolLevel._3_1_1), OnChange!restart),
+                                 Prop!("client-id",        client_id),
+                                 Elem!("clean-start",      bool, Default!true),
+                                 Elem!("keep-alive",       ushort, Default!60, OnChange!restart),
+                                 Prop!("username",         username),
+                                 Prop!("password",         password),
+                                 Prop!("will-topic",       will_topic),
+                                 Prop!("will-payload",     will_payload),
+                                 Prop!("will-qos",         will_qos),
+                                 Elem!("will-retain",      bool, OnChange!restart));
 nothrow @nogc:
 
     ~this() {}
@@ -65,26 +65,14 @@ nothrow @nogc:
     }
 
     ushort port() const pure
-        => _port;
+        => prop_read!(MQTTClient, "port");
     void port(ushort value)
-    {
-        if (_port == value)
-            return;
-        _port = value;
-        mark_set!(typeof(this), "port")();
-        restart();
-    }
+        => prop_write!(MQTTClient, "port")(value);
 
     ProtocolLevel protocol_version() const pure
-        => _protocol_level;
+        => prop_read!(MQTTClient, "protocol-version");
     void protocol_version(ProtocolLevel value)
-    {
-        if (value == _protocol_level)
-            return;
-        _protocol_level = value;
-        mark_set!(typeof(this), "protocol-version")();
-        restart();
-    }
+        => prop_write!(MQTTClient, "protocol-version")(value);
 
     ref const(String) client_id() const pure
         => _client_id;
@@ -98,25 +86,14 @@ nothrow @nogc:
     }
 
     bool clean_start() const pure
-        => _clean_start;
+        => prop_read!(MQTTClient, "clean-start");
     void clean_start(bool value)
-    {
-        if (value == _clean_start)
-            return;
-        _clean_start = value;
-        mark_set!(typeof(this), "clean-start")();
-    }
+        => prop_write!(MQTTClient, "clean-start")(value);
 
     ushort keep_alive() const pure
-        => _keep_alive;
+        => prop_read!(MQTTClient, "keep-alive");
     void keep_alive(ushort value)
-    {
-        if (value == _keep_alive)
-            return;
-        _keep_alive = value;
-        mark_set!(typeof(this), "keep-alive")();
-        restart();
-    }
+        => prop_write!(MQTTClient, "keep-alive")(value);
 
     ref const(String) username() const pure
         => _username;
@@ -177,15 +154,9 @@ nothrow @nogc:
     }
 
     bool will_retain() const pure
-        => _will_retain;
+        => prop_read!(MQTTClient, "will-retain");
     void will_retain(bool value)
-    {
-        if (value == _will_retain)
-            return;
-        _will_retain = value;
-        mark_set!(typeof(this), "will-retain")();
-        restart();
-    }
+        => prop_write!(MQTTClient, "will-retain")(value);
 
     alias subscribe = ActiveObject.subscribe;
     alias unsubscribe = ActiveObject.unsubscribe;
@@ -244,14 +215,15 @@ nothrow @nogc:
         pkt.payload = payload;
         pkt.retain = retain;
 
-        send_packet(publish_size(pkt, _protocol_level), (ref ubyte[] s) => encode_publish(s, pkt, _protocol_level), true);
+        immutable level = protocol_version;
+        send_packet(publish_size(pkt, level), (ref ubyte[] s) => encode_publish(s, pkt, level), true);
     }
 
 
 protected:
 
     override bool validate() const pure
-        => (_host.length > 0 || _remote != InetAddress()) && _port != 0;
+        => (_host.length > 0 || _remote != InetAddress()) && port != 0;
 
     override CompletionStatus startup()
     {
@@ -312,13 +284,13 @@ protected:
         }
 
         MonoTime now = getTime();
-        if (_keep_alive != 0)
+        if (ushort interval = keep_alive)
         {
             // PINGREQ at 90% of keep-alive, give up after 150%.
-            Duration limit = (_keep_alive * 9 / 10).seconds;
+            Duration limit = (interval * 9 / 10).seconds;
             if (now - _last_send >= limit)
                 send_pingreq();
-            Duration silent_limit = (_keep_alive * 3 / 2).seconds;
+            Duration silent_limit = (interval * 3 / 2).seconds;
             if (now - _last_contact >= silent_limit)
             {
                 log.warning("keep-alive timed out");
@@ -348,18 +320,13 @@ private:
 
     String _host;
     InetAddress _remote;            // populated when host is a literal address
-    ushort _port = 1883;
-    ProtocolLevel _protocol_level = ProtocolLevel._3_1_1;
     String _client_id;
-    bool _clean_start = true;
-    ushort _keep_alive = 60;
     String _username;
     Array!ubyte _password;
 
     String _will_topic;
     Array!ubyte _will_payload;
     ubyte _will_qos;
-    bool _will_retain;
 
     ObjectRef!Stream _stream;
 
@@ -378,7 +345,7 @@ private:
         const(char)[] sname = Collection!TCPStream().generate_name(tconcat(name[], "_tcp"));
         Stream s = Collection!TCPStream().create(sname, ObjectFlags.dynamic,
             NamedArgument("remote", Variant(_host)),
-            NamedArgument("port", Variant(_port)));
+            NamedArgument("port", Variant(port)));
         if (!s)
         {
             log.error("failed to create outbound TCP stream");
@@ -481,7 +448,7 @@ private:
         if (_state != ClientState.awaiting_connack)
             return false;
         ConnAckPacket pkt;
-        if (!decode_connack(body, flags, _protocol_level, pkt))
+        if (!decode_connack(body, flags, protocol_version, pkt))
             return false;
 
         if (pkt.reason_code != 0)
@@ -490,14 +457,14 @@ private:
             return false;
         }
         _state = ClientState.active;
-        log.notice("connected to ", _host[], ":", _port, " as '", _client_id[], "'");
+        log.notice("connected to ", _host[], ":", port, " as '", _client_id[], "'");
         return true;
     }
 
     bool handle_publish(const(ubyte)[] body, ubyte flags)
     {
         PublishPacket pkt;
-        if (!decode_publish(body, flags, _protocol_level, pkt))
+        if (!decode_publish(body, flags, protocol_version, pkt))
             return false;
         if (!validate_topic_name(pkt.topic))
             return false;
@@ -532,7 +499,7 @@ private:
     bool handle_ack(const(ubyte)[] body, ubyte flags, PacketType t)
     {
         AckPacket pkt;
-        if (!decode_ack(body, flags, t, _protocol_level, pkt))
+        if (!decode_ack(body, flags, t, protocol_version, pkt))
             return false;
         // TODO step 10: drive Session.pending_outbound transitions.
         if (t == PacketType.PubRel)
@@ -548,7 +515,7 @@ private:
     bool handle_suback(const(ubyte)[] body, ubyte flags)
     {
         SubAckPacket pkt;
-        if (!decode_suback(body, flags, _protocol_level, pkt))
+        if (!decode_suback(body, flags, protocol_version, pkt))
             return false;
         foreach (code; pkt.reason_codes)
         {
@@ -561,13 +528,13 @@ private:
     bool handle_unsuback(const(ubyte)[] body, ubyte flags)
     {
         UnsubAckPacket pkt;
-        return decode_unsuback(body, flags, _protocol_level, pkt);
+        return decode_unsuback(body, flags, protocol_version, pkt);
     }
 
     bool handle_disconnect(const(ubyte)[] body, ubyte flags)
     {
         DisconnectPacket pkt;
-        decode_disconnect(body, flags, _protocol_level, pkt);
+        decode_disconnect(body, flags, protocol_version, pkt);
         log.notice("remote DISCONNECT (reason=", pkt.reason_code, ")");
         return false;
     }
@@ -576,16 +543,16 @@ private:
     bool send_connect()
     {
         ConnectPacket pkt;
-        pkt.protocol_level = _protocol_level;
-        pkt.clean_start = _clean_start;
-        pkt.keep_alive = _keep_alive;
+        pkt.protocol_level = protocol_version;
+        pkt.clean_start = clean_start;
+        pkt.keep_alive = keep_alive;
         pkt.client_id = _client_id[];
 
         if (_will_topic.length > 0)
         {
             pkt.has_will = true;
             pkt.will_qos = _will_qos;
-            pkt.will_retain = _will_retain;
+            pkt.will_retain = will_retain;
             pkt.will_topic = _will_topic[];
             pkt.will_payload = _will_payload[];
         }
@@ -618,7 +585,8 @@ private:
         pkt.packet_id = next_packet_id();
         pkt.subscriptions = payload_buf[0 .. plen];
 
-        return send_packet(subscribe_size(pkt, _protocol_level), (ref ubyte[] s) => encode_subscribe(s, pkt, _protocol_level));
+        immutable level = protocol_version;
+        return send_packet(subscribe_size(pkt, level), (ref ubyte[] s) => encode_subscribe(s, pkt, level));
     }
 
     bool send_unsubscribe(const(char)[] filter)
@@ -633,7 +601,8 @@ private:
         pkt.packet_id = next_packet_id();
         pkt.topic_filters = payload_buf[0 .. plen];
 
-        return send_packet(unsubscribe_size(pkt, _protocol_level), (ref ubyte[] s) => encode_unsubscribe(s, pkt, _protocol_level));
+        immutable level = protocol_version;
+        return send_packet(unsubscribe_size(pkt, level), (ref ubyte[] s) => encode_unsubscribe(s, pkt, level));
     }
 
     bool send_pingreq()
@@ -643,7 +612,8 @@ private:
     {
         DisconnectPacket pkt;
         pkt.reason_code = ReasonCode.Success;
-        return send_packet(disconnect_size(pkt, _protocol_level), (ref ubyte[] s) => encode_disconnect(s, pkt, _protocol_level));
+        immutable level = protocol_version;
+        return send_packet(disconnect_size(pkt, level), (ref ubyte[] s) => encode_disconnect(s, pkt, level));
     }
 
     // a publish the queue cannot take is lost; anything else restarts the connection
@@ -669,7 +639,10 @@ private:
         => _tx.take(req, status);
 
     bool send_ack(PacketType t, ref AckPacket pkt)
-        => send_packet(ack_size(pkt, _protocol_level), (ref ubyte[] s) => encode_ack(s, t, pkt, _protocol_level));
+    {
+        immutable level = protocol_version;
+        return send_packet(ack_size(pkt, level), (ref ubyte[] s) => encode_ack(s, t, pkt, level));
+    }
 
     ushort _next_packet_id = 1;
     ushort next_packet_id()

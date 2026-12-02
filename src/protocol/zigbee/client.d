@@ -1097,12 +1097,12 @@ private:
 
 final class ZigbeeEndpoint : ActiveObject
 {
-    alias Properties = AliasSeq!(Prop!("node", node),
-                                 Prop!("endpoint-id", endpoint),
-                                 Prop!("profile", profile),
-                                 Prop!("profile-id", profile_id),
-                                 Prop!("device", device),
-                                 Prop!("in-clusters", in_clusters),
+    alias Properties = AliasSeq!(Prop!("node",         node),
+                                 Prop!("endpoint-id",  endpoint),
+                                 Prop!("profile",      profile),
+                                 Prop!("profile-id",   profile_id),
+                                 Elem!("device",       ushort),
+                                 Prop!("in-clusters",  in_clusters),
                                  Prop!("out-clusters", out_clusters));
 nothrow @nogc:
 
@@ -1195,12 +1195,9 @@ nothrow @nogc:
         => _profile;
 
     final ushort device() inout pure
-        => _device;
+        => prop_read!(ZigbeeEndpoint, "device");
     final void device(ushort value)
-    {
-        _device = value;
-        mark_set!(typeof(this), "device")();
-    }
+        => prop_write!(ZigbeeEndpoint, "device")(value);
 
     final const(ushort)[] in_clusters() inout pure
         => _in_clusters[];
@@ -1298,7 +1295,7 @@ private:
     ZigbeeNode _node;
     ubyte _endpoint;
 
-    ushort _profile, _device;
+    ushort _profile;
     Array!ushort _in_clusters, _out_clusters;
 
     ZigbeeMessageHandler _message_handler;

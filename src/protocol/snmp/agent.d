@@ -28,10 +28,10 @@ alias TrapHandler = void delegate(ref const SNMPMessage msg, ref const InetAddre
 
 final class SNMPAgent : ActiveObject
 {
-    alias Properties = AliasSeq!(Prop!("port", port),
-                                 Prop!("trap-port", trap_port),
+    alias Properties = AliasSeq!(Elem!("port",         ushort, Default!(WellKnownPort.SNMP), OnChange!restart),
+                                 Elem!("trap-port",    ushort, Default!162, OnChange!restart),
                                  Prop!("bind-address", bind_address),
-                                 Prop!("community", community));
+                                 Prop!("community",    community));
 nothrow @nogc:
 
     ~this() {}
@@ -47,26 +47,14 @@ nothrow @nogc:
     }
 
     ushort port() const pure
-        => _port;
+        => prop_read!(SNMPAgent, "port");
     void port(ushort value)
-    {
-        if (_port == value)
-            return;
-        _port = value;
-        mark_set!(typeof(this), "port")();
-        restart();
-    }
+        => prop_write!(SNMPAgent, "port")(value);
 
     ushort trap_port() const pure
-        => _trap_port;
+        => prop_read!(SNMPAgent, "trap-port");
     void trap_port(ushort value)
-    {
-        if (_trap_port == value)
-            return;
-        _trap_port = value;
-        mark_set!(typeof(this), "trap-port")();
-        restart();
-    }
+        => prop_write!(SNMPAgent, "trap-port")(value);
 
     IPAddr bind_address() const pure
         => _bind_address;
@@ -99,7 +87,7 @@ nothrow @nogc:
 protected:
     override CompletionStatus startup()
     {
-        if (_port != 0)
+        if (port != 0)
         {
             Result r = create_socket(AddressFamily.ipv4, SocketType.datagram, Protocol.udp, _request_socket);
             if (!r)
@@ -108,7 +96,7 @@ protected:
             if (r)
                 _request_socket.set_socket_option(SocketOption.reuse_address, true);
             if (r)
-                r = _request_socket.bind(InetAddress(_bind_address, _port));
+                r = _request_socket.bind(InetAddress(_bind_address, port));
             if (!r)
             {
                 _request_socket.close();
@@ -117,7 +105,7 @@ protected:
             }
         }
 
-        if (_trap_port != 0)
+        if (trap_port != 0)
         {
             Result r = create_socket(AddressFamily.ipv4, SocketType.datagram, Protocol.udp, _trap_socket);
             if (!r)
@@ -133,7 +121,7 @@ protected:
             if (r)
                 _trap_socket.set_socket_option(SocketOption.reuse_address, true);
             if (r)
-                r = _trap_socket.bind(InetAddress(_bind_address, _trap_port));
+                r = _trap_socket.bind(InetAddress(_bind_address, trap_port));
             if (!r)
             {
                 _trap_socket.close();
@@ -191,8 +179,6 @@ protected:
     }
 
 private:
-    ushort _port = WellKnownPort.SNMP;
-    ushort _trap_port = 162;
     IPAddr _bind_address = IPAddr.any;
     String _community;
 

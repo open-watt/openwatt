@@ -25,10 +25,10 @@ enum PCF85063Error : ubyte
 
 final class PCF85063 : ActiveObject
 {
-    alias Properties = AliasSeq!(Prop!("interface", iface),
-                                 Prop!("address", address),
+    alias Properties = AliasSeq!(Prop!("interface",     iface),
+                                 Elem!("address",       ushort, Default!0x51, OnChange!restart),
                                  Prop!("last-observed", last_observed),
-                                 Prop!("last-error", last_error, "status", "d"));
+                                 Prop!("last-error",    last_error, "status", "d"));
 nothrow @nogc:
 
     ~this() {}
@@ -56,16 +56,10 @@ nothrow @nogc:
     }
 
     ushort address() const pure
-        => _address;
+        => prop_read!(PCF85063, "address");
 
     void address(ushort value)
-    {
-        if (_address == value)
-            return;
-        _address = value;
-        mark_set!(typeof(this), "address")();
-        restart();
-    }
+        => prop_write!(PCF85063, "address")(value);
 
     SysTime last_observed() const pure
         => _time;
@@ -106,7 +100,7 @@ protected:
 
     override bool validate() const
     {
-        return _iface !is null && _address <= 0x7F;
+        return _iface !is null && address <= 0x7F;
     }
 
     override CompletionStatus startup()
@@ -145,7 +139,7 @@ protected:
             }
             if (_last_error == PCF85063Error.none)
                 set_last_error(PCF85063Error.transport);
-            log.error("failed to read RTC at address ", _address);
+            log.error("failed to read RTC at address ", address);
             reset_operation();
             return CompletionStatus.error;
         }
@@ -201,7 +195,6 @@ private:
     }
 
     ObjectRef!I2CInterface _iface;
-    ushort _address = 0x51;
     ushort _sequence;
     int _message_handle;
     Operation _operation;
@@ -273,7 +266,7 @@ private:
         StackPacket request;
         ref frame = request.init!I2CFrame(data);
         frame.sequence_number = ++_sequence;
-        frame.address = _address;
+        frame.address = address;
         frame.read_length = read_length;
         frame.type = I2CFrameType.request;
         frame.flags = I2CFrameFlags.none;
@@ -322,7 +315,7 @@ private:
             return;
 
         ref frame = packet.hdr!I2CFrame;
-        if (frame.type != I2CFrameType.response || frame.sequence_number != _sequence || frame.address != _address || packet.data.length != 7)
+        if (frame.type != I2CFrameType.response || frame.sequence_number != _sequence || frame.address != address || packet.data.length != 7)
             return;
 
         DateTime value;

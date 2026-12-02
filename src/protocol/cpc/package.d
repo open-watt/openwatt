@@ -113,13 +113,13 @@ enum CPCEndpointId : ubyte
 
 final class CPCInterface : BaseInterface
 {
-    alias Properties = AliasSeq!(Prop!("stream", stream),
-                                 Prop!("retransmits", retransmits),
-                                 Prop!("ack-timeout", ack_timeout),
-                                 Prop!("trace-frames", trace_frames),
-                                 Prop!("protocol-version", protocol_version, "status"),
+    alias Properties = AliasSeq!(Prop!("stream",            stream),
+                                 Prop!("retransmits",       retransmits),
+                                 Prop!("ack-timeout",       ack_timeout),
+                                 Elem!("trace-frames",      bool),
+                                 Prop!("protocol-version",  protocol_version,  "status"),
                                  Prop!("secondary-version", secondary_version, "status"),
-                                 Prop!("app-version", app_version, "status"));
+                                 Prop!("app-version",       app_version,       "status"));
 nothrow @nogc:
 
     enum type_name = "cpc";
@@ -198,12 +198,9 @@ nothrow @nogc:
     // runtime wire trace: hexdump every emitted/received frame at trace level. off by default; toggled live
     // on the running instance so an incident can be captured without a rebuild.
     final bool trace_frames() const pure
-        => _trace_frames;
+        => prop_read!(CPCInterface, "trace-frames");
     final void trace_frames(bool value)
-    {
-        _trace_frames = value;
-        mark_set!(typeof(this), "trace-frames")();
-    }
+        => prop_write!(CPCInterface, "trace-frames")(value);
 
 
 protected:
@@ -456,7 +453,7 @@ protected:
 
         version (DebugCPCMessageFlow)
             log.tracef("<-- ep {0} ctrl [{1,02x}] {2} bytes", endpoint, control, payload.length);
-        if (_trace_frames)
+        if (trace_frames)
             log.debugf("<-- ep {0} ctrl [{1,02x}] {2}B: {3}", endpoint, control, payload.length, cast(void[])payload);
 
         ubyte ftype = control >> 6;
@@ -588,7 +585,6 @@ private:
     ubyte _max_retransmits;
     ubyte _handshake_attempts;          // consecutive handshake give-ups; persists across backoff, cleared on sign of life
     bool _unresponsive;                 // secondary went silent long enough to warrant a power cycle (status only)
-    bool _trace_frames;
 
     Channel _ep0;                       // the SYSTEM channel is the trunk's own (no endpoint object)
     Array!CPCEndpoint _endpoints;
@@ -831,7 +827,7 @@ private:
     {
         version (DebugCPCMessageFlow)
             log.tracef("--> ep {0} ctrl [{1,02x}] {2} bytes", endpoint, control, payload.length);
-        if (_trace_frames)
+        if (trace_frames)
             log.debugf("--> ep {0} ctrl [{1,02x}] {2}B: {3}", endpoint, control, payload.length, cast(void[])payload);
 
         Page* page = frame_page(cpc_header_size + (payload.length ? payload.length + 2 : 0));
