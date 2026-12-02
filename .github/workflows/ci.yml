@@ -206,8 +206,11 @@ jobs:
             size_key: devebox-h7xx-m
           - platform: bk7231n
             toolchain: arm-none-eabi
+            sdk_ref: 244bdfe86a1dd4324038814f3ebb8ebb24117dfb
+            uf_ref: 0eff617610cc97e0d134bb8136cebb518a2a403b
+            uf_sha256: de97f124582080a59e2640cf59831fe18562af3779c40325dbd23bd85be5173e
             # The vendor SDK needs the same C library headers as the firmware.
-            make_args: BK_SDK_ROOT=.beken-sdk CC='arm-none-eabi-gcc --specs=picolibc.specs'
+            make_args: BK_SDK_ROOT=.beken-sdk BK_TUYA_UF_LIB=.beken-sdk/libtuya_iot.a CC='arm-none-eabi-gcc --specs=picolibc.specs'
       fail-fast: false
     steps:
       - name: Check out repository
@@ -235,15 +238,31 @@ jobs:
         with:
           gcc: ${{ matrix.toolchain }}-gcc
 
-      - name: Check out BK7231N SDK
+      - name: Cache BK7231N SDK
         if: matrix.platform == 'bk7231n'
-        uses: actions/checkout@v5
+        id: beken-sdk
+        uses: actions/cache@v5
         with:
-          repository: openshwprojects/OpenBK7231N
-          ref: 244bdfe86a1dd4324038814f3ebb8ebb24117dfb
-          path: .beken-sdk/sdk/OpenBK7231N
-          sparse-checkout: platforms/bk7231n/bk7231n_os/beken378
-          persist-credentials: false
+          path: .beken-sdk
+          key: beken-sdk-v2-${{ runner.os }}-${{ runner.arch }}-${{ matrix.sdk_ref }}-uf-${{ matrix.uf_sha256 }}
+
+      - name: Prepare BK7231N SDK
+        if: matrix.platform == 'bk7231n' && steps.beken-sdk.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          SDK_REF: ${{ matrix.sdk_ref }}
+          UF_REF: ${{ matrix.uf_ref }}
+          UF_SHA256: ${{ matrix.uf_sha256 }}
+        run: |
+          sdk=.beken-sdk/sdk/OpenBK7231N
+          git init -q "$sdk"
+          git -C "$sdk" remote add origin https://github.com/openshwprojects/OpenBK7231N.git
+          git -C "$sdk" sparse-checkout set platforms/bk7231n/bk7231n_os/beken378
+          git -C "$sdk" fetch --depth=1 --filter=blob:none origin "$SDK_REF"
+          git -C "$sdk" checkout --detach FETCH_HEAD
+          curl -fsSL --retry 3 -o .beken-sdk/libtuya_iot.a \
+            "https://raw.githubusercontent.com/tuya/tuya-iotos-embeded-sdk-wifi-ble-bk7231n/$UF_REF/sdk/lib/libtuya_iot.a"
+          printf '%s  .beken-sdk/libtuya_iot.a\n' "$UF_SHA256" | sha256sum --check
 
       - name: Build and measure image
         id: measure

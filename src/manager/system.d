@@ -311,8 +311,10 @@ void reboot(Session session, Nullable!uint bootloader, Nullable!bool crash, Null
     system_reboot();
 }
 
-version (UseSpiffs)   version = HasFilesystem;
-version (UseLittleFS) version = HasFilesystem;
+version (UseSpiffs)   version = HasFormatFilesystem;
+version (UseLittleFS) version = HasFormatFilesystem;
+version (HasFormatFilesystem) version = HasFilesystem;
+version (UseTuyaUF) version = HasFilesystem;
 
 version (HasFilesystem)
 {
@@ -329,24 +331,34 @@ version (HasFilesystem)
         private alias Fs = LittleFsBackend;
         private alias FsFormatState = LittleFsFormatState;
     }
-    else
+    else version (UseSpiffs)
     {
         import urt.fs.spiffs;
         private alias Fs = SpiffsBackend;
         private alias FsFormatState = SpiffsFormatState;
     }
+    else
+    {
+        import urt.fs.tuya_uf : TuyaUfBackend;
+        private alias Fs = TuyaUfBackend;
+    }
 
     void fs_info(Session session)
     {
-        ulong total, used;
-        if (!Fs.info(total, used))
+        version (HasFormatFilesystem)
         {
-            session.write_line(Fs.name, ": not mounted (last error ", Fs.last_error(), ")");
-            return;
+            ulong total, used;
+            if (!Fs.info(total, used))
+            {
+                session.write_line(Fs.name, ": not mounted (last error ", Fs.last_error(), ")");
+                return;
+            }
+            session.write_line(Fs.name, ": ", used, " / ", total, " bytes used, ", total - used, " free");
+            version (UseLittleFS)
+                session.write_line("open handles: ", Fs.open_handles());
         }
-        session.write_line(Fs.name, ": ", used, " / ", total, " bytes used, ", total - used, " free");
-        version (UseLittleFS)
-            session.write_line("open handles: ", Fs.open_handles());
+        else
+            session.write_line(Fs.available() ? "Tuya UF: mounted" : "Tuya UF: not mounted");
     }
 
     void fs_write(Session session, const(char)[] name, const(char)[] text)
@@ -355,7 +367,12 @@ version (HasFilesystem)
         if (r)
             session.write_line("wrote ", text.length, " bytes to '", name, "'");
         else
-            session.write_line("write failed: ", r.system_code, " (backend error ", Fs.last_error(), ")");
+        {
+            version (HasFormatFilesystem)
+                session.write_line("write failed: ", r.system_code, " (backend error ", Fs.last_error(), ")");
+            else
+                session.write_line("write failed: ", r.system_code);
+        }
     }
 
     CommandState fs_read(Session session, const(char)[] name)
@@ -363,7 +380,10 @@ version (HasFilesystem)
         File file;
         if (!file.open(name, FileOpenMode.ReadExisting))
         {
-            session.write_line("read failed / not found: '", name, "' (backend error ", Fs.last_error(), ")");
+            version (HasFormatFilesystem)
+                session.write_line("read failed / not found: '", name, "' (backend error ", Fs.last_error(), ")");
+            else
+                session.write_line("read failed / not found: '", name, "'");
             return null;
         }
         return alloc!FileRead(session, file);
@@ -400,6 +420,8 @@ version (HasFilesystem)
         Result r = delete_file(name);
         session.write_line(r ? "deleted" : "delete failed");
     }
+
+    version (HasFormatFilesystem):
 
     // The format runs on its own task, because on a multi-megabyte partition it
     // blocks for long enough to starve the watchdog.
@@ -607,7 +629,12 @@ private:
         _file.file.close();
         session.write_line();
         if (!_file.failure)
-            session.write_line("read failed: ", _file.failure.system_code, " (backend error ", Fs.last_error(), ")");
+        {
+            version (HasFormatFilesystem)
+                session.write_line("read failed: ", _file.failure.system_code, " (backend error ", Fs.last_error(), ")");
+            else
+                session.write_line("read failed: ", _file.failure.system_code);
+        }
     }
 }
 

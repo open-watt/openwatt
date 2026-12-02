@@ -149,8 +149,12 @@ as the reference expands.
 
 ### `/system`
 
-Node-wide state and lifecycle. The sub-scopes `/system/config`, `/system/fs` and
-`/system/alloc` are not covered here yet.
+Node-wide state and lifecycle.
+
+On BK7231N, pass `BK_TUYA_UF_LIB=/path/to/libtuya_iot.a` to build with Tuya UF.
+`/system/fs` provides `info`, `ls`, `read`, `write` and `rm` on a recognized
+factory UF volume. Config saves and boot checkpoints keep two numbered,
+CRC-checked revisions. UF builds omit `/system/fs/format`.
 
 `/system/hostname` prints the node's hostname; `/system/set-hostname <name>` sets it, and
 also stamps the log HOSTNAME field.

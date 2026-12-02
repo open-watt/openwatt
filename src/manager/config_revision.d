@@ -12,25 +12,41 @@ import urt.result;
 import urt.string;
 import urt.string.format : tconcat;
 
+import manager.features : has;
+
 nothrow @nogc:
 
 
-enum retained_config_revisions = 5;
+enum retained_config_revisions = use_checksum_commit ? 2 : 5;
+enum use_checksum_commit = has!"fs" && !file_supports_rename;
 alias RevisionValidator = bool function(const(char)[]) nothrow @nogc;
 
 char[] load_config_revision(const(char)[] base, RevisionValidator validate = null, bool rollback = false, int* loaded = null)
 {
     auto revisions = list_revisions(base);
-    foreach (revision; revisions[])
+    foreach (i, revision; revisions[])
     {
         const(char)[] path = tconcat(base, '.', revision);
         char[] data = cast(char[])load_file(path);
         if (data is null)
-            continue;
+        {
+            static if (use_checksum_commit)
+            {
+                FileAttributes attributes;
+                if (!get_file_attributes(path, attributes) || attributes.size >= revision_footer_size)
+                    continue;
+            }
+            else
+                continue;
+        }
         if (!valid_revision(data) || (validate && !validate(data)) || rollback)
         {
             free(data);
-            if (!rename_file(path, tconcat(path, ".bad")))
+            static if (use_checksum_commit)
+                Result retired = delete_file(path);
+            else
+                Result retired = rename_file(path, tconcat(path, ".bad"));
+            if (!retired)
             {
                 log_error("config", "cannot retire revision '", path, "'");
                 return null;
@@ -39,6 +55,8 @@ char[] load_config_revision(const(char)[] base, RevisionValidator validate = nul
             rollback = false;
             continue;
         }
+        static if (use_checksum_commit)
+            prune_revisions(base, revisions[i .. $], retained_config_revisions);
         log_info("config", "loaded revision '", path, "'");
         if (loaded)
             *loaded = revision;
@@ -49,24 +67,37 @@ char[] load_config_revision(const(char)[] base, RevisionValidator validate = nul
 
 Result save_config_revision(const(char)[] base, const(char)[] data, out int revision)
 {
-    auto occupied = list_revisions(base, true);
+    static if (use_checksum_commit)
+    {
+        bool scanned;
+        auto occupied = list_revisions(base, false, &scanned);
+        if (!scanned)
+            return InternalResult.failed;
+    }
+    else
+        auto occupied = list_revisions(base, true);
     if (!occupied.empty && occupied[0] == int.max)
         return InternalResult.failed;
     revision = occupied.empty ? 1 : occupied[0] + 1;
     const(char)[] path = tconcat(base, '.', revision);
-    const(char)[] pending = tconcat(path, ".tmp");
+    // Without rename, the CRC footer commits the numbered file directly.
+    static if (use_checksum_commit)
+        alias pending = path;
+    else
+        const(char)[] pending = tconcat(path, ".tmp");
     File file;
     Result result = file.open(pending, FileOpenMode.WriteTruncate);
     if (!result)
         return result;
-    scope(exit) delete_file(pending);
+    bool committed;
+    scope(exit) if (!use_checksum_commit || !committed) delete_file(pending);
     {
         scope(exit) file.close();
         size_t written;
         result = file.write(cast(const(void)[])data, written);
         if (!result || written != data.length)
             return result ? InternalResult.failed : result;
-        char[18] footer;
+        char[revision_footer_size] footer;
         revision_footer(data, footer);
         result = file.write(footer[], written);
         if (!result || written != footer.length)
@@ -75,35 +106,41 @@ Result save_config_revision(const(char)[] base, const(char)[] data, out int revi
         if (!result)
             return result;
     }
-    version (Windows)
+    static if (!use_checksum_commit)
     {
-        import urt.internal.sys.windows : MoveFileExW, MOVEFILE_WRITE_THROUGH;
-        if (!MoveFileExW(pending.twstringz, path.twstringz, MOVEFILE_WRITE_THROUGH))
-            return getlasterror_result();
+        version (Windows)
+        {
+            import urt.internal.sys.windows : MoveFileExW, MOVEFILE_WRITE_THROUGH;
+            if (!MoveFileExW(pending.twstringz, path.twstringz, MOVEFILE_WRITE_THROUGH))
+                return getlasterror_result();
+        }
+        else
+        {
+            result = rename_file(pending, path);
+            if (!result)
+                return result;
+        }
+        version (Posix)
+        {
+            File directory;
+            result = directory.open(parent_path(base), FileOpenMode.ReadExisting);
+            if (!result)
+                return result;
+            scope(exit) directory.close();
+            result = directory.flush();
+            if (!result)
+                return result;
+        }
+    }
+    static if (use_checksum_commit)
+    {
+        committed = true;
+        prune_revisions(base, occupied[], retained_config_revisions - 1);
     }
     else
     {
-        result = rename_file(pending, path);
-        if (!result)
-            return result;
-    }
-    version (Posix)
-    {
-        File directory;
-        result = directory.open(parent_path(base), FileOpenMode.ReadExisting);
-        if (!result)
-            return result;
-        scope(exit) directory.close();
-        result = directory.flush();
-        if (!result)
-            return result;
-    }
-    auto revisions = list_revisions(base);
-    foreach (old; revisions[retained_config_revisions < revisions.length ? retained_config_revisions : revisions.length .. $])
-    {
-        const(char)[] old_path = tconcat(base, '.', old);
-        if (!delete_file(old_path))
-            log_warning("config", "could not prune revision '", old_path, "'");
+        auto revisions = list_revisions(base);
+        prune_revisions(base, revisions[], retained_config_revisions);
     }
     return Result.success;
 }
@@ -136,6 +173,18 @@ bool has_config_revisions(const(char)[] base)
 
 private:
 
+enum revision_footer_size = 18;
+
+void prune_revisions(const(char)[] base, const(int)[] revisions, size_t keep)
+{
+    foreach (old; revisions[keep < revisions.length ? keep : revisions.length .. $])
+    {
+        const(char)[] path = tconcat(base, '.', old);
+        if (!delete_file(path))
+            log_warning("config", "could not prune revision '", path, "'");
+    }
+}
+
 const(char)[] parent_path(const(char)[] path)
 {
     foreach_reverse (i, c; path)
@@ -144,7 +193,7 @@ const(char)[] parent_path(const(char)[] path)
     return ".";
 }
 
-Array!int list_revisions(const(char)[] base, bool include_incomplete = false)
+Array!int list_revisions(const(char)[] base, bool include_incomplete = false, bool* scanned = null)
 {
     const(char)[] filename = base;
     foreach_reverse (i, c; base)
@@ -155,7 +204,11 @@ Array!int list_revisions(const(char)[] base, bool include_incomplete = false)
         }
     Array!int revisions;
     Directory directory;
-    if (!directory.open(parent_path(base)))
+    static if (use_checksum_commit)
+        Result opened = directory.open_for_create(parent_path(base));
+    else
+        Result opened = directory.open(parent_path(base));
+    if (!opened)
         return revisions.move;
     scope(exit) directory.close();
     DirEntry entry;
@@ -171,6 +224,9 @@ Array!int list_revisions(const(char)[] base, bool include_incomplete = false)
             revisions ~= number;
     }
     qsort!((a, b) => a > b)(revisions[]);
+    static if (use_checksum_commit)
+        if (scanned)
+            *scanned = true;
     return revisions.move;
 }
 
@@ -183,7 +239,7 @@ bool revision_number(const(char)[] text, out int number) pure
     return success && text.empty;
 }
 
-void revision_footer(const(char)[] data, ref char[18] footer) pure
+void revision_footer(const(char)[] data, ref char[revision_footer_size] footer) pure
 {
     import urt.string.ascii : hex_digits;
     footer[0 .. 9] = "\n# crc32=";
@@ -195,7 +251,7 @@ void revision_footer(const(char)[] data, ref char[18] footer) pure
 
 bool valid_revision(const(char)[] data) pure
 {
-    char[18] footer;
+    char[revision_footer_size] footer;
     if (data.length < footer.length)
         return false;
     revision_footer(data[0 .. $ - footer.length], footer);
@@ -209,7 +265,7 @@ unittest
     assert(revision_number("2147483647", number) && number == int.max);
     foreach (invalid; [ "", "0", "01", "1.tmp", "1.bad", "-1", "+1", "1.0", "1e2", "2147483648", "9999999999" ])
         assert(!revision_number(invalid, number));
-    char[18] footer;
+    char[revision_footer_size] footer;
     revision_footer("hello", footer);
     MutableString!0 data;
     data.append("hello", footer[]);

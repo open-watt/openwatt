@@ -274,6 +274,10 @@ SRCS += $(S)/func/net_param_intf/net_param.c
 SRCS += $(S)/app/app_bk.c
 SRCS += $(S)/app/config/param_config.c
 
+ifneq ($(BK_TUYA_UF_LIB),)
+SHIM_SRCS += $(URT_BK)/tuya_uf.c
+endif
+
 OBJS := $(patsubst $(S)/%.c,$(BUILDDIR)/%.o,$(SRCS))
 OBJS += $(patsubst $(URT_BK)/%.c,$(BUILDDIR)/urt/%.o,$(SHIM_SRCS))
 
