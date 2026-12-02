@@ -90,16 +90,17 @@ surface, so that is the module:
 
 | module | owns |
 | --- | --- |
-| `shell` | the terminal session: stream binding, line editor, history, completion, help text, prompts and banners; `live_view.d`, `graph.d`, `tree_view.d`, `bitmap.d` |
-| `telnet` | `protocol/telnet`, a terminal transport; requires `shell` |
+| `cli` | the terminal session: stream binding, line editor, history, completion, help text, prompts and banners; `live_view.d`, `graph.d`, `tree_view.d`, `bitmap.d` |
+| `telnet` | `protocol/telnet`, a terminal transport; requires `cli` |
 
 `session.d` does not split. Scripts already bypass the editor: `startup.conf`, automation actions, the API
 and sync run through `Console.execute` on a session with no stream (`StringSession`, `ProducerSession`).
 So `Session` keeps its shape, and its interactive members (`append_input`, ANSI handling, history, tab
-completion, prompt, the `/console/session` properties and registration) sit behind `version (shell)` where
-they are, so a build with `shell` compiles exactly what it did before. `energy`, `log`, `record` and
-`driver/linux/wifi` import the live views; those commands move inside `version (shell)`. `shell` replaces
-`HEADLESS`.
+completion, prompt, the `/console/session` properties and registration) sit behind `version (cli)` where
+they are, so a build with `cli` compiles exactly what it did before. `energy`, `log`, `record` and
+`driver/linux/wifi` import the live views; those commands move inside `version (cli)`. `HEADLESS` is
+deleted, not mapped: it gated nothing, and no board loses its front end. A node without `cli` still accepts
+a remote console from a peer and executes its lines, so a node with the front end can drive one without.
 
 **`switch` is not a module.** It cannot be one under the naming rule below, since `switch` is a D keyword
 (`version (switch)` does not parse). Today it means three things: the `FEATURES=switch` tier (core +
@@ -147,14 +148,14 @@ In the standard set everywhere; removed where the urt port lacks them.
 `core` is always in. `src/manager/` is core by default: collections, the console engine, element model,
 log, config, record, panel, secrets, the expression engine and the signal plumbing (`signal.d`'s provider
 registry, the `element:` provider, cron's `every:`/`at:`/`when:` provider, `object_signal`). Only four
-things leave it, each optional by product: `sync`, `shell` and `profile`. Add the
+things leave it, each optional by product: `sync`, `cli` and `profile`. Add the
 `router/` base above. `minimal`, a core without `router/`, stays deferred.
 
 | module | requires | optional (activates if also selected) | notes |
 | --- | --- | --- | --- |
-| `shell` | | | see above; replaces `HEADLESS` |
-| `sync` | carriers `websocket` `rdp` `xram` | `shell` (remote console) | binary peer protocol, all transports; each transport builds when its carrier is present |
-| `telnet` | `tcp` `shell` | | |
+| `cli` | | | see above |
+| `sync` | carriers `websocket` `rdp` `xram` | `cli` (the `/sync console` command) | binary peer protocol, all transports; each transport builds when its carrier is present |
+| `telnet` | `tcp` `cli` | | |
 | `pcap` | | `tcp` (server) | the zigbee encoding registers itself |
 | `bridge` `vlan` | | | |
 | `rdp` | `udp` | | |
@@ -289,14 +290,14 @@ against the registry.
 | `NoGateway` / `has_gateway` | `ip_forward`, `ipv6_ra`, `dhcp_server` (section 1) |
 | `NoECSecret` / `has_ec_secret` | `ecdsa`: EC secrets are core and adapt to it |
 | `HasAPI` `HasOTA` `HasRDP` `HasSFP` / `has_api` ... | `api` `ota` `rdp` `sfp` |
-| `Headless` / `is_headless` | `shell` (inverted; nothing reads it today) |
+| `Headless` / `is_headless` | deleted; it gated nothing |
 | `WebDAV` (derived from `!Tiny` in `fileserver.d`) | `webdav` |
 | `SmartEVSE` (`BOARD_VERSIONS`) | `board_smartevse`; `SmartEVSE_v30` stays a board fact |
 | `NoSwitch` / `has_switch`, `NoAll` / `has_all` | deleted |
 | `has_aes_gcm`, `has_tesla_vehicle` | `aes_gcm`; `tesla_vehicle` requires it and `ecdsa` |
 | `has_file_io`, `has_boot_store` | `fs`; `HasFilesystem` (an on-flash file system, gating `/system/fs`) stays a platform fact |
 | `Tiny` / `is_tiny` | stays, as the size hint only (section 5) |
-| `ExcludeHelpText`, `ExcludeAutocomplete` | kept; each module that tests them sets both under `Tiny` and when `shell` is out |
+| `ExcludeHelpText`, `ExcludeAutocomplete` | kept; each module that tests them sets both under `Tiny` and when `cli` is out |
 
 `FramingDiagnostics`, `Debug*` and the Linux backend flags (`KernelMirror`, `WifiStaKernel` and the rest)
 are not modules and keep their names.
@@ -373,7 +374,7 @@ files so a convention places them, with the goal of an empty table:
 | `mqtt_broker` (`session.d`, `topic.d`) | `protocol/mqtt/broker/` |
 | `dhcp_client` (`protocol/dhcp/`), `dhcp_server` (`lease.d`) | `protocol/dhcp/server/`, and the rest of `protocol/dhcp/` renamed or moved under a `client` name |
 | `ip_stack` (`protocol/ip/`), `inet6` (`icmp6.d`, `mld.d`, `nd.d`), `ipv6_ra` (`ra.d`) | the IP family split (step 11): `protocol/ip/inet6/` and an `ipv6_ra` file name; `ip_stack` keeps the family-neutral rest under a matching name |
-| `shell` (the console views) | `live_view.d`, `graph.d`, `tree_view.d`, `bitmap.d` stay in `manager/console/` under an `owns` row, so a `shell` build is unchanged |
+| `cli` (the console views) | `live_view.d`, `graph.d`, `tree_view.d`, `bitmap.d` stay in `manager/console/` under an `owns` row, so a `cli` build is unchanged |
 | `serial` (`usb_serial.d`) | renamed `serial_usb.d` |
 | `sfp` (`sff8472.d`) | renamed under an `sfp_` name |
 | `udp` (`endpoint.d`) | renamed under a `udp_` name |
@@ -397,7 +398,7 @@ makefile (none of these names is in use today):
 | `WITHOUT` | command line only | removed after closure |
 
 ```
-make BOARD=smartevse-v30 WITH="ocpp" WITHOUT="shell"
+make BOARD=smartevse-v30 WITH="ocpp" WITHOUT="cli"
 make PLATFORM=esp32-c6 WITH=zigbee
 make PLATFORM=linux MODULES="l2 inet udp rdp sync"
 ```
@@ -423,7 +424,7 @@ They stay for one release as shims that map onto `WITH`/`WITHOUT` and print a wa
 | old | new |
 | --- | --- |
 | `FEATURES=switch` and the other tiers | umbrellas: `MODULES=l2` and so on |
-| `HEADLESS=1` | `WITHOUT=shell` |
+| `HEADLESS=1` | deleted |
 | `MODBUS=0`, `HTTP_CLIENT=0`, `HTTP_FILESERVER=0`, `IPV6=0`, `RDP=0` | `WITHOUT=modbus` and so on |
 | `GATEWAY=0` | `WITHOUT="ip_forward ipv6_ra"` (the DHCP server stays) |
 | `SFP=1` | `WITH=sfp`, or in `BOARD_MODULES` |
@@ -477,14 +478,14 @@ plus or minus module deltas at about 0.5x. Expect +-25%.
 | product | modules (beyond `core`) | must not carry | estimate vs limit |
 | --- | --- | --- | --- |
 | **Pi gateway** (arm64 linux) | `full` + `ethernet` `wifi` `ble` `can` `sfp` | - | 5.83 MB *ledger*; no limit |
-| **SmartEVSE v3** (esp32, 4 MB, no PSRAM) | `board_smartevse` `wifi` `ip` `dhcp_client` `dhcp_server` `http_server` `websocket` `tls` `api` `ota` `rdp` `sync` `modbus` (meter) + a future `ocpp` | `inet6` `ip_forward` `shell` `http_files` `mqtt_broker` `energy` `pcap` | today 1.68 / 1.77 MB *ledger*; + modbus 40 + ocpp ~50, - inet6 ~30 - shell ~30 -> ~1.71 MB. Fits only if those cuts land first |
-| **Inverter dongle** (esp32-c3 class, 4 MB, OTA) | `wifi` `ip` `dhcp_client` `dns` `ntp` `modbus` `sunspec` `goodwe` `mqtt` `tls` `http_server` `api` `ota` `rdp` `sync` | `ip_forward` `inet6` `zigbee` `ble` `tesla_*` `can` `energy` `mqtt_broker` `webdav` `shell` | SmartEVSE anchor - board + modbus/sunspec/goodwe ~55 + mqtt ~60 -> ~1.80 MB against a 1.9 MB slot |
-| **BK7231N plug / light switch** (2 MB, 256 KB RAM) | `wifi` `ip` `dhcp_client` `mqtt` `ha_discovery` `gpio` `http_server` `ota`; plug adds `meter_hlw8012` | `modbus` `bridge` `vlan` `sync` `shell` `pcap` `sfp` `i2c` `rdp` `tls` `inet6` `api` | today `switch` (no IP) 1,078 / 1,083 KB *ledger*. + ip/dhcp ~100, mqtt ~60, http/ota ~70; - modbus ~40, sync ~140, shell ~40 -> roughly break-even, with `sync` left out |
+| **SmartEVSE v3** (esp32, 4 MB, no PSRAM) | `board_smartevse` `wifi` `ip` `dhcp_client` `dhcp_server` `http_server` `websocket` `tls` `api` `ota` `rdp` `sync` `modbus` (meter) + a future `ocpp` | `inet6` `ip_forward` `cli` `http_files` `mqtt_broker` `energy` `pcap` | today 1.68 / 1.77 MB *ledger*; + modbus 40 + ocpp ~50, - inet6 ~30 - cli ~30 -> ~1.71 MB. Fits only if those cuts land first |
+| **Inverter dongle** (esp32-c3 class, 4 MB, OTA) | `wifi` `ip` `dhcp_client` `dns` `ntp` `modbus` `sunspec` `goodwe` `mqtt` `tls` `http_server` `api` `ota` `rdp` `sync` | `ip_forward` `inet6` `zigbee` `ble` `tesla_*` `can` `energy` `mqtt_broker` `webdav` `cli` | SmartEVSE anchor - board + modbus/sunspec/goodwe ~55 + mqtt ~60 -> ~1.80 MB against a 1.9 MB slot |
+| **BK7231N plug / light switch** (2 MB, 256 KB RAM) | `wifi` `ip` `dhcp_client` `mqtt` `ha_discovery` `gpio` `http_server` `ota`; plug adds `meter_hlw8012` | `modbus` `bridge` `vlan` `sync` `cli` `pcap` `sfp` `i2c` `rdp` `tls` `inet6` `api` | today `switch` (no IP) 1,078 / 1,083 KB *ledger*. + ip/dhcp ~100, mqtt ~60, http/ota ~70; - modbus ~40, sync ~140, cli ~40 -> roughly break-even, with `sync` left out |
 | **BL808 M0 network node** (D0 is a sync member) | `wifi` `ip` `dhcp_client` `dhcp_server` `http_server` `api` `ota` `telnet` `pcap` `sync` | `energy` `zigbee` `tesla_*` `can` `modbus` | ~1.64 MB *ledger*; not flash-pressured |
 | **ESP32-C6 Zigbee + WiFi** (802.15.4 native) | `wpan` `zigbee` `wifi` `ip` `dhcp_client` `http_server` `websocket` `api` `ota` `sync` `mqtt` | `ezsp` `energy` `tesla_*` `ble` `can` `modbus` | C5 `full` 3.20 / 3.5 MB *ledger* - energy ~120 - tesla/ble/obd/can ~95 -> ~2.95 MB |
-| **ESP32-H2 RCP** (802.15.4 only) | `wpan` `spinel` (server side, not yet written) `sync`, `WITHOUT=shell` | `inet` and everything above it | H2 `switch` 1.03 / 1.90 MB *ledger*; should drop without `shell` |
+| **ESP32-H2 RCP** (802.15.4 only) | `wpan` `spinel` (server side, not yet written) `sync`, `WITHOUT=cli` | `inet` and everything above it | H2 `switch` 1.03 / 1.90 MB *ledger*; should drop without `cli` |
 
-On tight targets the levers that matter are `sync`, `shell`, `inet6` and the `switch`-carried
+On tight targets the levers that matter are `sync`, `cli`, `inet6` and the `switch`-carried
 `modbus`, not the exotic protocols. The ESP-IDF base (WiFi blob, lwIP, mbedtls) is a fixed ~1 MB on ESP
 targets that no module selection can touch.
 
@@ -553,12 +554,13 @@ direction per ref, and its ledger rows go into BINARY_SIZE.md.
 8. **RAM budgets (investigation)**: survey every budget now on `Tiny`, decide classes vs numeric budgets,
    then move them. Scope to be written once the survey is in.
    Accept: to be set by the survey; `host` and `pi` identical.
-9. **`shell`** (#1049): the interactive members of `Session`, help text, completion and the live views are
-   gated in place by `version (shell)`, and the commands built on a view register only with it. `telnet`
-   requires `shell`. `HEADLESS` is retired: bk7231n, bk7231t and SmartEVSE drop `shell` with
-   `BOARD_WITHOUT` and log to the UART through a `/log/sink`. `ExcludeHelpText` and `ExcludeAutocomplete` stay
-   live: `Tiny` sets them, so a Tiny build with `shell` keeps the terminal without help or completion.
-   Accept: non-Tiny images with `shell` are identical bar assert line numbers; `evse` and `bk` shrink.
+9. **`cli`** (#1049): the interactive front end of `Session` (prompt, line editor, history, completion,
+   help text) and the live views are gated in place by `version (cli)`, and the commands built on a view
+   register only with it. `telnet` requires `cli`. Remote execution stays core: a node without `cli` accepts
+   a peer's remote console and executes it line by line. `HEADLESS` is deleted and no board drops the
+   front end. `ExcludeHelpText` and `ExcludeAutocomplete` stay live: `Tiny` sets them, so a Tiny build keeps
+   the front end without help or completion.
+   Accept: non-Tiny images are identical bar assert line numbers; Tiny refs shrink by help and completion.
 10. **Router seams**, one PR each, each making one module boxable:
    - `vlan` and `/interface/udp` register themselves;
    - pcap attach hook (`pcap` boxable, zigbee encoding registers itself);
@@ -604,7 +606,7 @@ Decided (Manu, #920):
 - `automation` is a module: core boots without it once `ota` uses `g_app.schedule`.
 - `sync` is one module and adapts to its carriers (`websocket`, `rdp`, `xram`); with none it is an error.
 - `profile` is never named; the modules with profile bindings require it.
-- `shell` is the terminal session; script execution stays core.
+- `cli` is the interactive front end; command execution, scripts and remote execution stay core.
 - `db` (`src/db`) is a module: a GPIO plug records nothing.
 
 Approved by Manu on #920, 2026-11-25.
