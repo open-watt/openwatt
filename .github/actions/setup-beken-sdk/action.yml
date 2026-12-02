@@ -1,0 +1,49 @@
+name: Setup BK7231N SDK
+description: Restore or prepare the Beken SDK, Tuya UF archive, and image packer.
+inputs:
+  runner-image:
+    description: Runner image used by the cache
+    required: true
+  sdk-ref:
+    description: OpenBK7231N revision
+    required: true
+  uf-ref:
+    description: Tuya SDK revision containing the UF archive
+    required: true
+  uf-sha256:
+    description: SHA-256 digest of the UF archive
+    required: true
+  packer-version:
+    description: ltchiptool version
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Cache BK7231N SDK
+      id: sdk
+      uses: actions/cache@v5
+      with:
+        path: .beken-sdk
+        key: beken-sdk-v2-${{ inputs.runner-image }}-${{ runner.arch }}-${{ inputs.sdk-ref }}-uf-${{ inputs.uf-sha256 }}-ltchiptool-${{ inputs.packer-version }}-py312
+
+    - name: Prepare BK7231N SDK
+      if: steps.sdk.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        SDK_REF: ${{ inputs.sdk-ref }}
+        UF_REF: ${{ inputs.uf-ref }}
+        UF_SHA256: ${{ inputs.uf-sha256 }}
+        PACKER_VERSION: ${{ inputs.packer-version }}
+      run: |
+        sdk=.beken-sdk/sdk/OpenBK7231N
+        git init -q "$sdk"
+        git -C "$sdk" remote add origin https://github.com/openshwprojects/OpenBK7231N.git
+        git -C "$sdk" sparse-checkout set platforms/bk7231n/bk7231n_os/beken378
+        git -C "$sdk" fetch --depth=1 --filter=blob:none origin "$SDK_REF"
+        git -C "$sdk" checkout --detach FETCH_HEAD
+        curl -fsSL --retry 3 -o .beken-sdk/libtuya_iot.a \
+          "https://raw.githubusercontent.com/tuya/tuya-iotos-embeded-sdk-wifi-ble-bk7231n/$UF_REF/sdk/lib/libtuya_iot.a"
+        printf '%s  .beken-sdk/libtuya_iot.a\n' "$UF_SHA256" | sha256sum --check
+        /usr/bin/python3.12 -m venv .beken-sdk/pack-venv
+        .beken-sdk/pack-venv/bin/python -m pip install "ltchiptool==$PACKER_VERSION"

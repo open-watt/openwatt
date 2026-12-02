@@ -81,6 +81,16 @@ URT_NOBUILD_GOALS := explain-modules module-versions windows-props modlint relea
 include $(URT_DIR)/platforms.mk
 include features.mk
 
+ifneq ($(BK_TUYA_UF_LIB),)
+  ifneq ($(PLATFORM),bk7231n)
+    $(error BK_TUYA_UF_LIB requires PLATFORM=bk7231n)
+  endif
+  BK_UF_ARCHIVE := $(if $(filter fs,$(MOD_SET)),$(abspath $(BK_TUYA_UF_LIB)))
+  ifneq ($(and $(BK_UF_ARCHIVE),$(filter 1,$(USE_LITTLEFS) $(USE_SPIFFS))),)
+    $(error Tuya UF cannot be combined with LittleFS or SPIFFS on BK7231N)
+  endif
+endif
+
 ifneq ($(filter esp32%,$(PLATFORM)),)
     # LDC only compiles the OpenWatt object. ESP-IDF uses its own linker driver.
     DFLAGS := $(filter-out -gcc=%,$(DFLAGS))
@@ -328,6 +338,9 @@ ifdef BAREMETAL_DIR
       BK_BLOB_DIR := $(BK_SDK_ROOT)/sdk/OpenBK7231T/platforms/bk7231t/bk7231t_os/beken378/lib
     endif
     DFLAGS := $(DFLAGS) -L$(BK_BEKEN_LIB) -L$(BK_BLOB_DIR)/librwnx.a -L$(BK_BLOB_DIR)/libble.a
+    ifneq ($(BK_UF_ARCHIVE),)
+      DFLAGS += $(VERSION_FLAG)UseTuyaUF -L$(BK_UF_ARCHIVE) -L--wrap=strcmp -L--wrap=strncpy
+    endif
   endif
 endif
 
@@ -396,6 +409,12 @@ endif
 ifeq ($(PLATFORM),rp2350)
     EXTRA_ARTEFACTS := $(TARGETDIR)/fw.uf2
 endif
+ifeq ($(PLATFORM),bk7231n)
+    BK_PACK_PYTHON ?= python3
+    BK_IMAGE_TOOL := tools/pack_bk7231n.py
+    BK_IMAGE_STAMP := $(TARGETDIR)/.bk7231n-images
+    EXTRA_ARTEFACTS := $(TARGETDIR)/openwatt.bin $(TARGETDIR)/openwatt.rbl
+endif
 BL808_IMAGE_TOOL := $(URT_DIR)/tools/bl808_image.py
 # D0=0 leaves out the D0 expansion core: the image carries an empty payload and D0 stays halted.
 D0 ?= 1
@@ -429,7 +448,7 @@ modlint:
 explain-modules:
 	$(mod_explain)@echo builds as FEATURES=$(FEATURES) MODBUS=$(MODBUS) HTTP_CLIENT=$(HTTP_CLIENT) HTTP_FILESERVER=$(HTTP_FILESERVER) IPV6=$(IPV6) GATEWAY=$(GATEWAY) RDP=$(RDP) SFP=$(SFP) HEADLESS=$(HEADLESS)
 
-$(TARGET): $(SOURCES) $(CONF_SOURCES) $(BAREMETAL_OBJS) $(VENDOR_OBJS) $(BAREMETAL_LD) $(BAREMETAL_LD_DEPS) $(BUILD_CONFIG_DIR)/build_id $(BK_BEKEN_LIB) $(if $(RAM_IMAGE),$(RAM_IMAGE_PACKER))
+$(TARGET): $(SOURCES) $(CONF_SOURCES) $(BAREMETAL_OBJS) $(VENDOR_OBJS) $(BAREMETAL_LD) $(BAREMETAL_LD_DEPS) $(BUILD_CONFIG_DIR)/build_id $(BK_BEKEN_LIB) $(BK_UF_ARCHIVE) $(if $(RAM_IMAGE),$(RAM_IMAGE_PACKER))
 # Through the environment: native Windows make truncates a recipe line past 8K and collapses its backslashes.
 $(TARGET): export OW_SOURCES := $(SOURCES)
 $(TARGET): export OW_STAMP_FLAGS = $(call make_escape,$(BUILD_FLAGS))
@@ -470,12 +489,32 @@ ifneq ($(filter bk7231n bk7231t,$(PLATFORM)),)
 .PHONY: bk7231-sdk bk7231-clean
 
 bk7231-sdk:
-	$(MAKE) -C $(BK_PLATFORM_DIR) PLATFORM=$(PLATFORM) $(if $(BK_SDK_ROOT),BK_SDK_ROOT=$(abspath $(BK_SDK_ROOT)))
+	$(MAKE) -C $(BK_PLATFORM_DIR) PLATFORM=$(PLATFORM) BK_TUYA_UF_LIB=$(BK_UF_ARCHIVE) $(if $(BK_SDK_ROOT),BK_SDK_ROOT=$(abspath $(BK_SDK_ROOT)))
 
 bk7231-clean:
 	$(MAKE) -C $(BK_PLATFORM_DIR) clean
 
 $(BK_BEKEN_LIB): bk7231-sdk
+endif
+
+ifeq ($(PLATFORM),bk7231n)
+$(TARGETDIR)/fw.bin: $(TARGET) $(RAM_IMAGE_PACKER)
+	arm-none-eabi-objcopy -O binary -R .bss -R .tbss -R '.tbss.*' -R .ARM.attributes -R '.debug*' $< $@.tmp
+	python3 $(RAM_IMAGE_PACKER) --nm $(BAREMETAL_NM) --format $(RAM_IMAGE) $< $@.tmp
+	mv -f $@.tmp $@
+	-@$(BINSTATS) $(TARGET) --image $@ $(BINSTATS_LEDGER)
+
+# Share one recipe even on GNU Make versions without grouped targets.
+$(EXTRA_ARTEFACTS): | $(BK_IMAGE_STAMP) ;
+
+ifneq ($(words $(wildcard $(EXTRA_ARTEFACTS))),2)
+.PHONY: bk7231n-repack
+$(BK_IMAGE_STAMP): bk7231n-repack
+endif
+
+$(BK_IMAGE_STAMP): $(TARGETDIR)/fw.bin $(BK_IMAGE_TOOL)
+	$(BK_PACK_PYTHON) $(BK_IMAGE_TOOL) $(TARGETDIR)/fw.bin $(TARGETDIR)/openwatt.bin $(TARGETDIR)/openwatt.rbl
+	@echo packed > "$@"
 endif
 
 $(TARGET):
@@ -491,7 +530,7 @@ endif
 ifeq ($(PLATFORM),bl618)
 	riscv64-unknown-elf-objcopy -O binary $(TARGET) $(TARGETDIR)/fw.bin
 endif
-ifneq ($(filter bk7231n bk7231t,$(PLATFORM)),)
+ifeq ($(PLATFORM),bk7231t)
 	arm-none-eabi-objcopy -O binary -R .bss -R .tbss -R '.tbss.*' -R .ARM.attributes -R '.debug*' $(TARGET) $(TARGETDIR)/fw.bin
 	python3 $(RAM_IMAGE_PACKER) --nm $(BAREMETAL_NM) --format $(RAM_IMAGE) $(TARGET) $(TARGETDIR)/fw.bin
 endif
@@ -507,7 +546,7 @@ ifneq ($(filter esp%,$(PLATFORM)),)
 	@echo "=== D object ready: $(TARGET) ==="
 	@echo "To build flashable firmware:  make esp-idf-build PLATFORM=$(PLATFORM)$(if $(BOARD), BOARD=$(BOARD)) CONFIG=$(CONFIG)"
 	@echo "To flash:                     make esp-flash PLATFORM=$(PLATFORM)$(if $(BOARD), BOARD=$(BOARD))"
-else ifneq ($(PLATFORM),bl808)
+else ifeq ($(filter bl808 bk7231n,$(PLATFORM)),)
 	-@$(BINSTATS) $(TARGET) $(if $(BINSTATS_IMAGE),--image $(TARGETDIR)/$(BINSTATS_IMAGE)) $(BINSTATS_LEDGER)
 endif
 	@tmp=$$(mktemp "$(BUILD_STAMP).XXXXXX") && printf 'STAMPED_FLAGS := |%s|\nSTAMPED_SOURCES := %s\n' "$$OW_STAMP_FLAGS" "$$OW_STAMP_SOURCES" > "$$tmp" && $(call publish_tmp,$(BUILD_STAMP))
