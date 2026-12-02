@@ -18,6 +18,7 @@
 
 module = $(eval MODULE_KEYS += $(strip $1))$(eval MOD_REQ_$(strip $1) := $(strip $2))$(eval MOD_CARRIERS_$(strip $1) := $(strip $3))
 umbrella = $(call module,$1,$2)$(eval MOD_UMBRELLAS += $(strip $1))
+owns = $(eval MOD_OWNS_$(strip $1) := $(strip $2))
 
 $(call module, shell,         )
 $(call module, sync,          )
@@ -88,6 +89,24 @@ $(call umbrella, http,        http_server http_client)
 $(call umbrella, gateway,     ip_forward dhcp_server ipv6_ra?)
 $(call umbrella, l2,          bridge vlan)
 $(call umbrella, full,        $(addsuffix ?,$(filter-out $(MOD_UMBRELLAS),$(MODULE_KEYS))))
+
+# Files no naming convention places yet (src/-relative; a directory covers everything below it, the longest
+# match wins). A file's module is its box; failing that, a basename that is a key or starts with <key>_ (or
+# joins to one with its directories), then this table, then a directory named after a key. tools/modlint.d
+# reports any row a convention already covers; each remaining row goes with a planned move or rename.
+
+$(call owns, shell,         manager/console/live_view.d manager/console/graph.d manager/console/tree_view.d manager/console/bitmap.d)
+$(call owns, serial,        router/stream/usb_serial.d)
+$(call owns, sfp,           router/iface/sff8472.d)
+$(call owns, udp,           router/iface/endpoint.d)
+$(call owns, ip_stack,      protocol/ip/)
+$(call owns, inet6,         protocol/ip/icmp6.d protocol/ip/mld.d protocol/ip/nd.d)
+$(call owns, ipv6_ra,       protocol/ip/ra.d)
+$(call owns, dhcp_client,   protocol/dhcp/)
+$(call owns, dhcp_server,   protocol/dhcp/lease.d)
+$(call owns, http_files,    protocol/http/fileserver.d)
+$(call owns, mqtt_broker,   protocol/mqtt/session.d protocol/mqtt/topic.d)
+$(call owns, tesla_twc,     protocol/tesla/)
 
 # mod_resolve(roots, barred) closes over the mod_root sets named in roots into MOD_SET, MOD_WHY_<key> and MOD_ERRORS.
 

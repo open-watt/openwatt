@@ -1488,6 +1488,76 @@ this is what remains.
 
 ## Infrastructure
 
+- **Module seams `tools/modlint.d --report` lists** (epic #919, steps 5 to 11). No file is boxed as the
+  module that owns it yet, and these top-level imports cross into a module the importer does not
+  require (`a+b` is a file boxed or placed under both). Each is cut, or moved behind `has!`, by the step
+  that boxes the module; modlint turns both reports into errors once the boxes land.
+  `protocol/http/package.d` registers `HTTPServer`, `WebSocketServer`/`WebSocket` and
+  `HTTPClientBinding` (and the profile sections) without testing `http_server`, `websocket` or
+  `http_binding`. The 12 `owns` rows left in `modules.mk` each go with a move or rename planned in the
+  design note.
+  - bridge -> ethernet: router/iface/bridge.d
+  - bridge -> vlan: router/iface/bridge.d
+  - core -> ble: protocol/package.d
+  - core -> bridge: router/iface/package.d, router/stream/package.d
+  - core -> can: protocol/package.d
+  - core -> cpc: protocol/package.d
+  - core -> dhcp_client: protocol/package.d
+  - core -> dns: protocol/package.d
+  - core -> esphome: protocol/package.d
+  - core -> ethernet: router/iface/package.d
+  - core -> ezsp: protocol/package.d
+  - core -> goodwe: protocol/package.d
+  - core -> gpio: protocol/package.d
+  - core -> http_binding: protocol/http/package.d
+  - core -> http_client: protocol/http/package.d
+  - core -> http_files: protocol/http/package.d
+  - core -> http_server: protocol/http/package.d
+  - core -> i2c: driver/rtc/pcf85063.d, router/iface/package.d
+  - core -> ip_stack: protocol/package.d
+  - core -> modbus: protocol/package.d
+  - core -> mqtt: protocol/package.d
+  - core -> ntp: protocol/package.d
+  - core -> obd: protocol/package.d
+  - core -> ppp: protocol/package.d
+  - core -> profile: manager/binding.d, manager/device.d, manager/package.d, protocol/http/package.d
+  - core -> serial: router/stream/package.d
+  - core -> shell: manager/console/collection_commands.d, manager/console/package.d, manager/log.d, manager/record.d
+  - core -> snmp: protocol/package.d
+  - core -> spinel: protocol/package.d
+  - core -> sync: manager/panel.d
+  - core -> tcp: protocol/http/message.d, protocol/http/package.d
+  - core -> telnet: protocol/package.d
+  - core -> tesla_twc: protocol/package.d
+  - core -> tls: protocol/http/package.d
+  - core -> udp: router/iface/package.d
+  - core -> vlan: router/iface/package.d
+  - core -> websocket: protocol/http/package.d
+  - core -> wifi: router/iface/package.d
+  - core -> wpan: router/iface/package.d
+  - core -> zigbee: protocol/package.d
+  - dhcp_client -> dhcp_server: protocol/dhcp/package.d
+  - dhcp_server -> dhcp_client: protocol/dhcp/server.d
+  - dns -> http_server: protocol/dns/server.d
+  - dns -> tcp: protocol/dns/server.d
+  - dns -> tls: protocol/dns/server.d
+  - energy -> shell: apps/energy/package.d
+  - inet6 -> ethernet: protocol/dhcp/message6.d
+  - ip_stack -> ethernet: protocol/ip/package.d
+  - ip_stack -> tcp: protocol/ip/client.d, protocol/ip/package.d
+  - ip_stack -> udp: protocol/ip/package.d
+  - modbus -> sunspec: protocol/modbus/package.d
+  - mqtt_broker -> tls: protocol/mqtt/broker.d
+  - mqtt -> mqtt_broker: protocol/mqtt/binding.d, protocol/mqtt/client.d, protocol/mqtt/connection.d, protocol/mqtt/package.d
+  - pcap -> tcp: router/pcap.d
+  - sfp -> ethernet: router/iface/sfp.d
+  - sync -> ethernet: manager/sync/discovery.d, manager/sync/peering.d
+  - sync -> udp: manager/sync/discovery.d, manager/sync/peer.d
+  - udp -> rdp: manager/sync/udp_server.d
+  - udp -> sync: manager/sync/udp_server.d
+  - vlan -> ethernet: router/iface/vlan.d
+  - websocket -> sync: manager/sync/ws_server.d
+  - wifi -> ethernet: router/iface/wifi.d
 - **A Linux build without IP does not link**: `driver/linux/wifi.d` calls
   `protocol.ip.linux_mirror.mirror_refresh_interface` under `KernelMirror` alone, so
   `FEATURES=switch` (or any set without `ip_stack`) on Linux fails at link. Gate the mirror calls on

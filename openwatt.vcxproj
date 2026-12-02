@@ -1115,6 +1115,7 @@
     <DCompiler>LDC</DCompiler>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <Import Project="build\windows.props" />
   <ImportGroup Label="ExtensionSettings">
   </ImportGroup>
   <ImportGroup Label="Shared">
@@ -1241,7 +1242,7 @@
       <AdditionalOptions>-preview=bitfields -check=invariant=off %(AdditionalOptions)</AdditionalOptions>
       <Warnings>None</Warnings>
       <DRuntimeLibrary>None</DRuntimeLibrary>
-      <VersionIdentifiers>api;automation;ble;bridge;can;cpc;dhcp_client;dhcp_server;dns;energy;esphome;ethernet;ezsp;full;goodwe;gpio;http_binding;http_client;http_files;http_server;i2c;inet;inet6;ip_forward;ip_stack;ipv6_ra;modbus;mqtt;mqtt_broker;ntp;obd;ota;pcap;ppp;profile;rdp;serial;sfp;shell;snmp;spi;spinel;sunspec;sync;tcp;telnet;tesla_twc;tesla_vehicle;tls;udp;vlan;websocket;wifi;wpan;zigbee;aes_gcm;fs;ecdsa;NoExceptions;AllocTracking</VersionIdentifiers>
+      <VersionIdentifiers>NoExceptions;AllocTracking;%(VersionIdentifiers)</VersionIdentifiers>
     </DCompile>
     <Link>
       <SubSystem>Console</SubSystem>
@@ -1272,7 +1273,7 @@
       <AdditionalOptions>-preview=bitfields -check=invariant=off %(AdditionalOptions)</AdditionalOptions>
       <Warnings>None</Warnings>
       <DRuntimeLibrary>None</DRuntimeLibrary>
-      <VersionIdentifiers>api;automation;ble;bridge;can;cpc;dhcp_client;dhcp_server;dns;energy;esphome;ethernet;ezsp;full;goodwe;gpio;http_binding;http_client;http_files;http_server;i2c;inet;inet6;ip_forward;ip_stack;ipv6_ra;modbus;mqtt;mqtt_broker;ntp;obd;ota;pcap;ppp;profile;rdp;serial;sfp;shell;snmp;spi;spinel;sunspec;sync;tcp;telnet;tesla_twc;tesla_vehicle;tls;udp;vlan;websocket;wifi;wpan;zigbee;aes_gcm;fs;ecdsa;NoExceptions</VersionIdentifiers>
+      <VersionIdentifiers>NoExceptions;%(VersionIdentifiers)</VersionIdentifiers>
     </DCompile>
     <Link>
       <SubSystem>Console</SubSystem>
@@ -1306,7 +1307,7 @@
       <AdditionalOptions>-preview=bitfields -check=invariant=off -check=assert=on %(AdditionalOptions)</AdditionalOptions>
       <Warnings>None</Warnings>
       <DRuntimeLibrary>None</DRuntimeLibrary>
-      <VersionIdentifiers>api;automation;ble;bridge;can;cpc;dhcp_client;dhcp_server;dns;energy;esphome;ethernet;ezsp;full;goodwe;gpio;http_binding;http_client;http_files;http_server;i2c;inet;inet6;ip_forward;ip_stack;ipv6_ra;modbus;mqtt;mqtt_broker;ntp;obd;ota;pcap;ppp;profile;rdp;serial;sfp;shell;snmp;spi;spinel;sunspec;sync;tcp;telnet;tesla_twc;tesla_vehicle;tls;udp;vlan;websocket;wifi;wpan;zigbee;aes_gcm;fs;ecdsa;NoExceptions</VersionIdentifiers>
+      <VersionIdentifiers>NoExceptions;%(VersionIdentifiers)</VersionIdentifiers>
     </DCompile>
     <Link>
       <SubSystem>Console</SubSystem>
@@ -1338,7 +1339,7 @@
       <ImportCPaths>third_party/npcap-sdk-1.15/Include/</ImportCPaths>
       <Warnings>None</Warnings>
       <DRuntimeLibrary>None</DRuntimeLibrary>
-      <VersionIdentifiers>api;automation;ble;bridge;can;cpc;dhcp_client;dhcp_server;dns;energy;esphome;ethernet;ezsp;full;goodwe;gpio;http_binding;http_client;http_files;http_server;i2c;inet;inet6;ip_forward;ip_stack;ipv6_ra;modbus;mqtt;mqtt_broker;ntp;obd;ota;pcap;ppp;profile;rdp;serial;sfp;shell;snmp;spi;spinel;sunspec;sync;tcp;telnet;tesla_twc;tesla_vehicle;tls;udp;vlan;websocket;wifi;wpan;zigbee;aes_gcm;fs;ecdsa;NoExceptions;UseInternalIPStack;AllocTracking</VersionIdentifiers>
+      <VersionIdentifiers>NoExceptions;UseInternalIPStack;AllocTracking;%(VersionIdentifiers)</VersionIdentifiers>
     </DCompile>
     <Link>
       <SubSystem>Console</SubSystem>
@@ -1369,7 +1370,7 @@
       <AdditionalOptions>-preview=bitfields -check=invariant=off %(AdditionalOptions)</AdditionalOptions>
       <Warnings>None</Warnings>
       <DRuntimeLibrary>None</DRuntimeLibrary>
-      <VersionIdentifiers>api;automation;ble;bridge;can;cpc;dhcp_client;dhcp_server;dns;energy;esphome;ethernet;ezsp;full;goodwe;gpio;http_binding;http_client;http_files;http_server;i2c;inet;inet6;ip_forward;ip_stack;ipv6_ra;modbus;mqtt;mqtt_broker;ntp;obd;ota;pcap;ppp;profile;rdp;serial;sfp;shell;snmp;spi;spinel;sunspec;sync;tcp;telnet;tesla_twc;tesla_vehicle;tls;udp;vlan;websocket;wifi;wpan;zigbee;aes_gcm;fs;ecdsa;NoExceptions</VersionIdentifiers>
+      <VersionIdentifiers>NoExceptions;%(VersionIdentifiers)</VersionIdentifiers>
     </DCompile>
     <Link>
       <SubSystem>Console</SubSystem>
@@ -1403,7 +1404,7 @@
       <AdditionalOptions>-preview=bitfields -check=invariant=off -check=assert=on %(AdditionalOptions)</AdditionalOptions>
       <Warnings>None</Warnings>
       <DRuntimeLibrary>None</DRuntimeLibrary>
-      <VersionIdentifiers>api;automation;ble;bridge;can;cpc;dhcp_client;dhcp_server;dns;energy;esphome;ethernet;ezsp;full;goodwe;gpio;http_binding;http_client;http_files;http_server;i2c;inet;inet6;ip_forward;ip_stack;ipv6_ra;modbus;mqtt;mqtt_broker;ntp;obd;ota;pcap;ppp;profile;rdp;serial;sfp;shell;snmp;spi;spinel;sunspec;sync;tcp;telnet;tesla_twc;tesla_vehicle;tls;udp;vlan;websocket;wifi;wpan;zigbee;aes_gcm;fs;ecdsa;NoExceptions</VersionIdentifiers>
+      <VersionIdentifiers>NoExceptions;%(VersionIdentifiers)</VersionIdentifiers>
     </DCompile>
     <Link>
       <SubSystem>Console</SubSystem>
@@ -1433,7 +1434,7 @@
       <EnableDebugMixin>true</EnableDebugMixin>
       <AdditionalOptions>-conf=ldc2.conf -preview=bitfields --enable-invariants=false --fno-exceptions -frame-pointer=all --fno-moduleinfo --fno-rtti %(AdditionalOptions)</AdditionalOptions>
       <DRuntimeLibrary>None</DRuntimeLibrary>
-      <VersionIdentifiers>api;automation;ble;bridge;can;cpc;dhcp_client;dhcp_server;dns;energy;esphome;ethernet;ezsp;full;goodwe;gpio;http_binding;http_client;http_files;http_server;i2c;inet;inet6;ip_forward;ip_stack;ipv6_ra;modbus;mqtt;mqtt_broker;ntp;obd;ota;pcap;ppp;profile;rdp;serial;sfp;shell;snmp;spi;spinel;sunspec;sync;tcp;telnet;tesla_twc;tesla_vehicle;tls;udp;vlan;websocket;wifi;wpan;zigbee;aes_gcm;fs;ecdsa;NoExceptions;AllocTracking</VersionIdentifiers>
+      <VersionIdentifiers>NoExceptions;AllocTracking;%(VersionIdentifiers)</VersionIdentifiers>
     </DCompile>
     <Link>
       <SubSystem>Console</SubSystem>
@@ -1463,7 +1464,7 @@
       <Unittest>true</Unittest>
       <Main>true</Main>
       <DRuntimeLibrary>None</DRuntimeLibrary>
-      <VersionIdentifiers>api;automation;ble;bridge;can;cpc;dhcp_client;dhcp_server;dns;energy;esphome;ethernet;ezsp;full;goodwe;gpio;http_binding;http_client;http_files;http_server;i2c;inet;inet6;ip_forward;ip_stack;ipv6_ra;modbus;mqtt;mqtt_broker;ntp;obd;ota;pcap;ppp;profile;rdp;serial;sfp;shell;snmp;spi;spinel;sunspec;sync;tcp;telnet;tesla_twc;tesla_vehicle;tls;udp;vlan;websocket;wifi;wpan;zigbee;aes_gcm;fs;ecdsa;NoExceptions</VersionIdentifiers>
+      <VersionIdentifiers>NoExceptions;%(VersionIdentifiers)</VersionIdentifiers>
     </DCompile>
     <Link>
       <SubSystem>Console</SubSystem>
@@ -1497,7 +1498,7 @@
       <EnableDebugMixin>true</EnableDebugMixin>
       <AdditionalOptions>-conf=ldc2.conf -preview=bitfields --enable-invariants=false --fno-exceptions -frame-pointer=all --enable-asserts --fno-moduleinfo --fno-rtti -O3 %(AdditionalOptions)</AdditionalOptions>
       <DRuntimeLibrary>None</DRuntimeLibrary>
-      <VersionIdentifiers>api;automation;ble;bridge;can;cpc;dhcp_client;dhcp_server;dns;energy;esphome;ethernet;ezsp;full;goodwe;gpio;http_binding;http_client;http_files;http_server;i2c;inet;inet6;ip_forward;ip_stack;ipv6_ra;modbus;mqtt;mqtt_broker;ntp;obd;ota;pcap;ppp;profile;rdp;serial;sfp;shell;snmp;spi;spinel;sunspec;sync;tcp;telnet;tesla_twc;tesla_vehicle;tls;udp;vlan;websocket;wifi;wpan;zigbee;aes_gcm;fs;ecdsa;NoExceptions</VersionIdentifiers>
+      <VersionIdentifiers>NoExceptions;%(VersionIdentifiers)</VersionIdentifiers>
     </DCompile>
     <Link>
       <SubSystem>Console</SubSystem>
@@ -1527,7 +1528,7 @@
       <EnableDebugMixin>true</EnableDebugMixin>
       <AdditionalOptions>-conf=ldc2.conf -preview=bitfields --enable-invariants=false --fno-exceptions -frame-pointer=all --fno-moduleinfo --fno-rtti %(AdditionalOptions)</AdditionalOptions>
       <DRuntimeLibrary>None</DRuntimeLibrary>
-      <VersionIdentifiers>api;automation;ble;bridge;can;cpc;dhcp_client;dhcp_server;dns;energy;esphome;ethernet;ezsp;full;goodwe;gpio;http_binding;http_client;http_files;http_server;i2c;inet;inet6;ip_forward;ip_stack;ipv6_ra;modbus;mqtt;mqtt_broker;ntp;obd;ota;pcap;ppp;profile;rdp;serial;sfp;shell;snmp;spi;spinel;sunspec;sync;tcp;telnet;tesla_twc;tesla_vehicle;tls;udp;vlan;websocket;wifi;wpan;zigbee;aes_gcm;fs;ecdsa;NoExceptions;AllocTracking</VersionIdentifiers>
+      <VersionIdentifiers>NoExceptions;AllocTracking;%(VersionIdentifiers)</VersionIdentifiers>
     </DCompile>
     <Link>
       <SubSystem>Console</SubSystem>
@@ -1557,7 +1558,7 @@
       <Unittest>true</Unittest>
       <Main>true</Main>
       <DRuntimeLibrary>None</DRuntimeLibrary>
-      <VersionIdentifiers>api;automation;ble;bridge;can;cpc;dhcp_client;dhcp_server;dns;energy;esphome;ethernet;ezsp;full;goodwe;gpio;http_binding;http_client;http_files;http_server;i2c;inet;inet6;ip_forward;ip_stack;ipv6_ra;modbus;mqtt;mqtt_broker;ntp;obd;ota;pcap;ppp;profile;rdp;serial;sfp;shell;snmp;spi;spinel;sunspec;sync;tcp;telnet;tesla_twc;tesla_vehicle;tls;udp;vlan;websocket;wifi;wpan;zigbee;aes_gcm;fs;ecdsa;NoExceptions</VersionIdentifiers>
+      <VersionIdentifiers>NoExceptions;%(VersionIdentifiers)</VersionIdentifiers>
     </DCompile>
     <Link>
       <SubSystem>Console</SubSystem>
@@ -1591,7 +1592,7 @@
       <EnableDebugMixin>true</EnableDebugMixin>
       <AdditionalOptions>-conf=ldc2.conf -preview=bitfields --enable-invariants=false --fno-exceptions -frame-pointer=all --enable-asserts --fno-moduleinfo --fno-rtti -O3 %(AdditionalOptions)</AdditionalOptions>
       <DRuntimeLibrary>None</DRuntimeLibrary>
-      <VersionIdentifiers>api;automation;ble;bridge;can;cpc;dhcp_client;dhcp_server;dns;energy;esphome;ethernet;ezsp;full;goodwe;gpio;http_binding;http_client;http_files;http_server;i2c;inet;inet6;ip_forward;ip_stack;ipv6_ra;modbus;mqtt;mqtt_broker;ntp;obd;ota;pcap;ppp;profile;rdp;serial;sfp;shell;snmp;spi;spinel;sunspec;sync;tcp;telnet;tesla_twc;tesla_vehicle;tls;udp;vlan;websocket;wifi;wpan;zigbee;aes_gcm;fs;ecdsa;NoExceptions</VersionIdentifiers>
+      <VersionIdentifiers>NoExceptions;%(VersionIdentifiers)</VersionIdentifiers>
     </DCompile>
     <Link>
       <SubSystem>Console</SubSystem>

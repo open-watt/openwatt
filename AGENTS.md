@@ -38,6 +38,8 @@ make ARCH=riscv64                      # Generic RISC-V 64-bit build
 make explain-modules                   # Print the selected modules and why each is in
 make MODULES="l2 ip dhcp_client"       # Replace the default set (here: L2 fabric plus IPv4 node)
 make WITH=sfp WITHOUT="shell rdp"      # Add to and remove from the default set
+make modlint                           # Check the code against modules.mk (--report lists the seams still open)
+make windows-props                     # Regenerate build/windows.props after a modules.mk change
 make PLATFORM=bl808                    # BL808: M0 (the network node) with D0 appended; D0=0 leaves D0 out
 
 # Testing
@@ -635,6 +637,7 @@ this(I)(const I i)
 - When a version flag is needed in multiple places within a function, compute it once as an `enum` at the top (e.g. `version (X) enum hw = true; else enum hw = false;`) and branch with `static if`.
 - Declare local `version` identifiers (e.g. `version = Foo;`) at the top of a `version` block to create derived flags that simplify downstream conditionals.
 - Module selection is never a hand-written flag. Make passes each built [modules.mk](modules.mk) key as `-version=<key>` (`version (mqtt)`). Lowercase snake is always a module, PascalCase a platform or board fact. Where a selection feeds an expression, use `has!"key"` from `manager.features`: `static if (has!"inet6" && !has!"ip_forward")`.
+- A new module gets a [modules.mk](modules.mk) row. Its files sit where their path names the key (a directory named after it, nested directories joining to it as `protocol/http/server/` does to `http_server`, or a file named `<key>.d` or `<key>_*.d`; the `owns` table in `modules.mk` places only what no convention can, and shrinks as files move) and open with `version (key):` before their imports, and anything it uses from a module it does not require sits behind `has!` or a nested `version`. `make modlint` checks the keys. Visual Studio always builds every module: it takes the full set from the generated `build/windows.props`, so run `make windows-props` after changing the registry.
 
 **Property patterns:**
 - **Mutually exclusive properties**: Later-set properties overwrite state of earlier ones. Don't validate mutual exclusion; instead, have each property setter update internal state to indicate which option is active.
