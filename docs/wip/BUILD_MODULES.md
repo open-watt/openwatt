@@ -296,7 +296,7 @@ against the registry.
 | `has_aes_gcm`, `has_tesla_vehicle` | `aes_gcm`; `tesla_vehicle` requires it and `ecdsa` |
 | `has_file_io`, `has_boot_store` | `fs`; `HasFilesystem` (an on-flash file system, gating `/system/fs`) stays a platform fact |
 | `Tiny` / `is_tiny` | stays, as the size hint only (section 5) |
-| `ExcludeHelpText`, `ExcludeAutocomplete` | `shell` |
+| `ExcludeHelpText`, `ExcludeAutocomplete` | kept; each module that tests them sets both under `Tiny` and when `shell` is out |
 
 `FramingDiagnostics`, `Debug*` and the Linux backend flags (`KernelMirror`, `WifiStaKernel` and the rest)
 are not modules and keep their names.
@@ -438,6 +438,7 @@ module; that is the module set's job. A module that is selected tightens itself 
 - `-Oz` instead of `-O2`/`-O3`;
 - terse error strings and enum display names;
 - less detailed error parsing and handling;
+- no help text and no tab completion (`ExcludeHelpText`, `ExcludeAutocomplete`); the shell itself stays.
 
 Each `version (Tiny)` site today:
 
@@ -543,8 +544,9 @@ direction per ref, and its ledger rows go into BINARY_SIZE.md.
 9. **`shell`** (#1049): the interactive members of `Session`, help text, completion and the live views are
    gated in place by `version (shell)`, and the commands built on a view register only with it. `telnet`
    requires `shell`. `HEADLESS` is retired: bk7231n, bk7231t and SmartEVSE drop `shell` with
-   `BOARD_WITHOUT` and log to the UART through a `/log/sink`.
-   Accept: images with `shell` are identical bar assert line numbers; `evse` and `bk` shrink.
+   `BOARD_WITHOUT` and log to the UART through a `/log/sink`. `ExcludeHelpText` and `ExcludeAutocomplete` stay
+   live: `Tiny` sets them, so a Tiny build with `shell` keeps the terminal without help or completion.
+   Accept: non-Tiny images with `shell` are identical bar assert line numbers; `evse` and `bk` shrink.
 10. **Router seams**, one PR each, each making one module boxable:
    - `vlan` and `/interface/udp` register themselves;
    - pcap attach hook (`pcap` boxable, zigbee encoding registers itself);
