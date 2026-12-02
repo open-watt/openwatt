@@ -2335,7 +2335,7 @@ version (unittest)
                 if (st is this || st.mac != sent.dst)
                     continue;
                 StackPacket frame;
-                ref eth = frame.init!Ethernet(sent.bytes[]);
+                ref eth = frame.init!Ethernet(sent.bytes[], g_test_time);
                 eth.src = mac;
                 eth.dst = sent.dst;
                 eth.ether_type = EtherType.ow;

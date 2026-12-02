@@ -1760,6 +1760,12 @@ this is what remains.
   the tests can anchor on a synthetic base the way `protocol.tesla.vehicle_session`'s first
   unittest already does.
 
+- **The doorbell coalescing unittest needs two cores**: `manager`'s test at
+  `src/manager/package.d:2649` hands 200,000 rounds between two threads that busy-wait on
+  atomics, so pinned to one CPU each handoff costs a scheduler slice and the suite takes about
+  6 minutes instead of 2 seconds. A single-vCPU CI runner or a loaded host would show it; yield
+  in the wait loops or cut the rounds.
+
 - **Repair the runtime test harness**: `test/test_harness.py` pipes stdin into
   `--interactive`, but startup requires a terminal and the Windows console
   stream reads console events. Use a terminal or supported session transport.
