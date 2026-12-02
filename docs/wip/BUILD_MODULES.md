@@ -442,7 +442,7 @@ module that is selected tightens itself locally under `Tiny`:
 - terse error strings, log messages and enum display names;
 - less detailed error reporting;
 - no help text, tab completion or convenience output (`ExcludeHelpText`, `ExcludeAutocomplete`); the
-  shell itself stays.
+  CLI itself stays.
 
 Each `version (Tiny)` site today:
 
