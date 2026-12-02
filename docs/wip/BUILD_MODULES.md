@@ -93,13 +93,13 @@ surface, so that is the module:
 | `shell` | the terminal session: stream binding, line editor, history, completion, help text, prompts and banners; `live_view.d`, `graph.d`, `tree_view.d`, `bitmap.d` |
 | `telnet` | `protocol/telnet`, a terminal transport; requires `shell` |
 
-`session.d` splits by class. Scripts already bypass the editor: `startup.conf`, automation actions, the API
+`session.d` does not split. Scripts already bypass the editor: `startup.conf`, automation actions, the API
 and sync run through `Console.execute` on a session with no stream (`StringSession`, `ProducerSession`).
-So core keeps a base `Session` (execute, command tracking, locals, scope, output queue and paging), and
-`shell` adds `TerminalSession`, the `/console/session` objects bound to a stream, which take the editor
-(`append_input`, ANSI handling, history, tab completion, prompt). `TerminalChannel` stays in core while
-`Stream.terminal_channel()` returns it. About 1,000 of the 1,900 lines move. `energy`, `log`, `record` and `driver/linux/wifi`
-import the live views today; those commands move inside `version (shell)`. `shell` replaces `HEADLESS`.
+So `Session` keeps its shape, and its interactive members (`append_input`, ANSI handling, history, tab
+completion, prompt, the `/console/session` properties and registration) sit behind `version (shell)` where
+they are, so a build with `shell` compiles exactly what it did before. `energy`, `log`, `record` and
+`driver/linux/wifi` import the live views; those commands move inside `version (shell)`. `shell` replaces
+`HEADLESS`.
 
 **`switch` is not a module.** It cannot be one under the naming rule below, since `switch` is a D keyword
 (`version (switch)` does not parse). Today it means three things: the `FEATURES=switch` tier (core +
@@ -373,7 +373,7 @@ files so a convention places them, with the goal of an empty table:
 | `mqtt_broker` (`session.d`, `topic.d`) | `protocol/mqtt/broker/` |
 | `dhcp_client` (`protocol/dhcp/`), `dhcp_server` (`lease.d`) | `protocol/dhcp/server/`, and the rest of `protocol/dhcp/` renamed or moved under a `client` name |
 | `ip_stack` (`protocol/ip/`), `inet6` (`icmp6.d`, `mld.d`, `nd.d`), `ipv6_ra` (`ra.d`) | the IP family split (step 11): `protocol/ip/inet6/` and an `ipv6_ra` file name; `ip_stack` keeps the family-neutral rest under a matching name |
-| `shell` (the console views) | `live_view.d`, `graph.d`, `tree_view.d`, `bitmap.d` move under a `shell` directory (step 9) |
+| `shell` (the console views) | `live_view.d`, `graph.d`, `tree_view.d`, `bitmap.d` stay in `manager/console/` under an `owns` row, so a `shell` build is unchanged |
 | `serial` (`usb_serial.d`) | renamed `serial_usb.d` |
 | `sfp` (`sff8472.d`) | renamed under an `sfp_` name |
 | `udp` (`endpoint.d`) | renamed under a `udp_` name |
@@ -540,11 +540,11 @@ direction per ref, and its ledger rows go into BINARY_SIZE.md.
 8. **RAM budgets (investigation)**: survey every budget now on `Tiny`, decide classes vs numeric budgets,
    then move them. Scope to be written once the survey is in.
    Accept: to be set by the survey; `host` and `pi` identical.
-9. **`shell`** (#1049): `Session` splits into the core base and `TerminalSession`; the editor, help text,
-   completion and live views move to `manager/shell/`, and the commands built on a view register only with
-   it. `telnet` requires `shell`. `HEADLESS` is retired: bk7231n, bk7231t and SmartEVSE drop `shell` with
+9. **`shell`** (#1049): the interactive members of `Session`, help text, completion and the live views are
+   gated in place by `version (shell)`, and the commands built on a view register only with it. `telnet`
+   requires `shell`. `HEADLESS` is retired: bk7231n, bk7231t and SmartEVSE drop `shell` with
    `BOARD_WITHOUT` and log to the UART through a `/log/sink`.
-   Accept: `host` behaves the same; `evse` and `bk` shrink.
+   Accept: images with `shell` are identical bar assert line numbers; `evse` and `bk` shrink.
 10. **Router seams**, one PR each, each making one module boxable:
    - `vlan` and `/interface/udp` register themselves;
    - pcap attach hook (`pcap` boxable, zigbee encoding registers itself);
