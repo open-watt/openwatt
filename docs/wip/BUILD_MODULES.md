@@ -444,9 +444,11 @@ Each `version (Tiny)` site today:
 
 - `command.d`, `expression.d` and urt's `exception.d` already tighten locally and stay.
 - WebDAV becomes the `webdav` module; a board that cannot afford it leaves it out of its set.
+- urt's `USE_BLE` stops following `TINY` and defaults by platform (urt#453).
 - The Tesla vehicle command gate is deleted: a product that cannot afford those commands does not select
   `tesla_vehicle`.
-- `GATEWAY=0` and `RDP=0` as TINY defaults go. The DHCP server stays wherever `dhcp_server` is selected.
+- `GATEWAY=0` and `RDP=0` as TINY defaults go. Until step 6, the boards and bare platforms that had them
+  drop the gateway modules from their own sets.
 - The RAM budgets in `log.d`, `element.d`, `sync/package.d`, `sync/peer.d`, `ip/pool.d` and `mqtt/broker.d`
   are not a size concern and need their own knob. `MEM_CLASS` (from `BOARD_RAM_SIZE` and PSRAM) is the
   candidate, but whether it is a few classes or numeric budgets needs investigation (PR 8). Until then
@@ -537,9 +539,13 @@ direction per ref, and its ledger rows go into BINARY_SIZE.md.
    SmartEVSE and M0 regain their setup-AP DHCP server.
    Accept: `evse` and `bl808` grow by the DHCP server only, others identical; a client gets a lease from the
    SmartEVSE setup AP (hardware).
-7. **Tiny becomes a size hint only**: role defaults and feature cuts come off it and into board sets
-   (`webdav`, `tesla_vehicle`, `rdp`).
-   Accept: `host` and `pi` identical; tiny refs differ only by the modules their board sets now name.
+7. **Tiny becomes a size hint only** (#1057): `webdav` is an untiered module requiring `http_files`.
+   esp8266, esp32-c2 and esp32-h2 drop `webdav` and the gateway modules from their default set in
+   `features.mk`, SmartEVSE the gateway modules and BLE in its `board.mk`; urt's `USE_BLE` defaults by
+   platform (urt#453). `rdp` was already off Tiny; the Tesla gate goes with its split (#1050). The MQTT
+   broker cache stays on Tiny as a capacity, for step 8.
+   Accept, as measured: every ref identical; `make -n` differs only by `-version=webdav` where WebDAV was
+   already built.
 8. **RAM budgets (investigation)**: survey every budget now on `Tiny`, decide classes vs numeric budgets,
    then move them. Scope to be written once the survey is in.
    Accept: to be set by the survey; `host` and `pi` identical.
