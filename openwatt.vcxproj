@@ -637,6 +637,7 @@
       <ExcludedFromBuild>true</ExcludedFromBuild>
     </DCompile>
     <DCompile Include="third_party\urt\src\urt\driver\nvs.d" />
+    <DCompile Include="third_party\urt\src\urt\driver\package.d" />
     <DCompile Include="third_party\urt\src\urt\driver\posix\alloc.d">
       <ExcludedFromBuild>true</ExcludedFromBuild>
     </DCompile>
@@ -777,6 +778,7 @@
     <DCompile Include="third_party\urt\src\urt\file.d" />
     <DCompile Include="third_party\urt\src\urt\format\json.d" />
     <DCompile Include="third_party\urt\src\urt\format\xml.d" />
+    <DCompile Include="third_party\urt\src\urt\fs\flat_directory.d" />
     <DCompile Include="third_party\urt\src\urt\fs\littlefs.d" />
     <DCompile Include="third_party\urt\src\urt\fs\spiffs.d" />
     <DCompile Include="third_party\urt\src\urt\hash.d" />

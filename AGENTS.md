@@ -467,13 +467,6 @@ change carries these obligations:
 - **Keep `docs/` current.** If a change makes a statement in `docs/` wrong, fix it in the same
   PR. Stale documentation is worse than none, because it is trusted.
 
-- **Release builds update the size ledger.** Every build prints its footprint from
-  `tools/binstats.d`; a release build also prints a ready `ledger` row. Whenever a release
-  build is made for any reason, paste that row into [docs/BINARY_SIZE.md](docs/BINARY_SIZE.md)
-  under its configuration. Targets with a hard flash limit carry that limit in every row. Never
-  run a build just to update the ledger; only deployable release builds are recorded, never
-  debug or unittest.
-
 ### PR Review and Merge Preparation
 
 **Review adversarially.** The job is to find what is wrong, not to agree. Assume the change is
@@ -791,5 +784,4 @@ And remember,
 - No unicode in source files unless it's string data that's meant to contain unicode.
 - Line-breaks should be avoided for single statements, unless they REALLY improve readibility! Use good taste, no gratuitous line breaking! Long lines are fine; break when a user would prefer to read as a list, or other genuinely better readibility moments.
 - Reviews are ADVERSARIAL. Blocking findings are fixed before merge; everything else lands in [TODO.md](TODO.md). Rewrite the patch series before presenting it: no WIP churn, fixes amend the original sin, minimal patch count, urt bumps and doc updates fold into the patch they belong to. See the **PR Review and Merge Preparation** subsection.
-- Any release build you make, for any reason, gets a row in [docs/BINARY_SIZE.md](docs/BINARY_SIZE.md).
 - Outstanding and follow-up work ALWAYS lands in [TODO.md](TODO.md). Frontend-affecting changes ALWAYS get a migration action in [docs/wip/UX_TODO.md](docs/wip/UX_TODO.md). CLI changes ALWAYS update [docs/CLI.md](docs/CLI.md). See the **Documentation Obligations** subsection.
