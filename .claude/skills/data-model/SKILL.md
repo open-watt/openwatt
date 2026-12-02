@@ -491,8 +491,8 @@ Zigbee is the one exception that doesn't subclass `ProtocolBinding` — it uses 
 | `src/protocol/mqtt/binding.d` | **MQTTBinding** -- topic subscription, bidirectional |
 | `src/protocol/esphome/binding.d` | **ESPHomeBinding** -- native ESPHome API |
 | `src/protocol/goodwe/binding.d` | **GoodWeBinding** -- AA55 vendor protocol |
-| `src/protocol/tesla/binding.d` | **TeslaTWCBinding** -- direct value push from master |
-| `src/protocol/tesla/master.d` | **TeslaTWCMaster** -- heartbeat round-robin controller |
+| `src/protocol/tesla/twc/binding.d` | **TeslaTWCBinding** -- direct value push from master |
+| `src/protocol/tesla/twc/master.d` | **TeslaTWCMaster** -- heartbeat round-robin controller |
 
 ---
 

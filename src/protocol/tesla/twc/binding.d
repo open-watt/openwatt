@@ -1,4 +1,6 @@
-module protocol.tesla.binding;
+module protocol.tesla.twc.binding;
+
+version (tesla_twc):
 
 import urt.array;
 import urt.log;
@@ -23,9 +25,8 @@ import manager.sample;
 import manager.series;
 import manager.series : Scalar;
 
-import protocol.tesla;
-import protocol.tesla.master;
-import protocol.tesla.twc;
+import protocol.tesla.twc.master;
+import protocol.tesla.twc.message;
 
 //version = DebugTWCBinding;
 
@@ -435,7 +436,7 @@ unittest
 
     import manager.system : node_id;
 
-    import protocol.tesla.iface : TWCFrame;
+    import protocol.tesla.twc.iface : TWCFrame;
     import router.iface : BaseInterface, MessageCallback;
     import router.iface.packet : Packet, QueuePolicy, StackPacket, packet_free;
 

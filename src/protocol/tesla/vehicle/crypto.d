@@ -1,13 +1,10 @@
-module protocol.tesla.vehicle_crypto;
+module protocol.tesla.vehicle.crypto;
+
+version (tesla_vehicle):
 
 import urt.array;
 
-import manager.features : has;
-
-static assert(has!"tesla_vehicle", "Tesla vehicle BLE requires an AES-GCM/ECDH P-256 crypto backend");
-
 nothrow @nogc:
-
 
 // Tesla signature metadata tags. Sub-set we actually use; full set is in signatures.proto Tag enum.
 enum SigTag : ubyte
@@ -174,7 +171,6 @@ unittest
     meta ~= cast(ubyte)SigTag.end;
     assert(meta[] == expected_metadata);
 
-
     // ---- SESSION_INFO_KEY = HMAC-SHA256(K, "session info") ----
     static immutable ubyte[16] K = HexDecode!"1b2fce19967b79db696f909cff89ea9a";
     static immutable ubyte[32] expected_session_key = HexDecode!(
@@ -182,7 +178,6 @@ unittest
 
     auto session_key = hmac!SHA256Context(K[], cast(const(ubyte)[])"session info");
     assert(session_key == expected_session_key);
-
 
     // ---- Full session info HMAC tag ----
     // SESSION_INFO bytes (the `session_info` payload field bytes) from protocol.md:
@@ -201,7 +196,6 @@ unittest
     hmac_update(ctx, session_info_bytes[]);
     auto computed_tag = hmac_finalise(ctx);
     assert(computed_tag == expected_tag);
-
 
     // ---- AES-GCM-PERSONALIZED metadata + encryption ----
     // protocol.md "Turn HVAC on": VIN 5YJ30123456789ABC, domain INFOTAINMENT,

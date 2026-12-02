@@ -294,17 +294,18 @@
     <DCompile Include="src\protocol\telnet\package.d" />
     <DCompile Include="src\protocol\telnet\server.d" />
     <DCompile Include="src\protocol\telnet\stream.d" />
-    <DCompile Include="src\protocol\tesla\binding.d" />
-    <DCompile Include="src\protocol\tesla\iface.d" />
-    <DCompile Include="src\protocol\tesla\master.d" />
-    <DCompile Include="src\protocol\tesla\package.d" />
-    <DCompile Include="src\protocol\tesla\twc.d" />
-    <DCompile Include="src\protocol\tesla\vehicle_codec.d" />
-    <DCompile Include="src\protocol\tesla\vehicle_crypto.d" />
-    <DCompile Include="src\protocol\tesla\vehicle_device.d" />
-    <DCompile Include="src\protocol\tesla\vehicle_retry.d" />
-    <DCompile Include="src\protocol\tesla\vehicle_scanner.d" />
-    <DCompile Include="src\protocol\tesla\vehicle_session.d" />
+    <DCompile Include="src\protocol\tesla\twc\binding.d" />
+    <DCompile Include="src\protocol\tesla\twc\iface.d" />
+    <DCompile Include="src\protocol\tesla\twc\master.d" />
+    <DCompile Include="src\protocol\tesla\twc\message.d" />
+    <DCompile Include="src\protocol\tesla\twc\package.d" />
+    <DCompile Include="src\protocol\tesla\vehicle\codec.d" />
+    <DCompile Include="src\protocol\tesla\vehicle\crypto.d" />
+    <DCompile Include="src\protocol\tesla\vehicle\device.d" />
+    <DCompile Include="src\protocol\tesla\vehicle\package.d" />
+    <DCompile Include="src\protocol\tesla\vehicle\retry.d" />
+    <DCompile Include="src\protocol\tesla\vehicle\scanner.d" />
+    <DCompile Include="src\protocol\tesla\vehicle\session.d" />
     <DCompile Include="src\protocol\tls\certificate.d" />
     <DCompile Include="src\protocol\tls\package.d" />
     <DCompile Include="src\protocol\tls\stream.d" />
@@ -909,8 +910,8 @@
     <None Include="docs\OVERVIEW.md" />
     <None Include="Makefile" />
     <None Include="src\protocol\esphome\api.proto" />
-    <None Include="src\protocol\tesla\commands.proto" />
-    <None Include="src\protocol\tesla\messages.proto" />
+    <None Include="src\protocol\tesla\vehicle\commands.proto" />
+    <None Include="src\protocol\tesla\vehicle\messages.proto" />
     <None Include="third_party\urt\src\urt\driver\bk7231\start.S">
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">true</ExcludedFromBuild>
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Debug LDC|Win32'">true</ExcludedFromBuild>

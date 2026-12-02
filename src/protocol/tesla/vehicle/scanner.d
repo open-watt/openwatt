@@ -1,4 +1,6 @@
-module protocol.tesla.vehicle_scanner;
+module protocol.tesla.vehicle.scanner;
+
+version (tesla_vehicle):
 
 import urt.array;
 import urt.log;
@@ -10,25 +12,22 @@ import manager;
 import manager.base;
 import manager.collection;
 import manager.device;
-import manager.features : has;
 import manager.secret;
 
 import protocol.ble;
 import protocol.ble.client;
 import protocol.ble.device;
 import protocol.ble.iface;
-import protocol.tesla.vehicle_codec;
-import protocol.tesla.vehicle_session;
-import protocol.tesla.vehicle_retry;
-import protocol.tesla.vehicle_device : vehicle_for;
+import protocol.tesla.vehicle.codec;
+import protocol.tesla.vehicle.session;
+import protocol.tesla.vehicle.retry;
+import protocol.tesla.vehicle.device : vehicle_for;
 
 import router.iface;
 import router.iface.mac;
 import router.iface.packet;
 
 //version = DebugTeslaScanner;
-
-static assert(has!"tesla_vehicle", "Tesla vehicle BLE requires an AES-GCM/ECDH P-256 crypto backend");
 
 nothrow @nogc:
 
