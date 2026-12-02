@@ -1,5 +1,7 @@
 module driver.power.hardware;
 
+version (power_regulator):
+
 import urt.atomic : MemoryOrder, atomicLoad, atomicStore;
 import urt.attribute : critical, isr_safe;
 import urt.driver.counter;

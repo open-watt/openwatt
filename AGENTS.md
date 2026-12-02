@@ -53,7 +53,7 @@ make CONFIG=unittest                    # Build with unit tests enabled
 - `PLATFORM`: Auto-detected from host if unspecified. Values: `windows`, `linux`, `routeros`, embedded targets (`esp32`, `k210`, `cortex-a7`, etc.)
 - `ARCH`: Target architecture (`x86_64`, `arm64`, `riscv64`, etc.) - auto-detected or set by PLATFORM
 - `OS`: Target OS (`windows`, `linux`, `freertos`) - usually auto-detected
-- `MODULES`, `WITH`, `WITHOUT`: module selection, command line only. [modules.mk](modules.mk) is the registry: each module's requires are closed over, and `WITHOUT` of a module that a selected module requires is an error naming the chain. A transport such as `udp` or `tcp` adapts to the carriers in the set (`ethernet`, `inet`, `inet6`) and requires none. With no carrier in the set make warns; the module will do nothing once the code is boxed per module, and until then it behaves as the projected legacy tier builds it. `MODULES` replaces the default set, `WITH` adds to it, `WITHOUT` removes from it, an umbrella such as `wifi` together with its members. Until the code is boxed per module, a set builds as the smallest legacy tier that compiles it; `explain-modules` prints both.
+- `MODULES`, `WITH`, `WITHOUT`: module selection, command line only. [modules.mk](modules.mk) is the registry: each module's requires are closed over, and `WITHOUT` of a module that a selected module requires is an error naming the chain. A transport such as `udp` or `tcp` adapts to the carriers in the set (`ethernet`, `inet`, `inet6`) and requires none. With no carrier in the set make warns and the module does nothing. `MODULES` replaces the default set, `WITH` adds to it, `WITHOUT` removes from it, an umbrella such as `wifi` together with its members. Make compiles all of `src/` and passes each key in the set as `-version=<key>`; a module's files open with `version (<key>):`, so a module outside the set compiles to nothing. `explain-modules` prints the set and why each module is in.
 - Legacy selection (`FEATURES`, `HEADLESS`, `MODBUS`, `HTTP_CLIENT`, `HTTP_FILESERVER`, `IPV6`, `GATEWAY`, `RDP`, `SFP`): still the default set's source, set by platforms and `board.mk`; deprecated on the command line. `GATEWAY=0` removes `ip_forward`, `ipv6_ra` and `dhcp_server`, and TINY targets default to it. `SFP` defaults to `1` on Windows, Linux and unittest builds. See [features.mk](features.mk).
 - `PLATFORM_WITHOUT`, `BOARD_WITHOUT`: what urt provides (`aes_gcm`, `ecdsa`, `fs`) is a module in the standard set. A platform whose urt port lacks it drops it with `PLATFORM_WITHOUT`, computed in [features.mk](features.mk), and naming one is an error. A `board.mk` drops more from its default set with `BOARD_WITHOUT`, and `WITH` restores those. A platform whose default set needs more than its tier names it in `PLATFORM_WITH` (BK7231N's provisioning AP adds `inet` and `dhcp_server`), and one that leaves out what its tier carries names it in `PLATFORM_DEFAULT_WITHOUT` (BK7231 leaves out `i2c`); `WITH`, or a selected module that requires it, brings it back. A module that requires a dropped one is an error naming the chain when selected by name, and is skipped when only `full` asks for it.
 - `TINY`: `0`/`1`, set by [third_party/urt/platforms.mk](third_party/urt/platforms.mk) for <~350KB-RAM / <2MB-flash targets. Forces `-Oz` under LDC, strips verbose strings, drops heavy helpers.
@@ -281,7 +281,7 @@ Modules are the top-level organizational unit. Each module registers Collections
 - `update()`: Per-frame processing
 - `post_update()`: Called after all modules' `update()`
 
-**Module registration:** Modules are manually registered in [src/manager/plugin.d:59-94](src/manager/plugin.d#L59-L94). Each protocol/router layer is a module.
+**Module registration:** [src/manager/plugin.d](src/manager/plugin.d) imports and registers every module; a module boxed out of the build is empty and registers nothing. A module that core still imports, and so cannot be boxed yet, is registered under `static if (has!"<key>")`. Each protocol/router layer is a module.
 
 #### 5. Hierarchical Data Model: Device → Component → Element
 
@@ -757,7 +757,7 @@ The REPL method enables true interactive investigation: send a command, analyze 
 2. Implement client/server classes inheriting from appropriate base
 3. Create a module struct with `mixin DeclareStaticModule!"yourprotocol";`
 4. Register collections in `init()`
-5. Add to [src/manager/plugin.d](src/manager/plugin.d) module registration
+5. Add a row to [modules.mk](modules.mk), open every file with `version (<key>):`, and add the module to [src/manager/plugin.d](src/manager/plugin.d)
 6. If needed, create corresponding interface in `src/router/iface/`
 
 ### Adding a New Device Type

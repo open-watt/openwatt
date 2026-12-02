@@ -1,5 +1,7 @@
 module protocol.dhcp.option;
 
+version (dhcp_server):
+
 import urt.array;
 import urt.conv : get_digit, parse_uint;
 import urt.inet;

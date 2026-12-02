@@ -1,5 +1,7 @@
 module apps.energy.meter;
 
+version (energy):
+
 import urt.si;
 import urt.util : log2;
 

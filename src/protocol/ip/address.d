@@ -1,5 +1,7 @@
 module protocol.ip.address;
 
+version (ip_stack):
+
 import urt.inet;
 import urt.lifetime;
 import urt.string;

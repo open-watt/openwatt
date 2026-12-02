@@ -1,5 +1,7 @@
 module protocol.zigbee.iface;
 
+version (zigbee):
+
 import urt.array;
 import urt.endian;
 import urt.lifetime;

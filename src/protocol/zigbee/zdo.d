@@ -1,5 +1,7 @@
 module protocol.zigbee.zdo;
 
+version (zigbee):
+
 import urt.endian;
 import urt.log;
 

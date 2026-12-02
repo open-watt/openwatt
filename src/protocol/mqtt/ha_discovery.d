@@ -1,5 +1,7 @@
 module protocol.mqtt.ha_discovery;
 
+version (mqtt):
+
 import urt.array;
 import urt.conv : parse_float;
 import urt.format.json;

@@ -1,5 +1,7 @@
 module protocol.goodwe.binding;
 
+version (goodwe):
+
 import urt.array;
 import urt.lifetime;
 import urt.log;

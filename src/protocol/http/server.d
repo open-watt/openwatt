@@ -1,5 +1,7 @@
 module protocol.http.server;
 
+version (http_server):
+
 import urt.array;
 import urt.conv;
 import urt.encoding;

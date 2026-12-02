@@ -1,5 +1,7 @@
 module protocol.zigbee.client;
 
+version (zigbee):
+
 import urt.array;
 import urt.async;
 import urt.endian;

@@ -1,5 +1,7 @@
 module protocol.zigbee.zcl;
 
+version (zigbee):
+
 import urt.endian;
 import urt.variant;
 

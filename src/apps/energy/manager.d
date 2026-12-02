@@ -1,5 +1,7 @@
 module apps.energy.manager;
 
+version (energy):
+
 import urt.map;
 import urt.mem;
 import urt.si.quantity;

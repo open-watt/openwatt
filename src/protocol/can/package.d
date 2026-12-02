@@ -1,5 +1,7 @@
 module protocol.can;
 
+version (can):
+
 import urt.conv;
 import urt.driver.can : num_can;
 import urt.endian;

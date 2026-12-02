@@ -1,5 +1,6 @@
 module protocol.dhcp.message6;
 
+version (dhcp_client):
 version (inet6):
 
 import urt.endian;

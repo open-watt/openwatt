@@ -1,5 +1,7 @@
 module protocol.ip.firewall;
 
+version (ip_stack):
+
 import urt.array;
 
 import router.iface.packet;

@@ -1,5 +1,7 @@
 module protocol.modbus.message;
 
+version (modbus):
+
 import urt.endian;
 
 

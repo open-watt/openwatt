@@ -1,5 +1,7 @@
 module protocol.modbus;
 
+version (modbus):
+
 import urt.conv;
 import urt.endian;
 import urt.map;
@@ -22,7 +24,8 @@ import protocol.modbus.iface;
 import protocol.modbus.node;
 import protocol.modbus.message;
 import protocol.modbus.binding;
-import protocol.modbus.sunspec;
+version (sunspec)
+    import protocol.modbus.sunspec;
 
 import router.iface;
 
@@ -68,13 +71,17 @@ nothrow @nogc:
         modbus_mb_section_kind = register_profile_section("mb", &this);
 
         g_app.register_enum!ModbusProtocol();
-        g_app.register_enum!SunSpecInverterState();
-        g_app.register_bitfield!SunSpecInverterEvent();
 
         g_app.console.register_collection!ModbusInterface();
         g_app.console.register_collection!ModbusNode();
         g_app.console.register_collection!ModbusBinding();
-        g_app.console.register_collection!SunspecBinding();
+
+        version (sunspec)
+        {
+            g_app.register_enum!SunSpecInverterState();
+            g_app.register_bitfield!SunSpecInverterEvent();
+            g_app.console.register_collection!SunspecBinding();
+        }
 
         // TODO: should we relocate this command?
         g_app.console.register_command!(remote_server_add, "add")("/interface/modbus/remote-server", &this);

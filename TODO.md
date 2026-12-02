@@ -1498,6 +1498,46 @@ this is what remains.
   their UIs may hide available controls or offer controls without agency. Emit an access change on the
   control plane, and make the mirror re-evaluate its peer binding.
 
+## Modular build (#919)
+
+Step 5 boxed the clean modules and compiles all of `src/`; these are what it left.
+
+- **Shared files carry an OR box modlint cannot read**: `protocol/http/{package,message}.d` and
+  `protocol/dhcp/{package,message}.d` open with `version (a) version = X; version (b) version = X;
+  version (X):`, since both halves of their module use them. Give each codec its own key
+  (`http_codec`, `dhcp_codec`) required by both halves, or teach modlint the OR form.
+- **`tcp` requires `ip_stack`**: `TCPConnection`, `TCPListener` and `IPUDPState` live in
+  `protocol/ip/package.d`, so TCP cannot build without the stack. Drop the require when the IP
+  family split (step 11) moves them into `tcp` and `udp` files.
+- **ACME is a nested box in `protocol/tls/certificate.d`**: it builds only with both `http_server` and
+  `http_client`, and `cert-type=acme` fails validation without them. Split ACME out of the certificate
+  (step 11) so it has its own file and key.
+- **The MQTT broker is compiled with `mqtt`**: `MQTTBinding` takes an `MQTTBroker` as a source, so
+  `broker.d`, `connection.d`, `session.d`, `ha_discovery.d` and `ha_jinja.d` stay in the `mqtt` box;
+  only the broker's registration is under `mqtt_broker`. Gate the binding's broker source, then box
+  those files as `mqtt_broker`. `has_message_cache` is still `!is_tiny`.
+- **Registered under their key but not boxed** (core imports them): `sync` (discovery and peering
+  also use `udp`), `pcap`, `serial`, `bridge`, `wpan`, `ethernet`, `fs` (`/stream/file`).
+  `vlan` and `udp` still register from `router.iface` init. Steps 10 and 11 cut these.
+- **`telnet` and tesla are excluded by make** (`features.mk`) when not selected, because they are not
+  boxed: telnet goes with the shell split (step 9), tesla with its `twc/` and `vehicle/` split. Until the split, a
+  `tesla_vehicle` build without `tesla_twc` still carries TWC, as master does. Drop the exclusions
+  when they land. `tools/protobuf` (used by esphome and tesla_vehicle) has no key and builds
+  everywhere; give it one with the tesla split.
+- **DNS listeners**: the v6, mDNS and LLMNR listeners in `protocol/dns/server.d` have no `inet6`
+  gate. DoT and DoH adapt to `tls` and `http_server`.
+- **Registry rows still loose**: `http_files` should require `fs`; `ppp` requires `inet` but IPCP is
+  a TODO; `goodwe` opens a UDP socket and polls it every frame; `telnet` should require `shell`; `tcp` should carry `ethernet`,
+  `wifi_sta` and `wifi_ap`; `spi` and `aes_gcm` own no D code.
+- **SNMP is boxed but not registered**: `protocol.snmp`'s registration in `plugin.d` stays commented
+  out as on master; registering it is its own change, since it adds about 34 KB to every full build.
+- **Core still assumes the router fabric**: `manager/value.d` carries router types in `Variant`,
+  `manager/console/argument.d` converts them, and `manager/sync/peer.d` forwards packets through
+  `router.iface`. A build without the fabric needs those moved out.
+- **Fabric and control halves share a module**: modbus (`iface`, `message` vs `binding`, `sunspec`),
+  zigbee (`iface`, `aps`, `coordinator` vs `zcl`, `zdo`) and ble (link layer vs GATT and Tesla) each
+  box as one key, so a radio coprocessor cannot take the fabric half alone.
+
 ## Infrastructure
 
 - **Driver bring-up left in platform boot** (epic #919, step 13). `sys_init` keeps chip-core
@@ -1520,8 +1560,8 @@ this is what remains.
   `.rodata.str1.1`, and IDF's GNU ld keeps or drops that section whole, so an unused driver's
   strings stay in the image (the ESP32 BLE driver's are 320 B on smart-v30). lld keeps only the
   pieces it reaches. Get llc to emit unique string sections, or link the D object with lld.
-- **Prove the base-tier drivers strip once they are boxed** (#1054). `serial`, `spi`, `wpan` and
-  `ethernet` are in the switch tier, so WITHOUT= does not change what compiles. Build
+- **Prove the base-tier drivers strip once they are boxed** (steps 10 and 11). `serial`, `spi`, `wpan`
+  and `ethernet` are not boxed yet, so WITHOUT= does not change what compiles. Build
   bk7231n, smart-v30 and bl808 without each and check with nm that its urt driver is gone. The
   console's raw `uart_hw_*`/`uart0_hw_puts` path may stay.
 - **IDF's PSA init links mbedtls whatever the modules.** The mbedtls component registers
@@ -1529,88 +1569,44 @@ this is what remains.
   drivers. smart-v30 without `ecdsa` still carries mbedtls ECP, MPI, GCM and RSA (about 31 KB
   with PSA), none of it from urt. Trim it with the `CONFIG_MBEDTLS_*` choices the wifi
   supplicant can do without.
-- **Module seams `tools/modlint.d --report` lists** (epic #919, steps 5 to 11). No file is boxed as the
-  module that owns it yet, and these top-level imports cross into a module the importer does not
-  require (`a+b` is a file boxed or placed under both). Each is cut, or moved behind `has!`, by the step
-  that boxes the module; modlint turns both reports into errors once the boxes land.
-  `protocol/http/package.d` registers `HTTPServer`, `WebSocketServer`/`WebSocket` and
-  `HTTPClientBinding` (and the profile sections) without testing `http_server`, `websocket` or
-  `http_binding`. The 12 `owns` rows left in `modules.mk` each go with a move or rename planned in the
-  design note.
+- **ESP32-C3 release does not link on master** (90b2db3d, ESP-IDF v6.1): `urt.driver.esp32.ble` and
+  `driver.baremetal.ble` reference 29 NimBLE symbols (`ble_gap_*`, `ble_gattc_*`, `ble_att_mtu`) the
+  C3 IDF build does not provide. Enable the BT host in the C3 sdkconfig, or drop `ble` there.
+- **binstats links with the target's `CC`**: rdmd builds `tools/binstats.d` from the recipe, which
+  inherits a command-line `CC`. With a cold rdmd cache, a bk7231n build (`CC=arm-none-eabi-gcc`)
+  links the host tool with the ARM compiler, the step fails as ignored, and no size summary prints.
+- **Module seams `tools/modlint.d --report` lists** (epic #919, steps 6 to 11). These top-level imports
+  cross into a module the importer does not require (`a+b` is a file boxed or placed under both). Each
+  is cut, or moved behind `has!`, by the step that boxes the module; modlint turns the report into
+  errors once the boxes land. The 12 `owns` rows left in `modules.mk` each go with a move or rename
+  planned in the design note. The register and carrier rules the design note gives step 5 are not in
+  modlint yet: check `register_modules()` against the registry, and a carrier used outside its gate.
   - bridge -> ethernet: router/iface/bridge.d
   - bridge -> vlan: router/iface/bridge.d
-  - core -> ble: protocol/package.d
   - core -> bridge: router/iface/package.d, router/stream/package.d
-  - core -> can: protocol/package.d
-  - core -> cpc: protocol/package.d
-  - core -> dhcp_client: protocol/package.d
-  - core -> dns: protocol/package.d
-  - core -> esphome: protocol/package.d
   - core -> ethernet: router/iface/package.d
-  - core -> ezsp: protocol/package.d
-  - core -> goodwe: protocol/package.d
-  - core -> gpio: protocol/package.d
-  - core -> http_binding: protocol/http/package.d
-  - core -> http_client: protocol/http/package.d
-  - core -> http_files: protocol/http/package.d
-  - core -> http_server: protocol/http/package.d
-  - core -> ip_stack: protocol/package.d
-  - core -> modbus: protocol/package.d
-  - core -> mqtt: protocol/package.d
-  - core -> ntp: protocol/package.d
-  - core -> obd: protocol/package.d
-  - core -> ppp: protocol/package.d
-  - core -> profile: manager/binding.d, manager/device.d, manager/package.d, protocol/http/package.d
+  - core -> profile: manager/binding.d, manager/device.d, manager/package.d
   - core -> serial: router/stream/package.d
   - core -> shell: manager/console/collection_commands.d, manager/console/package.d, manager/log.d, manager/record.d
-  - core -> snmp: protocol/package.d
-  - core -> spinel: protocol/package.d
   - core -> sync: manager/panel.d
-  - core -> tcp: protocol/http/message.d, protocol/http/package.d
-  - core -> telnet: protocol/package.d
-  - core -> tesla_twc: protocol/package.d
-  - core -> tls: protocol/http/package.d
   - core -> udp: router/iface/package.d
   - core -> vlan: router/iface/package.d
-  - core -> websocket: protocol/http/package.d
   - core -> wifi_radio: router/iface/package.d
   - core -> wpan: router/iface/package.d
-  - core -> zigbee: protocol/package.d
-  - dhcp_client -> dhcp_server: protocol/dhcp/package.d
-  - dhcp_server -> dhcp_client: protocol/dhcp/server.d
-  - dns -> http_server: protocol/dns/server.d
-  - dns -> tcp: protocol/dns/server.d
-  - dns -> tls: protocol/dns/server.d
+  - dhcp_client -> ethernet: protocol/dhcp/client.d
+  - dhcp_client+inet6 -> ethernet: protocol/dhcp/message6.d
+  - dhcp_server -> dhcp_client: protocol/dhcp/option.d, protocol/dhcp/server.d
+  - dhcp_server -> ethernet: protocol/dhcp/server.d
   - energy -> shell: apps/energy/package.d
-  - inet6 -> ethernet: protocol/dhcp/message6.d
   - ip_stack -> ethernet: protocol/ip/package.d
-  - ip_stack -> tcp: protocol/ip/client.d, protocol/ip/package.d
   - ip_stack -> udp: protocol/ip/package.d
-  - modbus -> sunspec: protocol/modbus/package.d
-  - mqtt_broker -> tls: protocol/mqtt/broker.d
-  - mqtt -> mqtt_broker: protocol/mqtt/binding.d, protocol/mqtt/client.d, protocol/mqtt/connection.d, protocol/mqtt/package.d
-  - pcap -> tcp: router/pcap.d
   - sfp -> ethernet: router/iface/sfp.d
   - sync -> ethernet: manager/sync/discovery.d, manager/sync/peering.d
   - sync -> udp: manager/sync/discovery.d, manager/sync/peer.d
-  - udp -> rdp: manager/sync/udp_server.d
-  - udp -> sync: manager/sync/udp_server.d
+  - udp+rdp -> sync: manager/sync/udp_server.d
   - vlan -> ethernet: router/iface/vlan.d
   - websocket -> sync: manager/sync/ws_server.d
   - wifi_radio -> ethernet: router/iface/wifi.d
-- **BL808 M0's role split is untested on hardware** (epic #919): open registers a `wpa_funcs` table whose
-  STA and AP entries are inert stubs until `wifi_sta_init` / `wifi_ap_init` fill them at boot. Confirm on a
-  board that STA joins and the AP admits a WPA2 client, and that a build without one role never sees the
-  firmware call its stub with a live VIF.
-- **BK7231 AP deadline goes through the ops table**: `wifi_hw_service_deadline` fetches the AP deadline
-  with an indirect call (`_ap_ops.deadline`). A radio-owned deadline slot the AP arms would drop
-  `ap_deadline` and the call, about 100 B on BK7231N.
-- **A Linux build without `can` does not link**: `MODULES=l2` (or `MODULES=wifi_radio`) fails with an
-  undefined `CANInterface.adapter() const`; something outside the `can` module still names it.
-- **A Linux build without IP does not link**: `driver/linux/wifi_sta.d` and `driver/linux/wifi_ap.d` call
-  `protocol.ip.linux_mirror.mirror_refresh_interface` under `KernelMirror` alone, so
-  `FEATURES=switch` (or any set without `ip_stack`) on Linux fails at link. Gate the mirror calls on
-  `ip_stack` as `driver/linux/bridge.d` does.
 - **The source list rides in the environment**: `$(TARGET)` exports `OW_SOURCES` and its
   Make-escaped twin `OW_STAMP_SOURCES` (about 20 KB each on a host build) because native Windows
   make truncates recipe lines past 8K. Every prerequisite's recipe and sub-make inherits both, and

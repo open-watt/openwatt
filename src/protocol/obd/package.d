@@ -1,5 +1,7 @@
 module protocol.obd;
 
+version (obd):
+
 import urt.array;
 import urt.conv;
 import urt.log;

@@ -1,5 +1,7 @@
 module protocol.zigbee;
 
+version (zigbee):
+
 import urt.array;
 import urt.conv : parse_uint_with_base;
 import urt.endian;

@@ -1,5 +1,7 @@
 module protocol.can.binding;
 
+version (can):
+
 import urt.array;
 import urt.log;
 import urt.meta : AliasSeq;

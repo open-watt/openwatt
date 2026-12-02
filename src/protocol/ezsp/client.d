@@ -1,5 +1,7 @@
 module protocol.ezsp.client;
 
+version (ezsp):
+
 import urt.array;
 import urt.endian;
 import urt.fibre;

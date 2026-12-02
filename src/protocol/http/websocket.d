@@ -1,5 +1,7 @@
 module protocol.http.websocket;
 
+version (websocket):
+
 import urt.array;
 import urt.digest.sha;
 import urt.encoding;

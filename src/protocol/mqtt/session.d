@@ -1,5 +1,7 @@
 module protocol.mqtt.session;
 
+version (mqtt):
+
 import urt.array;
 import urt.lifetime;
 import urt.mem;

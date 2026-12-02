@@ -1467,7 +1467,7 @@ which the address is neither offered nor matched to any client.
 #### `/protocol/dhcp/option`
 
 A named option value the server appends to its replies, referenced from the
-server's `options` list. The value is parsed according to `type`; `auto`
+server's `options` list. Built with `dhcp_server`. The value is parsed according to `type`; `auto`
 infers the type for well-known codes and falls back to raw hex bytes.
 
 | Property | Values | Default | Description |

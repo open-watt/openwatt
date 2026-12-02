@@ -1,5 +1,7 @@
 module protocol.spinel;
 
+version (spinel):
+
 import urt.array;
 import urt.endian;
 import urt.meta : AliasSeq;

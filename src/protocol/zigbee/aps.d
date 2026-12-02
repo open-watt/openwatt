@@ -1,5 +1,7 @@
 module protocol.zigbee.aps;
 
+version (zigbee):
+
 import urt.endian;
 
 import router.iface.packet;

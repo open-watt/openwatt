@@ -1,5 +1,6 @@
 module protocol.ip.arp;
 
+version (ip_stack):
 version (UseInternalIPStack):
 
 import urt.inet;

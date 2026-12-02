@@ -1,5 +1,7 @@
 module apps.energy.link;
 
+version (energy):
+
 import urt.lifetime;
 import urt.meta : AliasSeq;
 import urt.string;

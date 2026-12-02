@@ -1,5 +1,7 @@
 module protocol.ble.iface;
 
+version (ble):
+
 import urt.array;
 import urt.endian;
 import urt.lifetime;

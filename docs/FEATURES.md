@@ -10,7 +10,7 @@ from the [README](../README.md); outstanding work is in [TODO.md](../TODO.md).
 | Feature | Status | Notes |
 | --- | --- | --- |
 | Runtime console configuration | Working | Everything is created and configured through console commands; `startup.conf` is a script, not a config file. Local, telnet, and over the sync channel. |
-| Modular architecture | Working | Modules register collections and commands at build time; a module that is not compiled in contributes nothing, so features gate themselves. Builds select modules (`MODULES`, `WITH`, `WITHOUT`, `make explain-modules`) from a registry with inferred requires; until each module is boxed, a selection compiles as the smallest of the tiers `switch`, `switch-ip`, `switch-http`, `switch-https`, `full`. |
+| Modular architecture | Working | Modules register collections and commands at build time; a module that is not compiled in contributes nothing, so features gate themselves. Builds select modules (`MODULES`, `WITH`, `WITHOUT`, `make explain-modules`) from a registry with inferred requires. Every source is compiled and each module's `version (key):` box decides what it contributes; modules core still imports are registered only when selected. |
 | Custom runtime (uRT) | Working | `@nogc nothrow` throughout; no Phobos, no druntime, no exceptions. One tree builds desktop and microcontroller targets. |
 | Event-driven core | Working | Reactor-driven I/O on every platform; no polling. Timers, completion callbacks and state signals drive all work. |
 | Data model | Working | Device, component and element tree with a typed, timestamped series behind every element. See [DATA_MODEL.md](DATA_MODEL.md). |

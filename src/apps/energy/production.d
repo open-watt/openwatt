@@ -1,5 +1,7 @@
 module apps.energy.production;
 
+version (energy):
+
 import urt.array;
 
 import apps.energy.meter;

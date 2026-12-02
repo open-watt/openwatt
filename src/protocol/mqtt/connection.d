@@ -1,5 +1,7 @@
 module protocol.mqtt.connection;
 
+version (mqtt):
+
 import urt.array;
 import urt.lifetime;
 import urt.log;

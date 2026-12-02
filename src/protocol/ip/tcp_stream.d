@@ -1,5 +1,7 @@
 module protocol.ip.tcp_stream;
 
+version (ip_stack):
+
 import urt.array;
 import urt.conv;
 import urt.io;

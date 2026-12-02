@@ -1,5 +1,7 @@
 module protocol.esphome.client;
 
+version (esphome):
+
 import urt.array;
 import urt.conv;
 import urt.inet;

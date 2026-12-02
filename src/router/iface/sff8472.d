@@ -1,5 +1,7 @@
 module router.iface.sff8472;
 
+version (sfp):
+
 nothrow @nogc:
 
 enum ubyte sfp_id_address = 0x50;

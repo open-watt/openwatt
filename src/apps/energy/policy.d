@@ -1,5 +1,7 @@
 module apps.energy.policy;
 
+version (energy):
+
 import urt.array;
 import urt.conv : parse_float;
 import urt.lifetime;

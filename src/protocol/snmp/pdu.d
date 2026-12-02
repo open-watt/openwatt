@@ -1,5 +1,7 @@
 module protocol.snmp.pdu;
 
+version (snmp):
+
 import urt.array;
 import urt.lifetime : move;
 import urt.mem;

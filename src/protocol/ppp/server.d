@@ -1,5 +1,7 @@
 module protocol.ppp.server;
 
+version (ppp):
+
 import urt.lifetime;
 import urt.string;
 

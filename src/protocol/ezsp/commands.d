@@ -1,5 +1,7 @@
 module protocol.ezsp.commands;
 
+version (ezsp):
+
 nothrow @nogc:
 
 

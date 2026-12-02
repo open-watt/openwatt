@@ -1,6 +1,7 @@
 module driver.linux.bridge;
 
 version (KernelMirror):
+version (bridge):
 
 // Kernel-bridge offload (docs/LINUX_DATAPLANE.md Phase 3). When an OpenWatt
 // BridgeInterface has >=2 kernel-netdev members (LinuxRawEthernet), build a real

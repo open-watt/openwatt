@@ -1,5 +1,7 @@
 module protocol.modbus.sunspec;
 
+version (sunspec):
+
 import urt.array;
 import urt.lifetime;
 import urt.log;

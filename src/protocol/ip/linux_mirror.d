@@ -1,5 +1,6 @@
 module protocol.ip.linux_mirror;
 
+version (ip_stack):
 version (KernelMirror):
 
 // Mirror OpenWatt's IP tables (addresses and routes, both families) into the Linux kernel via

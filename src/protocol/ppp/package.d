@@ -1,5 +1,7 @@
 module protocol.ppp;
 
+version (ppp):
+
 import urt.lifetime;
 import urt.map;
 import urt.mem;

@@ -1,5 +1,7 @@
 module protocol.ble.device;
 
+version (ble):
+
 import urt.array;
 import urt.string;
 import urt.time;

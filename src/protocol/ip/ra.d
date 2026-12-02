@@ -1,5 +1,7 @@
 module protocol.ip.ra;
 
+version (ip_stack):
+version (ipv6_ra):
 version (inet6):
 version (UseInternalIPStack):
 
@@ -16,7 +18,6 @@ import urt.time;
 import manager;
 import manager.base;
 import manager.collection;
-import manager.features : has;
 
 import protocol.ip : IPModule, IPv6Header, IPProtocol, ipv6_multicast_mac, pseudo_header_checksum_v6, store_ipv6_address;
 import protocol.ip.icmp6;
@@ -35,9 +36,6 @@ private alias log = Log!"ra";
 
 nothrow @nogc:
 
-
-static if (has!"ipv6_ra")
-{
 
 class RAService : ActiveObject
 {
@@ -460,6 +458,4 @@ unittest
     assert(RAService.capped(configured, now + 600.seconds, now) == 600);
     assert(RAService.capped(configured, now, now) == 0);
     assert(RAService.capped(configured, now - 1.seconds, now) == 0);
-}
-
 }

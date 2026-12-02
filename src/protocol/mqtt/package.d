@@ -1,5 +1,7 @@
 module protocol.mqtt;
 
+version (mqtt):
+
 import urt.mem;
 import urt.mem.reclaim;
 import urt.meta.nullable;
@@ -34,33 +36,34 @@ nothrow @nogc:
 
         g_app.register_enum!ProtocolLevel();
 
-        g_app.console.register_collection!MQTTBroker();
         g_app.console.register_collection!MQTTClient();
         g_app.console.register_collection!MQTTBinding();
-
-        g_app.console.register_command!(retained, "retained")("/protocol/mqtt/broker", &this);
-        static if (has_message_cache)
-            g_app.console.register_command!(cache, "cache")("/protocol/mqtt/broker", &this);
-        g_app.console.register_command!(read, "read")("/protocol/mqtt/broker", &this);
-        g_app.console.register_command!(sessions, "sessions")("/protocol/mqtt/broker", &this);
-        g_app.console.register_command!(subscriptions, "subscriptions")("/protocol/mqtt/broker", &this);
-        g_app.console.register_command!(local_publish, "publish")("/protocol/mqtt/broker", &this);
-
         g_app.console.register_command!(client_publish, "publish")("/protocol/mqtt/client", &this);
 
-        static if (has_message_cache)
+        version (mqtt_broker)
         {
-            bool registered = register_reclaimer(&reclaim_cache, 160, false);
-            debug assert(registered, "MQTT cache reclaimer registration failed");
+            g_app.console.register_collection!MQTTBroker();
+            g_app.console.register_command!(retained, "retained")("/protocol/mqtt/broker", &this);
+            static if (has_message_cache)
+                g_app.console.register_command!(cache, "cache")("/protocol/mqtt/broker", &this);
+            g_app.console.register_command!(read, "read")("/protocol/mqtt/broker", &this);
+            g_app.console.register_command!(sessions, "sessions")("/protocol/mqtt/broker", &this);
+            g_app.console.register_command!(subscriptions, "subscriptions")("/protocol/mqtt/broker", &this);
+            g_app.console.register_command!(local_publish, "publish")("/protocol/mqtt/broker", &this);
+
+            static if (has_message_cache)
+            {
+                bool registered = register_reclaimer(&reclaim_cache, 160, false);
+                debug assert(registered, "MQTT cache reclaimer registration failed");
+            }
         }
     }
 
+    version (mqtt_broker)
+    static if (has_message_cache)
     void deinit()
     {
-        static if (has_message_cache)
-        {
-            unregister_reclaimer(&reclaim_cache);
-        }
+        unregister_reclaimer(&reclaim_cache);
     }
 
     uint element_size(uint)
@@ -249,7 +252,8 @@ nothrow @nogc:
 
     void update()
     {
-        Collection!MQTTBroker().update_all();
+        version (mqtt_broker)
+            Collection!MQTTBroker().update_all();
         Collection!MQTTClient().update_all();
     }
 

@@ -1,5 +1,7 @@
 module protocol.ntp;
 
+version (ntp):
+
 import manager;
 import manager.collection;
 import manager.console;

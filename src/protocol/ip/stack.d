@@ -1,5 +1,6 @@
 module protocol.ip.stack;
 
+version (ip_stack):
 version (UseInternalIPStack):
 
 import urt.array;

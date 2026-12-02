@@ -1,5 +1,9 @@
 module protocol.dhcp;
 
+version (dhcp_client) version = DHCP;
+version (dhcp_server) version = DHCP;
+version (DHCP):
+
 import manager;
 import manager.collection;
 import manager.console;
@@ -22,15 +26,17 @@ nothrow @nogc:
 
     static void init()
     {
-        g_app.register_enum!DHCPOptionType();
-
-        g_app.console.register_collection!DHCPClient();
-        version (UseInternalIPStack)
-        static if (has!"inet6")
-            g_app.console.register_collection!DHCP6Client();
-        g_app.console.register_collection!DHCPOption();
-        static if (has!"dhcp_server")
+        version (dhcp_client)
         {
+            g_app.console.register_collection!DHCPClient();
+            version (UseInternalIPStack)
+            static if (has!"inet6")
+                g_app.console.register_collection!DHCP6Client();
+        }
+        version (dhcp_server)
+        {
+            g_app.register_enum!DHCPOptionType();
+            g_app.console.register_collection!DHCPOption();
             g_app.console.register_collection!DHCPLease();
             g_app.console.register_collection!DHCPServer();
         }
@@ -38,11 +44,14 @@ nothrow @nogc:
 
     static void update()
     {
-        Collection!DHCPClient().update_all();
-        version (UseInternalIPStack)
-        static if (has!"inet6")
-            Collection!DHCP6Client().update_all();
-        static if (has!"dhcp_server")
+        version (dhcp_client)
+        {
+            Collection!DHCPClient().update_all();
+            version (UseInternalIPStack)
+            static if (has!"inet6")
+                Collection!DHCP6Client().update_all();
+        }
+        version (dhcp_server)
             Collection!DHCPServer().update_all();
     }
 }

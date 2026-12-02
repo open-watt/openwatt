@@ -1,5 +1,7 @@
 module protocol.ble.stream;
 
+version (ble):
+
 import urt.lifetime;
 import urt.result;
 import urt.string;

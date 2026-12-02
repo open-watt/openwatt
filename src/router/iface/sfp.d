@@ -1,5 +1,7 @@
 module router.iface.sfp;
 
+version (sfp):
+
 import urt.array;
 import urt.atomic;
 import urt.attribute : critical, isr_safe;

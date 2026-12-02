@@ -1,5 +1,7 @@
 module protocol.ble.client;
 
+version (ble):
+
 import urt.array;
 import urt.endian;
 import urt.lifetime;

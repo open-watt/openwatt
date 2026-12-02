@@ -1,7 +1,6 @@
 module protocol.tls.stream;
 
-version (tls)
-{
+version (tls):
 
 // =============================================================================
 // TODO: POSIX TLS CLIENT VALIDATION IS DISABLED.
@@ -1339,6 +1338,4 @@ unittest
         assert(session._receive_buffer[] == record[] && transport.rx_handler is null);
         session._receive_buffer.clear();
     }
-}
-
 }

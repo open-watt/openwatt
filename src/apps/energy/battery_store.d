@@ -1,5 +1,7 @@
 module apps.energy.battery_store;
 
+version (energy):
+
 import urt.array;
 import urt.si.unit : ScaledUnit, AmpereHour, Percent;
 

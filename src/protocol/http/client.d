@@ -1,5 +1,7 @@
 module protocol.http.client;
 
+version (http_client):
+
 import urt.array;
 import urt.conv;
 import urt.encoding;

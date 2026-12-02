@@ -1,5 +1,7 @@
 module protocol.ezsp.ashv2;
 
+version (ezsp):
+
 import urt.array;
 import urt.crc;
 import urt.endian;

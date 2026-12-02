@@ -1,5 +1,7 @@
 module protocol.snmp.client;
 
+version (snmp):
+
 import urt.array;
 import urt.inet;
 import urt.lifetime : move;

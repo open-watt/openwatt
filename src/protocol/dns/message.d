@@ -1,5 +1,7 @@
 module protocol.dns.message;
 
+version (dns):
+
 import urt.array;
 import urt.endian;
 import urt.lifetime;

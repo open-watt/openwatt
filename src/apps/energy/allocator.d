@@ -1,5 +1,7 @@
 module apps.energy.allocator;
 
+version (energy):
+
 import urt.array;
 import urt.lifetime;
 import urt.mem;

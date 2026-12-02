@@ -1,5 +1,7 @@
 module protocol.spinel.client;
 
+version (spinel):
+
 import urt.log;
 import urt.mem;
 import urt.mem.temp : tformat;

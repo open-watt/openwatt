@@ -1,5 +1,7 @@
 module router.stream.usb_serial;
 
+version (serial):
+
 version (ESP32_C3)
     version = USBSerialJTAG;
 else version (ESP32_C5)

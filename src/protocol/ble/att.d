@@ -1,5 +1,7 @@
 module protocol.ble.att;
 
+version (ble):
+
 // ATT/GATT protocol description: wire-level enums, attribute types, UUID
 // conversions, and the discovered-table record types. The ATT client state
 // machine itself lives in BLEClient (protocol/ble/client.d); the smart-backend

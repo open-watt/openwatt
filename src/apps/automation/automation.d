@@ -1,5 +1,7 @@
 module apps.automation.automation;
 
+version (automation):
+
 import urt.array;
 import urt.lifetime;
 import urt.log;

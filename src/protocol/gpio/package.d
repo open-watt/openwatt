@@ -1,5 +1,7 @@
 module protocol.gpio;
 
+version (gpio):
+
 import urt.atomic;
 import urt.attribute : critical, isr_safe;
 import urt.driver.event;
