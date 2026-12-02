@@ -9,8 +9,10 @@ import urt.time;
 
 import manager.collection;
 import manager.console;
+import manager.element : SampleUpdate;
 import manager.features : has_modbus;
 import manager.plugin;
+import manager.value : from_variant;
 
 import router.iface;
 import router.iface.address_table;
@@ -59,8 +61,8 @@ nothrow @nogc:
     this(CID id, ObjectFlags flags = ObjectFlags.none)
     {
         super(collection_type_info!BridgeInterface, id, flags);
-        adopt_generated_mac();
         _address_table = AddressTable(32);
+        adopt_generated_mac();
         _address_table.insert(mac.ul | (ulong(PacketType.ethernet) << 60), _local_port);
     }
 
@@ -321,12 +323,19 @@ protected:
         return super.shutdown();
     }
 
-    override const(char)[] apply_mac(ref MACAddress value)
+    override void on_mac_changed(ref const SampleUpdate update)
     {
+        MACAddress previous, value;
+        if (from_variant(update.value, value))
+            return;
         ulong type = ulong(PacketType.ethernet) << 60;
-        _address_table.remove(mac.ul | type);
+        if (!from_variant(update.previous, previous))
+        {
+            if (previous == value)
+                return;
+            _address_table.remove(previous.ul | type);
+        }
         _address_table.insert(value.ul | type, _local_port);
-        return null;
     }
 
     override void update()
@@ -1484,6 +1493,21 @@ unittest
     assert(Collection!BridgePort().get("bridge-test-dynamic-membership") is null);
     assert(!(member.flags & ObjectFlags.slave));
     master = Collection!BridgeInterface().create("bridge-test-offload");
+    import urt.variant : Variant;
+    import manager.element : open_commit;
+    ulong ethernet = ulong(PacketType.ethernet) << 60;
+    MACAddress old_mac = master.mac;
+    {
+        auto commit = open_commit();
+        Variant first_mac = Variant("02:00:00:00:00:11");
+        Variant second_mac = Variant("02:00:00:00:00:12");
+        assert(master.set("mac", first_mac));
+        assert(master.set("mac", second_mac));
+    }
+    assert(master.mac == MACAddress(2, 0, 0, 0, 0, 0x12));
+    assert(master._address_table.get(old_mac.ul | ethernet) == -1);
+    assert(master._address_table.get(MACAddress(2, 0, 0, 0, 0, 0x11).ul | ethernet) == -1);
+    assert(master._address_table.get(master.mac.ul | ethernet) == master._local_port);
     port = Collection!BridgePort().alloc("bridge-test-offload-port");
     assert(port.bridge(master.name[]) is null);
     assert(port.interface_name(member.name[]) is null);

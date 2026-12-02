@@ -150,7 +150,7 @@ private:
         set_link_speed(info.tx_link_speed, info.rx_link_speed);
     }
 
-    protected override const(char)[] apply_mac(ref MACAddress value)
+    protected override const(char)[] apply_mac(ref const MACAddress value)
     {
         // TODO: reprogramming a windows adapter address is a registry write plus a
         // device restart, not an ioctl; until that lands the station cannot honour it.

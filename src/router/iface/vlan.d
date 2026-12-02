@@ -157,7 +157,7 @@ protected:
             set_link_speed(i.tx_link_speed, i.rx_link_speed);
     }
 
-    override const(char)[] apply_mac(ref MACAddress value)
+    override const(char)[] apply_mac(ref const MACAddress value)
         => "vlan address is inherited from its parent";
 
     final override void medium_tx(Packet* packet)

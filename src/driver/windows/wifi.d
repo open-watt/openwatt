@@ -451,7 +451,7 @@ private:
         if (c & AdapterChange.connected) mark_set!(typeof(this), "connected")();
     }
 
-    protected override const(char)[] apply_mac(ref MACAddress value)
+    protected override const(char)[] apply_mac(ref const MACAddress value)
     {
         // TODO: reprogramming a windows adapter address is a registry write plus a
         // device restart, not an ioctl; until that lands the station cannot honour it.

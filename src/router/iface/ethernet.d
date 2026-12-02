@@ -11,6 +11,7 @@ import urt.util : min;
 import manager.base;
 import manager.collection;
 import manager.console;
+import manager.element : SampleUpdate;
 import manager.plugin;
 
 import router.iface;
@@ -49,7 +50,7 @@ size_t encode_ethernet_header(const(Packet)* packet, ubyte[] buffer)
 abstract class EthernetStation : BaseInterface
 {
     alias Properties = AliasSeq!(Prop!("cfm-level", cfm_level),
-                                 Elem!("mac", MACAddress, Check!mac_check));
+                                 Elem!("mac", MACAddress, Check!mac_check, OnChange!mac_changed));
 nothrow @nogc:
 
     ~this() {}
@@ -57,7 +58,7 @@ nothrow @nogc:
     final MACAddress mac() const
         => prop_read!(EthernetStation, "mac")();
 
-    final const(char)[] mac_check(ref MACAddress value)
+    final const(char)[] mac_check(ref const MACAddress value)
         => is_remote ? null : apply_mac(value);
 
     final int send(MACAddress dest, const(void)[] message, EtherType type, MessageCallback callback = null)
@@ -139,10 +140,12 @@ protected:
 
     // Push an operator-assigned address down to the driver; refusing it here
     // would leave the station addressed differently to the medium.
-    const(char)[] apply_mac(ref MACAddress value)
+    const(char)[] apply_mac(ref const MACAddress value)
     {
         return null;
     }
+
+    void on_mac_changed(ref const SampleUpdate update) {}
 
     // Egress seam toward the segment; takes a fully-formed ethernet packet.
     abstract void medium_tx(Packet* packet);
@@ -432,6 +435,9 @@ protected:
     }
 
 private:
+    static void mac_changed(BaseObject item, ref const SampleUpdate update)
+        => (cast(EthernetStation)cast(void*)item).on_mac_changed(update);
+
     enum resolve_interval = 5.seconds;
     enum report_name_capacity = 63;
     enum report_header_capacity = 5 + report_name_capacity;

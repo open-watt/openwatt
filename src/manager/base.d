@@ -162,7 +162,7 @@ struct Property
     alias SuggestFun = Array!String function(const(char)[] arg) nothrow @nogc;
     alias FormatFun = FormatId function() nothrow @nogc;
     alias ChangeFun = void function(BaseObject i, ref const SampleUpdate u) nothrow @nogc;
-    alias CheckFun = const(char)[] function(BaseObject item, void* value) nothrow @nogc; // value is a `ref T` of the declared type
+    alias CheckFun = const(char)[] function(BaseObject item, const(void)* value) nothrow @nogc; // value points to a candidate of the declared type
 
     String name;
     String[2] type; // up to 2 types (sometimes like enum + string, or enum + int)
@@ -314,7 +314,12 @@ struct Property
 
         alias Change = FindElemOpt!("on_change", Decl.opts);
         static if (Change.length)
-            prop.on_change = &ElemOnChange!(Change[0].fn);
+        {
+            static if (__traits(isStaticFunction, Change[0].fn))
+                prop.on_change = &Change[0].fn;
+            else
+                prop.on_change = &ElemOnChange!(Change[0].fn);
+        }
 
         return prop;
     }
@@ -1723,15 +1728,15 @@ StringResult elem_set(T)(ref const Variant value, BaseObject item, ref const Pro
 StringResult elem_ref_set(ref const Variant value, BaseObject item, ref const Property p) nothrow @nogc
     => StringResult(item._prop_elements[p.index].try_set(value));
 
-const(char)[] CheckShim(alias fn, T)(BaseObject item, void* value) nothrow @nogc
+const(char)[] CheckShim(alias fn, T)(BaseObject item, const(void)* value) nothrow @nogc
 {
     static if (__traits(isStaticFunction, fn))
-        return fn(*cast(T*)value);
+        return fn(*cast(const(T)*)value);
     else
     {
         alias Type = __traits(parent, fn);
         Type instance = cast(Type)cast(void*)item;
-        return __traits(child, instance, fn)(*cast(T*)value);
+        return __traits(child, instance, fn)(*cast(const(T)*)value);
     }
 }
 
@@ -2000,7 +2005,7 @@ unittest
             ++stale_deliveries;
         }
 
-        const(char)[] checked_check(ref uint value)
+        const(char)[] checked_check(uint value)
         {
             ++checks;
             return value > 10 ? "check refused" : null;
