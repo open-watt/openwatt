@@ -77,6 +77,13 @@ ifneq ($(filter bk7231n bk7231t,$(PLATFORM)),)
     RAM_IMAGE ?= deflate
 endif
 
+# uRT writes this to build_id for a string import. Name exact tagged releases
+# and keep other images identifiable by revision, even when built after a tag.
+# Defer git until uRT collects build facts, so metadata-only goals stay cheap.
+ifeq ($(origin BUILD_ID),undefined)
+    BUILD_ID = $(shell $(if $(filter release,$(CONFIG)),git describe --exact-match --tags --dirty 2>/dev/null | grep -E '^[A-Za-z0-9._/-]+$$' ||) git describe --always --dirty --abbrev=12 --match='' 2>/dev/null || echo unknown)
+endif
+
 URT_NOBUILD_GOALS := explain-modules module-versions windows-props modlint release unittest routeros-clean bk7231-clean esp-monitor esp-check-isr
 include $(URT_DIR)/platforms.mk
 include features.mk

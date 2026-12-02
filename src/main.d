@@ -1,6 +1,7 @@
 module main;
 
 import urt.array;
+import urt.build : build_id;
 import urt.driver.debugger : DebugFreeze, debug_freeze;
 import urt.file : load_file, file_exists;
 import urt.log;
@@ -121,6 +122,7 @@ int main(string[] args)
     else if (!interactive_mode || stderr_redirected)
         set_bootstrap_log_sink(register_log_sink(&stderr_log_sink, null));
 
+    log_info("system", "OpenWatt build ", build_id);
     create_application();
     if (profile_path && !g_app.override_profile_path(profile_path))
     {
