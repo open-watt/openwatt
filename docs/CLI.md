@@ -1625,7 +1625,7 @@ The `access` property sets how far the mount goes beyond reading:
   grants that are never enforced: they exist because Windows and macOS
   refuse to mount read-write without a lock to hold, not to arbitrate
   writers. The mount root itself cannot be deleted, moved, or overwritten.
-  WebDAV is compiled out of `TINY` builds; such a mount serves read-write.
+  WebDAV is the `webdav` module; a build without it serves such a mount read-write.
 
 | Property | Values | Default | Description |
 | --- | --- | --- | --- |

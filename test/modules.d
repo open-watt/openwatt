@@ -41,7 +41,13 @@ int main(string[] args)
     expect("partial pattern", ["MODULES=mq%"], [], [], "MODULES: 'mq%' is not a module name");
     expect("weak marker", ["MODULES=mqtt?"], [], [], "MODULES: 'mqtt?' is not a module name");
     expect("without pattern", ["WITHOUT=r%"], [], [], "WITHOUT: 'r%' is not a module name");
-    expect("legacy", ["FEATURES=switch-http", "MODBUS=0", "TINY=1"], ["http_server", "ota"], ["modbus", "ip_forward", "mqtt"]);
+    expect("legacy", ["FEATURES=switch-http", "MODBUS=0", "GATEWAY=0"], ["http_server", "ota", "webdav"], ["modbus", "ip_forward", "mqtt"]);
+    expect("tiny selects nothing", ["TINY=1"], ["ip_forward", "dhcp_server", "webdav"]);
+    expect("webdav", ["WITHOUT=webdav"], ["http_files"], ["webdav"]);
+    expect("bare tiny platform", ["PLATFORM=esp32-h2"], ["http_files"], ["webdav", "ip_forward", "dhcp_server"]);
+    expect("bare tiny platform with", ["PLATFORM=esp32-h2", "WITH=webdav"], ["webdav"]);
+    expect("bare tiny platform gateway", ["PLATFORM=esp32-c2", "GATEWAY=1"], ["ip_forward", "dhcp_server"], ["webdav"]);
+    expect("tiny board tier", ["BOARD=jz-f407vet6", "FEATURES=switch-http"], ["http_files"], ["ip_forward", "webdav"]);
     expect("legacy with", ["FEATURES=switch", "WITH=mqtt"], ["mqtt", "bridge"], ["zigbee", "http_server"]);
     expect("legacy conflict", ["FEATURES=switch", "MODULES=l2"], [], [], "MODULES replaces FEATURES");
     expect("board removal skipped", ["BOARD_WITHOUT=aes_gcm"], ["ble", "http_client"], ["tesla_vehicle", "aes_gcm"]);

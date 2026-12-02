@@ -18,8 +18,13 @@
 #                   switch-https - switch-http + TLS.
 #                   full        - every module (the default).
 #
-#   TINY            Set by third_party/urt/platforms.mk for small targets; a
-#                   size hint. GATEWAY defaults to 0 under it.
+#   TINY            Set by third_party/urt/platforms.mk for small targets and
+#                   by some board.mk files; a size hint. Tiny never changes
+#                   what the device does, only how it presents to a person:
+#                   it drops help text, completion, verbose messages and
+#                   errors and convenience output, and shrinks capacities and
+#                   code. A target that cannot afford a module leaves it out
+#                   of its default set with BOARD_WITHOUT.
 #
 #   HEADLESS=1      drops shell. MODBUS, HTTP_CLIENT, HTTP_FILESERVER, IPV6,
 #   GATEWAY, RDP, SFP drop modbus, http_client, http_files, inet6,
@@ -44,6 +49,10 @@ ifneq ($(filter bk7231n bk7231t,$(PLATFORM)),)
     HEADLESS ?= 1
     PLATFORM_DEFAULT_WITHOUT := i2c
 endif
+ifneq ($(filter esp8266 bk7231n bk7231t esp32-c2 esp32-h2,$(PLATFORM)),)
+    GATEWAY ?= 0
+    BOARD_WITHOUT += webdav
+endif
 
 # -- Defaults ------------------------------------------------------------
 
@@ -53,9 +62,6 @@ MODBUS ?= 1
 HTTP_CLIENT ?= 1
 HTTP_FILESERVER ?= 1
 IPV6 ?= 1
-ifeq ($(TINY),1)
-  GATEWAY ?= 0
-endif
 GATEWAY ?= 1
 ifneq ($(filter windows linux,$(OS))$(filter unittest,$(CONFIG)),)
   SFP ?= 1
@@ -84,7 +90,7 @@ include modules.mk
 
 LEGACY_MODS_switch := aes_gcm ecdsa fs i2c wifi_radio wifi_sta wifi_ap shell sync profile bridge vlan udp rdp pcap serial wpan ethernet spi sfp
 LEGACY_MODS_switch-ip := $(LEGACY_MODS_switch) ip_stack inet inet6 tcp ip_forward ipv6_ra dhcp_client dhcp_server
-LEGACY_MODS_switch-http := $(LEGACY_MODS_switch-ip) http_server http_client http_binding websocket http_files api ota automation
+LEGACY_MODS_switch-http := $(LEGACY_MODS_switch-ip) http_server http_client http_binding websocket http_files webdav api ota automation
 LEGACY_MODS_switch-https := $(LEGACY_MODS_switch-http) tls
 
 LEGACY_BARRED = $(if $(filter 0,$(MODBUS)),modbus) $(if $(filter 0,$(HTTP_CLIENT)),http_client) \
