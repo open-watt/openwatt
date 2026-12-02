@@ -90,15 +90,15 @@ surface, so that is the module:
 
 | module | owns |
 | --- | --- |
-| `shell` | the terminal session: stream binding, line editor, history, completion, prompts and banners; `live_view.d`, `graph.d`, `tree_view.d`, `bitmap.d` |
-| `telnet` | `protocol/telnet`; registers itself as a session transport, so `session.d` stops importing it |
+| `shell` | the terminal session: stream binding, line editor, history, completion, help text, prompts and banners; `live_view.d`, `graph.d`, `tree_view.d`, `bitmap.d` |
+| `telnet` | `protocol/telnet`, a terminal transport; requires `shell` |
 
 `session.d` splits by class. Scripts already bypass the editor: `startup.conf`, automation actions, the API
 and sync run through `Console.execute` on a session with no stream (`StringSession`, `ProducerSession`).
 So core keeps a base `Session` (execute, command tracking, locals, scope, output queue and paging), and
 `shell` adds `TerminalSession`, the `/console/session` objects bound to a stream, which take the editor
-(`append_input`, ANSI handling, history, tab completion, prompt, `TerminalChannel`). About 700 of the
-1,900 lines move. `energy`, `log`, `record` and `driver/linux/wifi`
+(`append_input`, ANSI handling, history, tab completion, prompt). `TerminalChannel` stays in core while
+`Stream.terminal_channel()` returns it. About 1,000 of the 1,900 lines move. `energy`, `log`, `record` and `driver/linux/wifi`
 import the live views today; those commands move inside `version (shell)`. `shell` replaces `HEADLESS`.
 
 **`switch` is not a module.** It cannot be one under the naming rule below, since `switch` is a D keyword
@@ -154,7 +154,7 @@ things leave it, each optional by product: `sync`, `shell` and `profile`. Add th
 | --- | --- | --- | --- |
 | `shell` | | | see above; replaces `HEADLESS` |
 | `sync` | carriers `websocket` `rdp` `xram` | `shell` (remote console) | binary peer protocol, all transports; each transport builds when its carrier is present |
-| `telnet` | `tcp` | | |
+| `telnet` | `tcp` `shell` | | |
 | `pcap` | | `tcp` (server) | the zigbee encoding registers itself |
 | `bridge` `vlan` | | | |
 | `rdp` | `udp` | | |
@@ -296,7 +296,7 @@ against the registry.
 | `has_aes_gcm`, `has_tesla_vehicle` | `aes_gcm`; `tesla_vehicle` requires it and `ecdsa` |
 | `has_file_io`, `has_boot_store` | `fs`; `HasFilesystem` (an on-flash file system, gating `/system/fs`) stays a platform fact |
 | `Tiny` / `is_tiny` | stays, as the size hint only (section 5) |
-| `ExcludeHelpText`, `ExcludeAutocomplete` | deleted; both become `Tiny` tightenings |
+| `ExcludeHelpText`, `ExcludeAutocomplete` | `shell` |
 
 `FramingDiagnostics`, `Debug*` and the Linux backend flags (`KernelMirror`, `WifiStaKernel` and the rest)
 are not modules and keep their names.
@@ -438,8 +438,6 @@ module; that is the module set's job. A module that is selected tightens itself 
 - `-Oz` instead of `-O2`/`-O3`;
 - terse error strings and enum display names;
 - less detailed error parsing and handling;
-- no help text and no local CLI suggestion machinery (today's dead `ExcludeHelpText` and `ExcludeAutocomplete`).
-  The remote completion served over sync (`suggest`) is kept; it is a future candidate for `Tiny` to strip.
 
 Each `version (Tiny)` site today:
 
@@ -527,14 +525,16 @@ direction per ref, and its ledger rows go into BINARY_SIZE.md.
    Accept: `evse` and `bl808` grow by the DHCP server only, others identical; a client gets a lease from the
    SmartEVSE setup AP (hardware).
 7. **Tiny becomes a size hint only**: role defaults and feature cuts come off it and into board sets
-   (`webdav`, `tesla_vehicle`, `rdp`); help text and CLI suggestions become `Tiny` tightenings.
+   (`webdav`, `tesla_vehicle`, `rdp`).
    Accept: `host` and `pi` identical; tiny refs differ only by the modules their board sets now name.
 8. **RAM budgets (investigation)**: survey every budget now on `Tiny`, decide classes vs numeric budgets,
    then move them. Scope to be written once the survey is in.
    Accept: to be set by the survey; `host` and `pi` identical.
-9. **`shell`**: `Session` splits into the core base and `TerminalSession`; the editor and live views move
-   out of core; `HEADLESS` becomes `WITHOUT=shell`.
-   Accept: `host` identical; `evse`, `bk`, `h2` shrink.
+9. **`shell`** (#1049): `Session` splits into the core base and `TerminalSession`; the editor, help text,
+   completion and live views move to `manager/shell/`, and the commands built on a view register only with
+   it. `telnet` requires `shell`. `HEADLESS` is retired: bk7231n, bk7231t and SmartEVSE drop `shell` with
+   `BOARD_WITHOUT` and log to the UART through a `/log/sink`.
+   Accept: `host` behaves the same; `evse` and `bk` shrink.
 10. **Router seams**, one PR each, each making one module boxable:
    - `vlan` and `/interface/udp` register themselves;
    - pcap attach hook (`pcap` boxable, zigbee encoding registers itself);
