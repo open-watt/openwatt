@@ -14,6 +14,7 @@ import manager;
 import manager.bootguard;
 import manager.collection;
 import manager.console.session : Session, default_console_session_name;
+import manager.features : has;
 import manager.panel : Gesture, Indication, end_indication, indicate;
 import manager.plugin : has_application_shutdown;
 import manager.log : default_log_sink_name, format_log_text,
@@ -157,8 +158,13 @@ int main(string[] args)
     else
         enum system_conf = "";
 
-    // Not every platform has split its bring-up state out yet.
-    static if (__traits(compiles, import("default.conf")))
+    version (BK7231N)
+    {
+        version (BekenAPDefaults) enum bringup_available = has!"wifi" && has!"inet" && has!"dhcp_server";
+        else                    enum bringup_available = false;
+    }
+    else enum bringup_available = true;
+    static if (bringup_available && __traits(compiles, import("default.conf")))
         static immutable default_conf = import("default.conf");
     else
         enum default_conf = "";

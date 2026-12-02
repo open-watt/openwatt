@@ -66,6 +66,16 @@
 # -- Per-platform defaults -----------------------------------------------
 # Set BEFORE the ?= fallbacks below.
 
+ifeq ($(PLATFORM),bk7231n)
+    BK_NATIVE_AP ?= 1
+    ifeq ($(BK_NATIVE_AP):$(origin FEATURES):$(origin MODULES),1:undefined:undefined)
+        ifeq ($(filter wifi ip_stack inet udp dhcp_server,$(WITHOUT) $(BOARD_WITHOUT) $(PLATFORM_WITHOUT))$(filter 0,$(GATEWAY)),)
+            BK_AP_PROVISIONING := ip_stack inet dhcp_server
+            GATEWAY ?= 1
+        endif
+    endif
+endif
+
 ifneq ($(filter bk7231n bk7231t,$(PLATFORM)),)
     FEATURES ?= switch
     HEADLESS ?= 1
@@ -128,7 +138,7 @@ $(foreach v,MODULES WITH WITHOUT PLATFORM_WITHOUT BOARD_WITHOUT,$(foreach t,$($v
 $(foreach t,$(filter $(PLATFORM_WITHOUT),$(MODULES) $(WITH)),$(error $t is not available on PLATFORM=$(PLATFORM)))
 
 ifneq ($(origin MODULES),command line)
-    $(call mod_root,default,default FEATURES=$(FEATURES),$(if $(filter full,$(FEATURES)),full,$(addsuffix ?,$(LEGACY_MODS_$(FEATURES)))))
+    $(call mod_root,default,default FEATURES=$(FEATURES),$(if $(filter full,$(FEATURES)),full,$(addsuffix ?,$(LEGACY_MODS_$(FEATURES)) $(BK_AP_PROVISIONING))))
     MOD_ROOTS := default
     MOD_LEGACY_BARRED := $(LEGACY_BARRED)
 else ifneq ($(filter FEATURES,$(LEGACY_CLI)),)
