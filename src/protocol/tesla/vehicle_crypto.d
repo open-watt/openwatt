@@ -2,9 +2,9 @@ module protocol.tesla.vehicle_crypto;
 
 import urt.array;
 
-import manager.features : has_tesla_vehicle;
+import manager.features : has;
 
-static assert(has_tesla_vehicle, "Tesla vehicle BLE requires an AES-GCM/ECDH P-256 crypto backend");
+static assert(has!"tesla_vehicle", "Tesla vehicle BLE requires an AES-GCM/ECDH P-256 crypto backend");
 
 nothrow @nogc:
 

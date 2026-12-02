@@ -10,7 +10,7 @@ import urt.socket;
 import urt.time;
 
 import manager.collection : Collection;
-import manager.features : has_ipv6;
+import manager.features : has;
 
 import router.iface : BaseInterface, interface_for_scope;
 
@@ -225,7 +225,7 @@ SocketResult c_connect(Socket socket, ref const InetAddress address)
 }
 
 bool family_supported(AddressFamily af) pure
-    => af == AddressFamily.ipv4 || (has_ipv6 && af == AddressFamily.ipv6);
+    => af == AddressFamily.ipv4 || (has!"inet6" && af == AddressFamily.ipv6);
 
 SocketResult c_accept(Socket socket, out Socket connection, InetAddress* remote)
 {
@@ -464,7 +464,7 @@ SocketResult c_set_option(Socket socket, SocketOption opt, const(void)* value, s
             const MulticastGroup* group = cast(const(MulticastGroup)*)value;
             return udp_join(*_stack, s.udp, group.address, group.iface) ? SocketResult.success : SocketResult.invalid_argument;
         }
-        static if (has_ipv6)
+        static if (has!"inet6")
         {
             case SocketOption.multicast6:
             {

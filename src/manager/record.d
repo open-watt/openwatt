@@ -27,7 +27,7 @@ import manager.console.graph;
 import manager.console.live_view;
 import manager.device;
 import manager.element;
-import manager.features : has_file_io;
+import manager.features : has;
 import manager.ows;
 import manager.plugin;
 
@@ -423,7 +423,7 @@ unittest
     assert(bucketed[3].time == 75);
 }
 
-static if (has_file_io)
+static if (has!"fs")
 unittest
 {
     import urt.file : delete_file;

@@ -1,7 +1,6 @@
 module driver.sfp;
 
 import manager;
-import manager.features;
 import manager.plugin;
 
 import router.iface.sfp;
@@ -34,7 +33,7 @@ nothrow @nogc:
     {
         g_app.console.register_collection!SFPPort();
         SFPInterface.init_doorbell();
-        static if (has_all)
+        static if (full_tier)
             g_app.console.register_collection!SFPBinding();
     }
 }

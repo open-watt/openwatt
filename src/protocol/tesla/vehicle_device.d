@@ -1,11 +1,9 @@
 module protocol.tesla.vehicle_device;
 
-import urt.format.json;
-import urt.mem;
 import urt.meta : Alias;
 import urt.si.unit;
 import urt.string;
-import urt.time : dur, getTime, MonoTime, SysTime;
+import urt.time : SysTime;
 
 import manager;
 import manager.component;
@@ -13,8 +11,15 @@ import manager.device;
 import manager.element;
 import manager.series;
 
-import protocol.http;
-import protocol.http.message;
+version (http_client)
+{
+    import urt.format.json;
+    import urt.mem;
+    import urt.time : dur, getTime, MonoTime;
+
+    import protocol.http;
+    import protocol.http.message;
+}
 
 nothrow @nogc:
 
@@ -50,7 +55,8 @@ Device vehicle_for(const(char)[] vin)
     if (changed)
     {
         vehicle.notify(ComponentEvent.materialised);
-        enrich_from_nhtsa(vehicle, vin);
+        version (http_client)
+            enrich_from_nhtsa(vehicle, vin);
     }
     return vehicle;
 }
@@ -219,6 +225,7 @@ static immutable ubyte['Y' - '1' + 1] vin_year_ordinals =
     0, 14, 0, 15, 16, 17, 0, 18, 19, 20, 21,
 ];
 
+version (http_client)
 __gshared const String[12] nhtsa_element_ids = [
     StringLit!"info.manufacturer_name",
     StringLit!"info.brand_name",
@@ -362,6 +369,8 @@ int decode_year_code(char c) pure nothrow @nogc @safe
     return ordinal ? 2009 + ordinal : 0;
 }
 
+version (http_client)
+{
 void enrich_from_nhtsa(Device vehicle, const(char)[] vin)
 {
     bool required;
@@ -391,6 +400,7 @@ const(Variant)* nhtsa_results(ref const HTTPMessage msg, ref Variant root)
         return null;
     const(Variant)* results = root.getMember("Results");
     return results && results.isArray ? results : null;
+}
 }
 
 Component ensure_component(ref DeviceBuilder b, Component parent, const(char)[] id, const(char)[] template_, ref bool changed)
@@ -442,6 +452,7 @@ bool set_default(T)(Device vehicle, const(char)[] path, auto ref T value)
 }
 
 
+version (http_client)
 final class NHTSALookup
 {
 nothrow @nogc:
@@ -575,21 +586,24 @@ unittest
     assert(decode_vin("").manufacturer_id == String());
     assert(decode_vin("TOO_SHORT").manufacturer_id == String());
 
-    bool answered(ushort status, const(char)[] body, size_t count = 0)
+    version (http_client)
     {
-        HTTPMessage msg;
-        msg.status_code = status;
-        msg.content = cast(ubyte[])body;
-        Variant root;
-        const(Variant)* results = nhtsa_results(msg, root);
-        return results && results.length == count;
+        bool answered(ushort status, const(char)[] body, size_t count = 0)
+        {
+            HTTPMessage msg;
+            msg.status_code = status;
+            msg.content = cast(ubyte[])body;
+            Variant root;
+            const(Variant)* results = nhtsa_results(msg, root);
+            return results && results.length == count;
+        }
+        assert(answered(200, `{"Count":0,"Results":[]}`));
+        assert(answered(200, `{"Results":[{"Variable":"Make","Value":"TESLA"}]}`, 1));
+        assert(!answered(200, `{"Results":[`));
+        assert(!answered(200, `not json`));
+        assert(!answered(200, `{"Message":"busy"}`));
+        assert(!answered(200, `{"Results":{}}`));
+        assert(!answered(200, ``));
+        assert(!answered(503, `{"Results":[]}`));
     }
-    assert(answered(200, `{"Count":0,"Results":[]}`));
-    assert(answered(200, `{"Results":[{"Variable":"Make","Value":"TESLA"}]}`, 1));
-    assert(!answered(200, `{"Results":[`));
-    assert(!answered(200, `not json`));
-    assert(!answered(200, `{"Message":"busy"}`));
-    assert(!answered(200, `{"Results":{}}`));
-    assert(!answered(200, ``));
-    assert(!answered(503, `{"Results":[]}`));
 }

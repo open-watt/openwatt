@@ -90,7 +90,7 @@ nothrow @nogc:
         _keepalive = value;
         if (auto tcp = dyn_cast!TCPStream(_stream))
             tcp.keepalive = value;
-        static if (has_tls)
+        static if (has!"tls")
         {
             import protocol.tls : TLSStream;
             if (auto t = dyn_cast!TLSStream(_stream))
@@ -125,7 +125,7 @@ nothrow @nogc:
 
         if (tls)
         {
-            static if (!has_tls)
+            static if (!has!"tls")
                 return false;
             else
             {

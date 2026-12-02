@@ -20,7 +20,7 @@ import manager.console;
 import manager.features;
 import manager.plugin;
 import manager.sync.udp_bind;
-static if (has_rdp)
+static if (has!"rdp")
     import manager.sync.udp_server;
 
 import router.iface;
@@ -28,7 +28,7 @@ import router.iface.endpoint : UDPEndpoint, UDPReceiveInfo, udp_open;
 import router.iface.ethernet;
 import router.iface.mac;
 
-static if (has_ip)
+static if (has!"inet")
     import protocol.ip.address : IPAddress, interface_has_address;
 
 nothrow @nogc:
@@ -143,7 +143,7 @@ nothrow @nogc:
 
 final class UDPDiscovery : ActiveObject
 {
-    version (HasRDP)
+    version (rdp)
         alias Properties = AliasSeq!(Prop!("bind", bind),
                                      Prop!("interface", interfaces),
                                      Prop!("port", port),
@@ -198,7 +198,7 @@ nothrow @nogc:
         restart();
     }
 
-    version (HasRDP)
+    version (rdp)
     {
         final ushort sync_port() const pure
             => _sync_port;
@@ -242,7 +242,7 @@ protected:
             source = source || supports_family(address.family);
         if (!source || _port == 0 || _interval <= Duration.zero)
             return false;
-        static if (has_rdp)
+        static if (has!"rdp")
         {
             if (_sync_port == 0 || _sync_port == _port)
                 return false;
@@ -287,14 +287,14 @@ protected:
     }
 
 private:
-    static if (has_ip)
+    static if (has!"inet")
         enum IPAddr discovery_ipv4_group = IPAddr(239, 255, 79, 87);
 
     Array!InetAddress _bind;
     Array!(ObjectRef!BaseInterface) _interfaces;
     Array!UDPBindEndpoint _multicast_bindings;
     EndpointSet _endpoint_set;
-    static if (has_rdp)
+    static if (has!"rdp")
     {
         UDPSyncServer _server;
         ushort _sync_port = default_sync_port;
@@ -304,7 +304,7 @@ private:
     Duration _interval = 30.seconds;
     MonoTime _next_announce;
 
-    static if (has_ip)
+    static if (has!"inet")
     {
         static InetAddress discovery_destination(ref const UDPBindEndpoint binding)
         {
@@ -335,7 +335,7 @@ private:
                 announce(endpoint, endpoint.binding.local, InetAddress(MACAddress.broadcast.b, endpoint.binding.local.port));
                 continue;
             }
-            static if (has_ip)
+            static if (has!"inet")
             {
                 if (endpoint.binding.local.family != AddressFamily.ipv4)
                     continue;
@@ -362,7 +362,7 @@ private:
     {
         align(8) ubyte[192] buf = void;
         ushort serving;
-        static if (has_rdp)
+        static if (has!"rdp")
             serving = _server ? _server.serving_port(source, endpoint.binding.iface.get) : 0;
         if (ubyte[] tlv = get_module!SyncDiscoveryModule.build_local_announce(buf, serving))
             endpoint.udp.sendto(tlv, destination);
@@ -376,7 +376,7 @@ private:
 
     bool prepare_bindings(ref Array!UDPBindEndpoint bindings)
     {
-        static if (has_ip)
+        static if (has!"inet")
             if (_multicast)
                 return prepare_multicast_bindings(bindings);
         for (size_t i = bindings.length; i-- > 0; )
@@ -389,7 +389,7 @@ private:
     {
         if (family == AddressFamily.ether)
             return true;
-        static if (has_ip)
+        static if (has!"inet")
             return family == AddressFamily.ipv4;
         else
             return false;
@@ -413,7 +413,7 @@ private:
 
     bool configure_endpoint(UDPEndpoint* endpoint, ref const UDPBindEndpoint binding)
     {
-        static if (has_ip)
+        static if (has!"inet")
             if (binding.local.family == AddressFamily.ipv4)
             {
                 if (_multicast)
@@ -432,7 +432,7 @@ private:
         return true;
     }
 
-    static if (has_ip)
+    static if (has!"inet")
     {
         bool prepare_multicast_bindings(ref Array!UDPBindEndpoint bindings)
         {
@@ -538,7 +538,7 @@ private:
 
     bool ensure_server()
     {
-        static if (has_rdp)
+        static if (has!"rdp")
         {
             if (!_server)
             {
@@ -561,7 +561,7 @@ private:
 
     void close_server()
     {
-        static if (has_rdp)
+        static if (has!"rdp")
         {
             if (!_server)
                 return;
@@ -572,7 +572,7 @@ private:
         }
     }
 
-    static if (has_rdp)
+    static if (has!"rdp")
     {
         void server_state_change(ActiveObject server, StateSignal signal)
         {
@@ -592,7 +592,7 @@ private:
                 continue;
             BaseInterface iface = info.ingress ? info.ingress : bound.binding.iface.get;
             InetAddress local = bound.binding.local;
-            static if (has_ip)
+            static if (has!"inet")
             {
                 if (_multicast && local.family == AddressFamily.ipv4)
                 {
@@ -1004,7 +1004,7 @@ unittest
 
         domain.port(1234);
         assert(bind_port(domain._bind[0], domain.port) == 1234);
-        static if (has_rdp)
+        static if (has!"rdp")
         {
             domain.sync_port(1234);
             assert(!domain.validate(), "the listener cannot share the discovery port");
@@ -1016,7 +1016,7 @@ unittest
         InetAddress wildcard = InetAddress(MACAddress().b, 1234);
         domain.bind((&wildcard)[0 .. 1]);
         assert(bind_port(domain._bind[0], domain.port) == 1234);
-        static if (has_rdp)
+        static if (has!"rdp")
         {
             domain.sync_port(1234);
             assert(!domain.validate(), "nor an explicit bind's port");
@@ -1029,7 +1029,7 @@ unittest
         assert(domain.set("bind", ip_bind));
         assert(domain.bind.length == 2);
         assert(domain.bind[1] == InetAddress(IPv6Addr.loopback, 0));
-        static if (has_ip)
+        static if (has!"inet")
         {
             Array!UDPBindEndpoint bindings;
             collect_udp_bindings(domain._bind[], domain._interfaces[], domain.port, bindings);

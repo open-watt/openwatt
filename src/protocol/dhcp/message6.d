@@ -1,6 +1,6 @@
 module protocol.dhcp.message6;
 
-version (NoIPv6) {} else:
+version (inet6):
 
 import urt.endian;
 import urt.hash;

@@ -260,7 +260,7 @@ nothrow @nogc:
         _started = true;
         _show_prompt = false;
 
-        static if (has_all)
+        static if (has!"telnet")
         {
             import protocol.telnet.stream : TelnetStream;
             _nvt_input = dyn_cast!TelnetStream(s) !is null;

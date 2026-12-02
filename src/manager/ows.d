@@ -31,7 +31,7 @@ import urt.log : writeError, writeWarning;
 import urt.mem.alloc;
 import urt.si.unit : ScaledUnit;
 
-import manager.features : has_file_io;
+import manager.features : has;
 import manager.series;
 
 nothrow @nogc:
@@ -396,7 +396,7 @@ private:
 }
 
 
-static if (has_file_io)
+static if (has!"fs")
 unittest
 {
     import urt.time : from_unix_time_ns;
@@ -607,7 +607,7 @@ unittest
 version (unittest)
     private __gshared bool g_fail_header_write;
 
-static if (has_file_io)
+static if (has!"fs")
 unittest
 {
     import urt.time : from_unix_time_ns;

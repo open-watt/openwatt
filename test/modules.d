@@ -46,13 +46,25 @@ int main(string[] args)
            ["FEATURES=switch-http", "MODBUS=0", "GATEWAY=0"]);
     expect("legacy with", ["FEATURES=switch", "WITH=mqtt"], ["mqtt"], [], ["FEATURES=full"]);
     expect("legacy conflict", ["FEATURES=switch", "MODULES=l2"], [], [], [], "MODULES replaces FEATURES");
+    expect("board removal skipped", ["BOARD_WITHOUT=aes_gcm"], ["ble", "http_client"], ["tesla_vehicle", "aes_gcm"]);
+    expect("board removal named", ["BOARD_WITHOUT=aes_gcm", "WITH=tesla_vehicle"], [], [], [], "BOARD_WITHOUT=aes_gcm: required by tesla_vehicle (WITH)");
+    expect("board removal overridden", ["BOARD_WITHOUT=ecdsa", "WITH=ecdsa"], ["ecdsa"]);
+    expect("platform removal", ["PLATFORM_WITHOUT=fs aes_gcm", "MODULES=tesla_vehicle tls"], [], [], [], "PLATFORM_WITHOUT=aes_gcm: required by tesla_vehicle (MODULES)");
+    version (Posix)
+        expect("platform removal kept", ["USE_MBEDTLS=0", "PLATFORM_WITHOUT=", "WITH=aes_gcm"], [], [], [], "aes_gcm is not available on PLATFORM=");
+    expect("platform removal named", ["PLATFORM_WITHOUT=aes_gcm", "WITH=aes_gcm"], [], [], [], "aes_gcm is not available on PLATFORM=");
+    expect("board removal pattern", ["BOARD_WITHOUT=ecdsa?"], [], [], [], "BOARD_WITHOUT: 'ecdsa?' is not a module name");
+    expect("untiered", ["MODULES=l2 ecdsa"], ["ecdsa"], ["fs", "aes_gcm"], ["FEATURES=switch"]);
+    expect("tesla without http", ["MODULES=tesla_vehicle"], ["tesla_vehicle", "aes_gcm", "ecdsa"], ["http_client"]);
+    expect("legacy http client", ["HTTP_CLIENT=0"], ["tesla_vehicle", "ble"], ["http_client"]);
+    expect("ecdsa removed", ["BOARD_WITHOUT=ecdsa", "MODULES=tesla_vehicle tls"], [], [], [], "BOARD_WITHOUT=ecdsa: required by tesla_vehicle (MODULES)");
 
     if (failures.length)
     {
         stderr.writeln(failures.join("\n"));
         return 1;
     }
-    writeln("modules: closure, carriers, chains, tiers, umbrellas, weak requires, WITH/WITHOUT, errors and legacy shims all correct");
+    writeln("modules: closure, carriers, chains, tiers, umbrellas, weak requires, platform and board removals, WITH/WITHOUT, errors and legacy shims all correct");
     return 0;
 }
 

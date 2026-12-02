@@ -15,7 +15,7 @@ import manager;
 import manager.base;
 import manager.collection;
 import manager.console;
-import manager.features : has_rdp;
+import manager.features : has;
 import manager.plugin;
 import manager.sync : SyncModule;
 import manager.sync.discovery;
@@ -25,7 +25,7 @@ import manager.sync.peer : SyncPeer;
 import router.iface;
 import router.iface.ethernet : EthernetStation;
 
-static if (has_rdp)
+static if (has!"rdp")
     import router.iface.rdp : RDPEndpoint, rdp_open;
 
 nothrow @nogc:
@@ -100,7 +100,7 @@ nothrow @nogc:
             if (now < _next_sweep)
                 return;
             _next_sweep = now + sweep_interval;
-            static if (has_rdp)
+            static if (has!"rdp")
                 sweep_authorities(now);
             return;
         }
@@ -116,7 +116,7 @@ nothrow @nogc:
         claim_inbound(now);
     }
 
-    static if (has_rdp)
+    static if (has!"rdp")
     {
         // Every authority this node can see and is allowed to join. An adopted member talks
         // only to its own fleet; a factory node talks to whoever answers, and the authority
@@ -704,7 +704,7 @@ private:
         disco.local_adopted = _secret.length != 0;
     }
 
-    static if (has_rdp)
+    static if (has!"rdp")
     {
         void start_session(ulong node_id, ref const Neighbor n, ref NeighborLink link)
         {

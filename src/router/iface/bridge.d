@@ -9,7 +9,7 @@ import urt.time;
 
 import manager.collection;
 import manager.console;
-import manager.features : has_modbus;
+import manager.features : has;
 import manager.plugin;
 
 import router.iface;
@@ -450,7 +450,7 @@ private:
         BaseInterface iface = member.iface;
         _members ~= ObjectRef!BridgePort(member);
         iface.set_master(ObjectRef!BaseInterface(this), cast(byte)port);
-        static if (has_modbus)
+        static if (has!"modbus")
         {
             // TODO: move this logic into the modbus interface...
             // For modbus member interfaces, we'll pre-populate the MAC table with known device addresses...

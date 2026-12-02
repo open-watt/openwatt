@@ -204,7 +204,7 @@ nothrow @nogc:
         if (_stream is value)
             return null;
         unsubscribe_stream();
-        static if (has_ip)
+        static if (has!"tcp")
             _conn.clear_remote();
         _stream = value;
         mark_set!(typeof(this), "stream")();
@@ -221,7 +221,7 @@ nothrow @nogc:
             // if we're not the master, we can't write to the bus unless we are responding...
             // and if the stream is TCP, we'll never know if the remote has dropped the connection
             // we'll enable keep-alive in tcp streams to to detect this...
-            static if (has_ip)
+            static if (has!"tcp")
             {
                 import protocol.ip.tcp_stream : TCPStream;
                 auto tcpStream = dyn_cast!TCPStream(_stream);
@@ -235,7 +235,7 @@ nothrow @nogc:
         return null;
     }
 
-    static if (has_ip)
+    static if (has!"tcp")
     {
         const(char)[] remote() const
             => _conn.remote_name();
@@ -339,14 +339,14 @@ protected:
     override bool validate() const
     {
         bool have_target = _stream !is null;
-        static if (has_ip)
+        static if (has!"tcp")
             have_target = have_target || _conn.has_remote();
         return have_target && (!master || _protocol != ModbusProtocol.unknown);
     }
 
     override CompletionStatus startup()
     {
-        static if (has_ip)
+        static if (has!"tcp")
         {
             if (!_stream && _conn.has_remote())
             {
@@ -424,7 +424,7 @@ protected:
             _master_address = 0;
         }
 
-        static if (has_ip)
+        static if (has!"tcp")
         {
             if (_conn.has_remote())
             {
@@ -553,7 +553,7 @@ private:
 
     ObjectRef!Stream _stream;
     bool _subscribed;
-    static if (has_ip)
+    static if (has!"tcp")
     {
         import protocol.ip.client : IPClient;
         IPClient _conn;
@@ -588,7 +588,7 @@ private:
     {
         if (_stream)
             return _stream;
-        static if (has_ip)
+        static if (has!"tcp")
             return _conn.get;
         else
             return null;

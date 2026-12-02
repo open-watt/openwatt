@@ -8,13 +8,13 @@ import urt.endian;
 import urt.result;
 import urt.uuid;
 
-import manager.features : has_tesla_vehicle;
+import manager.features : has;
 
 import protocol.tesla.vehicle_crypto;
 
 import tools.protobuf;
 
-static assert(has_tesla_vehicle, "Tesla vehicle BLE requires an AES-GCM/ECDH P-256 crypto backend");
+static assert(has!"tesla_vehicle", "Tesla vehicle BLE requires an AES-GCM/ECDH P-256 crypto backend");
 
 nothrow @nogc:
 

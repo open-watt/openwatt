@@ -1,7 +1,6 @@
 module router.pcap_server;
 
-import manager.features;
-static if (has_ip):
+version (tcp):
 
 import urt.array;
 import urt.endian;

@@ -1,6 +1,6 @@
 module protocol.ip.mld;
 
-version (NoIPv6) {} else:
+version (inet6):
 version (UseInternalIPStack):
 
 import urt.array;

@@ -17,7 +17,7 @@ import urt.util : is_aligned;
 import manager.collection;
 import manager.console;
 import manager.console.session : Session;
-import manager.features : has_gateway, has_ipv6;
+import manager.features : has;
 import manager.plugin;
 import manager.reactor;
 import manager : EventPriority, g_app;
@@ -1624,7 +1624,7 @@ nothrow @nogc:
 
         version (UseInternalIPStack)
         {
-            static if (!has_ipv6)
+            static if (!has!"inet6")
             {
                 if (family == AddressFamily.ipv6)
                     return false;
@@ -1757,7 +1757,7 @@ nothrow @nogc:
                 if (route.kind == RouteResult.Kind.forward)
                     return route.out_iface;
             }
-            static if (has_ipv6)
+            static if (has!"inet6")
             {
                 if (_stack_ptr && remote.family == AddressFamily.ipv6)
                 {
@@ -1801,7 +1801,7 @@ nothrow @nogc:
         }
     }
 
-    static if (has_ipv6)
+    static if (has!"inet6")
     {
         // The first membership also pins the outbound interface, so replies and further sends stay on that link.
         bool join(IPv6Addr group, BaseInterface iface)
@@ -2142,7 +2142,7 @@ struct IPModule
 nothrow @nogc:
 
     version (UseInternalIPStack)
-    static if (has_ipv6 && has_gateway)
+    static if (has!"ipv6_ra")
     ref IPStack stack() return
         => _stack;
 
@@ -2161,7 +2161,7 @@ nothrow @nogc:
         g_app.console.register_collection!IPAddress();
         g_app.console.register_collection!IPPool();
         g_app.console.register_collection!IPRoute();
-        static if (has_ipv6)
+        static if (has!"inet6")
         {
             g_app.console.register_collection!IPv6Address();
             g_app.console.register_collection!IPv6Pool();
@@ -2178,7 +2178,7 @@ nothrow @nogc:
 
         version (UseInternalIPStack)
         {
-            static if (has_ipv6 && has_gateway)
+            static if (has!"ipv6_ra")
             {
                 import protocol.ip.ra : RAService;
                 g_app.console.register_collection!RAService();
@@ -2195,7 +2195,7 @@ nothrow @nogc:
             import protocol.ip.tcp : tcp_print;
             g_app.console.register_command!(tcp_print, "print")("/protocol/ip/tcp", &this);
             g_app.console.register_command!(neighbour_v4_print, "print")("/protocol/ip/neighbour", &this);
-            static if (has_ipv6)
+            static if (has!"inet6")
                 g_app.console.register_command!(neighbour_v6_print, "print")("/protocol/ip/neighbour6", &this);
         }
         else version (Windows)
@@ -2260,7 +2260,7 @@ nothrow @nogc:
     }
 
     version (UseInternalIPStack)
-    static if (has_ipv6)
+    static if (has!"inet6")
     CommandState neighbour_v6_print(Session session)
     {
         import urt.mem.temp : tconcat;
@@ -2309,7 +2309,7 @@ nothrow @nogc:
             }
             if (address.family == AddressFamily.ipv6)
             {
-                static if (!has_ipv6)
+                static if (!has!"inet6")
                 {
                     session.write_line("IPv6 is unavailable in this build");
                     return null;
@@ -2413,7 +2413,7 @@ nothrow @nogc:
                     import protocol.ip.icmp : icmp_echo_cancel;
                     icmp_echo_cancel(seq);
                 }
-                else static if (has_ipv6)
+                else static if (has!"inet6")
                 {
                     import protocol.ip.icmp6 : icmp6_echo_cancel;
                     icmp6_echo_cancel(seq);
@@ -2451,7 +2451,7 @@ nothrow @nogc:
                     import protocol.ip.icmp : icmp_echo_send;
                     seq = icmp_echo_send(*stack, dst._a.ipv4.addr, iface, &on_reply!IPAddr, &on_error_v4);
                 }
-                else static if (has_ipv6)
+                else static if (has!"inet6")
                 {
                     import protocol.ip.icmp6 : icmp6_echo_send;
                     seq = icmp6_echo_send(*stack, dst._a.ipv6.addr, iface, &on_reply!IPv6Addr, &on_error_v6);
@@ -2483,7 +2483,7 @@ nothrow @nogc:
                 }
             }
 
-            static if (has_ipv6)
+            static if (has!"inet6")
             void on_error_v6(IPv6Addr from, ubyte type, ubyte code, uint data)
             {
                 import protocol.ip.icmp6 : Icmp6Type;
@@ -2649,7 +2649,7 @@ nothrow @nogc:
         Collection!IPAddress().update_all();
         Collection!IPPool().update_all();
         Collection!IPRoute().update_all();
-        static if (has_ipv6)
+        static if (has!"inet6")
         {
             Collection!IPv6Address().update_all();
             Collection!IPv6Pool().update_all();
@@ -2659,7 +2659,7 @@ nothrow @nogc:
 
         version (UseInternalIPStack)
         {
-            static if (has_ipv6 && has_gateway)
+            static if (has!"ipv6_ra")
             {
                 import protocol.ip.ra : RAService;
                 Collection!RAService().update_all();

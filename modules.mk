@@ -5,7 +5,9 @@
 # A `?` marks a weak require, taken only once its own requires are in
 # the set. A module with carriers does nothing without one in the set.
 # An umbrella owns no code; a removed require drops the umbrella instead
-# of failing.
+# of failing. Each built key is passed to D as -version=<key>; code
+# tests it with manager.features.has. What urt provides is a module in
+# the standard set; a platform whose urt port lacks it removes it.
 #
 # Selection, from the command line:
 #   MODULES   replaces the default set
@@ -21,6 +23,9 @@ $(call module, shell,         )
 $(call module, sync,          )
 $(call module, profile,       )
 $(call module, automation,    )
+$(call module, fs,            )
+$(call module, aes_gcm,       )
+$(call module, ecdsa,         )
 
 $(call module, bridge,        )
 $(call module, vlan,          )
@@ -74,7 +79,7 @@ $(call module, ble,           profile)
 $(call module, gpio,          )
 $(call module, energy,        profile)
 $(call module, tesla_twc,     )
-$(call module, tesla_vehicle, ble http_client)
+$(call module, tesla_vehicle, ble aes_gcm ecdsa)
 
 $(call umbrella, ip,          inet udp tcp)
 $(call umbrella, ipv6,        inet6 udp tcp)
@@ -92,7 +97,8 @@ mod_weak = $(patsubst %?,%,$(filter %?,$(MOD_REQ_$1)))
 mod_ready = $(if $(filter-out $(MOD_SET),$(call mod_hard,$1)),,y)
 mod_add = $(if $(filter $1,$(MOD_SET)),,$(eval MOD_SET += $1)$(eval MOD_WHY_$1 := $2))
 mod_chain = $1$(if $(filter @%,$(MOD_WHY_$1)), ($(MOD_LABEL_$(MOD_WHY_$1))), <- $(call mod_chain,$(MOD_WHY_$1)))
-mod_refuse = $(if $(filter $1,$(MOD_UMBRELLAS)),$(eval MOD_DROPPED += $1),$(eval MOD_ERRORS += WITHOUT=$2:~required~by~$(subst $(mod_space),~,$(call mod_chain,$1))))
+mod_barred_by = $(if $(filter $1,$(WITHOUT)),WITHOUT,$(if $(filter $1,$(BOARD_WITHOUT)),BOARD_WITHOUT,$(if $(filter $1,$(PLATFORM_WITHOUT)),PLATFORM_WITHOUT,WITHOUT)))
+mod_refuse = $(if $(filter $1,$(MOD_UMBRELLAS)),$(eval MOD_DROPPED += $1),$(eval MOD_ERRORS += $(call mod_barred_by,$2)=$2:~required~by~$(subst $(mod_space),~,$(call mod_chain,$1))))
 mod_visit_hard = $(foreach k,$(call mod_hard,$1),$(if $(filter $k,$(MOD_BARRED)),$(call mod_refuse,$1,$k),$(call mod_add,$k,$1)))
 mod_visit_weak = $(foreach k,$(call mod_weak,$1),$(if $(filter $k,$(MOD_BARRED) $(MOD_SET)),,$(if $(call mod_ready,$k),$(call mod_add,$k,$1))))
 mod_close = $(foreach m,$(filter-out $(MOD_VISITED),$(MOD_SET)),$(eval MOD_VISITED += $m)$(call mod_visit_hard,$m))$(foreach m,$(MOD_SET),$(call mod_visit_weak,$m))$(if $(filter-out $(MOD_VISITED),$(MOD_SET)),$(call mod_close))
@@ -108,4 +114,4 @@ define mod_newline
 
 endef
 mod_uncarried = $(foreach m,$(MOD_SET),$(if $(MOD_CARRIERS_$m),$(if $(filter $(MOD_CARRIERS_$m),$(MOD_SET)),,$m)))
-mod_explain = $(foreach m,$(MOD_SET),$(info $(call mod_chain,$m)))
+mod_explain = $(foreach l,$(MOD_EXPLAIN),$(info $(subst ~, ,$l)))

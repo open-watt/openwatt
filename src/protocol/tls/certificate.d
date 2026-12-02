@@ -1,7 +1,6 @@
 module protocol.tls.certificate;
 
-version (NoTLS) {}
-else
+version (tls)
 {
 
 import urt.array;

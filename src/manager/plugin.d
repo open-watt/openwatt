@@ -8,6 +8,8 @@ version (unittest) enum has_application_shutdown = true;
 else version (Embedded) enum has_application_shutdown = false;
 else enum has_application_shutdown = true;
 
+enum bool full_tier = has!"dns" || has!"ntp" || has!"snmp" || has!"ppp" || has!"telnet" || has!"mqtt" || has!"mqtt_broker" || has!"esphome" || has!"goodwe" || has!"can" || has!"obd" || has!"ezsp" || has!"cpc" || has!"spinel" || has!"zigbee" || has!"ble" || has!"gpio" || has!"energy" || has!"tesla_twc" || has!"tesla_vehicle";
+
 enum ModulePhase : ubyte
 {
     pre_init,
@@ -101,90 +103,87 @@ ModuleRegistration[] collect_modules()
     import router.port;
     result ~= collect_module!(router.port)();
 
-    static if (has_switch)
+    version (SmartEVSE)
     {
-        version (SmartEVSE)
+        import driver.boards.smartevse;
+        result ~= collect_module!(driver.boards.smartevse)();
+    }
+
+    version (linux)
+    {
+        import driver.linux.fdwatch;
+        result ~= collect_module!(driver.linux.fdwatch)();
+        import driver.linux.netlink;
+        result ~= collect_module!(driver.linux.netlink)();
+        import driver.linux.netlink_write;
+        result ~= collect_module!(driver.linux.netlink_write)();
+        version (KernelMirror)
         {
-            import driver.boards.smartevse;
-            result ~= collect_module!(driver.boards.smartevse)();
-        }
-
-        version (linux)
-        {
-            import driver.linux.fdwatch;
-            result ~= collect_module!(driver.linux.fdwatch)();
-            import driver.linux.netlink;
-            result ~= collect_module!(driver.linux.netlink)();
-            import driver.linux.netlink_write;
-            result ~= collect_module!(driver.linux.netlink_write)();
-            version (KernelMirror)
-            {
-                import driver.linux.bridge;
-                result ~= collect_module!(driver.linux.bridge)();
-                import driver.linux.netlink_dump;
-                result ~= collect_module!(driver.linux.netlink_dump)();
-            }
-        }
-
-        import router.pcap;
-        result ~= collect_module!(router.pcap)();
-
-        import router.stream;
-        result ~= collect_module!(router.stream)();
-        result ~= collect_module!(router.stream.bridge)();
-        version (Embedded) {}
-        else
-            result ~= collect_module!(router.stream.console)();
-        result ~= collect_module!(router.stream.duplex)();
-        result ~= collect_module!(router.stream.file)();
-        result ~= collect_module!(router.stream.memory)();
-        result ~= collect_module!(router.stream.serial)();
-        version (ESP32_C3)
-            result ~= collect_module!(router.stream.usb_serial)();
-        else version (ESP32_C5)
-            result ~= collect_module!(router.stream.usb_serial)();
-        else version (ESP32_C6)
-            result ~= collect_module!(router.stream.usb_serial)();
-        else version (ESP32_H2)
-            result ~= collect_module!(router.stream.usb_serial)();
-        else version (ESP32_P4)
-            result ~= collect_module!(router.stream.usb_serial)();
-        else version (ESP32_S2)
-            result ~= collect_module!(router.stream.usb_serial)();
-        else version (ESP32_S3)
-            result ~= collect_module!(router.stream.usb_serial)();
-        else version (ESP32_S31)
-            result ~= collect_module!(router.stream.usb_serial)();
-
-        import manager.console.session;
-        result ~= collect_module!(manager.console.session)();
-
-        import router.iface;
-        result ~= collect_module!(router.iface)();
-        result ~= collect_module!(router.iface.bridge)();
-        result ~= collect_module!(router.iface.i2c)();
-        result ~= collect_module!(router.iface.wifi)();
-        result ~= collect_module!(router.iface.wpan)();
-        version (BL808)
-        {
-            import driver.bl808.xram;
-            result ~= collect_module!(driver.bl808.xram)();
-        }
-
-        import driver.ethernet, driver.wifi, driver.wpan;
-        result ~= collect_module!(driver.ethernet)();
-        result ~= collect_module!(driver.wifi)();
-        static if (is(WpanModule))
-            result ~= collect_module!(driver.wpan)();
-
-        static if (has_sfp)
-        {
-            import driver.sfp;
-            result ~= collect_module!(driver.sfp)();
+            import driver.linux.bridge;
+            result ~= collect_module!(driver.linux.bridge)();
+            import driver.linux.netlink_dump;
+            result ~= collect_module!(driver.linux.netlink_dump)();
         }
     }
 
-    static if (has_all)
+    import router.pcap;
+    result ~= collect_module!(router.pcap)();
+
+    import router.stream;
+    result ~= collect_module!(router.stream)();
+    result ~= collect_module!(router.stream.bridge)();
+    version (Embedded) {}
+    else
+        result ~= collect_module!(router.stream.console)();
+    result ~= collect_module!(router.stream.duplex)();
+    result ~= collect_module!(router.stream.file)();
+    result ~= collect_module!(router.stream.memory)();
+    result ~= collect_module!(router.stream.serial)();
+    version (ESP32_C3)
+        result ~= collect_module!(router.stream.usb_serial)();
+    else version (ESP32_C5)
+        result ~= collect_module!(router.stream.usb_serial)();
+    else version (ESP32_C6)
+        result ~= collect_module!(router.stream.usb_serial)();
+    else version (ESP32_H2)
+        result ~= collect_module!(router.stream.usb_serial)();
+    else version (ESP32_P4)
+        result ~= collect_module!(router.stream.usb_serial)();
+    else version (ESP32_S2)
+        result ~= collect_module!(router.stream.usb_serial)();
+    else version (ESP32_S3)
+        result ~= collect_module!(router.stream.usb_serial)();
+    else version (ESP32_S31)
+        result ~= collect_module!(router.stream.usb_serial)();
+
+    import manager.console.session;
+    result ~= collect_module!(manager.console.session)();
+
+    import router.iface;
+    result ~= collect_module!(router.iface)();
+    result ~= collect_module!(router.iface.bridge)();
+    result ~= collect_module!(router.iface.i2c)();
+    result ~= collect_module!(router.iface.wifi)();
+    result ~= collect_module!(router.iface.wpan)();
+    version (BL808)
+    {
+        import driver.bl808.xram;
+        result ~= collect_module!(driver.bl808.xram)();
+    }
+
+    import driver.ethernet, driver.wifi, driver.wpan;
+    result ~= collect_module!(driver.ethernet)();
+    result ~= collect_module!(driver.wifi)();
+    static if (is(WpanModule))
+        result ~= collect_module!(driver.wpan)();
+
+    static if (has!"sfp")
+    {
+        import driver.sfp;
+        result ~= collect_module!(driver.sfp)();
+    }
+
+    static if (full_tier)
     {
         import driver.power.regulator;
         result ~= collect_module!(driver.power.regulator)();
@@ -213,7 +212,7 @@ ModuleRegistration[] collect_modules()
         result ~= collect_module!(protocol.gpio)();
         result ~= collect_module!(protocol.http)();
         result ~= collect_module!(protocol.ip)();
-        static if (has_modbus)
+        static if (has!"modbus")
             result ~= collect_module!(protocol.modbus)();
         result ~= collect_module!(protocol.mqtt)();
         result ~= collect_module!(protocol.ntp)();
@@ -225,7 +224,7 @@ ModuleRegistration[] collect_modules()
         result ~= collect_module!(protocol.tesla)();
         result ~= collect_module!(protocol.zigbee)();
 
-        static if (has_tls)
+        static if (has!"tls")
         {
             import protocol.tls;
             result ~= collect_module!(protocol.tls)();
@@ -245,7 +244,7 @@ ModuleRegistration[] collect_modules()
     }
     else
     {
-        static if (has_ip)
+        static if (has!"ip_stack")
         {
             import protocol.ip;
             import protocol.dhcp;
@@ -253,19 +252,19 @@ ModuleRegistration[] collect_modules()
             result ~= collect_module!(protocol.dhcp)();
         }
 
-        static if (has_http)
+        static if (has!"http_server" || has!"http_client")
         {
             import protocol.http;
             result ~= collect_module!(protocol.http)();
         }
 
-        static if (has_tls)
+        static if (has!"tls")
         {
             import protocol.tls;
             result ~= collect_module!(protocol.tls)();
         }
 
-        static if (has_ota)
+        static if (has!"ota")
         {
             import apps.automation;
             result ~= collect_module!(apps.automation)();
@@ -274,7 +273,7 @@ ModuleRegistration[] collect_modules()
             result ~= collect_module!(apps.ota)();
         }
 
-        static if (has_api)
+        static if (has!"api")
         {
             import apps.api;
             result ~= collect_module!(apps.api)();

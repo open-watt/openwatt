@@ -12,9 +12,9 @@ import router.iface;
 import router.iface.endpoint : UDPEndpoint, foreach_ether_station;
 import router.iface.ethernet;
 
-static if (has_ip)
+static if (has!"ip_stack")
     import protocol.ip.address : IPAddress;
-static if (has_rdp)
+static if (has!"rdp")
     import router.iface.rdp : RDPEndpoint;
 
 nothrow @nogc:
@@ -39,7 +39,7 @@ struct BoundEndpoint
     union
     {
         UDPEndpoint* udp;
-        static if (has_rdp)
+        static if (has!"rdp")
             RDPEndpoint* rdp;
     }
 }
@@ -212,7 +212,7 @@ void collect_udp_bindings(const(InetAddress)[] bind, const(ObjectRef!BaseInterfa
             add_binding(result, station, InetAddress(station.mac.b, default_port));
     });
 
-    static if (has_ip)
+    static if (has!"ip_stack")
     {
         foreach (configured; Collection!IPAddress().values)
         {

@@ -1,6 +1,6 @@
 module protocol.ip.nd;
 
-version (NoIPv6) {} else:
+version (inet6):
 version (UseInternalIPStack):
 
 import urt.array;
@@ -14,7 +14,7 @@ import urt.time;
 import manager.base;
 import manager.collection;
 import manager.expression : NamedArgument;
-import manager.features : has_gateway;
+import manager.features : has;
 
 import router.iface;
 import router.iface.endpoint : foreach_ether_station;
@@ -192,7 +192,7 @@ void on_router_solicit(ref IPStack stack, ref const IPv6Header ip, const(ubyte)[
     version (DebugND)
         write_log(Severity.debug_, "nd", null, "rx router-solicit from ", source, " on ", iface.name);
 
-    static if (has_gateway)
+    static if (has!"ipv6_ra")
     {
         import protocol.ip.ra : RAService;
         foreach (service; Collection!RAService().values)
@@ -816,7 +816,7 @@ void send_neighbour_advert(ref IPStack stack, IPv6Addr target, IPv6Addr destinat
     enum uint flag_solicited = 0x4000_0000;
     enum uint flag_override = 0x2000_0000;
     uint flags = flag_override | (solicited ? flag_solicited : 0);
-    static if (has_gateway)
+    static if (has!"ip_forward")
         flags |= flag_router;
 
     align(size_t.sizeof) ubyte[IPv6Header.sizeof + 32] buffer = void;

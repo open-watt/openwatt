@@ -101,14 +101,21 @@ endif
 # -- Module selection ----------------------------------------------------
 # The legacy variables give the default set; the resolved set projects back onto the smallest tier that compiles it.
 
+# What urt lacks on this platform cannot be selected; a board.mk drops more from its default set with BOARD_WITHOUT.
+override PLATFORM_WITHOUT += $(if $(filter 1,$(USE_MBEDTLS))$(filter windows,$(OS)),,aes_gcm) \
+    $(if $(filter 1,$(USE_SPIFFS) $(USE_LITTLEFS))$(filter windows linux ubuntu freebsd,$(OS)),,fs)
+
 include modules.mk
 
-LEGACY_MODS_switch := shell sync profile bridge vlan udp rdp pcap serial wifi wpan ethernet i2c spi sfp modbus sunspec
+# No source tier carries these; they build exactly as selected.
+MOD_UNTIERED := aes_gcm ecdsa fs
+
+LEGACY_MODS_switch := $(MOD_UNTIERED) shell sync profile bridge vlan udp rdp pcap serial wifi wpan ethernet i2c spi sfp modbus sunspec
 LEGACY_MODS_switch-ip := $(LEGACY_MODS_switch) ip_stack inet inet6 tcp ip_forward ipv6_ra dhcp_client dhcp_server
 LEGACY_MODS_switch-http := $(LEGACY_MODS_switch-ip) http_server http_client http_binding websocket http_files api ota automation
 LEGACY_MODS_switch-https := $(LEGACY_MODS_switch-http) tls
 
-LEGACY_BARRED := $(if $(filter 0,$(MODBUS)),modbus) $(if $(filter 0,$(HTTP_CLIENT)),http_client) \
+LEGACY_BARRED = $(if $(filter 0,$(MODBUS)),modbus) $(if $(filter 0,$(HTTP_CLIENT)),http_client) \
     $(if $(filter 0,$(HTTP_FILESERVER)),http_files) $(if $(filter 0,$(IPV6)),inet6) \
     $(if $(filter 0,$(GATEWAY)),ip_forward ipv6_ra dhcp_server) $(if $(filter 0,$(RDP)),rdp) \
     $(if $(filter 0,$(SFP)),sfp) $(if $(filter 1,$(HEADLESS)),shell)
@@ -116,7 +123,8 @@ LEGACY_BARRED := $(if $(filter 0,$(MODBUS)),modbus) $(if $(filter 0,$(HTTP_CLIEN
 mod_comma := ,
 LEGACY_CLI := $(foreach v,FEATURES HEADLESS MODBUS HTTP_CLIENT HTTP_FILESERVER IPV6 GATEWAY RDP SFP,$(if $(filter command line,$(origin $v)),$v))
 $(foreach v,$(LEGACY_CLI),$(warning $v= is deprecated; select modules with MODULES$(mod_comma) WITH and WITHOUT))
-$(foreach v,MODULES WITH WITHOUT,$(foreach t,$($v),$(if $(findstring %,$t)$(findstring ?,$t),$(error $v: '$t' is not a module name))))
+$(foreach v,MODULES WITH WITHOUT PLATFORM_WITHOUT BOARD_WITHOUT,$(foreach t,$($v),$(if $(findstring %,$t)$(findstring ?,$t),$(error $v: '$t' is not a module name))))
+$(foreach t,$(filter $(PLATFORM_WITHOUT),$(MODULES) $(WITH)),$(error $t is not available on PLATFORM=$(PLATFORM)))
 
 ifneq ($(origin MODULES),command line)
     $(call mod_root,default,default FEATURES=$(FEATURES),$(if $(filter full,$(FEATURES)),full,$(addsuffix ?,$(LEGACY_MODS_$(FEATURES)))))
@@ -130,7 +138,7 @@ else
     MOD_LEGACY_BARRED := $(if $(LEGACY_CLI),$(LEGACY_BARRED))
 endif
 $(call mod_root,with,WITH,$(WITH))
-$(call mod_resolve,$(MOD_ROOTS) with,$(WITHOUT) $(filter-out $(WITH),$(MOD_LEGACY_BARRED)))
+$(call mod_resolve,$(MOD_ROOTS) with,$(WITHOUT) $(PLATFORM_WITHOUT) $(filter-out $(WITH),$(MOD_LEGACY_BARRED) $(BOARD_WITHOUT)))
 $(mod_report)
 
 MOD_TIER := $(firstword $(foreach t,switch switch-ip switch-http switch-https,$(if $(filter-out $(LEGACY_MODS_$t) $(MOD_UMBRELLAS),$(MOD_SET)),,$t)) full)
@@ -145,6 +153,15 @@ override GATEWAY := $(call legacy_axis,ip_forward dhcp_server ipv6_ra,1,0,$(GATE
 override RDP := $(call legacy_axis,rdp,1,0,$(RDP))
 override SFP := $(call legacy_axis,sfp,1,0,$(SFP))
 override HEADLESS := $(call legacy_axis,shell,0,1,$(HEADLESS))
+
+# Until the code is boxed per module, the versions describe what the projected tier compiles.
+MOD_SELECTED := $(MOD_SET)
+MOD_EXPLAIN := $(foreach m,$(MOD_SET),$(subst $(mod_space),~,$(call mod_chain,$m)))
+$(call mod_root,build,FEATURES=$(FEATURES),$(if $(filter full,$(FEATURES)),full,$(addsuffix ?,$(LEGACY_MODS_$(FEATURES)))))
+$(call mod_resolve,build,$(LEGACY_BARRED) $(filter-out $(MOD_SELECTED),$(MOD_UNTIERED)))
+$(mod_report)
+MOD_BUILD := $(MOD_SET)
+MOD_SET := $(MOD_SELECTED)
 
 # -- Source-tree subset per preset ---------------------------------------
 # main.d at $(SRCDIR) root is always included by the main Makefile.
@@ -164,72 +181,21 @@ FEATURE_DIRS := $(FEATURE_DIRS_$(FEATURES))
 
 ifeq ($(MODBUS),0)
     FEATURE_DIRS := $(filter-out protocol/modbus,$(FEATURE_DIRS))
-    FEATURE_DFLAGS += $(VERSION_FLAG)NoModbus
 endif
-ifeq ($(HTTP_CLIENT),0)
-    FEATURE_DFLAGS += $(VERSION_FLAG)NoHTTPClient
-endif
-ifeq ($(HTTP_FILESERVER),0)
-    FEATURE_DFLAGS += $(VERSION_FLAG)NoHTTPFileServer
-endif
-ifeq ($(IPV6),0)
-    FEATURE_DFLAGS += $(VERSION_FLAG)NoIPv6
-endif
-ifeq ($(GATEWAY),0)
-    FEATURE_DFLAGS += $(VERSION_FLAG)NoGateway
-endif
-ifeq ($(RDP),1)
-    FEATURE_DFLAGS += $(VERSION_FLAG)HasRDP
-else
+ifeq ($(RDP),0)
     FEATURE_EXCLUDES += router/iface/rdp.d manager/sync/udp_server.d
 endif
-ifeq ($(SFP),1)
-    FEATURE_DFLAGS += $(VERSION_FLAG)HasSFP
-else
+ifeq ($(SFP),0)
     FEATURE_EXCLUDES += router/iface/sfp.d router/iface/sff8472.d driver/sfp.d driver/baremetal/sfp.d
 endif
-
-# Explicit source roots must match manager.features.has_tesla_vehicle.
-ifeq ($(filter windows,$(OS))$(filter 1,$(USE_MBEDTLS)),)
+ifeq ($(filter tesla_vehicle,$(MOD_BUILD)),)
     FEATURE_EXCLUDES += protocol/tesla/vehicle_%.d
 endif
 
-# -- D version flags per preset ------------------------------------------
-# Defaults are "everything on" so builds that don't run features.mk
-# (Visual Studio, fresh checkouts, ad-hoc tools) get a full standalone
-# instance. Reduced tiers emit -version=No* flags to opt out.
-
-ifeq ($(FEATURES),switch)
-    FEATURE_DFLAGS += $(VERSION_FLAG)NoAll
-    FEATURE_DFLAGS += $(VERSION_FLAG)NoHTTP
-    FEATURE_DFLAGS += $(VERSION_FLAG)NoIP
-    FEATURE_DFLAGS += $(VERSION_FLAG)NoIPv6
-    FEATURE_DFLAGS += $(VERSION_FLAG)NoTLS
-endif
-ifeq ($(FEATURES),switch-ip)
-    FEATURE_DFLAGS += $(VERSION_FLAG)NoAll
-    FEATURE_DFLAGS += $(VERSION_FLAG)NoHTTP
-    FEATURE_DFLAGS += $(VERSION_FLAG)NoTLS
-endif
-ifeq ($(FEATURES),switch-http)
-    FEATURE_DFLAGS += $(VERSION_FLAG)NoAll
-    FEATURE_DFLAGS += $(VERSION_FLAG)NoTLS
-    FEATURE_DFLAGS += $(VERSION_FLAG)HasAPI
-    FEATURE_DFLAGS += $(VERSION_FLAG)HasOTA
-endif
-ifeq ($(FEATURES),switch-https)
-    FEATURE_DFLAGS += $(VERSION_FLAG)NoAll
-    FEATURE_DFLAGS += $(VERSION_FLAG)HasAPI
-    FEATURE_DFLAGS += $(VERSION_FLAG)HasOTA
-endif
-# minimal (deferred) would additionally emit -version=NoSwitch.
+FEATURE_DFLAGS += $(addprefix $(VERSION_FLAG),$(MOD_BUILD))
 
 ifeq ($(FRAMING_DIAGNOSTICS),1)
     FEATURE_DFLAGS += $(VERSION_FLAG)FramingDiagnostics
-endif
-
-ifeq ($(HEADLESS),1)
-    FEATURE_DFLAGS += $(VERSION_FLAG)Headless
 endif
 
 # =======================================================================
@@ -237,12 +203,12 @@ endif
 #
 # Confirmed cross-layer link errors at SWITCH (manager/router code
 # referencing protocol/* symbols, even though protocol/ isn't compiled in).
-# Each needs a move, split, or `static if (has_all)` gate:
+# Each needs a move, split, or a module box:
 #
 #   manager/certificate.d          -> protocol.http.{message,client,server,websocket}
 #                                     move/split to apps/ or protocol/tls/
 #   manager/sync/ws_server.d       -> protocol.http.{server,websocket}
-#                                     move out of manager/sync/, gate at has_all
+#                                     move out of manager/sync/, box as websocket
 #   manager/console/session.d      -> protocol.telnet.stream
 #                                     telnet should register itself as a transport;
 #                                     console core shouldn't know it exists
@@ -255,7 +221,7 @@ endif
 #                                     (currently masked by including protocol/modbus
 #                                      in SWITCH; revisit when modbus splits)
 #   router/pcap.d                  -> protocol.zigbee.iface
-#                                     gate the zigbee-aware pcap encoding at has_all
+#                                     box the zigbee-aware pcap encoding as zigbee
 #
 # Deeper refactors (prerequisites for MINIMAL):
 #
@@ -264,7 +230,7 @@ endif
 #   manager/console/argument.d     router-type convertVariants
 #                                  -> extract to router/console_args.d
 #   manager/sync/peer.d            packet-forwarding via router.iface
-#                                  -> split or static if (has_switch)
+#                                  -> split, or box the forwarding
 #
 # Protocol/module internal splits (matches the radio-coprocessor topology
 # discussion -- fabric layer is switch-tier, control layer is full-tier):

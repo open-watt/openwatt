@@ -10,7 +10,7 @@ import urt.log;
 import urt.time;
 
 import manager.collection;
-import manager.features : has_gateway, has_ipv6;
+import manager.features : has;
 
 import router.iface;
 import router.iface.endpoint : ether_transport_input;
@@ -90,7 +90,7 @@ nothrow @nogc:
     {
         neighbour_v4.send_request = &v4_send_request;
         neighbour_v4.drain        = &v4_drain;
-        static if (has_ipv6)
+        static if (has!"inet6")
         {
             neighbour_v6.send_request = &v6_send_request;
             neighbour_v6.drain        = &v6_drain;
@@ -113,7 +113,7 @@ nothrow @nogc:
         dispatch(pkt, r, firewall_v4);
     }
 
-    static if (has_ipv6)
+    static if (has!"inet6")
     {
 
     void output_v6(Packet* pkt, BaseInterface iface_hint = null)
@@ -143,7 +143,7 @@ nothrow @nogc:
             igmp_update(this, now);
             tcp_tick(this, now);
         }
-        static if (has_ipv6)
+        static if (has!"inet6")
         {
             nd_update(this, now);
             neighbour_v6.tick(now);
@@ -236,7 +236,7 @@ nothrow @nogc:
         return best;
     }
 
-    static if (has_ipv6)
+    static if (has!"inet6")
     {
 
     IPv6Addr select_source_v6(IPv6Addr dst, BaseInterface iface_hint)
@@ -374,7 +374,7 @@ nothrow @nogc:
 
     ref inout(NeighbourCache!IPAddr) neighbour_v4_cache() inout pure return
         => neighbour_v4;
-    static if (has_ipv6)
+    static if (has!"inet6")
     ref inout(NeighbourCache!IPv6Addr) neighbour_v6_cache() inout pure return
         => neighbour_v6;
 
@@ -394,7 +394,7 @@ private:
                 break;
             case EtherType.ip4:
                 return ingress_v4(pkt, iface);
-            static if (has_ipv6)
+            static if (has!"inet6")
             {
             case EtherType.ip6:
                 return ingress_v6(pkt, iface);
@@ -452,7 +452,7 @@ private:
         dispatch(pkt, r, firewall_v4, true);
     }
 
-    static if (has_ipv6)
+    static if (has!"inet6")
     void ingress_v6(Packet* pkt, BaseInterface iface)
     {
         if (pkt.data.length < IPv6Header.sizeof)
@@ -522,7 +522,7 @@ private:
                 return;
             case RouteResult.Kind.forward:
             {
-                static if (!has_gateway)
+                static if (!has!"ip_forward")
                     if (transit)
                         return packet_free(pkt);
                 if (pkt.data.length < IPv4Header.sizeof)
@@ -553,7 +553,7 @@ private:
         }
     }
 
-    static if (has_ipv6)
+    static if (has!"inet6")
     {
 
     void dispatch_v6(Packet* pkt, ref RouteResult6 r, BaseInterface in_iface)
@@ -563,7 +563,7 @@ private:
             case RouteResult6.Kind.none:
                 version (DebugIP)
                     log.trace("no route for v6 packet");
-                static if (has_gateway)
+                static if (has!"ip_forward")
                     if (in_iface)
                         icmp6_send_error(this, Icmp6Type.dest_unreachable, Icmp6DestUnreachableCode.no_route, pkt, in_iface);
                 return packet_free(pkt);
@@ -576,7 +576,7 @@ private:
                 return;
             case RouteResult6.Kind.forward:
             {
-                static if (!has_gateway)
+                static if (!has!"ip_forward")
                     if (in_iface)
                         return packet_free(pkt);
                 if (pkt.data.length < IPv6Header.sizeof)
@@ -724,7 +724,7 @@ private:
         return null;
     }
 
-    static if (has_ipv6)
+    static if (has!"inet6")
     BaseInterface resolve_connected_iface_v6(IPv6Addr ip)
     {
         foreach (a; Collection!IPv6Address().values)
@@ -756,7 +756,7 @@ private:
         return route_lookup_v4_dst(IPAddr(h.dst));
     }
 
-    static if (has_ipv6)
+    static if (has!"inet6")
     RouteResult6 route_lookup_v6(const(Packet)* pkt, BaseInterface iface_hint = null)
     {
         if (pkt.length < IPv6Header.sizeof)
@@ -867,7 +867,7 @@ private:
         frame_and_send(pkt, iface, link_addr);
     }
 
-    static if (has_ipv6)
+    static if (has!"inet6")
     {
         void v6_send_request(IPv6Addr target, BaseInterface iface)
         {
@@ -883,7 +883,7 @@ private:
 
     NeighbourCache!IPAddr neighbour_v4;
     FirewallChains firewall_v4;
-    static if (has_ipv6)
+    static if (has!"inet6")
     {
         NeighbourCache!IPv6Addr neighbour_v6;
         FirewallChains firewall_v6;
@@ -893,7 +893,7 @@ private:
 }
 
 
-static if (has_ipv6)
+static if (has!"inet6")
 {
     // RFC 6724 rules 2 and 3: a deprecated global address still outranks link-local for a global destination
     private IPv6Addr preferred_source_v6(BaseInterface iface)
@@ -924,7 +924,7 @@ unittest
     assert(!route_preferred(48, 1, true, 64, 10));
     assert(!route_preferred(64, 10, true, 64, 10));
 
-    static if (has_ipv6)
+    static if (has!"inet6")
     {
         align(size_t.sizeof) ubyte[IPv6Header.sizeof + 8] data;
         auto ip = cast(IPv6Header*)data.ptr;
@@ -949,7 +949,7 @@ unittest
 
 unittest
 {
-    static if (has_ipv6 && has_gateway)
+    static if (has!"ipv6_ra")
     {
         import urt.mem : free;
         import manager.base : ObjectFlags;

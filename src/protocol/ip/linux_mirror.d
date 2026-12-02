@@ -38,7 +38,7 @@ import urt.util : min;
 import manager;
 import manager.base;
 import manager.collection;
-import manager.features : has_ipv6;
+import manager.features : has;
 
 import router.iface;
 
@@ -87,7 +87,7 @@ enum ESRCH         = 3;
 enum ENODEV        = 19;
 enum EADDRNOTAVAIL = 99;
 
-static if (has_ipv6)
+static if (has!"inet6")
     alias Mirrored = AliasSeq!(IPAddress, IPRoute, IPv6Address, IPv6Route);
 else
     alias Mirrored = AliasSeq!(IPAddress, IPRoute);

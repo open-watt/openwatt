@@ -21,7 +21,7 @@ import urt.string;
 
 import manager;
 import manager.collection;
-import manager.features : has_ipv6;
+import manager.features : has;
 import manager.plugin;
 import manager.console;
 import manager.console.session;
@@ -59,7 +59,7 @@ nothrow @nogc:
     {
         g_app.console.register_command!(print_cmd, "print")("/system/linux", &this);
         g_app.console.register_command!(neighbour_v4_print, "print")("/protocol/ip/neighbour", &this);
-        static if (has_ipv6)
+        static if (has!"inet6")
             g_app.console.register_command!(neighbour_v6_print, "print")("/protocol/ip/neighbour6", &this);
     }
 
@@ -97,7 +97,7 @@ nothrow @nogc:
         return neighbour_print(session, AF_INET);
     }
 
-    static if (has_ipv6)
+    static if (has!"inet6")
     CommandState neighbour_v6_print(Session session)
     {
         return neighbour_print(session, AF_INET6);
