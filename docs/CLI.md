@@ -164,8 +164,8 @@ peak pages per category (and page allocations that failed), in debug builds (or 
 their page lacked the head or tail room asked of it (once there are any; each framing site also logs a
 warning on its 1st, 2nd, 4th, 8th... copy), main stack use,
 uptime, wall time and whether the saved configuration is dirty, plus the reset reason where the
-platform has one. The build is the source revision the image came from
-(`git describe --always --dirty`, or `unknown` where the build had none). Given property names
+platform has one. The `build` field shows the release version or source revision. If neither is
+available, it shows `unknown`. Given property names
 instead, it prints only those values, one per line: `build`, `hostname`, `node-id`, `os`,
 `processor`, `total`, `used`, `peak`, `largest`, `ext-total`, `ext-used`, `ext-peak`,
 `ext-largest`, `stack-peak`, `stack-size`, `uptime`, `time`, `config-dirty`, `reset-reason`.
