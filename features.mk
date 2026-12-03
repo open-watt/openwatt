@@ -103,7 +103,7 @@ endif
 
 # What urt lacks on this platform cannot be selected; a board.mk drops more from its default set with BOARD_WITHOUT.
 override PLATFORM_WITHOUT += $(if $(filter 1,$(USE_MBEDTLS))$(filter windows,$(OS)),,aes_gcm) \
-    $(if $(filter 1,$(USE_SPIFFS) $(USE_LITTLEFS))$(filter windows linux ubuntu freebsd,$(OS)),,fs)
+    $(if $(filter 1,$(USE_SPIFFS) $(USE_LITTLEFS))$(filter windows linux ubuntu freebsd,$(OS))$(if $(filter bk7231n,$(PLATFORM)),$(BK_TUYA_UF_LIB)),,fs)
 
 include modules.mk
 

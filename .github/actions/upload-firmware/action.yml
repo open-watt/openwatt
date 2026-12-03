@@ -1,0 +1,32 @@
+name: Upload firmware
+description: Publish firmware and its standalone OTA artifact when available.
+inputs:
+  name:
+    description: Firmware artifact name
+    required: true
+  path:
+    description: Paths to the firmware images
+    required: true
+  ota-path:
+    description: Path to a separate OTA image
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - name: Upload firmware image
+      uses: actions/upload-artifact@v6
+      with:
+        name: ${{ inputs.name }}
+        path: ${{ inputs.path }}
+        if-no-files-found: error
+        overwrite: true
+
+    - name: Upload OTA image
+      if: inputs.ota-path != ''
+      uses: actions/upload-artifact@v6
+      with:
+        name: ${{ inputs.name }}_ota
+        path: ${{ inputs.ota-path }}
+        if-no-files-found: error
+        overwrite: true

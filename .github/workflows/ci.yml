@@ -205,9 +205,17 @@ jobs:
             build_name: stm32h7_devebox-h7xx-m
             size_key: devebox-h7xx-m
           - platform: bk7231n
+            runner: ubuntu-24.04
             toolchain: arm-none-eabi
+            packages: gcc-arm-none-eabi picolibc-arm-none-eabi python3.12-venv
+            sdk_ref: 244bdfe86a1dd4324038814f3ebb8ebb24117dfb
+            uf_ref: 0eff617610cc97e0d134bb8136cebb518a2a403b
+            uf_sha256: de97f124582080a59e2640cf59831fe18562af3779c40325dbd23bd85be5173e
+            packer_version: '4.14.4'
+            upload_image: openwatt.bin
+            ota_image: openwatt.rbl
             # The vendor SDK needs the same C library headers as the firmware.
-            make_args: BK_SDK_ROOT=.beken-sdk CC='arm-none-eabi-gcc --specs=picolibc.specs'
+            make_args: BK_SDK_ROOT=.beken-sdk BK_TUYA_UF_LIB=.beken-sdk/libtuya_iot.a CC='arm-none-eabi-gcc --specs=picolibc.specs'
       fail-fast: false
     steps:
       - name: Check out repository
@@ -235,15 +243,15 @@ jobs:
         with:
           gcc: ${{ matrix.toolchain }}-gcc
 
-      - name: Check out BK7231N SDK
+      - name: Setup BK7231N SDK
         if: matrix.platform == 'bk7231n'
-        uses: actions/checkout@v5
+        uses: ./.github/actions/setup-beken-sdk
         with:
-          repository: openshwprojects/OpenBK7231N
-          ref: 244bdfe86a1dd4324038814f3ebb8ebb24117dfb
-          path: .beken-sdk/sdk/OpenBK7231N
-          sparse-checkout: platforms/bk7231n/bk7231n_os/beken378
-          persist-credentials: false
+          runner-image: ${{ matrix.runner }}
+          sdk-ref: ${{ matrix.sdk_ref }}
+          uf-ref: ${{ matrix.uf_ref }}
+          uf-sha256: ${{ matrix.uf_sha256 }}
+          packer-version: ${{ matrix.packer_version }}
 
       - name: Build and measure image
         id: measure
@@ -253,6 +261,7 @@ jobs:
           SIZE_KEY: ${{ matrix.size_key || matrix.platform }}
           BIN_DIR: bin/${{ matrix.build_name || matrix.platform }}_release
           GCC: ${{ matrix.toolchain }}-gcc
+          BK_PACK_PYTHON: ${{ matrix.platform == 'bk7231n' && '.beken-sdk/pack-venv/bin/python' || 'python3' }}
         run: |
           build_log="$RUNNER_TEMP/firmware-build.log"
           status=0
@@ -281,14 +290,13 @@ jobs:
 
       - name: Upload firmware
         if: ${{ github.event_name == 'push' && steps.measure.outputs.packed == 'true' }}
-        uses: actions/upload-artifact@v6
+        uses: ./.github/actions/upload-firmware
         with:
           name: firmware_${{ matrix.artifact || matrix.build_name || matrix.platform }}
           path: |
-            bin/${{ matrix.build_name || matrix.platform }}_release/${{ matrix.image || 'fw.bin' }}
+            bin/${{ matrix.build_name || matrix.platform }}_release/${{ matrix.upload_image || matrix.image || 'fw.bin' }}
             bin/${{ matrix.build_name || matrix.platform }}_release/fw.uf2
-          if-no-files-found: error
-          overwrite: true
+          ota-path: ${{ matrix.ota_image && format('bin/{0}_release/{1}', matrix.build_name || matrix.platform, matrix.ota_image) || '' }}
 
   report-binary-sizes:
     runs-on: ubuntu-latest

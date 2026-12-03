@@ -34,8 +34,10 @@ import manager.signal;
 import manager.saved_config;
 import manager.system;
 
-version (UseSpiffs)   version = HasFilesystem;
-version (UseLittleFS) version = HasFilesystem;
+version (UseSpiffs)   version = HasFormatFilesystem;
+version (UseLittleFS) version = HasFormatFilesystem;
+version (HasFormatFilesystem) version = HasFilesystem;
+version (UseTuyaUF) version = HasFilesystem;
 
 nothrow @nogc:
 
@@ -449,7 +451,8 @@ nothrow @nogc:
 
         version (HasFilesystem)
         {
-            console.register_command!(fs_format, "format")("/system/fs", this);
+            version (HasFormatFilesystem)
+                console.register_command!(fs_format, "format")("/system/fs", this);
             console.register_command!(fs_info, "info")("/system/fs", this);
             console.register_command!(fs_write, "write")("/system/fs", this);
             console.register_command!(fs_read, "read")("/system/fs", this);

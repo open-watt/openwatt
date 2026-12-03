@@ -10,6 +10,7 @@ import urt.string.format : tconcat;
 import urt.time;
 
 import manager : g_app;
+import manager.config_revision : use_checksum_commit;
 import manager.features : has;
 
 import driver.system : ResetClass, ImageId, OtaImage, reset_class, reset_reason, ota_running_image, ota_accept_image, ota_previous_image, ota_revert, system_reboot;
@@ -356,6 +357,21 @@ static assert(BootState.sizeof == 72 && BootState.trusted_revision.offsetof == 0
 static assert(BootState.gesture.offsetof == 68 && BootState.pending.offsetof == 69);
 static assert(BootRecord.sizeof == 80 && BootRecord.state.offsetof == 4 && BootRecord.crc.offsetof == 76);
 
+enum boot_state_path = "conf/boot.state";
+
+static if (use_checksum_commit)
+{
+    bool valid_boot_state_revision(const(char)[] data)
+    {
+        import urt.mem : memcpy;
+        if (data.length < BootRecord.sizeof)
+            return false;
+        BootRecord record = void;
+        memcpy(&record, data.ptr, BootRecord.sizeof);
+        return record.valid();
+    }
+}
+
 bool read_state()
 {
     BootRecord record;
@@ -371,10 +387,22 @@ bool read_state()
             return false;
         size = r.size;
     }
+    else static if (use_checksum_commit)
+    {
+        import urt.mem : free, memcpy;
+        import manager.config_revision : load_config_revision;
+
+        char[] data = load_config_revision(boot_state_path, &valid_boot_state_revision);
+        if (data is null)
+            return false;
+        scope(exit) free(data);
+        memcpy(&record, data.ptr, BootRecord.sizeof);
+        size = BootRecord.sizeof;
+    }
     else
     {
         File file;
-        if (!file.open("conf/boot.state", FileOpenMode.ReadExisting))
+        if (!file.open(boot_state_path, FileOpenMode.ReadExisting))
             return false;
         scope(exit) file.close();
         if (file.get_size() != BootRecord.sizeof || !file.read((&record)[0 .. 1], size))
@@ -410,12 +438,18 @@ bool persist_state(const(ubyte)[] data)
         if (!nvs_write(nvs, "boot", data) || !nvs_commit(nvs))
             return false;
     }
+    else static if (use_checksum_commit)
+    {
+        import manager.config_revision : save_config_revision;
+        int revision;
+        return !!save_config_revision(boot_state_path, cast(const(char)[])data, revision);
+    }
     else if (!replace_state_file("conf", data))
         return false;
     return true;
 }
 
-static if (!has_nvs)
+static if (!has_nvs && !use_checksum_commit)
 {
     bool replace_state_file(const(char)[] directory, const(ubyte)[] data)
     {
@@ -514,7 +548,7 @@ unittest
     assert(write_state!persist() && _stored.trusted_revision == 7 && writes == 4);
 
     version (FreeStanding) {}
-    else static if (!has_nvs)
+    else static if (!has_nvs && !use_checksum_commit)
     {
         import urt.mem : free;
         char[256] buffer;
