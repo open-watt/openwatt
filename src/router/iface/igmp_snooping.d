@@ -1,5 +1,7 @@
 module router.iface.igmp_snooping;
 
+version (igmp_snooping):
+
 import urt.array;
 import urt.time;
 

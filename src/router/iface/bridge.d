@@ -15,8 +15,10 @@ import manager.plugin;
 import router.iface;
 import router.iface.address_table;
 import router.iface.ethernet;
-import router.iface.igmp_snooping;
 import router.iface.vlan;
+
+static if (has!"igmp_snooping")
+    import router.iface.igmp_snooping;
 
 nothrow @nogc:
 
@@ -48,11 +50,15 @@ void register_bridge_offload_hooks(PortsChangedHook ports_changed, CpuPromiscHoo
 // The attachment appears in both: it is where the domains meet.
 class BridgeInterface : EthernetStation
 {
+    static if (has!"igmp_snooping")
+        private alias SnoopProps = AliasSeq!(Prop!("igmp-snooping", igmp_snooping));
+    else
+        private alias SnoopProps = AliasSeq!();
     alias Properties = AliasSeq!(Prop!("vlan-filtering", vlan_filtering),
                                  Prop!("pvid", pvid),
                                  Prop!("ingress-filtering", ingress_filtering),
                                  Prop!("untagged-egress", untagged_egress),
-                                 Prop!("igmp-snooping", igmp_snooping),
+                                 SnoopProps,
                                  Prop!("dhcp-snooping", dhcp_snooping));
 nothrow @nogc:
 
@@ -143,14 +149,23 @@ nothrow @nogc:
         mark_set!(typeof(this), "untagged-egress")();
     }
 
+    // declared in every build so Properties can name it; builds without snooping leave it out of Properties
     final bool igmp_snooping() const
-        => _igmp_snooping;
+    {
+        static if (has!"igmp_snooping")
+            return _igmp_snooping;
+        else
+            return false;
+    }
     final void igmp_snooping(bool value)
     {
-        if (!value)
-            _mcast_snoop.clear();
-        _igmp_snooping = value;
-        mark_set!(typeof(this), "igmp-snooping")();
+        static if (has!"igmp_snooping")
+        {
+            if (!value)
+                _mcast_snoop.clear();
+            _igmp_snooping = value;
+            mark_set!(typeof(this), "igmp-snooping")();
+        }
     }
 
     final bool dhcp_snooping() const
@@ -339,7 +354,8 @@ protected:
     {
         while (_tracking_active)
             abort(_tracking_active.bridge_tag);
-        _mcast_snoop.clear();
+        static if (has!"igmp_snooping")
+            _mcast_snoop.clear();
         return super.shutdown();
     }
 
@@ -511,7 +527,8 @@ private:
                 continue;
             _members.remove(i);
             _address_table.remove_port(cast(ubyte)i, _cpu_port);
-            _mcast_snoop.remove_port(i);
+            static if (has!"igmp_snooping")
+                _mcast_snoop.remove_port(i);
             foreach (j; i .. _members.length)
                 if (auto iface = _members[j].iface)
                     iface.set_master(ObjectRef!BaseInterface(this), cast(byte)j);
@@ -629,12 +646,15 @@ private:
     }
 
     bool _vlan_filtering;
-    bool _igmp_snooping;
     bool _dhcp_snooping;
     BridgePortConfig _bridge_port = BridgePortConfig(1, false, true);
     Array!(ObjectRef!BridgePort) _members;
     AddressTable _address_table;
-    MulticastSnoop _mcast_snoop;
+    static if (has!"igmp_snooping")
+    {
+        bool _igmp_snooping;
+        MulticastSnoop _mcast_snoop;
+    }
 
     TagTracking* _tracking_free;
     TagTracking* _tracking_active;
@@ -772,7 +792,8 @@ private:
         }
 
         // broadcast, or unknown destination: flood within the packet's switching domain
-        const(MulticastSnoop.Group)* group = snooped_group(packet, src_port, address);
+        static if (has!"igmp_snooping")
+            const(MulticastSnoop.Group)* group = snooped_group(packet, src_port, address);
         foreach (i, ref member; _members)
         {
             if (i == src_port || member.offloaded || !member.iface.running)
@@ -780,8 +801,11 @@ private:
             bool eth_member = (member.iface.caps & InterfaceCaps.ethernet) != 0;
             if (eth_member != is_eth)
                 continue;
-            if (group && !_mcast_snoop.forwards_to(*group, i))
-                continue;
+            static if (has!"igmp_snooping")
+            {
+                if (group && !_mcast_snoop.forwards_to(*group, i))
+                    continue;
+            }
 
             StackPacket outgoing;
             outgoing.init_view(packet);
@@ -817,6 +841,7 @@ private:
 
     // registered multicast reaches only its members and the router ports; unregistered groups and the IGMP/MLD
     // control traffic itself still flood
+    static if (has!"igmp_snooping")
     const(MulticastSnoop.Group)* snooped_group(const(Packet)* packet, ubyte src_port, ulong address)
     {
         if (!_igmp_snooping || packet.type != PacketType.ethernet || !address.is_multicast_address)
@@ -893,7 +918,8 @@ private:
 
         TagTracking* tracking = alloc_tracking();
         bool any_succeeded = false;
-        const(MulticastSnoop.Group)* group;
+        static if (has!"igmp_snooping")
+            const(MulticastSnoop.Group)* group;
 
         ulong address = destination_address(packet);
         if (!address.is_multicast_address)
@@ -960,14 +986,18 @@ private:
         }
 
         // broadcast / unknown destination: flood within the packet's switching domain
-        group = snooped_group(packet, _local_port, address);
+        static if (has!"igmp_snooping")
+            group = snooped_group(packet, _local_port, address);
         foreach (i, ref member; _members)
         {
             bool eth_member = (member.iface.caps & InterfaceCaps.ethernet) != 0;
             if (!member.iface.running || member.offloaded || eth_member != is_eth)
                 continue;
-            if (group && !_mcast_snoop.forwards_to(*group, i))
-                continue;
+            static if (has!"igmp_snooping")
+            {
+                if (group && !_mcast_snoop.forwards_to(*group, i))
+                    continue;
+            }
 
             StackPacket outgoing;
             outgoing.init_view(packet);
@@ -1264,7 +1294,8 @@ nothrow @nogc:
     {
         g_app.console.register_collection!BridgeInterface();
         g_app.console.register_collection!BridgePort();
-        g_app.console.register_command!(mdb_print, "print")("/interface/bridge/mdb", &this);
+        static if (has!"igmp_snooping")
+            g_app.console.register_command!(mdb_print, "print")("/interface/bridge/mdb", &this);
         Collection!BridgePort().subscribe(&ports_changed);
         register_object_lifecycle_handler(&endpoint_changed);
     }
@@ -1282,6 +1313,7 @@ nothrow @nogc:
         unregister_object_lifecycle_handler(&endpoint_changed);
     }
 
+    static if (has!"igmp_snooping")
     CommandState mdb_print(Session session)
     {
         import manager.console.table;
@@ -1766,6 +1798,7 @@ unittest
     static immutable string[3] port_names = ["bridge-test-snoop-pa", "bridge-test-snoop-pb", "bridge-test-snoop-pc"];
     static immutable ubyte[4] group = [239, 1, 2, 3];
     MACAddress group_mac = MACAddress(0x01, 0x00, 0x5E, 1, 2, 3);
+    enum snooping = has!"igmp_snooping";
     auto snooper = Collection!BridgeInterface().create("bridge-test-snoop");
     snooper.igmp_snooping = true;
     snooper.dhcp_snooping = true;
@@ -1808,7 +1841,7 @@ unittest
         data.src = MACAddress(2, 0, 0, 0, 0, 0xB);
         data.ether_type = EtherType.ip4;
         hosts[1].receive(&snooped.packet);
-        assert(hosts[0].sends == sent[0] + 1 && hosts[2].sends == sent[2] + 1 + departed);
+        assert(hosts[0].sends == sent[0] + 1 && hosts[2].sends == sent[2] + 1 + departed + !snooping);
     }
 
     ip[20] = 0;
