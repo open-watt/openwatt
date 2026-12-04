@@ -5,7 +5,6 @@ version (inet6):
 version (UseInternalIPStack):
 
 import urt.array;
-import urt.endian;
 import urt.inet;
 import urt.lifetime;
 import urt.log;
@@ -20,13 +19,12 @@ import manager.expression : NamedArgument;
 
 import protocol.dhcp.lease6;
 import protocol.dhcp.message6;
+import protocol.ip.nd : link_local_of;
 import protocol.ip.pool;
-import protocol.ip : IPv6Header, IPProtocol;
 
 import router.iface;
+import router.iface.endpoint : UDPEndpoint, UDPReceiveInfo, udp_open;
 import router.iface.ethernet;
-import router.iface.mac;
-import router.iface.packet;
 
 //version = DebugDHCP6;
 
@@ -69,7 +67,6 @@ nothrow @nogc:
         if (_subscribed)
         {
             _iface.unsubscribe(&iface_state_change);
-            _iface.unsubscribe(&incoming_packet);
             _subscribed = false;
         }
         _iface = value;
@@ -127,15 +124,22 @@ protected:
         if (!_iface || !_iface.running)
             return CompletionStatus.continue_;
 
-        import protocol.ip.nd : link_local_for;
-        _server_ll = link_local_for(station.mac);
+        IPv6Addr link_local = link_local_of(_iface);
+        if (link_local == IPv6Addr.any)
+            return CompletionStatus.continue_;
         _duid = duid_ll(station.mac);
 
-        if (!_subscribed)
+        InetAddress local = InetAddress(link_local, dhcp6_server_port, 0, _iface.scope_id);
+        _udp = udp_open(&local, null, &on_datagram);
+        if (!_udp)
         {
-            _iface.subscribe(&incoming_packet, PacketFilter(ether_type: EtherType.ip6), null);
-            _iface.subscribe(&iface_state_change);
-            _subscribed = true;
+            log.error("cannot bind ", local);
+            return CompletionStatus.error;
+        }
+        if (!_udp.join(dhcp6_multicast, _iface))
+        {
+            log.error("cannot join ", dhcp6_multicast, " on ", _iface.name);
+            return CompletionStatus.error;
         }
 
         foreach (l; Collection!DHCP6Lease().values)
@@ -149,6 +153,8 @@ protected:
                 _pool.reserve_address(lease.address);
         }
 
+        _iface.subscribe(&iface_state_change);
+        _subscribed = true;
         log.info("serving DHCPv6 on ", _iface.name, " from pool ", _pool.name[]);
         return CompletionStatus.complete;
     }
@@ -158,8 +164,12 @@ protected:
         if (_subscribed)
         {
             _iface.unsubscribe(&iface_state_change);
-            _iface.unsubscribe(&incoming_packet);
             _subscribed = false;
+        }
+        if (_udp)
+        {
+            _udp.close();
+            _udp = null;
         }
         return CompletionStatus.complete;
     }
@@ -197,7 +207,7 @@ private:
     Array!IPv6Addr _dns;
     bool _subscribed;
 
-    IPv6Addr _server_ll;
+    UDPEndpoint* _udp;
     ubyte[duid_ll_size] _duid;
 
     EthernetStation station()
@@ -209,32 +219,13 @@ private:
             restart();
     }
 
-    void incoming_packet(ref const Packet pkt, BaseInterface, PacketDirection dir, void* user_data)
+    void on_datagram(UDPEndpoint*, const(void)[] data, ref UDPReceiveInfo info)
     {
-        if (!running)
-            return;
-        if (pkt.type != PacketType.ethernet || pkt.eth.ether_type != EtherType.ip6)
-            return;
-
-        const(ubyte)[] frame = cast(const(ubyte)[])pkt.data;
-        if (frame.length < IPv6Header.sizeof + 8 + 4)
-            return;
-
-        const ip = cast(const IPv6Header*)frame.ptr;
-        if (ip.version_ != 6 || ip.next_header != IPProtocol.udp)
-            return;
-        size_t udp_len = ip.payload_length.bigEndianToNative!ushort;
-        if (IPv6Header.sizeof + udp_len > frame.length || udp_len < 8)
-            return;
-
-        const(ubyte)[] udp = frame[IPv6Header.sizeof .. IPv6Header.sizeof + udp_len];
-        ushort src_port = udp[0 .. 2].bigEndianToNative!ushort;
-        ushort dst_port = udp[2 .. 4].bigEndianToNative!ushort;
-        if (src_port != dhcp6_client_port || dst_port != dhcp6_server_port)
+        if (!running || info.source.port != dhcp6_client_port)
             return;
 
         Dhcp6Parse p;
-        if (!p.init(udp[8 .. $]))
+        if (!p.init(cast(const(ubyte)[])data))
             return;
 
         const(ubyte)[] client_duid = p.client_id();
@@ -266,30 +257,27 @@ private:
                 return;         // server-originated or unknown; not ours to handle
         }
 
-        IPv6Addr client_ip = ip.src_addr;
-        MACAddress client_mac = pkt.eth.src;
-
         version (DebugDHCP6)
-            log.debug_("received ", p.type, " from ", client_ip);
+            log.debug_("received ", p.type, " from ", info.source);
 
         switch (p.type) with (Dhcp6MsgType)
         {
             case solicit:
-                handle_solicit_request(p, client_duid, client_ip, client_mac, advertise);
+                handle_solicit_request(p, client_duid, info.source, advertise);
                 break;
             case request:
             case renew:
             case rebind:
-                handle_solicit_request(p, client_duid, client_ip, client_mac, reply);
+                handle_solicit_request(p, client_duid, info.source, reply);
                 break;
             case release_:
-                handle_release(p, client_duid, client_ip, client_mac);
+                handle_release(p, client_duid, info.source);
                 break;
             case decline:
-                handle_decline(p, client_duid, client_ip, client_mac);
+                handle_decline(p, client_duid, info.source);
                 break;
             case info_request:
-                send_info_reply(p, client_ip, client_mac);
+                send_info_reply(p, info.source);
                 break;
             default:
                 break;
@@ -300,8 +288,7 @@ private:
 
     // Solicit offers, request/renew/rebind commit; the flow is identical apart
     // from the reply type and the lease duration applied.
-    void handle_solicit_request(ref Dhcp6Parse p, const(ubyte)[] client_duid,
-                                IPv6Addr client_ip, MACAddress client_mac, Dhcp6MsgType reply_type)
+    void handle_solicit_request(ref Dhcp6Parse p, const(ubyte)[] client_duid, ref const InetAddress client, Dhcp6MsgType reply_type)
     {
         bool committing = reply_type == Dhcp6MsgType.reply;
         Duration hold = committing ? _lease_time : offer_hold_seconds.seconds;
@@ -327,7 +314,7 @@ private:
             if (addr == IPv6Addr.any)
             {
                 b.add_status(Dhcp6Status.no_addrs_avail, "pool exhausted");
-                log.warning("pool ", _pool.name[], " out of addresses for ", client_ip);
+                log.warning("pool ", _pool.name[], " out of addresses for ", client);
             }
             else
             {
@@ -361,7 +348,7 @@ private:
             if (prefix.addr == IPv6Addr.any)
             {
                 b.add_status(Dhcp6Status.no_prefix_avail, "no prefixes available");
-                log.warning("pool ", _pool.name[], " out of prefixes for ", client_ip);
+                log.warning("pool ", _pool.name[], " out of prefixes for ", client);
             }
             else
             {
@@ -384,10 +371,10 @@ private:
         }
 
         add_dns(b);
-        b.transmit(station, _server_ll, client_ip, client_mac, dhcp6_server_port, dhcp6_client_port);
+        respond(b, client);
     }
 
-    void handle_release(ref Dhcp6Parse p, const(ubyte)[] client_duid, IPv6Addr client_ip, MACAddress client_mac)
+    void handle_release(ref Dhcp6Parse p, const(ubyte)[] client_duid, ref const InetAddress client)
     {
         const(char)[] duid_str = duid_hex(client_duid);
 
@@ -422,10 +409,10 @@ private:
         b.add_option(Dhcp6Option.server_id, _duid[]);
         b.add_option(Dhcp6Option.client_id, client_duid);
         b.add_status(Dhcp6Status.success);
-        b.transmit(station, _server_ll, client_ip, client_mac, dhcp6_server_port, dhcp6_client_port);
+        respond(b, client);
     }
 
-    void handle_decline(ref Dhcp6Parse p, const(ubyte)[] client_duid, IPv6Addr client_ip, MACAddress client_mac)
+    void handle_decline(ref Dhcp6Parse p, const(ubyte)[] client_duid, ref const InetAddress client)
     {
         const(char)[] duid_str = duid_hex(client_duid);
 
@@ -446,10 +433,10 @@ private:
         b.add_option(Dhcp6Option.server_id, _duid[]);
         b.add_option(Dhcp6Option.client_id, client_duid);
         b.add_status(Dhcp6Status.success);
-        b.transmit(station, _server_ll, client_ip, client_mac, dhcp6_server_port, dhcp6_client_port);
+        respond(b, client);
     }
 
-    void send_info_reply(ref Dhcp6Parse p, IPv6Addr client_ip, MACAddress client_mac)
+    void send_info_reply(ref Dhcp6Parse p, ref const InetAddress client)
     {
         Dhcp6Build b;
         b.start(Dhcp6MsgType.reply, p.txid);
@@ -458,7 +445,13 @@ private:
         if (cid.length)
             b.add_option(Dhcp6Option.client_id, cid);
         add_dns(b);
-        b.transmit(station, _server_ll, client_ip, client_mac, dhcp6_server_port, dhcp6_client_port);
+        respond(b, client);
+    }
+
+    void respond(ref const Dhcp6Build b, ref const InetAddress client)
+    {
+        if (b.complete)
+            _udp.sendto(b.payload, client);
     }
 
     // ---- lease helpers ----
