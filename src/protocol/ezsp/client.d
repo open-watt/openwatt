@@ -930,6 +930,8 @@ void fail_shim(bool withUserdata, Args...)(void* cb, void* inst, void* user_data
         args[0] = cast(EmberStatus)0xFF; // synthetic host-side failure; reads as !SUCCESS
     else static if (Args.length > 0 && is(Args[0] == EzspStatus))
         args[0] = cast(EzspStatus)0xFF;
+    else static if (Args.length > 0 && is(Args[0] == sl_status))
+        args[0] = sl_status.FAIL;
 
     invoke_callback!withUserdata(cb, inst, user_data, args.expand);
 }
@@ -986,4 +988,16 @@ void invoke_callback(bool withUserdata, Args...)(void* cb, void* inst, void* use
         else
             (cast(void function(Args) nothrow @nogc)cb)(args);
     }
+}
+
+
+unittest
+{
+    static sl_status seen = sl_status.OK;
+    static void started(sl_status status) nothrow @nogc
+    {
+        seen = status;
+    }
+    fail_shim!(false, sl_status)(&started, null, null);
+    assert(seen == sl_status.FAIL);
 }
