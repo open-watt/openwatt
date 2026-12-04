@@ -92,6 +92,16 @@ alias IncomingPacketHandler = void delegate(Packet* p, BaseInterface i) nothrow 
 // Submit a frame through forward() if tx_ready admits its class; a turn admits one. Return true to be invited again.
 alias TxHandler = bool delegate(BaseInterface sink) nothrow @nogc;
 
+enum EnergyScanEvent : ubyte
+{
+    reading,
+    complete,
+    failed,
+}
+
+// channel and dbm (the peak heard over the dwell) are only meaningful for a reading
+alias EnergyScanHandler = void delegate(EnergyScanEvent event, ubyte channel, byte dbm) nothrow @nogc;
+
 // Embedded in its producer, which must not move while it waits.
 struct TxWaiter
 {
@@ -358,6 +368,14 @@ nothrow @nogc:
         if (duration != Duration.zero && duration != Duration.max)
             g_app.schedule(getTime() + duration, &locate_elapsed);
     }
+
+    // channels holds a bit per channel number, zero for every channel the radio has;
+    // false where the interface has no radio to scan with or a scan is already running
+    bool start_energy_scan(uint channels, Duration dwell, EnergyScanHandler handler)
+        => false;
+
+    // ends a scan without a further event
+    void cancel_energy_scan() {}
 
     final SysTime last_status_change_time() const => _status.link_status_change_time;
     final ConnectionStatus connected() const => _status.connected;
@@ -1272,6 +1290,7 @@ nothrow @nogc:
         g_app.console.register_command!(ping, "ping")("/", &this);
         g_app.console.register_command!(mac_discover, "discover")("/interface/ethernet", &this);
         g_app.console.register_command!locate("/interface", &this);
+        g_app.console.register_command!(energy_scan, "energy-scan")("/interface", &this);
     }
 
     void deinit()
@@ -1299,6 +1318,84 @@ nothrow @nogc:
             return;
         }
         iface.locate(duration ? duration.value : Duration.max);
+    }
+
+    EnergyScanState energy_scan(Session session, BaseInterface iface, Nullable!Duration dwell)
+    {
+        return alloc!EnergyScanState(session, iface, dwell ? dwell.value : 100.msecs);
+    }
+
+    static final class EnergyScanState : CommandState
+    {
+    nothrow @nogc:
+
+        CommandCompletionState state = CommandCompletionState.in_progress;
+
+        this(Session session, BaseInterface iface, Duration dwell)
+        {
+            super(session, null);
+            _iface = iface;
+            if (!iface.start_energy_scan(0, dwell, &on_event))
+            {
+                session.write_line(iface.name, " cannot run an energy scan");
+                state = CommandCompletionState.error;
+            }
+        }
+
+        ~this()
+        {
+            end_scan();
+        }
+
+        override CommandCompletionState update()
+        {
+            if (state == CommandCompletionState.cancel_requested)
+            {
+                end_scan();
+                state = CommandCompletionState.cancelled;
+            }
+            else if (state == CommandCompletionState.in_progress && !_iface)
+            {
+                session.write_line("energy scan failed");
+                state = CommandCompletionState.error;
+            }
+            return state;
+        }
+
+        override void request_cancel()
+        {
+            if (state == CommandCompletionState.in_progress)
+                state = CommandCompletionState.cancel_requested;
+        }
+
+    private:
+        ObjectRef!BaseInterface _iface;
+
+        void end_scan()
+        {
+            if (state != CommandCompletionState.in_progress && state != CommandCompletionState.cancel_requested)
+                return;
+            if (BaseInterface i = _iface.get)
+                i.cancel_energy_scan();
+        }
+
+        void on_event(EnergyScanEvent event, ubyte channel, byte dbm)
+        {
+            final switch (event)
+            {
+                case EnergyScanEvent.reading:
+                    session.writef("channel {0}: {1}dBm
+", channel, dbm);
+                    break;
+                case EnergyScanEvent.complete:
+                    state = CommandCompletionState.finished;
+                    break;
+                case EnergyScanEvent.failed:
+                    session.write_line("energy scan failed");
+                    state = CommandCompletionState.error;
+                    break;
+            }
+        }
     }
 
     void led_created(Element* e, ElementLifecycleEvent event)

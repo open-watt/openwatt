@@ -56,6 +56,19 @@ enum uint queue_timeout = 10_000; // milliseconds - safety net only; message_sen
 // IEEE 802.15.4 O-QPSK in the 2.4GHz band; the only PHY zigbee runs on here
 enum ieee802154_phy_bitrate = 250_000;
 
+struct ZigbeeNetworkFound
+{
+    ubyte[8] extended_pan_id;
+    ushort pan_id;
+    ubyte channel;
+    ubyte lqi;
+    byte rssi;
+    bool allow_join;
+}
+
+// a null network ends the scan, ok telling whether it ran to completion
+alias NetworkScanHandler = void delegate(const(ZigbeeNetworkFound)* network, bool ok) nothrow @nogc;
+
 
 final class ZigbeeInterface : BaseInterface
 {
@@ -126,6 +139,40 @@ nothrow @nogc:
 
     ushort pan_id() const pure
         => _coordinator ? _coordinator.pan_id : 0;
+
+    override bool start_energy_scan(uint channels, Duration dwell, EnergyScanHandler handler)
+    {
+        // the NCP listens for 2^n + 1 scan periods of 960 symbols
+        enum long scan_period_us = 15_360;
+        ubyte exponent = 0;
+        while (exponent < 14 && ((1 << exponent) + 1) * scan_period_us < dwell.as!"usecs")
+            ++exponent;
+        if (!start_scan(EzspNetworkScanType.ENERGY_SCAN, channels, exponent))
+            return false;
+        _energy_scan = handler;
+        return true;
+    }
+
+    override void cancel_energy_scan()
+    {
+        if (_energy_scan)
+            stop_scan();
+    }
+
+    // beacons for the networks in range; false where a scan is already running
+    bool start_network_scan(uint channels, NetworkScanHandler handler)
+    {
+        if (!start_scan(EzspNetworkScanType.ACTIVE_SCAN, channels, 3))
+            return false;
+        _network_scan = handler;
+        return true;
+    }
+
+    void cancel_network_scan()
+    {
+        if (_network_scan)
+            stop_scan();
+    }
 
     // API...
 
@@ -243,6 +290,7 @@ protected:
         }
         _leave_sent = false;
 
+        finish_scan(false);
         set_ezsp_callbacks(false);
 
         if (_subscribed)
@@ -431,6 +479,9 @@ private:
 
     ObjectRef!EZSPClient _ezsp_client;
 
+    EnergyScanHandler _energy_scan;
+    NetworkScanHandler _network_scan;
+
     // this is used to store the sender EUI64 for the next incoming message
     EUI64 _sender_eui;
     package(protocol.zigbee) EmberStatus _network_status;
@@ -600,6 +651,81 @@ private:
                 pm.callback(tag, state);
             _pending.remove(t);
         }
+    }
+
+    bool start_scan(EzspNetworkScanType type, uint channels, ubyte duration)
+    {
+        enum uint all_channels = 0x07FFF800;
+        if (!running || _energy_scan || _network_scan)
+            return false;
+        if (!_ezsp_client.send_command!EZSP_StartScan(&scan_started, type, channels ? channels : all_channels, duration))
+            return false;
+        set_scan_callbacks(true);
+        return true;
+    }
+
+    void stop_scan()
+    {
+        if (_ezsp_client && _ezsp_client.running)
+            _ezsp_client.send_command!EZSP_StopScan(null);
+        end_scan();
+    }
+
+    void end_scan()
+    {
+        if (_ezsp_client)
+            set_scan_callbacks(false);
+        _energy_scan = null;
+        _network_scan = null;
+    }
+
+    void finish_scan(bool ok)
+    {
+        EnergyScanHandler energy = _energy_scan;
+        NetworkScanHandler network = _network_scan;
+        end_scan();
+        if (energy)
+            energy(ok ? EnergyScanEvent.complete : EnergyScanEvent.failed, 0, 0);
+        if (network)
+            network(null, ok);
+    }
+
+    void set_scan_callbacks(bool enable)
+    {
+        _ezsp_client.set_callback_handler!EZSP_EnergyScanResultHandler(enable ? &energy_scan_result : null);
+        _ezsp_client.set_callback_handler!EZSP_NetworkFoundHandler(enable ? &network_found : null);
+        _ezsp_client.set_callback_handler!EZSP_ScanCompleteHandler(enable ? &scan_complete : null);
+    }
+
+    void scan_started(sl_status status)
+    {
+        if (status != sl_status.OK)
+            finish_scan(false);
+    }
+
+    void energy_scan_result(ubyte channel, int8s rssi)
+    {
+        if (_energy_scan)
+            _energy_scan(EnergyScanEvent.reading, channel, rssi);
+    }
+
+    void network_found(EmberZigbeeNetwork network, ubyte lqi, int8s rssi)
+    {
+        if (!_network_scan)
+            return;
+        ZigbeeNetworkFound found;
+        found.extended_pan_id = network.extendedPanId;
+        found.pan_id = network.panId;
+        found.channel = network.channel;
+        found.lqi = lqi;
+        found.rssi = rssi;
+        found.allow_join = network.allowingJoin;
+        _network_scan(&found, true);
+    }
+
+    void scan_complete(ubyte channel, EmberStatus status)
+    {
+        finish_scan(status == EmberStatus.SUCCESS);
     }
 
     void set_ezsp_callbacks(bool enable) nothrow
