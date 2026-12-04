@@ -3,6 +3,14 @@
 Client-visible changes land here as dated task sections; UX clients (sync consumers) work
 through them and remove sections as they are absorbed.
 
+## 2026-12-04: a Zigbee interface has one of two foundations
+
+- `/interface/zigbee` gains `wpan` (a wpan interface name) and `extended-pan-id` beside
+  `ezsp-client`. Exactly one of `ezsp-client` and `wpan` is set on an interface; setting one
+  clears the other. Offer both in an interface editor and show whichever is set.
+- A build may carry only one of them, so do not assume `ezsp-client` exists: take the property
+  list from the schema.
+
 ## 2026-12-01: charge-session estimates move from the vehicle to the energy device
 
 - `battery.session_delivered` and `battery.soc_floor` no longer appear on a `Vehicle` device.
