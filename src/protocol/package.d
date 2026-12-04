@@ -17,6 +17,7 @@ public static import protocol.mqtt;
 public static import protocol.ntp;
 public static import protocol.obd;
 public static import protocol.ppp;
+public static import protocol.rf433;
 public static import protocol.snmp;
 public static import protocol.spinel;
 public static import protocol.telnet;
