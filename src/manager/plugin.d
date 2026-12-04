@@ -209,6 +209,7 @@ ModuleRegistration[] collect_modules()
         result ~= collect_module!(protocol.esphome)();
         result ~= collect_module!(protocol.ezsp)();
         result ~= collect_module!(protocol.goodwe)();
+        result ~= collect_module!(protocol.matter)();
         result ~= collect_module!(protocol.gpio)();
         result ~= collect_module!(protocol.http)();
         result ~= collect_module!(protocol.ip)();

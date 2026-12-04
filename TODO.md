@@ -21,6 +21,11 @@ left in place they are dead weight whose reason is invisible in the code.
   C++ destructor slot does not move it, and the destructor overwrites the shifted function. Until
   then, an `extern(C++)` root must lay out `~this()` before its other virtuals: declare it first,
   and name no virtuals in a class-scope alias above it.
+- **Report and retire the static-cast-of-literal ban.** On the bare-metal targets (rp2350, stm32h7,
+  bl808, mt7621), LDC 1.43 fails any build that holds a static initializer of the form
+  `static immutable ubyte[] x = cast(immutable ubyte[])"...";`. The errors land in unrelated code
+  (uRT's heap region tables, `Array!DNSQuestion`), never at the declaration; host builds are
+  unaffected. Until it is reduced and reported upstream, cast string literals at the point of use.
 
 - uRT's class `free` passes the static type's instance size, so freeing a derived object through
   a base reference (every collection free) under-reports it to `MemoryThreats` accounting on targets
