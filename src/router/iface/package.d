@@ -102,6 +102,9 @@ enum EnergyScanEvent : ubyte
 // channel and dbm (the peak heard over the dwell) are only meaningful for a reading
 alias EnergyScanHandler = void delegate(EnergyScanEvent event, ubyte channel, byte dbm) nothrow @nogc;
 
+// the builds with an interface that can scan; the rest do without the command
+enum has_energy_scan = has!"zigbee";
+
 // Embedded in its producer, which must not move while it waits.
 struct TxWaiter
 {
@@ -1290,7 +1293,8 @@ nothrow @nogc:
         g_app.console.register_command!(ping, "ping")("/", &this);
         g_app.console.register_command!(mac_discover, "discover")("/interface/ethernet", &this);
         g_app.console.register_command!locate("/interface", &this);
-        g_app.console.register_command!(energy_scan, "energy-scan")("/interface", &this);
+        static if (has_energy_scan)
+            g_app.console.register_command!(energy_scan, "energy-scan")("/interface", &this);
     }
 
     void deinit()
@@ -1320,80 +1324,83 @@ nothrow @nogc:
         iface.locate(duration ? duration.value : Duration.max);
     }
 
-    EnergyScanState energy_scan(Session session, BaseInterface iface, Nullable!Duration dwell)
+    static if (has_energy_scan)
     {
-        return alloc!EnergyScanState(session, iface, dwell ? dwell.value : 100.msecs);
-    }
-
-    static final class EnergyScanState : CommandState
-    {
-    nothrow @nogc:
-
-        CommandCompletionState state = CommandCompletionState.in_progress;
-
-        this(Session session, BaseInterface iface, Duration dwell)
+        EnergyScanState energy_scan(Session session, BaseInterface iface, Nullable!Duration dwell)
         {
-            super(session, null);
-            _iface = iface;
-            if (!iface.start_energy_scan(0, dwell, &on_event))
+            return alloc!EnergyScanState(session, iface, dwell ? dwell.value : 100.msecs);
+        }
+
+        static final class EnergyScanState : CommandState
+        {
+        nothrow @nogc:
+
+            CommandCompletionState state = CommandCompletionState.in_progress;
+
+            this(Session session, BaseInterface iface, Duration dwell)
             {
-                session.write_line(iface.name, " cannot run an energy scan");
-                state = CommandCompletionState.error;
+                super(session, null);
+                _iface = iface;
+                if (!iface.start_energy_scan(0, dwell, &on_event))
+                {
+                    session.write_line(iface.name, " cannot run an energy scan");
+                    state = CommandCompletionState.error;
+                }
             }
-        }
 
-        ~this()
-        {
-            end_scan();
-        }
-
-        override CommandCompletionState update()
-        {
-            if (state == CommandCompletionState.cancel_requested)
+            ~this()
             {
                 end_scan();
-                state = CommandCompletionState.cancelled;
             }
-            else if (state == CommandCompletionState.in_progress && !_iface)
+
+            override CommandCompletionState update()
             {
-                session.write_line("energy scan failed");
-                state = CommandCompletionState.error;
-            }
-            return state;
-        }
-
-        override void request_cancel()
-        {
-            if (state == CommandCompletionState.in_progress)
-                state = CommandCompletionState.cancel_requested;
-        }
-
-    private:
-        ObjectRef!BaseInterface _iface;
-
-        void end_scan()
-        {
-            if (state != CommandCompletionState.in_progress && state != CommandCompletionState.cancel_requested)
-                return;
-            if (BaseInterface i = _iface.get)
-                i.cancel_energy_scan();
-        }
-
-        void on_event(EnergyScanEvent event, ubyte channel, byte dbm)
-        {
-            final switch (event)
-            {
-                case EnergyScanEvent.reading:
-                    session.writef("channel {0}: {1}dBm
-", channel, dbm);
-                    break;
-                case EnergyScanEvent.complete:
-                    state = CommandCompletionState.finished;
-                    break;
-                case EnergyScanEvent.failed:
+                if (state == CommandCompletionState.cancel_requested)
+                {
+                    end_scan();
+                    state = CommandCompletionState.cancelled;
+                }
+                else if (state == CommandCompletionState.in_progress && !_iface)
+                {
                     session.write_line("energy scan failed");
                     state = CommandCompletionState.error;
-                    break;
+                }
+                return state;
+            }
+
+            override void request_cancel()
+            {
+                if (state == CommandCompletionState.in_progress)
+                    state = CommandCompletionState.cancel_requested;
+            }
+
+        private:
+            ObjectRef!BaseInterface _iface;
+
+            void end_scan()
+            {
+                if (state != CommandCompletionState.in_progress && state != CommandCompletionState.cancel_requested)
+                    return;
+                if (BaseInterface i = _iface.get)
+                    i.cancel_energy_scan();
+            }
+
+            void on_event(EnergyScanEvent event, ubyte channel, byte dbm)
+            {
+                final switch (event)
+                {
+                    case EnergyScanEvent.reading:
+                        session.writef("channel {0}: {1}dBm
+    ", channel, dbm);
+                        break;
+                    case EnergyScanEvent.complete:
+                        state = CommandCompletionState.finished;
+                        break;
+                    case EnergyScanEvent.failed:
+                        session.write_line("energy scan failed");
+                        state = CommandCompletionState.error;
+                        break;
+                }
             }
         }
     }
