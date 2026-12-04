@@ -640,6 +640,33 @@ reconnection scan can still disrupt clients of the running AP. A bridge generate
 an address from the node id, while a VLAN follows its parent interface's address
 and cannot be assigned independently.
 
+### `/interface/bridge`
+
+A bridge switches frames among its member ports, learning source addresses and
+flooding broadcast and unknown traffic. Members are configured under
+`/interface/bridge/port`.
+
+| Property | Default | Description |
+| --- | --- | --- |
+| `vlan-filtering` | `false` | Enables 802.1Q processing on member ports. |
+| `pvid` | `1` | Port VLAN ID of the bridge's own port. |
+| `ingress-filtering` | `false` | Drops tagged frames for VLANs the bridge's own port is not a member of. |
+| `untagged-egress` | `true` | Strips the VLAN tag on frames delivered to the bridge's own port. |
+| `igmp-snooping` | `false` | Learns group membership from IGMP/MLD reports and router ports from queries, and forwards registered groups only to subscribed and router ports. Unregistered groups, `224.0.0.0/24`, and the IGMP/MLD traffic itself still flood. |
+| `dhcp-snooping` | `false` | Drops DHCP server traffic (UDP source port 67 for v4, 547 for v6) arriving on member ports that are not `trusted`. |
+
+`/interface/bridge/mdb/print` lists the snooped group database: bridge, group
+MAC, VLAN, member port, and time until the entry expires. Entries expire after
+260 seconds without a report and router ports after 255 seconds without a query;
+the bridge sends no queries itself, so snooping needs a querier on the segment.
+
+```text
+/interface/bridge/add name=lan igmp-snooping=true dhcp-snooping=true
+/interface/bridge/port/add bridge=lan interface=ether1 trusted=true
+/interface/bridge/port/add bridge=lan interface=wlan0
+/interface/bridge/mdb/print
+```
+
 ### `/interface/bridge/port`
 
 A persistent membership collection with the standard `add`, `set`, `get`,
@@ -652,6 +679,7 @@ A persistent membership collection with the standard `add`, `set`, `get`,
 | `pvid` | `1` | Port VLAN ID, `1` through `4094`. |
 | `ingress-filtering` | `true` | Apply ingress VLAN filtering when the bridge has VLAN filtering enabled. |
 | `untagged-egress` | `true` | Strip the port's VLAN tag on egress. |
+| `trusted` | `false` | Permit DHCP server traffic from this port while the bridge has `dhcp-snooping` on; set it on the uplink toward the legitimate server. |
 | `disabled` | `false` | Release the association while retaining its configuration. |
 
 An enabled, fully configured row immediately reserves the member for its bridge.

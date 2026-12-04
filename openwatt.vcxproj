@@ -320,6 +320,7 @@
     <DCompile Include="src\router\iface\ethernet.d" />
     <DCompile Include="src\router\iface\group.d" />
     <DCompile Include="src\router\iface\i2c.d" />
+    <DCompile Include="src\router\iface\igmp_snooping.d" />
     <DCompile Include="src\router\iface\mac.d" />
     <DCompile Include="src\router\iface\package.d" />
     <DCompile Include="src\router\iface\packet.d" />
