@@ -98,7 +98,10 @@ nothrow @nogc:
             return StringResult("ezsp-client cannot be null");
         if (_ezsp_client is value)
             return StringResult.success;
-        abandon_scan();
+        // the scan's owner may start another as it hears, so not before the old client is behind us
+        EnergyScanHandler energy;
+        NetworkScanHandler network;
+        retire_scan(energy, network);
         if (_subscribed)
         {
             _ezsp_client.unsubscribe(&ezsp_state_change);
@@ -113,6 +116,7 @@ nothrow @nogc:
         mark_set!(typeof(this), "ezsp-client")();
 
         restart();
+        scan_abandoned(energy, network);
         return StringResult.success;
     }
 
@@ -684,8 +688,10 @@ private:
         _scan = ScanState.draining;
         _energy_scan = null;
         _network_scan = null;
-        // refused, the scan runs out on its own
-        _stop_pending = _ezsp_client.send_command!EZSP_StopScan(&scan_stopped, &_scan);
+        // set before the send, which can fail the request on the spot; refused, the scan runs out on its own
+        _stop_pending = true;
+        if (!_ezsp_client.send_command!EZSP_StopScan(&scan_stopped, &_scan))
+            _stop_pending = false;
     }
 
     void reset_scan()
@@ -720,14 +726,21 @@ private:
             reset_scan();
     }
 
-    // cancelling fails each request back into us, which finds nothing left to act on; the scan's
-    // owner hears last, as it may start another
     void abandon_scan()
+    {
+        EnergyScanHandler energy;
+        NetworkScanHandler network;
+        retire_scan(energy, network);
+        scan_abandoned(energy, network);
+    }
+
+    // cancelling fails each request back into us, which finds nothing left to act on
+    void retire_scan(out EnergyScanHandler energy, out NetworkScanHandler network)
     {
         if (_scan == ScanState.idle)
             return;
-        EnergyScanHandler energy = _energy_scan;
-        NetworkScanHandler network = _network_scan;
+        energy = _energy_scan;
+        network = _network_scan;
         bool start_pending = _start_pending, stop_pending = _stop_pending;
         reset_scan();
         if (EZSPClient c = _ezsp_client.get)
@@ -737,6 +750,10 @@ private:
             if (stop_pending)
                 c.cancel_request(&_scan);
         }
+    }
+
+    static void scan_abandoned(EnergyScanHandler energy, NetworkScanHandler network)
+    {
         if (energy)
             energy(EnergyScanEvent.failed, 0, 0);
         if (network)
@@ -1217,6 +1234,29 @@ unittest
     z._energy_scan = &restarter.energy;
     z.abandon_scan();
     assert(restarter.failed == 1 && restarter.idle_when_told && z._scan == ScanState.idle);
+
+    // changing client retires the scan against the old one before its owner can act on the new
+    static struct Swapped
+    {
+    nothrow @nogc:
+        ZigbeeInterface z;
+        EZSPClient expected;
+        uint failed;
+        void energy(EnergyScanEvent event, ubyte, byte)
+        {
+            assert(event == EnergyScanEvent.failed && z.ezsp_client is expected && z._scan == ZigbeeInterface.ScanState.idle);
+            ++failed;
+        }
+    }
+    EZSPClient other = Collection!EZSPClient().create("scan-test-ezsp-2", ObjectFlags.dynamic);
+    assert(other);
+    Swapped swapped = Swapped(z, other);
+    begin_energy();
+    z._energy_scan = &swapped.energy;
+    assert(z.ezsp_client(other));
+    assert(swapped.failed == 1);
+    assert(z.ezsp_client(client));
+    other.destroy();
 
     // and takes a drained-but-unanswered stop with it
     begin_energy();
