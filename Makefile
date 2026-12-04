@@ -261,6 +261,8 @@ else ifeq ($(PLATFORM),esp32-p4x)
     CONF_DIR := platforms/esp32p4x
 else ifeq ($(PLATFORM),mt7621)
     CONF_DIR := platforms/mt7621
+else ifeq ($(PLATFORM),rtl8720)
+    CONF_DIR := platforms/rtl8720
 else ifdef STM32_VARIANT
     CONF_DIR := platforms/stm32
 endif
@@ -276,6 +278,11 @@ ifeq ($(PLATFORM),bl618)
 endif
 ifeq ($(PLATFORM),rp2350)
     CONF_DIR := platforms/rp2350
+endif
+ifeq ($(PLATFORM),rtl8720)
+    AMEBA_SDK_ROOT ?= ../ambd_sdk
+    AMEBA_GLUE_LIB := platforms/rtl8720/build/libameba_glue.a
+    DFLAGS := $(DFLAGS) -L$(AMEBA_GLUE_LIB)
 endif
 ifneq ($(filter bk7231n bk7231t,$(PLATFORM)),)
     BK_PLATFORM_DIR := platforms/bk7231
@@ -455,7 +462,7 @@ modlint:
 explain-modules:
 	$(mod_explain)@echo builds as FEATURES=$(FEATURES) MODBUS=$(MODBUS) HTTP_CLIENT=$(HTTP_CLIENT) HTTP_FILESERVER=$(HTTP_FILESERVER) IPV6=$(IPV6) GATEWAY=$(GATEWAY) RDP=$(RDP) SFP=$(SFP) HEADLESS=$(HEADLESS)
 
-$(TARGET): $(SOURCES) $(CONF_SOURCES) $(BAREMETAL_OBJS) $(VENDOR_OBJS) $(BAREMETAL_LD) $(BAREMETAL_LD_DEPS) $(BUILD_CONFIG_DIR)/build_id $(BK_BEKEN_LIB) $(BK_UF_ARCHIVE) $(if $(RAM_IMAGE),$(RAM_IMAGE_PACKER))
+$(TARGET): $(SOURCES) $(CONF_SOURCES) $(BAREMETAL_OBJS) $(VENDOR_OBJS) $(BAREMETAL_LD) $(BAREMETAL_LD_DEPS) $(BUILD_CONFIG_DIR)/build_id $(BK_BEKEN_LIB) $(AMEBA_GLUE_LIB) $(BK_UF_ARCHIVE) $(if $(RAM_IMAGE),$(RAM_IMAGE_PACKER))
 # Through the environment: native Windows make truncates a recipe line past 8K and collapses its backslashes.
 $(TARGET): export OW_SOURCES := $(SOURCES)
 $(TARGET): export OW_STAMP_FLAGS = $(call make_escape,$(BUILD_FLAGS))
@@ -491,6 +498,14 @@ stm32-flash: build
 endif
 
 # -- BK7231 SDK build (must come after $(TARGET) so it doesn't become default goal)
+
+ifeq ($(PLATFORM),rtl8720)
+.PHONY: rtl8720-glue
+rtl8720-glue:
+	$(MAKE) -C platforms/rtl8720 AMEBA_SDK_ROOT=$(abspath $(AMEBA_SDK_ROOT))
+
+$(AMEBA_GLUE_LIB): rtl8720-glue
+endif
 
 ifneq ($(filter bk7231n bk7231t,$(PLATFORM)),)
 .PHONY: bk7231-sdk bk7231-clean
