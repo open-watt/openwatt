@@ -16,8 +16,11 @@ import urt.util : InPlace, Default;
 import manager;
 import manager.collection;
 
-import protocol.ezsp.client;
-import protocol.ezsp.commands;
+version (zigbee_ezsp)
+{
+    import protocol.ezsp.client;
+    import protocol.ezsp.commands;
+}
 import protocol.zigbee;
 import protocol.zigbee.aps;
 import protocol.zigbee.zcl;
@@ -553,16 +556,19 @@ nothrow @nogc:
     }
 
     final bool is_network_up() const pure
-        => zigbee_iface()._network_status == EmberStatus.NETWORK_UP;
+        => zigbee_iface().network_up;
 
     final void arm_extended_timeout(ref NodeMap node)
     {
-        if (node.desc.type != NodeType.sleepy_end_device)
-            return;
-        ZigbeeInterface i = zigbee_iface();
-        if (!i || !i.ezsp_client)
-            return;
-        i.ezsp_client.send_command!EZSP_SetExtendedTimeout(null, node.eui.b, true);
+        version (zigbee_ezsp)
+        {
+            if (node.desc.type != NodeType.sleepy_end_device)
+                return;
+            ZigbeeInterface i = zigbee_iface();
+            if (!i || !i.ezsp_client)
+                return;
+            i.ezsp_client.send_command!EZSP_SetExtendedTimeout(null, node.eui.b, true);
+        }
     }
 
 protected:
@@ -579,6 +585,12 @@ protected:
         mark_set!(typeof(this), "node-id")();
     }
 
+    final void interface_state_change(ActiveObject, StateSignal signal)
+    {
+        if (signal == StateSignal.offline)
+            restart();
+    }
+
     struct Endpoint
     {
         ubyte id;
@@ -591,6 +603,7 @@ protected:
     EUI64 _eui = EUI64.broadcast;
     ushort _node_id = 0xFFFE;
     ubyte _seq = 8;
+    bool _subscribed;
 
     this(const(CollectionTypeInfo)* type_info, CID id, ObjectFlags flags)
     {
@@ -604,10 +617,32 @@ protected:
         => _interface !is null;
 
     override CompletionStatus startup()
-        => _interface.running ? CompletionStatus.complete : CompletionStatus.continue_;
+    {
+        if (!_interface.running)
+            return CompletionStatus.continue_;
+
+        // a coordinator learns its own identity from the NCP it forms the network on
+        if (!is_coordinator)
+        {
+            if (ZigbeeInterface zi = zigbee_iface())
+            {
+                set_eui(zi.eui);
+                set_node_id(zi.node_id);
+            }
+            _interface.subscribe(&interface_state_change);
+            _subscribed = true;
+        }
+        return CompletionStatus.complete;
+    }
 
     override CompletionStatus shutdown()
     {
+        if (_subscribed)
+        {
+            _interface.unsubscribe(&interface_state_change);
+            _subscribed = false;
+        }
+
         while (!_zdo_requests.empty)
             abort_zdo_request_at(_zdo_requests.length - 1, ZigbeeResult.aborted);
         while (!_zcl_requests.empty)
@@ -829,10 +864,81 @@ protected:
                 buffer[10..12] = _node_id.nativeToLittleEndian!ushort;
                 return send_zdo_payload(aps, buffer[0..12]);
 
-            case node_desc_req:
-            case power_desc_req:
-            case simple_desc_req:
-            case active_ep_req:
+            case node_desc_req,
+                 power_desc_req,
+                 active_ep_req,
+                 simple_desc_req:
+                if (req_data.length < (aps.cluster_id == simple_desc_req ? 4 : 3))
+                    return send_zdo_status(aps, req_data[0], ZDOStatus.inv_requesttype);
+                if (req_data[1..3].littleEndianToNative!ushort != _node_id)
+                    return send_zdo_status(aps, req_data[0], ZDOStatus.device_not_found);
+
+                buffer[0] = req_data[0];
+                buffer[1] = ZDOStatus.success;
+                buffer[2..4] = _node_id.nativeToLittleEndian;
+                size_t len = 4;
+                if (aps.cluster_id == node_desc_req)
+                {
+                    ubyte caps = zigbee_iface().mac_capabilities;
+                    buffer[4] = !(caps & 0x02) ? 2 : _node_id == 0 ? 0 : 1; // logical type: end device, coordinator, router
+                    buffer[5] = 0x40; // 2.4GHz
+                    buffer[6] = caps;
+                    buffer[7..9] = ushort(0xFFFF).nativeToLittleEndian; // manufacturer code: not specified
+                    buffer[9] = 82; // maximum buffer size
+                    buffer[10..12] = ushort(82).nativeToLittleEndian; // maximum incoming transfer
+                    buffer[12..14] = ushort(22 << 9).nativeToLittleEndian; // server mask: stack compliance revision only
+                    buffer[14..16] = ushort(82).nativeToLittleEndian; // maximum outgoing transfer
+                    buffer[16] = 0;
+                    len = 17;
+                }
+                else if (aps.cluster_id == power_desc_req)
+                {
+                    buffer[4] = 0x10; // receiver on when idle, mains available
+                    buffer[5] = 0xC1; // running from mains, level full
+                    len = 6;
+                }
+                else if (aps.cluster_id == active_ep_req)
+                {
+                    buffer[4] = cast(ubyte)_endpoints.length;
+                    foreach (ref e; _endpoints[])
+                        buffer[++len] = e.id;
+                    ++len;
+                }
+                else
+                {
+                    ZigbeeEndpoint ep;
+                    foreach (ref e; _endpoints[])
+                    {
+                        if (e.id == req_data[3])
+                            ep = e.endpoint;
+                    }
+                    if (!ep)
+                        return send_zdo_status(aps, req_data[0], req_data[3] == 0 || req_data[3] > 0xF0 ? ZDOStatus.invalid_ep : ZDOStatus.not_active);
+
+                    const(ushort)[] in_clusters = ep.in_clusters, out_clusters = ep.out_clusters;
+                    if (8 + (in_clusters.length + out_clusters.length) * 2 > 76)
+                        return send_zdo_status(aps, req_data[0], ZDOStatus.insufficient_space);
+                    buffer[5] = req_data[3];
+                    buffer[6..8] = ep.profile_id.nativeToLittleEndian;
+                    buffer[8..10] = ep.device.nativeToLittleEndian;
+                    buffer[10] = 0; // device version
+                    len = 11;
+                    buffer[len++] = cast(ubyte)in_clusters.length;
+                    foreach (c; in_clusters)
+                    {
+                        buffer[len .. len + 2][0 .. 2] = c.nativeToLittleEndian;
+                        len += 2;
+                    }
+                    buffer[len++] = cast(ubyte)out_clusters.length;
+                    foreach (c; out_clusters)
+                    {
+                        buffer[len .. len + 2][0 .. 2] = c.nativeToLittleEndian;
+                        len += 2;
+                    }
+                    buffer[4] = cast(ubyte)(len - 5);
+                }
+                return send_zdo_payload(aps, buffer[0 .. len]);
+
             case match_desc_req,
                  parent_annce,
                  system_server_discovery_req,
@@ -860,6 +966,9 @@ protected:
 
     final ZDOReply send_zdo_status(ref const APSFrame aps, ubyte seq, ZDOStatus status)
     {
+        // a broadcast request is answered only by a node that can satisfy it
+        if (aps.delivery_mode != APSDeliveryMode.unicast)
+            return ZDOReply.intentionally_none;
         int tag = send_zdo_response(aps.src, aps.cluster_id | 0x8000, seq, status, null);
         return tag > 0 ? ZDOReply.sent : ZDOReply.impossible;
     }

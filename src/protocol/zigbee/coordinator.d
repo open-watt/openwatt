@@ -1,5 +1,7 @@
 module protocol.zigbee.coordinator;
 
+version (zigbee_ezsp):
+
 import urt.async;
 import urt.endian;
 import urt.lifetime;
@@ -132,7 +134,7 @@ nothrow @nogc:
     }
 
     override bool validate() const
-        => super.validate();
+        => super.validate() && get_ezsp() !is null;
 
     override CompletionStatus startup()
     {
@@ -491,7 +493,7 @@ private:
             }
         }
 
-        while (zigbee_iface._network_status != EmberStatus.NETWORK_UP)
+        while (!zigbee_iface.network_up)
         {
             if (sleep(100.msecs) == YieldResult.aborted)
                 return false;

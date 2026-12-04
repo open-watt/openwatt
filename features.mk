@@ -110,6 +110,9 @@ include modules.mk
 # No source tier carries these; they build exactly as selected.
 MOD_UNTIERED := aes_gcm ecdsa fs
 
+# Boxed in the source: the full tier compiles them only when selected.
+MOD_BOXED := zigbee_ezsp zigbee_nwk
+
 LEGACY_MODS_switch := $(MOD_UNTIERED) shell sync profile bridge vlan udp rdp pcap serial wifi wpan ethernet i2c spi sfp modbus sunspec
 LEGACY_MODS_switch-ip := $(LEGACY_MODS_switch) ip_stack inet inet6 tcp ip_forward ipv6_ra dhcp_client dhcp_server
 LEGACY_MODS_switch-http := $(LEGACY_MODS_switch-ip) http_server http_client http_binding websocket http_files api ota automation
@@ -159,7 +162,7 @@ override HEADLESS := $(call legacy_axis,shell,0,1,$(HEADLESS))
 MOD_SELECTED := $(MOD_SET)
 MOD_EXPLAIN := $(foreach m,$(MOD_SET),$(subst $(mod_space),~,$(call mod_chain,$m)))
 $(call mod_root,build,FEATURES=$(FEATURES),$(if $(filter full,$(FEATURES)),full,$(addsuffix ?,$(LEGACY_MODS_$(FEATURES)))))
-$(call mod_resolve,build,$(LEGACY_BARRED) $(filter-out $(MOD_SELECTED),$(MOD_UNTIERED)))
+$(call mod_resolve,build,$(LEGACY_BARRED) $(filter-out $(MOD_SELECTED),$(MOD_UNTIERED) $(MOD_BOXED)))
 $(mod_report)
 MOD_BUILD := $(MOD_SET)
 MOD_SET := $(MOD_SELECTED)
