@@ -97,53 +97,51 @@ struct APSFrame
         => (address & 0xFFFF) >= 0xFFFB;
 }
 
+// the header length, or -1 for a malformed frame; pan_id, src and a unicast or broadcast dst come from the NWK header
 ptrdiff_t parse_aps_frame(const void[] packet, out APSFrame frame) pure
 {
-    if (packet.length < 8)
-        return -1;
-
     auto p = cast(const(ubyte)[])packet;
+    if (p.length < 2)
+        return -1;
 
     ubyte control = p[0];
     frame.type = cast(APSFrameType)(control & 3);
     frame.delivery_mode = cast(APSDeliveryMode)((control >> 2) & 3);
-    frame.security = (control >> 5) & 1;
-    frame.ack_request = (control >> 5) & 1;
+    frame.security = (control & 0x20) != 0;
+    frame.ack_request = (control & 0x40) != 0;
+    if (frame.type == APSFrameType.inter_pan)
+        return -1;
 
     size_t i = 1;
-    if ((frame.delivery_mode & 1) == 0) // APSDeliveryMode == Unicast or Broadcast
+    // an acknowledgement of a command frame sets the ack format bit and carries no addressing
+    if (frame.type == APSFrameType.data || (frame.type == APSFrameType.ack && !(control & 0x10)))
     {
-        frame.dst_endpoint = p[i++];
-        if (frame.delivery_mode == APSDeliveryMode.broadcast)
-            frame.dst = 0xFFFF;
-        else
+        bool group = frame.delivery_mode == APSDeliveryMode.group;
+        if (p.length < (group ? 9 : 8))
+            return -1;
+        if (group)
         {
-            // TODO: unicast dst is from NWK frame... :/
+            frame.dst = littleEndianToNative!ushort(p[1 .. 3][0 .. 2]);
+            i = 3;
         }
-    }
-    if (frame.delivery_mode == APSDeliveryMode.group)
-    {
-        frame.dst = littleEndianToNative!ushort(p[i .. i + 2][0 .. 2]);
-        i += 2;
-    }
-    if ((frame.type & 1) == 0) // APSFrameType == Data or Ack
-    {
+        else
+            frame.dst_endpoint = p[i++];
         frame.cluster_id = littleEndianToNative!ushort(p[i .. i + 2][0 .. 2]);
         frame.profile_id = littleEndianToNative!ushort(p[i + 2 .. i + 4][0 .. 2]);
-        i += 4;
+        frame.src_endpoint = p[i + 4];
+        i += 5;
     }
-    frame.src_endpoint = p[i++]; // TODO: isn't this field optional??
     frame.counter = p[i++];
 
-    // TODO: frame.src is from NWK frame... :/
-
-    // parse extended header items
     if (control & 0x80)
     {
-        ubyte ext = p[i++];
-        frame.fragmentation = cast(APSFragmentation)(ext & 3);
+        if (p.length < i + 1)
+            return -1;
+        frame.fragmentation = cast(APSFragmentation)(p[i++] & 3);
         if (frame.fragmentation != APSFragmentation.none)
         {
+            if (p.length < i + (frame.type == APSFrameType.ack ? 2 : 1))
+                return -1;
             frame.block_number = p[i++];
             if (frame.type == APSFrameType.ack)
                 frame.ack_bitfield = p[i++];
@@ -155,7 +153,7 @@ ptrdiff_t parse_aps_frame(const void[] packet, out APSFrame frame) pure
 
 ptrdiff_t format_aps_frame(ref const APSFrame frame, void[] buffer) pure
 {
-    if (buffer.length < 2)
+    if (buffer.length < 2 || frame.type == APSFrameType.inter_pan)
         return -1;
 
     auto p = cast(ubyte[])buffer;
@@ -168,51 +166,33 @@ ptrdiff_t format_aps_frame(ref const APSFrame frame, void[] buffer) pure
     control |= frame.fragmentation != APSFragmentation.none ? 0x80 : 0;
     p[i++] = control;
 
-    if ((frame.delivery_mode & 1) == 0) // APSDeliveryMode == Unicast or Broadcast
-        p[i++] = frame.dst_endpoint;
-    else if (frame.delivery_mode == APSDeliveryMode.group)
+    if (frame.type != APSFrameType.command)
     {
-        if (buffer.length < 3)
+        bool group = frame.delivery_mode == APSDeliveryMode.group;
+        if (buffer.length < (group ? 9 : 8))
             return -1;
-        p[1..3] = frame.dst.nativeToLittleEndian;
-        i += 2;
+        if (group)
+        {
+            p[1 .. 3] = frame.dst.nativeToLittleEndian;
+            i = 3;
+        }
+        else
+            p[i++] = frame.dst_endpoint;
+        p[i .. i + 2][0 .. 2] = frame.cluster_id.nativeToLittleEndian;
+        p[i + 2 .. i + 4][0 .. 2] = frame.profile_id.nativeToLittleEndian;
+        p[i + 4] = frame.src_endpoint;
+        i += 5;
     }
-
-    if ((frame.type & 1) == 0) // data or ack
-    {
-        if (buffer.length < i + 4)
-            return -1;
-        p[i..i+2][0..2] = frame.cluster_id.nativeToLittleEndian;
-        p[i+2..i+4][0..2] = frame.profile_id.nativeToLittleEndian;
-        i += 4;
-    }
-
-    if (buffer.length < i + 2)
-        return -1;
-    p[i++] = frame.src_endpoint; // TODO: isn't this field optional??
     p[i++] = frame.counter;
 
-    // extended header
     if (control & 0x80)
     {
-        if (buffer.length < i + 1)
+        if (buffer.length < i + (frame.type == APSFrameType.ack ? 3 : 2))
             return -1;
-        ubyte ext = cast(ubyte)frame.fragmentation;
-        p[i++] = ext;
-
-        if (frame.fragmentation != APSFragmentation.none)
-        {
-            if (buffer.length < i + 1)
-                return -1;
-            p[i++] = frame.block_number;
-
-            if (frame.type == APSFrameType.ack)
-            {
-                if (buffer.length < i + 1)
-                    return -1;
-                p[i++] = frame.ack_bitfield;
-            }
-        }
+        p[i++] = cast(ubyte)frame.fragmentation;
+        p[i++] = frame.block_number;
+        if (frame.type == APSFrameType.ack)
+            p[i++] = frame.ack_bitfield;
     }
 
     return i;
@@ -236,4 +216,47 @@ const(char)[] profile_name(ushort profile)
         default:
             return tformat("{0, 04x}", profile);
     }
+}
+
+
+unittest
+{
+    ubyte[16] buffer = void;
+    APSFrame f;
+
+    static immutable ubyte[8] unicast = [0x40, 0x01, 0x06, 0x00, 0x04, 0x01, 0x02, 0x2A];
+    assert(parse_aps_frame(unicast[], f) == 8);
+    assert(f.type == APSFrameType.data && f.delivery_mode == APSDeliveryMode.unicast && f.ack_request && !f.security);
+    assert(f.dst_endpoint == 1 && f.cluster_id == 0x0006 && f.profile_id == 0x0104 && f.src_endpoint == 2 && f.counter == 0x2A);
+    assert(format_aps_frame(f, buffer[]) == 8 && buffer[0 .. 8] == unicast);
+    assert(parse_aps_frame(unicast[0 .. 7], f) == -1);
+    assert(format_aps_frame(f, buffer[0 .. 7]) == -1);
+
+    static immutable ubyte[9] group = [0x0C, 0x34, 0x12, 0x06, 0x00, 0x04, 0x01, 0x02, 0x2B];
+    assert(parse_aps_frame(group[], f) == 9);
+    assert(f.delivery_mode == APSDeliveryMode.group && f.dst == 0x1234 && f.src_endpoint == 2 && f.counter == 0x2B && !f.ack_request);
+    assert(format_aps_frame(f, buffer[]) == 9 && buffer[0 .. 9] == group);
+
+    // a command frame carries no addressing fields
+    static immutable ubyte[2] command = [0x21, 0x07];
+    assert(parse_aps_frame(command[], f) == 2);
+    assert(f.type == APSFrameType.command && f.security && !f.ack_request && f.counter == 7);
+    assert(format_aps_frame(f, buffer[]) == 2 && buffer[0 .. 2] == command);
+
+    static immutable ubyte[8] ack = [0x02, 0x02, 0x06, 0x00, 0x04, 0x01, 0x01, 0x2A];
+    assert(parse_aps_frame(ack[], f) == 8);
+    assert(f.type == APSFrameType.ack && f.dst_endpoint == 2 && f.src_endpoint == 1 && f.counter == 0x2A);
+    assert(format_aps_frame(f, buffer[]) == 8 && buffer[0 .. 8] == ack);
+
+    static immutable ubyte[2] command_ack = [0x12, 0x09];
+    assert(parse_aps_frame(command_ack[], f) == 2 && f.type == APSFrameType.ack && f.counter == 9);
+
+    static immutable ubyte[10] fragment = [0xC0, 0x01, 0x06, 0x00, 0x04, 0x01, 0x02, 0x2C, 0x01, 0x03];
+    assert(parse_aps_frame(fragment[], f) == 10);
+    assert(f.fragmentation == APSFragmentation.first && f.block_number == 3 && f.ack_request);
+    assert(format_aps_frame(f, buffer[]) == 10 && buffer[0 .. 10] == fragment);
+    assert(parse_aps_frame(fragment[0 .. 9], f) == -1);
+
+    static immutable ubyte[4] inter_pan = [0x03, 0x00, 0x00, 0x00];
+    assert(parse_aps_frame(inter_pan[], f) == -1);
 }
