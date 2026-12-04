@@ -691,7 +691,10 @@ private:
         // set before the send, which can fail the request on the spot; refused, the scan runs out on its own
         _stop_pending = true;
         if (!_ezsp_client.send_command!EZSP_StopScan(&scan_stopped, &_scan))
+        {
             _stop_pending = false;
+            drain_scan();
+        }
     }
 
     void reset_scan()
@@ -1177,6 +1180,13 @@ unittest
     z.scan_stopped(null, EmberStatus.INVALID_CALL);
     assert(z._scan == ScanState.draining && z._ncp_scanning);
     z.scan_complete(0, EmberStatus.SUCCESS);
+    assert(z._scan == ScanState.idle);
+
+    // a stop refused after the scan is already over has nothing left to wait for
+    begin_energy();
+    z.scan_started(null, sl_status.OK);
+    z._ncp_scanning = false;
+    z.cancel_energy_scan();
     assert(z._scan == ScanState.idle);
 
     // as does one the client would not queue
