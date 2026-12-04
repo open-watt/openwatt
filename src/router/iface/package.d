@@ -1390,8 +1390,7 @@ nothrow @nogc:
                 final switch (event)
                 {
                     case EnergyScanEvent.reading:
-                        session.writef("channel {0}: {1}dBm
-    ", channel, dbm);
+                        session.writef("channel {0}: {1}dBm\n", channel, dbm);
                         break;
                     case EnergyScanEvent.complete:
                         state = CommandCompletionState.finished;
