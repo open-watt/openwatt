@@ -472,17 +472,21 @@ private:
 
     ObjectRef!EZSPClient _ezsp_client;
 
-    // stopping holds off the next scan until the NCP has let go of a cancelled one
+    // a scan that has reported its end stays in draining, holding off the next, until the NCP has
+    // stopped scanning and the client holds no request of ours whose answer could be taken for the next scan's
     enum ScanState : ubyte
     {
         idle,
         active,
-        stopping,
+        draining,
     }
 
     EnergyScanHandler _energy_scan;
     NetworkScanHandler _network_scan;
     ScanState _scan;
+    bool _start_pending;
+    bool _stop_pending;
+    bool _ncp_scanning;
 
     // this is used to store the sender EUI64 for the next incoming message
     EUI64 _sender_eui;
@@ -664,10 +668,12 @@ private:
         _scan = ScanState.active;
         _energy_scan = energy;
         _network_scan = network;
+        _start_pending = true;
+        _ncp_scanning = true;
         set_scan_callbacks(true);
         if (!_ezsp_client.send_command!EZSP_StartScan(&scan_started, type, channels ? channels : all_channels, duration, &_scan))
         {
-            settle_scan();
+            reset_scan();
             return false;
         }
         return true;
@@ -675,44 +681,66 @@ private:
 
     void stop_scan()
     {
-        _scan = ScanState.stopping;
+        _scan = ScanState.draining;
         _energy_scan = null;
         _network_scan = null;
-        // refused, the scan runs out on its own and scan_complete settles it
-        _ezsp_client.send_command!EZSP_StopScan(&scan_stopped, &_scan);
+        // refused, the scan runs out on its own
+        _stop_pending = _ezsp_client.send_command!EZSP_StopScan(&scan_stopped, &_scan);
     }
 
-    void settle_scan()
+    void reset_scan()
     {
         if (_ezsp_client)
             set_scan_callbacks(false);
         _scan = ScanState.idle;
         _energy_scan = null;
         _network_scan = null;
+        _start_pending = false;
+        _stop_pending = false;
+        _ncp_scanning = false;
     }
 
-    void finish_scan(bool ok)
+    void end_scan(bool ok)
     {
         EnergyScanHandler energy = _energy_scan;
         NetworkScanHandler network = _network_scan;
-        settle_scan();
+        _energy_scan = null;
+        _network_scan = null;
+        _scan = ScanState.draining;
+        drain_scan();
         if (energy)
             energy(ok ? EnergyScanEvent.complete : EnergyScanEvent.failed, 0, 0);
         if (network)
             network(null, ok);
     }
 
-    // the client still holds our start and stop callbacks; retiring them fails each into the idle state
+    void drain_scan()
+    {
+        if (_scan == ScanState.draining && !_start_pending && !_stop_pending && !_ncp_scanning)
+            reset_scan();
+    }
+
+    // cancelling fails each request back into us, which finds nothing left to act on; the scan's
+    // owner hears last, as it may start another
     void abandon_scan()
     {
         if (_scan == ScanState.idle)
             return;
-        finish_scan(false);
+        EnergyScanHandler energy = _energy_scan;
+        NetworkScanHandler network = _network_scan;
+        bool start_pending = _start_pending, stop_pending = _stop_pending;
+        reset_scan();
         if (EZSPClient c = _ezsp_client.get)
         {
-            c.cancel_request(&_scan);
-            c.cancel_request(&_scan);
+            if (start_pending)
+                c.cancel_request(&_scan);
+            if (stop_pending)
+                c.cancel_request(&_scan);
         }
+        if (energy)
+            energy(EnergyScanEvent.failed, 0, 0);
+        if (network)
+            network(null, false);
     }
 
     void set_scan_callbacks(bool enable)
@@ -724,18 +752,27 @@ private:
 
     void scan_started(void*, sl_status status)
     {
-        if (status == sl_status.OK)
+        if (_scan == ScanState.idle)
             return;
+        _start_pending = false;
+        if (status == sl_status.OK)
+            return drain_scan();
+        _ncp_scanning = false;
         if (_scan == ScanState.active)
-            finish_scan(false);
-        else if (_scan == ScanState.stopping)
-            settle_scan();
+            end_scan(false);
+        else
+            drain_scan();
     }
 
-    void scan_stopped(void*, EmberStatus)
+    // a stop the NCP refused leaves its scan running, to end at scan_complete
+    void scan_stopped(void*, EmberStatus status)
     {
-        if (_scan == ScanState.stopping)
-            settle_scan();
+        if (_scan == ScanState.idle)
+            return;
+        _stop_pending = false;
+        if (status == EmberStatus.SUCCESS)
+            _ncp_scanning = false;
+        drain_scan();
     }
 
     void energy_scan_result(ubyte channel, int8s rssi)
@@ -760,10 +797,11 @@ private:
 
     void scan_complete(ubyte channel, EmberStatus status)
     {
+        _ncp_scanning = false;
         if (_scan == ScanState.active)
-            finish_scan(status == EmberStatus.SUCCESS);
-        else if (_scan == ScanState.stopping)
-            settle_scan();
+            end_scan(status == EmberStatus.SUCCESS);
+        else
+            drain_scan();
     }
 
     void set_ezsp_callbacks(bool enable) nothrow
@@ -1063,48 +1101,82 @@ unittest
 
     Seen seen;
     assert(!z.start_energy_scan(0, 100.msecs, &seen.energy) && !z.start_network_scan(0, &seen.network));
-    assert(z._scan == ScanState.idle && !z._energy_scan && !z._network_scan);
+    assert(z._scan == ScanState.idle && !z._energy_scan && !z._network_scan && !z._start_pending && !z._ncp_scanning);
 
+    // as start_scan leaves it once the client has taken the request
     void begin_energy()
     {
         z._scan = ScanState.active;
         z._energy_scan = &seen.energy;
+        z._start_pending = true;
+        z._ncp_scanning = true;
+    }
+    // the unstarted client refuses the stop, so stand in for one it queued
+    void cancel_energy(bool stop_queued)
+    {
+        z.cancel_energy_scan();
+        assert(z._scan == ScanState.draining && !z._energy_scan && !z._stop_pending);
+        z._stop_pending = stop_queued;
     }
 
     begin_energy();
     z.scan_started(null, sl_status.OK);
     z.energy_scan_result(15, -70);
+    assert(z._scan == ScanState.active);
     z.scan_complete(0, EmberStatus.SUCCESS);
-    assert(seen.readings == 1 && seen.completed == 1 && seen.failed == 0 && z._scan == ScanState.idle && !z._energy_scan);
+    assert(seen.readings == 1 && seen.completed == 1 && seen.failed == 0 && z._scan == ScanState.idle);
 
-    // what the client makes of a request it could not deliver
+    // what the client makes of a start it could not deliver
     begin_energy();
     z.scan_started(null, sl_status.FAIL);
     assert(seen.failed == 1 && z._scan == ScanState.idle);
 
     begin_energy();
+    z.scan_started(null, sl_status.OK);
     z.scan_complete(15, EmberStatus.ERR_FATAL);
     assert(seen.failed == 2 && z._scan == ScanState.idle);
 
-    // a cancelled scan reports nothing more, and holds the next one off until the NCP lets go
+    // a cancelled scan reports nothing more, and the stop's answer frees the next
     begin_energy();
-    z.cancel_energy_scan();
-    assert(z._scan == ScanState.stopping && !z._energy_scan);
-    z.energy_scan_result(15, -70);
     z.scan_started(null, sl_status.OK);
-    assert(z._scan == ScanState.stopping);
+    cancel_energy(true);
+    z.energy_scan_result(15, -70);
     z.scan_stopped(null, EmberStatus.SUCCESS);
     assert(z._scan == ScanState.idle && seen.readings == 1 && seen.completed == 1 && seen.failed == 2);
 
+    // the scan running out first still waits on the stop's answer, which the client would deliver here
     begin_energy();
-    z.cancel_energy_scan();
+    z.scan_started(null, sl_status.OK);
+    cancel_energy(true);
     z.scan_complete(0, EmberStatus.SUCCESS);
+    assert(z._scan == ScanState.draining && z._stop_pending);
+    z.scan_stopped(null, EmberStatus.INVALID_CALL);
     assert(z._scan == ScanState.idle && seen.completed == 1);
 
+    // a refused stop leaves the NCP scanning until it says otherwise
     begin_energy();
-    z.cancel_energy_scan();
+    z.scan_started(null, sl_status.OK);
+    cancel_energy(true);
+    z.scan_stopped(null, EmberStatus.INVALID_CALL);
+    assert(z._scan == ScanState.draining && z._ncp_scanning);
+    z.scan_complete(0, EmberStatus.SUCCESS);
+    assert(z._scan == ScanState.idle);
+
+    // as does one the client would not queue
+    begin_energy();
+    z.scan_started(null, sl_status.OK);
+    cancel_energy(false);
+    assert(z._scan == ScanState.draining);
+    z.scan_complete(0, EmberStatus.SUCCESS);
+    assert(z._scan == ScanState.idle);
+
+    // cancelled before its start was answered
+    begin_energy();
+    cancel_energy(true);
     z.scan_started(null, sl_status.FAIL);
-    assert(z._scan == ScanState.idle && seen.failed == 2);
+    assert(z._scan == ScanState.draining && z._stop_pending && seen.failed == 2);
+    z.scan_stopped(null, EmberStatus.INVALID_CALL);
+    assert(z._scan == ScanState.idle);
 
     // answers to a scan that is over reach nobody
     z.scan_started(null, sl_status.FAIL);
@@ -1112,10 +1184,12 @@ unittest
     z.scan_complete(0, EmberStatus.SUCCESS);
     assert(z._scan == ScanState.idle && seen.completed == 1 && seen.failed == 2);
 
-    z._scan = ScanState.active;
+    begin_energy();
+    z._energy_scan = null;
     z._network_scan = &seen.network;
     z.cancel_energy_scan();
     assert(z._scan == ScanState.active);
+    z.scan_started(null, sl_status.OK);
     EmberZigbeeNetwork network;
     network.channel = 20;
     network.panId = 0x1A2B;
@@ -1124,8 +1198,31 @@ unittest
     z.scan_complete(0, EmberStatus.SUCCESS);
     assert(seen.networks == 1 && seen.ended == 1 && seen.ended_ok && z._scan == ScanState.idle);
 
-    // going down mid-scan fails it
+    // going down fails a live scan, and is already idle when its owner hears
+    static struct Restarter
+    {
+    nothrow @nogc:
+        ZigbeeInterface z;
+        uint failed;
+        bool idle_when_told;
+        void energy(EnergyScanEvent event, ubyte, byte)
+        {
+            assert(event == EnergyScanEvent.failed);
+            ++failed;
+            idle_when_told = z._scan == ZigbeeInterface.ScanState.idle && !z._start_pending && !z._stop_pending;
+        }
+    }
+    Restarter restarter = Restarter(z);
     begin_energy();
+    z._energy_scan = &restarter.energy;
     z.abandon_scan();
-    assert(seen.failed == 3 && z._scan == ScanState.idle);
+    assert(restarter.failed == 1 && restarter.idle_when_told && z._scan == ScanState.idle);
+
+    // and takes a drained-but-unanswered stop with it
+    begin_energy();
+    z.scan_started(null, sl_status.OK);
+    cancel_energy(true);
+    z.scan_complete(0, EmberStatus.SUCCESS);
+    z.abandon_scan();
+    assert(z._scan == ScanState.idle && !z._stop_pending && seen.failed == 2);
 }
