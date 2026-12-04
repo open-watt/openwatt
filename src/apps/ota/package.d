@@ -1,5 +1,15 @@
 module apps.ota;
 
+version (ota):
+
+import driver.system;
+
+static if (!has_ota)
+    pragma(msg, "Warning: OTA not supported on platform!");
+
+static if (has_ota):
+
+import urt.driver.ota : ota_activation_unknown;
 import urt.lifetime;
 import urt.log;
 import urt.mem;
@@ -12,8 +22,6 @@ import manager.collection;
 import manager.panel : Gesture, Indication, end_indication, indicate;
 import apps.automation : AutomationModule;
 import manager.plugin;
-
-import driver.system;
 
 import protocol.http.message;
 import protocol.http.server;
@@ -254,9 +262,12 @@ private:
             _handle = 0;
             if (err != 0)
             {
-                log.error("ota_end failed: ", err);
+                immutable message = err == ota_activation_unknown
+                    ? "OTA activation unknown. The image may install on reboot."
+                    : "ota_end failed";
+                log.error("OTA error ", err, ": ", message);
                 end_indication(_upgrading);
-                send_response(stream, req, 500, "ota_end failed");
+                send_response(stream, req, 500, message);
                 return -1;
             }
 

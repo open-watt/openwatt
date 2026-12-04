@@ -8,7 +8,7 @@ import urt.log;
 import urt.string.format : tconcat;
 import urt.time : MonoTime, getTime, msecs;
 
-import driver.system : ResetClass, ImageId, OtaImage;
+import driver.system : ResetClass;
 
 nothrow @nogc:
 
@@ -45,7 +45,6 @@ void system_reboot()
 // computers carry a software identity (persisted node.id): a Pi's identity travels
 // with its SD card, not the board
 ulong unique_device_id() => 0;
-enum bool has_download_mode = false;
 
 bool reboot_pending() => g_reboot;
 
@@ -187,11 +186,6 @@ void supervisor_heartbeat()
 }
 
 // Slot probation is the supervisor's: it soaks and rolls back on its own count.
-bool ota_running_image(out OtaImage image) => false;
-bool ota_accept_image() => false;
-bool ota_previous_image(out ImageId image) => false;
-bool ota_revert(ref const ImageId image) => false;
-
 void ota_push_policy(uint commit_secs, uint watchdog_ms, uint max_fail)
 {
     watchdog_write(tconcat("cfg commit=", commit_secs, " watchdog=", watchdog_ms, " maxfail=", max_fail, "\n"));

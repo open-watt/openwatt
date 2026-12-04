@@ -1557,6 +1557,9 @@
     <DCompile Include="third_party\urt\src\urt\driver\nvs.d">
       <Filter>third_party\urt\src\urt\driver</Filter>
     </DCompile>
+    <DCompile Include="third_party\urt\src\urt\driver\ota.d">
+      <Filter>third_party\urt\src\urt\driver</Filter>
+    </DCompile>
     <DCompile Include="third_party\urt\src\urt\driver\package.d">
       <Filter>third_party\urt\src\urt\driver</Filter>
     </DCompile>
