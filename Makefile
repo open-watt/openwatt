@@ -770,6 +770,9 @@ ifdef ESP_PROJECT_DIR
         $(error Missing ESP-IDF log policy $(ESP_IDF_LOG_SDKCONFIG))
     endif
     ESP_SDKCONFIG_DEFAULTS := $(ESP_SDKCONFIG_DEFAULTS);$(ESP_IDF_LOG_SDKCONFIG)
+    ifneq ($(filter ble,$(MOD_BUILD)),)
+        ESP_SDKCONFIG_DEFAULTS := $(ESP_SDKCONFIG_DEFAULTS);$(abspath platforms/esp32-common/sdkconfig.ble.defaults)
+    endif
     ifeq ($(IDF_LOG_LEVEL),none)
         DFLAGS := $(DFLAGS) $(VERSION_FLAG)NoIDFLog
         ESP_IDF_LOG_ENABLED := 0

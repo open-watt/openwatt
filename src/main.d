@@ -39,6 +39,18 @@ extern(C) void app_init_drivers()
     import urt.driver : urt_platform_init;
     urt_platform_init();
 
+    version (serial)
+    {
+        import urt.driver.uart : uart_init;
+        uart_init();
+    }
+    import urt.driver.nvs : nvs_init;
+    nvs_init();
+    version (ethernet)
+    {
+        import urt.driver.ethernet : eth_init;
+        eth_init();
+    }
     version (wifi_radio)
     {
         import urt.driver.wifi : wifi_radio_init;
