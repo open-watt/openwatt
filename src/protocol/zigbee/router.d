@@ -6,18 +6,19 @@ import urt.array;
 import urt.endian;
 import urt.lifetime;
 import urt.log;
+import urt.result;
 import urt.string;
 
 import manager;
 import manager.collection;
 
-version (zigbee_ezsp)
-    import protocol.ezsp.client;
 import protocol.zigbee;
 import protocol.zigbee.client;
 import protocol.zigbee.aps;
+import protocol.zigbee.iface;
 import protocol.zigbee.zdo;
 
+import router.iface;
 import router.iface.packet;
 
 version = DebugZigbee;
@@ -59,6 +60,21 @@ nothrow @nogc:
         mark_set!(typeof(this), "pan-id")();
     }
 
+    alias iface = typeof(super).iface; // merge the overload set
+    override StringResult iface(BaseInterface value)
+    {
+        ZigbeeInterface previous = zigbee_iface();
+        ZigbeeInterface current = dyn_cast!ZigbeeInterface(value);
+        if (current is previous)
+            return super.iface(value);
+        if (current && current.router && current.router !is this)
+            return StringResult("interface already has a router");
+        StringResult result = super.iface(value);
+        if (result && previous)
+            release_role(previous);
+        return result;
+    }
+
     final override bool is_router() const pure
         => true;
 
@@ -92,67 +108,27 @@ protected:
 
     override CompletionStatus startup()
     {
-        CompletionStatus s = super.startup();
-        if (s != CompletionStatus.complete)
-            return s;
-
-        // router startup?
-
-        return CompletionStatus.complete;
+        if (ZigbeeInterface i = zigbee_iface())
+        {
+            if (!i.router)
+            {
+                i.router = this;
+                i.restart();
+            }
+            else if (i.router !is this)
+            {
+                log.error("interface ", i.name, " already has a router");
+                return CompletionStatus.error;
+            }
+        }
+        return super.startup();
     }
 
     override CompletionStatus shutdown()
-        => super.shutdown();
-
-    version (zigbee_ezsp)
     {
-        final inout(EZSPClient) get_ezsp() inout pure
-        {
-            if (auto i = zigbee_iface())
-                return i.ezsp_client;
-            return null;
-        }
-
-        void subscribe_client(EZSPClient client, bool subscribe)
-        {
-            client.set_callback_handler!EZSP_IdConflictHandler(subscribe ? &id_conflict_handler : null);
-            client.set_callback_handler!EZSP_IncomingRouteErrorHandler(subscribe ? &incoming_route_error_handler : null);
-            client.set_callback_handler!EZSP_PollHandler(subscribe ? &poll_handler : null);
-        }
-
-        final void id_conflict_handler(EmberNodeId id)
-        {
-            log.warningf("Zigbee: NCP detected an address conflict for node {0,04x}; dropping its local mapping", id);
-            get_module!ZigbeeProtocolModule.detach_node(pan_id, id);
-        }
-
-        final void incoming_route_error_handler(EmberStatus status, EmberNodeId target)
-        {
-            // TODO: this is called when a route error message is received.
-            //       the error indicates that a problem routing to or from the target node was encountered.
-            version (DebugZigbee)
-                log.debugf("incoming route error from target {0,04x} - status: {1}", target, status);
-        }
-
-        final void poll_handler(EmberNodeId childId, bool transmitExpected)
-        {
-            version (DebugZigbee)
-                log.debugf("receive poll request from {0,04x} - transmit_expected: {1}", childId, transmitExpected);
-
-            ZigbeeProtocolModule* mod_zb = get_module!ZigbeeProtocolModule;
-            NodeMap* n = mod_zb.find_node(pan_id, childId);
-            if (n)
-            {
-                // only a sleepy child polls; classify an unknown node from its behaviour rather than
-                // waiting on a node descriptor exchange that needs this classification to succeed
-                if (n.desc.type == NodeType.unknown)
-                {
-                    n.desc.type = NodeType.sleepy_end_device;
-                    arm_extended_timeout(*n);
-                }
-                mod_zb.note_awake(n);
-            }
-        }
+        CompletionStatus s = super.shutdown();
+        release_role(zigbee_iface());
+        return s;
     }
 
     override ZDOReply handle_zdo_frame(ref const APSFrame aps, const(Packet)* p)
@@ -247,5 +223,17 @@ protected:
             default:
                 return super.handle_zdo_frame(aps, p);
         }
+    }
+
+private:
+
+    // the interface cannot hear of this from a signal it may itself be delivering, so it is told once we have let go
+    void release_role(ZigbeeInterface i)
+    {
+        if (!i || i.router !is this)
+            return;
+        i.router = null;
+        if (!i.disabled)
+            i.restart();
     }
 }

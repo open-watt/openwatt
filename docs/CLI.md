@@ -1087,9 +1087,15 @@ identity, so only broadcast frames and `promiscuous` capture reach the interface
 ### `/interface/zigbee`
 
 A Zigbee network interface over an EZSP network coprocessor. The `zigbee` module builds the interface, node,
-router, endpoint and controller collections. `ezsp-client`, `/protocol/zigbee/coordinator` and
-`/protocol/zigbee/scan` need the `zigbee_ezsp` module, which brings in `zigbee` and `ezsp`. The default set
-has it; a custom selection that drives an EZSP device must name it (`MODULES="... zigbee_ezsp"`).
+router, coordinator, endpoint and controller collections. `ezsp-client` and `/protocol/zigbee/scan` need the
+`zigbee_ezsp` module, which brings in `zigbee` and `ezsp`. The default set has it; a custom selection that
+drives an EZSP device must name it (`MODULES="... zigbee_ezsp"`).
+
+The coprocessor stays on its network when the interface restarts, is disabled or is removed, and paired devices
+stay paired. No command makes it leave the network. Joining opens when the coprocessor starts and stays open; no
+command closes it. A change to the coordinator's `/protocol/zigbee/endpoint` items takes effect the next time the
+interface restarts, which then resets the coprocessor and resumes the same network. Endpoint ids are unique within
+a node.
 
 | Property | Access | Values | Default | Description |
 | --- | --- | --- | --- | --- |
