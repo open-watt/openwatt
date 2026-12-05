@@ -22,10 +22,11 @@ import manager.element;
 import protocol.zigbee;
 import protocol.zigbee.aps;
 import protocol.zigbee.client;
+import protocol.zigbee.router;
+import protocol.zigbee.coordinator;
 version (zigbee_ezsp)
 {
     import protocol.ezsp.client;
-    import protocol.zigbee.coordinator;
     import protocol.zigbee.ezsp;
 }
 
@@ -87,6 +88,12 @@ nothrow @nogc:
     void cancel(ubyte tag) {}
 
     void update() {}
+
+    void extend_timeout(EUI64 eui) {}
+
+    void destroy_network() {}
+
+    void reboot_network() {}
 
     abstract void resolve_sender(ushort pan_id, ushort sender);
 
@@ -176,6 +183,9 @@ nothrow @nogc:
     bool network_up() const pure
         => _network_up;
 
+    bool is_router() const pure
+        => _router !is null;
+
     // API...
 
     final override void abort(int msg_handle, MessageState reason = MessageState.aborted)
@@ -205,20 +215,36 @@ nothrow @nogc:
     final override ubyte tx_floor() const
         => _queue.floor();
 
-    version (zigbee_ezsp)
+    void extend_timeout(EUI64 eui)
     {
-        bool is_coordinator() const pure
-            => _coordinator !is null;
+        if (_backend)
+            _backend.extend_timeout(eui);
+    }
 
-        void attach_coordiantor(ZigbeeCoordinator coordinator)
-        {
-            _coordinator = coordinator;
-            mark_set!(typeof(this), "pan-id")();
-            restart();
-        }
 
-        package inout(ZigbeeCoordinator) coordinator() inout pure
-            => _coordinator;
+    bool is_coordinator() const pure
+        => coordinator !is null;
+
+    package inout(ZigbeeRouter) router() inout pure
+        => _router;
+    package void router(ZigbeeRouter value)
+    {
+        _router = value;
+    }
+
+    package inout(ZigbeeCoordinator) coordinator() inout pure
+        => dyn_cast!ZigbeeCoordinator(_router);
+
+    void destroy_network()
+    {
+        if (_backend)
+            _backend.destroy_network();
+    }
+
+    void reboot_network()
+    {
+        if (_backend)
+            _backend.reboot_network();
     }
 
 protected:
@@ -508,8 +534,7 @@ private:
     }
 
     ZigbeeBackend _backend;
-    version (zigbee_ezsp)
-        ZigbeeCoordinator _coordinator;
+    ZigbeeRouter _router;
 
     bool _network_up;
     ubyte _max_in_flight = 3;

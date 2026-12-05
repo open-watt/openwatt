@@ -113,7 +113,6 @@ $(call owns, dhcp_server,   protocol/dhcp/lease.d)
 $(call owns, http_files,    protocol/http/fileserver.d)
 $(call owns, mqtt_broker,   protocol/mqtt/session.d protocol/mqtt/topic.d)
 $(call owns, tesla_twc,     protocol/tesla/)
-$(call owns, zigbee_ezsp,   protocol/zigbee/coordinator.d)
 
 # mod_resolve(roots, barred) closes over the mod_root sets named in roots into MOD_SET, MOD_WHY_<key> and MOD_ERRORS.
 
