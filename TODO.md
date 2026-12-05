@@ -1488,20 +1488,35 @@ this is what remains.
 
 ## Infrastructure
 
-- **Driver bring-up still outside the boot hook** (epic #919, step 13). urt's `main` calls
-  `app_init_drivers()` and OpenWatt's calls `urt_standard_init()`, which owns the console UART
-  refcount, WinSock, ESP's NVS, event loop and lwIP, and MT7621's frame engine.
-  - Beken's `sys_init` still runs the SDK's `driver_init()` and `func_init_basic()`, which register
-    every SDK driver. They run before the timer and IRQ enable, so moving them behind the hook needs
-    a board to boot.
+- **Driver bring-up left in platform boot** (epic #919, step 13). `sys_init` keeps chip-core
+  bring-up, every urt driver has its own init, and OpenWatt's `app_init_drivers()` calls the ones
+  its modules select (open-watt/urt#462).
+  - The BK7231N boot list (drv_model, sctrl, icu, wdt, flash) needs a board boot before it can be
+    trusted. The BK7231T was not built; it lost spi, fft and i2s from boot on the reading that nothing
+    reaches them, and its wifi radio init has not been checked against its blob.
+  - MT7621's console reaches the wire through the frame engine, so `WITHOUT=ethernet` would leave
+    it silent once ethernet is boxed. It needs a UDP log sink or the console moved off GE1.
+  - OpenWatt's desktop builds keep ModuleInfo, so `urt.driver.windows.ble`'s COM classes (and
+    the WinRT calls behind their vtables) probably link even without `ble`. Not measured.
   - OpenWatt's Windows drivers load `iphlpapi`, `npcap` and `wlanapi` from `pragma(crt_constructor)`,
     so they load in any build that links them, used or not.
   - Bouffalo's `sys_init` still starts the TRNG for every build. Its reads never start it, and starting
     it from the read path races a concurrent read (both BL808 cores share SEC_ENG); it moves once
     the start is serialised.
   - Nothing calls urt's posix `install_crash_handlers()`.
-  - The hook brings up every driver; once modules are boxed, it can bring up only the ones the
-    selection uses.
+- **D string literals never strip on ESP.** llc puts every D string literal in one mergeable
+  `.rodata.str1.1`, and IDF's GNU ld keeps or drops that section whole, so an unused driver's
+  strings stay in the image (the ESP32 BLE driver's are 320 B on smart-v30). lld keeps only the
+  pieces it reaches. Get llc to emit unique string sections, or link the D object with lld.
+- **Prove the base-tier drivers strip once they are boxed** (#1054). `serial`, `i2c`, `spi`, `wpan`
+  and `ethernet` are in the switch tier, so WITHOUT= does not change what compiles. Build
+  bk7231n, smart-v30 and bl808 without each and check with nm that its urt driver is gone. The
+  console's raw `uart_hw_*`/`uart0_hw_puts` path may stay.
+- **IDF's PSA init links mbedtls whatever the modules.** The mbedtls component registers
+  `ESP_SYSTEM_INIT_FN(mbedtls_psa_crypto_init)`, and its kept init section reaches the PSA
+  drivers. smart-v30 without `ecdsa` still carries mbedtls ECP, MPI, GCM and RSA (about 31 KB
+  with PSA), none of it from urt. Trim it with the `CONFIG_MBEDTLS_*` choices the wifi
+  supplicant can do without.
 - **Module seams `tools/modlint.d --report` lists** (epic #919, steps 5 to 11). No file is boxed as the
   module that owns it yet, and these top-level imports cross into a module the importer does not
   require (`a+b` is a file boxed or placed under both). Each is cut, or moved behind `has!`, by the step
@@ -1547,7 +1562,7 @@ this is what remains.
   - core -> udp: router/iface/package.d
   - core -> vlan: router/iface/package.d
   - core -> websocket: protocol/http/package.d
-  - core -> wifi: router/iface/package.d
+  - core -> wifi_radio: router/iface/package.d
   - core -> wpan: router/iface/package.d
   - core -> zigbee: protocol/package.d
   - dhcp_client -> dhcp_server: protocol/dhcp/package.d
@@ -1571,8 +1586,17 @@ this is what remains.
   - udp -> sync: manager/sync/udp_server.d
   - vlan -> ethernet: router/iface/vlan.d
   - websocket -> sync: manager/sync/ws_server.d
-  - wifi -> ethernet: router/iface/wifi.d
-- **A Linux build without IP does not link**: `driver/linux/wifi.d` calls
+  - wifi_radio -> ethernet: router/iface/wifi.d
+- **BL808 M0's role split is untested on hardware** (epic #919): open registers a `wpa_funcs` table whose
+  STA and AP entries are inert stubs until `wifi_sta_init` / `wifi_ap_init` fill them at boot. Confirm on a
+  board that STA joins and the AP admits a WPA2 client, and that a build without one role never sees the
+  firmware call its stub with a live VIF.
+- **BK7231 AP deadline goes through the ops table**: `wifi_hw_service_deadline` fetches the AP deadline
+  with an indirect call (`_ap_ops.deadline`). A radio-owned deadline slot the AP arms would drop
+  `ap_deadline` and the call, about 100 B on BK7231N.
+- **A Linux build without `can` does not link**: `MODULES=l2` (or `MODULES=wifi_radio`) fails with an
+  undefined `CANInterface.adapter() const`; something outside the `can` module still names it.
+- **A Linux build without IP does not link**: `driver/linux/wifi_sta.d` and `driver/linux/wifi_ap.d` call
   `protocol.ip.linux_mirror.mirror_refresh_interface` under `KernelMirror` alone, so
   `FEATURES=switch` (or any set without `ip_stack`) on Linux fails at link. Gate the mirror calls on
   `ip_stack` as `driver/linux/bridge.d` does.
@@ -2499,11 +2523,9 @@ validation used additional local patches and does not validate the committed tre
   NimBLE init and LittleFS mounting a SPIFFS-formatted partition
   are all candidates. Get the backtrace before changing anything.
 
-- **Enable Bluetooth in the C5/C6/H2 IDF targets.** These are Bluetooth-enabled builds, but
-  their defaults set `CONFIG_BT_ENABLED=n` and their component dependencies omit `bt`.
-  Enable BT and NimBLE and include `bt`, matching the S3 target. The C5 firmware link fails
-  on NimBLE symbols with ESP-IDF v6.1 and uRT `a8fe623`; the critical-section symbols resolve.
-  This target configuration predates #732 and is a separate build fix.
+- **Build Bluetooth on the C5.** `sdkconfig.ble.defaults` enables BT and NimBLE when `ble` is
+  built. The C5 firmware link failed on NimBLE symbols with ESP-IDF v6.1 and uRT `a8fe623`; the
+  critical-section symbols resolve. Retest with `ble` selected.
 
 - Choose an H2 feature set that fits its 1.75 MiB OTA slots; the reported 2.69 MB
   full image cannot fit a dual-OTA layout on its 4 MB flash.

@@ -2,6 +2,7 @@ module driver.linux.wpa_supplicant;
 
 version (linux):
 version (WifiStaDaemon):
+version (wifi_sta):
 
 import urt.conv;
 import urt.log;

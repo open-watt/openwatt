@@ -36,8 +36,36 @@ nothrow @nogc:
 
 extern(C) void app_init_drivers()
 {
-    import urt.driver : urt_standard_init;
-    urt_standard_init();
+    import urt.driver : urt_platform_init;
+    urt_platform_init();
+
+    version (serial)
+    {
+        import urt.driver.uart : uart_init;
+        uart_init();
+    }
+    import urt.driver.nvs : nvs_init;
+    nvs_init();
+    version (ethernet)
+    {
+        import urt.driver.ethernet : eth_init;
+        eth_init();
+    }
+    version (wifi_radio)
+    {
+        import urt.driver.wifi : wifi_radio_init;
+        wifi_radio_init();
+    }
+    version (wifi_sta)
+    {
+        import urt.driver.wifi : wifi_sta_init;
+        wifi_sta_init();
+    }
+    version (wifi_ap)
+    {
+        import urt.driver.wifi : wifi_ap_init;
+        wifi_ap_init();
+    }
 }
 
 int main(string[] args)
@@ -158,11 +186,7 @@ int main(string[] args)
     else
         enum system_conf = "";
 
-    version (BK7231N)
-    {
-        version (BekenAPDefaults) enum bringup_available = has!"wifi" && has!"inet" && has!"dhcp_server";
-        else                    enum bringup_available = false;
-    }
+    version (BK7231N) enum bringup_available = has!"wifi_ap" && has!"inet" && has!"dhcp_server";
     else enum bringup_available = true;
     static if (bringup_available && __traits(compiles, import("default.conf")))
         static immutable default_conf = import("default.conf");

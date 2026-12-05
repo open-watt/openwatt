@@ -9,6 +9,7 @@ module driver.linux.wifi;
 // =====================================================================
 
 version (linux):
+version (wifi_radio):
 
 import urt.array;
 import urt.conv;
@@ -36,17 +37,8 @@ import driver.linux.sysfs;
 import driver.linux.fdwatch;
 import router.port;
 
-version (WifiStaKernel) import driver.linux.nl80211_sta;
-else                    import driver.linux.wpa_supplicant;
-version (WifiApKernel)  import driver.linux.nl80211_ap;
-else                    import driver.linux.hostapd;
 import driver.linux.raw : RawAdapter, PACKET_OUTGOING;
 import urt.internal.sys.posix : pollfd, POLLIN;
-
-// KernelMirror builds let the kernel own IP; an AP must publish its netdev
-// ifindex so the mirror can place the configured address/routes on it.
-version (KernelMirror)
-    import protocol.ip.linux_mirror : mirror_refresh_interface;
 
 import router.iface;
 import router.iface.ethernet;
@@ -55,6 +47,23 @@ import router.iface.packet;
 import router.iface.wifi;
 
 nothrow @nogc:
+
+
+struct WifiStaHooks
+{
+    void function(LinuxWifiRadio radio) nothrow @nogc pair;
+    void function(LinuxWifiRadio radio) nothrow @nogc unpair;
+    bool function(const(char)[] name) nothrow @nogc name_taken;
+    bool function(const(WLANBaseInterface) sta) nothrow @nogc associated;
+}
+
+struct WifiApHooks
+{
+    void function(WLANBaseInterface ap, ubyte channel) nothrow @nogc sync_channel;
+}
+
+__gshared const(WifiStaHooks)* g_wifi_sta_hooks;
+__gshared const(WifiApHooks)* g_wifi_ap_hooks;
 
 
 // ---------------------------------------------------------------------------
@@ -113,7 +122,7 @@ nothrow @nogc:
     // AP-mode VIF. That makes AP/STA ownership independent of bind order and
     // avoids flipping the station netdev into AP mode.
     // Returns empty slice if `target` isn't bound to this radio.
-    final const(char)[] vif_for(const(APInterface) target) const
+    final const(char)[] vif_for(const(WLANBaseInterface) target) const
     {
         if (_netdev.empty)
             return null;
@@ -124,6 +133,15 @@ nothrow @nogc:
                 return tconcat(_netdev[], "-", target.name[]);
         }
         return null;
+    }
+
+    // Decide which channel AP VIFs should beacon on right now:
+    // connected STA wins; otherwise the configured radio channel wins.
+    final ubyte target_channel() const
+    {
+        if (sta_providing_channel())
+            return active_channel != 0 ? active_channel : channel;
+        return channel;
     }
 
     final void update_active_channel(ubyte ch)
@@ -139,7 +157,7 @@ nothrow @nogc:
         sync_bound_ap_channels();
     }
 
-    // Binding policy gate. Called from LinuxAP.validate / LinuxWlan.validate;
+    // Binding policy gate. Called from the VIFs' validate;
     // returns null when the proposed binding fits the chipset's advertised
     // interface_combinations, or a human-readable reason when it doesn't.
     // The candidate is the iface CONSIDERING binding (it's not in bound_sta /
@@ -149,8 +167,8 @@ nothrow @nogc:
         if (!_phy_caps.valid)
             return null;  // chipset capabilities unknown -- be optimistic.
 
-        bool candidate_is_ap = dyn_cast!APInterface(candidate) !is null;
-        bool candidate_is_sta = !candidate_is_ap && dyn_cast!WLANInterface(candidate) !is null;
+        bool candidate_is_ap = candidate.is_ap;
+        bool candidate_is_sta = !candidate_is_ap;
 
         if (candidate_is_ap && !_phy_caps.supports_ap)
             return "driver does not support AP mode";
@@ -563,28 +581,15 @@ private:
     }
 
     bool sta_providing_channel() const
-    {
-        auto wlan = dyn_cast!LinuxWlan(bound_sta);
-        return wlan !is null && wlan._sta.connected;
-    }
-
-    // Decide which channel AP VIFs should beacon on right now:
-    // connected STA wins; otherwise the configured radio channel wins.
-    ubyte target_channel() const
-    {
-        if (sta_providing_channel())
-            return active_channel != 0 ? active_channel : channel;
-        return channel;
-    }
+        => g_wifi_sta_hooks && bound_sta && g_wifi_sta_hooks.associated(bound_sta);
 
     void sync_bound_ap_channels()
     {
-        ubyte desired = target_channel();
-        foreach (base; bound_aps)
+        if (g_wifi_ap_hooks)
         {
-            auto ap = dyn_cast!LinuxAP(base);
-            if (ap && ap.running && ap._running_channel != desired)
-                ap.restart();
+            ubyte desired = target_channel();
+            foreach (ap; bound_aps)
+                g_wifi_ap_hooks.sync_channel(ap, desired);
         }
         sync_monitor_channel();
     }
@@ -1159,982 +1164,9 @@ const(char)[] monitor_failure_message(MonitorFailure f) pure
 }
 
 
-final class LinuxWlan : WLANInterface
-{
-nothrow @nogc:
-
-    ~this() {}
-
-    enum type_name = "wlan";
-    enum path = "/interface/wlan";
-
-    this(CID id, ObjectFlags flags = ObjectFlags.none)
-    {
-        super(collection_type_info!LinuxWlan, id, flags);
-    }
-
-    // Active link state comes from the nl80211 session + in-process supplicant
-    // (driver.linux.nl80211_sta). The configured SSID lives in the base; we
-    // kick off the connect flow with it on startup.
-
-    override MACAddress bssid() const
-        => _sta.bssid;
-
-    override int rssi() const
-        => _sta.rssi;
-
-    override ubyte signal_quality() const
-        => _sta.signal_quality;
-
-    version (WifiStaDaemon)
-    override const(char)[] ssid() const pure
-        => _sta.active_ssid;
-
-    override const(char)[] status_message() const
-    {
-        auto r = dyn_cast!LinuxWifiRadio(radio);
-        if (!r)
-            return "no radio configured";
-        if (super.ssid.empty)
-            return "SSID not set";
-        if (!r.running)
-            return "Waiting for radio";
-        if (auto reason = r.would_accept(this))
-            return reason;
-        version (WifiStaKernel)
-        {
-            if (_scan_inflight)
-                return "scanning";
-            if (_scan_retry_armed)
-                return "waiting to rescan";
-        }
-        if (!_sta.valid)
-            return super.status_message();
-        return _sta.status_message();
-    }
-
-protected:
-
-    override bool validate() const
-    {
-        if (!super.validate())
-            return false;
-        auto r = dyn_cast!LinuxWifiRadio(radio);
-        if (!r || !r.running)
-            return false;
-        if (r.would_accept(this) !is null)
-            return false;
-        return true;
-    }
-
-    override CompletionStatus startup()
-    {
-        auto result = super.startup();
-        if (result != CompletionStatus.complete)
-            return result;
-
-        auto r = dyn_cast!LinuxWifiRadio(radio);
-        if (!r)
-            return CompletionStatus.error;
-
-        if (!_raw.valid)
-        {
-            auto rr = _raw.open(r.netdev);
-            if (rr.failed)
-            {
-                log.error(rr.message);
-                return CompletionStatus.error;
-            }
-            apply_configured_mtu();
-            refresh_os_state();
-            register_fdwatch();
-
-            // The AP bridges only the address that associated, so the station must
-            // wear the netdev's own address rather than a synthesised one.
-            ubyte[6] hw = void;
-            if (_raw.read_mac(r.netdev, hw))
-                adopt_mac(MACAddress(hw));
-            // once per start cycle: resolve_nl80211 is a blocking round trip and startup() re-runs
-            // every frame until the association completes
-            open_link_socket();
-        }
-
-        // Publish the netdev ifindex so the IP mirror can place an address on it
-        // -- e.g. a dhcp-client lease bound to this STA (the lease address is a
-        // dynamic IPAddress created after we're up, so it must resolve then).
-        version (KernelMirror)
-        {
-            if (kernel_ifindex() == 0)
-            {
-                set_kernel_ifindex(read_ifindex(r.netdev));
-                mirror_refresh_interface(this);
-            }
-        }
-
-        version (WifiStaKernel)
-        {
-            // Open the nl80211 STA session; update() then scans and connects to
-            // the matching BSS (a concrete BSS lets cfg80211 install keys).
-            if (!_sta.valid)
-            {
-                auto rs = _sta.open(r.netdev, &_raw);
-                if (rs.failed)
-                {
-                    log.error(rs.message);
-                    return CompletionStatus.error;
-                }
-                fd_watch_changed();
-            }
-            service_io();
-            if (_sta.connected)
-                return CompletionStatus.complete;
-            if (_sta.failed)
-                return CompletionStatus.error;
-            ensure_scan_started();
-            return CompletionStatus.continue_;
-        }
-        else
-        {
-            // Open the wpa_supplicant ctrl socket, push the configured network,
-            // and wait until it reports an association before going Running.
-            if (!_sta.valid)
-            {
-                auto rs = _sta.open(r.netdev);
-                if (rs.failed)
-                {
-                    log.error(rs.message);
-                    return CompletionStatus.error;
-                }
-                if (super.ssid.length > 0)
-                    _sta.set_network(super.ssid, get_password());
-            }
-            _sta.update();
-            return _sta.connected ? CompletionStatus.complete : CompletionStatus.continue_;
-        }
-    }
-
-    override void online()
-    {
-        super.online();
-
-        // the link rate was cleared by going offline; the periodic poll is up to a second away
-        refresh_link_rate();
-    }
-
-    override CompletionStatus shutdown()
-    {
-        version (WifiStaKernel)
-        {
-            if (_scan_inflight)
-            {
-                if (auto r = dyn_cast!LinuxWifiRadio(radio))
-                    r.cancel_scan();
-                _scan_inflight = false;
-            }
-            cancel_scan_retry();
-        }
-        unregister_fdwatch();
-        close_link_socket();
-        _sta.close();
-        _raw.close();
-        version (WifiStaKernel)
-        {
-            if (auto r = dyn_cast!LinuxWifiRadio(radio))
-                r.clear_active_sta_channel();
-        }
-        // Drop our kernel netdev binding and withdraw any mirrored addresses.
-        version (KernelMirror)
-        {
-            if (kernel_ifindex() != 0)
-            {
-                set_kernel_ifindex(0);
-                mirror_refresh_interface(this);
-            }
-        }
-        return super.shutdown();
-    }
-
-    override void update()
-    {
-        super.update();
-
-        auto r = dyn_cast!LinuxWifiRadio(radio);
-        if (!r)
-            return;
-
-        version (WifiStaKernel)
-        {
-            // Legacy heartbeat fallback. The real pump is fdwatch -> service_io.
-            service_io();
-        }
-        else
-        {
-            SysTime now = getSysTime();
-            // Daemon backend: poll wpa_supplicant; bounce the interface if the
-            // association drops so startup re-runs the connect.
-            if (now - _last_refresh >= 1.seconds)
-            {
-                _last_refresh = now;
-                _sta.update();
-                ubyte ch = freq_to_channel(_sta.freq);
-                if (_sta.connected && ch != 0)
-                    r.update_active_channel(ch);
-                mark_set!(typeof(this), [ "ssid", "bssid", "rssi", "signal-quality" ])();
-                write_status();
-                if (!_sta.connected)
-                {
-                    restart();
-                    return;
-                }
-                refresh_link_rate();
-            }
-            pump_raw_frames();
-        }
-    }
-
-    override int wire_send(const(ubyte)[] frame)
-        => _raw.send(frame) ? 0 : -1;
-
-    override void on_mtu_changed()
-    {
-        apply_configured_mtu();
-    }
-
-private:
-    protected override const(char)[] apply_mac(ref MACAddress value)
-    {
-        auto r = dyn_cast!LinuxWifiRadio(radio);
-        if (!r)
-            return "wifi radio is unavailable";
-        int ifindex = _raw.valid ? _raw.ifindex : netlink_ifindex(r.netdev);
-        if (ifindex == 0)
-            return "network interface is unavailable";
-        int err = netlink_reprogram_link_mac(ifindex, value.b);
-        if (err != 0)
-        {
-            log.error("could not set ", r.netdev, " hardware address: netlink error=", err);
-            return "driver rejected hardware address";
-        }
-        restart();
-        return null;
-    }
-
-    RawAdapter _raw;
-    SysTime _last_refresh;
-    MonoTime _last_rate_poll;
-    int _link_fd = -1;      // GET_STATION command socket, independent of whoever runs the supplicant
-    ushort _link_family;
-    bool _fdwatch_registered;
-
-    version (WifiStaKernel)
-    {
-        Nl80211Sta _sta;
-        bool _scan_inflight;
-        bool _scan_retry_armed;
-    }
-    else
-    {
-        WpaSupplicantSta _sta;
-    }
-
-    void apply_configured_mtu()
-    {
-        if (!mtu_configured)
-            return;
-        auto r = dyn_cast!LinuxWifiRadio(radio);
-        if (!r)
-            return;
-        if (!set_adapter_mtu(r.netdev, actual_mtu))
-            log.warning("failed to set MTU ", actual_mtu, " on '", r.netdev, "'");
-    }
-
-    void refresh_os_state()
-    {
-        auto r = dyn_cast!LinuxWifiRadio(radio);
-        if (!r)
-            return;
-        OSAdapterInfo info;
-        if (!query_adapter(r.netdev, info))
-            return;
-        // note the sysfs path carries no link speed: /sys/class/net/<if>/speed is an ethtool field
-        // that wireless drivers leave at -1 or stale. refresh_link_rate() owns the rate here.
-        AdapterChange c = apply_os_adapter_info(this, _status, info);
-    }
-
-    void open_link_socket()
-    {
-        if (_link_fd >= 0)
-            return;
-        _link_fd = nl_open_socket(false);
-        if (_link_fd < 0)
-            return;
-        uint scan_grp, mlme_grp;
-        if (!resolve_nl80211(_link_fd, _link_family, scan_grp, mlme_grp))
-            nl_close(_link_fd);
-    }
-
-    void close_link_socket()
-    {
-        nl_close(_link_fd);
-        _link_family = 0;
-        _last_rate_poll = MonoTime.init;
-    }
-
-    // Poll the negotiated PHY rate. Throttled to 1Hz because the kernel STA backend drives
-    // refresh_connected_state() from a packet-driven service_io, and this is a netlink round trip.
-    void refresh_link_rate()
-    {
-        if (_link_fd < 0 || _link_family == 0 || !_raw.valid)
-            return;
-        MonoTime now = getTime();
-        if (now - _last_rate_poll < 1.seconds)
-            return;
-        _last_rate_poll = now;
-
-        MACAddress peer = _sta.bssid;
-        if (!peer)
-            return;
-
-        auto r = dyn_cast!LinuxWifiRadio(radio);
-        WifiBand link_band = _sta.freq != 0 ? band_for_freq(_sta.freq)
-            : r ? r.band
-            : WifiBand.any;
-        WifiStaLinkInfo link;
-        if (!query_sta_link_info(_link_fd, _link_family, uint(_raw.ifindex), peer.b, link_band, link))
-            return;
-
-        ulong tx = ulong(link.tx_bitrate) * 1000;
-        ulong rx = ulong(link.rx_bitrate) * 1000;
-        if (tx == 0 || rx == 0)
-        {
-            // Driver named the PHY but not the rate: the mode's ceiling beats reporting nothing.
-            ulong peak = wifi_phy_max_rate(link.phy_mode, link.bandwidth, link.nss, link.short_gi);
-            if (tx == 0)
-                tx = peak;
-            if (rx == 0)
-                rx = peak;
-        }
-        set_link_speed(tx, rx);
-        set_phy_mode(link.phy_mode, link.bandwidth, link.nss, link.short_gi);
-    }
-
-    void register_fdwatch()
-    {
-        if (!_fdwatch_registered && add_fd_watcher(&service_io, &collect_fds))
-        {
-            _fdwatch_registered = true;
-            fd_watch_changed();
-        }
-    }
-
-    void unregister_fdwatch()
-    {
-        if (_fdwatch_registered)
-        {
-            remove_fd_watcher(&service_io);
-            _fdwatch_registered = false;
-            fd_watch_changed();
-        }
-    }
-
-    void collect_fds(ref Array!pollfd fds)
-    {
-        if (_raw.valid)
-            fds ~= pollfd(_raw.fd, POLLIN);
-        version (WifiStaKernel)
-        {
-            if (_sta.event_fd >= 0)
-                fds ~= pollfd(_sta.event_fd, POLLIN);
-        }
-    }
-
-    void service_io()
-    {
-        version (WifiStaKernel)
-        {
-            bool was_connected = _sta.connected;
-            _sta.pump();
-            pump_raw_frames();
-
-            if (_sta.connected)
-            {
-                refresh_connected_state();
-                if (!was_connected)
-                    post_progress_event();
-            }
-            else if (_sta.failed)
-            {
-                post_progress_event();
-            }
-            else if (_sta.disconnected)
-            {
-                if (auto r = dyn_cast!LinuxWifiRadio(radio))
-                    r.clear_active_sta_channel();
-                restart();
-            }
-        }
-        else
-            pump_raw_frames();
-    }
-
-    void pump_raw_frames()
-    {
-        const(ubyte)[] data;
-        uint wire_len;
-        MonoTime ts;
-        ubyte pkttype;
-        ushort vlan_tci;
-        ushort vlan_tpid;
-
-        while (true)
-        {
-            int res = _raw.poll_ll(data, wire_len, ts, pkttype, vlan_tci, vlan_tpid);
-            if (res <= 0)
-                break;
-
-            if (data.length < wire_len)
-            {
-                add_rx_drop();
-                continue;
-            }
-
-            if (vlan_tpid == 0 && data.length >= 14 && data[12] == 0x88 && data[13] == 0x8e)
-            {
-                if (pkttype == PACKET_OUTGOING)
-                    continue;
-                ubyte[6] src = data[6 .. 12];
-                if (_sta.consume_eapol(src, data[14 .. $]))
-                    continue;
-            }
-
-            incoming_ethernet_frame(data, ts, vlan_tci, vlan_tpid);
-        }
-    }
-
-    version (WifiStaKernel)
-    {
-        void refresh_connected_state()
-        {
-            _sta.refresh_signal();
-            refresh_link_rate();
-            ubyte ch = freq_to_channel(_sta.freq);
-            if (ch != 0)
-            {
-                if (auto r = dyn_cast!LinuxWifiRadio(radio))
-                    r.update_active_channel(ch);
-            }
-            mark_set!(typeof(this), [ "bssid", "rssi", "signal-quality" ])();
-            write_status();
-        }
-
-        void ensure_scan_started()
-        {
-            if (!_sta.idle || _scan_inflight || super.ssid.length == 0)
-                return;
-            auto r = dyn_cast!LinuxWifiRadio(radio);
-            if (!r || r.scanning)
-            {
-                schedule_scan_retry(1.seconds);
-                return;
-            }
-            WifiScanConfig sc;
-            sc.ssid = super.ssid;
-            sc.band = r.band;
-            if (r.start_scan(sc, &on_scan_done))
-            {
-                _scan_inflight = true;
-                write_status();
-            }
-            else
-                schedule_scan_retry(2.seconds);
-        }
-
-        void schedule_scan_retry(Duration delay)
-        {
-            if (_scan_retry_armed)
-                return;
-            _scan_retry_armed = true;
-            g_app.schedule(getTime() + delay, &scan_retry_event);
-            write_status();
-        }
-
-        void cancel_scan_retry()
-        {
-            if (_scan_retry_armed)
-            {
-                g_app.cancel(&scan_retry_event);
-                _scan_retry_armed = false;
-            }
-        }
-
-        void scan_retry_event(MonoTime)
-        {
-            _scan_retry_armed = false;
-            if (_state == State.starting || _state == State.running)
-                ensure_scan_started();
-        }
-
-        void post_progress_event()
-        {
-            g_app.post_event(&progress_event, getTime(), EventPriority.control);
-        }
-
-        void progress_event(MonoTime)
-        {
-            if (_state == State.starting)
-            {
-                if (_sta.connected)
-                    set_state(State.running);
-                else if (_sta.failed)
-                    set_state(State.failure);
-                else
-                    write_status();
-            }
-        }
-
-        // Scan completed: pick the strongest BSS for our SSID and connect to it.
-        void on_scan_done(scope const(WifiScanResult)[] results, bool ok)
-        {
-            _scan_inflight = false;
-            if (!ok)
-            {
-                schedule_scan_retry(2.seconds);
-                return;
-            }
-            auto r = dyn_cast!LinuxWifiRadio(radio);
-            WifiBand want = r ? r.band : WifiBand.any;
-            const(WifiScanResult)* best;
-            foreach (ref res; results)
-            {
-                if (res.ssid != super.ssid)
-                    continue;
-                if (want != WifiBand.any && res.band != want)
-                    continue;
-                if (best is null || res.rssi > best.rssi)
-                    best = &res;
-            }
-            if (best is null)
-            {
-                log.warning("ssid '", super.ssid, "' not found in scan");
-                schedule_scan_retry(3.seconds);
-                return;
-            }
-            if (!_sta.connect(super.ssid, get_password(), best.bssid, channel_to_freq(best.channel, best.band)))
-                post_progress_event();
-            write_status();
-        }
-    }
-}
-
-
-// ---------------------------------------------------------------------------
-// APInterface, multi-BSS aware.
-//
-// Each LinuxAP binds its packet path (RawAdapter) to its own AP-mode VIF:
-//   "<adapter>-<ap_name>" created on the radio's wiphy.
-// VIFs may not exist at startup() time -- we create them and retry until the
-// kernel surfaces them.
-//
-// Each AP also opens its own hostapd ctrl_iface against /var/run/hostapd/<vif>;
-// per-BSS STATUS queries see themselves as ssid[0]/bssid[0]/num_sta[0], so no
-// across-BSS index parsing is needed.
-// ---------------------------------------------------------------------------
-
-final class LinuxAP : APInterface
-{
-nothrow @nogc:
-
-    ~this() {}
-
-    enum type_name = "ap";
-    enum path = "/interface/ap";
-
-    this(CID id, ObjectFlags flags = ObjectFlags.none)
-    {
-        super(collection_type_info!LinuxAP, id, flags);
-    }
-
-protected:
-
-    override bool validate() const
-    {
-        if (radio is null || ssid.empty)
-            return false;
-        auto r = dyn_cast!LinuxWifiRadio(radio);
-        if (!r || !r.running)
-            return false;
-        if (r.would_accept(this) !is null)
-            return false;
-        return true;
-    }
-
-    override const(char)[] status_message() const
-    {
-        auto r = dyn_cast!LinuxWifiRadio(radio);
-        if (!r)
-            return "no radio configured";
-        if (ssid.empty)
-            return "SSID not set";
-        if (!r.running)
-            return "Waiting for radio";
-        if (auto reason = r.would_accept(this))
-            return reason;
-        if (!_ap.running)
-            return _ap.status_message();
-        return super.status_message();
-    }
-
-    protected override const(char)[] apply_mac(ref MACAddress value)
-    {
-        auto vif = current_vif();
-        if (vif.length == 0)
-            return "wifi interface is unavailable";
-        int ifindex = _raw.valid ? _raw.ifindex : cast(int)read_ifindex(vif);
-        if (ifindex == 0)
-            return "network interface is unavailable";
-        int err = netlink_reprogram_link_mac(ifindex, value.b);
-        if (err != 0)
-        {
-            log.error("could not set ", vif, " hardware address: netlink error=", err);
-            return "driver rejected hardware address";
-        }
-        restart();
-        return null;
-    }
-
-    override CompletionStatus startup()
-    {
-        auto result = super.startup();
-        if (result != CompletionStatus.complete)
-            return result;
-
-        auto r = dyn_cast!LinuxWifiRadio(radio);
-        if (!r)
-            return CompletionStatus.continue_;
-        auto vif = current_vif();
-        if (vif.length == 0)
-            return CompletionStatus.continue_;
-
-        // Every AP gets a sibling AP-mode VIF; the physical adapter stays
-        // reserved for the radio/STA side.
-        if (read_ifindex(vif) == 0)
-        {
-            uint wiphy = r.wiphy_index;
-            if (wiphy == uint.max || !create_ap_vif(wiphy, vif))
-                return CompletionStatus.continue_;
-            _created_vif_ifindex = read_ifindex(vif);
-        }
-
-        if (!_raw.valid)
-        {
-            auto rr = _raw.open(vif);
-            if (rr.failed)
-            {
-                if (!_raw_open_failure_logged)
-                {
-                    log.warning(rr.message);
-                    _raw_open_failure_logged = true;
-                }
-                return CompletionStatus.continue_;
-            }
-            _raw_open_failure_logged = false;
-            apply_configured_mtu();
-            refresh_os_state(vif);
-            register_fdwatch();
-
-            ubyte[6] hw = void;
-            if (_raw.read_mac(vif, hw))
-                adopt_mac(MACAddress(hw));
-        }
-
-        ubyte ch = r.target_channel();
-        WifiBand operating_band = r.band != WifiBand.any ? r.band
-            : ch <= 14 ? WifiBand._2_4ghz
-            : WifiBand._5ghz;
-
-        version (WifiApKernel)
-        {
-            if (!_ap.valid)
-            {
-                auto ro = _ap.open(vif, &_raw);
-                if (ro.failed)
-                {
-                    log.warning(ro.message);
-                    return CompletionStatus.continue_;
-                }
-                fd_watch_changed();
-            }
-
-            if (!_ap.running)
-            {
-                if (!_ap.start(ssid, get_password(), channel_to_freq(ch, operating_band), ch, hidden))
-                    return CompletionStatus.continue_;
-                _running_channel = ch;
-                arm_ap_timer_if_needed();
-            }
-        }
-        else
-        {
-            // hostapd backend: open its ctrl socket and (re)load a single-BSS
-            // config for this netdev. hostapd owns iftype + beaconing.
-            if (!_ap.valid)
-            {
-                auto ro = _ap.open(vif);
-                if (ro.failed)
-                {
-                    log.warning(ro.message);
-                    return CompletionStatus.continue_;
-                }
-            }
-            if (!_ap.running || _running_channel != ch)
-            {
-                if (!_ap.start(ssid, get_password(), auth, ch, r.country, hidden, client_isolation, max_clients))
-                    return CompletionStatus.continue_;
-                _running_channel = ch;
-            }
-        }
-
-        // Both backends bring the BSS up non-HT: the kernel path asks for CHAN_WIDTH_20_NOHT and the
-        // hostapd config sets hw_mode without ieee80211n, so clients use the legacy mode for the band.
-        set_phy_mode(operating_band == WifiBand._2_4ghz ? WifiPhyMode.g : WifiPhyMode.a);
-
-        // The BSS netdev is up; publish its kernel ifindex so the IP mirror
-        // places ap0's address/routes on it (addresses added before the AP
-        // started won't otherwise re-trigger a push).
-        version (KernelMirror)
-        {
-            set_kernel_ifindex(read_ifindex(vif));
-            mirror_refresh_interface(this);
-        }
-
-        return CompletionStatus.complete;
-    }
-
-    override CompletionStatus shutdown()
-    {
-        unregister_fdwatch();
-        cancel_ap_timer();
-        _ap.close();
-        _raw.close();
-        _running_channel = 0;
-        if (_created_vif_ifindex != 0)
-        {
-            delete_vif(_created_vif_ifindex);
-            _created_vif_ifindex = 0;
-        }
-        // Drop our kernel netdev binding and withdraw the mirrored addresses.
-        version (KernelMirror)
-        {
-            if (kernel_ifindex() != 0)
-            {
-                set_kernel_ifindex(0);
-                mirror_refresh_interface(this);
-            }
-        }
-        return super.shutdown();
-    }
-
-    override void update()
-    {
-        super.update();
-
-        auto r = dyn_cast!LinuxWifiRadio(radio);
-        if (!r)
-            return;
-
-        version (WifiApKernel)
-        {
-            // Legacy heartbeat fallback. The real pump is fdwatch -> service_io.
-            service_io();
-        }
-        else
-        {
-            // hostapd backend: poll STATUS for operational state + channel.
-            if (getSysTime() - _last_refresh >= 1.seconds)
-            {
-                _last_refresh = getSysTime();
-                _ap.update();
-                if (_ap.channel != 0)
-                    r.update_active_channel(_ap.channel);
-            }
-            pump_raw_frames();
-        }
-    }
-
-    override int wire_send(const(ubyte)[] frame)
-        => _raw.send(frame) ? 0 : -1;
-
-    override void on_mtu_changed()
-    {
-        apply_configured_mtu();
-    }
-
-private:
-
-    RawAdapter _raw;
-    bool _raw_open_failure_logged;
-    SysTime _last_refresh;
-    uint _created_vif_ifindex;      // secondary-AP VIF we created (0 = none)
-    ubyte _running_channel;
-    bool _fdwatch_registered;
-    bool _ap_timer_armed;
-
-    version (WifiApKernel)
-        Nl80211Ap _ap;
-    else
-        HostapdAp _ap;
-
-    void apply_configured_mtu()
-    {
-        if (!mtu_configured)
-            return;
-        auto vif = current_vif();
-        if (vif.length == 0)
-            return;
-        if (!set_adapter_mtu(vif, actual_mtu))
-            log.warning("failed to set MTU ", actual_mtu, " on '", vif, "'");
-    }
-
-    void refresh_os_state(const(char)[] vif)
-    {
-        OSAdapterInfo info;
-        if (!query_adapter(vif, info))
-            return;
-        AdapterChange c = apply_os_adapter_info(this, _status, info);
-    }
-
-    void register_fdwatch()
-    {
-        if (!_fdwatch_registered && add_fd_watcher(&service_io, &collect_fds))
-        {
-            _fdwatch_registered = true;
-            fd_watch_changed();
-        }
-    }
-
-    void unregister_fdwatch()
-    {
-        if (_fdwatch_registered)
-        {
-            remove_fd_watcher(&service_io);
-            _fdwatch_registered = false;
-            fd_watch_changed();
-        }
-    }
-
-    void collect_fds(ref Array!pollfd fds)
-    {
-        if (_raw.valid)
-            fds ~= pollfd(_raw.fd, POLLIN);
-        version (WifiApKernel)
-        {
-            if (_ap.event_fd >= 0)
-                fds ~= pollfd(_ap.event_fd, POLLIN);
-        }
-    }
-
-    void service_io()
-    {
-        version (WifiApKernel)
-        {
-            _ap.pump();
-            pump_raw_frames();
-            if (_ap.failed)
-            {
-                restart();
-                return;
-            }
-            arm_ap_timer_if_needed();
-        }
-        else
-            pump_raw_frames();
-    }
-
-    void pump_raw_frames()
-    {
-        const(ubyte)[] data;
-        uint wire_len;
-        MonoTime ts;
-        ubyte pkttype;
-        ushort vlan_tci;
-        ushort vlan_tpid;
-
-        while (true)
-        {
-            int res = _raw.poll_ll(data, wire_len, ts, pkttype, vlan_tci, vlan_tpid);
-            if (res <= 0)
-                break;
-
-            if (data.length < wire_len)
-            {
-                add_rx_drop();
-                continue;
-            }
-
-            if (vlan_tpid == 0 && data.length >= 14 && data[12] == 0x88 && data[13] == 0x8e)
-            {
-                if (pkttype == PACKET_OUTGOING)
-                    continue;
-                ubyte[6] src = data[6 .. 12];
-                if (_ap.consume_eapol(src, data[14 .. $]))
-                    continue;
-            }
-
-            incoming_ethernet_frame(data, ts, vlan_tci, vlan_tpid);
-        }
-    }
-
-    version (WifiApKernel)
-    {
-        void arm_ap_timer_if_needed()
-        {
-            if (_ap_timer_armed || !_ap.needs_tick())
-                return;
-            _ap_timer_armed = true;
-            g_app.schedule(getTime() + 250.msecs, &ap_timer_event);
-        }
-
-        void cancel_ap_timer()
-        {
-            if (_ap_timer_armed)
-            {
-                g_app.cancel(&ap_timer_event);
-                _ap_timer_armed = false;
-            }
-        }
-
-        void ap_timer_event(MonoTime)
-        {
-            _ap_timer_armed = false;
-            if (_state != State.running && _state != State.starting)
-                return;
-            _ap.tick();
-            if (_ap.failed)
-            {
-                restart();
-                return;
-            }
-            arm_ap_timer_if_needed();
-        }
-    }
-    else
-    {
-        void cancel_ap_timer() {}
-    }
-
-    // Returns empty slice if the radio isn't a LinuxWifiRadio or we aren't
-    // bound (transitional states; caller should retry).
-    const(char)[] current_vif() const
-    {
-        auto r = dyn_cast!LinuxWifiRadio(radio);
-        return r ? r.vif_for(this) : null;
-    }
-}
-
-
 // MHz -> 802.11 channel. 6GHz channel numbers overlap 2.4GHz numbering, so a
 // bare channel is only meaningful alongside a band.
-private ubyte freq_to_channel(uint freq_mhz) pure
+ubyte freq_to_channel(uint freq_mhz) pure
 {
     if (freq_mhz == 2484)
         return 14;
@@ -2147,7 +1179,7 @@ private ubyte freq_to_channel(uint freq_mhz) pure
     return 0;
 }
 
-private uint channel_to_freq(ubyte ch, WifiBand band) pure
+uint channel_to_freq(ubyte ch, WifiBand band) pure
 {
     if (ch == 0)
         return 0;
@@ -2253,10 +1285,10 @@ private:
 // the (Radio, WLAN) pairs in sync with the kernel's wifi netdevs.
 // ---------------------------------------------------------------------------
 
-struct LinuxWlanModule
+struct LinuxWifiModule
 {
     mixin DeclareStaticModule!"interface.wifi.linux";
-    static __gshared LinuxWlanModule module_state;
+    static __gshared LinuxWifiModule module_state;
 nothrow @nogc:
 
     void pre_init()
@@ -2267,8 +1299,6 @@ nothrow @nogc:
     void init()
     {
         g_app.console.register_collection!LinuxWifiRadio();
-        g_app.console.register_collection!LinuxWlan();
-        g_app.console.register_collection!LinuxAP();
         g_app.console.register_command!(scan_cmd, "scan")("/interface/wifi", &this);
     }
 
@@ -2349,8 +1379,8 @@ private:
                 if (description.length > 0)
                     radio.comment = description.make_string();
 
-                auto wlan = Collection!LinuxWlan().create(base, ObjectFlags.dynamic);
-                wlan.radio = radio;
+                if (g_wifi_sta_hooks)
+                    g_wifi_sta_hooks.pair(radio);
             }
 
             os_buf ~= name.make_string();
@@ -2378,12 +1408,8 @@ private:
         {
             log_info(ModuleName, "Wifi adapter gone: ", r.wiphy);
             port_remove(PortKind.wifi, tconcat("linux:wifi:", r.wiphy[]));
-            Array!LinuxWlan paired;
-            foreach (w; Collection!LinuxWlan().values)
-                if ((w.flags & ObjectFlags.dynamic) && dyn_cast!LinuxWifiRadio(w.radio) is r)
-                    paired ~= w;
-            foreach (w; paired[])
-                w.destroy();
+            if (g_wifi_sta_hooks)
+                g_wifi_sta_hooks.unpair(r);
             r.destroy();
         }
     }
@@ -2393,17 +1419,11 @@ private:
         for (int n = 1; n < 256; ++n)
         {
             auto candidate = tconcat("wlan", n);
-            bool taken = false;
-            foreach (w; Collection!LinuxWlan().values)
-            {
-                if (w.name == candidate)
-                {
-                    taken = true;
-                    break;
-                }
-            }
-            if (!taken)
-                return candidate;
+            if (Collection!LinuxWifiRadio().get(tconcat(candidate, "-radio")))
+                continue;
+            if (g_wifi_sta_hooks && g_wifi_sta_hooks.name_taken(candidate))
+                continue;
+            return candidate;
         }
         return tconcat("wlan", 999);
     }
