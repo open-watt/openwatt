@@ -319,6 +319,7 @@
     <DCompile Include="src\protocol\tls\certificate.d" />
     <DCompile Include="src\protocol\tls\package.d" />
     <DCompile Include="src\protocol\tls\stream.d" />
+    <DCompile Include="src\protocol\usb\acm.d" />
     <DCompile Include="src\protocol\usb\iface.d" />
     <DCompile Include="src\protocol\usb\package.d" />
     <DCompile Include="src\protocol\usb\packet.d" />
