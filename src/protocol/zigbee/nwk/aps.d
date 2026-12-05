@@ -54,7 +54,7 @@ nothrow @nogc:
     ref inout(NwkLayer) nwk() inout return pure
         => _nwk;
 
-    void start(WpanInterface wpan, EUI64 pan, ReceiveHandler on_receive, SentHandler on_sent, StateHandler on_state)
+    void start(WpanInterface wpan, EUI64 pan, NwkRole role, ReceiveHandler on_receive, SentHandler on_sent, StateHandler on_state)
     {
         _on_receive = on_receive;
         _on_sent = on_sent;
@@ -62,7 +62,7 @@ nothrow @nogc:
         _counter = cast(ubyte)rand();
         _link_key = default_link_key;
         _trust_center_known = false;
-        nwk.start(&this, wpan, pan);
+        nwk.start(&this, wpan, pan, role);
     }
 
     void stop(bool leave, bool radio = true)
@@ -188,12 +188,12 @@ package:
 
         if (aps.type == APSFrameType.command)
         {
-            on_command(content, r.secured, aps.security);
+            on_command(content, r.sender !is null, aps.security);
             // after the command, so a transport key we were waiting on can secure its own acknowledgement
-            if (unicast && aps.ack_request && (r.secured || aps.security) && nwk._sessions == session)
+            if (unicast && aps.ack_request && (r.sender || aps.security) && nwk._sessions == session)
                 acknowledge(r);
         }
-        else if (!r.secured)
+        else if (!r.sender)
             return;
         else if (aps.type == APSFrameType.ack)
             on_ack(r);
