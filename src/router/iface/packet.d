@@ -32,6 +32,7 @@ enum PacketType : ushort
     cpc         = 11,
     i2c         = 12,
     udp         = 13,
+    usb         = 14,
     obd         = 15,
     count
 }
@@ -550,6 +551,24 @@ Page* packet_page(Packet* packet, size_t head, size_t tail, FramingSiteArg site 
     return copy;
 }
 
+// the page under a packet it alone holds, its view set to the packet's bytes; the packet stays live, and takes the
+// page's view back with packet_resync when the page returns
+Page* packet_lend_page(Packet* packet)
+{
+    Page* page = packet.page;
+    debug assert(page_unique(page), "a shared page is not lent");
+    page.offset = cast(ushort)(packet._ptr - cast(void*)page);
+    page.length = packet._length;
+    return page;
+}
+
+void packet_resync(Packet* packet)
+{
+    Page* page = packet.page;
+    packet._ptr = page.data.ptr;
+    packet._length = page.length;
+}
+
 // makes a reference the caller owns storable: a pool packet as it is, a lent one copied
 Packet* packet_keep(Packet* packet, size_t headroom = packet_headroom)
     => page_foreign(packet.page) ? packet_copy(packet, headroom) : packet;
@@ -577,9 +596,9 @@ void packet_free(Packet* packet)
         page_free(packet.page);
 }
 
-Packet* alloc_packet(T)(size_t payload, ubyte headroom = packet_headroom)
+Packet* alloc_packet(T)(size_t payload, ubyte headroom = packet_headroom, size_t alignment = size_t.sizeof)
 {
-    Page* page = page_alloc(payload, size_t.sizeof, packet_prefix_size + headroom);
+    Page* page = page_alloc(payload, alignment, packet_prefix_size + headroom);
     if (!page)
         return null;
 

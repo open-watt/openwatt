@@ -10,6 +10,7 @@ import manager.console.session : Session;
 import manager.plugin;
 
 public import protocol.usb.iface;
+public import protocol.usb.packet;
 
 nothrow @nogc:
 
