@@ -1575,6 +1575,17 @@ Step 5 boxed the clean modules and compiles all of `src/`; these are what it lef
 - **binstats links with the target's `CC`**: rdmd builds `tools/binstats.d` from the recipe, which
   inherits a command-line `CC`. With a cold rdmd cache, a bk7231n build (`CC=arm-none-eabi-gcc`)
   links the host tool with the ARM compiler, the step fails as ignored, and no size summary prints.
+- **What Tiny still decides beyond size** (epic #919, steps 6 and 8). `TINY` no longer selects modules,
+  but four edges remain.
+  - The MQTT broker's message cache is a capacity that Tiny sets to zero, which also drops the
+    `/protocol/mqtt/broker/cache` command. It moves with the RAM budgets (step 8).
+  - urt compiles `register_memory_threat` and `memory_in_use` out under `Tiny`. Nothing in OpenWatt
+    registers a threat yet; the first user decides whether that is a urt capability to select instead.
+  - The targets that were Tiny by default keep their sets with `GATEWAY ?= 0` and
+    `BOARD_WITHOUT += webdav` (bare platforms in `features.mk`, SmartEVSE and JZ-F407VET6 in their
+    `board.mk`); step 6 gives the DHCP server back.
+  - urt's `platforms.mk` still says Tiny gates nice-to-haves and optional protocols. The size-hint
+    wording on urt's `ow/tiny-size-hint` branch rides with the next urt patch that touches `platforms.mk`.
 - **Module seams `tools/modlint.d --report` lists** (epic #919, steps 6 to 11). These top-level imports
   cross into a module the importer does not require (`a+b` is a file boxed or placed under both). Each
   is cut, or moved behind `has!`, by the step that boxes the module; modlint turns the report into
