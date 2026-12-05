@@ -70,6 +70,12 @@ nothrow @nogc:
         aa55_socket = socket;
     }
 
+    void deinit()
+    {
+        if (aa55_socket)
+            aa55_socket.close();
+    }
+
     uint element_size(uint)
         => cast(uint)ElementDesc_AA55.sizeof;
 
