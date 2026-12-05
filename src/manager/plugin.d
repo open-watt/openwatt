@@ -20,6 +20,7 @@ enum ModulePhase : ubyte
     pre_update,
     update,
     post_update,
+    pre_deinit,
     deinit,
 }
 
@@ -29,7 +30,12 @@ struct ModuleRegistration
 {
     string name;
     void* state;
-    ModuleHook[has_application_shutdown ? ModulePhase.max + 1 : ModulePhase.deinit] hooks;
+    ModuleHook[has_application_shutdown ? ModulePhase.max + 1 : ModulePhase.pre_deinit] hooks;
+    static if (has_application_shutdown)
+    {
+        ModuleHook dtor;
+        size_t state_size;
+    }
 
     void run(ModulePhase phase) const nothrow @nogc
     {
@@ -65,6 +71,19 @@ void run_module_phase(ModulePhase phase, scope const(ModuleRegistration)[] modul
 {
     foreach (ref entry; modules)
         entry.run(phase);
+}
+
+static if (has_application_shutdown)
+void reset_module_states() nothrow @nogc
+{
+    import urt.mem : memzero;
+    foreach (ref entry; registrations)
+    {
+        if (entry.dtor)
+            entry.invoke(entry.dtor);
+        if (entry.state)
+            memzero(cast(void*)entry.state, entry.state_size);
+    }
 }
 
 static assert(module_names_unique(registrations), "Duplicate module name");
@@ -287,6 +306,8 @@ ModuleRegistration[] collect_modules()
             result ~= collect_module!(apps.api)();
         }
     }
+    version (unittest)
+        result ~= collect_module!(manager.plugin)();
     return result;
 }
 
@@ -316,11 +337,17 @@ ModuleRegistration describe_static_module(T)()
         static assert(is(typeof(T.module_state) == T));
         static assert(__traits(isZeroInit, T), T.stringof ~ " state must be zero-initialized");
         result.state = cast(void*)&T.module_state;
+        static if (has_application_shutdown)
+        {
+            result.state_size = T.sizeof;
+            static if (__traits(hasMember, T, "__xdtor"))
+                result.dtor = &T.__xdtor;
+        }
     }
 
     static foreach (phase; __traits(allMembers, ModulePhase))
     {{
-        static if ((has_application_shutdown || phase != "deinit") &&
+        static if (__traits(getMember, ModulePhase, phase) < ModuleRegistration.hooks.length &&
                    __traits(hasMember, T, phase) && __traits(compiles, &__traits(getMember, T, phase)))
         {
             alias hook = __traits(getMember, T, phase);
@@ -330,6 +357,32 @@ ModuleRegistration describe_static_module(T)()
         }
     }}
     return result;
+}
+
+version (unittest)
+{
+    package struct ProbeModule
+    {
+        mixin DeclareStaticModule!"test.probe";
+    nothrow @nogc:
+        __gshared void function() nothrow @nogc on_update, on_pre_deinit, on_deinit;
+
+        static void update()
+        {
+            if (on_update)
+                on_update();
+        }
+        static void pre_deinit()
+        {
+            if (on_pre_deinit)
+                on_pre_deinit();
+        }
+        static void deinit()
+        {
+            if (on_deinit)
+                on_deinit();
+        }
+    }
 }
 
 unittest

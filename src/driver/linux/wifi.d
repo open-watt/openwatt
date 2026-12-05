@@ -2272,6 +2272,16 @@ nothrow @nogc:
         g_app.console.register_command!(scan_cmd, "scan")("/interface/wifi", &this);
     }
 
+    void pre_deinit()
+    {
+        _initial_sync_done = true;
+    }
+
+    void deinit()
+    {
+        unsubscribe_link_changed(&on_link_changed);
+    }
+
     void update()
     {
         // Defer the first adapter discovery until after startup.conf has run, so

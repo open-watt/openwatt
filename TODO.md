@@ -841,6 +841,15 @@ The current implementation and remaining phases are described in
     button's `event`. `Type.eq` compares the two Variants raw; an enum operand should compare by
     key against a string, and `true`/`false` should be literals.
 
+11. **Automations fire during Application teardown**: `shutdown_application` destroys objects
+    in registry order, so an automation reached later in the pass can still run its `do={}` on an
+    earlier object's `offline`/`destroyed` signal or a status element write. A script that saves
+    configuration would then save a half-destroyed tree. Decide whether automations retire before
+    anything else is destroyed or whether providers stop signalling at the request phase. More
+    generally, a configured object created during the first drain (a script, a console or sync
+    command still running) or any object created after the second request is never retired, and
+    the drain stalls into its assert.
+
 ## System IO
 
 Buttons, relays and lights as data-model components, the `system` device as the node's own
@@ -1598,6 +1607,17 @@ this is what remains.
     path of `test/build_stamps.d` (which skips the `make -n` checks there) runs only locally.
   - `test/build_stamps.d` writes its probe sources into `src/manager`; a killed run leaves them
     behind for the next real build. Its stub compiler also ignores `sources.rsp`.
+- **Application teardown follow-ups** (2026-12-01, #989 review):
+  - Linux BLE `pre_deinit` closes the MGMT socket before the discovered adapters shut down, so they
+    skip stop-discovery and remove-advertising. Close it in `deinit`, after the drain, once adapter
+    discovery has another way to stop.
+  - The module state reset runs each state's destructor, but some modules own heap they never
+    release there: energy's `EnergyApp`, BLE advert entries, pcap interfaces and their open files.
+    Each leaks once per recreated Application.
+  - The stall report lists every live object, not just those blocking the phase that timed out.
+  - Linux WiFi's `pre_deinit` sets `_initial_sync_done` to mean "never sync"; give it its own word.
+  - Windows discovered adapters are not dynamic yet, so a hot-plug during the first drain waits out
+    the bound (the Windows discovery PR fixes this).
 - **Delete the ClassInfo layout probe ASAP**: urt's `platforms.mk` probes the compiler's druntime
   and sets `ClassInfoNoVtbl`, which drops `vtbl` from `object.d`'s `TypeInfo_Class` and `Interface`
   to bridge dmd#24027. Once DMD 2.115 and an LDC on its frontend are the minimum, drop `vtbl`

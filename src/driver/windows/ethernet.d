@@ -172,16 +172,16 @@ struct WindowsPcapEthernetModule
     mixin DeclareStaticModule!"ethernet.pcap";
 nothrow @nogc:
 
-    static void pre_init()
-    {
-        g_adapter_watcher.scan_sync();
-        drain_events();
-    }
-
     static void init()
     {
         g_app.console.register_collection!WindowsPcapEthernet();
-        g_adapter_watcher.start();
+        g_adapter_watcher.acquire();
+        drain_events();
+    }
+
+    static void pre_deinit()
+    {
+        g_adapter_watcher.release();
     }
 
     static void update()

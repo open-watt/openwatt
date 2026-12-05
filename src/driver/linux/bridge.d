@@ -58,6 +58,12 @@ nothrow @nogc:
         register_bridge_offload_hooks(&on_ports_changed, &on_cpu_promisc_changed);
     }
 
+    void deinit()
+    {
+        unregister_object_state_handler(&on_object_state);
+        register_bridge_offload_hooks(null, null);
+    }
+
     void update()
     {
         foreach (o; _offloads[])

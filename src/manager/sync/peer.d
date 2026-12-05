@@ -2585,3 +2585,54 @@ unittest
     binary.tick_dirty(d);
     json.tick_dirty(d);
 }
+
+
+// a proxy sorting ahead of its peer's collection is retired by the peer, not by the shutdown pass as well
+unittest
+{
+    static final class ProxyLink : BaseInterface
+    {
+        enum type_name = "sync-test-proxy-link";
+    nothrow @nogc:
+        ~this() {}
+        this(CID id, ObjectFlags flags = ObjectFlags.none)
+        {
+            super(collection_type_info!ProxyLink, id, flags);
+            _caps = cast(InterfaceCaps)(InterfaceCaps.reliable | InterfaceCaps.ordered);
+            _mtu = ushort.max;
+            _state = State.running;
+            set_link(true);
+        }
+        override int transmit(Packet* packet, MessageCallback, const(QueuePolicy)*)
+        {
+            packet_free(packet);
+            return 0;
+        }
+    }
+
+    static final class Proxy : ActiveObject
+    {
+        enum type_name = "sync-test-proxy";
+        enum collection_id = CollectionType.aa55;
+    nothrow @nogc:
+        ~this() {}
+        this(CID id, ObjectFlags flags = ObjectFlags.none)
+        {
+            super(collection_type_info!Proxy, id, flags);
+        }
+    }
+
+    create_application();
+    ProxyLink link = Collection!ProxyLink().create("sync-test-proxy-link", ObjectFlags.dynamic);
+    SyncPeer peer = Collection!SyncPeer().create("sync-test-proxy-peer", ObjectFlags.dynamic);
+    peer._transport = link;
+    foreach (_; 0 .. 4)
+        peer.do_update();
+    assert(peer.running);
+    Proxy proxy = Collection!Proxy().create("sync-test-proxy", ObjectFlags.remote);
+    proxy.set_remote_state(StateSignal.online);
+    peer._authoritative ~= proxy;
+    CID id = proxy.id;
+    shutdown_application();
+    assert(get_item(id) is null);
+}
