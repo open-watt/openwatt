@@ -572,6 +572,16 @@ Additional commands:
 - Linux opens a port with low latency, which takes an FTDI adapter's read timer from 16 ms to 1.
   Windows leaves it at the driver's setting.
 
+### `/stream/usb-acm`
+
+A CDC ACM serial function on a peer of a host USB port. The port creates and destroys these itself
+(see `/interface/usb`), so they are not added by hand. The stream raises DTR and RTS when it starts,
+as a host serial driver does, and runs whatever line coding the device defaults to.
+
+| Property | Access | Description |
+| --- | --- | --- |
+| `usb` | read-only | The USB port the function was found on. |
+
 ### `/stream/usb-serial`
 
 This stream exposes the native USB programming port on supported ESP targets.
@@ -1045,6 +1055,13 @@ class, speed, and the manufacturer, product and serial strings.
 /interface/usb/add name=gadget port=loop-device mode=device vendor-id=0x1209 product-id=0x0001 product="USB proof"
 /interface/usb/peers iface=host
 ```
+
+In host role the port binds the functions it finds in each peer's configuration, creating a dynamic
+object for each and destroying it when the peer goes:
+
+| Function | Object |
+| --- | --- |
+| CDC ACM | `/stream/usb-acm`, named `<port>.acm<interface>` |
 
 ### `/interface/wlan`
 
