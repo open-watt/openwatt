@@ -10,6 +10,8 @@ import manager.collection;
 
 import protocol.zigbee;
 import protocol.zigbee.aps;
+import protocol.zigbee.client;
+import protocol.zigbee.coordinator;
 import protocol.zigbee.iface;
 import protocol.zigbee.nwk.aps;
 import protocol.zigbee.nwk.layer;
@@ -44,13 +46,16 @@ nothrow @nogc:
         free(this);
     }
 
+    override bool forms_anew() const pure
+        => true;
+
     override inout(BaseObject) foundation() inout pure
         => _wpan.get;
 
     override CompletionStatus startup()
     {
         WpanInterface wpan = _wpan.get;
-        if (!wpan || !wpan.running)
+        if (!wpan)
             return CompletionStatus.continue_;
 
         if (!_subscribed)
@@ -63,9 +68,17 @@ nothrow @nogc:
                     return CompletionStatus.error;
                 }
             }
+            // a radio with no channel of its own runs only once it is given one
+            ZigbeeCoordinator coordinator = iface.coordinator;
+            if (coordinator && coordinator.configured_channel != 0xFF)
+                wpan.channel = coordinator.configured_channel;
+            if (!wpan.running)
+                return CompletionStatus.continue_;
             wpan.subscribe(&wpan_state_change);
             _subscribed = true;
-            _aps.start(wpan, iface.extended_pan_id, iface.is_router ? NwkRole.router : NwkRole.end_device, &receive, &sent, &state_change);
+            NwkRole role = coordinator ? NwkRole.coordinator : iface.is_router ? NwkRole.router : NwkRole.end_device;
+            _aps.start(wpan, coordinator ? coordinator.pan_eui : iface.extended_pan_id, coordinator ? coordinator.pan_id : wpan_broadcast_pan, role,
+                       &receive, &sent, &state_change, &child);
         }
 
         if (_aps.nwk.state == NwkState.failed)
@@ -76,7 +89,16 @@ nothrow @nogc:
         if (_aps.nwk.state != NwkState.up)
             return CompletionStatus.continue_;
 
-        iface.network_state_changed();
+        if (ZigbeeCoordinator coordinator = iface.coordinator)
+        {
+            if (!coordinator.network_formed(eui, node_id, _aps.nwk.extended_pan_id, pan_id, channel, 0))
+            {
+                stop(true);
+                return CompletionStatus.error;
+            }
+        }
+        else
+            iface.network_state_changed();
         iface.set_network_up(true);
         return CompletionStatus.complete;
     }
@@ -161,6 +183,21 @@ private:
             iface.restart_deferred();
     }
 
+    void child(ushort address, EUI64 eui, ubyte capability, bool joined)
+    {
+        ZigbeeCoordinator coordinator = iface.coordinator;
+        if (!coordinator)
+            return;
+        if (!joined)
+            return coordinator.device_left(address, eui);
+
+        NodeType type = capability & MacCapability.full_function ? NodeType.router
+                      : capability & MacCapability.rx_on_when_idle ? NodeType.end_device : NodeType.sleepy_end_device;
+        NodeMap* n = coordinator.device_joined(address, eui, node_id);
+        coordinator.child_changed(address, eui, type, true);
+        coordinator.request_node_desc(*n);
+    }
+
     void sent(ubyte tag, MessageState state, ubyte counter)
     {
         if (state == MessageState.in_flight)
@@ -178,4 +215,74 @@ private:
         p.init!APSFrame(payload) = aps;
         iface.receive(p, src_eui);
     }
+}
+
+
+unittest
+{
+    static final class TestRadio : WpanInterface
+    {
+        enum type_name = "zigbee-backend-test-radio";
+    nothrow @nogc:
+
+        ~this() {}
+        this(CID id, ObjectFlags flags = ObjectFlags.none) { super(collection_type_info!TestRadio, id, flags); }
+
+        void start()
+        {
+            adopt_extended_address(EUI64(0x00, 0x12, 0x4B, 0x00, 0x0E, 0x0E, 0x0E, 0x0E));
+            set_state(State.running);
+        }
+
+        void stop() { set_state(State.disabled); }
+
+        override CompletionStatus startup() => CompletionStatus.complete;
+        override int transmit(Packet* packet, MessageCallback callback = null, const(QueuePolicy)* queue_policy = null)
+        {
+            packet_free(packet);
+            if (callback)
+                callback(1, MessageState.complete);
+            return 1;
+        }
+    }
+
+    TestRadio radio = Collection!TestRadio().alloc("zigbee-backend-test-radio");
+    Collection!TestRadio().add(radio);
+    scope(exit)
+    {
+        radio.stop();
+        Collection!TestRadio().remove(radio);
+        free(radio);
+    }
+    ZigbeeInterface zigbee = Collection!ZigbeeInterface().alloc("zigbee-backend-test");
+    Collection!ZigbeeInterface().add(zigbee);
+    scope(exit)
+    {
+        Collection!ZigbeeInterface().remove(zigbee);
+        free(zigbee);
+    }
+    ZigbeeCoordinator coordinator = alloc!ZigbeeCoordinator(CID(7));
+    scope(exit) free(coordinator);
+    assert(coordinator.iface(zigbee).succeeded);
+    assert(coordinator.channel(25).succeeded);
+    zigbee.router(coordinator);
+    scope(exit) zigbee.router(null);
+    NwkBackend backend = alloc!NwkBackend(zigbee, radio);
+    scope(exit) backend.release();
+
+    // a radio with no channel cannot run, so the coordinator's reaches it first
+    assert(radio.channel == 0 && !radio.running);
+    assert(backend.startup() == CompletionStatus.continue_);
+    assert(radio.channel == 25 && !backend.holds(radio));
+
+    radio.start();
+    assert(backend.startup() == CompletionStatus.complete);
+    assert(backend.holds(radio) && backend.node_id == 0x0000 && backend.channel == 25 && coordinator.channel == 25);
+    assert(radio.pan_id == backend.pan_id && radio.short_address == 0x0000);
+
+    ZigbeeProtocolModule* mod_zb = get_module!ZigbeeProtocolModule;
+    mod_zb.detach_node(backend.pan_id, backend.node_id);
+    mod_zb.nodes_by_eui.remove(backend.eui);
+    backend.detach();
+    assert(!backend.holds(radio));
 }

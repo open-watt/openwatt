@@ -11,6 +11,7 @@ import protocol.zigbee.aps;
 import protocol.zigbee.nwk.frame;
 import protocol.zigbee.nwk.layer;
 import protocol.zigbee.nwk.mac;
+import protocol.zigbee.nwk.routing;
 import protocol.zigbee.nwk.security;
 import protocol.zigbee.zdo : ZDOCluster;
 
@@ -48,21 +49,23 @@ nothrow @nogc:
     alias ReceiveHandler = void delegate(ref const APSFrame aps, const(ubyte)[] payload, EUI64 src_eui) nothrow @nogc;
     alias SentHandler = void delegate(ubyte tag, MessageState state, ubyte counter) nothrow @nogc;
     alias StateHandler = void delegate(NwkState state) nothrow @nogc;
+    alias ChildHandler = void delegate(ushort address, EUI64 eui, ubyte capability, bool joined) nothrow @nogc;
 
     @disable this(this);
 
     ref inout(NwkLayer) nwk() inout return pure
         => _nwk;
 
-    void start(WpanInterface wpan, EUI64 pan, NwkRole role, ReceiveHandler on_receive, SentHandler on_sent, StateHandler on_state)
+    void start(WpanInterface wpan, EUI64 pan, ushort pan_id, NwkRole role, ReceiveHandler on_receive, SentHandler on_sent, StateHandler on_state, ChildHandler on_child)
     {
         _on_receive = on_receive;
         _on_sent = on_sent;
         _on_state = on_state;
+        _on_child = on_child;
         _counter = cast(ubyte)rand();
         _link_key = default_link_key;
         _trust_center_known = false;
-        nwk.start(&this, wpan, pan, role);
+        nwk.start(&this, wpan, pan, pan_id, role);
     }
 
     void stop(bool leave, bool radio = true)
@@ -116,11 +119,53 @@ package:
     enum ack_retries = 3;
     enum uint ack_wait = 1_600; // milliseconds
 
+    void become_trust_center(ref const EUI64 eui, uint counter)
+    {
+        _trust_center = eui;
+        _trust_center_known = true;
+        _trust_center_counter = counter;
+    }
+
     void state_changed(NwkState state)
     {
-        if (state == NwkState.up)
+        if (state == NwkState.up && nwk.address != 0x0000)
             announce();
         _on_state(state);
+    }
+
+    void child(ref const Node n, bool joined)
+    {
+        _on_child(n.address, n.eui, n.capability, joined);
+    }
+
+    // the coordinator is the trust center: a device that has just associated is handed the network key before anyone is
+    // told of it, in the one frame that travels without network security
+    void send_network_key(ref Node n, ubyte index)
+    {
+        // an exhausted counter refuses the child rather than repeat a nonce
+        Frame* f = _trust_center_counter == uint.max ? null
+                 : nwk.compose(NwkControl.version_ | NwkControl.discover_route, n.address, nwk_max_radius, null, TxKind.key, index);
+        if (!f)
+            return nwk.key_sent(n, false);
+
+        enum aux = 2, text = aux + 13, length = text + 35 + mic_length;
+        ubyte* p = &f.data[mac_data_header + NwkField.end];
+        ubyte[] frame = p[0 .. length];
+        f.length += length;
+        p[0] = 0x21;
+        p[1] = _counter++;
+        p[2] = aux_key_transport;
+        p = put(put32(p + 3, _trust_center_counter++), nwk._eui.b.ptr, 8);
+        p[0] = APSCommand.transport_key;
+        p[1] = APSKeyType.network;
+        p = put(p + 2, nwk.network_key.key.ptr, 16);
+        *p = nwk.network_key.sequence;
+        put(put(p + 1, n.eui.b.ptr, 8), nwk._eui.b.ptr, 8);
+
+        ubyte[16] key = void;
+        derive_key(key, _link_key, SecurityKeyId.key_transport);
+        crypt(key, frame, aux, text, nwk._eui.b.ptr, false);
+        nwk.dispatch(f);
     }
 
     // the network layer has done what it can with a frame of ours
@@ -215,6 +260,7 @@ private:
     ReceiveHandler _on_receive;
     SentHandler _on_sent;
     StateHandler _on_state;
+    ChildHandler _on_child;
 
     EUI64 _trust_center;            // on-air order
     uint _trust_center_counter;
@@ -359,10 +405,11 @@ private:
     {
         if (payload.length < 2)
             return;
+        bool coordinator = nwk.address == 0x0000;
         if (payload[0] == APSCommand.transport_key)
         {
             // the only frame accepted without network security, and then only under the link key
-            if (!aps_secured)
+            if (coordinator || !aps_secured)
                 return;
             if (payload[1] == APSKeyType.network && payload.length >= 35)
             {
@@ -386,7 +433,10 @@ private:
         else if (!nwk_secured)
             return;
         else if (payload[0] == APSCommand.switch_key)
-            nwk.switch_key(payload[1]);
+        {
+            if (!coordinator)
+                nwk.switch_key(payload[1]);
+        }
         else
             report(Severity.debug_, "TODO: APS command {0,02x} is not handled", payload[0]);
     }
