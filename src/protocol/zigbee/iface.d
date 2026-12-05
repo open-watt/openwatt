@@ -728,7 +728,11 @@ private:
         _scan = ScanState.draining;
         drain_scan();
         if (energy)
-            energy(ok ? _energy_readings[0 .. _energy_count] : null, ok);
+        {
+            // copied out: the handler may start the next scan, which fills the same buffer
+            ChannelEnergy[_energy_readings.length] readings = _energy_readings;
+            energy(ok ? readings[0 .. _energy_count] : null, ok);
+        }
         if (network)
             network(null, ok);
     }
@@ -1240,6 +1244,29 @@ unittest
     z.network_found(network, 200, -60);
     z.scan_complete(0, EmberStatus.SUCCESS);
     assert(seen.networks == 1 && seen.ended == 1 && seen.ended_ok && z._scan == ScanState.idle);
+
+    // a handler that starts the next scan still reads the scan it was told about
+    static struct Rescanner
+    {
+    nothrow @nogc:
+        ZigbeeInterface z;
+        uint told;
+        void energy(scope const(ChannelEnergy)[] heard, bool ok)
+        {
+            assert(ok && heard.length == 1);
+            z._energy_count = 1;
+            z._energy_readings[0] = ChannelEnergy(26, 0);
+            assert(heard[0].channel == 15 && heard[0].dbm == -70);
+            ++told;
+        }
+    }
+    Rescanner rescanner = Rescanner(z);
+    begin_energy();
+    z._energy_scan = &rescanner.energy;
+    z.scan_started(null, sl_status.OK);
+    z.energy_scan_result(15, -70);
+    z.scan_complete(0, EmberStatus.SUCCESS);
+    assert(rescanner.told == 1 && z._scan == ScanState.idle);
 
     // going down fails a live scan, and is already idle when its owner hears
     static struct Restarter
