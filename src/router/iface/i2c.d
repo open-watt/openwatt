@@ -204,18 +204,20 @@ nothrow @nogc:
             {
                 i2c_cancel(_bus, _operation);
                 service_completion();
-                return;
             }
         }
-        // The bus still owns the frame's buffers; it retires silently when the transfer ends.
-        QueuedFrame* frame = _queue.find_in_flight(tag);
-        if (!frame)
-            return;
-        _active_cancelled = true;
-        MessageCallback callback = frame.callback;
-        frame.callback = null;
-        if (callback)
-            callback(message_handle, reason);
+        else
+        {
+            // The bus still owns the frame's buffers; it retires silently when the transfer ends.
+            QueuedFrame* frame = _queue.find_in_flight(tag);
+            if (!frame)
+                return;
+            _active_cancelled = true;
+            MessageCallback callback = frame.callback;
+            frame.callback = null;
+            if (callback)
+                callback(message_handle, reason);
+        }
     }
 
     override MessageState msg_state(int message_handle) const
