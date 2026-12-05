@@ -139,10 +139,13 @@ $(foreach v,$(LEGACY_CLI),$(warning $v= is deprecated; select modules with MODUL
 $(foreach v,MODULES WITH WITHOUT PLATFORM_WITHOUT BOARD_WITHOUT,$(foreach t,$($v),$(if $(findstring %,$t)$(findstring ?,$t),$(error $v: '$t' is not a module name))))
 $(foreach t,$(filter $(PLATFORM_WITHOUT),$(MODULES) $(WITH)),$(error $t is not available on PLATFORM=$(PLATFORM)))
 
+mod_selection_barred = $(call mod_members,$(WITHOUT)) $(PLATFORM_WITHOUT) $(filter-out $(WITH),$(filter-out $(PLATFORM_WITH),$(MOD_LEGACY_BARRED)) $(call mod_members,$(BOARD_WITHOUT)))
+
 ifneq ($(origin MODULES),command line)
-    $(call mod_root,default,default FEATURES=$(FEATURES),$(if $(filter full,$(FEATURES)),full,$(addsuffix ?,$(filter-out $(PLATFORM_DEFAULT_WITHOUT),$(LEGACY_MODS_$(FEATURES))) $(PLATFORM_WITH))))
-    MOD_ROOTS := default
     MOD_LEGACY_BARRED := $(LEGACY_BARRED)
+    MOD_DEFAULT_DROPPED := $(foreach d,$(PLATFORM_DEFAULT_WITHOUT),$(if $(strip $(foreach m,$(filter-out $(mod_selection_barred),$(LEGACY_MODS_$(FEATURES))),$(filter $d,$(call mod_hard,$m)))),,$d))
+    $(call mod_root,default,default FEATURES=$(FEATURES),$(if $(filter full,$(FEATURES)),full,$(addsuffix ?,$(filter-out $(MOD_DEFAULT_DROPPED),$(LEGACY_MODS_$(FEATURES))) $(PLATFORM_WITH))))
+    MOD_ROOTS := default
 else ifneq ($(filter FEATURES,$(LEGACY_CLI)),)
     $(error MODULES replaces FEATURES; give one of them)
 else
@@ -151,7 +154,7 @@ else
     MOD_LEGACY_BARRED := $(if $(LEGACY_CLI),$(LEGACY_BARRED))
 endif
 $(call mod_root,with,WITH,$(WITH))
-$(call mod_resolve,$(MOD_ROOTS) with,$(call mod_members,$(WITHOUT)) $(PLATFORM_WITHOUT) $(filter-out $(WITH),$(filter-out $(PLATFORM_WITH),$(MOD_LEGACY_BARRED)) $(call mod_members,$(BOARD_WITHOUT))))
+$(call mod_resolve,$(MOD_ROOTS) with,$(mod_selection_barred))
 $(mod_report)
 
 MOD_TIER := $(firstword $(foreach t,switch switch-ip switch-http switch-https,$(if $(filter-out $(LEGACY_MODS_$t) $(MOD_UMBRELLAS),$(MOD_SET)),,$t)) full)
