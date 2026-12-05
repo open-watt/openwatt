@@ -65,7 +65,7 @@ nothrow @nogc:
             }
             wpan.subscribe(&wpan_state_change);
             _subscribed = true;
-            _aps.start(wpan, iface.extended_pan_id, &receive, &sent, &state_change);
+            _aps.start(wpan, iface.extended_pan_id, iface.is_router ? NwkRole.router : NwkRole.end_device, &receive, &sent, &state_change);
         }
 
         if (_aps.nwk.state == NwkState.failed)
