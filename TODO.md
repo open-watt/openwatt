@@ -1529,8 +1529,10 @@ Step 5 boxed the clean modules and compiles all of `src/`; these are what it lef
 - **Registry rows still loose**: `http_files` should require `fs`; `ppp` requires `inet` but IPCP is
   a TODO; `goodwe` opens a UDP socket and polls it every frame; `telnet` should require `shell`; `tcp` should carry `ethernet`,
   `wifi_sta` and `wifi_ap`; `spi` and `aes_gcm` own no D code.
-- **SNMP is boxed but not registered**: `protocol.snmp`'s registration in `plugin.d` stays commented
-  out as on master; registering it is its own change, since it adds about 34 KB to every full build.
+- **The SNMP agent serves no MIB**: `SNMPAgent` takes `get_handler`, `get_next_handler` and
+  `set_handler` delegates, and nothing installs them, so every GET answers `noSuchObject`. Map the
+  device tree onto OIDs, as FEATURES.md once claimed. Neither the agent nor the client has talked to
+  a real SNMP peer beyond a v2c GET, and the client has no console command to issue a request.
 - **Core still assumes the router fabric**: `manager/value.d` carries router types in `Variant`,
   `manager/console/argument.d` converts them, and `manager/sync/peer.d` forwards packets through
   `router.iface`. A build without the fabric needs those moved out.

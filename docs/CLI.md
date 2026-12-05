@@ -1657,6 +1657,29 @@ preflights and normal responses use the effective policy.
 /protocol/http/fileserver add name=files http-server=webserver uri=/files root="conf" access=webdav allowed-origin=http://192.168.0.5:8080
 ```
 
+### `/protocol/snmp/agent`
+
+An SNMP agent listens for GET, GETNEXT and SET requests on UDP and receives traps. Nothing installs its MIB handlers yet, so every GET answers `noSuchObject` and a SET changes nothing. Built with the `snmp` module.
+
+| Property | Values | Default | Description |
+| --- | --- | --- | --- |
+| `port` | `0` to `65535` | `161` | Request listen port; zero disables it. |
+| `trap-port` | `0` to `65535` | `162` | Port the agent receives traps on; zero disables it. |
+| `bind-address` | IPv4 address | `0.0.0.0` | Local address the request socket binds. |
+| `community` | text | `public` | Community string requests must carry. |
+
+### `/protocol/snmp/client`
+
+An SNMP client holds a session with one agent. Code issues requests through it; no console command does yet. Built with the `snmp` module.
+
+| Property | Values | Default | Description |
+| --- | --- | --- | --- |
+| `remote` | `address[:port]` | empty | Agent to query; the port defaults to `161`. |
+| `community` | text | `public` | Community string sent with each request. |
+| `version` | `v1`, `v2c` | `v2c` | Protocol version. |
+| `timeout` | duration | `1s` | Time to wait for each response. |
+| `retries` | count | `3` | Retransmissions before a request fails. |
+
 ### `/protocol/tesla/session`
 
 Tesla vehicle BLE commands exist only with an AES-GCM/ECDH P-256 backend (Windows CNG or mbedTLS). Omit scanner and session configuration on other builds.
