@@ -1575,6 +1575,24 @@ Step 5 boxed the clean modules and compiles all of `src/`; these are what it lef
 - **binstats links with the target's `CC`**: rdmd builds `tools/binstats.d` from the recipe, which
   inherits a command-line `CC`. With a cold rdmd cache, a bk7231n build (`CC=arm-none-eabi-gcc`)
   links the host tool with the ARM compiler, the step fails as ignored, and no size summary prints.
+- **RAM budgets** (epic #919 step 8; survey and figures in `docs/wip/RAM_BUDGET.md`):
+  - Record `/system/sysinfo` heap at idle and after a minute of traffic on bk7231n, smart-v30 and
+    esp32-c6 running their product configs; every target heap figure in the survey is an estimate.
+  - `MEM_CLASS` (`small`/`medium`/`large`, from the platform's heap and `board.mk` PSRAM) replaces `Tiny`
+    at the nine budget sites in `log.d`, `element.d`, `sync/package.d`, `sync/peer.d`, `ip/pool.d` and
+    `mqtt/broker.d`.
+  - Queue depths sized for the host cost 20 to 35 KB of `.bss` on every target: `g_bulk_events` (256),
+    the ESP IDF log queue, the ESP raw-WiFi and M0 WiFi RX queues, the ESP BLE session and event queues,
+    `tempMem`. Put them on `MEM_CLASS`.
+  - 6 to 15 KB of mutable array literals (`.constarray`/`.dynarrayStorage`, mostly element and profile
+    descriptor tables) sit in `.data`; make the slices `immutable` so they stay in flash.
+  - ESP BLE tables and the M0 AP auth table are static whenever their module is selected; allocate them
+    on first use.
+  - `g_item_tables` is 66 entries on every target; size it by the collection types the set registers.
+  - As modules are boxed, measure static RAM in matched with/without builds per module on bk7231n and
+    smart-v30; the survey only attributes symbols in one default image per target.
+- **The allocation profiler faults on Linux**: an `ALLOC_PROFILE=1` build (debug or release) segfaults in
+  `urt.driver.posix.exception._capture_trace` on the first allocation event after the `B` marker.
 - **Module seams `tools/modlint.d --report` lists** (epic #919, steps 6 to 11). These top-level imports
   cross into a module the importer does not require (`a+b` is a file boxed or placed under both). Each
   is cut, or moved behind `has!`, by the step that boxes the module; modlint turns the report into
