@@ -228,7 +228,7 @@ ModuleRegistration[] collect_modules()
     import protocol.ble, protocol.can, protocol.cpc, protocol.dhcp, protocol.dns, protocol.esphome, protocol.ezsp,
            protocol.goodwe, protocol.gpio, protocol.http, protocol.http.binding, protocol.ip, protocol.modbus,
            protocol.mqtt, protocol.ntp, protocol.obd, protocol.ppp, protocol.spinel, protocol.tls,
-           protocol.zigbee;
+           protocol.usb, protocol.zigbee;
     result ~= collect_module!(protocol.ble)();
     static if (is(BLEDriverModule))
         result ~= collect_module!(driver.ble)();
@@ -262,6 +262,7 @@ ModuleRegistration[] collect_modules()
         import protocol.tesla;
         result ~= collect_module!(protocol.tesla)();
     }
+    result ~= collect_module!(protocol.usb)();
     result ~= collect_module!(protocol.zigbee)();
     result ~= collect_module!(protocol.tls)();
 

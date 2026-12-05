@@ -1062,6 +1062,35 @@ identity, so only broadcast frames and `promiscuous` capture reach the interface
 /interface/wpan/add name=wpan1 channel=15 promiscuous=yes
 ```
 
+### `/interface/usb`
+
+A USB port in host or device role. In host role the port enumerates what is plugged in and reports
+each device as a peer, listed by `/interface/usb/peers`; the link is up while any peer is attached.
+In device role the port presents itself to the upstream host with the identity below and no
+functions yet; the link is up while the host has it configured. Changing the identity reconnects.
+Ports are named by the platform; debug builds on Windows and Linux carry `loop-host` and
+`loop-device`, joined by a virtual cable.
+
+| Property | Access | Values | Default | Description |
+| --- | --- | --- | --- | --- |
+| `port` | read/write | port name | required | The USB port, for example `loop-host`. |
+| `mode` | read/write | `host`, `device`, `otg` | `host` | Role to take; `otg` follows the ID pin or Type-C CC where the port supports it. |
+| `role` | read-only | `none`, `host`, `device` | `none` | Role the port runs in now. |
+| `vendor-id` | read/write | `0x0000` to `0xFFFF` | `0` | Device role: idVendor. |
+| `product-id` | read/write | `0x0000` to `0xFFFF` | `0` | Device role: idProduct. |
+| `manufacturer` | read/write | text | empty | Device role: manufacturer string. |
+| `product` | read/write | text | empty | Device role: product string. |
+| `serial` | read/write | text | empty | Device role: serial number string. |
+
+`/interface/usb/peers iface=<name>` lists the attached peers of a host port: path, VID:PID, device
+class, speed, and the manufacturer, product and serial strings.
+
+```text
+/interface/usb/add name=host port=loop-host mode=host
+/interface/usb/add name=gadget port=loop-device mode=device vendor-id=0x1209 product-id=0x0001 product="USB proof"
+/interface/usb/peers iface=host
+```
+
 ### `/interface/wlan`
 
 A WLAN interface is one station association bound to a WiFi radio. Built with the `wifi_sta` module.
