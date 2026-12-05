@@ -28,6 +28,10 @@ openwatt-web and openwatt-droid should send HELLO before subscriptions, per the
 session contract. This is client hygiene: a valid subscription or any other valid
 inbound Sync message also establishes readiness, so existing clients keep working.
 
+## 2026-11-11: retain numeric TLS endpoints
+
+Read TLS stream remote properties as the configured endpoint, including numeric addresses and ports.
+
 ## 2026-11-07: display newly bound scalar sensors as awaiting data
 
 Bindings can announce elements and their formats before the first sample.
