@@ -74,9 +74,11 @@ ifeq ($(PLATFORM):$(origin FEATURES),bk7231n:undefined)
     endif
 endif
 
+PLATFORM_DEFAULT_WITHOUT :=
 ifneq ($(filter bk7231n bk7231t,$(PLATFORM)),)
     FEATURES ?= switch
     HEADLESS ?= 1
+    PLATFORM_DEFAULT_WITHOUT := i2c
 endif
 
 # -- Defaults ------------------------------------------------------------
@@ -138,7 +140,7 @@ $(foreach v,MODULES WITH WITHOUT PLATFORM_WITHOUT BOARD_WITHOUT,$(foreach t,$($v
 $(foreach t,$(filter $(PLATFORM_WITHOUT),$(MODULES) $(WITH)),$(error $t is not available on PLATFORM=$(PLATFORM)))
 
 ifneq ($(origin MODULES),command line)
-    $(call mod_root,default,default FEATURES=$(FEATURES),$(if $(filter full,$(FEATURES)),full,$(addsuffix ?,$(LEGACY_MODS_$(FEATURES)) $(PLATFORM_WITH))))
+    $(call mod_root,default,default FEATURES=$(FEATURES),$(if $(filter full,$(FEATURES)),full,$(addsuffix ?,$(filter-out $(PLATFORM_DEFAULT_WITHOUT),$(LEGACY_MODS_$(FEATURES))) $(PLATFORM_WITH))))
     MOD_ROOTS := default
     MOD_LEGACY_BARRED := $(LEGACY_BARRED)
 else ifneq ($(filter FEATURES,$(LEGACY_CLI)),)

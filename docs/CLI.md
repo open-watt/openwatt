@@ -815,7 +815,7 @@ ports is its own interface, picked with `port`, and a port no interface uses sta
 
 An I2C bus master. Devices on the bus (an RTC, an SFP cage) reference the interface and exchange
 request and response frames through it: a request writes its bytes, then reads `read_length` bytes
-after a repeated start. The board's `system.conf` creates it.
+after a repeated start.
 
 | Property | Default | Description |
 | --- | --- | --- |
