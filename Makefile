@@ -774,6 +774,9 @@ ifdef ESP_PROJECT_DIR
         $(error Missing ESP-IDF log policy $(ESP_IDF_LOG_SDKCONFIG))
     endif
     ESP_SDKCONFIG_DEFAULTS := $(ESP_SDKCONFIG_DEFAULTS);$(ESP_IDF_LOG_SDKCONFIG)
+    ifneq ($(filter ble,$(MOD_BUILD)),)
+        ESP_SDKCONFIG_DEFAULTS := $(ESP_SDKCONFIG_DEFAULTS);$(abspath platforms/esp32-common/sdkconfig.ble.defaults)
+    endif
     ifeq ($(IDF_LOG_LEVEL),none)
         DFLAGS := $(DFLAGS) $(VERSION_FLAG)NoIDFLog
         ESP_IDF_LOG_ENABLED := 0
@@ -813,6 +816,7 @@ endif
 ifeq ($(ARCH),xtensa)
 	@if "$(ESP_OBJDUMP)" -h "$(ESP_LINK_OBJ)" | grep -q "\.init_array"; then 		"$(ESP_OBJCOPY)" --rename-section .init_array=.ctors "$(ESP_LINK_OBJ)"; 	fi
 endif
+	@mkdir -p "$(ESP_BUILD_DIR)"; if [ "$$(cat "$(ESP_SDKCONFIG).defaults" 2>/dev/null)" != "$(ESP_SDKCONFIG_DEFAULTS)" ]; then rm -f "$(ESP_SDKCONFIG)"; echo "$(ESP_SDKCONFIG_DEFAULTS)" > "$(ESP_SDKCONFIG).defaults"; fi
 	bash -c '. "$(ESP_IDF_PATH)/export.sh" > /dev/null 2>&1 && \
 		cd "$(ESP_PROJECT_DIR)" && \
 		idf.py -B "$(ESP_BUILD_DIR)" -DIDF_TARGET=$(ESP_IDF_TARGET) \
