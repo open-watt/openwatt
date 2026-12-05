@@ -145,14 +145,21 @@ nothrow @nogc:
     ushort pan_id() const pure
         => _coordinator ? _coordinator.pan_id : 0;
 
-    override bool start_energy_scan(uint channels, Duration dwell, EnergyScanHandler handler)
+    override bool start_energy_scan(scope const(ushort)[] channels, Duration dwell, EnergyScanHandler handler)
     {
+        uint mask = 0;
+        foreach (c; channels)
+        {
+            if (c < 11 || c > 26)
+                return false;
+            mask |= 1u << c;
+        }
         // the NCP listens for 2^n + 1 scan periods of 960 symbols
         enum long scan_period_us = 15_360;
         ubyte exponent = 0;
         while (exponent < 14 && ((1 << exponent) + 1) * scan_period_us < dwell.as!"usecs")
             ++exponent;
-        return start_scan(EzspNetworkScanType.ENERGY_SCAN, channels, exponent, handler, null);
+        return start_scan(EzspNetworkScanType.ENERGY_SCAN, mask, exponent, handler, null);
     }
 
     override void cancel_energy_scan()
@@ -486,6 +493,8 @@ private:
     }
 
     EnergyScanHandler _energy_scan;
+    ChannelEnergy[16] _energy_readings;
+    ubyte _energy_count;
     NetworkScanHandler _network_scan;
     ScanState _scan;
     bool _start_pending;
@@ -672,6 +681,7 @@ private:
         _scan = ScanState.active;
         _energy_scan = energy;
         _network_scan = network;
+        _energy_count = 0;
         _start_pending = true;
         _ncp_scanning = true;
         set_scan_callbacks(true);
@@ -718,7 +728,7 @@ private:
         _scan = ScanState.draining;
         drain_scan();
         if (energy)
-            energy(ok ? EnergyScanEvent.complete : EnergyScanEvent.failed, 0, 0);
+            energy(ok ? _energy_readings[0 .. _energy_count] : null, ok);
         if (network)
             network(null, ok);
     }
@@ -758,7 +768,7 @@ private:
     static void scan_abandoned(EnergyScanHandler energy, NetworkScanHandler network)
     {
         if (energy)
-            energy(EnergyScanEvent.failed, 0, 0);
+            energy(null, false);
         if (network)
             network(null, false);
     }
@@ -797,8 +807,8 @@ private:
 
     void energy_scan_result(ubyte channel, int8s rssi)
     {
-        if (_energy_scan)
-            _energy_scan(EnergyScanEvent.reading, channel, rssi);
+        if (_energy_scan && _energy_count < _energy_readings.length)
+            _energy_readings[_energy_count++] = ChannelEnergy(channel, rssi);
     }
 
     void network_found(EmberZigbeeNetwork network, ubyte lqi, int8s rssi)
@@ -1079,17 +1089,20 @@ unittest
     nothrow @nogc:
         uint readings, completed, failed, networks, ended;
         bool ended_ok;
-        void energy(EnergyScanEvent event, ubyte channel, byte dbm)
+        void energy(scope const(ChannelEnergy)[] heard, bool ok)
         {
-            if (event == EnergyScanEvent.reading)
+            foreach (ref r; heard)
             {
-                assert(channel == 15 && dbm == -70);
+                assert(r.channel == 15 && r.dbm == -70);
                 ++readings;
             }
-            else if (event == EnergyScanEvent.complete)
+            if (ok)
                 ++completed;
             else
+            {
+                assert(!heard.length);
                 ++failed;
+            }
         }
         void network(const(ZigbeeNetworkFound)* found, bool ok)
         {
@@ -1120,7 +1133,9 @@ unittest
     }
 
     Seen seen;
-    assert(!z.start_energy_scan(0, 100.msecs, &seen.energy) && !z.start_network_scan(0, &seen.network));
+    assert(!z.start_energy_scan(null, 100.msecs, &seen.energy) && !z.start_network_scan(0, &seen.network));
+    ushort[1] off_band = [27];
+    assert(!z.start_energy_scan(off_band[], 100.msecs, &seen.energy));
     assert(z._scan == ScanState.idle && !z._energy_scan && !z._network_scan && !z._start_pending && !z._ncp_scanning);
 
     // as start_scan leaves it once the client has taken the request
@@ -1128,6 +1143,7 @@ unittest
     {
         z._scan = ScanState.active;
         z._energy_scan = &seen.energy;
+        z._energy_count = 0;
         z._start_pending = true;
         z._ncp_scanning = true;
     }
@@ -1232,9 +1248,9 @@ unittest
         ZigbeeInterface z;
         uint failed;
         bool idle_when_told;
-        void energy(EnergyScanEvent event, ubyte, byte)
+        void energy(scope const(ChannelEnergy)[] heard, bool ok)
         {
-            assert(event == EnergyScanEvent.failed);
+            assert(!ok && !heard.length);
             ++failed;
             idle_when_told = z._scan == ZigbeeInterface.ScanState.idle && !z._start_pending && !z._stop_pending;
         }
@@ -1252,9 +1268,9 @@ unittest
         ZigbeeInterface z;
         EZSPClient expected;
         uint failed;
-        void energy(EnergyScanEvent event, ubyte, byte)
+        void energy(scope const(ChannelEnergy)[] heard, bool ok)
         {
-            assert(event == EnergyScanEvent.failed && z.ezsp_client is expected && z._scan == ZigbeeInterface.ScanState.idle);
+            assert(!ok && !heard.length && z.ezsp_client is expected && z._scan == ZigbeeInterface.ScanState.idle);
             ++failed;
         }
     }

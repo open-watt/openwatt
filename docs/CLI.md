@@ -621,10 +621,10 @@ managed-item properties above:
 port can be found: for `duration`, or until it is run again with `duration=0`. It needs a running
 interface with an `led`.
 
-`/interface/energy-scan iface=<interface> [dwell=<duration>]` measures the peak energy on each
-channel of a radio interface, listening for `dwell` (100ms by default) on each. Finding networks is
-each protocol's own scan, such as
-`/protocol/zigbee/scan iface=<zigbee interface>`.
+`/interface/energy-scan iface=<interface> [channels=<list>] [dwell=<duration>]` measures the peak
+energy on each channel of a radio interface, or on those listed, listening for `dwell` (100ms by
+default) on each, and prints the readings as the scan ends. Finding networks is each protocol's own
+scan, such as `/protocol/zigbee/scan iface=<zigbee interface>`.
 
 ### Ethernet station properties
 

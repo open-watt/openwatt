@@ -92,15 +92,15 @@ alias IncomingPacketHandler = void delegate(Packet* p, BaseInterface i) nothrow 
 // Submit a frame through forward() if tx_ready admits its class; a turn admits one. Return true to be invited again.
 alias TxHandler = bool delegate(BaseInterface sink) nothrow @nogc;
 
-enum EnergyScanEvent : ubyte
+// the peak heard on a channel over the dwell; channels are numbered as the radio's band numbers them
+struct ChannelEnergy
 {
-    reading,
-    complete,
-    failed,
+    ushort channel;
+    byte dbm;
 }
 
-// channel and dbm (the peak heard over the dwell) are only meaningful for a reading
-alias EnergyScanHandler = void delegate(EnergyScanEvent event, ubyte channel, byte dbm) nothrow @nogc;
+// called once as the scan ends; a failed scan has no readings
+alias EnergyScanHandler = void delegate(scope const(ChannelEnergy)[] readings, bool ok) nothrow @nogc;
 
 // the builds with a radio that can scan; the rest do without the command
 enum has_energy_scan = has!"zigbee";
@@ -1190,10 +1190,10 @@ nothrow @nogc:
 
     ~this() {}
 
-    // channels holds a bit per channel number, zero for every channel the radio has; false while it cannot scan
-    abstract bool start_energy_scan(uint channels, Duration dwell, EnergyScanHandler handler);
+    // no channels asks for every channel the radio has; false while it cannot scan or for a channel it lacks
+    abstract bool start_energy_scan(scope const(ushort)[] channels, Duration dwell, EnergyScanHandler handler);
 
-    // ends a scan without a further event
+    // ends a scan without calling its handler
     abstract void cancel_energy_scan();
 
 protected:
@@ -1337,9 +1337,9 @@ nothrow @nogc:
 
     static if (has_energy_scan)
     {
-        EnergyScanState energy_scan(Session session, RadioInterface iface, Nullable!Duration dwell)
+        EnergyScanState energy_scan(Session session, RadioInterface iface, Nullable!(ushort[]) channels, Nullable!Duration dwell)
         {
-            return alloc!EnergyScanState(session, iface, dwell ? dwell.value : 100.msecs);
+            return alloc!EnergyScanState(session, iface, channels ? channels.value : null, dwell ? dwell.value : 100.msecs);
         }
 
         static final class EnergyScanState : CommandState
@@ -1348,11 +1348,11 @@ nothrow @nogc:
 
             CommandCompletionState state = CommandCompletionState.in_progress;
 
-            this(Session session, RadioInterface iface, Duration dwell)
+            this(Session session, RadioInterface iface, scope const(ushort)[] channels, Duration dwell)
             {
                 super(session, null);
                 _iface = iface;
-                if (!iface.start_energy_scan(0, dwell, &on_event))
+                if (!iface.start_energy_scan(channels, dwell, &on_done))
                 {
                     session.write_line(iface.name, " cannot run an energy scan");
                     state = CommandCompletionState.error;
@@ -1396,21 +1396,13 @@ nothrow @nogc:
                     i.cancel_energy_scan();
             }
 
-            void on_event(EnergyScanEvent event, ubyte channel, byte dbm)
+            void on_done(scope const(ChannelEnergy)[] readings, bool ok)
             {
-                final switch (event)
-                {
-                    case EnergyScanEvent.reading:
-                        session.writef("channel {0}: {1}dBm\n", channel, dbm);
-                        break;
-                    case EnergyScanEvent.complete:
-                        state = CommandCompletionState.finished;
-                        break;
-                    case EnergyScanEvent.failed:
-                        session.write_line("energy scan failed");
-                        state = CommandCompletionState.error;
-                        break;
-                }
+                foreach (ref r; readings)
+                    session.writef("channel {0}: {1}dBm\n", r.channel, r.dbm);
+                if (!ok)
+                    session.write_line("energy scan failed");
+                state = ok ? CommandCompletionState.finished : CommandCompletionState.error;
             }
         }
     }
