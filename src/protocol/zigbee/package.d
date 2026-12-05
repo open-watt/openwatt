@@ -32,10 +32,10 @@ version (zigbee_ezsp)
     import protocol.ezsp;
     import protocol.ezsp.client;
     import protocol.ezsp.commands;
-    import protocol.zigbee.coordinator;
 }
 import protocol.zigbee.client;
 import protocol.zigbee.controller;
+import protocol.zigbee.coordinator;
 import protocol.zigbee.router;
 import protocol.zigbee.zcl;
 
@@ -369,8 +369,7 @@ nothrow @nogc:
         g_app.console.register_collection!ZigbeeInterface();
         g_app.console.register_collection!ZigbeeNode();
         g_app.console.register_collection!ZigbeeRouter();
-        version (zigbee_ezsp)
-            g_app.console.register_collection!ZigbeeCoordinator();
+        g_app.console.register_collection!ZigbeeCoordinator();
         g_app.console.register_collection!ZigbeeEndpoint();
         g_app.console.register_collection!ZigbeeController();
 
