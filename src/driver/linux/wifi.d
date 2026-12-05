@@ -677,6 +677,9 @@ public:
 
         override void cancel_energy_scan()
             => cancel_radio_scan(RadioScan.energy);
+
+        override EnergyMeasure energy_measure() const pure
+            => EnergyMeasure.noise_floor;
     }
 
 private:
@@ -1048,10 +1051,11 @@ private:
         return count;
     }
 
-    void nl_dump(ubyte cmd, scope void delegate(const(ubyte)[] attrs) nothrow @nogc entry)
+    // false unless the kernel sent the whole dump
+    bool nl_dump(ubyte cmd, scope void delegate(const(ubyte)[] attrs) nothrow @nogc entry)
     {
         if (_scan_cmd_fd < 0 || _nl_family == 0)
-            return;
+            return false;
         NlBuilder b;
         b.start(_nl_family, NLM_F_REQUEST | NLM_F_DUMP, ++_scan_seq, cmd);
         b.put_u32(NL80211_ATTR_IFINDEX, _ifindex);
@@ -1059,15 +1063,14 @@ private:
         sockaddr_nl k;
         k.nl_family = AF_NETLINK;
         if (sendto(_scan_cmd_fd, msg.ptr, msg.length, 0, &k, sockaddr_nl.sizeof) != cast(ptrdiff_t)msg.length)
-            return;
+            return false;
 
-        bool done = false;
-        while (!done)
+        while (true)
         {
             ubyte[16_384] reply = void;
             ptrdiff_t n = recv(_scan_cmd_fd, reply.ptr, reply.length, 0);
             if (n <= 0)
-                break;
+                return false;
             const(ubyte)[] data = reply[0 .. cast(size_t)n];
             while (data.length >= nlmsghdr.sizeof)
             {
@@ -1075,11 +1078,10 @@ private:
                 uint len = mh.nlmsg_len;
                 if (len < nlmsghdr.sizeof || len > data.length)
                     break;
-                if (mh.nlmsg_type == NLMSG_DONE || mh.nlmsg_type == NLMSG_ERROR)
-                {
-                    done = true;
-                    break;
-                }
+                if (mh.nlmsg_type == NLMSG_DONE)
+                    return true;
+                if (mh.nlmsg_type == NLMSG_ERROR)
+                    return false;
                 if (mh.nlmsg_type == _nl_family && len >= nlmsghdr.sizeof + genlmsghdr.sizeof)
                     entry(data[nlmsghdr.sizeof + genlmsghdr.sizeof .. len]);
                 uint aligned = (len + 3) & ~3u;
@@ -1098,7 +1100,7 @@ private:
             size_t count = 0;
             if (ok)
             {
-                nl_dump(NL80211_CMD_GET_SURVEY, (const(ubyte)[] attrs) {
+                ok = nl_dump(NL80211_CMD_GET_SURVEY, (const(ubyte)[] attrs) {
                     const(ubyte)[] info = find_attr(attrs, NL80211_ATTR_SURVEY_INFO);
                     const(ubyte)[] fr = find_attr(info, NL80211_SURVEY_INFO_FREQUENCY);
                     const(ubyte)[] noise = find_attr(info, NL80211_SURVEY_INFO_NOISE);
@@ -1111,7 +1113,7 @@ private:
                     readings[count++] = ChannelEnergy(ch, cast(byte)noise[0]);
                 });
             }
-            end_radio_scan().energy(readings[0 .. count], ok);
+            end_radio_scan().energy(ok ? readings[0 .. count] : null, ok);
         }
     }
 

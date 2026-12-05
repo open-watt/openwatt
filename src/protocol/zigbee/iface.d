@@ -143,6 +143,9 @@ nothrow @nogc:
         return start_scan(ScanState.energy, channels, exponent, h);
     }
 
+    override EnergyMeasure energy_measure() const pure
+        => EnergyMeasure.peak;
+
     override void cancel_energy_scan()
     {
         if (_scan == ScanState.energy)

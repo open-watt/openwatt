@@ -131,6 +131,9 @@ nothrow @nogc:
 
         override void cancel_energy_scan()
             => cancel_radio_scan(RadioScan.energy);
+
+        override EnergyMeasure energy_measure() const pure
+            => EnergyMeasure.strongest_ap;
     }
 
 protected:

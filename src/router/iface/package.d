@@ -100,6 +100,14 @@ struct ChannelEnergy
     byte dbm;
 }
 
+// what a radio's readings are of; only readings of the same measure compare
+enum EnergyMeasure : ubyte
+{
+    peak,
+    noise_floor,
+    strongest_ap,
+}
+
 // called once as the scan ends; a failed scan has no readings
 alias EnergyScanHandler = void delegate(scope const(ChannelEnergy)[] readings, bool ok) nothrow @nogc;
 
@@ -1226,6 +1234,8 @@ nothrow @nogc:
     // ends a scan without calling its handler
     abstract void cancel_energy_scan();
 
+    abstract EnergyMeasure energy_measure() const pure;
+
     // as start_energy_scan
     abstract bool start_network_scan(scope const(ushort)[] channels, NetworkScanHandler handler);
 
@@ -1396,6 +1406,7 @@ nothrow @nogc:
                 super(session, null);
                 _iface = iface;
                 _energy = energy;
+                _measure = iface.energy_measure;
                 if (!(energy ? iface.start_energy_scan(channels, dwell, &on_energy) : iface.start_network_scan(channels, &on_network)))
                 {
                     session.write_line(iface.name, energy ? " cannot run an energy scan" : " cannot scan for networks");
@@ -1429,6 +1440,7 @@ nothrow @nogc:
         private:
             ObjectRef!RadioInterface _iface;
             bool _energy;
+            EnergyMeasure _measure;
 
             void end_scan()
             {
@@ -1452,8 +1464,9 @@ nothrow @nogc:
 
             void on_energy(scope const(ChannelEnergy)[] readings, bool ok)
             {
+                const(char)[] measure = _measure == EnergyMeasure.peak ? "peak" : _measure == EnergyMeasure.noise_floor ? "noise floor" : "strongest AP";
                 foreach (ref r; readings)
-                    session.writef("channel {0}: {1}dBm\n", r.channel, r.dbm);
+                    session.writef("channel {0}: {1}dBm {2}\n", r.channel, r.dbm, measure);
                 finish(ok);
             }
 

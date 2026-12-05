@@ -43,6 +43,8 @@ else
 // the radios that cannot measure a channel report the strongest AP heard on it
 version (Windows)
     enum ap_rssi_energy_scan = wifi_radio_scan;
+else version (unittest)
+    enum ap_rssi_energy_scan = wifi_radio_scan;
 else
     enum ap_rssi_energy_scan = wifi_radio_scan && num_wifi > 0;
 
@@ -380,6 +382,7 @@ protected:
             cfg.band = _band;
             cfg.channel = channels.length ? channels[0] & ubyte.max : 0;
             _radio_scan = kind;
+            ++_scan_id;
             _scan_channel = cfg.channel;
             _radio_scan_handler = handler;
             if (!start_scan(cfg, done))
@@ -395,6 +398,7 @@ protected:
             if (_radio_scan != kind)
                 return;
             _radio_scan = RadioScan.none;
+            ++_scan_id;
             if (scanning)
                 cancel_scan();
         }
@@ -526,6 +530,8 @@ private:
     static if (wifi_radio_scan)
     {
         RadioScan _radio_scan;
+        // tells one scan from the next where a handler cancels and starts again mid-delivery
+        ubyte _scan_id;
         ubyte _scan_channel;
         RadioScanHandler _radio_scan_handler;
     }
@@ -538,18 +544,17 @@ private:
         void network_scan_done(scope const(WifiScanResult)[] results, bool ok)
         {
             NetworkScanHandler handler = _radio_scan_handler.network;
+            ubyte id = _scan_id;
             FoundNetwork found;
             found.kind = NetworkKind.wifi;
             foreach (ref r; results)
             {
-                // told of a network, the handler may cancel
-                if (_radio_scan != RadioScan.network)
-                    return;
                 found.wifi = r;
                 handler(&found, true);
+                // told of a network, the handler may cancel, and start the next scan
+                if (_scan_id != id)
+                    return;
             }
-            if (_radio_scan != RadioScan.network)
-                return;
             end_radio_scan();
             handler(null, ok);
         }
@@ -902,4 +907,127 @@ unittest
     assert(format_phy_mode(buffer[], WifiPhyMode.ac) == "VHT");
 
     assert(format_phy_mode(buffer[], WifiPhyMode.ac, WifiBandwidth.bw_160mhz, 8, true) == "VHT160 8SS SGI");
+
+    static if (ap_rssi_energy_scan)
+    {
+        static final class TestRadio : WiFiInterface
+        {
+            enum type_name = "radio-scan-test";
+        nothrow @nogc:
+
+            ~this() {}
+            this(CID id, ObjectFlags flags = ObjectFlags.none)
+            {
+                super(collection_type_info!TestRadio, id, flags);
+                _state = State.running;
+            }
+            override int transmit(Packet*, MessageCallback, const(QueuePolicy)*)
+                => 0;
+            override bool start_scan(ref const WifiScanConfig cfg, ScanHandler done)
+            {
+                if (_done)
+                    return false;
+                _done = done;
+                asked_channel = cfg.channel;
+                return true;
+            }
+            override void cancel_scan()
+            {
+                _done = null;
+            }
+            override bool scanning() const
+                => _done !is null;
+            override bool start_energy_scan(scope const(ushort)[] channels, Duration dwell, EnergyScanHandler handler)
+                => start_ap_rssi_scan(channels, dwell, handler);
+            override void cancel_energy_scan()
+                => cancel_radio_scan(RadioScan.energy);
+            override EnergyMeasure energy_measure() const pure
+                => EnergyMeasure.strongest_ap;
+            void complete(scope const(WifiScanResult)[] results, bool ok)
+            {
+                ScanHandler done = _done;
+                _done = null;
+                done(results, ok);
+            }
+            ScanHandler _done;
+            ubyte asked_channel;
+        }
+
+        TestRadio radio = Collection!TestRadio().create("radio-scan-test");
+        assert(radio);
+
+        WifiScanResult[3] heard;
+        heard[0].channel = 6;
+        heard[0].rssi = -70;
+        heard[1].channel = 1;
+        heard[1].rssi = -50;
+        heard[2].channel = 6;
+        heard[2].rssi = -40;
+
+        // a handler that cancels and scans again hears no more of the scan it left, which leaves the new one alone
+        static struct Rescan
+        {
+        nothrow @nogc:
+            TestRadio radio;
+            uint first, second, ended;
+            void on_first(const(FoundNetwork)* network, bool)
+            {
+                assert(network && first == 0);
+                ++first;
+                radio.cancel_network_scan();
+                assert(radio.start_network_scan(null, &on_second));
+            }
+            void on_second(const(FoundNetwork)* network, bool ok)
+            {
+                if (network)
+                    ++second;
+                else
+                {
+                    assert(ok);
+                    ++ended;
+                }
+            }
+        }
+        Rescan rescan = Rescan(radio);
+        ushort[2] two = [1, 6];
+        assert(!radio.start_network_scan(two[], &rescan.on_first));
+        ushort[1] one = [6];
+        assert(radio.start_network_scan(one[], &rescan.on_first) && radio.asked_channel == 6);
+        radio.complete(heard[], true);
+        assert(rescan.first == 1 && rescan.second == 0 && radio.scanning);
+        radio.complete(heard[0 .. 2], true);
+        assert(rescan.second == 2 && rescan.ended == 1 && !radio.scanning);
+
+        static struct Energy
+        {
+        nothrow @nogc:
+            uint told;
+            void on(scope const(ChannelEnergy)[] readings, bool ok)
+            {
+                assert(ok && readings.length == 2);
+                assert(readings[0] == ChannelEnergy(1, -50) && readings[1] == ChannelEnergy(6, -40));
+                ++told;
+            }
+        }
+        Energy energy;
+        assert(radio.start_energy_scan(null, 100.msecs, &energy.on));
+        radio.complete(heard[], true);
+        assert(energy.told == 1);
+
+        // going down fails a live scan
+        static struct Failed
+        {
+        nothrow @nogc:
+            uint told;
+            void on(const(FoundNetwork)* network, bool ok)
+            {
+                assert(!network && !ok);
+                ++told;
+            }
+        }
+        Failed failed;
+        assert(radio.start_network_scan(null, &failed.on));
+        radio.destroy();
+        assert(failed.told == 1);
+    }
 }
