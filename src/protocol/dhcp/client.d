@@ -1,5 +1,7 @@
 module protocol.dhcp.client;
 
+version (dhcp_client):
+
 import urt.inet;
 import urt.lifetime;
 import urt.log;

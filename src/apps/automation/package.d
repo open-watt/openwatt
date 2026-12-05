@@ -1,5 +1,7 @@
 module apps.automation;
 
+version (automation):
+
 import urt.mem.temp : tconcat;
 import urt.time;
 

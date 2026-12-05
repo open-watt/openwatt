@@ -1,5 +1,6 @@
 module protocol.dhcp.client6;
 
+version (dhcp_client):
 version (inet6):
 version (UseInternalIPStack):
 

@@ -1,5 +1,7 @@
 module protocol.goodwe.aa55;
 
+version (goodwe):
+
 import urt.array;
 import urt.conv;
 import urt.endian;

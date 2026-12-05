@@ -1,5 +1,7 @@
 module apps.energy.model;
 
+version (energy):
+
 import urt.si.unit : ScaledUnit;
 import urt.time : getSysTime, SysTime;
 

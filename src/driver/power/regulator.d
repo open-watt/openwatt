@@ -1,5 +1,7 @@
 module driver.power.regulator;
 
+version (power_regulator):
+
 import urt.mem : MemFlags, alloc, free;
 import urt.meta : AliasSeq;
 import urt.si.quantity : Quantity;

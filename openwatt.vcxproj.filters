@@ -990,9 +990,6 @@
     <DCompile Include="src\protocol\obd\package.d">
       <Filter>src\protocol\obd</Filter>
     </DCompile>
-    <DCompile Include="src\protocol\package.d">
-      <Filter>src\protocol</Filter>
-    </DCompile>
     <DCompile Include="src\protocol\ppp\client.d">
       <Filter>src\protocol\ppp</Filter>
     </DCompile>

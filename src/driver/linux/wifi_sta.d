@@ -14,6 +14,7 @@ import urt.driver.wifi : WifiScanResult, WifiScanConfig, WifiBand, WifiStaLinkIn
 
 import manager;
 import manager.collection;
+import manager.features : has;
 import manager.console;
 import manager.plugin;
 
@@ -27,7 +28,8 @@ import driver.linux.raw : RawAdapter, PACKET_OUTGOING;
 import urt.internal.sys.posix : pollfd, POLLIN;
 
 version (KernelMirror)
-    import protocol.ip.linux_mirror : mirror_refresh_interface;
+    static if (has!"ip_stack")
+        import protocol.ip.linux_mirror : mirror_refresh_interface;
 
 import router.iface;
 import router.iface.ethernet;
@@ -169,7 +171,8 @@ protected:
             if (kernel_ifindex() == 0)
             {
                 set_kernel_ifindex(read_ifindex(r.netdev));
-                mirror_refresh_interface(this);
+                static if (has!"ip_stack")
+                    mirror_refresh_interface(this);
             }
         }
 
@@ -250,7 +253,8 @@ protected:
             if (kernel_ifindex() != 0)
             {
                 set_kernel_ifindex(0);
-                mirror_refresh_interface(this);
+                static if (has!"ip_stack")
+                    mirror_refresh_interface(this);
             }
         }
         return super.shutdown();

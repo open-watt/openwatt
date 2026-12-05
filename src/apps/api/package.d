@@ -1,5 +1,7 @@
 module apps.api;
 
+version (api):
+
 import urt.array;
 import urt.format.json;
 import urt.lifetime;

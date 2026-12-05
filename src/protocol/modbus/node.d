@@ -1,5 +1,7 @@
 module protocol.modbus.node;
 
+version (modbus):
+
 import urt.array;
 import urt.lifetime;
 import urt.log;

@@ -1,5 +1,7 @@
 module protocol.snmp.oid;
 
+version (snmp):
+
 import urt.array;
 import urt.conv : format_uint, parse_uint;
 import urt.lifetime : move;

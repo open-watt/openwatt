@@ -1,5 +1,7 @@
 module protocol.goodwe;
 
+version (goodwe):
+
 import urt.conv;
 import urt.inet;
 import urt.log;

@@ -1,5 +1,7 @@
 module protocol.ntp.client;
 
+version (ntp):
+
 import urt.inet;
 import urt.meta : AliasSeq;
 import urt.socket;

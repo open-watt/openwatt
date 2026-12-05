@@ -1,5 +1,6 @@
 module protocol.ip.igmp;
 
+version (ip_stack):
 version (UseInternalIPStack):
 
 import urt.array;

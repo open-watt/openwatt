@@ -1,5 +1,7 @@
 module driver.baremetal.sfp;
 
+version (sfp):
+
 import urt.driver.ethernet;
 
 static if (num_ethernet > 0)

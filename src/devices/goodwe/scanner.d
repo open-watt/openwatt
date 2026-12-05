@@ -1,5 +1,7 @@
 module devices.goodwe.scanner;
 
+version (goodwe):
+
 // implement a network scanner for goodwe devices...
 
 /+

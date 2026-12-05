@@ -1,5 +1,7 @@
 module driver.baremetal.ble;
 
+version (ble):
+
 // BLEInterface backed by the urt BLE driver layer. Covers any platform
 // whose BLE is provided by a host stack behind urt.driver.ble (windows
 // WinRT, esp32 NimBLE). The host stack owns GATT, so this backend maps
@@ -16,7 +18,6 @@ import urt.uuid;
 import manager;
 import manager.collection;
 import manager.console;
-import manager.features;
 import manager.plugin;
 
 import router.iface;
@@ -29,7 +30,7 @@ import urt.driver.ble;
 
 nothrow @nogc:
 
-static if (has!"ble" && num_ble > 0):
+static if (num_ble > 0):
 
 
 final class BuiltinBLEInterface : BLEInterface

@@ -1,5 +1,7 @@
 module protocol.esphome.binding;
 
+version (esphome):
+
 import urt.array;
 import urt.lifetime;
 import urt.log;

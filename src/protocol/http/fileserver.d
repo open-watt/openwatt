@@ -1,5 +1,7 @@
 module protocol.http.fileserver;
 
+version (http_files):
+
 import urt.array;
 import urt.encoding;
 import urt.file;

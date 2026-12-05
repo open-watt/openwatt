@@ -1,5 +1,7 @@
 module protocol.mqtt.codec;
 
+version (mqtt):
+
 import urt.array;
 import urt.mem.page : Page;
 import urt.mem.pagepool : page_alloc, page_free;

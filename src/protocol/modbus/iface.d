@@ -1,5 +1,7 @@
 module protocol.modbus.iface;
 
+version (modbus):
+
 import urt.array;
 import urt.conv;
 import urt.crc;

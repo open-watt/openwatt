@@ -1,5 +1,7 @@
 module protocol.snmp.asn1;
 
+version (snmp):
+
 nothrow @nogc:
 
 

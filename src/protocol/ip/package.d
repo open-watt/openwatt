@@ -1,5 +1,7 @@
 module protocol.ip;
 
+version (ip_stack):
+
 import urt.array;
 import urt.endian;
 import urt.hash;

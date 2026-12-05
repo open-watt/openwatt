@@ -12,6 +12,7 @@ import urt.time;
 
 import manager;
 import manager.collection;
+import manager.features : has;
 import manager.console;
 import manager.plugin;
 
@@ -27,7 +28,8 @@ import urt.internal.sys.posix : pollfd, POLLIN;
 // KernelMirror builds let the kernel own IP; an AP must publish its netdev
 // ifindex so the mirror can place the configured address/routes on it.
 version (KernelMirror)
-    import protocol.ip.linux_mirror : mirror_refresh_interface;
+    static if (has!"ip_stack")
+        import protocol.ip.linux_mirror : mirror_refresh_interface;
 
 import router.iface;
 import router.iface.ethernet;
@@ -238,7 +240,8 @@ protected:
         version (KernelMirror)
         {
             set_kernel_ifindex(read_ifindex(vif));
-            mirror_refresh_interface(this);
+            static if (has!"ip_stack")
+                mirror_refresh_interface(this);
         }
 
         return CompletionStatus.complete;
@@ -262,7 +265,8 @@ protected:
             if (kernel_ifindex() != 0)
             {
                 set_kernel_ifindex(0);
-                mirror_refresh_interface(this);
+                static if (has!"ip_stack")
+                    mirror_refresh_interface(this);
             }
         }
         return super.shutdown();

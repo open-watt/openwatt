@@ -1,5 +1,7 @@
 module apps.energy.session;
 
+version (energy):
+
 import urt.map;
 import urt.mem;
 import urt.mem.temp : tconcat;

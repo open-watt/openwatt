@@ -1,5 +1,7 @@
 module protocol.can.iface;
 
+version (can):
+
 import urt.driver.can;
 import urt.endian;
 import urt.log;

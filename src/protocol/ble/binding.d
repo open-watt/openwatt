@@ -1,5 +1,7 @@
 module protocol.ble.binding;
 
+version (ble):
+
 import urt.array;
 import urt.log;
 import urt.meta : AliasSeq;

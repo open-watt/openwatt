@@ -1,5 +1,7 @@
 module apps.energy.attribution;
 
+version (energy):
+
 import urt.array;
 import urt.map;
 

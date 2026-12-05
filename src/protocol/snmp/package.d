@@ -1,5 +1,7 @@
 module protocol.snmp;
 
+version (snmp):
+
 import manager;
 import manager.collection;
 import manager.console;

@@ -1,5 +1,7 @@
 module apps.energy.appliance;
 
+version (energy):
+
 import urt.array;
 import urt.lifetime;
 import urt.log : writeError;

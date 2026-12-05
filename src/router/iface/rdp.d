@@ -1,5 +1,7 @@
 module router.iface.rdp;
 
+version (rdp):
+
 // Reliable message delivery between UDP endpoints of any address family: a selective-repeat ARQ with a
 // 16-frame window, tuned for media of hundreds of kbit/s and frames of hundreds of bytes. An RDPEndpoint is
 // a UDP endpoint carrying one session per peer; messages up to rdp_max_message are packed into datagrams,

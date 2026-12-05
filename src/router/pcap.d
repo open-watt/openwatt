@@ -20,7 +20,6 @@ import manager.plugin;
 import manager.console;
 
 import router.iface;
-import protocol.ip.tcp_stream;
 
 static if (has!"tcp")
     import router.pcap_server;

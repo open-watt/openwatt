@@ -1,5 +1,7 @@
 module protocol.obd.iface;
 
+version (obd):
+
 import urt.array;
 import urt.conv;
 import urt.endian;

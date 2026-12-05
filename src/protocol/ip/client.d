@@ -1,5 +1,7 @@
 module protocol.ip.client;
 
+version (ip_stack):
+
 import urt.conv : parse_int;
 import urt.string : findFirst;
 import urt.inet;

@@ -1,5 +1,6 @@
 module protocol.ip.mld;
 
+version (ip_stack):
 version (inet6):
 version (UseInternalIPStack):
 

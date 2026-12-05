@@ -1,5 +1,8 @@
 module manager.sync.udp_server;
 
+version (udp):
+version (rdp):
+
 import urt.array;
 import urt.inet;
 import urt.log;

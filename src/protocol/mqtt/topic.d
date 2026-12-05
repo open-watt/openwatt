@@ -1,5 +1,7 @@
 module protocol.mqtt.topic;
 
+version (mqtt):
+
 import urt.algorithm : compare;
 import urt.array;
 import urt.lifetime;

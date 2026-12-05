@@ -1,5 +1,7 @@
 module apps.energy.planner;
 
+version (energy):
+
 import urt.array;
 import urt.lifetime;
 import urt.map;

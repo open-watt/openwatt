@@ -1,5 +1,7 @@
 module protocol.modbus.binding;
 
+version (modbus):
+
 import urt.array;
 import urt.endian;
 import urt.log;

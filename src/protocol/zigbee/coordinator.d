@@ -1,5 +1,7 @@
 module protocol.zigbee.coordinator;
 
+version (zigbee):
+
 import urt.async;
 import urt.endian;
 import urt.lifetime;

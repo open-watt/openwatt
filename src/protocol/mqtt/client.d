@@ -1,5 +1,7 @@
 module protocol.mqtt.client;
 
+version (mqtt):
+
 import urt.array;
 import urt.inet : InetAddress;
 import urt.lifetime;

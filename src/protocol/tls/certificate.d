@@ -1,7 +1,8 @@
 module protocol.tls.certificate;
 
-version (tls)
-{
+version (tls):
+
+version (http_server) version (http_client) version = ACME;
 
 import urt.array;
 import urt.crypto.pem;
@@ -22,10 +23,13 @@ import manager.collection;
 import manager.console;
 import manager.plugin;
 
-import protocol.http;
-import protocol.http.client;
-import protocol.http.message;
-import protocol.http.server;
+version (ACME)
+{
+    import protocol.http;
+    import protocol.http.client;
+    import protocol.http.message;
+    import protocol.http.server;
+}
 
 import router.stream;
 
@@ -52,15 +56,25 @@ enum CertStatus
 
 final class Certificate : ActiveObject
 {
-    alias Properties = AliasSeq!(Prop!("cert-type", cert_type),
-                                 Prop!("domain", domain),
-                                 Prop!("email", email),
-                                 Prop!("certificate_file", certificate_file),
-                                 Prop!("key_file", key_file),
-                                 Prop!("http-server", http_server),
-                                 Prop!("uri", uri),
-                                 Prop!("cert-status", cert_status),
-                                 Prop!("expiry", expiry));
+    version (ACME)
+        alias Properties = AliasSeq!(Prop!("cert-type", cert_type),
+                                     Prop!("domain", domain),
+                                     Prop!("email", email),
+                                     Prop!("certificate_file", certificate_file),
+                                     Prop!("key_file", key_file),
+                                     Prop!("http-server", http_server),
+                                     Prop!("uri", uri),
+                                     Prop!("cert-status", cert_status),
+                                     Prop!("expiry", expiry));
+    else
+        alias Properties = AliasSeq!(Prop!("cert-type", cert_type),
+                                     Prop!("domain", domain),
+                                     Prop!("email", email),
+                                     Prop!("certificate_file", certificate_file),
+                                     Prop!("key_file", key_file),
+                                     Prop!("uri", uri),
+                                     Prop!("cert-status", cert_status),
+                                     Prop!("expiry", expiry));
 nothrow @nogc:
 
     ~this() {}
@@ -138,15 +152,18 @@ nothrow @nogc:
         return null;
     }
 
-    inout(HTTPServer) http_server() inout pure
-        => _http_server;
-    void http_server(HTTPServer value)
+    version (ACME)
     {
-        if (_http_server is value)
-            return;
-        _http_server = value;
-        mark_set!(typeof(this), "http-server")();
-        restart();
+        inout(HTTPServer) http_server() inout pure
+            => _http_server;
+        void http_server(HTTPServer value)
+        {
+            if (_http_server is value)
+                return;
+            _http_server = value;
+            mark_set!(typeof(this), "http-server")();
+            restart();
+        }
     }
 
     const(char)[] uri() const pure
@@ -205,6 +222,12 @@ protected:
                 return true;
 
             case CertType.acme:
+                version (ACME) {}
+                else
+                {
+                    writeError("Certificate '", name, "': acme type requires the http_server and http_client modules");
+                    return false;
+                }
                 if (_domain.empty)
                 {
                     writeError("Certificate '", name, "': acme type requires domain");
@@ -233,7 +256,10 @@ protected:
             case CertType.self_signed:
                 return start_self_signed();
             case CertType.acme:
-                return start_acme();
+                version (ACME)
+                    return start_acme();
+                else
+                    return CompletionStatus.error;
         }
     }
 
@@ -242,15 +268,20 @@ protected:
         version (DebugCertificate)
             writeDebug("Certificate '", name, "': shutdown");
 
-        unregister_challenge_endpoint();
+        version (ACME)
+            unregister_challenge_endpoint();
         unload_cert();
-        _acme_state = AcmeState.idle;
-        _renewing = false;
+        version (ACME)
+        {
+            _acme_state = AcmeState.idle;
+            _renewing = false;
+        }
         _status = CertStatus.none;
         mark_set!(typeof(this), "cert-status")();
         return CompletionStatus.complete;
     }
 
+    version (ACME)
     override void update()
     {
         if (_type != CertType.acme)
@@ -275,8 +306,6 @@ private:
     CertType _type;
     CertStatus _status;
 
-    ObjectRef!HTTPServer _http_server;
-
     String _domain;
     String _email;
     String _cert_file;
@@ -289,45 +318,50 @@ private:
     KeyPair _keypair;       // live cert's private key (only set when cert is issued)
     CertRef _certref;       // live cert context (only set when cert is issued)
 
-    // ACME state
-    enum AcmeState
+    version (ACME)
     {
-        idle,
-        need_directory,     // fetch ACME directory
-        need_nonce,         // get fresh replay nonce
-        need_account,       // register account with ACME
-        need_order,         // create new order for domain
-        need_authorization, // fetch authorization, extract challenge
-        challenge_pending,  // signal challenge ready to ACME
-        challenge_waiting,  // waiting for ACME to validate challenge
-        need_finalize,      // submit CSR to finalize URL
-        cert_pending,       // waiting for certificate to be ready
+        ObjectRef!HTTPServer _http_server;
+
+        enum AcmeState
+        {
+            idle,
+            need_directory,     // fetch ACME directory
+            need_nonce,         // get fresh replay nonce
+            need_account,       // register account with ACME
+            need_order,         // create new order for domain
+            need_authorization, // fetch authorization, extract challenge
+            challenge_pending,  // signal challenge ready to ACME
+            challenge_waiting,  // waiting for ACME to validate challenge
+            need_finalize,      // submit CSR to finalize URL
+            cert_pending,       // waiting for certificate to be ready
+        }
+
+        AcmeState _acme_state;
+        bool _request_pending;
+        bool _renewing;                 // true when renewal is running in update()
+        MonoTime _next_poll_time;
+        MonoTime _next_renewal_attempt; // retry backoff for renewal failures
+        uint _renewal_failures;
+        KeyPair _renewal_keypair;       // pending cert key (used during ACME workflow)
+        KeyPair _account_key;           // ECDSA P-256 account key for JWS
+        Array!ubyte _account_pub_x;     // raw X coordinate (32 bytes)
+        Array!ubyte _account_pub_y;     // raw Y coordinate (32 bytes)
+        HTTPClient _acme_client;
+        String _challenge_token;        // HTTP-01 challenge token
+        String _challenge_auth;         // token.thumbprint key authorization
+        String _acme_nonce;
+        String _acme_account_url;       // account URL (kid) for subsequent requests
+        String _new_nonce_url;
+        String _new_account_url;
+        String _new_order_url;
+        String _acme_authz_url;
+        String _acme_challenge_url;
+        String _acme_finalize_url;
+        String _acme_cert_url;
+        bool _challenge_registered;
+        bool _owns_http_server;
     }
 
-    AcmeState _acme_state;
-    bool _request_pending;
-    bool _renewing;                 // true when renewal is running in update()
-    MonoTime _next_poll_time;
-    MonoTime _next_renewal_attempt; // retry backoff for renewal failures
-    uint _renewal_failures;
-    KeyPair _renewal_keypair;       // pending cert key (used during ACME workflow)
-    KeyPair _account_key;           // ECDSA P-256 account key for JWS
-    Array!ubyte _account_pub_x;     // raw X coordinate (32 bytes)
-    Array!ubyte _account_pub_y;     // raw Y coordinate (32 bytes)
-    HTTPClient _acme_client;
-    String _challenge_token;        // HTTP-01 challenge token
-    String _challenge_auth;         // token.thumbprint key authorization
-    String _acme_nonce;
-    String _acme_account_url;       // account URL (kid) for subsequent requests
-    String _new_nonce_url;
-    String _new_account_url;
-    String _new_order_url;
-    String _acme_authz_url;
-    String _acme_challenge_url;
-    String _acme_finalize_url;
-    String _acme_cert_url;
-    bool _challenge_registered;
-    bool _owns_http_server;
 
     CompletionStatus start_certificate()
     {
@@ -437,6 +471,26 @@ private:
         writeInfo("Certificate '", name, "': self-signed certificate generated for '", cn, "'");
         return CompletionStatus.complete;
     }
+
+    void unload_cert()
+    {
+        _certref.free_cert();
+        _keypair.free_keypair();
+        version (ACME)
+        {
+            _renewal_keypair.free_keypair();
+            _account_key.free_keypair();
+            destroy_acme_client();
+            if (_owns_http_server && _http_server)
+            {
+                _http_server.destroy();
+                _http_server = null;
+                _owns_http_server = false;
+            }
+        }
+    }
+
+    version (ACME):
 
     CompletionStatus start_acme()
     {
@@ -1571,21 +1625,6 @@ private:
             writeDebug("Certificate '", name, "': loaded ACME account key + URL=", _acme_account_url);
         return true;
     }
-
-    void unload_cert()
-    {
-        _certref.free_cert();
-        _keypair.free_keypair();
-        _renewal_keypair.free_keypair();
-        _account_key.free_keypair();
-        destroy_acme_client();
-        if (_owns_http_server && _http_server)
-        {
-            _http_server.destroy();
-            _http_server = null;
-            _owns_http_server = false;
-        }
-    }
 }
 
 
@@ -1597,6 +1636,4 @@ Array!char base64url(const(ubyte)[] data)
     auto result = Array!char(Alloc, enc_len);
     urt.encoding.base64url_encode(data, result[0 .. enc_len]);
     return result;
-}
-
 }

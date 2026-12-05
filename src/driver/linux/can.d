@@ -1,6 +1,7 @@
 module driver.linux.can;
 
 version (linux):
+version (can):
 
 import urt.array;
 import urt.log;

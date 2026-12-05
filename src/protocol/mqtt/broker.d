@@ -1,5 +1,7 @@
 module protocol.mqtt.broker;
 
+version (mqtt):
+
 import urt.array;
 import urt.inet;
 import urt.lifetime;
@@ -23,7 +25,8 @@ import manager.features : is_tiny;
 
 import router.stream;
 import protocol.ip.tcp_stream;
-import protocol.tls : Certificate, TLSServer;
+version (tls)
+    import protocol.tls : Certificate, TLSServer;
 
 import protocol.mqtt.codec;
 import protocol.mqtt.connection;
@@ -38,12 +41,18 @@ nothrow @nogc:
 
 final class MQTTBroker : ActiveObject
 {
-    alias Properties = AliasSeq!(Prop!("port", port),
-                                 Prop!("tls-port", tls_port),
-                                 Prop!("certificates", certificates),
-                                 Prop!("allow-anonymous", allow_anonymous),
-                                 Prop!("client-timeout", client_timeout),
-                                 Prop!("discover", discover));
+    version (tls)
+        alias Properties = AliasSeq!(Prop!("port", port),
+                                     Prop!("tls-port", tls_port),
+                                     Prop!("certificates", certificates),
+                                     Prop!("allow-anonymous", allow_anonymous),
+                                     Prop!("client-timeout", client_timeout),
+                                     Prop!("discover", discover));
+    else
+        alias Properties = AliasSeq!(Prop!("port", port),
+                                     Prop!("allow-anonymous", allow_anonymous),
+                                     Prop!("client-timeout", client_timeout),
+                                     Prop!("discover", discover));
 nothrow @nogc:
 
     ~this() {}
@@ -69,44 +78,47 @@ nothrow @nogc:
             _server.port = _port;
     }
 
-    ushort tls_port() const pure
-        => _tls_port;
-    void tls_port(ushort value)
+    version (tls)
     {
-        if (_tls_port == value)
-            return;
-        _tls_port = value;
-        mark_set!(typeof(this), "tls-port")();
-        if (_tls_server)
-            _tls_server.port = _tls_port;
-    }
+        ushort tls_port() const pure
+            => _tls_port;
+        void tls_port(ushort value)
+        {
+            if (_tls_port == value)
+                return;
+            _tls_port = value;
+            mark_set!(typeof(this), "tls-port")();
+            if (_tls_server)
+                _tls_server.port = _tls_port;
+        }
 
-    const(char)[][] certificates() const
-    {
-        auto buf = talloc_array!(const(char)[])(_certificates.length);
-        size_t n = 0;
-        foreach (ref c; _certificates)
+        const(char)[][] certificates() const
         {
-            if (c)
-                buf[n++] = c.name[];
-        }
-        return buf[0 .. n];
-    }
-    void certificates(Certificate[] value)
-    {
-        if (_cert_subscribed)
-        {
+            auto buf = talloc_array!(const(char)[])(_certificates.length);
+            size_t n = 0;
             foreach (ref c; _certificates)
+            {
                 if (c)
-                    c.unsubscribe(&cert_state_change);
-            _cert_subscribed = false;
+                    buf[n++] = c.name[];
+            }
+            return buf[0 .. n];
         }
-        _certificates.clear();
-        _certificates.reserve(value.length);
-        foreach (c; value)
-            _certificates.emplaceBack(c);
-        mark_set!(typeof(this), "certificates")();
-        restart();
+        void certificates(Certificate[] value)
+        {
+            if (_cert_subscribed)
+            {
+                foreach (ref c; _certificates)
+                    if (c)
+                        c.unsubscribe(&cert_state_change);
+                _cert_subscribed = false;
+            }
+            _certificates.clear();
+            _certificates.reserve(value.length);
+            foreach (c; value)
+                _certificates.emplaceBack(c);
+            mark_set!(typeof(this), "certificates")();
+            restart();
+        }
     }
 
     bool allow_anonymous() const pure => _allow_anonymous;
@@ -463,7 +475,12 @@ nothrow @nogc:
 protected:
 
     override bool validate() const pure
-        => _port != 0 || _tls_port != 0;
+    {
+        version (tls)
+            return _port != 0 || _tls_port != 0;
+        else
+            return _port != 0;
+    }
 
     override CompletionStatus startup()
     {
@@ -472,21 +489,22 @@ protected:
             if (!try_start_tcp())
                 return CompletionStatus.error;
         }
-        if (_tls_port != 0 && !_tls_server)
-            try_start_tls();
-
-        if (!_cert_subscribed && _certificates.length > 0)
+        bool up = (_port != 0) && _server && _server.running;
+        version (tls)
         {
-            foreach (ref c; _certificates)
-                if (c)
-                    c.subscribe(&cert_state_change);
-            _cert_subscribed = true;
-        }
+            if (_tls_port != 0 && !_tls_server)
+                try_start_tls();
 
-        // Running = at least one configured listener is actually accepting.
-        bool tcp_up = (_port != 0) && _server && _server.running;
-        bool tls_up = (_tls_port != 0) && _tls_server && _tls_server.running;
-        if (tcp_up || tls_up)
+            if (!_cert_subscribed && _certificates.length > 0)
+            {
+                foreach (ref c; _certificates)
+                    if (c)
+                        c.subscribe(&cert_state_change);
+                _cert_subscribed = true;
+            }
+            up |= (_tls_port != 0) && _tls_server && _tls_server.running;
+        }
+        if (up)
         {
             _ha_discovery.resume(&discovery_publish);
             return CompletionStatus.complete;
@@ -498,19 +516,22 @@ protected:
     {
         _ha_discovery.suspend();
 
-        if (_cert_subscribed)
+        version (tls)
         {
-            foreach (ref c; _certificates)
-                if (c)
-                    c.unsubscribe(&cert_state_change);
-            _cert_subscribed = false;
-        }
+            if (_cert_subscribed)
+            {
+                foreach (ref c; _certificates)
+                    if (c)
+                        c.unsubscribe(&cert_state_change);
+                _cert_subscribed = false;
+            }
 
-        if (_tls_server)
-        {
-            _tls_server.unsubscribe(&server_state_change);
-            _tls_server.destroy();
-            _tls_server = null;
+            if (_tls_server)
+            {
+                _tls_server.unsubscribe(&server_state_change);
+                _tls_server.destroy();
+                _tls_server = null;
+            }
         }
         if (_server)
         {
@@ -543,8 +564,9 @@ protected:
     {
         if (_server && _server.running)
             _server.update();
-        if (_tls_server && _tls_server.running)
-            _tls_server.update();
+        version (tls)
+            if (_tls_server && _tls_server.running)
+                _tls_server.update();
 
         MonoTime now = getTime();
 
@@ -576,16 +598,19 @@ protected:
 
 private:
     ushort _port;
-    ushort _tls_port;
     bool _allow_anonymous;
-    bool _cert_subscribed;
+    version (tls)
+    {
+        bool _cert_subscribed;
+        ushort _tls_port;
+        TCPServer _tls_server;
+        Array!(ObjectRef!Certificate) _certificates;
+    }
     Duration _client_timeout;
     Array!String _discover;
     HADiscovery _ha_discovery;
 
     TCPServer _server;
-    TCPServer _tls_server;
-    Array!(ObjectRef!Certificate) _certificates;
     Map!(const(char)[], Session*) _sessions;
     Array!(Connection*) _connections;
     TopicTrie _trie;
@@ -871,49 +896,58 @@ private:
         return true;
     }
 
-    void try_start_tls()
+    version (tls)
     {
-        if (!any_cert_valid())
-            return;
-
-        BaseObject[32] certs;
-        size_t num_certs = 0;
-        foreach (ref c; _certificates)
-            if (auto cert = c.get())
-                certs[num_certs++] = cert;
-
-        const(char)[] tls_name = Collection!TLSServer().generate_name(tconcat(name[], "_tls"));
-        _tls_server = Collection!TLSServer().create(tls_name, ObjectFlags.dynamic, NamedArgument("port", _tls_port), NamedArgument("certificates", certs[0 .. num_certs]));
-        if (!_tls_server)
+        void try_start_tls()
         {
-            log.error("failed to create MQTTS listener");
-            return;
+            if (!any_cert_valid())
+                return;
+
+            BaseObject[32] certs;
+            size_t num_certs = 0;
+            foreach (ref c; _certificates)
+                if (auto cert = c.get())
+                    certs[num_certs++] = cert;
+
+            const(char)[] tls_name = Collection!TLSServer().generate_name(tconcat(name[], "_tls"));
+            _tls_server = Collection!TLSServer().create(tls_name, ObjectFlags.dynamic, NamedArgument("port", _tls_port), NamedArgument("certificates", certs[0 .. num_certs]));
+            if (!_tls_server)
+            {
+                log.error("failed to create MQTTS listener");
+                return;
+            }
+            _tls_server.set_connection_callback(&new_connection, null);
+            _tls_server.subscribe(&server_state_change);
+            log.notice("listening on MQTTS port ", _tls_port);
         }
-        _tls_server.set_connection_callback(&new_connection, null);
-        _tls_server.subscribe(&server_state_change);
-        log.notice("listening on MQTTS port ", _tls_port);
-    }
 
-    bool any_cert_valid()
-    {
-        foreach (ref c; _certificates)
-            if (auto cert = dyn_cast!Certificate(c.get()))
-                if (cert.is_valid)
-                    return true;
-        return false;
-    }
-
-    // TLSServer's cert set is bound at creation; updating it means destroying and recreating the listener -- what cert_state_change does on any transition.
-    void restart_tls()
-    {
-        if (_tls_server)
+        bool any_cert_valid()
         {
-            _tls_server.unsubscribe(&server_state_change);
-            _tls_server.destroy();
-            _tls_server = null;
+            foreach (ref c; _certificates)
+                if (auto cert = dyn_cast!Certificate(c.get()))
+                    if (cert.is_valid)
+                        return true;
+            return false;
         }
-        if (_tls_port != 0 && any_cert_valid())
-            try_start_tls();
+
+        // TLSServer's cert set is bound at creation; updating it means destroying and recreating the listener -- what cert_state_change does on any transition.
+        void restart_tls()
+        {
+            if (_tls_server)
+            {
+                _tls_server.unsubscribe(&server_state_change);
+                _tls_server.destroy();
+                _tls_server = null;
+            }
+            if (_tls_port != 0 && any_cert_valid())
+                try_start_tls();
+        }
+
+        void cert_state_change(ActiveObject obj, StateSignal signal)
+        {
+            if (signal == StateSignal.online || signal == StateSignal.offline)
+                restart_tls();
+        }
     }
 
     void server_state_change(ActiveObject obj, StateSignal signal)
@@ -927,20 +961,17 @@ private:
                 if (running && _port != 0)
                     try_start_tcp();
             }
-            else if (obj is _tls_server)
+            version (tls)
             {
-                log.warning("MQTTS listener destroyed externally, recreating");
-                _tls_server = null;
-                if (running && _tls_port != 0)
-                    try_start_tls();
+                if (obj is _tls_server)
+                {
+                    log.warning("MQTTS listener destroyed externally, recreating");
+                    _tls_server = null;
+                    if (running && _tls_port != 0)
+                        try_start_tls();
+                }
             }
         }
-    }
-
-    void cert_state_change(ActiveObject obj, StateSignal signal)
-    {
-        if (signal == StateSignal.online || signal == StateSignal.offline)
-            restart_tls();
     }
 
     void new_connection(Stream client, ref const InetAddress remote, void* user_data)

@@ -1,5 +1,7 @@
 module protocol.ble;
 
+version (ble):
+
 import urt.conv;
 import urt.log;
 import urt.map;

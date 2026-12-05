@@ -1,6 +1,7 @@
 module driver.linux.ble;
 
 version (linux):
+version (ble):
 
 // BLEInterface backed by the linux kernel bluetooth stack, with no BlueZ
 // userspace dependency. The kernel MGMT API (HCI control channel) provides
@@ -35,8 +36,6 @@ import protocol.ble.iface;
 import urt.internal.sys.posix;
 
 nothrow @nogc:
-
-version (ble):
 
 
 final class LinuxBLEInterface : BLEInterface

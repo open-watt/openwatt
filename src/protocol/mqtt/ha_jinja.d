@@ -1,5 +1,7 @@
 module protocol.mqtt.ha_jinja;
 
+version (mqtt):
+
 import urt.mem;
 import urt.string;
 

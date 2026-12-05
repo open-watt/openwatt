@@ -1,5 +1,7 @@
 module protocol.ip.pool;
 
+version (ip_stack):
+
 import urt.array;
 import urt.endian;
 import urt.inet;

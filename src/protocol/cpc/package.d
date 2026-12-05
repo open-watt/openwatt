@@ -1,5 +1,7 @@
 module protocol.cpc;
 
+version (cpc):
+
 // Silicon Labs CPC (Co-Processor Communication) transport for multiprotocol / "multi-PAN" RCPs.
 //
 // CPC is the serial transport a Silabs multiprotocol radio co-processor speaks: one UART carrying many

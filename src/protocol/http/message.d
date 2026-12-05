@@ -1,5 +1,9 @@
 module protocol.http.message;
 
+version (http_server) version = HTTP;
+version (http_client) version = HTTP;
+version (HTTP):
+
 import urt.array;
 import urt.conv;
 import urt.encoding;
@@ -13,9 +17,7 @@ import urt.string;
 import urt.time;
 import urt.zip;
 
-import protocol.http;
-
-import protocol.ip.tcp_stream;
+import router.stream : Stream;
 
 nothrow @nogc:
 

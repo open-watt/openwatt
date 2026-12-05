@@ -1,5 +1,7 @@
 module apps.energy.reference;
 
+version (energy):
+
 import urt.string;
 
 import manager;

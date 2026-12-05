@@ -1,41 +1,36 @@
 module protocol.tls;
 
+version (tls):
+
 import manager;
 import manager.collection;
 import manager.console;
-import manager.features;
 import manager.plugin;
 
-static if (has!"tls")
-{
-    public import protocol.tls.certificate;
-    public import protocol.tls.stream;
-}
+public import protocol.tls.certificate;
+public import protocol.tls.stream;
 
 nothrow @nogc:
 
 
-static if (has!"tls")
+struct TLSModule
 {
-    struct TLSModule
-    {
     mixin DeclareStaticModule!"tls";
-    nothrow @nogc:
+nothrow @nogc:
 
-        static void init()
-        {
-            g_app.register_enum!CertType();
-            g_app.register_enum!CertStatus();
+    static void init()
+    {
+        g_app.register_enum!CertType();
+        g_app.register_enum!CertStatus();
 
-            g_app.console.register_collection!Certificate();
-            g_app.console.register_collection!TLSStream();
-            g_app.console.register_collection!TLSServer();
-        }
+        g_app.console.register_collection!Certificate();
+        g_app.console.register_collection!TLSStream();
+        g_app.console.register_collection!TLSServer();
+    }
 
-        static void update()
-        {
-            Collection!Certificate().update_all();
-            Collection!TLSServer().update_all();
-        }
+    static void update()
+    {
+        Collection!Certificate().update_all();
+        Collection!TLSServer().update_all();
     }
 }

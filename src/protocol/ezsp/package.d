@@ -1,5 +1,7 @@
 module protocol.ezsp;
 
+version (ezsp):
+
 import urt.endian;
 import urt.lifetime;
 import urt.map;

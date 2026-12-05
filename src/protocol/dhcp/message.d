@@ -1,5 +1,9 @@
 module protocol.dhcp.message;
 
+version (dhcp_client) version = DHCP;
+version (dhcp_server) version = DHCP;
+version (DHCP):
+
 import urt.endian;
 import urt.hash;
 import urt.inet;

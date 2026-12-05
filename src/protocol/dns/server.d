@@ -1,5 +1,7 @@
 module protocol.dns.server;
 
+version (dns):
+
 import urt.array;
 import urt.inet;
 import urt.lifetime;
@@ -18,14 +20,17 @@ import manager.collection;
 import manager.system;
 
 import protocol.dns.message;
-import protocol.http.server : HTTPServer;
-import protocol.http;
-import protocol.http.message;
-import protocol.http.server;
+import protocol.ip.tcp_stream;
+
+version (http_server)
+{
+    import protocol.http.message;
+    import protocol.http.server;
+}
+version (tls)
+    import protocol.tls;
 
 import router.iface;
-import protocol.ip.tcp_stream;
-import protocol.tls;
 
 version = DebugDNSMessageFlow;
 
@@ -56,10 +61,14 @@ enum NSProtocol : ubyte
 
 final class DNSServer : ActiveObject
 {
-    alias Properties = AliasSeq!(Prop!("interface", iface),
-                                 Prop!("protocols", protocols),
-                                 Prop!("doh-server", doh_server),
-                                 Prop!("doh-uri", doh_uri));
+    version (http_server)
+        alias Properties = AliasSeq!(Prop!("interface", iface),
+                                     Prop!("protocols", protocols),
+                                     Prop!("doh-server", doh_server),
+                                     Prop!("doh-uri", doh_uri));
+    else
+        alias Properties = AliasSeq!(Prop!("interface", iface),
+                                     Prop!("protocols", protocols));
 nothrow @nogc:
 
     ~this() {}
@@ -122,31 +131,34 @@ nothrow @nogc:
     void protocols(ref Array!String value)
         => protocols(value[]);
 
-    inout(HTTPServer) doh_server() inout pure
-        => _doh_server;
-    const(char)[] doh_server(HTTPServer value)
+    version (http_server)
     {
-        if (!value)
-            return "doh_server cannot be null";
-        if (_doh_server is value)
+        inout(HTTPServer) doh_server() inout pure
+            => _doh_server;
+        const(char)[] doh_server(HTTPServer value)
+        {
+            if (!value)
+                return "doh_server cannot be null";
+            if (_doh_server is value)
+                return null;
+
+            doh_subscribe(_doh_server, value);
+            _doh_server = value;
+            mark_set!(typeof(this), "doh-server")();
+
             return null;
+        }
 
-        doh_subscribe(_doh_server, value);
-        _doh_server = value;
-        mark_set!(typeof(this), "doh-server")();
-
-        return null;
-    }
-
-    const(char)[] doh_uri() const pure
-        => _doh_uri[];
-    const(char)[] doh_uri(const(char)[] value)
-    {
-        // TODO: property should just accept a String!
-        _doh_uri = value.make_string();
-        doh_subscribe(_doh_server, _doh_server);
-        mark_set!(typeof(this), "doh-uri")();
-        return null;
+        const(char)[] doh_uri() const pure
+            => _doh_uri[];
+        const(char)[] doh_uri(const(char)[] value)
+        {
+            // TODO: property should just accept a String!
+            _doh_uri = value.make_string();
+            doh_subscribe(_doh_server, _doh_server);
+            mark_set!(typeof(this), "doh-uri")();
+            return null;
+        }
     }
 
     // API...
@@ -244,25 +256,31 @@ protected:
             }
         }
 
-        // DoT
         if (_protocols & (1 << NSProtocol.dot) && !((_active | _failed) & (1 << NSProtocol.dot)))
         {
-            const(char)[] new_name = Collection!TLSServer().generate_name(name[]);
-            _dot_server = Collection!TLSServer().create(new_name, ObjectFlags.dynamic, NamedArgument("port", DoTPort));
-            _dot_server.set_connection_callback(&new_client, null);
+            version (tls)
+            {
+                const(char)[] new_name = Collection!TLSServer().generate_name(name[]);
+                _dot_server = Collection!TLSServer().create(new_name, ObjectFlags.dynamic, NamedArgument("port", DoTPort));
+                _dot_server.set_connection_callback(&new_client, null);
+            }
             if (_dot_server)
                 _active |= 1 << NSProtocol.dot;
             else
                 _failed |= 1 << NSProtocol.dot;
         }
 
-        // DoH
         if (_protocols & (1 << NSProtocol.doh) && !((_active | _failed) & (1 << NSProtocol.doh)))
         {
-            if (_doh_server)
+            version (http_server)
             {
-                _active |= 1 << NSProtocol.doh;
-                doh_subscribe(null, _doh_server);
+                if (_doh_server)
+                {
+                    _active |= 1 << NSProtocol.doh;
+                    doh_subscribe(null, _doh_server);
+                }
+                else
+                    _failed |= 1 << NSProtocol.doh;
             }
             else
                 _failed |= 1 << NSProtocol.doh;
@@ -313,8 +331,9 @@ protected:
 
     override CompletionStatus shutdown()
     {
-        if (_doh_server)
-            doh_subscribe(_doh_server, null);
+        version (http_server)
+            if (_doh_server)
+                doh_subscribe(_doh_server, null);
 
         if (_tcp_server)
         {
@@ -382,13 +401,15 @@ protected:
 
     override void update()
     {
-        // check and reattach HTTP server
-        if (_doh_server.detached)
+        version (http_server)
         {
-            if (HTTPServer srv = Collection!HTTPServer().get(_doh_server.name[]))
+            if (_doh_server.detached)
             {
-                _doh_server = srv;
-                doh_subscribe(null, _doh_server);
+                if (HTTPServer srv = Collection!HTTPServer().get(_doh_server.name[]))
+                {
+                    _doh_server = srv;
+                    doh_subscribe(null, _doh_server);
+                }
             }
         }
 
@@ -553,11 +574,14 @@ private:
     Socket _nbns_socket;
 
     TCPServer _tcp_server;
-    TLSServer _dot_server;
+    TCPServer _dot_server;
     Array!Client _clients;
 
-    ObjectRef!HTTPServer _doh_server;
-    String _doh_uri;
+    version (http_server)
+    {
+        ObjectRef!HTTPServer _doh_server;
+        String _doh_uri;
+    }
 
     // TODO: host cache...
 
@@ -641,25 +665,28 @@ private:
         }
     }
 
-    void doh_subscribe(HTTPServer unsub, HTTPServer sub)
+    version (http_server)
     {
-        if (!(_active & (1 << NSProtocol.doh)))
-            return;
-
-        if (unsub)
+        void doh_subscribe(HTTPServer unsub, HTTPServer sub)
         {
-            // TODO: unsubscribe from `unsub`
-        }
-        if (sub)
-        {
-            sub.add_uri_handler(HTTPMethodSet.GET | HTTPMethodSet.POST, _doh_uri[], &doh_request_handler);
-        }
-    }
+            if (!(_active & (1 << NSProtocol.doh)))
+                return;
 
-    int doh_request_handler(ref const HTTPMessage, ref Stream stream, const(ubyte)[] leftover)
-    {
-        assert(false, "TODO: incoming DoH request...");
-        // TODO: handle requests with `Content-Type: application/dns-message` as a DNS request...
+            if (unsub)
+            {
+                // TODO: unsubscribe from `unsub`
+            }
+            if (sub)
+            {
+                sub.add_uri_handler(HTTPMethodSet.GET | HTTPMethodSet.POST, _doh_uri[], &doh_request_handler);
+            }
+        }
+
+        int doh_request_handler(ref const HTTPMessage, ref Stream stream, const(ubyte)[] leftover)
+        {
+            assert(false, "TODO: incoming DoH request...");
+            // TODO: handle requests with `Content-Type: application/dns-message` as a DNS request...
+        }
     }
 
     void incoming_packet(const(Packet)* p, BaseInterface iface, PacketDirection dir, void* user_data) nothrow @nogc

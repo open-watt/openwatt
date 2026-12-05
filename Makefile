@@ -139,7 +139,7 @@ endif
 
 # Filesystem enumeration order affects the link layout and packed firmware size.
 ifneq ($(URT_BUILDING),)
-    APP_SOURCES := $(filter-out $(addprefix $(SRCDIR)/,$(FEATURE_EXCLUDES)),$(call urt_find_d,$(addprefix $(SRCDIR)/,$(FEATURE_DIRS))))
+    APP_SOURCES := $(filter-out $(SRCDIR)/main.d $(addprefix $(SRCDIR)/,$(FEATURE_EXCLUDES)),$(call urt_find_d,$(SRCDIR)))
 endif
 ifeq ($(PLATFORM),bk7231n)
     # Keep the router and protocols together, and group OpenWatt and uRT drivers.
@@ -440,7 +440,7 @@ build: $(TARGET) $(EXTRA_ARTEFACTS)
 
 .PHONY: module-versions windows-props modlint
 module-versions:
-	@echo '$(subst $(mod_space),;,$(strip $(MOD_BUILD)))'
+	@echo '$(subst $(mod_space),;,$(strip $(MOD_SET)))'
 
 windows-props:
 	@v="$$(unset $(MOD_SELECTORS); MAKEFLAGS= MAKEOVERRIDES= "$(MAKE)" --no-print-directory -s PLATFORM=windows OS=windows ARCH=x86_64 COMPILER=dmd MODULES=full module-versions)" && \
@@ -453,7 +453,7 @@ modlint:
 
 .PHONY: explain-modules
 explain-modules:
-	$(mod_explain)@echo builds as FEATURES=$(FEATURES) MODBUS=$(MODBUS) HTTP_CLIENT=$(HTTP_CLIENT) HTTP_FILESERVER=$(HTTP_FILESERVER) IPV6=$(IPV6) GATEWAY=$(GATEWAY) RDP=$(RDP) SFP=$(SFP) HEADLESS=$(HEADLESS)
+	$(mod_explain)@:
 
 $(TARGET): $(SOURCES) $(CONF_SOURCES) $(BAREMETAL_OBJS) $(VENDOR_OBJS) $(BAREMETAL_LD) $(BAREMETAL_LD_DEPS) $(BUILD_CONFIG_DIR)/build_id $(BK_BEKEN_LIB) $(BK_UF_ARCHIVE) $(if $(RAM_IMAGE),$(RAM_IMAGE_PACKER))
 # Through the environment: native Windows make truncates a recipe line past 8K and collapses its backslashes.
@@ -757,7 +757,7 @@ ifdef ESP_PROJECT_DIR
         endif
         ESP_SDKCONFIG_DEFAULTS := $(ESP_SDKCONFIG_DEFAULTS);$(ESP_COREDUMP_SDKCONFIG)
     endif
-    ifeq ($(filter wifi_ap,$(MOD_BUILD)),)
+    ifeq ($(filter wifi_ap,$(MOD_SET)),)
         ESP_SDKCONFIG_DEFAULTS := $(ESP_SDKCONFIG_DEFAULTS);$(abspath platforms/esp32-common/sdkconfig.no-softap.defaults)
     endif
 
@@ -770,7 +770,7 @@ ifdef ESP_PROJECT_DIR
         $(error Missing ESP-IDF log policy $(ESP_IDF_LOG_SDKCONFIG))
     endif
     ESP_SDKCONFIG_DEFAULTS := $(ESP_SDKCONFIG_DEFAULTS);$(ESP_IDF_LOG_SDKCONFIG)
-    ifneq ($(filter ble,$(MOD_BUILD)),)
+    ifneq ($(filter ble,$(MOD_SET)),)
         ESP_SDKCONFIG_DEFAULTS := $(ESP_SDKCONFIG_DEFAULTS);$(abspath platforms/esp32-common/sdkconfig.ble.defaults)
     endif
     ifeq ($(IDF_LOG_LEVEL),none)

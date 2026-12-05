@@ -1,5 +1,7 @@
 module protocol.esphome;
 
+version (esphome):
+
 import manager;
 import manager.collection;
 import manager.plugin;
