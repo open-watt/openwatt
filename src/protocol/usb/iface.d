@@ -15,6 +15,8 @@ import manager.collection;
 import router.iface;
 import router.iface.packet;
 
+import protocol.usb.packet;
+
 nothrow @nogc:
 
 
@@ -116,9 +118,24 @@ nothrow @nogc:
     final const(UsbPeer)[] peers() const pure
         => _peers[];
 
+    // A PacketType.usb packet is one transfer to its frame's peer. An IN comes back to subscribers as the same packet,
+    // its frame holding the status; the callback reports either direction.
     override int transmit(Packet* packet, MessageCallback callback, const(QueuePolicy)* policy)
     {
-        assert(false, "TODO: USB transfer packets");
+        if (packet.type != PacketType.usb || packet.hdr!UsbFrame.peer.port != _usb.port)
+            return drop_tx(packet);
+        packet = packet_mutable(packet, usb_transfer_room);
+        if (!packet)
+        {
+            add_tx_drop();
+            return -1;
+        }
+        UsbInFlight* parked = usb_park_transfer(packet, &transfer_done);
+        parked.callback = callback;
+        parked.handle = _next_handle = _next_handle == int.max ? 1 : _next_handle + 1;
+        if (usb_submit(packet.hdr!UsbFrame.peer, parked.xfer).failed)
+            return drop_tx(packet);
+        return parked.handle;
     }
 
 protected:
@@ -170,8 +187,9 @@ protected:
         }
         if (_usb.is_open)
         {
-            _active[_usb.port] = null;
+            ubyte index = _usb.port;
             usb_close(_usb);
+            _active[index] = null;
         }
         _peers.clear();
         return CompletionStatus.complete;
@@ -187,6 +205,7 @@ private:
     ubyte[9] _config_descriptor;
     const(ubyte)[][1] _config_refs;
     UsbPort _usb;
+    int _next_handle;
     ushort _vendor_id;
     ushort _product_id;
     UsbMode _mode;
@@ -303,6 +322,41 @@ private:
         service();
     }
 
+    void transfer_complete(Packet* packet, MessageCallback callback, int handle)
+    {
+        ref const UsbFrame f = packet.hdr!UsbFrame();
+        if (callback)
+            callback(handle, message_state(f.status));
+        if (f.is_in && running)
+            return dispatch(packet);
+        if (f.status == UsbTransfer.Status.complete)
+            add_tx_frame(packet.length);
+        else
+            add_tx_drop();
+        packet_free(packet);
+    }
+
+    static MessageState message_state(UsbTransfer.Status status) pure
+    {
+        switch (status)
+        {
+            case UsbTransfer.Status.complete:   return MessageState.complete;
+            case UsbTransfer.Status.timeout:    return MessageState.timeout;
+            case UsbTransfer.Status.cancelled:  return MessageState.aborted;
+            case UsbTransfer.Status.gone:       return MessageState.delivery_failed;
+            default:                            return MessageState.failed;
+        }
+    }
+
+    static void transfer_done(ref UsbTransfer xfer)
+    {
+        UsbInFlight* parked = usb_in_flight(xfer);
+        MessageCallback callback = parked.callback;
+        int handle = parked.handle;
+        Packet* packet = usb_unpark(xfer);
+        _active[packet.hdr!UsbFrame.peer.port].transfer_complete(packet, callback, handle);
+    }
+
     static void event_dispatch(void* context, UsbEvent event, ref const UsbEventInfo info)
     {
         (cast(USBInterface)context).on_event(event, info);
@@ -318,5 +372,89 @@ private:
         foreach (iface; _active)
             if (iface !is null)
                 iface.service();
+    }
+}
+
+
+unittest
+{
+    static if (is(typeof(loopback_host)))
+    {
+        import urt.mem.pagepool : page_alloc;
+
+        import manager.expression : NamedArgument;
+
+        USBInterface host = Collection!USBInterface().create("usb-test-host", ObjectFlags.none, NamedArgument("port", "loop-host"));
+        USBInterface gadget = Collection!USBInterface().create("usb-test-gadget", ObjectFlags.disabled, NamedArgument("port", "loop-device"));
+        gadget.mode = UsbMode.device;
+        gadget.vendor_id = 0x1209;
+        gadget.disabled = false;
+        Collection!BaseInterface().update_all();
+        Collection!BaseInterface().update_all();
+        assert(host.running && gadget.running && !host.link_up && !gadget.link_up);
+
+        void pump()
+        {
+            foreach (_; 0 .. 64)
+            {
+                usb_service(gadget._usb);
+                usb_service(host._usb);
+                MonoTime when;
+                if (usb_next_wakeup(host._usb, when))
+                    while (getTime() < when) {}
+            }
+        }
+        pump();
+        assert(host.peers.length == 1 && host.link_up && gadget.link_up);
+
+        static struct Seen
+        {
+        nothrow @nogc:
+            const(Packet)* packet;
+            ubyte[18] bytes;
+            int handle;
+            MessageState state;
+
+            void incoming(const(Packet)* p, BaseInterface, PacketDirection, void*)
+            {
+                packet = p;
+                bytes[0 .. p.length] = cast(const(ubyte)[])p.data;
+            }
+
+            void done(int h, MessageState s)
+            {
+                handle = h;
+                state = s;
+            }
+        }
+        Seen seen;
+        host.subscribe(&seen.incoming, PacketFilter(type: PacketType.usb, direction: PacketDirection.incoming));
+
+        // a control IN goes out and comes back to the subscribers as the same packet, filled
+        Packet* p = alloc_usb_packet(usb_port_info(loopback_host), 18);
+        ref UsbFrame f = p.hdr!UsbFrame();
+        f.setup = UsbSetup(usb_dir_in, UsbRequest.get_descriptor, UsbDescriptorType.device << 8, 0, 18);
+        f.peer = host.peers[0];
+        int handle = host.forward(p, &seen.done);
+        assert(handle > 0);
+        pump();
+        assert(seen.handle == handle && seen.state == MessageState.complete && seen.packet is p);
+        assert(seen.bytes[0] == 18 && seen.bytes[8] == 0x09 && seen.bytes[9] == 0x12 && host.rx_packets == 1);
+
+        // a request the gadget does not answer stalls, and the callback says so
+        Packet* q = alloc_packet!RawFrame("hi");
+        ref UsbFrame g = q.reframe!UsbFrame();
+        g.setup = UsbSetup(UsbRequestType.vendor, 0x42, 0, 0, 2);
+        g.peer = host.peers[0];
+        handle = host.forward(q, &seen.done);
+        pump();
+        assert(seen.handle == handle && seen.state == MessageState.failed && host.tx_dropped == 1);
+
+        host.unsubscribe(&seen.incoming);
+        gadget.destroy();
+        pump();
+        assert(host.peers.length == 0 && !host.link_up);
+        host.destroy();
+        Collection!BaseInterface().update_all();
     }
 }

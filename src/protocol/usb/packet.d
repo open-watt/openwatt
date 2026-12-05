@@ -6,6 +6,7 @@ import urt.driver.usb;
 import urt.mem.pagepool;
 import urt.util : align_down, align_up;
 
+import router.iface : MessageCallback;
 import router.iface.packet;
 
 nothrow @nogc:
@@ -22,7 +23,15 @@ struct UsbFrame
     bool zero_packet;
 }
 
-enum size_t usb_transfer_room = UsbTransfer.sizeof + UsbTransfer.alignof - 1;
+// What a packet carries below its payload while its transfer is in flight.
+struct UsbInFlight
+{
+    UsbTransfer xfer;
+    MessageCallback callback;
+    int handle;
+}
+
+enum size_t usb_transfer_room = UsbInFlight.sizeof + UsbInFlight.alignof - 1;
 static assert(usb_transfer_room <= packet_headroom);
 
 // IN packets come from here: the payload starts and ends on the port's DMA boundary, so the cache maintenance around
@@ -40,23 +49,24 @@ Packet* alloc_usb_packet(ref const UsbPortInfo port, size_t bytes)
 
 // The transfer lives in the packet's own headroom, below the payload; null if the packet lacks the room, which
 // packet_mutable(packet, usb_transfer_room) gives it.
-UsbTransfer* usb_park_transfer(Packet* packet, UsbTransfer.Callback callback)
+UsbInFlight* usb_park_transfer(Packet* packet, UsbTransfer.Callback callback)
 {
     if (packet.headroom < usb_transfer_room)
         return null;
     ref const UsbFrame f = packet.hdr!UsbFrame();
-    UsbTransfer* xfer = cast(UsbTransfer*)(cast(size_t)packet.data.ptr - UsbTransfer.sizeof).align_down(UsbTransfer.alignof);
-    *xfer = UsbTransfer();
-    xfer.page = packet_lend_page(packet);
-    xfer.user_data = packet;
-    xfer.callback = callback;
-    xfer.setup = f.setup;
-    xfer.endpoint = f.endpoint;
-    xfer.zero_packet = f.zero_packet;
-    return xfer;
+    UsbInFlight* parked = cast(UsbInFlight*)(cast(size_t)packet.data.ptr - UsbInFlight.sizeof).align_down(UsbInFlight.alignof);
+    *parked = UsbInFlight();
+    parked.xfer.page = packet_lend_page(packet);
+    parked.xfer.user_data = packet;
+    parked.xfer.callback = callback;
+    parked.xfer.setup = f.setup;
+    parked.xfer.endpoint = f.endpoint;
+    parked.xfer.zero_packet = f.zero_packet;
+    return parked;
 }
 
 // From a parked transfer's callback: the packet it went out in, its bytes and status those the transfer came back with.
+// The in-flight record stays readable until the packet's headroom is next written.
 Packet* usb_unpark(ref UsbTransfer xfer)
 {
     Packet* packet = cast(Packet*)xfer.user_data;
@@ -64,6 +74,12 @@ Packet* usb_unpark(ref UsbTransfer xfer)
     packet.hdr!UsbFrame.status = xfer.status;
     return packet;
 }
+
+UsbInFlight* usb_in_flight(ref UsbTransfer xfer)
+    => cast(UsbInFlight*)&xfer;
+
+bool is_in(ref const UsbFrame f) pure
+    => ((f.endpoint ? f.endpoint : f.setup.request_type) & usb_dir_in) != 0;
 
 
 unittest
@@ -133,9 +149,9 @@ unittest
         const(void)* payload = in_.data.ptr;
         size_t headroom = in_.headroom;
         assert(headroom >= packet_headroom && cast(size_t)payload % port.dma_alignment == 0);
-        UsbTransfer* xfer = usb_park_transfer(in_, &on_done);
-        assert(cast(void*)(xfer + 1) <= payload && cast(void*)xfer >= cast(void*)(in_ + 1));
-        assert(usb_submit(peer, *xfer).succeeded);
+        UsbInFlight* parked = usb_park_transfer(in_, &on_done);
+        assert(cast(void*)(parked + 1) <= payload && cast(void*)parked >= cast(void*)(in_ + 1));
+        assert(usb_submit(peer, parked.xfer).succeeded);
         pump();
         assert(done is in_ && in_.type == PacketType.usb && in_.vlan == 0x5ABC);
         assert(in_.hdr!UsbFrame.status == UsbTransfer.Status.complete && in_.hdr!UsbFrame.peer == peer);
@@ -150,7 +166,7 @@ unittest
         f.setup = UsbSetup(UsbRequestType.vendor, vendor_write, 0, 0, 5);
         f.peer = peer;
         done = null;
-        assert(usb_submit(peer, *usb_park_transfer(out_, &on_done)).succeeded);
+        assert(usb_submit(peer, usb_park_transfer(out_, &on_done).xfer).succeeded);
         pump();
         assert(done is out_ && out_.data.ptr is payload && out_.data == "hello");
         assert(out_.hdr!UsbFrame.status == UsbTransfer.Status.complete);
