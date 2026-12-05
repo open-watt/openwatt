@@ -57,7 +57,7 @@ enum uint queue_timeout = 10_000; // milliseconds - safety net only; message_sen
 enum ieee802154_phy_bitrate = 250_000;
 
 
-final class ZigbeeInterface : BaseInterface
+final class ZigbeeInterface : RadioInterface
 {
     alias Properties = AliasSeq!(Prop!("ezsp-client", ezsp_client),
                                  Prop!("max-in-flight", max_in_flight),
@@ -85,6 +85,9 @@ nothrow @nogc:
             return StringResult("ezsp-client cannot be null");
         if (_ezsp_client is value)
             return StringResult.success;
+        // the scan's owner may start another as it hears, so not before the old client is behind us
+        ScanHandler handler;
+        ScanState retired = retire_scan(handler);
         if (_subscribed)
         {
             _ezsp_client.unsubscribe(&ezsp_state_change);
@@ -99,6 +102,7 @@ nothrow @nogc:
         mark_set!(typeof(this), "ezsp-client")();
 
         restart();
+        scan_ended(retired, handler, null, false);
         return StringResult.success;
     }
 
@@ -126,6 +130,41 @@ nothrow @nogc:
 
     ushort pan_id() const pure
         => _coordinator ? _coordinator.pan_id : 0;
+
+    override bool start_energy_scan(scope const(ushort)[] channels, Duration dwell, EnergyScanHandler handler)
+    {
+        // the NCP listens for 2^n + 1 scan periods of 960 symbols
+        enum long scan_period_us = 15_360;
+        ubyte exponent = 0;
+        while (exponent < 14 && ((1 << exponent) + 1) * scan_period_us < dwell.as!"usecs")
+            ++exponent;
+        ScanHandler h;
+        h.energy = handler;
+        return start_scan(ScanState.energy, channels, exponent, h);
+    }
+
+    override EnergyMeasure energy_measure() const pure
+        => EnergyMeasure.peak;
+
+    override void cancel_energy_scan()
+    {
+        if (_scan == ScanState.energy)
+            stop_scan();
+    }
+
+    // false where a scan is running or one cancelled has yet to stop
+    override bool start_network_scan(scope const(ushort)[] channels, NetworkScanHandler handler)
+    {
+        ScanHandler h;
+        h.network = handler;
+        return start_scan(ScanState.network, channels, 3, h);
+    }
+
+    override void cancel_network_scan()
+    {
+        if (_scan == ScanState.network)
+            stop_scan();
+    }
 
     // API...
 
@@ -243,6 +282,7 @@ protected:
         }
         _leave_sent = false;
 
+        abandon_scan();
         set_ezsp_callbacks(false);
 
         if (_subscribed)
@@ -431,6 +471,30 @@ private:
 
     ObjectRef!EZSPClient _ezsp_client;
 
+    // a scan that has reported its end stays in draining, holding off the next, until the NCP has
+    // stopped scanning and the client holds no request of ours whose answer could be taken for the next scan's
+    enum ScanState : ubyte
+    {
+        idle,
+        energy,
+        network,
+        draining,
+    }
+
+    union ScanHandler
+    {
+        EnergyScanHandler energy;
+        NetworkScanHandler network;
+    }
+
+    ScanHandler _scan_handler;
+    ChannelEnergy[16] _energy_readings;
+    ubyte _energy_count;
+    ScanState _scan;
+    bool _start_pending;
+    bool _stop_pending;
+    bool _ncp_scanning;
+
     // this is used to store the sender EUI64 for the next incoming message
     EUI64 _sender_eui;
     package(protocol.zigbee) EmberStatus _network_status;
@@ -600,6 +664,169 @@ private:
                 pm.callback(tag, state);
             _pending.remove(t);
         }
+    }
+
+    bool start_scan(ScanState kind, scope const(ushort)[] channels, ubyte duration, ScanHandler handler)
+    {
+        enum uint all_channels = 0x07FFF800;
+        uint mask = channels.length ? 0 : all_channels;
+        foreach (c; channels)
+        {
+            if (c < 11 || c > 26)
+                return false;
+            mask |= 1u << c;
+        }
+        if (!running || _scan != ScanState.idle)
+            return false;
+        EzspNetworkScanType type = kind == ScanState.energy ? EzspNetworkScanType.ENERGY_SCAN : EzspNetworkScanType.ACTIVE_SCAN;
+        // owned before the send, which can complete the request on the spot
+        _scan = kind;
+        _scan_handler = handler;
+        _energy_count = 0;
+        _start_pending = true;
+        _ncp_scanning = true;
+        set_scan_callbacks(true);
+        if (!_ezsp_client.send_command!EZSP_StartScan(&scan_started, type, mask, duration, &_scan))
+        {
+            reset_scan();
+            return false;
+        }
+        return true;
+    }
+
+    void stop_scan()
+    {
+        _scan = ScanState.draining;
+        // set before the send, which can fail the request on the spot; refused, the scan runs out on its own
+        _stop_pending = true;
+        if (!_ezsp_client.send_command!EZSP_StopScan(&scan_stopped, &_scan))
+        {
+            _stop_pending = false;
+            drain_scan();
+        }
+    }
+
+    void reset_scan()
+    {
+        if (_ezsp_client)
+            set_scan_callbacks(false);
+        _scan = ScanState.idle;
+        _start_pending = false;
+        _stop_pending = false;
+        _ncp_scanning = false;
+    }
+
+    void end_scan(bool ok)
+    {
+        ScanState ended = _scan;
+        ScanHandler handler = _scan_handler;
+        _scan = ScanState.draining;
+        drain_scan();
+        // copied out: the handler may start the next scan, which fills the same buffer
+        ChannelEnergy[_energy_readings.length] readings = _energy_readings;
+        scan_ended(ended, handler, ok ? readings[0 .. _energy_count] : null, ok);
+    }
+
+    void drain_scan()
+    {
+        if (_scan == ScanState.draining && !_start_pending && !_stop_pending && !_ncp_scanning)
+            reset_scan();
+    }
+
+    void abandon_scan()
+    {
+        ScanHandler handler;
+        ScanState retired = retire_scan(handler);
+        scan_ended(retired, handler, null, false);
+    }
+
+    // cancelling fails each request back into us, which finds nothing left to act on
+    ScanState retire_scan(out ScanHandler handler)
+    {
+        ScanState retired = _scan;
+        if (retired == ScanState.idle)
+            return retired;
+        handler = _scan_handler;
+        bool start_pending = _start_pending, stop_pending = _stop_pending;
+        reset_scan();
+        if (EZSPClient c = _ezsp_client.get)
+        {
+            if (start_pending)
+                c.cancel_request(&_scan);
+            if (stop_pending)
+                c.cancel_request(&_scan);
+        }
+        return retired;
+    }
+
+    static void scan_ended(ScanState ended, ScanHandler handler, scope const(ChannelEnergy)[] readings, bool ok)
+    {
+        if (ended == ScanState.energy)
+            handler.energy(readings, ok);
+        else if (ended == ScanState.network)
+            handler.network(null, ok);
+    }
+
+    void set_scan_callbacks(bool enable)
+    {
+        _ezsp_client.set_callback_handler!EZSP_EnergyScanResultHandler(enable ? &energy_scan_result : null);
+        _ezsp_client.set_callback_handler!EZSP_NetworkFoundHandler(enable ? &network_found : null);
+        _ezsp_client.set_callback_handler!EZSP_ScanCompleteHandler(enable ? &scan_complete : null);
+    }
+
+    void scan_started(void*, sl_status status)
+    {
+        if (_scan == ScanState.idle)
+            return;
+        _start_pending = false;
+        if (status == sl_status.OK)
+            return drain_scan();
+        _ncp_scanning = false;
+        if (_scan == ScanState.energy || _scan == ScanState.network)
+            end_scan(false);
+        else
+            drain_scan();
+    }
+
+    // a stop the NCP refused leaves its scan running, to end at scan_complete
+    void scan_stopped(void*, EmberStatus status)
+    {
+        if (_scan == ScanState.idle)
+            return;
+        _stop_pending = false;
+        if (status == EmberStatus.SUCCESS)
+            _ncp_scanning = false;
+        drain_scan();
+    }
+
+    void energy_scan_result(ubyte channel, int8s rssi)
+    {
+        if (_scan == ScanState.energy && _energy_count < _energy_readings.length)
+            _energy_readings[_energy_count++] = ChannelEnergy(channel, rssi);
+    }
+
+    void network_found(EmberZigbeeNetwork network, ubyte lqi, int8s rssi)
+    {
+        if (_scan != ScanState.network)
+            return;
+        FoundNetwork found;
+        found.kind = NetworkKind.wpan;
+        found.wpan.extended_pan_id = network.extendedPanId;
+        found.wpan.pan_id = network.panId;
+        found.wpan.channel = network.channel;
+        found.wpan.lqi = lqi;
+        found.wpan.rssi = rssi;
+        found.wpan.allow_join = network.allowingJoin;
+        _scan_handler.network(&found, true);
+    }
+
+    void scan_complete(ubyte channel, EmberStatus status)
+    {
+        _ncp_scanning = false;
+        if (_scan == ScanState.energy || _scan == ScanState.network)
+            end_scan(status == EmberStatus.SUCCESS);
+        else
+            drain_scan();
     }
 
     void set_ezsp_callbacks(bool enable) nothrow
@@ -843,4 +1070,244 @@ private:
         }
     }
 
+}
+
+
+unittest
+{
+    import manager.expression : NamedArgument;
+
+    alias ScanState = ZigbeeInterface.ScanState;
+
+    static struct Seen
+    {
+    nothrow @nogc:
+        uint readings, completed, failed, networks, ended;
+        bool ended_ok;
+        void energy(scope const(ChannelEnergy)[] heard, bool ok)
+        {
+            foreach (ref r; heard)
+            {
+                assert(r.channel == 15 && r.dbm == -70);
+                ++readings;
+            }
+            if (ok)
+                ++completed;
+            else
+            {
+                assert(!heard.length);
+                ++failed;
+            }
+        }
+        void network(const(FoundNetwork)* found, bool ok)
+        {
+            if (found)
+            {
+                assert(found.kind == NetworkKind.wpan);
+                assert(found.wpan.channel == 20 && found.wpan.pan_id == 0x1A2B && found.wpan.lqi == 200 && found.wpan.rssi == -60 && found.wpan.allow_join);
+                ++networks;
+            }
+            else
+            {
+                ++ended;
+                ended_ok = ok;
+            }
+        }
+    }
+
+    // never started: the client refuses every send, which is the rejection path
+    EZSPClient client = Collection!EZSPClient().create("scan-test-ezsp", ObjectFlags.dynamic);
+    assert(client);
+    ZigbeeInterface z = Collection!ZigbeeInterface().create("scan-test-zigbee", ObjectFlags.dynamic, NamedArgument("ezsp-client", client));
+    assert(z);
+    scope (exit)
+    {
+        z.destroy();
+        client.destroy();
+        Collection!BaseInterface().update_all();
+        Collection!EZSPClient().update_all();
+    }
+
+    Seen seen;
+    assert(!z.start_energy_scan(null, 100.msecs, &seen.energy) && !z.start_network_scan(null, &seen.network));
+    ushort[1] off_band = [27];
+    assert(!z.start_energy_scan(off_band[], 100.msecs, &seen.energy) && !z.start_network_scan(off_band[], &seen.network));
+    assert(z._scan == ScanState.idle && !z._start_pending && !z._ncp_scanning);
+
+    // as start_scan leaves it once the client has taken the request
+    void begin_energy()
+    {
+        z._scan = ScanState.energy;
+        z._scan_handler.energy = &seen.energy;
+        z._energy_count = 0;
+        z._start_pending = true;
+        z._ncp_scanning = true;
+    }
+    // the unstarted client refuses the stop, so stand in for one it queued
+    void cancel_energy(bool stop_queued)
+    {
+        z.cancel_energy_scan();
+        assert(z._scan == ScanState.draining && !z._stop_pending);
+        z._stop_pending = stop_queued;
+    }
+
+    begin_energy();
+    z.scan_started(null, sl_status.OK);
+    z.energy_scan_result(15, -70);
+    assert(z._scan == ScanState.energy);
+    z.scan_complete(0, EmberStatus.SUCCESS);
+    assert(seen.readings == 1 && seen.completed == 1 && seen.failed == 0 && z._scan == ScanState.idle);
+
+    // what the client makes of a start it could not deliver
+    begin_energy();
+    z.scan_started(null, sl_status.FAIL);
+    assert(seen.failed == 1 && z._scan == ScanState.idle);
+
+    begin_energy();
+    z.scan_started(null, sl_status.OK);
+    z.scan_complete(15, EmberStatus.ERR_FATAL);
+    assert(seen.failed == 2 && z._scan == ScanState.idle);
+
+    // a cancelled scan reports nothing more, and the stop's answer frees the next
+    begin_energy();
+    z.scan_started(null, sl_status.OK);
+    cancel_energy(true);
+    z.energy_scan_result(15, -70);
+    z.scan_stopped(null, EmberStatus.SUCCESS);
+    assert(z._scan == ScanState.idle && seen.readings == 1 && seen.completed == 1 && seen.failed == 2);
+
+    // the scan running out first still waits on the stop's answer, which the client would deliver here
+    begin_energy();
+    z.scan_started(null, sl_status.OK);
+    cancel_energy(true);
+    z.scan_complete(0, EmberStatus.SUCCESS);
+    assert(z._scan == ScanState.draining && z._stop_pending);
+    z.scan_stopped(null, EmberStatus.INVALID_CALL);
+    assert(z._scan == ScanState.idle && seen.completed == 1);
+
+    // a refused stop leaves the NCP scanning until it says otherwise
+    begin_energy();
+    z.scan_started(null, sl_status.OK);
+    cancel_energy(true);
+    z.scan_stopped(null, EmberStatus.INVALID_CALL);
+    assert(z._scan == ScanState.draining && z._ncp_scanning);
+    z.scan_complete(0, EmberStatus.SUCCESS);
+    assert(z._scan == ScanState.idle);
+
+    // a stop refused after the scan is already over has nothing left to wait for
+    begin_energy();
+    z.scan_started(null, sl_status.OK);
+    z._ncp_scanning = false;
+    z.cancel_energy_scan();
+    assert(z._scan == ScanState.idle);
+
+    // as does one the client would not queue
+    begin_energy();
+    z.scan_started(null, sl_status.OK);
+    cancel_energy(false);
+    assert(z._scan == ScanState.draining);
+    z.scan_complete(0, EmberStatus.SUCCESS);
+    assert(z._scan == ScanState.idle);
+
+    // cancelled before its start was answered
+    begin_energy();
+    cancel_energy(true);
+    z.scan_started(null, sl_status.FAIL);
+    assert(z._scan == ScanState.draining && z._stop_pending && seen.failed == 2);
+    z.scan_stopped(null, EmberStatus.INVALID_CALL);
+    assert(z._scan == ScanState.idle);
+
+    // answers to a scan that is over reach nobody
+    z.scan_started(null, sl_status.FAIL);
+    z.scan_stopped(null, EmberStatus.SUCCESS);
+    z.scan_complete(0, EmberStatus.SUCCESS);
+    assert(z._scan == ScanState.idle && seen.completed == 1 && seen.failed == 2);
+
+    begin_energy();
+    z._scan = ScanState.network;
+    z._scan_handler.network = &seen.network;
+    z.cancel_energy_scan();
+    assert(z._scan == ScanState.network);
+    z.scan_started(null, sl_status.OK);
+    EmberZigbeeNetwork network;
+    network.channel = 20;
+    network.panId = 0x1A2B;
+    network.allowingJoin = true;
+    z.network_found(network, 200, -60);
+    z.scan_complete(0, EmberStatus.SUCCESS);
+    assert(seen.networks == 1 && seen.ended == 1 && seen.ended_ok && z._scan == ScanState.idle);
+
+    // a handler that starts the next scan still reads the scan it was told about
+    static struct Rescanner
+    {
+    nothrow @nogc:
+        ZigbeeInterface z;
+        uint told;
+        void energy(scope const(ChannelEnergy)[] heard, bool ok)
+        {
+            assert(ok && heard.length == 1);
+            z._energy_count = 1;
+            z._energy_readings[0] = ChannelEnergy(26, 0);
+            assert(heard[0].channel == 15 && heard[0].dbm == -70);
+            ++told;
+        }
+    }
+    Rescanner rescanner = Rescanner(z);
+    begin_energy();
+    z._scan_handler.energy = &rescanner.energy;
+    z.scan_started(null, sl_status.OK);
+    z.energy_scan_result(15, -70);
+    z.scan_complete(0, EmberStatus.SUCCESS);
+    assert(rescanner.told == 1 && z._scan == ScanState.idle);
+
+    // going down fails a live scan, and is already idle when its owner hears
+    static struct Restarter
+    {
+    nothrow @nogc:
+        ZigbeeInterface z;
+        uint failed;
+        bool idle_when_told;
+        void energy(scope const(ChannelEnergy)[] heard, bool ok)
+        {
+            assert(!ok && !heard.length);
+            ++failed;
+            idle_when_told = z._scan == ZigbeeInterface.ScanState.idle && !z._start_pending && !z._stop_pending;
+        }
+    }
+    Restarter restarter = Restarter(z);
+    begin_energy();
+    z._scan_handler.energy = &restarter.energy;
+    z.abandon_scan();
+    assert(restarter.failed == 1 && restarter.idle_when_told && z._scan == ScanState.idle);
+
+    // changing client retires the scan against the old one before its owner can act on the new
+    static struct Swapped
+    {
+    nothrow @nogc:
+        ZigbeeInterface z;
+        EZSPClient expected;
+        uint failed;
+        void energy(scope const(ChannelEnergy)[] heard, bool ok)
+        {
+            assert(!ok && !heard.length && z.ezsp_client is expected && z._scan == ZigbeeInterface.ScanState.idle);
+            ++failed;
+        }
+    }
+    EZSPClient other = Collection!EZSPClient().create("scan-test-ezsp-2", ObjectFlags.dynamic);
+    assert(other);
+    Swapped swapped = Swapped(z, other);
+    begin_energy();
+    z._scan_handler.energy = &swapped.energy;
+    assert(z.ezsp_client(other));
+    assert(swapped.failed == 1);
+    assert(z.ezsp_client(client));
+    other.destroy();
+
+    // and takes a drained-but-unanswered stop with it
+    begin_energy();
+    z.scan_started(null, sl_status.OK);
+    cancel_energy(true);
+    z.scan_complete(0, EmberStatus.SUCCESS);
+    z.abandon_scan();
+    assert(z._scan == ScanState.idle && !z._stop_pending && seen.failed == 2);
 }

@@ -124,6 +124,18 @@ nothrow @nogc:
 
     // API
 
+    static if (ap_rssi_energy_scan)
+    {
+        override bool start_energy_scan(scope const(ushort)[] channels, Duration dwell, EnergyScanHandler handler)
+            => start_ap_rssi_scan(channels, dwell, handler);
+
+        override void cancel_energy_scan()
+            => cancel_radio_scan(RadioScan.energy);
+
+        override EnergyMeasure energy_measure() const pure
+            => EnergyMeasure.strongest_ap;
+    }
+
 protected:
 
     override bool validate() const

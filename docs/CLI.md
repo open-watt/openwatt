@@ -621,6 +621,17 @@ managed-item properties above:
 port can be found: for `duration`, or until it is run again with `duration=0`. It needs a running
 interface with an `led`.
 
+`/interface/scan iface=<interface> [channels=<list>]` finds the networks in range of a radio
+interface (WiFi or Zigbee), on every channel or on those listed, and prints each as it is heard. A
+WiFi radio takes at most one listed channel.
+
+`/interface/energy-scan iface=<interface> [channels=<list>] [dwell=<duration>]` measures the energy
+on each channel of a radio interface, or on those listed, and prints the readings as the scan ends.
+A Zigbee radio reports the peak heard while listening for `dwell` (100ms by default) on each
+channel. A Linux WiFi radio reports the noise floor its driver surveyed, for the channels the driver
+surveys, and ignores `dwell`. Any other WiFi radio cannot measure a channel, and reports the
+strongest access point heard on each channel that has one.
+
 ### Ethernet station properties
 
 Ethernet-class interfaces (`ethernet`, `wlan`, `ap`, `bridge`, and `vlan`)
