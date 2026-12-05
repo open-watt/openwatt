@@ -7,6 +7,7 @@ module manager.sample.codec;
 // urt.typereg directly - so this table holds only encodings whose wire form is not a
 // type's canonical image.
 
+import urt.meta : AliasSeq;
 import urt.time : DateTime, get_date_time, get_sys_time, Month, SysTime;
 import urt.typereg;
 
@@ -49,10 +50,9 @@ ushort encoding_index_of(ref const Encoding e)
 
 void register_builtin_encodings()
 {
-    const(TypeDetails)* dt = find_type_by_name("dt");
-    assert(dt, "SysTime not registered");
-    Encoding e = Encoding("yymmddhhmmss", 6, DataFormat(ValueType.user, SeriesKind.held, dt), &yymmddhhmmss_decode, &yymmddhhmmss_encode);
-    register_encoding(e);
+    static foreach (i, init_encoding; builtin_encodings)
+        init_encoding(g_encodings[i]);
+    g_num_encodings = g_encodings.length;
 }
 
 void clear_encoding_registry()
@@ -60,15 +60,6 @@ void clear_encoding_registry()
     g_encodings[0 .. g_num_encodings] = Encoding.init;
     g_num_encodings = 0;
 }
-
-void register_encoding(Encoding e)
-{
-    assert(g_num_encodings < g_encodings.length, "too many encodings");
-    debug foreach (ref x; g_encodings[0 .. g_num_encodings])
-        assert(x.name != e.name, "encoding already registered");
-    g_encodings[g_num_encodings++] = e;
-}
-
 
 unittest
 {
@@ -96,8 +87,16 @@ unittest
 
 private:
 
-__gshared Encoding[16] g_encodings = void;
+alias builtin_encodings = AliasSeq!(init_yymmddhhmmss);
+__gshared Encoding[builtin_encodings.length] g_encodings = void;
 __gshared ushort g_num_encodings;
+
+void init_yymmddhhmmss(ref Encoding encoding)
+{
+    const(TypeDetails)* dt = find_type_by_name("dt");
+    assert(dt, "SysTime not registered");
+    encoding = Encoding("yymmddhhmmss", 6, DataFormat(ValueType.user, SeriesKind.held, dt), &yymmddhhmmss_decode, &yymmddhhmmss_encode);
+}
 
 // six binary bytes yy MM dd hh mm ss in reading order
 bool yymmddhhmmss_decode(const(void)[] image, void[] record)
