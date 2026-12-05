@@ -16,12 +16,14 @@ import manager;
 import manager.base;
 import manager.collection;
 import manager.console;
+import manager.features;
 import manager.plugin;
 import manager.secret;
 
 import router.iface;
 import router.iface.ethernet;
 
+import urt.driver.wifi : num_wifi;
 public import urt.driver.wifi : WifiBand, WifiBandwidth, WifiPhyMode, WifiScanConfig, WifiScanResult;
 
 nothrow @nogc:
@@ -30,6 +32,19 @@ nothrow @nogc:
 // Invoked once when an async scan completes; `ok` is false on failure/abort.
 // The results slice is valid only for the duration of the call.
 alias ScanHandler = void delegate(scope const(WifiScanResult)[] results, bool ok) nothrow @nogc;
+
+// a headless build has nobody to ask for a scan, so its radios are plain interfaces
+enum wifi_radio_scan = has!"shell";
+static if (wifi_radio_scan)
+    alias WiFiRadioBase = RadioInterface;
+else
+    alias WiFiRadioBase = BaseInterface;
+
+// the radios that cannot measure a channel report the strongest AP heard on it
+version (Windows)
+    enum ap_rssi_energy_scan = wifi_radio_scan;
+else
+    enum ap_rssi_energy_scan = wifi_radio_scan && num_wifi > 0;
 
 
 enum WifiAuth : byte
@@ -186,7 +201,7 @@ private:
 }
 
 
-abstract class WiFiInterface : BaseInterface
+abstract class WiFiInterface : WiFiRadioBase
 {
     alias Properties = AliasSeq!(Prop!("mode", mode, "radio"),
                                  Prop!("band", band, "radio"),
@@ -321,7 +336,108 @@ nothrow @nogc:
 
     bool scanning() const { return false; }
 
+    static if (wifi_radio_scan)
+    {
+        override bool start_network_scan(scope const(ushort)[] channels, NetworkScanHandler handler)
+        {
+            WifiScanConfig cfg;
+            RadioScanHandler h;
+            h.network = handler;
+            return start_radio_scan(RadioScan.network, channels, cfg, &network_scan_done, h);
+        }
+
+        override void cancel_network_scan()
+        {
+            cancel_radio_scan(RadioScan.network);
+        }
+    }
+
 protected:
+
+    static if (wifi_radio_scan)
+    {
+        enum RadioScan : ubyte
+        {
+            none,
+            network,
+            energy,
+        }
+
+        union RadioScanHandler
+        {
+            NetworkScanHandler network;
+            EnergyScanHandler energy;
+        }
+
+        // one channel or all of them is what a WifiScanConfig can ask for; done must end_radio_scan
+        // before it tells the handler, which may start the next
+        final bool start_radio_scan(RadioScan kind, scope const(ushort)[] channels, ref WifiScanConfig cfg, ScanHandler done, RadioScanHandler handler)
+        {
+            if (!running || _radio_scan != RadioScan.none || channels.length > 1)
+                return false;
+            if (channels.length && (channels[0] == 0 || channels[0] > ubyte.max))
+                return false;
+            cfg.band = _band;
+            cfg.channel = channels.length ? channels[0] & ubyte.max : 0;
+            _radio_scan = kind;
+            _scan_channel = cfg.channel;
+            _radio_scan_handler = handler;
+            if (!start_scan(cfg, done))
+            {
+                _radio_scan = RadioScan.none;
+                return false;
+            }
+            return true;
+        }
+
+        final void cancel_radio_scan(RadioScan kind)
+        {
+            if (_radio_scan != kind)
+                return;
+            _radio_scan = RadioScan.none;
+            if (scanning)
+                cancel_scan();
+        }
+
+        final RadioScanHandler end_radio_scan()
+        {
+            _radio_scan = RadioScan.none;
+            return _radio_scan_handler;
+        }
+
+        // zero while every channel is being scanned
+        final ubyte scan_channel() const pure
+            => _scan_channel;
+
+        static if (ap_rssi_energy_scan)
+        {
+            final bool start_ap_rssi_scan(scope const(ushort)[] channels, Duration dwell, EnergyScanHandler handler)
+            {
+                WifiScanConfig cfg;
+                long ms = dwell.as!"msecs";
+                if (ms > 0 && ms <= ushort.max)
+                    cfg.dwell_ms = ms & ushort.max;
+                RadioScanHandler h;
+                h.energy = handler;
+                return start_radio_scan(RadioScan.energy, channels, cfg, &ap_rssi_scan_done, h);
+            }
+        }
+
+        override void offline()
+        {
+            super.offline();
+            RadioScan live = _radio_scan;
+            if (live == RadioScan.none)
+                return;
+            RadioScanHandler handler = end_radio_scan();
+            if (scanning)
+                cancel_scan();
+            if (live == RadioScan.network)
+                handler.network(null, false);
+            else
+                handler.energy(null, false);
+        }
+    }
 
     override bool validate() const
         => band_channel_conflict() is null && super.validate();
@@ -407,9 +523,65 @@ private:
     ubyte _active_channel;
     byte _tx_power;
     bool _monitor;
+    static if (wifi_radio_scan)
+    {
+        RadioScan _radio_scan;
+        ubyte _scan_channel;
+        RadioScanHandler _radio_scan_handler;
+    }
     String _country;
     WLANBaseInterface _bound_sta;
     Array!APInterface _bound_aps;
+
+    static if (wifi_radio_scan)
+    {
+        void network_scan_done(scope const(WifiScanResult)[] results, bool ok)
+        {
+            NetworkScanHandler handler = _radio_scan_handler.network;
+            FoundNetwork found;
+            found.kind = NetworkKind.wifi;
+            foreach (ref r; results)
+            {
+                // told of a network, the handler may cancel
+                if (_radio_scan != RadioScan.network)
+                    return;
+                found.wifi = r;
+                handler(&found, true);
+            }
+            if (_radio_scan != RadioScan.network)
+                return;
+            end_radio_scan();
+            handler(null, ok);
+        }
+    }
+
+    static if (ap_rssi_energy_scan)
+    {
+        void ap_rssi_scan_done(scope const(WifiScanResult)[] results, bool ok)
+        {
+            ChannelEnergy[32] readings = void;
+            size_t n = 0;
+            foreach (ref r; results)
+            {
+                size_t i = n;
+                while (i > 0 && readings[i - 1].channel > r.channel)
+                    --i;
+                if (i > 0 && readings[i - 1].channel == r.channel)
+                {
+                    if (r.rssi > readings[i - 1].dbm)
+                        readings[i - 1].dbm = r.rssi;
+                    continue;
+                }
+                if (n == readings.length)
+                    continue;
+                foreach_reverse (j; i .. n)
+                    readings[j + 1] = readings[j];
+                readings[i] = ChannelEnergy(r.channel, r.rssi);
+                ++n;
+            }
+            end_radio_scan().energy(readings[0 .. n], ok);
+        }
+    }
 }
 
 

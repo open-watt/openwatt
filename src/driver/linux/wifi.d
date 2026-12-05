@@ -643,22 +643,40 @@ public:
         size_t nest = b.nest_start(NL80211_ATTR_SCAN_SSIDS);
         b.put_bytes(1, cast(const(ubyte)[])cfg.ssid);
         b.nest_end(nest);
-        if (restrict_band)
+        bool one_channel = cfg.channel != 0 && _phy_caps.nfreqs != 0;
+        if (restrict_band || one_channel)
         {
             size_t fnest = b.nest_start(NL80211_ATTR_SCAN_FREQUENCIES);
             ushort i = 0;
             foreach (f; _phy_caps.freqs[0 .. _phy_caps.nfreqs])
             {
-                if (band_for_freq(f) == cfg.band)
+                if ((!restrict_band || band_for_freq(f) == cfg.band) && (!one_channel || freq_to_channel(f) == cfg.channel))
                     b.put_u32(++i, f);
             }
             b.nest_end(fnest);
+            if (one_channel && i == 0)
+                return false;
         }
         if (!nl_ack(_scan_cmd_fd, b, "TRIGGER_SCAN"))
             return false;
         _scan_handler = done;
         _scanning = true;
         return true;
+    }
+
+    static if (wifi_radio_scan)
+    {
+        // the scan is what makes the driver survey its channels; how long it dwells on each is the driver's own business
+        override bool start_energy_scan(scope const(ushort)[] channels, Duration, EnergyScanHandler handler)
+        {
+            WifiScanConfig cfg;
+            RadioScanHandler h;
+            h.energy = handler;
+            return start_radio_scan(RadioScan.energy, channels, cfg, &survey_done, h);
+        }
+
+        override void cancel_energy_scan()
+            => cancel_radio_scan(RadioScan.energy);
     }
 
 private:
@@ -1022,18 +1040,27 @@ private:
     // trigger). Used by the scan-completion path and by the CLI scan command.
     size_t dump_scan_results(WifiScanResult[] buf)
     {
+        size_t count = 0;
+        nl_dump(NL80211_CMD_GET_SCAN, (const(ubyte)[] attrs) {
+            if (count < buf.length && parse_bss(attrs, buf[count]))
+                ++count;
+        });
+        return count;
+    }
+
+    void nl_dump(ubyte cmd, scope void delegate(const(ubyte)[] attrs) nothrow @nogc entry)
+    {
         if (_scan_cmd_fd < 0 || _nl_family == 0)
-            return 0;
+            return;
         NlBuilder b;
-        b.start(_nl_family, NLM_F_REQUEST | NLM_F_DUMP, ++_scan_seq, NL80211_CMD_GET_SCAN);
+        b.start(_nl_family, NLM_F_REQUEST | NLM_F_DUMP, ++_scan_seq, cmd);
         b.put_u32(NL80211_ATTR_IFINDEX, _ifindex);
         const(void)[] msg = b.finish();
         sockaddr_nl k;
         k.nl_family = AF_NETLINK;
         if (sendto(_scan_cmd_fd, msg.ptr, msg.length, 0, &k, sockaddr_nl.sizeof) != cast(ptrdiff_t)msg.length)
-            return 0;
+            return;
 
-        size_t count = 0;
         bool done = false;
         while (!done)
         {
@@ -1053,18 +1080,39 @@ private:
                     done = true;
                     break;
                 }
-                if (mh.nlmsg_type == _nl_family && len >= nlmsghdr.sizeof + genlmsghdr.sizeof && count < buf.length)
-                {
-                    if (parse_bss(data[nlmsghdr.sizeof + genlmsghdr.sizeof .. len], buf[count]))
-                        ++count;
-                }
+                if (mh.nlmsg_type == _nl_family && len >= nlmsghdr.sizeof + genlmsghdr.sizeof)
+                    entry(data[nlmsghdr.sizeof + genlmsghdr.sizeof .. len]);
                 uint aligned = (len + 3) & ~3u;
                 if (aligned >= data.length)
                     break;
                 data = data[aligned .. $];
             }
         }
-        return count;
+    }
+
+    static if (wifi_radio_scan)
+    {
+        void survey_done(scope const(WifiScanResult)[], bool ok)
+        {
+            ChannelEnergy[64] readings = void;
+            size_t count = 0;
+            if (ok)
+            {
+                nl_dump(NL80211_CMD_GET_SURVEY, (const(ubyte)[] attrs) {
+                    const(ubyte)[] info = find_attr(attrs, NL80211_ATTR_SURVEY_INFO);
+                    const(ubyte)[] fr = find_attr(info, NL80211_SURVEY_INFO_FREQUENCY);
+                    const(ubyte)[] noise = find_attr(info, NL80211_SURVEY_INFO_NOISE);
+                    if (fr.length < 4 || noise.length < 1 || count == readings.length)
+                        return;
+                    uint freq = *cast(const(uint)*)fr.ptr;
+                    ubyte ch = freq_to_channel(freq);
+                    if (ch == 0 || (band != WifiBand.any && band_for_freq(freq) != band) || (scan_channel != 0 && ch != scan_channel))
+                        return;
+                    readings[count++] = ChannelEnergy(ch, cast(byte)noise[0]);
+                });
+            }
+            end_radio_scan().energy(readings[0 .. count], ok);
+        }
     }
 
     // Kick a fresh broadcast scan without a completion handler; results land in

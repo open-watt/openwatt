@@ -2,6 +2,7 @@ module router.iface;
 
 import urt.array;
 import urt.conv;
+import urt.driver.wifi : WifiScanResult;
 import urt.inet : AddressFamily, InetAddress, InetScopeProvider, register_inet_scope_provider;
 import urt.lifetime;
 import urt.map;
@@ -102,8 +103,37 @@ struct ChannelEnergy
 // called once as the scan ends; a failed scan has no readings
 alias EnergyScanHandler = void delegate(scope const(ChannelEnergy)[] readings, bool ok) nothrow @nogc;
 
-// the builds with a radio that can scan; the rest do without the command
-enum has_energy_scan = has!"zigbee";
+enum NetworkKind : ubyte
+{
+    wifi,
+    wpan,
+}
+
+struct WpanNetwork
+{
+    ubyte[8] extended_pan_id;
+    ushort pan_id;
+    ubyte channel;
+    ubyte lqi;
+    byte rssi;
+    bool allow_join;
+}
+
+struct FoundNetwork
+{
+    NetworkKind kind;
+    union
+    {
+        WifiScanResult wifi;
+        WpanNetwork wpan;
+    }
+}
+
+// called for each network as it is heard; a null network ends the scan, ok telling whether it ran to completion
+alias NetworkScanHandler = void delegate(const(FoundNetwork)* network, bool ok) nothrow @nogc;
+
+// the builds with a radio to scan and somebody to ask for it; the rest do without the commands
+enum has_radio_scan = has!"zigbee" || (has!"wifi" && has!"shell");
 
 // Embedded in its producer, which must not move while it waits.
 struct TxWaiter
@@ -1196,6 +1226,11 @@ nothrow @nogc:
     // ends a scan without calling its handler
     abstract void cancel_energy_scan();
 
+    // as start_energy_scan
+    abstract bool start_network_scan(scope const(ushort)[] channels, NetworkScanHandler handler);
+
+    abstract void cancel_network_scan();
+
 protected:
     this(const CollectionTypeInfo* type_info, CID id, ObjectFlags flags = ObjectFlags.none)
     {
@@ -1304,8 +1339,11 @@ nothrow @nogc:
         g_app.console.register_command!(ping, "ping")("/", &this);
         g_app.console.register_command!(mac_discover, "discover")("/interface/ethernet", &this);
         g_app.console.register_command!locate("/interface", &this);
-        static if (has_energy_scan)
+        static if (has_radio_scan)
+        {
             g_app.console.register_command!(energy_scan, "energy-scan")("/interface", &this);
+            g_app.console.register_command!(network_scan, "scan")("/interface", &this);
+        }
     }
 
     void deinit()
@@ -1335,26 +1373,32 @@ nothrow @nogc:
         iface.locate(duration ? duration.value : Duration.max);
     }
 
-    static if (has_energy_scan)
+    static if (has_radio_scan)
     {
-        EnergyScanState energy_scan(Session session, RadioInterface iface, Nullable!(ushort[]) channels, Nullable!Duration dwell)
+        RadioScanState energy_scan(Session session, RadioInterface iface, Nullable!(ushort[]) channels, Nullable!Duration dwell)
         {
-            return alloc!EnergyScanState(session, iface, channels ? channels.value : null, dwell ? dwell.value : 100.msecs);
+            return alloc!RadioScanState(session, iface, true, channels ? channels.value : null, dwell ? dwell.value : 100.msecs);
         }
 
-        static final class EnergyScanState : CommandState
+        RadioScanState network_scan(Session session, RadioInterface iface, Nullable!(ushort[]) channels)
+        {
+            return alloc!RadioScanState(session, iface, false, channels ? channels.value : null, Duration.zero);
+        }
+
+        static final class RadioScanState : CommandState
         {
         nothrow @nogc:
 
             CommandCompletionState state = CommandCompletionState.in_progress;
 
-            this(Session session, RadioInterface iface, scope const(ushort)[] channels, Duration dwell)
+            this(Session session, RadioInterface iface, bool energy, scope const(ushort)[] channels, Duration dwell)
             {
                 super(session, null);
                 _iface = iface;
-                if (!iface.start_energy_scan(channels, dwell, &on_done))
+                _energy = energy;
+                if (!(energy ? iface.start_energy_scan(channels, dwell, &on_energy) : iface.start_network_scan(channels, &on_network)))
                 {
-                    session.write_line(iface.name, " cannot run an energy scan");
+                    session.write_line(iface.name, energy ? " cannot run an energy scan" : " cannot scan for networks");
                     state = CommandCompletionState.error;
                 }
             }
@@ -1372,10 +1416,7 @@ nothrow @nogc:
                     state = CommandCompletionState.cancelled;
                 }
                 else if (state == CommandCompletionState.in_progress && !_iface)
-                {
-                    session.write_line("energy scan failed");
-                    state = CommandCompletionState.error;
-                }
+                    finish(false);
                 return state;
             }
 
@@ -1387,22 +1428,43 @@ nothrow @nogc:
 
         private:
             ObjectRef!RadioInterface _iface;
+            bool _energy;
 
             void end_scan()
             {
                 if (state != CommandCompletionState.in_progress && state != CommandCompletionState.cancel_requested)
                     return;
-                if (RadioInterface i = _iface.get)
+                RadioInterface i = _iface.get;
+                if (!i)
+                    return;
+                if (_energy)
                     i.cancel_energy_scan();
+                else
+                    i.cancel_network_scan();
             }
 
-            void on_done(scope const(ChannelEnergy)[] readings, bool ok)
+            void finish(bool ok)
+            {
+                if (!ok)
+                    session.write_line("scan failed");
+                state = ok ? CommandCompletionState.finished : CommandCompletionState.error;
+            }
+
+            void on_energy(scope const(ChannelEnergy)[] readings, bool ok)
             {
                 foreach (ref r; readings)
                     session.writef("channel {0}: {1}dBm\n", r.channel, r.dbm);
-                if (!ok)
-                    session.write_line("energy scan failed");
-                state = ok ? CommandCompletionState.finished : CommandCompletionState.error;
+                finish(ok);
+            }
+
+            void on_network(const(FoundNetwork)* network, bool ok)
+            {
+                if (!network)
+                    finish(ok);
+                else if (network.kind == NetworkKind.wifi)
+                    session.writef("Network found: ssid='{0}' bssid={1} channel={2} rssi={3}dBm\n", network.wifi.ssid, MACAddress(network.wifi.bssid), network.wifi.channel, network.wifi.rssi);
+                else static if (has!"zigbee")
+                    session.writef("Network found: channel={0} PAN-ID={1,04x} ({2, 0}) {'ALLOW-JOIN', ?3} - lqi: {4}({5}dBm)\n", network.wpan.channel, network.wpan.pan_id, cast(void[])network.wpan.extended_pan_id[], network.wpan.allow_join, network.wpan.lqi, network.wpan.rssi);
             }
         }
     }

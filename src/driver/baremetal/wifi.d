@@ -115,6 +115,15 @@ nothrow @nogc:
         return true;
     }
 
+    static if (ap_rssi_energy_scan)
+    {
+        override bool start_energy_scan(scope const(ushort)[] channels, Duration dwell, EnergyScanHandler handler)
+            => start_ap_rssi_scan(channels, dwell, handler);
+
+        override void cancel_energy_scan()
+            => cancel_radio_scan(RadioScan.energy);
+    }
+
     final const(char)[] would_accept(const(WLANBaseInterface) candidate) const pure
     {
         bool candidate_is_ap = dyn_cast!APInterface(candidate) !is null;

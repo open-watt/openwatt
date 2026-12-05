@@ -367,7 +367,6 @@ nothrow @nogc:
         g_app.console.register_collection!ZigbeeEndpoint();
         g_app.console.register_collection!ZigbeeController();
 
-        g_app.console.register_command!scan("/protocol/zigbee", &this);
         g_app.console.register_command!(nodes_print, "nodes")("/protocol/zigbee", &this);
         g_app.console.register_command!(zcl_read, "read")("/protocol/zigbee", &this);
         g_app.console.register_command!(zcl_write, "write")("/protocol/zigbee", &this);
@@ -635,11 +634,6 @@ nothrow @nogc:
 
     // some useful tools zigbee...
     import protocol.ezsp.commands;
-
-    NetworkScanState scan(Session session, ZigbeeInterface iface)
-    {
-        return alloc!NetworkScanState(session, iface);
-    }
 
     CommandState nodes_print(Session session)
     {
@@ -943,77 +937,6 @@ nothrow @nogc:
 private:
 
 __gshared ushort tuya_seq = 0x8000; // shared between tuya_read and tuya_write, offset from controller's counter
-
-final class NetworkScanState : CommandState
-{
-nothrow @nogc:
-
-    CommandCompletionState state = CommandCompletionState.in_progress;
-
-    this(Session session, ZigbeeInterface iface)
-    {
-        super(session, null);
-        _iface = iface;
-        if (!iface.start_network_scan(0, &on_network))
-        {
-            session.write_line(iface.name, " cannot scan for networks");
-            state = CommandCompletionState.error;
-        }
-    }
-
-    ~this()
-    {
-        end_scan();
-    }
-
-    override CommandCompletionState update()
-    {
-        if (state == CommandCompletionState.cancel_requested)
-        {
-            end_scan();
-            state = CommandCompletionState.cancelled;
-        }
-        else if (state == CommandCompletionState.in_progress && !_iface)
-        {
-            session.write_line("Zigbee scan failed");
-            state = CommandCompletionState.error;
-        }
-        return state;
-    }
-
-    override void request_cancel()
-    {
-        if (state == CommandCompletionState.in_progress)
-            state = CommandCompletionState.cancel_requested;
-    }
-
-private:
-    ObjectRef!ZigbeeInterface _iface;
-
-    void end_scan()
-    {
-        if (state != CommandCompletionState.in_progress && state != CommandCompletionState.cancel_requested)
-            return;
-        if (ZigbeeInterface i = _iface.get)
-            i.cancel_network_scan();
-    }
-
-    void on_network(const(ZigbeeNetworkFound)* network, bool ok)
-    {
-        if (network)
-            session.writef("Network found: channel={0} PAN-ID={1,04x} ({2, 0}) {'ALLOW-JOIN', ?3} - lqi: {4}({5}dBm)\n", network.channel, network.pan_id, cast(void[])network.extended_pan_id[], network.allow_join, network.lqi, network.rssi);
-        else if (ok)
-        {
-            session.write_line("Zigbee scan complete");
-            state = CommandCompletionState.finished;
-        }
-        else
-        {
-            session.write_line("Zigbee scan failed");
-            state = CommandCompletionState.error;
-        }
-    }
-}
 
 final class ZCLReadState : CommandState
 {

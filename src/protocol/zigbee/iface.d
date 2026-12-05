@@ -56,19 +56,6 @@ enum uint queue_timeout = 10_000; // milliseconds - safety net only; message_sen
 // IEEE 802.15.4 O-QPSK in the 2.4GHz band; the only PHY zigbee runs on here
 enum ieee802154_phy_bitrate = 250_000;
 
-struct ZigbeeNetworkFound
-{
-    ubyte[8] extended_pan_id;
-    ushort pan_id;
-    ubyte channel;
-    ubyte lqi;
-    byte rssi;
-    bool allow_join;
-}
-
-// a null network ends the scan, ok telling whether it ran to completion
-alias NetworkScanHandler = void delegate(const(ZigbeeNetworkFound)* network, bool ok) nothrow @nogc;
-
 
 final class ZigbeeInterface : RadioInterface
 {
@@ -146,13 +133,6 @@ nothrow @nogc:
 
     override bool start_energy_scan(scope const(ushort)[] channels, Duration dwell, EnergyScanHandler handler)
     {
-        uint mask = 0;
-        foreach (c; channels)
-        {
-            if (c < 11 || c > 26)
-                return false;
-            mask |= 1u << c;
-        }
         // the NCP listens for 2^n + 1 scan periods of 960 symbols
         enum long scan_period_us = 15_360;
         ubyte exponent = 0;
@@ -160,7 +140,7 @@ nothrow @nogc:
             ++exponent;
         ScanHandler h;
         h.energy = handler;
-        return start_scan(ScanState.energy, mask, exponent, h);
+        return start_scan(ScanState.energy, channels, exponent, h);
     }
 
     override void cancel_energy_scan()
@@ -169,15 +149,15 @@ nothrow @nogc:
             stop_scan();
     }
 
-    // beacons for the networks in range; false where a scan is running or one cancelled has yet to stop
-    bool start_network_scan(uint channels, NetworkScanHandler handler)
+    // false where a scan is running or one cancelled has yet to stop
+    override bool start_network_scan(scope const(ushort)[] channels, NetworkScanHandler handler)
     {
         ScanHandler h;
         h.network = handler;
         return start_scan(ScanState.network, channels, 3, h);
     }
 
-    void cancel_network_scan()
+    override void cancel_network_scan()
     {
         if (_scan == ScanState.network)
             stop_scan();
@@ -683,9 +663,16 @@ private:
         }
     }
 
-    bool start_scan(ScanState kind, uint channels, ubyte duration, ScanHandler handler)
+    bool start_scan(ScanState kind, scope const(ushort)[] channels, ubyte duration, ScanHandler handler)
     {
         enum uint all_channels = 0x07FFF800;
+        uint mask = channels.length ? 0 : all_channels;
+        foreach (c; channels)
+        {
+            if (c < 11 || c > 26)
+                return false;
+            mask |= 1u << c;
+        }
         if (!running || _scan != ScanState.idle)
             return false;
         EzspNetworkScanType type = kind == ScanState.energy ? EzspNetworkScanType.ENERGY_SCAN : EzspNetworkScanType.ACTIVE_SCAN;
@@ -696,7 +683,7 @@ private:
         _start_pending = true;
         _ncp_scanning = true;
         set_scan_callbacks(true);
-        if (!_ezsp_client.send_command!EZSP_StartScan(&scan_started, type, channels ? channels : all_channels, duration, &_scan))
+        if (!_ezsp_client.send_command!EZSP_StartScan(&scan_started, type, mask, duration, &_scan))
         {
             reset_scan();
             return false;
@@ -819,13 +806,14 @@ private:
     {
         if (_scan != ScanState.network)
             return;
-        ZigbeeNetworkFound found;
-        found.extended_pan_id = network.extendedPanId;
-        found.pan_id = network.panId;
-        found.channel = network.channel;
-        found.lqi = lqi;
-        found.rssi = rssi;
-        found.allow_join = network.allowingJoin;
+        FoundNetwork found;
+        found.kind = NetworkKind.wpan;
+        found.wpan.extended_pan_id = network.extendedPanId;
+        found.wpan.pan_id = network.panId;
+        found.wpan.channel = network.channel;
+        found.wpan.lqi = lqi;
+        found.wpan.rssi = rssi;
+        found.wpan.allow_join = network.allowingJoin;
         _scan_handler.network(&found, true);
     }
 
@@ -1108,11 +1096,12 @@ unittest
                 ++failed;
             }
         }
-        void network(const(ZigbeeNetworkFound)* found, bool ok)
+        void network(const(FoundNetwork)* found, bool ok)
         {
             if (found)
             {
-                assert(found.channel == 20 && found.pan_id == 0x1A2B && found.lqi == 200 && found.rssi == -60 && found.allow_join);
+                assert(found.kind == NetworkKind.wpan);
+                assert(found.wpan.channel == 20 && found.wpan.pan_id == 0x1A2B && found.wpan.lqi == 200 && found.wpan.rssi == -60 && found.wpan.allow_join);
                 ++networks;
             }
             else
@@ -1137,9 +1126,9 @@ unittest
     }
 
     Seen seen;
-    assert(!z.start_energy_scan(null, 100.msecs, &seen.energy) && !z.start_network_scan(0, &seen.network));
+    assert(!z.start_energy_scan(null, 100.msecs, &seen.energy) && !z.start_network_scan(null, &seen.network));
     ushort[1] off_band = [27];
-    assert(!z.start_energy_scan(off_band[], 100.msecs, &seen.energy));
+    assert(!z.start_energy_scan(off_band[], 100.msecs, &seen.energy) && !z.start_network_scan(off_band[], &seen.network));
     assert(z._scan == ScanState.idle && !z._start_pending && !z._ncp_scanning);
 
     // as start_scan leaves it once the client has taken the request
