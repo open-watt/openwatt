@@ -1008,14 +1008,16 @@ Remaining, roughly in order:
   CH34x serial; ECM/NCM `EthernetInterface`; HCI `BLEInterface`); stable names from a rule object
   instead of `<port>.acm<n>`; configuration choice by the drivers rather than "first
   configuration"; unclaimed functions listed by `peers`.
-- **ACM stream.** Line coding (`baud-rate` and framing via SET_LINE_CODING) and the notification
-  endpoint (serial state) are not used. TX copies each write into a USB packet; stream pages could
-  carry the headroom to go out in place. An RX transfer that cannot be armed for want of a page is
-  not retried.
-- **Device-role functions.** Functions exported by a device port contribute descriptor fragments;
-  the port rebuilds its identity and reconnects when the set changes, and derives bcdDevice from
-  the set so Windows does not apply a cached layout. Endpoint and FIFO budget is claimed per
-  function.
+- **ACM stream.** Line coding (`baud-rate` and framing via SET_LINE_CODING) is not sent by a host
+  stream, and a device stream keeps what the host sets without exposing it; the notification
+  endpoint (serial state) is declared but never serviced. TX copies each write into a USB packet;
+  stream pages could carry the headroom to go out in place. An RX transfer that cannot be armed
+  for want of a page is not retried.
+- **Device-role functions.** Exported functions describe themselves into the port's one
+  configuration, which the port rebuilds and reconnects on every export or withdrawal. Remaining:
+  an endpoint and FIFO budget per backend (the builder hands out endpoint numbers with no limit),
+  a second function type to prove the composite layout, and high-speed descriptors (the bulk size
+  follows the port's maximum speed, with no device qualifier or other-speed configuration).
 - **Backends.** DWC2 (ESP32-S2, S3, P4, S31 if it carries it; STM32 OTG) with the halt-on-NAK
   channel rotation a scarce channel count needs; ESP32 USB-Serial-JTAG as a fixed-function device
   port sharing the S3's PHY with OTG, which retires `/stream/usb-serial` and the S2's ROM console;

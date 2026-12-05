@@ -31,6 +31,9 @@ struct UsbInFlight
     int handle;
 }
 
+ushort usb_bulk_max_packet(ref const UsbPortInfo port) pure
+    => port.max_speed >= UsbSpeed.high ? 512 : 64;
+
 enum size_t usb_transfer_room = UsbInFlight.sizeof + UsbInFlight.alignof - 1;
 static assert(usb_transfer_room <= packet_headroom);
 
@@ -77,9 +80,6 @@ Packet* usb_unpark(ref UsbTransfer xfer)
 
 UsbInFlight* usb_in_flight(ref UsbTransfer xfer)
     => cast(UsbInFlight*)&xfer;
-
-bool is_in(ref const UsbFrame f) pure
-    => ((f.endpoint ? f.endpoint : f.setup.request_type) & usb_dir_in) != 0;
 
 
 unittest

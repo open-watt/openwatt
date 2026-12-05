@@ -1369,7 +1369,7 @@ template total_prop_count(T)
     else
         enum num_props = 0;
     static if (is(T S == super) && S.length && !is(S[0] == Object))
-        enum total_prop_count = total_prop_count!S + num_props;
+        enum total_prop_count = total_prop_count!(S[0]) + num_props;
     else
         enum total_prop_count = num_props;
 }
