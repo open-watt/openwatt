@@ -351,8 +351,12 @@ backends still cannot do:
 - **MT7621's UART interrupts are unverified on hardware**: it moved onto its 16550 interrupts (GIC
   26-28) and runs only in the model, since no board here exposes its UART. The netconsole copies
   the console UART until OpenWatt carries a UDP log sink.
-- **MT7621's I2C is synchronous**: `i2c_hw_submit` polls the whole transfer, so a 256-byte read at
-  100 kHz holds the caller for about 25 ms. It wants the interrupt-driven shape BK7231 has.
+- **MT7621 I2C fault paths need board tests**: START cleared TRI on the RB760iGS without an SM0
+  interrupt, so Timer 0 on line 30 drives command completion. Exercise a missing-address NACK,
+  timeout with SCL held low, cancellation during both phases, and GPIO bus clear with SDA held low.
+- **IPv6 router advertisements fault on MT7621**: `ra_prefix` in `src/protocol/ip/nd.d` loads a
+  word from an unaligned prefix option. A RAM image with `WITHOUT="inet6 ipv6_ra"` bypasses
+  this failure for I2C board testing.
 - **BK7231's I2C is unrun on hardware**: it takes one interrupt per byte. I2C2's status register
   has RX FIFO empty, TX FIFO full and interrupt-mode fields the SDK never uses, which may be a
   FIFO worth batching on; no GDMA request line serves either controller. The repeated start
@@ -2400,9 +2404,8 @@ also broadcasts console output as UDP. Outstanding:
   arithmetic stops matching the physical layout: the MT7621 corrupted its heap within the first
   unittest module, and builds without the define. Getting the no-gap intent back needs TLSF
   patched to an 8-byte header overhead on 32-bit.
-- **Only the timer compare, the frame engine and GPIO take interrupts.** Shared lines route to CPU
-  pin 0 of VPE 0 and dispatch through `_irq_dispatch`; the switch and I2C are still polled. The
-  periodic and one-shot compare share one register, as on BL618.
+- **The switch is polled.** Shared interrupts route to CPU pin 0 of VPE 0 and dispatch through
+  `_irq_dispatch`. The periodic and one-shot compare share one register, as on BL618.
 - **The CPU clock is derived, not measured.** `cpu_rate()` follows Linux's clk-mt7621 and the
   timing looks right, but nothing has checked it against a reference.
 - **RAM size is a board fact.** `board.mk` passes the hEX S's 256MB. Detect it at runtime as
