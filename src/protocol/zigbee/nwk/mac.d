@@ -84,6 +84,41 @@ size_t format_association_request(ubyte[] buffer, ubyte sequence, ushort pan_id,
     return 19;
 }
 
+// both addresses are in on-air order
+size_t format_association_response(ubyte[] buffer, ubyte sequence, ushort pan_id, ref const EUI64 device, ref const EUI64 self, ushort address, ubyte status) pure
+{
+    buffer[0] = 0x63;
+    buffer[1] = 0xCC;
+    buffer[2] = sequence;
+    buffer[3 .. 5] = pan_id.nativeToLittleEndian;
+    buffer[5 .. 13] = device.b;
+    buffer[13 .. 21] = self.b;
+    buffer[21] = MacCommand.association_response;
+    buffer[22 .. 24] = address.nativeToLittleEndian;
+    buffer[24] = status;
+    return 25;
+}
+
+// a beaconless PAN's answer to a beacon request: no superframe, nothing pending
+size_t format_beacon(ubyte[] buffer, ubyte sequence, ushort pan_id, ushort self, ref const ZigbeeBeacon beacon) pure
+{
+    buffer[0] = 0x00;
+    buffer[1] = 0x80;
+    buffer[2] = sequence;
+    buffer[3 .. 5] = pan_id.nativeToLittleEndian;
+    buffer[5 .. 7] = self.nativeToLittleEndian;
+    buffer[7 .. 9] = beacon.superframe.nativeToLittleEndian;
+    buffer[9] = 0;
+    buffer[10] = 0;
+    buffer[11] = 0;
+    buffer[12] = cast(ubyte)(beacon.stack_profile | (beacon.protocol_version << 4));
+    buffer[13] = beacon.capacity;
+    buffer[14 .. 22] = beacon.extended_pan_id.b;
+    buffer[22 .. 25] = 0xFF;
+    buffer[25] = beacon.update_id;
+    return 26;
+}
+
 // polls the coordinator by extended address, as a device without a short address must
 size_t format_data_request(ubyte[] buffer, ubyte sequence, ushort pan_id, ushort coordinator, ref const EUI64 self) pure
 {
@@ -183,6 +218,12 @@ unittest
     assert(h.parse(buffer[0 .. 16]) == 15 && h.pan_compression && h.src_pan == 0x1234 && h.src == reverse_eui(self));
     assert(buffer[15] == MacCommand.data_request);
 
+    static immutable ubyte[25] response = [0x63, 0xCC, 0x09, 0x34, 0x12, 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01,
+                                           0x18, 0x17, 0x16, 0x15, 0x14, 0x13, 0x12, 0x11, 0x02, 0x21, 0x4E, 0x00];
+    EUI64 parent = EUI64(0x18, 0x17, 0x16, 0x15, 0x14, 0x13, 0x12, 0x11);
+    assert(format_association_response(buffer[], 9, 0x1234, self, parent, 0x4E21, 0) == 25 && buffer[0 .. 25] == response);
+    assert(h.parse(buffer[0 .. 25]) == 21 && h.dst == reverse_eui(self) && h.src == reverse_eui(parent));
+
     assert(format_data_request(buffer[], 3, 0x1234, 0x0000, ushort(0x5678)) == 10);
     assert(h.parse(buffer[0 .. 10]) == 9 && h.frame_type == WpanFrameType.command && h.src.ul == 0x5678);
 
@@ -197,6 +238,9 @@ unittest
     assert(b.router_capacity && b.end_device_capacity && b.depth == 0 && b.update_id == 3);
     assert(b.extended_pan_id == EUI64(0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11));
     assert(!b.parse(beacon[0 .. 18]));
+    static immutable ubyte[7] beacon_header = [0x00, 0x80, 0x04, 0x34, 0x12, 0x00, 0x00];
+    assert(format_beacon(buffer[], 4, 0x1234, 0x0000, b) == 26 && buffer[0 .. 7] == beacon_header && buffer[7 .. 26] == beacon);
+    assert(h.parse(buffer[0 .. 26]) == 7 && h.frame_type == WpanFrameType.beacon && h.src_pan == 0x1234);
 
     // pending addresses ahead of the payload are stepped over; a non-Zigbee protocol id is refused
     ubyte[21] with_pending = void;
