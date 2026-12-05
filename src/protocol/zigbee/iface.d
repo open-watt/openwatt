@@ -22,6 +22,7 @@ import manager.element;
 import protocol.zigbee;
 import protocol.zigbee.aps;
 import protocol.zigbee.client;
+import protocol.zigbee.router;
 version (zigbee_ezsp)
 {
     import protocol.ezsp.client;
@@ -95,6 +96,9 @@ nothrow @nogc:
     void cancel(ubyte tag) {}
 
     void update() {}
+
+    // keeps a sleepy child's indirect messages for as long as it may take to poll
+    void extend_timeout(EUI64 eui) {}
 
     abstract void resolve_sender(ushort pan_id, ushort sender);
 
@@ -222,6 +226,12 @@ nothrow @nogc:
     bool network_up() const pure
         => _network_up;
 
+    bool is_router() const pure
+    {
+        const ZigbeeRouter router = _router.get;
+        return router && router.iface is this;
+    }
+
     // API...
 
     final override void abort(int msg_handle, MessageState reason = MessageState.aborted)
@@ -251,6 +261,23 @@ nothrow @nogc:
     final override ubyte tx_floor() const
         => _queue.floor();
 
+    void extend_timeout(EUI64 eui)
+    {
+        if (_backend)
+            _backend.extend_timeout(eui);
+    }
+
+    void attach_router(ZigbeeRouter router)
+    {
+        if (_router_subscribed)
+        {
+            _router.unsubscribe(&router_state_change);
+            _router_subscribed = false;
+        }
+        _router = router;
+        restart();
+    }
+
     version (zigbee_ezsp)
     {
         bool is_coordinator() const pure
@@ -278,6 +305,12 @@ protected:
 
     override CompletionStatus startup()
     {
+        if (!_router_subscribed && is_router)
+        {
+            _router.subscribe(&router_state_change);
+            _router_subscribed = true;
+        }
+
         CompletionStatus s = _backend.startup();
         if (s != CompletionStatus.complete)
             return s;
@@ -298,6 +331,12 @@ protected:
 
     override CompletionStatus shutdown()
     {
+        if (_router_subscribed)
+        {
+            _router.unsubscribe(&router_state_change);
+            _router_subscribed = false;
+        }
+
         if (_backend)
         {
             CompletionStatus s = _backend.shutdown();
@@ -559,12 +598,14 @@ private:
     }
 
     ZigbeeBackend _backend;
+    ObjectRef!ZigbeeRouter _router;
     version (zigbee_ezsp)
         ZigbeeCoordinator _coordinator;
     version (zigbee_nwk)
         EUI64 _extended_pan_id;
 
     bool _network_up;
+    bool _router_subscribed;
     ubyte _max_in_flight = 3;
 
     PriorityPacketQueue _queue;
@@ -583,6 +624,14 @@ private:
             mark_set!(typeof(this), "ezsp-client")();
         version (zigbee_nwk)
             mark_set!(typeof(this), "wpan")();
+        restart();
+    }
+
+    void router_state_change(ActiveObject, StateSignal signal)
+    {
+        if (signal != StateSignal.destroyed)
+            return;
+        _router_subscribed = false;
         restart();
     }
 

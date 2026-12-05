@@ -18,11 +18,6 @@ import urt.util : InPlace, Default;
 import manager;
 import manager.collection;
 
-version (zigbee_ezsp)
-{
-    import protocol.ezsp.client;
-    import protocol.ezsp.commands;
-}
 import protocol.zigbee;
 import protocol.zigbee.aps;
 import protocol.zigbee.zcl;
@@ -562,15 +557,10 @@ nothrow @nogc:
 
     final void arm_extended_timeout(ref NodeMap node)
     {
-        version (zigbee_ezsp)
-        {
-            if (node.desc.type != NodeType.sleepy_end_device)
-                return;
-            ZigbeeInterface i = zigbee_iface();
-            if (!i || !i.ezsp_client)
-                return;
-            i.ezsp_client.send_command!EZSP_SetExtendedTimeout(null, node.eui.b, true);
-        }
+        if (node.desc.type != NodeType.sleepy_end_device)
+            return;
+        if (ZigbeeInterface i = zigbee_iface())
+            i.extend_timeout(node.eui);
     }
 
 protected:

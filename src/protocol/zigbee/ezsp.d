@@ -195,6 +195,11 @@ nothrow @nogc:
         _client.send_command!EZSP_LookupEui64ByNodeId(&lookup_eui_response, sender, cast(void*)(size_t(pan_id) << 16 | sender));
     }
 
+    override void extend_timeout(EUI64 eui)
+    {
+        _client.send_command!EZSP_SetExtendedTimeout(null, eui.b, true);
+    }
+
     override ushort pan_id() const pure
         => iface.coordinator ? iface.coordinator.pan_id : 0;
 
@@ -262,6 +267,9 @@ private:
         _client.set_callback_handler!EZSP_MacPassthroughMessageHandler(enable ? &mac_passthrough_handler : null);
         _client.set_callback_handler!EZSP_CustomFrameHandler(enable ? &custom_frame_handler : null);
         _client.set_callback_handler!EZSP_CounterRolloverHandler(enable ? &counter_rollover_handler : null);
+        _client.set_callback_handler!EZSP_IdConflictHandler(enable ? &id_conflict_handler : null);
+        _client.set_callback_handler!EZSP_IncomingRouteErrorHandler(enable ? &incoming_route_error_handler : null);
+        _client.set_callback_handler!EZSP_PollHandler(enable ? &poll_handler : null);
     }
 
     void ezsp_state_change(ActiveObject, StateSignal signal) nothrow
@@ -399,6 +407,38 @@ private:
         }
         else
             mod_zb.discover_node(iface, coordinator.pan_id, sender);
+    }
+
+    void id_conflict_handler(EmberNodeId id)
+    {
+        writeWarningf("Zigbee: NCP detected an address conflict for node {0,04x}; dropping its local mapping", id);
+        get_module!ZigbeeProtocolModule.detach_node(pan_id, id);
+    }
+
+    void incoming_route_error_handler(EmberStatus status, EmberNodeId target)
+    {
+        // TODO: a route to or from the target failed; nothing acts on it yet
+        version (DebugZigbeeMessageFlow)
+            writeDebugf("Zigbee: incoming route error from target {0,04x} - status: {1}", target, status);
+    }
+
+    void poll_handler(EmberNodeId child_id, bool transmit_expected)
+    {
+        version (DebugZigbeeMessageFlow)
+            writeDebugf("Zigbee: poll request from {0,04x} - transmit_expected: {1}", child_id, transmit_expected);
+
+        ZigbeeProtocolModule* mod_zb = get_module!ZigbeeProtocolModule;
+        NodeMap* n = mod_zb.find_node(pan_id, child_id);
+        if (!n)
+            return;
+        // only a sleepy child polls; classify an unknown node from its behaviour rather than
+        // waiting on a node descriptor exchange that needs this classification to succeed
+        if (n.desc.type == NodeType.unknown)
+        {
+            n.desc.type = NodeType.sleepy_end_device;
+            extend_timeout(n.eui);
+        }
+        mod_zb.note_awake(n);
     }
 
     void mac_passthrough_handler(EmberMacPassthroughType message_type, ubyte last_hop_lqi, int8s last_hop_rssi, const(ubyte)[] message) nothrow

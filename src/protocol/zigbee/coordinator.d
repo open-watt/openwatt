@@ -274,10 +274,8 @@ nothrow @nogc:
         }
     }
 
-    override final void subscribe_client(EZSPClient client, bool subscribe)
+    final void subscribe_client(EZSPClient client, bool subscribe)
     {
-        super.subscribe_client(client, subscribe);
-
         client.set_callback_handler!EZSP_TrustCenterJoinHandler(subscribe ? &join_handler : null);
         client.set_callback_handler!EZSP_ChildJoinHandler(subscribe ? &child_join : null);
         client.set_callback_handler!EZSP_ZigbeeKeyEstablishmentHandler(subscribe ? &key_establishment : null);
@@ -286,6 +284,14 @@ nothrow @nogc:
     }
 
 private:
+
+    final inout(EZSPClient) get_ezsp() inout pure
+    {
+        if (auto i = zigbee_iface())
+            return i.ezsp_client;
+        return null;
+    }
+
     enum ubyte[16] _tc_link_key = cast(ubyte[16])"ZigBeeAlliance09";
 
     ubyte[16] _network_key;
