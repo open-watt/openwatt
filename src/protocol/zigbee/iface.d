@@ -70,7 +70,7 @@ struct ZigbeeNetworkFound
 alias NetworkScanHandler = void delegate(const(ZigbeeNetworkFound)* network, bool ok) nothrow @nogc;
 
 
-final class ZigbeeInterface : BaseInterface
+final class ZigbeeInterface : RadioInterface
 {
     alias Properties = AliasSeq!(Prop!("ezsp-client", ezsp_client),
                                  Prop!("max-in-flight", max_in_flight),

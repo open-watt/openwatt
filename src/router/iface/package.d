@@ -102,7 +102,7 @@ enum EnergyScanEvent : ubyte
 // channel and dbm (the peak heard over the dwell) are only meaningful for a reading
 alias EnergyScanHandler = void delegate(EnergyScanEvent event, ubyte channel, byte dbm) nothrow @nogc;
 
-// the builds with an interface that can scan; the rest do without the command
+// the builds with a radio that can scan; the rest do without the command
 enum has_energy_scan = has!"zigbee";
 
 // Embedded in its producer, which must not move while it waits.
@@ -371,14 +371,6 @@ nothrow @nogc:
         if (duration != Duration.zero && duration != Duration.max)
             g_app.schedule(getTime() + duration, &locate_elapsed);
     }
-
-    // channels holds a bit per channel number, zero for every channel the radio has;
-    // false where the interface has no radio to scan with or a scan is already running
-    bool start_energy_scan(uint channels, Duration dwell, EnergyScanHandler handler)
-        => false;
-
-    // ends a scan without a further event
-    void cancel_energy_scan() {}
 
     final SysTime last_status_change_time() const => _status.link_status_change_time;
     final ConnectionStatus connected() const => _status.connected;
@@ -1192,6 +1184,25 @@ private:
     }
 }
 
+abstract class RadioInterface : BaseInterface
+{
+nothrow @nogc:
+
+    ~this() {}
+
+    // channels holds a bit per channel number, zero for every channel the radio has; false while it cannot scan
+    abstract bool start_energy_scan(uint channels, Duration dwell, EnergyScanHandler handler);
+
+    // ends a scan without a further event
+    abstract void cancel_energy_scan();
+
+protected:
+    this(const CollectionTypeInfo* type_info, CID id, ObjectFlags flags = ObjectFlags.none)
+    {
+        super(type_info, id, flags);
+    }
+}
+
 // Zone ids (InetAddress.scope_id): an OpenWatt interface's collection slot, or foreign_scope | host
 // index for a link OpenWatt does not manage. Contract: docs/wip/NETWORKING.draft.md, "Interface scope ids".
 enum uint foreign_scope = 0x8000_0000;
@@ -1326,7 +1337,7 @@ nothrow @nogc:
 
     static if (has_energy_scan)
     {
-        EnergyScanState energy_scan(Session session, BaseInterface iface, Nullable!Duration dwell)
+        EnergyScanState energy_scan(Session session, RadioInterface iface, Nullable!Duration dwell)
         {
             return alloc!EnergyScanState(session, iface, dwell ? dwell.value : 100.msecs);
         }
@@ -1337,7 +1348,7 @@ nothrow @nogc:
 
             CommandCompletionState state = CommandCompletionState.in_progress;
 
-            this(Session session, BaseInterface iface, Duration dwell)
+            this(Session session, RadioInterface iface, Duration dwell)
             {
                 super(session, null);
                 _iface = iface;
@@ -1375,13 +1386,13 @@ nothrow @nogc:
             }
 
         private:
-            ObjectRef!BaseInterface _iface;
+            ObjectRef!RadioInterface _iface;
 
             void end_scan()
             {
                 if (state != CommandCompletionState.in_progress && state != CommandCompletionState.cancel_requested)
                     return;
-                if (BaseInterface i = _iface.get)
+                if (RadioInterface i = _iface.get)
                     i.cancel_energy_scan();
             }
 

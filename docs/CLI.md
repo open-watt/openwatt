@@ -622,8 +622,8 @@ port can be found: for `duration`, or until it is run again with `duration=0`. I
 interface with an `led`.
 
 `/interface/energy-scan iface=<interface> [dwell=<duration>]` measures the peak energy on each
-channel of the interface's radio, listening for `dwell` (100ms by default) on each. Interfaces
-without a radio to scan with refuse it. Finding networks is each protocol's own scan, such as
+channel of a radio interface, listening for `dwell` (100ms by default) on each. Finding networks is
+each protocol's own scan, such as
 `/protocol/zigbee/scan iface=<zigbee interface>`.
 
 ### Ethernet station properties
