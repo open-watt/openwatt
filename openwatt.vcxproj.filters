@@ -393,6 +393,12 @@
     <DCompile Include="src\driver\baremetal\wifi.d">
       <Filter>src\driver\baremetal</Filter>
     </DCompile>
+    <DCompile Include="src\driver\baremetal\wifi_ap.d">
+      <Filter>src\driver\baremetal</Filter>
+    </DCompile>
+    <DCompile Include="src\driver\baremetal\wifi_sta.d">
+      <Filter>src\driver\baremetal</Filter>
+    </DCompile>
     <DCompile Include="src\driver\baremetal\wpan.d">
       <Filter>src\driver\baremetal</Filter>
     </DCompile>
@@ -501,6 +507,12 @@
     <DCompile Include="src\driver\linux\wifi.d">
       <Filter>src\driver\linux</Filter>
     </DCompile>
+    <DCompile Include="src\driver\linux\wifi_ap.d">
+      <Filter>src\driver\linux</Filter>
+    </DCompile>
+    <DCompile Include="src\driver\linux\wifi_sta.d">
+      <Filter>src\driver\linux</Filter>
+    </DCompile>
     <DCompile Include="src\driver\linux\wpa_supplicant.d">
       <Filter>src\driver\linux</Filter>
     </DCompile>
@@ -544,6 +556,9 @@
       <Filter>src\driver\windows</Filter>
     </DCompile>
     <DCompile Include="src\driver\windows\wifi.d">
+      <Filter>src\driver\windows</Filter>
+    </DCompile>
+    <DCompile Include="src\driver\windows\wifi_sta.d">
       <Filter>src\driver\windows</Filter>
     </DCompile>
     <DCompile Include="src\driver\windows\wlanapi.d">
@@ -1138,6 +1153,12 @@
       <Filter>src\router\iface</Filter>
     </DCompile>
     <DCompile Include="src\router\iface\wifi.d">
+      <Filter>src\router\iface</Filter>
+    </DCompile>
+    <DCompile Include="src\router\iface\wifi_ap.d">
+      <Filter>src\router\iface</Filter>
+    </DCompile>
+    <DCompile Include="src\router\iface\wifi_sta.d">
       <Filter>src\router\iface</Filter>
     </DCompile>
     <DCompile Include="src\router\iface\wpan.d">

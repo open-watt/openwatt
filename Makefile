@@ -348,13 +348,6 @@ ifdef BAREMETAL_DIR
     ifneq ($(BK_UF_ARCHIVE),)
       DFLAGS += $(VERSION_FLAG)UseTuyaUF -L$(BK_UF_ARCHIVE) -L--wrap=strcmp -L--wrap=strncpy
     endif
-    BK_NATIVE_AP_ENABLED := $(if $(and $(filter bk7231n,$(PLATFORM)),$(filter wifi,$(MOD_SET))),$(filter 1,$(BK_NATIVE_AP)))
-    ifeq ($(BK_NATIVE_AP_ENABLED),1)
-      DFLAGS += $(VERSION_FLAG)BekenNativeAP -L--wrap=ke_mgmt_packet_tx
-      ifneq ($(and $(filter inet,$(MOD_SET)),$(filter dhcp_server,$(MOD_SET))),)
-        DFLAGS += $(VERSION_FLAG)BekenAPDefaults
-      endif
-    endif
   endif
 endif
 
@@ -503,7 +496,7 @@ ifneq ($(filter bk7231n bk7231t,$(PLATFORM)),)
 .PHONY: bk7231-sdk bk7231-clean
 
 bk7231-sdk:
-	$(MAKE) -C $(BK_PLATFORM_DIR) PLATFORM=$(PLATFORM) BK_TUYA_UF_LIB=$(BK_UF_ARCHIVE) BK_NATIVE_AP=$(BK_NATIVE_AP_ENABLED) $(if $(BK_SDK_ROOT),BK_SDK_ROOT=$(abspath $(BK_SDK_ROOT)))
+	$(MAKE) -C $(BK_PLATFORM_DIR) PLATFORM=$(PLATFORM) BK_TUYA_UF_LIB=$(BK_UF_ARCHIVE) $(if $(BK_SDK_ROOT),BK_SDK_ROOT=$(abspath $(BK_SDK_ROOT)))
 
 bk7231-clean:
 	$(MAKE) -C $(BK_PLATFORM_DIR) clean
@@ -763,6 +756,9 @@ ifdef ESP_PROJECT_DIR
             $(error Missing ESP-IDF coredump policy $(ESP_COREDUMP_SDKCONFIG))
         endif
         ESP_SDKCONFIG_DEFAULTS := $(ESP_SDKCONFIG_DEFAULTS);$(ESP_COREDUMP_SDKCONFIG)
+    endif
+    ifeq ($(filter wifi_ap,$(MOD_BUILD)),)
+        ESP_SDKCONFIG_DEFAULTS := $(ESP_SDKCONFIG_DEFAULTS);$(abspath platforms/esp32-common/sdkconfig.no-softap.defaults)
     endif
 
     IDF_LOG_LEVEL ?= none

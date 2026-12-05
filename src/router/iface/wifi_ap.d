@@ -1,0 +1,113 @@
+module router.iface.wifi_ap;
+
+version (wifi_ap):
+
+import urt.driver.wifi : wifi_default_ap_clients, wifi_min_ap_clients, wifi_max_ap_clients;
+
+import manager;
+import manager.base;
+import manager.collection;
+import manager.plugin;
+
+import router.iface.wifi;
+
+nothrow @nogc:
+
+
+enum WifiAuth : byte
+{
+    open,
+    wpa2,
+    wpa3,
+    wpa2_wpa3,
+    wpa2_enterprise,
+    wpa3_enterprise,
+}
+
+enum WifiInstallation : byte
+{
+    any,
+    indoor,
+    outdoor,
+}
+
+
+abstract class APInterface : WLANBaseInterface
+{
+    alias Properties = AliasSeq!(Prop!("auth",             auth,             "configuration"),
+                                 Prop!("client-isolation", client_isolation, "configuration"),
+                                 Elem!("max-clients", ubyte, Default!wifi_default_ap_clients, Min!wifi_min_ap_clients, Max!wifi_max_ap_clients, OnChange!max_clients_changed, Category!"configuration"),
+                                 Prop!("hidden",           hidden,           "configuration"),
+                                 Prop!("installation",     installation,     "configuration"));
+nothrow @nogc:
+
+    ~this() {}
+
+    protected this(const CollectionTypeInfo* typeInfo, CID id, ObjectFlags flags = ObjectFlags.none)
+    {
+        super(typeInfo, id, flags, true);
+    }
+
+    // Properties
+
+    final WifiAuth auth() const pure
+        => _auth;
+    final void auth(WifiAuth value)
+    {
+        _auth = value;
+        mark_set!(typeof(this), "auth")();
+    }
+
+    final bool client_isolation() const pure
+        => _client_isolation;
+    final void client_isolation(bool value)
+    {
+        _client_isolation = value;
+        mark_set!(typeof(this), "client-isolation")();
+    }
+
+    final ubyte max_clients() const
+        => prop_read!(APInterface, "max-clients");
+    final void max_clients(ubyte value)
+        => prop_write!(APInterface, "max-clients")(value);
+    final void max_clients_changed()
+        => on_max_clients_changed(max_clients);
+
+    final bool hidden() const pure
+        => _hidden;
+    final void hidden(bool value)
+    {
+        _hidden = value;
+        mark_set!(typeof(this), "hidden")();
+    }
+
+    final WifiInstallation installation() const pure
+        => _installation;
+    final void installation(WifiInstallation value)
+    {
+        _installation = value;
+        mark_set!(typeof(this), "installation")();
+    }
+
+protected:
+    void on_max_clients_changed(ubyte value) {}
+
+private:
+    WifiAuth _auth;
+    bool _client_isolation;
+    bool _hidden;
+    WifiInstallation _installation;
+}
+
+
+struct WifiApModule
+{
+    mixin DeclareStaticModule!"interface.wifi.ap";
+nothrow @nogc:
+
+    static void init()
+    {
+        g_app.register_enum!WifiAuth();
+        g_app.register_enum!WifiInstallation();
+    }
+}

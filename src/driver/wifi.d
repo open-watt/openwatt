@@ -1,5 +1,7 @@
 module driver.wifi;
 
+version (wifi_radio):
+
 import urt.driver.wifi : num_wifi;
 
 // Platform-selected wifi driver backend(s). manager.plugin registers
@@ -15,15 +17,40 @@ import urt.driver.wifi : num_wifi;
 version (Windows)
 {
     import driver.windows.wifi;
-    alias WifiModule = WindowsWlanModule;
+    alias WifiModule = WindowsWifiModule;
+    version (wifi_sta)
+    {
+        import driver.windows.wifi_sta;
+        alias WifiStaModule = WindowsWlanModule;
+    }
 }
 else version (linux)
 {
     import driver.linux.wifi;
-    alias WifiModule = LinuxWlanModule;
+    alias WifiModule = LinuxWifiModule;
+    version (wifi_sta)
+    {
+        import driver.linux.wifi_sta;
+        alias WifiStaModule = LinuxWlanModule;
+    }
+    version (wifi_ap)
+    {
+        import driver.linux.wifi_ap;
+        alias WifiApModule = LinuxApModule;
+    }
 }
 else static if (num_wifi > 0)
 {
     import driver.baremetal.wifi;
     alias WifiModule = BuiltinWifiModule;
+    version (wifi_sta)
+    {
+        import driver.baremetal.wifi_sta;
+        alias WifiStaModule = BuiltinWlanModule;
+    }
+    version (wifi_ap)
+    {
+        import driver.baremetal.wifi_ap;
+        alias WifiApModule = BuiltinApModule;
+    }
 }

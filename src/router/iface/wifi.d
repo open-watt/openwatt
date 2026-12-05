@@ -1,7 +1,8 @@
 module router.iface.wifi;
 
+version (wifi_radio):
+
 import urt.array;
-import urt.driver.wifi : wifi_default_ap_clients, wifi_min_ap_clients, wifi_max_ap_clients;
 import urt.lifetime;
 import urt.log;
 import urt.mem;
@@ -31,24 +32,6 @@ nothrow @nogc:
 // Invoked once when an async scan completes; `ok` is false on failure/abort.
 // The results slice is valid only for the duration of the call.
 alias ScanHandler = void delegate(scope const(WifiScanResult)[] results, bool ok) nothrow @nogc;
-
-
-enum WifiAuth : byte
-{
-    open,
-    wpa2,
-    wpa3,
-    wpa2_wpa3,
-    wpa2_enterprise,
-    wpa3_enterprise,
-}
-
-enum WifiInstallation : byte
-{
-    any,
-    indoor,
-    outdoor,
-}
 
 
 // Peak PHY rate in bit/s for the described link, for platforms that can name the PHY but not the
@@ -304,12 +287,12 @@ nothrow @nogc:
 
     void bind_wlan(WLANBaseInterface wlan, bool remove)
     {
-        if (auto ap = dyn_cast!APInterface(wlan))
+        if (wlan.is_ap)
         {
             if (remove)
-                _bound_aps.removeFirst(ap);
+                _bound_aps.removeFirst(wlan);
             else
-                _bound_aps ~= ap;
+                _bound_aps ~= wlan;
         }
         else
             _bound_sta = remove ? null : wlan;
@@ -380,9 +363,9 @@ protected:
 
     final inout(WLANBaseInterface) bound_sta() inout pure
         => _bound_sta;
-    final inout(APInterface)[] bound_aps() inout pure
+    final inout(WLANBaseInterface)[] bound_aps() inout pure
         => _bound_aps[];
-    final inout(APInterface) bound_ap() inout pure
+    final inout(WLANBaseInterface) bound_ap() inout pure
         => _bound_aps.length > 0 ? _bound_aps[0] : null;
 
     final override ushort pcap_type() const
@@ -410,7 +393,7 @@ private:
     bool _monitor;
     String _country;
     WLANBaseInterface _bound_sta;
-    Array!APInterface _bound_aps;
+    Array!WLANBaseInterface _bound_aps;
 }
 
 
@@ -428,6 +411,9 @@ nothrow @nogc:
 
     final const(char)[] phy_mode() const pure
         => _phy_mode.get;
+
+    final bool is_ap() const pure
+        => _is_ap;
 
     final inout(WiFiInterface) radio() inout pure
         => _radio;
@@ -563,9 +549,10 @@ protected:
         return null;
     }
 
-    this(const CollectionTypeInfo* typeInfo, CID id, ObjectFlags flags = ObjectFlags.none)
+    this(const CollectionTypeInfo* typeInfo, CID id, ObjectFlags flags = ObjectFlags.none, bool is_ap = false)
     {
         super(typeInfo, id, flags);
+        _is_ap = is_ap;
     }
 
 private:
@@ -574,6 +561,7 @@ private:
     PhyText _phy_mode;
     bool _subscribed;
     bool _bound;
+    bool _is_ap;
     String _ssid;
 
     void radio_state_change(ActiveObject, StateSignal signal)
@@ -581,113 +569,6 @@ private:
         if (signal == StateSignal.offline && running)
             restart();
     }
-}
-
-
-abstract class WLANInterface : WLANBaseInterface
-{
-    alias Properties = AliasSeq!(Prop!("bssid-filter",   bssid_filter,   "configuration"),
-                                 Prop!("bssid",          bssid,          "configuration"),
-                                 Prop!("rssi",           rssi,           "configuration"),
-                                 Prop!("signal-quality", signal_quality, "configuration"));
-nothrow @nogc:
-
-    ~this() {}
-
-    protected this(const CollectionTypeInfo* typeInfo, CID id, ObjectFlags flags = ObjectFlags.none)
-    {
-        super(typeInfo, id, flags);
-    }
-
-    // Properties
-
-    final MACAddress bssid_filter() const pure
-        => _bssid_filter;
-    final void bssid_filter(MACAddress value)
-    {
-        _bssid_filter = value;
-        mark_set!(typeof(this), "bssid-filter")();
-    }
-
-    MACAddress bssid() const
-        => MACAddress();
-
-    int rssi() const
-        => 0; // dBm; 0 == not connected / unknown
-
-    ubyte signal_quality() const
-        => 0; // 0..100
-
-private:
-    MACAddress _bssid_filter;
-}
-
-
-abstract class APInterface : WLANBaseInterface
-{
-    alias Properties = AliasSeq!(Prop!("auth",             auth,             "configuration"),
-                                 Prop!("client-isolation", client_isolation, "configuration"),
-                                 Elem!("max-clients", ubyte, Default!wifi_default_ap_clients, Min!wifi_min_ap_clients, Max!wifi_max_ap_clients, OnChange!max_clients_changed, Category!"configuration"),
-                                 Prop!("hidden",           hidden,           "configuration"),
-                                 Prop!("installation",     installation,     "configuration"));
-nothrow @nogc:
-
-    ~this() {}
-
-    protected this(const CollectionTypeInfo* typeInfo, CID id, ObjectFlags flags = ObjectFlags.none)
-    {
-        super(typeInfo, id, flags);
-    }
-
-    // Properties
-
-    final WifiAuth auth() const pure
-        => _auth;
-    final void auth(WifiAuth value)
-    {
-        _auth = value;
-        mark_set!(typeof(this), "auth")();
-    }
-
-    final bool client_isolation() const pure
-        => _client_isolation;
-    final void client_isolation(bool value)
-    {
-        _client_isolation = value;
-        mark_set!(typeof(this), "client-isolation")();
-    }
-
-    final ubyte max_clients() const
-        => prop_read!(APInterface, "max-clients");
-    final void max_clients(ubyte value)
-        => prop_write!(APInterface, "max-clients")(value);
-    final void max_clients_changed()
-        => on_max_clients_changed(max_clients);
-
-    final bool hidden() const pure
-        => _hidden;
-    final void hidden(bool value)
-    {
-        _hidden = value;
-        mark_set!(typeof(this), "hidden")();
-    }
-
-    final WifiInstallation installation() const pure
-        => _installation;
-    final void installation(WifiInstallation value)
-    {
-        _installation = value;
-        mark_set!(typeof(this), "installation")();
-    }
-
-protected:
-    void on_max_clients_changed(ubyte value) {}
-
-private:
-    WifiAuth _auth;
-    bool _client_isolation;
-    bool _hidden;
-    WifiInstallation _installation;
 }
 
 
@@ -700,9 +581,7 @@ nothrow @nogc:
     {
         register_packet_codec!Wifi80211();
 
-        g_app.register_enum!WifiAuth();
         g_app.register_enum!WifiBand();
-        g_app.register_enum!WifiInstallation();
     }
 }
 

@@ -2,8 +2,8 @@ module driver.linux.ctrl_iface;
 
 version (linux):
 // ctrl_iface backs both daemon backends; compile it when either is selected.
-version (WifiStaDaemon) version = WifiDaemonCtrl;
-version (WifiApDaemon)  version = WifiDaemonCtrl;
+version (wifi_sta) version (WifiStaDaemon) version = WifiDaemonCtrl;
+version (wifi_ap)  version (WifiApDaemon)  version = WifiDaemonCtrl;
 version (WifiDaemonCtrl):
 
 import urt.conv;

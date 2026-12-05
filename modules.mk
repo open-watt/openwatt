@@ -12,7 +12,7 @@
 # Selection, from the command line:
 #   MODULES   replaces the default set
 #   WITH      added to the default set
-#   WITHOUT   barred from the set
+#   WITHOUT   barred from the set, with an umbrella's members
 # `make explain-modules` prints the resolved set and why each module is in.
 # =======================================================================
 
@@ -33,7 +33,9 @@ $(call module, vlan,          )
 $(call module, rdp,           udp)
 $(call module, pcap,          )
 $(call module, serial,        )
-$(call module, wifi,          )
+$(call module, wifi_radio,    )
+$(call module, wifi_sta,      wifi_radio)
+$(call module, wifi_ap,       wifi_radio)
 $(call module, wpan,          )
 $(call module, ethernet,      )
 $(call module, i2c,           )
@@ -43,7 +45,7 @@ $(call module, sfp,           i2c)
 $(call module, ip_stack,      )
 $(call module, inet,          ip_stack)
 $(call module, inet6,         inet)
-$(call module, udp,           , ethernet wifi inet inet6)
+$(call module, udp,           , ethernet wifi_sta wifi_ap inet inet6)
 $(call module, tcp,           , inet inet6)
 $(call module, ip_forward,    , inet inet6)
 $(call module, ipv6_ra,       ip_forward inet6)
@@ -88,6 +90,7 @@ $(call umbrella, dhcp,        dhcp_client dhcp_server)
 $(call umbrella, http,        http_server http_client)
 $(call umbrella, gateway,     ip_forward dhcp_server ipv6_ra?)
 $(call umbrella, l2,          bridge vlan)
+$(call umbrella, wifi,        wifi_radio wifi_sta? wifi_ap?)
 $(call umbrella, full,        $(addsuffix ?,$(filter-out $(MOD_UMBRELLAS),$(MODULE_KEYS))))
 
 # Files no naming convention places yet (src/-relative; a directory covers everything below it, the longest
@@ -125,6 +128,7 @@ mod_near = $(foreach k,$(MODULE_KEYS),$(if $(findstring $1,$k)$(findstring $k,$1
 mod_unknown = $(foreach n,$(patsubst %?,%,$1),$(if $(filter $n,$(MODULE_KEYS)),,$(eval MOD_ERRORS += unknown~module~'$n'$(if $(call mod_near,$n),;~did~you~mean~$(subst $(mod_space),~or~,$(strip $(call mod_near,$n)))?))))
 mod_space := $(subst ,, )
 
+mod_members = $(foreach m,$1,$m $(if $(filter $m,$(MOD_UMBRELLAS)),$(call mod_members,$(subst ?,,$(MOD_REQ_$m)))))
 mod_resolve = $(strip $(call mod_unknown,$(foreach r,$1,$(MOD_REQ_@$r)) $2)$(eval MOD_BARRED := $2)$(eval MOD_SET := $(addprefix @,$1))$(eval MOD_VISITED :=)$(call mod_close)$(eval MOD_SET := $(sort $(filter-out @% $(MOD_DROPPED),$(MOD_SET)))))
 mod_report = $(if $(MOD_ERRORS),$(error module selection failed:$(mod_newline)$(subst ~, ,$(subst $(mod_space),$(mod_newline),$(strip $(MOD_ERRORS))))))
 
