@@ -10,9 +10,12 @@ import manager.collection;
 
 import protocol.zigbee;
 import protocol.zigbee.aps;
+import protocol.zigbee.client;
+import protocol.zigbee.coordinator;
 import protocol.zigbee.iface;
 import protocol.zigbee.nwk.aps;
 import protocol.zigbee.nwk.layer;
+import protocol.zigbee.nwk.mac;
 
 import router.iface;
 import router.iface.mac;
@@ -58,7 +61,15 @@ nothrow @nogc:
             }
             wpan.subscribe(&wpan_state_change);
             _subscribed = true;
-            _aps.start(wpan, iface.extended_pan_id, iface.is_router, &receive, &sent, &state_change);
+            ZigbeeCoordinator coordinator = iface.coordinator;
+            if (!coordinator)
+                _aps.start(wpan, iface.extended_pan_id, wpan_broadcast_pan, iface.is_router ? NwkRole.router : NwkRole.end_device, &receive, &sent, &state_change, &child);
+            else
+            {
+                if (coordinator.configured_channel != 0xFF)
+                    wpan.channel = coordinator.configured_channel;
+                _aps.start(wpan, coordinator.pan_eui, coordinator.pan_id, NwkRole.coordinator, &receive, &sent, &state_change, &child);
+            }
         }
 
         if (_aps.nwk.state == NwkState.failed)
@@ -69,7 +80,16 @@ nothrow @nogc:
         if (_aps.nwk.state != NwkState.up)
             return CompletionStatus.continue_;
 
-        iface.network_state_changed();
+        if (ZigbeeCoordinator coordinator = iface.coordinator)
+        {
+            if (!coordinator.network_formed(eui, node_id, _aps.nwk.extended_pan_id, pan_id, channel, 0))
+            {
+                stop(true);
+                return CompletionStatus.error;
+            }
+        }
+        else
+            iface.network_state_changed();
         iface.set_network_up(true);
         return CompletionStatus.complete;
     }
@@ -144,6 +164,21 @@ private:
     {
         if (state == NwkState.failed && iface.running)
             iface.restart_deferred();
+    }
+
+    void child(ushort address, EUI64 eui, ubyte capability, bool joined)
+    {
+        ZigbeeCoordinator coordinator = iface.coordinator;
+        if (!coordinator)
+            return;
+        if (!joined)
+            return coordinator.device_left(address, eui);
+
+        NodeType type = capability & MacCapability.full_function ? NodeType.router
+                      : capability & MacCapability.rx_on_when_idle ? NodeType.end_device : NodeType.sleepy_end_device;
+        NodeMap* n = coordinator.device_joined(address, eui, node_id);
+        coordinator.child_changed(address, eui, type, true);
+        coordinator.request_node_desc(*n);
     }
 
     void sent(ubyte tag, MessageState state, ubyte counter)

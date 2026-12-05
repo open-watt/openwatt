@@ -52,6 +52,7 @@ nothrow @nogc:
     alias ReceiveHandler = void delegate(ref const APSFrame aps, const(ubyte)[] payload, EUI64 src_eui) nothrow @nogc;
     alias SentHandler = void delegate(ubyte tag, MessageState state, ubyte counter) nothrow @nogc;
     alias StateHandler = NwkLayer.StateHandler;
+    alias ChildHandler = void delegate(ushort address, EUI64 eui, ubyte capability, bool joined) nothrow @nogc;
 
     enum size_t max_frame = mac_max_frame - mac_data_header - NwkLayer.data_overhead;
 
@@ -59,14 +60,16 @@ nothrow @nogc:
 
     NwkLayer nwk;
 
-    void start(WpanInterface wpan, EUI64 join_pan, bool router, ReceiveHandler on_receive, SentHandler on_sent, StateHandler on_state)
+    void start(WpanInterface wpan, EUI64 pan, ushort pan_id, NwkRole role, ReceiveHandler on_receive, SentHandler on_sent, StateHandler on_state, ChildHandler on_child)
     {
         _on_receive = on_receive;
         _on_sent = on_sent;
         _on_state = on_state;
+        _on_child = on_child;
         _counter = cast(ubyte)rand();
         _link_key = default_link_key;
-        nwk.start(wpan, join_pan, router, &on_nwk_data, &on_nwk_sent, &on_nwk_state);
+        _coordinator = role == NwkRole.coordinator;
+        nwk.start(wpan, pan, pan_id, role, &on_nwk_data, &on_nwk_sent, &on_nwk_state, &on_nwk_child);
     }
 
     void stop(bool leave, bool radio = true)
@@ -115,6 +118,12 @@ nothrow @nogc:
         p.deadline = MonoTime();
 
         p.tag = tag;
+        if (p.dst == nwk.address)
+        {
+            p.deadline = getTime();
+            arm();
+            return ZigbeeResult.success;
+        }
         if (!nwk.send(p.dst, NwkFrameType.data, p.frame[0 .. p.length], tag))
         {
             p.tag = 0;
@@ -158,6 +167,7 @@ private:
     ReceiveHandler _on_receive;
     SentHandler _on_sent;
     StateHandler _on_state;
+    ChildHandler _on_child;
 
     MonoTime _timer_at;
     EUI64 _trust_center;
@@ -166,6 +176,7 @@ private:
     ubyte _counter;
     bool _trust_center_known;
     bool _timer_armed;
+    bool _coordinator;
 
     Seen[16] _seen;
     Array!Pending _pending;
@@ -225,17 +236,86 @@ private:
             if (p.tag == 0 || p.deadline == MonoTime() || now < p.deadline)
                 continue;
             p.deadline = MonoTime();
+            if (p.dst == nwk.address)
+            {
+                loop_back(*p);
+                continue;
+            }
             if (p.retries++ >= ack_retries || !nwk.send(p.dst, NwkFrameType.data, p.frame[0 .. p.length], p.tag))
                 complete(p, MessageState.delivery_failed);
         }
         arm();
     }
 
+    // a frame to ourselves never reaches the radio; it is delivered from the timer so the sender has returned first
+    void loop_back(ref Pending p)
+    {
+        Pending own = p;
+        p.tag = 0;
+        _on_sent(own.tag, MessageState.in_flight, own.counter);
+        APSFrame aps;
+        ptrdiff_t header = parse_aps_frame(own.frame[0 .. own.length], aps);
+        aps.pan_id = nwk.pan_id;
+        aps.src = aps.dst = nwk.address;
+        aps.last_hop_lqi = 255;
+        deliver(aps, own.frame[header .. own.length], nwk.eui);
+        _on_sent(own.tag, MessageState.complete, own.counter);
+    }
+
+    void deliver(ref APSFrame aps, const(ubyte)[] content, EUI64 src_eui)
+    {
+        // nothing below us answers ZDO, so every request is ours to answer
+        if (aps.dst_endpoint == 0 && !(aps.cluster_id & 0x8000))
+            aps.flags |= APSFlags.zdo_response_required;
+        _on_receive(aps, content, src_eui);
+    }
+
     void on_nwk_state(NwkState state)
     {
         if (state == NwkState.up)
-            announce();
+        {
+            if (_coordinator)
+            {
+                _trust_center = nwk.eui;
+                _trust_center_known = true;
+                _trust_center_counter = nwk.key_transport_start;
+            }
+            else
+                announce();
+        }
         _on_state(state);
+    }
+
+    // the coordinator is the trust center: a device that has just associated is handed the network key before anyone is told of it
+    void on_nwk_child(ushort address, EUI64 eui, ubyte capability, NwkLayer.ChildEvent event)
+    {
+        if (event == NwkLayer.ChildEvent.keying)
+            return transport_network_key(address, eui);
+        _on_child(address, eui, capability, event == NwkLayer.ChildEvent.joined);
+    }
+
+    void transport_network_key(ushort address, ref const EUI64 eui)
+    {
+        // an exhausted counter refuses the child rather than repeat a nonce
+        if (_trust_center_counter == uint.max)
+            return nwk.send_key(address, null);
+        ubyte[54] command = void;
+        command[0] = 0x21;
+        command[1] = _counter++;
+        AuxHeader aux;
+        aux.control = 0x20 | (SecurityKeyId.key_transport << 3);
+        aux.frame_counter = _trust_center_counter++;
+        aux.source = nwk.eui.b;
+        size_t security = aux.format(command[2 .. $]);
+        size_t body = 2 + security;
+        command[body] = APSCommand.transport_key;
+        command[body + 1] = APSKeyType.network;
+        command[body + 2 .. body + 18] = nwk.network_key(command[body + 18]);
+        command[body + 19 .. body + 27] = eui.b;
+        command[body + 27 .. body + 35] = nwk.eui.b;
+        ubyte[16] key = derive_key(_link_key, SecurityKeyId.key_transport);
+        size_t length = secure_frame(key, command[0 .. body + 35 + mic_length], 2, body, 35, aux);
+        nwk.send_key(address, command[0 .. length]);
     }
 
     void announce()
@@ -343,10 +423,7 @@ private:
                     acknowledge(aps);
                 if (unicast && !note_fresh(aps.src, aps.counter))
                     break;
-                // nothing below us answers ZDO, so every request is ours to answer
-                if (aps.dst_endpoint == 0 && !(aps.cluster_id & 0x8000))
-                    aps.flags |= APSFlags.zdo_response_required;
-                _on_receive(aps, content, hdr.has_src_eui ? hdr.src_eui : EUI64());
+                deliver(aps, content, hdr.has_src_eui ? hdr.src_eui : EUI64());
                 break;
             }
 
@@ -390,7 +467,7 @@ private:
         {
             case APSCommand.transport_key:
                 // the only frame accepted without network security, and then only under the link key
-                if (!aps_secured || payload.length < 2)
+                if (_coordinator || !aps_secured || payload.length < 2)
                     break;
                 if (payload[1] == APSKeyType.network && payload.length >= 35)
                 {
@@ -409,7 +486,7 @@ private:
                 break;
 
             case APSCommand.switch_key:
-                if (nwk_secured && payload.length >= 2)
+                if (!_coordinator && nwk_secured && payload.length >= 2)
                     nwk.switch_key(payload[1]);
                 break;
 
