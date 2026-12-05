@@ -1508,7 +1508,9 @@ Step 5 boxed the clean modules and compiles all of `src/`; these are what it lef
   (`http_codec`, `dhcp_codec`) required by both halves, or teach modlint the OR form.
 - **`tcp` requires `ip_stack`**: `TCPConnection`, `TCPListener` and `IPUDPState` live in
   `protocol/ip/package.d`, so TCP cannot build without the stack. Drop the require when the IP
-  family split (step 11) moves them into `tcp` and `udp` files.
+  family split (step 11) moves them into `tcp` and `udp` files. Until then `ip_stack` owns `tcp.d` and
+  `tcp_stream.d`, so `WITHOUT=tcp` keeps the TCP engine and the key gates only its consumers (the rpcap
+  server, Modbus TCP framing).
 - **ACME is a nested box in `protocol/tls/certificate.d`**: it builds only with both `http_server` and
   `http_client`, and `cert-type=acme` fails validation without them. Split ACME out of the certificate
   (step 11) so it has its own file and key.
