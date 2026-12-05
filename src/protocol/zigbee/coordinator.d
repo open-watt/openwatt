@@ -48,22 +48,11 @@ nothrow @nogc:
         ZigbeeInterface zi = dyn_cast!ZigbeeInterface(value);
         if (!zi)
             return StringResult("must be a zigbee interface");
-        if (_interface)
-        {
-            if (_interface is value)
-                return StringResult.success;
-            _interface.unsubscribe(&state_change);
-            _interface.unsubscribe(&incoming_packet);
-            zigbee_iface.attach_coordiantor(null);
-        }
+        if (_interface is value)
+            return StringResult.success;
         if (zi.is_coordinator)
             return StringResult("interface is already a coordinator");
-        _interface = zi;
-        _interface.subscribe(&state_change);
-        _interface.subscribe(&incoming_packet, PacketFilter(type: PacketType.zigbee_aps));
-        zigbee_iface.attach_coordiantor(this);
-        mark_set!(typeof(this), "interface")();
-        return StringResult.success;
+        return super.iface(value);
     }
 
     final ubyte channel() inout pure
@@ -284,13 +273,6 @@ private:
         auto n = get_module!ZigbeeProtocolModule.find_node(pan_id, node_id);
         if (n)
             message.parse_node_desc(n);
-    }
-
-    void state_change(ActiveObject object, StateSignal signal)
-    {
-        // if the interface goes offline, we should restart the coordinator...
-        if (object is _interface && signal == StateSignal.offline)
-            restart();
     }
 
 protected:

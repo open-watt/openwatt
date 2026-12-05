@@ -117,7 +117,16 @@ protected:
     }
 
     override CompletionStatus shutdown()
-        => super.shutdown();
+    {
+        CompletionStatus s = super.shutdown();
+        // the interface restarts into its other role only once this node has let go of it
+        if (s == CompletionStatus.complete && _state == State.destroying)
+        {
+            if (ZigbeeInterface zi = zigbee_iface())
+                zi.attach_router(null);
+        }
+        return s;
+    }
 
     override ZDOReply handle_zdo_frame(ref const APSFrame aps, const(Packet)* p)
     {

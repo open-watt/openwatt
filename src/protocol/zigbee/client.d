@@ -90,15 +90,17 @@ nothrow @nogc:
     {
         if (!value)
             return StringResult("interface cannot be null");
-        if (_interface)
+        if (_interface is value)
+            return StringResult.success;
+        if (_subscribed)
         {
-            if (_interface is value)
-                return StringResult.success;
+            _interface.unsubscribe(&interface_state_change);
             _interface.unsubscribe(&incoming_packet);
+            _subscribed = false;
         }
         _interface = value;
-        _interface.subscribe(&incoming_packet, PacketFilter(type: PacketType.zigbee_aps));
         mark_set!(typeof(this), "interface")();
+        restart();
         return StringResult.success;
     }
 
@@ -611,7 +613,7 @@ protected:
         if (!_interface.running)
             return CompletionStatus.continue_;
 
-        // a coordinator learns its own identity from the NCP it forms the network on
+        // a coordinator learns its own identity from the network it forms
         if (!is_coordinator)
         {
             if (ZigbeeInterface zi = zigbee_iface())
@@ -619,9 +621,10 @@ protected:
                 set_eui(zi.eui);
                 set_node_id(zi.node_id);
             }
-            _interface.subscribe(&interface_state_change);
-            _subscribed = true;
         }
+        _interface.subscribe(&incoming_packet, PacketFilter(type: PacketType.zigbee_aps));
+        _interface.subscribe(&interface_state_change);
+        _subscribed = true;
         return CompletionStatus.complete;
     }
 
@@ -630,6 +633,7 @@ protected:
         if (_subscribed)
         {
             _interface.unsubscribe(&interface_state_change);
+            _interface.unsubscribe(&incoming_packet);
             _subscribed = false;
         }
 
