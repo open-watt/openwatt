@@ -274,27 +274,17 @@ nothrow @nogc:
 
     void attach_router(ZigbeeRouter router)
     {
-        if (_router_subscribed)
-        {
-            _router.unsubscribe(&router_state_change);
-            _router_subscribed = false;
-        }
         _router = router;
+        if (dyn_cast!ZigbeeCoordinator(router))
+            mark_set!(typeof(this), "pan-id")();
         restart();
     }
 
     bool is_coordinator() const pure
-        => _coordinator !is null;
-
-    void attach_coordiantor(ZigbeeCoordinator coordinator)
-    {
-        _coordinator = coordinator;
-        mark_set!(typeof(this), "pan-id")();
-        restart();
-    }
+        => coordinator !is null;
 
     package inout(ZigbeeCoordinator) coordinator() inout pure
-        => _coordinator;
+        => is_router ? dyn_cast!ZigbeeCoordinator(_router.get) : null;
 
     void destroy_network()
     {
@@ -317,12 +307,6 @@ protected:
 
     override CompletionStatus startup()
     {
-        if (!_router_subscribed && is_router)
-        {
-            _router.subscribe(&router_state_change);
-            _router_subscribed = true;
-        }
-
         CompletionStatus s = _backend.startup();
         if (s != CompletionStatus.complete)
             return s;
@@ -343,12 +327,6 @@ protected:
 
     override CompletionStatus shutdown()
     {
-        if (_router_subscribed)
-        {
-            _router.unsubscribe(&router_state_change);
-            _router_subscribed = false;
-        }
-
         if (_backend)
         {
             CompletionStatus s = _backend.shutdown();
@@ -611,12 +589,10 @@ private:
 
     ZigbeeBackend _backend;
     ObjectRef!ZigbeeRouter _router;
-    ZigbeeCoordinator _coordinator;
     version (zigbee_nwk)
         EUI64 _extended_pan_id;
 
     bool _network_up;
-    bool _router_subscribed;
     ubyte _max_in_flight = 3;
 
     PriorityPacketQueue _queue;
@@ -635,14 +611,6 @@ private:
             mark_set!(typeof(this), "ezsp-client")();
         version (zigbee_nwk)
             mark_set!(typeof(this), "wpan")();
-        restart();
-    }
-
-    void router_state_change(ActiveObject, StateSignal signal)
-    {
-        if (signal != StateSignal.destroyed)
-            return;
-        _router_subscribed = false;
         restart();
     }
 
