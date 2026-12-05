@@ -18,11 +18,6 @@ import urt.util : InPlace, Default;
 import manager;
 import manager.collection;
 
-version (zigbee_ezsp)
-{
-    import protocol.ezsp.client;
-    import protocol.ezsp.commands;
-}
 import protocol.zigbee;
 import protocol.zigbee.aps;
 import protocol.zigbee.zcl;
@@ -92,22 +87,15 @@ nothrow @nogc:
     // Properties...
 
     final inout(BaseInterface) iface() inout pure // TODO: should return zigbee interface?
-        => _interface;
+        => _interface.get;
     StringResult iface(BaseInterface value)
     {
         if (!value)
             return StringResult("interface cannot be null");
-        if (_interface is value)
+        if (_interface.get is value)
             return StringResult.success;
-        if (_interface)
-            _interface.unsubscribe(&incoming_packet);
-        if (_subscribed)
-        {
-            _interface.unsubscribe(&interface_state_change);
-            _subscribed = false;
-        }
+        release_interface();
         _interface = value;
-        _interface.subscribe(&incoming_packet, PacketFilter(type: PacketType.zigbee_aps));
         mark_set!(typeof(this), "interface")();
         restart();
         return StringResult.success;
@@ -566,15 +554,10 @@ nothrow @nogc:
 
     final void arm_extended_timeout(ref NodeMap node)
     {
-        version (zigbee_ezsp)
-        {
-            if (node.desc.type != NodeType.sleepy_end_device)
-                return;
-            ZigbeeInterface i = zigbee_iface();
-            if (!i || !i.ezsp_client)
-                return;
-            i.ezsp_client.send_command!EZSP_SetExtendedTimeout(null, node.eui.b, true);
-        }
+        if (node.desc.type != NodeType.sleepy_end_device)
+            return;
+        if (ZigbeeInterface i = zigbee_iface())
+            i.extend_timeout(node.eui);
     }
 
 protected:
@@ -597,6 +580,15 @@ protected:
         _state = up ? State.running : State.disabled;
     }
 
+    // one node answers at the interface's address; any other is a guest with none of its own
+    final void adopt_identity()
+    {
+        ZigbeeInterface i = zigbee_iface();
+        bool owner = i && i.router is this;
+        set_eui(owner ? i.eui : EUI64.broadcast);
+        set_node_id(owner ? i.node_id : 0xFFFE);
+    }
+
     final void interface_state_change(ActiveObject, StateSignal signal)
     {
         if (signal == StateSignal.offline)
@@ -609,7 +601,7 @@ protected:
         ObjectRef!ZigbeeEndpoint endpoint;
     }
 
-    BaseInterface _interface;
+    ObjectRef!BaseInterface _interface;
     Array!Endpoint _endpoints;
 
     EUI64 _eui = EUI64.broadcast;
@@ -623,31 +615,28 @@ protected:
     }
 
     final inout(ZigbeeInterface) zigbee_iface() inout pure
-        => dyn_cast!ZigbeeInterface(_interface);
+        => dyn_cast!ZigbeeInterface(_interface.get);
 
     override bool validate() const pure
-        => _interface !is null;
+        => _interface.get !is null;
 
     override CompletionStatus startup()
     {
-        if (!_interface.running)
+        BaseInterface i = _interface;
+        if (!i || !i.running)
             return CompletionStatus.continue_;
 
         if (!is_coordinator)
-        {
-            _interface.subscribe(&interface_state_change);
-            _subscribed = true;
-        }
+            adopt_identity();
+        i.subscribe(&incoming_packet, PacketFilter(type: PacketType.zigbee_aps));
+        i.subscribe(&interface_state_change);
+        _subscribed = true;
         return CompletionStatus.complete;
     }
 
     override CompletionStatus shutdown()
     {
-        if (_subscribed)
-        {
-            _interface.unsubscribe(&interface_state_change);
-            _subscribed = false;
-        }
+        release_interface();
 
         while (!_zdo_requests.empty)
             abort_zdo_request_at(_zdo_requests.length - 1, ZigbeeResult.aborted);
@@ -757,7 +746,6 @@ protected:
                 return;
             }
 
-            // a guest on another node's interface has no address to answer for
             if (_node_id == 0xFFFE)
                 return;
 
@@ -917,6 +905,19 @@ protected:
 
 
 private:
+
+    void release_interface()
+    {
+        if (!_subscribed)
+            return;
+        // a destroyed interface has already dropped its subscribers
+        if (BaseInterface i = _interface)
+        {
+            i.unsubscribe(&interface_state_change);
+            i.unsubscribe(&incoming_packet);
+        }
+        _subscribed = false;
+    }
 
     ubyte allocate_sequence()
     {
@@ -1122,13 +1123,17 @@ private:
         return _endpoints.length;
     }
 
-    void add_endpoint(ZigbeeEndpoint endpoint)
+    const(char)[] add_endpoint(ZigbeeEndpoint endpoint)
     {
         if (find_endpoint(endpoint) < _endpoints.length)
-            return; // TODO: error or assert or something?!
+            return null;
+        foreach (ref e; _endpoints)
+            if (e.endpoint && e.id == endpoint.endpoint)
+                return "node already has an endpoint with this id";
         ref Endpoint ep = _endpoints.pushBack();
         ep.id = endpoint.endpoint;
         ep.endpoint = endpoint;
+        return null;
     }
 
     void remove_endpoint(ZigbeeEndpoint endpoint)
@@ -1174,15 +1179,16 @@ nothrow @nogc:
     {
         if (!value)
             return "node cannot be null";
-        if (_node)
-        {
-            if (_node is value)
-                return null;
-            _node.remove_endpoint(this);
-        }
-        _node = value;
+        if (_node is value)
+            return null;
         if (_endpoint != 0)
-            _node.add_endpoint(this);
+        {
+            if (const(char)[] error = value.add_endpoint(this))
+                return error;
+        }
+        if (_node)
+            _node.remove_endpoint(this);
+        _node = value;
         mark_set!(typeof(this), "node")();
         return null;
     }
@@ -1193,11 +1199,20 @@ nothrow @nogc:
     {
         if (value == 0 || value > 240)
             return "endpoint must be in range 1..240";
-        if (_node && _endpoint != 0)
+        ubyte previous = _endpoint;
+        if (_node && previous != 0)
             _node.remove_endpoint(this);
         _endpoint = value;
         if (_node)
-            _node.add_endpoint(this);
+        {
+            if (const(char)[] error = _node.add_endpoint(this))
+            {
+                _endpoint = previous;
+                if (previous != 0)
+                    _node.add_endpoint(this);
+                return error;
+            }
+        }
         mark_set!(typeof(this), "endpoint-id")();
         return null;
     }
@@ -1382,6 +1397,8 @@ version (zigbee_ezsp)
 unittest
 {
     import urt.mem : alloc, free;
+    import protocol.ezsp.client;
+    import protocol.ezsp.commands;
     import protocol.zigbee.coordinator : ZigbeeCoordinator;
     import protocol.zigbee.ezsp : EzspBackend;
 
@@ -1391,8 +1408,10 @@ unittest
     scope(exit) clients.remove(client);
     client.hold_commands_for_test(true);
     scope(exit) client.hold_commands_for_test(false);
-    auto radio = alloc!ZigbeeInterface(CID(2));
+    auto radios = Collection!ZigbeeInterface();
+    auto radio = radios.create("zdo-owner", ObjectFlags.disabled);
     scope(exit) free(radio);
+    scope(exit) radios.remove(radio);
     auto coord = alloc!ZigbeeCoordinator(CID(3));
     scope(exit) free(coord);
     auto node = alloc!ZigbeeNode(CID(4));
@@ -1408,6 +1427,11 @@ unittest
     radio.max_in_flight = 16;
     radio.set_test_running(true);
     scope(exit) radio.set_test_running(false);
+    radio.router(coord);
+    scope(exit) radio.router(null);
+    ZigbeeNode owner = coord;
+    assert(owner.startup() == CompletionStatus.complete);
+    scope(exit) owner.release_interface();
     assert(node.startup() == CompletionStatus.complete);
     node.set_test_running(true);
     scope(exit)
@@ -1445,4 +1469,93 @@ unittest
     assert(replies(ZDOCluster.nwk_addr_req, by_eui[]) == 1);
     assert(replies(ZDOCluster.ieee_addr_req, by_id[]) == 1);
     assert(replies(ZDOCluster.mgmt_lqi_req, by_id[]) == 1);
+}
+
+unittest
+{
+    import urt.mem : alloc, free;
+    import manager.base : BaseObject;
+    import protocol.zigbee.coordinator : ZigbeeCoordinator;
+
+    static final class TestBackend : ZigbeeBackend
+    {
+    nothrow @nogc:
+        uint cancels;
+        bool released;
+        ZigbeeResult outcome = ZigbeeResult.pending;
+
+        this(ZigbeeInterface iface)
+        {
+            super(iface);
+        }
+
+        void answered(ZigbeeResult result, ZDOStatus, const(ubyte)[], void*)
+        {
+            outcome = result;
+        }
+
+        override void release()
+        {
+            released = true;
+        }
+
+        override inout(BaseObject) foundation() inout pure
+            => null;
+        override CompletionStatus startup()
+            => CompletionStatus.continue_;
+        override CompletionStatus shutdown()
+            => CompletionStatus.complete;
+        override void detach() {}
+        override ZigbeeResult send(ubyte, ref const APSFrame, const(ubyte)[], ubyte)
+            => ZigbeeResult.success;
+        override void cancel(ubyte)
+        {
+            assert(!released);
+            ++cancels;
+        }
+        override void resolve_sender(ushort, ushort) {}
+        override ushort pan_id() const pure
+            => 0x1234;
+        override ushort node_id() const pure
+            => 0;
+        override EUI64 eui() const pure
+            => EUI64(2, 1, 2, 3, 4, 5, 6, 1);
+        override ubyte channel() const pure
+            => 15;
+    }
+
+    // the radio releases its backend when freed
+    TestBackend first, second;
+    scope(exit)
+    {
+        free(first);
+        free(second);
+    }
+    auto radios = Collection!ZigbeeInterface();
+    auto radio = radios.create("replace-backend", ObjectFlags.disabled);
+    scope(exit) free(radio);
+    scope(exit) radios.remove(radio);
+    auto coord = alloc!ZigbeeCoordinator(CID(3));
+    scope(exit) free(coord);
+    first = alloc!TestBackend(radio);
+    second = alloc!TestBackend(radio);
+
+    radio.set_backend(first);
+    assert(coord.iface(radio).succeeded);
+    coord.set_test_pan(0x1234);
+    scope(exit) coord.set_test_pan(0xFFFF);
+    radio.set_test_running(true);
+    scope(exit) radio.set_test_running(false);
+    radio.router(coord);
+    scope(exit) radio.router(null);
+    ZigbeeNode owner = coord;
+    assert(owner.startup() == CompletionStatus.complete);
+    scope(exit) owner.release_interface();
+
+    // the coordinator aborts its request inside the replacement
+    ubyte[3] request;
+    assert(coord.send_zdo_message(42, ZDOCluster.node_desc_req, request[], PCP.be, &first.answered) >= 0);
+    radio.set_backend(second);
+    assert(first.released && first.outcome == ZigbeeResult.aborted);
+    assert(first.cancels + second.cancels > 0);
 }

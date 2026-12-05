@@ -22,10 +22,11 @@ import manager.element;
 import protocol.zigbee;
 import protocol.zigbee.aps;
 import protocol.zigbee.client;
+import protocol.zigbee.router;
+import protocol.zigbee.coordinator;
 version (zigbee_ezsp)
 {
     import protocol.ezsp.client;
-    import protocol.zigbee.coordinator;
     import protocol.zigbee.ezsp;
 }
 
@@ -88,7 +89,7 @@ nothrow @nogc:
 
     void update() {}
 
-    void coordinator_changed() {}
+    void extend_timeout(EUI64 eui) {}
 
     abstract void resolve_sender(ushort pan_id, ushort sender);
 
@@ -178,6 +179,9 @@ nothrow @nogc:
     bool network_up() const pure
         => _network_up;
 
+    bool is_router() const pure
+        => _router !is null;
+
     // API...
 
     final override void abort(int msg_handle, MessageState reason = MessageState.aborted)
@@ -207,23 +211,24 @@ nothrow @nogc:
     final override ubyte tx_floor() const
         => _queue.floor();
 
-    version (zigbee_ezsp)
+    void extend_timeout(EUI64 eui)
     {
-        bool is_coordinator() const pure
-            => _coordinator !is null;
-
-        void attach_coordiantor(ZigbeeCoordinator coordinator)
-        {
-            _coordinator = coordinator;
-            if (_backend)
-                _backend.coordinator_changed();
-            mark_set!(typeof(this), "pan-id")();
-            restart();
-        }
-
-        package inout(ZigbeeCoordinator) coordinator() inout pure
-            => _coordinator;
+        if (_backend)
+            _backend.extend_timeout(eui);
     }
+
+    bool is_coordinator() const pure
+        => coordinator !is null;
+
+    package inout(ZigbeeRouter) router() inout pure
+        => _router;
+    package void router(ZigbeeRouter value)
+    {
+        _router = value;
+    }
+
+    package inout(ZigbeeCoordinator) coordinator() inout pure
+        => dyn_cast!ZigbeeCoordinator(_router);
 
 protected:
 
@@ -396,18 +401,7 @@ package:
         }
         _backend = backend;
         _network_up = false;
-        restart_network();
-    }
-
-    // only a running interface signals a restart, and the coordinator initialises while it is still starting
-    void restart_network()
-    {
         restart();
-        version (zigbee_ezsp)
-        {
-            if (_coordinator)
-                _coordinator.restart();
-        }
     }
 
     version (unittest)
@@ -537,8 +531,7 @@ private:
     }
 
     ZigbeeBackend _backend;
-    version (zigbee_ezsp)
-        ZigbeeCoordinator _coordinator;
+    ZigbeeRouter _router;
 
     bool _network_up;
     ubyte _max_in_flight = 3;
@@ -576,87 +569,4 @@ private:
             _pending.remove(t);
         }
     }
-}
-
-version (zigbee_ezsp)
-unittest
-{
-    import protocol.zigbee.zdo;
-
-    static final class TestBackend : ZigbeeBackend
-    {
-    nothrow @nogc:
-        uint cancels;
-        bool released;
-        ZigbeeResult outcome = ZigbeeResult.pending;
-
-        this(ZigbeeInterface iface)
-        {
-            super(iface);
-        }
-
-        void answered(ZigbeeResult result, ZDOStatus, const(ubyte)[], void*)
-        {
-            outcome = result;
-        }
-
-        override void release()
-        {
-            released = true;
-        }
-
-        override inout(BaseObject) foundation() inout pure
-            => null;
-        override CompletionStatus startup()
-            => CompletionStatus.continue_;
-        override CompletionStatus shutdown()
-            => CompletionStatus.complete;
-        override void detach() {}
-        override ZigbeeResult send(ubyte, ref const APSFrame, const(ubyte)[], ubyte)
-            => ZigbeeResult.success;
-        override void cancel(ubyte)
-        {
-            assert(!released);
-            ++cancels;
-        }
-        override void resolve_sender(ushort, ushort) {}
-        override ushort pan_id() const pure
-            => 0x1234;
-        override ushort node_id() const pure
-            => 0;
-        override EUI64 eui() const pure
-            => EUI64(2, 1, 2, 3, 4, 5, 6, 1);
-        override ubyte channel() const pure
-            => 15;
-    }
-
-    // the radio releases its backend when freed
-    TestBackend first, second;
-    scope(exit)
-    {
-        free(first);
-        free(second);
-    }
-    auto radios = Collection!ZigbeeInterface();
-    auto radio = radios.create("replace-backend", ObjectFlags.disabled);
-    scope(exit) free(radio);
-    scope(exit) radios.remove(radio);
-    auto coord = alloc!ZigbeeCoordinator(CID(3));
-    scope(exit) free(coord);
-    first = alloc!TestBackend(radio);
-    second = alloc!TestBackend(radio);
-
-    radio.set_backend(first);
-    assert(coord.iface(radio).succeeded);
-    coord.set_test_pan(0x1234);
-    scope(exit) coord.set_test_pan(0xFFFF);
-    radio.set_test_running(true);
-    scope(exit) radio.set_test_running(false);
-
-    // the coordinator aborts its request inside the replacement
-    ubyte[3] request;
-    assert(coord.send_zdo_message(42, ZDOCluster.node_desc_req, request[], PCP.be, &first.answered) >= 0);
-    radio.set_backend(second);
-    assert(first.released && first.outcome == ZigbeeResult.aborted);
-    assert(first.cancels + second.cancels > 0);
 }
