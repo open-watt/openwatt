@@ -747,9 +747,14 @@ with `/interface/usb` proven against them: host enumeration, identity, configura
 Remaining, roughly in order:
 
 - **Data path.** `usb_claim_interface` and non-control transfers are declared and TODO in urt and
-  the loopback. `USBInterface.transmit` is TODO: transfers ride as `PacketType.usb` packets with a
-  header carrying the peer, endpoint, transfer type, status and setup, IN transfers armed by the
-  consumer, and per-endpoint FIFO order.
+  the loopback. `PacketType.usb` packets carry the transfer (`UsbFrame`), and a packet's page goes
+  to the driver and back with the `UsbTransfer` parked in its own headroom (proven on the loopback
+  for control IN and OUT). `USBInterface.transmit` and completion dispatch are TODO, with IN
+  transfers armed by the consumer and per-endpoint FIFO order.
+- **DMA-capable pages.** The pool does not promise DMA-capable memory, and on a target where it is
+  not (MT7621 KSEG, ESP32 PSRAM) the backend would bounce. The pool needs a DMA category, or the
+  USB allocator needs a DMA page source. Armed IN pages are pinned until they complete, so arming
+  depth needs a budget, and the reclaimer should cancel armed INs under pressure.
 - **Function drivers as dynamic objects.** On attach the port matches each function (class codes,
   or VID:PID for vendor class) against a registry of driver backends and creates the native object
   with `ObjectFlags.dynamic`: a `SerialStream` for ACM/FTDI/CP210x/CH34x (so `SerialStream` splits
