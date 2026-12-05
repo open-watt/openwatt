@@ -22,8 +22,10 @@ import protocol.http.server : HTTPServer;
 import protocol.http;
 import protocol.http.message;
 import protocol.http.server;
+import protocol.ip : IPProtocol, IPv4Header, IPv6Header;
 
 import router.iface;
+import router.iface.endpoint : UdpHeader;
 import protocol.ip.tcp_stream;
 import protocol.tls;
 
@@ -667,65 +669,35 @@ private:
         if (!running)
             return;
 
-        struct UDPHeader
-        {
-            ushort src_port;
-            ushort dst_port;
-            ushort length;
-            ushort checksum;
-        }
-
         if (p.eth.ether_type == EtherType.ip4)
         {
-            struct IPv4Header
-            {
-                ubyte version_ihl;
-                ubyte dscp_ecn;
-                ushort total_length;
-                ushort identification;
-                ushort flags_fragment_offset;
-                ubyte ttl;
-                ubyte protocol;
-                ushort header_checksum;
-                IPAddr src_addr;
-                IPAddr dst_addr;
-            }
-
-            ref IPv4Header ip4 = *cast(IPv4Header*)p.data.ptr;
-            if (ip4.protocol != Protocol.udp)
+            ref const IPv4Header ip4 = *cast(const(IPv4Header)*)p.data.ptr;
+            if (ip4.protocol != IPProtocol.udp)
                 return;
-            ref UDPHeader udp = *cast(UDPHeader*)(p.data.ptr + (ip4.version_ihl & 0x0F) * 4);
+            ref const UdpHeader udp = *cast(const(UdpHeader)*)(p.data.ptr + ip4.ihl * 4);
 
-            if (ip4.dst_addr == mDNSMulticastAddress)
+            IPAddr dst = IPAddr(ip4.dst);
+            if (dst == mDNSMulticastAddress)
             {
                 // incoming mDNS request...
             }
-            else if (ip4.dst_addr != LLMNRMulticastAddress)
+            else if (dst != LLMNRMulticastAddress)
             {
                 // incoming LLMNR request...
             }
         }
         else
         {
-            struct IPv6Header
-            {
-                ubyte[4] version_tc_flowlabel;
-                ushort payload_length;
-                ubyte next_header;
-                ubyte hop_limit;
-                IPv6Addr src_addr;
-                IPv6Addr dst_addr;
-            }
-
-            ref IPv6Header ip6 = *cast(IPv6Header*)p.data.ptr;
-            if (ip6.next_header != Protocol.udp)
+            ref const IPv6Header ip6 = *cast(const(IPv6Header)*)p.data.ptr;
+            if (ip6.next_header != IPProtocol.udp)
                 return;
-            ref UDPHeader udp = *cast(UDPHeader*)(p.data.ptr + IPv6Header.sizeof);
+            ref const UdpHeader udp = *cast(const(UdpHeader)*)(p.data.ptr + IPv6Header.sizeof);
 
-            if (ip6.dst_addr == mDNSv6MulticastAddress)
+            IPv6Addr dst = ip6.dst_addr;
+            if (dst == mDNSv6MulticastAddress)
             {
             }
-            else if (ip6.dst_addr != LLMNRv6MulticastAddress)
+            else if (dst != LLMNRv6MulticastAddress)
             {
             }
         }

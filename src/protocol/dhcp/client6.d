@@ -4,8 +4,6 @@ version (inet6):
 version (UseInternalIPStack):
 
 import urt.array;
-import urt.endian;
-import urt.hash : internet_checksum;
 import urt.inet;
 import urt.lifetime;
 import urt.log;
@@ -21,13 +19,12 @@ import manager.expression : NamedArgument;
 
 import protocol.dhcp.message6;
 import protocol.ip.address;
+import protocol.ip.nd : link_local_of;
 import protocol.ip.pool;
-import protocol.ip : IPv6Header, IPProtocol, pseudo_header_checksum_v6;
 
 import router.iface;
+import router.iface.endpoint : UDPEndpoint, UDPReceiveInfo, udp_open;
 import router.iface.ethernet;
-import router.iface.mac;
-import router.iface.packet;
 
 //version = DebugDHCP6;
 
@@ -72,7 +69,6 @@ nothrow @nogc:
         if (_subscribed)
         {
             _iface.unsubscribe(&iface_state_change);
-            _iface.unsubscribe(&incoming_packet);
             _subscribed = false;
         }
         _iface = value;
@@ -122,9 +118,23 @@ protected:
         if (!_iface || !_iface.link_up)
             return CompletionStatus.continue_;
 
+        if (!_udp)
+        {
+            IPv6Addr link_local = link_local_of(_iface);
+            if (link_local == IPv6Addr.any)
+                return CompletionStatus.continue_;
+            InetAddress local = InetAddress(link_local, dhcp6_client_port, 0, _iface.scope_id);
+            _udp = udp_open(&local, null, &on_datagram);
+            if (!_udp)
+            {
+                log.error("cannot bind ", local);
+                return CompletionStatus.error;
+            }
+            _udp.outbound_interface(_iface);
+        }
+
         if (!_subscribed)
         {
-            _iface.subscribe(&incoming_packet, PacketFilter(ether_type: EtherType.ip6), null);
             _iface.subscribe(&iface_state_change);
             _subscribed = true;
         }
@@ -145,8 +155,12 @@ protected:
         if (_subscribed)
         {
             _iface.unsubscribe(&iface_state_change);
-            _iface.unsubscribe(&incoming_packet);
             _subscribed = false;
+        }
+        if (_udp)
+        {
+            _udp.close();
+            _udp = null;
         }
 
         _lease.clear();
@@ -186,6 +200,7 @@ private:
     ObjectRef!BaseInterface _iface;
     bool _request_address = true;
     bool _request_prefix;
+    UDPEndpoint* _udp;
     bool _subscribed;
     bool _retransmit_armed;
     bool _lease_timer_armed;
@@ -353,10 +368,8 @@ private:
     // IAs we want, carrying current bindings as hints where we have them.
     void send_ia_message(Dhcp6MsgType type)
     {
-        import protocol.ip.nd : link_local_for;
-
         EthernetStation s = station;
-        if (!s)
+        if (!s || !_udp)
             return;
 
         Dhcp6Build b;
@@ -403,37 +416,17 @@ private:
         version (DebugDHCP6)
             log.debug_("send ", type, " txid=", _txid);
 
-        b.transmit(s, link_local_for(s.mac), dhcp6_multicast, ether_multicast_dhcp6, dhcp6_client_port, dhcp6_server_port);
+        if (b.complete)
+            _udp.sendto(b.payload, InetAddress(dhcp6_multicast, dhcp6_server_port, 0, _iface.scope_id));
     }
 
-    void incoming_packet(const(Packet)* pkt, BaseInterface, PacketDirection dir, void* user_data)
+    void on_datagram(UDPEndpoint*, const(void)[] data, ref UDPReceiveInfo info)
     {
-        if (pkt.type != PacketType.ethernet || pkt.eth.ether_type != EtherType.ip6)
-            return;
-
-        const(ubyte)[] frame = cast(const(ubyte)[])pkt.data;
-        if (frame.length < IPv6Header.sizeof + 8 + 4)
-            return;
-        const ip = cast(const IPv6Header*)frame.ptr;
-        if (ip.version_ != 6 || ip.next_header != IPProtocol.udp)
-            return;
-        size_t udp_len = ip.payload_length.bigEndianToNative!ushort;
-        if (IPv6Header.sizeof + udp_len > frame.length || udp_len < 8)
-            return;
-
-        const(ubyte)[] udp = frame[IPv6Header.sizeof .. IPv6Header.sizeof + udp_len];
-        if (udp[0 .. 2].bigEndianToNative!ushort != dhcp6_server_port)
-            return;
-        if (udp[2 .. 4].bigEndianToNative!ushort != dhcp6_client_port)
-            return;
-        if (udp[4 .. 6].bigEndianToNative!ushort != udp_len)
-            return;
-        ushort pseudo = pseudo_header_checksum_v6(ip.src, ip.dst, cast(uint)udp_len, IPProtocol.udp);
-        if (internet_checksum(udp, pseudo) != 0)
+        if (info.source.port != dhcp6_server_port)
             return;
 
         Dhcp6Parse p;
-        if (!p.init(udp[8 .. $]))
+        if (!p.init(cast(const(ubyte)[])data))
             return;
         if (p.txid != _txid)
             return;
@@ -821,10 +814,6 @@ private:
             reset(state);
     }
 }
-
-
-// 33:33 mapping of ff02::1:2
-enum MACAddress ether_multicast_dhcp6 = MACAddress(0x33, 0x33, 0x00, 0x01, 0x00, 0x02);
 
 
 unittest

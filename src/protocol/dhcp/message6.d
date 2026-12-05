@@ -3,15 +3,12 @@ module protocol.dhcp.message6;
 version (inet6):
 
 import urt.endian;
-import urt.hash;
 import urt.inet;
 
-import protocol.ip : IPv6Header, IPProtocol, pseudo_header_checksum_v6;
+import protocol.ip : IPv6Header;
 
-import router.iface;
-import router.iface.ethernet;
+import router.iface.endpoint : UdpHeader;
 import router.iface.mac;
-import router.iface.packet;
 
 nothrow @nogc:
 
@@ -105,22 +102,19 @@ struct IaPrefix
 }
 
 
-enum size_t dhcp6_build_buf_size = 1280;
-static assert(dhcp6_build_buf_size <= ushort.max);
+enum size_t dhcp6_build_buf_size = 1280 - IPv6Header.sizeof - UdpHeader.sizeof;
 
 struct Dhcp6Build
 {
 nothrow @nogc:
-    enum size_t payload_start = IPv6Header.sizeof + UdpHeader.sizeof;
-
     bool complete() const pure => !failed && open_option == 0;
-    const(ubyte)[] payload() const pure => complete ? buf[payload_start .. offset] : null;
+    const(ubyte)[] payload() const pure => complete ? buf[0 .. offset] : null;
 
     void start(Dhcp6MsgType type, uint txid)
     {
         failed = type < Dhcp6MsgType.solicit || type > Dhcp6MsgType.info_request;
         open_option = 0;
-        offset = payload_start;
+        offset = 0;
         if (failed)
             return;
         buf[offset++] = type;
@@ -238,38 +232,8 @@ nothrow @nogc:
         end_option(body_);
     }
 
-    bool transmit(EthernetStation iface, IPv6Addr src, IPv6Addr dst, MACAddress eth_dst, ushort src_port, ushort dst_port)
-    {
-        if (!complete)
-            return false;
-        ubyte[] frame = buf[0 .. offset];
-        size_t udp_len = offset - IPv6Header.sizeof;
-
-        auto ip = cast(IPv6Header*)frame.ptr;
-        ip.ver_tc_flow[] = 0;
-        ip.ver_tc_flow[0] = 0x60;
-        ip.payload_length = nativeToBigEndian(cast(ushort)udp_len);
-        ip.next_header = IPProtocol.udp;
-        ip.hop_limit = dst.is_multicast ? 1 : 64;
-        ip.src_addr = src;
-        ip.dst_addr = dst;
-
-        auto u = cast(UdpHeader*)(frame.ptr + IPv6Header.sizeof);
-        u.src_port = nativeToBigEndian(src_port);
-        u.dst_port = nativeToBigEndian(dst_port);
-        u.length = nativeToBigEndian(cast(ushort)udp_len);
-        u.checksum[] = 0;
-        ushort pseudo = pseudo_header_checksum_v6(ip.src, ip.dst, cast(uint)udp_len, IPProtocol.udp);
-        ushort cc = internet_checksum(frame[IPv6Header.sizeof .. $], pseudo);
-        if (cc == 0)
-            cc = 0xFFFF;
-        u.checksum = nativeToBigEndian(cc);
-
-        return iface.send(eth_dst, frame, EtherType.ip6) >= 0;
-    }
-
 private:
-    align(size_t.alignof) ubyte[dhcp6_build_buf_size] buf = void;
+    ubyte[dhcp6_build_buf_size] buf = void;
     ushort offset;
     ushort open_option;
     bool failed = true;
@@ -292,15 +256,6 @@ private:
             return;
         buf[offset .. offset + data.length] = data[];
         offset += data.length;
-    }
-
-    struct UdpHeader
-    {
-    align(1):
-        ubyte[2] src_port;
-        ubyte[2] dst_port;
-        ubyte[2] length;
-        ubyte[2] checksum;
     }
 }
 
@@ -502,7 +457,7 @@ unittest
     assert(b.failed && b.offset == 0);
 
     ubyte[dhcp6_build_buf_size] data;
-    enum capacity = dhcp6_build_buf_size - Dhcp6Build.payload_start - 8;
+    enum capacity = dhcp6_build_buf_size - 8;
     b.start(Dhcp6MsgType.reply, 1);
     b.add_option(Dhcp6Option.server_id, data[0 .. capacity]);
     assert(b.complete && b.offset == dhcp6_build_buf_size);
@@ -511,7 +466,6 @@ unittest
     b.put_u32(1);
     b.add_option(Dhcp6Option.rapid_commit, null);
     assert(!b.complete && b.payload.length == 0 && b.buf == saved);
-    assert(!b.transmit(null, IPv6Addr.any, IPv6Addr.any, MACAddress.init, 546, 547));
 
     b.start(Dhcp6MsgType.reply, 2);
     b.add_option(Dhcp6Option.server_id, data[0 .. capacity + 1]);
@@ -524,7 +478,6 @@ unittest
     size_t outer = b.begin_ia(Dhcp6Option.ia_na, 1, 0, 0);
     size_t inner = b.begin_option(Dhcp6Option.ia_addr);
     assert(!b.complete && b.payload.length == 0);
-    assert(!b.transmit(null, IPv6Addr.any, IPv6Addr.any, MACAddress.init, 546, 547));
     b.end_option(outer);
     b.end_option(inner);
     assert(b.failed);
