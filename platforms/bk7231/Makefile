@@ -36,7 +36,7 @@ CFLAGS += -DCFG_SUPPORT_ALIOS=0 -DCFG_SUPPORT_RTT=0 -DCFG_OS_FREERTOS=1
 # lsig_monitor.c uses AliOS-only WLAN_ENC_* enums unconditionally.
 CFLAGS += -DWLAN_ENC_OPEN=0 -DWLAN_ENC_WEP=1 -DWLAN_ENC_CCMP=2 -DWLAN_ENC_TKIP=3
 
-S := $(BK_SDK)
+S := $(if $(filter bdk,$(BK_SDK_FLAVOR)),$(BK_BDK_ROOT),$(BK_SDK))
 
 CFLAGS += -I$(S)/common
 CFLAGS += -I$(S)/app -I$(S)/app/config
@@ -286,6 +286,21 @@ ifeq ($(BK_NATIVE_AP),1)
 SHIM_SRCS += $(URT_BK)/rw_ap.c
 endif
 
+ifeq ($(BK_SDK_FLAVOR),bdk)
+# The BDK archive uses the BDK headers and sources from the same checkout.
+bdk_paths = $(subst $(S)/common,$(S)/include,$(subst $(S)/ip/,$(S)/driver/wifi/,$(subst $(S)/components/hostapd-2.5/,$(S)/components/wpa_supplicant-2.9/,$(subst $(S)/func/,$(S)/components/,$(1)))))
+CFLAGS := $(call bdk_paths,$(filter-out -DWLAN_ENC_%,$(CFLAGS)))\
+    -I$(abspath $(BUILDDIR))/config -DWIFI_BLE_COEXIST -DOW_BEKEN_BDK=1 \
+    -I$(S)/components/wpa_supplicant-2.9/wpa_supplicant -I$(S)/app/http -I$(S)/components/rf_use
+SRCS := $(filter-out $(S)/func/uart_debug/cmd_evm.c $(S)/func/uart_debug/cmd_rx_sensitivity.c \
+    $(S)/func/hostapd-2.5/% $(S)/func/bk7011_cal/%.c $(S)/func/rf_test/%.c \
+    $(S)/driver/ble_5_x_rw/ble_pub/app/src/app_ble_task.c,$(SRCS))
+SRCS := $(call bdk_paths,$(subst /pwm/pwm_new.c,/pwm/pwm_bk7231n.c,$(subst /app/app_bk.c,/app/app.c,$(subst /uart/uart_bk.c,/uart/uart.c,$(SRCS)))))
+CFLAGS += -I$(S)/driver/calendar -I$(S)/driver/spi -I$(S)/components/ble_wifi_exchange
+SRCS += $(S)/driver/calendar/calendar.c $(S)/driver/spi/spi_bk7231n.c $(S)/components/ble_wifi_exchange/ble_wifi_port.c
+SDK_CONFIG := $(BUILDDIR)/config/sys_config.h
+endif
+
 OBJS := $(patsubst $(S)/%.c,$(BUILDDIR)/%.o,$(SRCS))
 OBJS += $(patsubst $(URT_BK)/%.c,$(BUILDDIR)/urt/%.o,$(SHIM_SRCS))
 
@@ -294,6 +309,12 @@ sh_quote = '$(subst ','"'"',$(1))'
 .PHONY: all clean FORCE
 
 all: $(OUTPUT)
+
+ifneq ($(SDK_CONFIG),)
+$(SDK_CONFIG): $(S)/app/config/sys_config_bk7231n.h
+	@mkdir -p $(dir $@)
+	cp $< $@
+endif
 
 $(OUTPUT): $(OBJS) $(BUILDDIR)/archive-inputs Makefile
 	@mkdir -p $(dir $@)
@@ -313,11 +334,11 @@ $(BUILDDIR)/compile-flags: FORCE
 	@printf '%s\n' $(call sh_quote,$(CC)) $(call sh_quote,$(CPPFLAGS)) $(call sh_quote,$(CFLAGS)) $(call sh_quote,$(abspath $(S))) $(call sh_quote,$(abspath $(URT_BK))) > $@.tmp
 	@if cmp -s $@.tmp $@; then rm -f $@.tmp; else mv -f $@.tmp $@; fi
 
-$(BUILDDIR)/%.o: $(S)/%.c $(BUILDDIR)/compile-flags Makefile
+$(BUILDDIR)/%.o: $(S)/%.c $(BUILDDIR)/compile-flags Makefile $(SDK_CONFIG)
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -MMD -MP -MF $(@:.o=.d) -MT $@ -c $< -o $@
 
-$(BUILDDIR)/urt/%.o: $(URT_BK)/%.c $(BUILDDIR)/compile-flags Makefile
+$(BUILDDIR)/urt/%.o: $(URT_BK)/%.c $(BUILDDIR)/compile-flags Makefile $(SDK_CONFIG)
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -MMD -MP -MF $(@:.o=.d) -MT $@ -c $< -o $@
 
