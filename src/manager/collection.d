@@ -165,7 +165,7 @@ package template CollectionTypeInfoOf(Type)
         else
             enum const(void)* dyn_parent = &DynTypeOf!Super.info;
 
-        __gshared immutable CollectionTypeInfo info = cast(immutable)CollectionTypeInfo(DynTypeInfo(StringLit!(Type.type_name), dyn_parent), StringLit!_path, Type.collection_id, all_properties!Type(), create_instance, collection_root, _syncable);
+        __gshared immutable CollectionTypeInfo info = cast(immutable)CollectionTypeInfo(DynTypeInfo(StringLit!(Type.type_name), dyn_parent), StringLit!_path, Type.collection_id, PropertyList(property_strip!Type), create_instance, collection_root, _syncable);
     }
 }
 
@@ -194,7 +194,7 @@ struct CollectionTypeInfo
     alias dyn_type this;
     String path;
     CollectionType collection_id;
-    const(Property*)[] properties;
+    PropertyList properties;
     CreateFun create;
     bool collection_root;
     bool syncable = true;

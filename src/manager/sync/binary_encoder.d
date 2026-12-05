@@ -115,8 +115,9 @@ nothrow @nogc:
         // including read-only ones - proxies can't recompute derived state
         auto props = obj.properties();
         ulong set_bits = obj.props_set;
-        foreach (i, p; props)
+        foreach (i; 0 .. props.length)
         {
+            auto p = props[i];
             if (!(set_bits & (ulong(1) << i)) || !p.get || p.name[] == "type")
                 continue;
             _buf.put_str(p.name[]);
@@ -1066,7 +1067,7 @@ nothrow @nogc:
 
             ulong sent_bits = 0;
             auto props = obj.properties();
-            foreach (i, p; props)
+            foreach (i; 0 .. props.length)
             {
                 ulong mask = ulong(1) << i;
                 if (!(dirty & mask))
@@ -1076,6 +1077,7 @@ nothrow @nogc:
                     encode_set(peer, obj, i, 0);
                 else
                 {
+                    auto p = props[i];
                     debug assert_reset_matches_init(obj, *p);
                     encode_reset(peer, obj.id, p.name[], 0);
                 }
