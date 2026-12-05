@@ -114,7 +114,7 @@ relevant here:
 
 - `make CONFIG=unittest` then run `./bin/x86_64_linux_unittest/openwatt_test`.
 - `src/router/iface/ethernet.d` compiles on every target, including switch-tier
-  and headless builds, so check a `FEATURES=switch` build too.
+  and headless builds, so check a `MODULES=l2` build too.
 - CI runs a baremetal matrix; `baremetal (bl808)` is the only 64-bit target that
   compiles the internal IP stack, so it catches size_t narrowing bugs the desktop
   jobs cannot see.

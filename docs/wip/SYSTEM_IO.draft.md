@@ -21,7 +21,7 @@ buttons and an RGB LED), and later smart bulbs.
   does with it is declared on the system side, by aliasing, never by flags on the hardware.
 - Structure is declared; behaviour comes from ownership. Nesting never generates an automation.
 - Recovery must not depend on configuration, the automation engine or the network. It lives in
-  `manager` and works in every `FEATURES` tier.
+  `manager` and works in every module set.
 - A factory reset is a deliberate act, as in the boot guard (#747). It takes either a long hold
   with visible stages or an explicit command.
 - Board wiring belongs in `system.conf`, which states what the board is and runs under every

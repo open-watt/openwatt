@@ -21,8 +21,10 @@ make BOARD=smartevse-v30 PLATFORM=esp32
 A board lives at `platforms/<family>/boards/<name>/` and contains:
 
 - `board.mk`, required. It declares `BOARD_PLATFORM`, `BOARD_FLASH_SIZE`, and
-  `BOARD_PSRAM_SIZE`. Product defaults such as `FEATURES`, `HEADLESS` and
-  `TINY` also belong here. Use `?=` for values users may override. The board's
+  `BOARD_PSRAM_SIZE`. Product defaults such as `TINY` and the module set
+  also belong here: `DEFAULT_MODULES = ...` replaces the platform's default set,
+  composed from the named sets in `features.mk`, and `BOARD_WITH` and
+  `BOARD_WITHOUT` adjust it. Use `?=` for values users may override. The board's
   own D version idents go in `BOARD_VERSIONS` (comma-separated), never
   `VERSIONS`: a caller's `VERSIONS` on the command line would silently replace
   them.
@@ -31,7 +33,7 @@ A board lives at `platforms/<family>/boards/<name>/` and contains:
   A board on a part whose clock is configured rather than fixed (MT7621) sets
   `BOARD_CPU_HZ`, so timekeeping reads the counter directly instead of scaling
   a clock measured at boot; boot reports a board value the part disagrees with.
-  An embedded board with an SFP cage sets `SFP ?= 1`; the cage and
+  An embedded board with an SFP cage sets `BOARD_WITH := sfp`; the cage and
   `/interface/sfp` are not built for embedded targets otherwise.
 - `system.conf`, required. It replaces the platform's baked-in startup script.
 - `sdkconfig.defaults`, required for Espressif boards. ESP-IDF applies it after
