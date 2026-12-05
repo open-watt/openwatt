@@ -1061,7 +1061,8 @@ one primitive (most belong in urt) and its copies deleted:
 ## Native Zigbee stack (`zigbee_nwk`)
 
 `/interface/zigbee wpan=...` runs NWK and APS in OpenWatt as a receiver-on end device joining by MAC
-association, or as a router when a `/protocol/zigbee/router` is on the interface. Codecs, security and the join and data paths are unit-tested against a fake radio. On
+association, as a router when a `/protocol/zigbee/router` is on the interface, or as the coordinator
+and trust center of a network it forms when a `/protocol/zigbee/coordinator` is. Codecs, security and the join and data paths are unit-tested against a fake radio. On
 an ESP32-C5 it joins an EZSP coordinator's live network (association, transport key, device
 announce) and, with a `/protocol/zigbee/node` on the interface to answer ZDO, the coordinator's
 interview completes. No sniffer has watched it. That was before the layers were rewritten for size. Since then a C6 has joined OpenWatt's own coordinator on a C5, been interviewed, and joined again by itself after its radio lost a transmit.
@@ -1146,14 +1147,21 @@ interview completes. No sniffer has watched it. That was before the layers were 
   many-to-one route is not reported to the concentrator; multicast is not routed. Eight relayed
   frames at most are held at once, and more are dropped.
 - **Native router table and queue limits.** Relayed frames share eight slots between the radio,
-  route waits and broadcast jitter, so a slow discovery starves relaying. The discovery and route
-  tables evict live entries round robin.
+  route waits, sleepy children's polls and broadcast jitter, so a slow discovery starves relaying.
+  The discovery and route tables evict live entries round robin.
 - **Native relay gaps.** The discover-route field is ignored on relay; multicast frames are routed
   as unicast to the group id; a unicast route request addressed to us starts a discovery of our own
   address; a neighbour's leave is ignored by a router. A failed source-routed relay reports non-tree
   link failure instead of source route failure. The broadcast transaction table evicts live entries
   and spends slots on link status; a route reply naming a broadcast or our own address installs a
   junk route; broadcasts to 0xFFFB are dropped.
+- **Native coordinator review leftovers.** Association is not authenticated, so whoever completes
+  one in a child's name, acknowledgements included, takes its place and reopens its old frames to
+  replay. A child that joins again is refused until the radio reports its key delivered, so an
+  announcement that overtakes the report is lost. `_trust_center_counter` serves both directions on
+  a coordinator. Route replies are sent on behalf of router children too. There is no PAN id
+  conflict check. Tests are missing for a leave in another device's name and for route requests for
+  a child.
 - **A native router never notices it has lost the network.** An end device fails after its parent
   stops acknowledging; a router with no neighbours left keeps running.
 - **The native router has relayed for one other radio only.** On the C5 it joins the live network as
@@ -1163,9 +1171,44 @@ interview completes. No sniffer has watched it. That was before the layers were 
 - **EZSP router mode is still unimplemented.** `ZigbeeRouter` no longer reaches into EZSP (the
   id-conflict, route-error and poll handlers live in the EZSP backend), but an NCP on router
   firmware still fails to start as an interface.
-- **After the router: the same split for `ZigbeeCoordinator`**, with the trust center role:
-  network formation, address assignment, key distribution. It drives EZSP directly today and is
-  built only with `zigbee_ezsp`.
+- **The native coordinator has had one child at a time on the air.** A C6 joins a C5 coordinator
+  (beacon, association, transport key) as an end device or a router, the coordinator's controller
+  interviews it and itself, and the leave is noticed. A C6 made to act as a sleepy child was sent a
+  waiting frame for each poll, in order. A second child and anything from another vendor's stack are
+  unit-tested at most. A radio that filters by address needs telling it is the PAN coordinator,
+  which ESP has `esp_ieee802154_set_coordinator` for. ESP acknowledges every poll with frame pending
+  set unless its pending table is used, so a child with nothing waiting listens until it gives up.
+- **A join fails outright while either board scans BLE.** With `ble1` running on both, the C6
+  sent thirty beacon requests and heard no beacon; with it disabled the join is immediate. The
+  transmit-side coexistence priority does nothing for reception.
+- **The C6 took one task watchdog reset** while joined with BLE scanning and its transmits
+  failing. It did not recur with BLE off and its cause is not known.
+- **A ZDO request that reaches a node before it is running is dropped.** The coordinator asks a
+  new child for its node descriptor at once, which a `/protocol/zigbee/node` still starting
+  never hears; only a controller's retry gets the answer.
+- **The native coordinator always permits joining**, to anyone holding the well-known link key.
+  It needs a permit-join window (ZDO `Mgmt_Permit_Joining_req` and a console command) before it
+  runs beside a live network, where a device looking to rejoin would find it.
+- **The native trust center does the minimum**: it sends the network key to a device that
+  associates with it directly. Absent: joins through another router (update-device in, tunnelled
+  transport key out), the Zigbee 3.0 link key exchange (request, verify and confirm key),
+  rejoins, key rotation, install codes, and removing a device (`remove-device`, leave request).
+- **Nothing of a native network survives a restart** of the board, the interface or the radio, so a
+  coordinator whose radio loses one transmit result, and is restarted for it, loses its network too.
+  The network key, the PAN identity when it is not configured, both frame counters and the child
+  table are made afresh. Every device must join again, and one that remembers the old trust center
+  counter rejects the new one. The key-transport counter starts at a random 31-bit value, so nonce
+  uniqueness under the well-known link key is probable, not guaranteed, until it is persisted and
+  reserved. Wants a persisted record.
+- **Native children are never aged out** and share the 24 places with the router neighbours; an
+  association beyond them goes unanswered instead of refused. A sleepy child gets its unicasts on
+  its next poll if that comes within 7.68 s, but no broadcasts, and they wait in the slots every
+  other frame uses.
+- **Channel selection on a native coordinator is the radio's channel**, or the coordinator's
+  `channel` when set; `auto` does no energy scan. Changing `pan-eui`, `pan-id` or `channel` on a
+  coordinator that runs on an NCP still asserts in `ZigbeeCoordinator.update()`.
+- **Forming and joining are not yet run on an NCP since the coordinator moved to the EZSP backend.**
+  Resuming a network, registering a changed endpoint and recovering from a lost link are.
 - **CCM* is local.** `protocol/zigbee/nwk/security.d` builds CCM*, the MMO hash and the keyed
   hash on `aes_ecb_encrypt`. Switch the CCM to urt's `aes_ccm` once open-watt/urt#276 lands.
 - **The EZSP backend's move out of `iface.d` is compile-checked and unit-tested only**; run it

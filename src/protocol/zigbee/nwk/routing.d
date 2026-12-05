@@ -24,10 +24,21 @@ enum RequestAction : ubyte
     relay,
 }
 
+// how far a device has come that asks to be our child, whether or not it already is
+enum Admission : ubyte
+{
+    none,
+    polling,
+    responding,
+    keying,
+}
+
 // milliseconds: nwkLinkStatusPeriod and nwkcRouteDiscoveryTime
 enum uint link_status_period = 15_000;
 enum uint route_discovery_time = 10_000;
 enum ubyte router_age_limit = 3;
+// link status periods an association may stand unclaimed
+enum ubyte admission_periods = 2;
 
 ubyte link_cost(ubyte lqi) pure
 {
@@ -38,7 +49,7 @@ ubyte link_cost(ubyte lqi) pure
     return cost;
 }
 
-// everything known of a device in radio range: its replay counter, and its link if it routes
+// everything known of a device in radio range: its replay counter, its link if it routes, and its standing if it is our child
 struct Node
 {
     EUI64 eui;              // on-air order
@@ -49,6 +60,14 @@ struct Node
     ubyte life;             // link status periods until a router neighbour is forgotten; 0 where it is none
     ubyte lqi;
     ubyte outgoing_cost;    // 0 until the neighbour reports hearing us
+    ubyte capability;
+    bool child;
+    Admission admission;
+    ubyte offered;          // the capability it asks to be admitted with
+    ubyte unclaimed;        // link status periods until a polling admission is given up
+
+    bool known() const pure nothrow @nogc
+        => counted || child || admission;
 }
 
 struct RoutingTables
@@ -85,7 +104,7 @@ nothrow @nogc:
         Node* vacant;
         foreach (ref n; nodes)
         {
-            if (n.counted)
+            if (n.known)
             {
                 if (same(n.eui.b.ptr, eui))
                     return &n;
@@ -96,14 +115,24 @@ nothrow @nogc:
         return vacant;
     }
 
-    pragma(inline, false) inout(Node)* find(ushort address) inout pure
+    pragma(inline, false) inout(Node)* find(ushort address, bool child) inout pure
     {
         foreach (ref n; nodes)
         {
-            if (n.life && n.address == address)
+            if (n.address == address && (n.child || n.admission == Admission.keying || (n.life && !child)))
                 return &n;
         }
         return null;
+    }
+
+    bool taken(ushort address) const pure
+    {
+        foreach (ref n; nodes)
+        {
+            if (n.address == address)
+                return true;
+        }
+        return route(address) !is null;
     }
 
     static void heard(ref Node n, ubyte lqi, ubyte outgoing_cost) pure
@@ -119,6 +148,8 @@ nothrow @nogc:
         {
             if (n.life && --n.life == 0)
                 drop(n.address, true);
+            if (n.admission == Admission.polling && --n.unclaimed == 0)
+                n.admission = Admission.none;
         }
     }
 
@@ -172,7 +203,7 @@ nothrow @nogc:
     {
         if (const(Route)* r = route(dst))
             return r.next_hop;
-        return find(dst) ? dst : none;
+        return find(dst, false) ? dst : none;
     }
 
     void add_discovery(ushort originator, ubyte id, ushort dst, ushort sender, ubyte forward_cost, uint now) pure

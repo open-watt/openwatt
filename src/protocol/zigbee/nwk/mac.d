@@ -38,15 +38,18 @@ enum ubyte zigbee_stack_profile_pro = 2;
 enum size_t mac_max_frame = 125;
 enum size_t mac_data_header = 9;
 
-// frame controls of everything sent, which start with a PAN and a destination
+// frame controls of everything sent, for addresses laid out as the name says; all but the beacon start with a PAN and a destination
 enum MacControl : ushort
 {
     data = 0x8861,                  // short to short, acknowledged
     broadcast = 0x8841,
+    beacon = 0x8000,                // from short
     beacon_request = 0x0803,        // to short, from nobody
     association_request = 0xC823,   // to short, from extended in no PAN
+    association_response = 0xCC63,  // extended to extended
     poll = 0x8863,                  // short to short
     poll_unnamed = 0xC863,          // to short, from extended
+    frame_pending = 0x0010,         // set in any of them: there is more to ask for
 }
 
 // in a beacon's superframe specification

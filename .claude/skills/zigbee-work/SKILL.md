@@ -31,9 +31,9 @@ ZigbeeInterface (protocol/zigbee/iface.d)
     ├── owns _backend: ZigbeeBackend, chosen by the property set last
     │     ├── EzspBackend (ezsp.d, module zigbee_ezsp): ezsp-client=, the NCP runs NWK + APS;
     │     │     status_handler() ← EZSP_StackStatusHandler, counter polling (200ms idle, 2s max)
-    │     └── NwkBackend (nwk/, module zigbee_nwk): wpan=, native end device;
+    │     └── NwkBackend (nwk/, module zigbee_nwk): wpan=, native end device, router or coordinator;
     │           ApsLayer (nwk/aps.d) over NwkLayer (nwk/layer.d) over WpanInterface
-    ├── _coordinator: ZigbeeCoordinator (network mgmt, zigbee_ezsp only)
+    ├── _router: ZigbeeRouter or ZigbeeCoordinator, on either backend; it decides the role
     ├── _queue (PriorityPacketQueue), _pending (Map tag→PendingMessage)
     └── _network_up, set by the backend
 

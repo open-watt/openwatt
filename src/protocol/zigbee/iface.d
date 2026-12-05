@@ -99,6 +99,10 @@ nothrow @nogc:
 
     void extend_timeout(EUI64 eui) {}
 
+    // whether a restart forms the network anew, with whatever identity the coordinator has been given
+    bool forms_anew() const pure
+        => false;
+
     abstract void resolve_sender(ushort pan_id, ushort sender);
 
     bool holds(const BaseObject foundation) const pure
@@ -233,6 +237,9 @@ nothrow @nogc:
 
     bool network_up() const pure
         => _network_up;
+
+    bool forms_anew() const pure
+        => _backend && _backend.forms_anew;
 
     bool is_router() const pure
         => _router !is null;
