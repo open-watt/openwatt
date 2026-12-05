@@ -676,10 +676,8 @@ void emit_collection(ref Array!char json, ref const Application.RegisteredType c
     json ~= ",\"properties\":{";
 
     bool first_prop = true;
-    auto props = col.type_info.properties;
-    foreach (i; 0 .. props.length)
+    foreach (prop; col.type_info.properties.range())
     {
-        auto prop = props[i];
         if (!first_prop)
             json ~= ',';
         first_prop = false;

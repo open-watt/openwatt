@@ -614,10 +614,8 @@ nothrow @nogc:
     final Variant gather(scope const(char)[][] patterns...)
     {
         auto values = Array!VariantKVP(Reserve, 16);
-        auto props = properties();
-        foreach (i; 0 .. props.length)
+        foreach (p; properties().range())
         {
-            auto p = props[i];
             if (!p.get)
                 continue;
 
@@ -796,9 +794,8 @@ private:
     {
         auto props = _typeInfo.properties;
         bool any = false;
-        foreach (i; 0 .. props.length)
+        foreach (p; props.range())
         {
-            auto p = props[i];
             if (p.elem_format)
             {
                 any = true;
@@ -1428,6 +1425,10 @@ nothrow @nogc:
     const(Property)* opIndex(size_t index) const pure
         => property_at(strip, index);
 
+    pragma(inline, true)
+    PropertyRange range() const pure
+        => PropertyRange(this);
+
     const(Property)* find(scope const(char)[] name, out size_t index) const
     {
         foreach (i; 0 .. length)
@@ -1451,6 +1452,33 @@ private:
             current = current.parent;
         return &current.local[index - current.first];
     }
+}
+
+struct PropertyRange
+{
+nothrow @nogc:
+
+    pragma(inline, true)
+    bool empty() const pure
+        => _index == _list.length;
+
+    pragma(inline, true)
+    const(Property)* front() const pure
+        => this[0];
+
+    pragma(inline, true)
+    void popFront() pure
+    {
+        ++_index;
+    }
+
+    pragma(inline, true)
+    const(Property)* opIndex(size_t offset) const pure
+        => _list[_index + offset];
+
+private:
+    PropertyList _list;
+    uint _index;
 }
 
 package struct PropertyStrip
@@ -2095,10 +2123,15 @@ unittest
     static assert(property_strip!ActiveTestObject is property_strip!ActiveObject);
     auto property_list = collection_type_info!ElemTestObject().properties;
     assert(PropertyList.init.length == 0);
+    assert(PropertyList.init.range().empty);
     assert(property_list.length == total_prop_count!ElemTestObject);
     assert(property_list[0].name[] == "name");
     assert(property_list[gain].name[] == "gain");
     assert(property_list[gain + 1].name[] == "checked");
+    size_t visited;
+    foreach (p; property_list.range())
+        assert(p is property_list[visited++]);
+    assert(visited == property_list.length);
     size_t found;
     assert(property_list.find("gain", found) is property_list[gain] && found == gain);
 

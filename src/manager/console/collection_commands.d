@@ -321,12 +321,8 @@ CommandState collection_reset_exec(ref Command, Session session, Scope* _scope, 
     {
         if (args.length == 0)
         {
-            auto props = item.properties;
-            foreach (i; 0 .. props.length)
-            {
-                auto prop = props[i];
+            foreach (prop; item.properties().range())
                 item.reset(prop.name[]);
-            }
         }
         else
         {
@@ -534,10 +530,8 @@ void populate_collection_table(ref Table table, BaseCollection collection)
 void add_collection_columns(ref Table table, BaseCollection collection)
 {
     table.add_column("");
-    auto props = collection.type_info.properties;
-    foreach (i; 0 .. props.length)
+    foreach (p; collection.type_info.properties.range())
     {
-        auto p = props[i];
         if (!is_printed(p))
             continue;
         auto alignment = is_numeric_prop(p.type[0][]) ? Table.TextAlign.right : Table.TextAlign.left;
@@ -548,13 +542,9 @@ void add_collection_columns(ref Table table, BaseCollection collection)
 void add_collection_cells(ref Table table, BaseCollection collection, BaseObject item)
 {
     table.cell(format_flags(item.flags));
-    auto props = collection.type_info.properties;
-    foreach (i; 0 .. props.length)
-    {
-        auto p = props[i];
+    foreach (p; collection.type_info.properties.range())
         if (is_printed(p))
             table.cell(p.get(item, *p));
-    }
 }
 
 bool is_printed(const(Property)* p)
@@ -674,9 +664,8 @@ MutableString!0 complete(const(char)[] cmdLine, BaseCollection collection, Sugge
     size_t equals = lastTok.findFirst('=');
     if (equals == lastTok.length)
     {
-        foreach (i; 0 .. props.length)
+        foreach (p; props.range())
         {
-            auto p = props[i];
             if (((flags & SuggestFlags.OnlyGet) && !p.get) ||
                 ((flags & SuggestFlags.OnlySet) && !p.set))
                 continue;
@@ -693,9 +682,8 @@ MutableString!0 complete(const(char)[] cmdLine, BaseCollection collection, Sugge
                     return result;
 
                 result[$-1] = '=';
-                foreach (i; 0 .. props.length)
+                foreach (p; props.range())
                 {
-                    auto p = props[i];
                     if (p.name[] != lastTok[0 .. $-1])
                         continue;
 
@@ -711,9 +699,8 @@ MutableString!0 complete(const(char)[] cmdLine, BaseCollection collection, Sugge
     }
     else if (!(flags & SuggestFlags.NoValues))
     {
-        foreach (i; 0 .. props.length)
+        foreach (p; props.range())
         {
-            auto p = props[i];
             if (p.name[] != lastTok[0 .. equals])
                 continue;
 
@@ -781,9 +768,8 @@ Array!String suggest(const(char)[] cmdLine, BaseCollection collection, SuggestFl
     size_t equals = lastTok.findFirst('=');
     if (equals == lastTok.length)
     {
-        foreach (i; 0 .. props.length)
+        foreach (p; props.range())
         {
-            auto p = props[i];
             if (((flags & SuggestFlags.OnlyGet) && !p.get) ||
                 ((flags & SuggestFlags.OnlySet) && !p.set))
                 continue;
@@ -793,9 +779,8 @@ Array!String suggest(const(char)[] cmdLine, BaseCollection collection, SuggestFl
     }
     else if (!(flags & SuggestFlags.NoValues))
     {
-        foreach (i; 0 .. props.length)
+        foreach (p; props.range())
         {
-            auto p = props[i];
             if (p.name[] == lastTok[0 .. equals])
             {
                 if (p.suggest)
