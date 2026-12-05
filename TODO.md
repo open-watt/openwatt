@@ -740,6 +740,42 @@ one primitive (most belong in urt) and its copies deleted:
   Switch to `IBluetoothLEDeviceStatics2.FromBluetoothAddressWithBluetoothAddressTypeAsync`.
   Blocked on testing against the car.
 
+## USB
+
+The port API (`urt.driver.usb`), the software enumeration core and a loopback backend have landed,
+with `/interface/usb` proven against them: host enumeration, identity, configuration, unplug.
+Remaining, roughly in order:
+
+- **Data path.** Transfers ride as `PacketType.usb` packets through `USBInterface.forward`, with
+  the `UsbTransfer` and its callback parked in the packet's own headroom; an IN comes back to
+  subscribers as the same packet. urt has bulk and interrupt endpoints and interface claims, proven
+  on the loopback. Remaining: `abort(handle)` (cancel a forwarded transfer), stall recovery
+  (CLEAR_FEATURE ENDPOINT_HALT), isochronous, and `UsbFrame` OW-header encode/decode so transfers
+  can cross the fabric to a remote port.
+- **DMA-capable pages.** The pool does not promise DMA-capable memory, and on a target where it is
+  not (MT7621 KSEG, ESP32 PSRAM) the backend would bounce. The pool needs a DMA category, or the
+  USB allocator needs a DMA page source. Armed IN pages are pinned until they complete, so arming
+  depth needs a budget, and the reclaimer should cancel armed INs under pressure.
+- **Function drivers as dynamic objects.** On attach the port matches each function (class codes,
+  or VID:PID for vendor class) against a registry of driver backends and creates the native object
+  with `ObjectFlags.dynamic`: a `SerialStream` for ACM/FTDI/CP210x/CH34x (so `SerialStream` splits
+  into an abstract base and a UART backend), an `EthernetInterface` for ECM/NCM, a `BLEInterface`
+  for HCI. Names are the peer path by default; a rule object supplies a stable name and settings.
+  Configuration choice moves from "first configuration" to the drivers and rules. Unclaimed
+  functions stay listed by `peers`.
+- **Device-role functions.** Functions exported by a device port contribute descriptor fragments;
+  the port rebuilds its identity and reconnects when the set changes, and derives bcdDevice from
+  the set so Windows does not apply a cached layout. Endpoint and FIFO budget is claimed per
+  function.
+- **Backends.** DWC2 (ESP32-S2, S3, P4, S31 if it carries it; STM32 OTG) with the halt-on-NAK
+  channel rotation a scarce channel count needs; ESP32 USB-Serial-JTAG as a fixed-function device
+  port sharing the S3's PHY with OTG, which retires `/stream/usb-serial` and the S2's ROM console;
+  xHCI on MT7621; EHCI on BL616/618; usbfs on Linux.
+- **Hubs** live in the port's core: `max_peers` grows, the enumerator walks hub ports, and split
+  transactions are needed for full and low speed behind a high-speed hub.
+- **OTG** role switching (`role_changed`) has no backend yet.
+- `peers` prints the path and speed raw (`[0]`, `UsbSpeed.full`).
+
 ## 802.15.4 radio (WpanInterface)
 
 - **Receive is validated on hardware; transmit is not.** On an ESP32-C5 DevKitC-1,
@@ -902,6 +938,11 @@ decisions are in [docs/wip/SYSTEM_IO.draft.md](docs/wip/SYSTEM_IO.draft.md). The
     change should drop the ones the new kind does not bind.
 
 ## Data model
+
+- **An enum `NamedArgument` crashes `Collection.create` without the enum registered**: a unittest
+  passing `NamedArgument("mode", UsbMode.device)` segfaults in the property set, because
+  `register_enum` only runs from module `init()`. The conversion should fail cleanly, or enum
+  properties should not depend on the runtime registry.
 
 - **`system_reboot()` loses the last log lines on bare metal**: log sinks flush from the main
   loop and the reset is immediate, so the reset button's "factory reset" notice never reaches the
