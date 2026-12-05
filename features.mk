@@ -108,7 +108,7 @@ override PLATFORM_WITHOUT += $(if $(filter 1,$(USE_MBEDTLS))$(filter windows,$(O
 include modules.mk
 
 # No source tier carries these; they build exactly as selected.
-MOD_UNTIERED := aes_gcm ecdsa fs
+MOD_UNTIERED := aes_gcm ecdsa fs igmp_snooping
 
 LEGACY_MODS_switch := $(MOD_UNTIERED) shell sync profile bridge vlan udp rdp pcap serial wifi wpan ethernet i2c spi sfp modbus sunspec
 LEGACY_MODS_switch-ip := $(LEGACY_MODS_switch) ip_stack inet inet6 tcp ip_forward ipv6_ra dhcp_client dhcp_server
