@@ -2404,8 +2404,9 @@ also broadcasts console output as UDP. Outstanding:
   arithmetic stops matching the physical layout: the MT7621 corrupted its heap within the first
   unittest module, and builds without the define. Getting the no-gap intent back needs TLSF
   patched to an 8-byte header overhead on 32-bit.
-- **The switch is polled.** Shared interrupts route to CPU pin 0 of VPE 0 and dispatch through
-  `_irq_dispatch`. The periodic and one-shot compare share one register, as on BL618.
+- **The SFP PHY's link state is polled.** The MT7530 reports copper link changes on shared GIC
+  line 23. No AR8033 interrupt route is documented for the RB760iGS. The cage's GPIO events
+  report module presence and loss of signal separately from negotiated PHY link state.
 - **The CPU clock is derived, not measured.** `cpu_rate()` follows Linux's clk-mt7621 and the
   timing looks right, but nothing has checked it against a reference.
 - **RAM size is a board fact.** `board.mk` passes the hEX S's 256MB. Detect it at runtime as
