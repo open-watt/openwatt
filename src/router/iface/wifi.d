@@ -382,7 +382,6 @@ protected:
             cfg.band = _band;
             cfg.channel = channels.length ? channels[0] & ubyte.max : 0;
             _radio_scan = kind;
-            ++_scan_id;
             _scan_channel = cfg.channel;
             _radio_scan_handler = handler;
             if (!start_scan(cfg, done))
@@ -397,8 +396,7 @@ protected:
         {
             if (_radio_scan != kind)
                 return;
-            _radio_scan = RadioScan.none;
-            ++_scan_id;
+            end_radio_scan();
             if (scanning)
                 cancel_scan();
         }
@@ -406,6 +404,7 @@ protected:
         final RadioScanHandler end_radio_scan()
         {
             _radio_scan = RadioScan.none;
+            ++_scan_id;
             return _radio_scan_handler;
         }
 
@@ -530,7 +529,7 @@ private:
     static if (wifi_radio_scan)
     {
         RadioScan _radio_scan;
-        // tells one scan from the next where a handler cancels and starts again mid-delivery
+        // moves on as a scan ends, however it ends, so a delivery under way can tell its scan is over
         ubyte _scan_id;
         ubyte _scan_channel;
         RadioScanHandler _radio_scan_handler;
@@ -551,7 +550,7 @@ private:
             {
                 found.wifi = r;
                 handler(&found, true);
-                // told of a network, the handler may cancel, and start the next scan
+                // told of a network, the handler may end the scan, and start the next
                 if (_scan_id != id)
                     return;
             }
@@ -1014,20 +1013,30 @@ unittest
         radio.complete(heard[], true);
         assert(energy.told == 1);
 
-        // going down fails a live scan
+        // going down fails a live scan, once, even from inside its own delivery
         static struct Failed
         {
         nothrow @nogc:
-            uint told;
+            TestRadio radio;
+            uint heard, failed;
             void on(const(FoundNetwork)* network, bool ok)
             {
-                assert(!network && !ok);
-                ++told;
+                if (network)
+                {
+                    assert(heard == 0);
+                    ++heard;
+                    radio.destroy();
+                }
+                else
+                {
+                    assert(!ok && failed == 0);
+                    ++failed;
+                }
             }
         }
-        Failed failed;
+        Failed failed = Failed(radio);
         assert(radio.start_network_scan(null, &failed.on));
-        radio.destroy();
-        assert(failed.told == 1);
+        radio.complete(heard[], true);
+        assert(failed.heard == 1 && failed.failed == 1);
     }
 }
