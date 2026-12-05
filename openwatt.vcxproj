@@ -319,6 +319,7 @@
     <DCompile Include="src\protocol\zigbee\nwk\layer.d" />
     <DCompile Include="src\protocol\zigbee\nwk\mac.d" />
     <DCompile Include="src\protocol\zigbee\nwk\package.d" />
+    <DCompile Include="src\protocol\zigbee\nwk\routing.d" />
     <DCompile Include="src\protocol\zigbee\nwk\security.d" />
     <DCompile Include="src\protocol\zigbee\package.d" />
     <DCompile Include="src\protocol\zigbee\router.d" />

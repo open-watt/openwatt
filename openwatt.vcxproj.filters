@@ -1110,6 +1110,9 @@
     <DCompile Include="src\protocol\zigbee\nwk\package.d">
       <Filter>src\protocol\zigbee\nwk</Filter>
     </DCompile>
+    <DCompile Include="src\protocol\zigbee\nwk\routing.d">
+      <Filter>src\protocol\zigbee\nwk</Filter>
+    </DCompile>
     <DCompile Include="src\protocol\zigbee\nwk\security.d">
       <Filter>src\protocol\zigbee\nwk</Filter>
     </DCompile>

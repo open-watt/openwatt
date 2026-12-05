@@ -1042,7 +1042,10 @@ over one of two foundations, and setting either replaces the other:
   radio's `pan-id` and `short-address` while it runs and clears them when it stops. Nothing is
   kept across restarts, so the network must permit joining each time the interface starts.
   ZDO requests are answered by a `/protocol/zigbee/node` on the interface; without one a
-  coordinator's interview of the device fails.
+  coordinator's interview of the device fails. With a `/protocol/zigbee/router` on the interface
+  in its place, the interface joins as a router: it keeps neighbour and routing tables, discovers
+  routes, and relays other devices' unicasts and broadcasts. It takes no children. Adding or
+  removing the router restarts the interface, which rejoins in the other role.
 
 | Property | Access | Values | Default | Description |
 | --- | --- | --- | --- | --- |
@@ -1056,6 +1059,12 @@ over one of two foundations, and setting either replaces the other:
 /interface/wpan/add name=wpan1 channel=15
 /interface/zigbee/add name=zb1 wpan=wpan1
 /protocol/zigbee/node/add name=node1 interface=zb1
+```
+
+To join as a router instead of an end device:
+
+```text
+/protocol/zigbee/router/add name=router1 interface=zb1
 ```
 
 ### `/interface/wlan`
