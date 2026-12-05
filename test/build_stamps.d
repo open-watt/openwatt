@@ -51,8 +51,8 @@ int main(string[] args)
     concurrent("concurrent warm");
     if (compiles() != 1)
         failures ~= "concurrent warm: " ~ (compiles() - 1).to!string ~ " compiles, expected 0";
-    build("flag change", ["FEATURES=switch"], 1);
-    warm("flags warm", "FEATURES=switch");
+    build("flag change", ["MODULES=l2"], 1);
+    warm("flags warm", "MODULES=l2");
     concurrent("concurrent flag change");
     warm("after concurrent flag change");
     std.file.write(probe, "module manager.zz_stamps_probe;\n");
@@ -70,7 +70,7 @@ int main(string[] args)
     warm("backslash before hash warm", hashes);
     build("restore", [], 1);
     backdate();
-    if (run(["FEATURES=switch"], ["STUB_FAIL": "1"]).status == 0)
+    if (run(["MODULES=l2"], ["STUB_FAIL": "1"]).status == 0)
         failures ~= "failed build: make succeeded with a failing compiler";
     stale("after a failed build that replaced the target");
     build("after a failed build", [], 1);

@@ -21,7 +21,7 @@ int main(string[] args)
 {
     make = [environment.get("MAKE", "make"), "--no-print-directory", "-s"] ~ args[1 .. $];
 
-    expect("default", [], ["full", "mqtt", "tcp", "shell"]);
+    expect("default", [], ["mqtt", "tcp", "shell"], ["full"]);
     expect("closure", ["MODULES=mqtt"], ["mqtt", "tcp", "profile", "ip_stack"], ["http_server", "inet", "shell"], null,
            "module tcp adapts to inet or inet6 and none is selected; it does nothing");
     expect("carried", ["MODULES=mqtt inet"], ["tcp", "ip_stack"]);
@@ -41,9 +41,15 @@ int main(string[] args)
     expect("partial pattern", ["MODULES=mq%"], [], [], "MODULES: 'mq%' is not a module name");
     expect("weak marker", ["MODULES=mqtt?"], [], [], "MODULES: 'mqtt?' is not a module name");
     expect("without pattern", ["WITHOUT=r%"], [], [], "WITHOUT: 'r%' is not a module name");
-    expect("legacy", ["FEATURES=switch-http", "MODBUS=0", "TINY=1"], ["http_server", "ota"], ["modbus", "ip_forward", "mqtt"]);
-    expect("legacy with", ["FEATURES=switch", "WITH=mqtt"], ["mqtt", "bridge"], ["zigbee", "http_server"]);
-    expect("legacy conflict", ["FEATURES=switch", "MODULES=l2"], [], [], "MODULES replaces FEATURES");
+    expect("legacy tier", ["FEATURES=switch"], [], [], "FEATURES= was removed; use MODULES");
+    expect("legacy flag", ["GATEWAY=1"], [], [], "GATEWAY= was removed; use WITH=gateway or WITHOUT=gateway");
+    expect("default pattern", ["DEFAULT_MODULES=wifi_%"], [], [], "DEFAULT_MODULES: 'wifi_%' is not a module name");
+    expect("board with ignored", ["MODULES=l2", "BOARD_WITH=wifi_ap"], ["bridge"], ["wifi_ap"]);
+    expect("board with dropped", ["BOARD=rb760igs", "WITHOUT=i2c"], [], ["sfp", "i2c"]);
+    expect("tiny selects nothing", ["TINY=1"], ["ip_forward", "dhcp_server"]);
+    expect("board list", ["BOARD=smartevse-v30"], ["http_server", "tcp", "wifi_sta", "dhcp_client"], ["shell", "ecdsa", "http_client", "ip_forward", "modbus"]);
+    expect("board with", ["BOARD=rb760igs"], ["sfp"]);
+    expect("platform list", ["PLATFORM=bk7231n", "OS=baremetal", "BAREMETAL_LIBC=x", "BAREMETAL_LIBM=x"], ["dhcp_client", "dhcp_server", "wifi_ap", "bridge"], ["i2c", "shell", "tcp"]);
     expect("board removal skipped", ["BOARD_WITHOUT=aes_gcm"], ["ble", "http_client"], ["tesla_vehicle", "aes_gcm"]);
     expect("board removal named", ["BOARD_WITHOUT=aes_gcm", "WITH=tesla_vehicle"], [], [], "BOARD_WITHOUT=aes_gcm: required by tesla_vehicle (WITH)");
     expect("board removal overridden", ["BOARD_WITHOUT=ecdsa", "WITH=ecdsa"], ["ecdsa"]);
@@ -54,7 +60,6 @@ int main(string[] args)
     expect("board removal pattern", ["BOARD_WITHOUT=ecdsa?"], [], [], "BOARD_WITHOUT: 'ecdsa?' is not a module name");
     expect("urt module", ["MODULES=l2 ecdsa"], ["ecdsa"], ["fs", "aes_gcm"]);
     expect("tesla without http", ["MODULES=tesla_vehicle"], ["tesla_vehicle", "aes_gcm", "ecdsa"], ["http_client"]);
-    expect("legacy http client", ["HTTP_CLIENT=0"], ["tesla_vehicle", "ble"], ["http_client"]);
     expect("ecdsa removed", ["BOARD_WITHOUT=ecdsa", "MODULES=tesla_vehicle tls"], [], [], "BOARD_WITHOUT=ecdsa: required by tesla_vehicle (MODULES)");
 
     if (failures.length)
@@ -62,7 +67,7 @@ int main(string[] args)
         stderr.writeln(failures.join("\n"));
         return 1;
     }
-    writeln("modules: closure, carriers, chains, umbrellas, weak requires, platform and board removals, WITH/WITHOUT, errors and legacy shims all correct");
+    writeln("modules: closure, carriers, chains, umbrellas, weak requires, platform and board removals, platform and board lists, WITH/WITHOUT, errors and removed legacy flags all correct");
     return 0;
 }
 

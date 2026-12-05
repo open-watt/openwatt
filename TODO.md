@@ -194,8 +194,8 @@ holding action, not an answer. Options, cheapest first:
   - The reset gesture on a BOOT button; safe-state indication in the beacon and on an LED.
   - Wire up retained wall time on BK7231, BL618 and STM32; verify counter registers and
     reset/power-loss behavior on hardware.
-- **The BK7231N `switch-ip` build no longer fits**: `make PLATFORM=bk7231n CONFIG=release
-  FEATURES=switch-ip HEADLESS=1 MODBUS=0` links but the packed image is 157,830 bytes over
+- **The BK7231N node with TCP and IPv6 no longer fits**: `make PLATFORM=bk7231n CONFIG=release
+  WITH="inet6 tcp"` links but the packed image is 157,830 bytes over
   `_image_limit` on master (2026-09-22); on 2026-09-09 it had 4,640 bytes spare.
 
 ## Driver audit (2026-09-30): STM32, RP2350, serial, panel
@@ -457,7 +457,7 @@ one primitive (most belong in urt) and its copies deleted:
   dropping T from CI if it fails; its current uRT cross job passes. The local
   T packaging failure is separate from N support. The tested T firmware links, but `pack_ram_image.py` rejects the image as 2,006 bytes too large
   (about 2 KB, not 2 MB). Both N and T builds used `CONFIG=release`, `TINY=1`,
-  `FEATURES=switch`, `HEADLESS=1`, `-Oz`, no RTTI, exceptions, IP or TLS.
+  the L2 node set without `shell`, `-Oz`, no RTTI, exceptions, IP or TLS.
   BK7231N now packs successfully at 1,079,206 bytes after the minimal-state audit. Evidence uses LDC 1.43,
   arm-none-eabi GCC 15 and the SDK revisions above. Rebuilding the SDK with
   `-Oz` instead of `-Os` produces the same overflow; that experiment was not
@@ -1528,6 +1528,9 @@ Step 5 boxed the clean modules and compiles all of `src/`; these are what it lef
   `tesla_vehicle` build without `tesla_twc` still carries TWC, as master does. Drop the exclusions
   when they land. `tools/protobuf` (used by esphome and tesla_vehicle) has no key and builds
   everywhere; give it one with the tesla split.
+- **Default-set entries are weak**: an entry of `DEFAULT_MODULES` or a named set is skipped, silently,
+  when a hard require is missing from the list, so a list naming `http_server` without `tcp` drops
+  it. Warn on an entry skipped for any reason but a `PLATFORM_WITHOUT` or `BOARD_WITHOUT` removal.
 - **DNS listeners**: the v6, mDNS and LLMNR listeners in `protocol/dns/server.d` have no `inet6`
   gate. DoT and DoH adapt to `tls` and `http_server`.
 - **Registry rows still loose**: `http_files` should require `fs`; `ppp` requires `inet` but IPCP is
@@ -1738,10 +1741,10 @@ Step 5 boxed the clean modules and compiles all of `src/`; these are what it lef
   a link comes back, as RFC 4862 wants, and the automation `object:` provider cannot trigger on
   link transitions, since the manager cannot read an interface's link.
 
-- **A bare ESP32-H2 release build does not fit**: `FEATURES` defaults to `full`, which links at
+- **A bare ESP32-H2 release build does not fit**: its default set is `FULL` less `sfp` and the gateway, which links at
   about 2.7 MB against the 1.8125 MB OTA slot, so `make esp-idf-build PLATFORM=esp32-h2
   CONFIG=release` fails the partition check. The IP tiers buy nothing on a part with no IP
-  interface, so the choice is `switch`, which fits with room to spare but drops the BLE and
+  interface, so the choice is the L2 node set, which fits with room to spare but drops the BLE and
   Zigbee stacks, or `full` in a single-app layout, which gives up OTA. Set it in `features.mk`.
 
 - **`/stream/serial device=uart0` produces nothing on the ESP32-H2**: `device=uart1` with
@@ -2217,7 +2220,7 @@ The DevEBox H7 boots and runs OpenWatt with a console, per-bank TLSF pools and D
 
 - **The JZ-F407VET6 image is ~70 KB over its 512 KB flash** (`BOARD=jz-f407vet6`, `switch`,
   TINY). Candidates: CLI helpers (~76 KB), the element catalogue (15.5 KB), libm trig (~15 KB),
-  the two sync encoders; `HEADLESS=1` gates almost nothing. The APM32's ROM DFU reports a 1 MB
+  the two sync encoders; `WITHOUT=shell` gates almost nothing. The APM32's ROM DFU reports a 1 MB
   sector layout, so read the factory flash-size register before trimming: the part may be a VG.
 - **F4 and F7 have never run on hardware.** The APM32F407 board is the first F4 candidate.
 - **No stack guard.** The stack sits at the top of core RAM with statics below it; an overflow

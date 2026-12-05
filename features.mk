@@ -8,73 +8,18 @@
 #   FEATURE_EXCLUDES Sources (relative to $(SRCDIR)) left out of the build.
 #
 # Every source under src/ is compiled; each module's `version (key):`
-# box decides what it contributes. The legacy variables below give the
-# default set when MODULES is not on the command line; platforms and
-# board.mk files still set them.
-#
-#   FEATURES        switch      - L2 packet fabric, no IP; a coprocessor data plane.
-#                   switch-ip   - switch + the IP stack and DHCP.
-#                   switch-http - switch-ip + HTTP, API, sync and OTA, without TLS.
-#                   switch-https - switch-http + TLS.
-#                   full        - every module (the default).
-#
-#   TINY            Set by third_party/urt/platforms.mk for small targets; a
-#                   size hint. GATEWAY defaults to 0 under it.
-#
-#   HEADLESS=1      drops shell. MODBUS, HTTP_CLIENT, HTTP_FILESERVER, IPV6,
-#   GATEWAY, RDP, SFP drop modbus, http_client, http_files, inet6,
-#                   ip_forward/ipv6_ra/dhcp_server, rdp and sfp when 0.
-#                   SFP defaults to 1 on Windows, Linux and unittest builds.
+# box decides what it contributes. DEFAULT_MODULES is the set a build
+# takes when MODULES is not on the command line, composed from the named
+# sets below. A board.mk replaces it with `DEFAULT_MODULES = ...`, or
+# adjusts it with BOARD_WITH and BOARD_WITHOUT.
 # =======================================================================
 
-# -- Per-platform defaults -----------------------------------------------
-# Set BEFORE the ?= fallbacks below.
+LEGACY_FLAGS := HEADLESS:shell MODBUS:modbus HTTP_CLIENT:http_client HTTP_FILESERVER:http_files IPV6:inet6 GATEWAY:gateway RDP:rdp SFP:sfp
+legacy_set = $(filter command line environment file override,$(origin $1))
+$(if $(call legacy_set,FEATURES),$(error FEATURES= was removed; use MODULES))
+$(foreach f,$(LEGACY_FLAGS),$(if $(call legacy_set,$(firstword $(subst :, ,$f))),$(error $(subst :,= was removed; use WITH=,$f) or WITHOUT=$(lastword $(subst :, ,$f)))))
 
-# What a platform's default set adds beyond its tier; BK7231N's provisioning AP serves DHCP.
-PLATFORM_WITH :=
-ifeq ($(PLATFORM):$(origin FEATURES),bk7231n:undefined)
-    ifeq ($(filter wifi wifi_radio wifi_ap ip_stack inet udp dhcp_server,$(WITHOUT) $(BOARD_WITHOUT))$(filter 0,$(GATEWAY)),)
-        PLATFORM_WITH := ip_stack inet dhcp_server
-    endif
-endif
-
-PLATFORM_DEFAULT_WITHOUT :=
-ifneq ($(filter bk7231n bk7231t,$(PLATFORM)),)
-    FEATURES ?= switch
-    HEADLESS ?= 1
-    PLATFORM_DEFAULT_WITHOUT := i2c
-endif
-
-# -- Defaults ------------------------------------------------------------
-
-FEATURES ?= full
-HEADLESS ?= 0
-MODBUS ?= 1
-HTTP_CLIENT ?= 1
-HTTP_FILESERVER ?= 1
-IPV6 ?= 1
-ifeq ($(TINY),1)
-  GATEWAY ?= 0
-endif
-GATEWAY ?= 1
-ifneq ($(filter windows linux,$(OS))$(filter unittest,$(CONFIG)),)
-  SFP ?= 1
-endif
-SFP ?= 0
-RDP ?= 1
-
-# -- Validate ------------------------------------------------------------
-
-ifeq ($(filter $(FEATURES),switch switch-ip switch-http switch-https full),)
-    $(error Unknown FEATURES='$(FEATURES)'; valid: switch | switch-ip | switch-http | switch-https | full)
-endif
-ifneq ($(filter-out 0 1,$(MODBUS) $(HTTP_CLIENT) $(HTTP_FILESERVER) $(IPV6) $(GATEWAY) $(RDP) $(SFP)),)
-    $(error MODBUS, HTTP_CLIENT, HTTP_FILESERVER, IPV6, GATEWAY, RDP and SFP must be 0 or 1)
-endif
-
-# -- Module selection ----------------------------------------------------
-
-# What urt lacks on this platform cannot be selected; a board.mk drops more from its default set with BOARD_WITHOUT.
+# What urt lacks on this platform cannot be selected.
 override PLATFORM_WITHOUT += $(if $(filter 1,$(USE_MBEDTLS))$(filter windows,$(OS)),,aes_gcm) \
     $(if $(filter 1,$(USE_SPIFFS) $(USE_LITTLEFS))$(filter windows linux ubuntu freebsd,$(OS))$(if $(filter bk7231n,$(PLATFORM)),$(BK_TUYA_UF_LIB)),,fs) \
     $(if $(filter windows linux ubuntu,$(OS))$(filter bk7231n bk7231t bl808 esp32 esp32-s2 esp32-s3 esp32-s31 esp32-c2 esp32-c3 esp32-c5 esp32-c6,$(PLATFORM)),,wifi_radio) \
@@ -82,36 +27,38 @@ override PLATFORM_WITHOUT += $(if $(filter 1,$(USE_MBEDTLS))$(filter windows,$(O
 
 include modules.mk
 
-LEGACY_MODS_switch := aes_gcm ecdsa fs i2c wifi_radio wifi_sta wifi_ap shell sync profile bridge vlan udp rdp pcap serial wpan ethernet spi sfp
-LEGACY_MODS_switch-ip := $(LEGACY_MODS_switch) ip_stack inet inet6 tcp ip_forward ipv6_ra dhcp_client dhcp_server
-LEGACY_MODS_switch-http := $(LEGACY_MODS_switch-ip) http_server http_client http_binding websocket http_files api ota automation
-LEGACY_MODS_switch-https := $(LEGACY_MODS_switch-http) tls
+NODE      := aes_gcm ecdsa fs profile sync rdp udp serial spi i2c wpan
+L2        := ethernet bridge vlan pcap
+WIFI      := wifi_radio wifi_sta wifi_ap
+IPV4_HOST := ip_stack inet dhcp_client
+GATEWAY   := ip_forward ipv6_ra dhcp_server
+HOST_ONLY := $(if $(filter windows linux,$(OS))$(filter unittest,$(CONFIG)),,sfp)
+WEB       := tcp http_server websocket api ota automation
+FULL      := $(filter-out $(MOD_UMBRELLAS),$(MODULE_KEYS))
 
-LEGACY_BARRED = $(if $(filter 0,$(MODBUS)),modbus) $(if $(filter 0,$(HTTP_CLIENT)),http_client) \
-    $(if $(filter 0,$(HTTP_FILESERVER)),http_files) $(if $(filter 0,$(IPV6)),inet6) \
-    $(if $(filter 0,$(GATEWAY)),ip_forward ipv6_ra dhcp_server) $(if $(filter 0,$(RDP)),rdp) \
-    $(if $(filter 0,$(SFP)),sfp) $(if $(filter 1,$(HEADLESS)),shell)
+ifeq ($(PLATFORM),bk7231n)
+    DEFAULT_MODULES ?= $(filter-out i2c,$(NODE)) $(L2) $(WIFI) $(IPV4_HOST) dhcp_server
+else ifeq ($(PLATFORM),bk7231t)
+    DEFAULT_MODULES ?= $(filter-out i2c,$(NODE)) $(L2) $(WIFI)
+else ifneq ($(filter esp8266 esp32-c2 esp32-h2,$(PLATFORM)),)
+    DEFAULT_MODULES ?= $(filter-out $(HOST_ONLY) $(GATEWAY),$(FULL))
+else
+    DEFAULT_MODULES ?= $(filter-out $(HOST_ONLY),$(FULL))
+endif
 
-mod_comma := ,
-MOD_SELECTORS := MODULES WITH WITHOUT BOARD BOARD_WITHOUT PLATFORM_WITHOUT TINY FEATURES HEADLESS MODBUS HTTP_CLIENT HTTP_FILESERVER IPV6 GATEWAY RDP SFP
-LEGACY_CLI := $(foreach v,FEATURES HEADLESS MODBUS HTTP_CLIENT HTTP_FILESERVER IPV6 GATEWAY RDP SFP,$(if $(filter command line,$(origin $v)),$v))
-$(foreach v,$(LEGACY_CLI),$(warning $v= is deprecated; select modules with MODULES$(mod_comma) WITH and WITHOUT))
-$(foreach v,MODULES WITH WITHOUT PLATFORM_WITHOUT BOARD_WITHOUT,$(foreach t,$($v),$(if $(findstring %,$t)$(findstring ?,$t),$(error $v: '$t' is not a module name))))
+MOD_SELECTORS := MODULES WITH WITHOUT BOARD BOARD_WITH BOARD_WITHOUT DEFAULT_MODULES PLATFORM_WITHOUT TINY
+$(foreach v,MODULES WITH WITHOUT PLATFORM_WITHOUT DEFAULT_MODULES BOARD_WITH BOARD_WITHOUT,$(foreach t,$($v),$(if $(findstring %,$t)$(findstring ?,$t),$(error $v: '$t' is not a module name))))
 $(foreach t,$(filter $(PLATFORM_WITHOUT),$(MODULES) $(WITH)),$(error $t is not available on PLATFORM=$(PLATFORM)))
 
 ifneq ($(origin MODULES),command line)
-    $(call mod_root,default,default FEATURES=$(FEATURES),$(if $(filter full,$(FEATURES)),full,$(addsuffix ?,$(filter-out $(PLATFORM_DEFAULT_WITHOUT),$(LEGACY_MODS_$(FEATURES))) $(PLATFORM_WITH))))
+    $(call mod_root,default,default $(if $(BOARD),BOARD=$(BOARD),PLATFORM=$(PLATFORM)),$(addsuffix ?,$(DEFAULT_MODULES) $(BOARD_WITH)))
     MOD_ROOTS := default
-    MOD_LEGACY_BARRED := $(LEGACY_BARRED)
-else ifneq ($(filter FEATURES,$(LEGACY_CLI)),)
-    $(error MODULES replaces FEATURES; give one of them)
 else
     $(call mod_root,modules,MODULES,$(MODULES))
     MOD_ROOTS := modules
-    MOD_LEGACY_BARRED := $(if $(LEGACY_CLI),$(LEGACY_BARRED))
 endif
 $(call mod_root,with,WITH,$(WITH))
-$(call mod_resolve,$(MOD_ROOTS) with,$(call mod_members,$(WITHOUT)) $(PLATFORM_WITHOUT) $(filter-out $(WITH),$(filter-out $(PLATFORM_WITH),$(MOD_LEGACY_BARRED)) $(call mod_members,$(BOARD_WITHOUT))))
+$(call mod_resolve,$(MOD_ROOTS) with,$(call mod_members,$(WITHOUT)) $(PLATFORM_WITHOUT) $(filter-out $(WITH),$(call mod_members,$(BOARD_WITHOUT))))
 $(mod_report)
 
 $(foreach m,$(mod_uncarried),$(warning module $m adapts to $(subst $(mod_space), or ,$(MOD_CARRIERS_$m)) and none is selected; it does nothing))

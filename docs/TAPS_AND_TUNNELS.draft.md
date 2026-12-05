@@ -55,7 +55,7 @@ subscriber or cursor exists (the `_subs`/cursor checks already gate this shape c
 
 ## Tunnels: participation is a packet-fabric interface
 
-The load-bearing case: a switch-tier satellite (`FEATURES=switch`, the BL808 M0 shape) has the
+The load-bearing case: a switch-tier satellite (an L2 node with no IP stack, the BL808 M0 shape) has the
 niche port but NO protocol modules by design; the master has the protocols but not the port.
 "Run the binding where the port is" is not available on that tier, so the master must reach the
 remote port -- and a protocol transaction cannot ride a feed that flushes at end of commit each
