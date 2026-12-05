@@ -622,13 +622,23 @@ Additional commands:
 
 ### `/stream/usb-acm`
 
-A CDC ACM serial function on a peer of a host USB port. The port creates and destroys these itself
-(see `/interface/usb`), so they are not added by hand. The stream raises DTR and RTS when it starts,
-as a host serial driver does, and runs whatever line coding the device defaults to.
+A CDC ACM serial function. On a host port it is a function of a peer: the port creates and destroys
+these itself (see `/interface/usb`), and the stream raises DTR and RTS when it starts, as a host
+serial driver does, and runs whatever line coding the device defaults to.
+
+Added by hand on a device-role port, it exports an ACM function to the host. The port rebuilds its
+configuration and reconnects whenever a function is added or removed. The function answers the
+host's line coding and control line requests and keeps their values; it does not act on them. Bytes
+written while no host has configured the port are discarded, unless earlier output is still queued.
 
 | Property | Access | Description |
 | --- | --- | --- |
-| `usb` | read-only | The USB port the function was found on. |
+| `usb` | read/write | The USB port: the port the function was found on, or the device port to export it on. |
+
+```text
+/interface/usb/add name=gadget port=loop-device mode=device vendor-id=0x1209 product-id=0x0001
+/stream/usb-acm/add name=serial usb=gadget
+```
 
 ### `/stream/usb-serial`
 
@@ -1098,8 +1108,8 @@ identity, so only broadcast frames and `promiscuous` capture reach the interface
 
 A USB port in host or device role. In host role the port enumerates what is plugged in and reports
 each device as a peer, listed by `/interface/usb/peers`; the link is up while any peer is attached.
-In device role the port presents itself to the upstream host with the identity below and no
-functions yet; the link is up while the host has it configured. Changing the identity reconnects.
+In device role the port presents itself to the upstream host with the identity below; the link is
+up while the host has it configured. Changing the identity reconnects.
 Ports are named by the platform; debug builds on Windows and Linux carry `loop-host` and
 `loop-device`, joined by a virtual cable. A build has the host properties and `peers` only if one of
 its ports can be a host, and the identity properties only if one can present an identity it is given.
@@ -1130,6 +1140,10 @@ object for each and destroying it when the peer goes:
 | Function | Object |
 | --- | --- |
 | CDC ACM | `/stream/usb-acm`, named `<port>.acm<interface>` |
+
+In device role the port presents the functions exported to it as one configuration, a composite
+device (class EF/02/01) with an interface association per function. Its bcdDevice is a CRC of that
+configuration, so a host never reuses a driver binding it cached for another set of functions.
 
 ### `/interface/wlan`
 
