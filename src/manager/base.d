@@ -463,6 +463,9 @@ nothrow @nogc:
     final ObjectLog log() const
         => ObjectLog(this);
 
+    final package bool configured() const pure
+        => !(_flags & ObjectFlags.dynamic) && !is_remote;
+
     final bool is_remote() const pure nothrow @nogc
         => _is_remote;
 
@@ -896,6 +899,9 @@ nothrow @nogc:
     final bool running() const pure
         => _state == State.running;
 
+    final bool destroying() const pure
+        => (_state & _destroyed) != 0;
+
     final override ObjectFlags flags() const
     {
         return cast(ObjectFlags)(_flags |
@@ -970,10 +976,11 @@ nothrow @nogc:
         assert(!(_state & _destroyed), "destroy() called twice - bookkeeping bug");
 
         bool was_running = _state == State.running;
-        bool was_valid = (_state & _valid) != 0;
+        // a proxy runs no local shutdown, and the state machine never drives it
+        bool was_valid = (_state & _valid) != 0 && !is_remote;
 
         _state |= _disabled | _destroyed;
-        _state &= ~(_start | _fail);
+        _state &= ~(_start | _fail | (is_remote ? _valid : 0));
         if (was_valid)
             _state |= _stop;    // -> destroying; state machine will run shutdown then transition to destroyed
         write_status();
@@ -1513,6 +1520,11 @@ package template property_strip(T)
 void register_object_state_handler(StateSignalHandler handler) nothrow @nogc
 {
     _on_object_state ~= handler;
+}
+
+void unregister_object_state_handler(StateSignalHandler handler) nothrow @nogc
+{
+    _on_object_state.removeFirst(handler);
 }
 
 ushort sync_state_alloc(BaseObject channel) nothrow @nogc

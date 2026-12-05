@@ -629,6 +629,11 @@ nothrow @nogc:
         g_app.console.register_command!(neighbor_print, "print")("/sync/neighbor", &this);
     }
 
+    void pre_deinit()
+    {
+        neighbors.clear();
+    }
+
     void update()
     {
         Collection!UDPDiscovery().update_all();

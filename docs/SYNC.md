@@ -25,8 +25,8 @@ command named here.
 ## Peers and transports
 
 A session is a `/sync/peer`. It binds to a link one of two ways, the last set winning:
-`transport=<interface>` takes an interface that delivers raw frames reliably and in order (a
-WebSocket, `/interface/xram`, a `reliable=yes` UDP interface), and a peer on any other interface
+`transport=<interface>` takes a `dedicated` link that delivers raw frames reliably and in order
+(a WebSocket, `/interface/xram`, a `reliable=yes` UDP interface), and a peer on any other interface
 fails to start; `remote=<address>:<port>` (`ip:port`, `[ipv6]:port` or `[mac]:port`, port required)
 opens an RDP session the peer owns. `encoder=json|binary` selects the wire encoding, and
 `time-authority=yes` designates the remote as this node's clock source by hand.
@@ -289,8 +289,10 @@ with a new peer.
 
 ## The link contract
 
-`SyncPeer.transport` is any interface delivering raw frames; the encoder calls `transmit_frame` and
-never sees the link. A link adapter provides:
+`SyncPeer.transport` is any interface delivering raw frames. The peer opens a UDP endpoint on it at
+the sync port, with a `link` address (the interface's scope and a port, no peer address), so sync
+always speaks to a UDP or RDP endpoint; the encoder calls `transmit_frame` and never sees the link.
+A link adapter provides:
 
 1. **Frame delimiting.** One protocol frame per packet. Datagrams get this free; byte streams need
    framing.
@@ -298,8 +300,11 @@ never sees the link. A link adapter provides:
 3. **Ordered, reliable delivery**, advertised as `reliable` and `ordered` in `InterfaceCaps`. Sync
    supplies none of its own; a link without it is reached through an RDP session (`remote=`).
 4. **MTU**: the transport's `actual-mtu`, from which `hello` derives `segment`.
-5. **Channels**, where a link carries more than sync: datagram links use distinct ports; point
-   streams will use CPC endpoints; RS485 will use an envelope channel byte.
+5. **Channels**, where a link carries more than sync: datagram links use distinct ports. A
+   point-to-point link carries sync only when it is `dedicated` to one service (a WebSocket, whose
+   URI picked the service; `/interface/xram`, whose `channel=` did; `/interface/udp reliable=yes`),
+   so its frames are the payload alone and browser clients see plain sync messages. Point streams
+   will use CPC endpoints; RS485 will use an envelope channel byte.
 
 | link | framing | integrity | reliability | status |
 | --- | --- | --- | --- | --- |

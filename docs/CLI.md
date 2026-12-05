@@ -974,7 +974,8 @@ PCP selects its lane: packets are delivered in order within a lane, a lost
 datagram holds up only the lanes it carried, and a higher-priority packet rides
 ahead of a long one in progress, interrupting it if it is long itself. A transmit handle may be aborted
 mid-packet; the peer discards what it had assembled. The interface advertises
-`reliable` and `ordered` in `caps`, and a transmit callback completes when the
+`reliable` and `ordered` in `caps` while running, and `dedicated` whenever `reliable=yes` is set,
+so a sync peer can bind it before it runs; a transmit callback completes when the
 peer has acknowledged the whole packet. Both ends must set `reliable=yes`.
 
 ### `/interface/wifi`
@@ -1879,14 +1880,14 @@ endpoints can appear or disappear independently.
 
 ### `/sync/peer`
 
-`transport` binds a peer to an existing interface that delivers frames reliably
-and in order; a peer on any other interface fails to start. Alternatively,
+`transport` binds a peer to an existing dedicated link that delivers frames
+reliably and in order; a peer on any other interface fails to start. Alternatively,
 `remote` opens an RDP session owned by the peer. The last of `transport` and
 `remote` set wins.
 
 | Property | Values | Default | Description |
 | --- | --- | --- | --- |
-| `transport` | interface | none | A reliable, ordered interface delivering raw frames (a WebSocket, `/interface/xram`, a `reliable=yes` UDP interface). |
+| `transport` | interface | none | A dedicated, reliable, ordered link delivering raw frames (a WebSocket, `/interface/xram`, a `reliable=yes` UDP interface); any other interface is refused. |
 | `remote` | `address:port`, `[ipv6]:port`, `[mac]:port` | none | Remote RDP peer, port 4827 for another node's server. The address and port are both required. Needs RDP in the build. |
 | `encoder` | `json`, `binary` | `binary` | Wire encoding for this session. |
 | `time-authority` | `yes`/`no` | `no` | Take this peer as the local clock source. A peering claim sets it on the member for its first claimant. |
