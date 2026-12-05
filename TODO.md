@@ -791,7 +791,7 @@ one primitive (most belong in urt) and its copies deleted:
 ## Native Zigbee stack (`zigbee_nwk`)
 
 `/interface/zigbee wpan=...` runs NWK and APS in OpenWatt as a receiver-on end device joining by MAC
-association. Codecs, security and the join and data paths are unit-tested against a fake radio. On
+association, or as a router when a `/protocol/zigbee/router` is on the interface. Codecs, security and the join and data paths are unit-tested against a fake radio. On
 an ESP32-C5 it joins an EZSP coordinator's live network (association, transport key, device
 announce) and, with a `/protocol/zigbee/node` on the interface to answer ZDO, the coordinator's
 interview completes. No sniffer has watched it.
@@ -839,15 +839,25 @@ interview completes. No sniffer has watched it.
 - **ZDO server side is minimal**: node, power, active-endpoint and simple descriptor requests are
   answered; match descriptor, bind, the management requests and everything else are not.
 - **Raw NWK transmit** (`PacketType.zigbee_nwk`) is not accepted by the interface.
-- **Next: split `ZigbeeRouter` the way `ZigbeeInterface` was split, then the router role.**
-  `router.d` reaches into EZSP for its id-conflict, route-error and poll handlers (gated on
-  `zigbee_ezsp` today). Give it the same two halves: the EZSP half keeps those handlers and lets
-  the NCP route; the native half makes the node a router when one is configured on a `wpan`
-  interface, joining with the router capability and maintaining the neighbour and routing tables:
-  link status, route discovery and route record, many-to-one and source routing, relaying and
-  broadcast retransmission, child management and indirect transmission. `NwkLayer` is written for
-  an end device (everything goes to the parent, nothing is relayed) and grows with it. Needs the
-  frame-pending table from the radio for sleepy children.
+- **The native router takes no children.** It answers no beacon request, so nothing can join
+  through it: association, address assignment, the update-device and tunnelled transport-key
+  exchange with the trust center, end device timeouts, and indirect transmission to sleepy
+  children (which needs the frame-pending table from the radio) are all absent.
+- **Native routing shortcuts**, each a departure from the specification that a larger mesh will
+  notice: a broadcast is retransmitted once, with no passive acknowledgement and no retries; a
+  route request is sent once, and frames wait the full discovery time for its reply; a link whose
+  outgoing cost is still unknown is costed from the incoming side alone instead of being refused;
+  a route record goes out ahead of every frame to a concentrator until it source-routes back; a
+  failed many-to-one route is not reported to the concentrator; multicast is not routed. Four
+  frames at most wait on a discovery or a broadcast's jitter, and more are dropped.
+- **A native router never notices it has lost the network.** An end device fails after its parent
+  stops acknowledging; a router with no neighbours left keeps running.
+- **The native router has carried nothing on the air.** On the C5 it joins the live network as a
+  router and the coordinator interviews it as one, but no device has routed through it: relay,
+  discovery, source route and broadcast retransmission are unit-tested against a fake radio only.
+- **EZSP router mode is still unimplemented.** `ZigbeeRouter` no longer reaches into EZSP (the
+  id-conflict, route-error and poll handlers live in the EZSP backend), but an NCP on router
+  firmware still fails to start as an interface.
 - **After the router: the same split for `ZigbeeCoordinator`**, with the trust center role:
   network formation, address assignment, key distribution. It drives EZSP directly today and is
   built only with `zigbee_ezsp`.

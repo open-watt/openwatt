@@ -42,7 +42,7 @@ nothrow @nogc:
         {
             wpan.subscribe(&wpan_state_change);
             _subscribed = true;
-            _aps.start(wpan, iface.extended_pan_id, &receive, &sent, &state_change);
+            _aps.start(wpan, iface.extended_pan_id, iface.is_router, &receive, &sent, &state_change);
         }
 
         if (_aps.nwk.state == NwkState.failed)
@@ -96,7 +96,7 @@ nothrow @nogc:
         => _aps.nwk.channel;
 
     override ubyte mac_capabilities() const pure
-        => NwkLayer.capabilities;
+        => _aps.nwk.capabilities;
 
 private:
 
