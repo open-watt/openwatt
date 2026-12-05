@@ -746,11 +746,12 @@ The port API (`urt.driver.usb`), the software enumeration core and a loopback ba
 with `/interface/usb` proven against them: host enumeration, identity, configuration, unplug.
 Remaining, roughly in order:
 
-- **Data path.** `usb_claim_interface` and non-control transfers are declared and TODO in urt and
-  the loopback. `PacketType.usb` packets carry the transfer (`UsbFrame`), and a packet's page goes
-  to the driver and back with the `UsbTransfer` parked in its own headroom (proven on the loopback
-  for control IN and OUT). `USBInterface.transmit` and completion dispatch are TODO, with IN
-  transfers armed by the consumer and per-endpoint FIFO order.
+- **Data path.** Transfers ride as `PacketType.usb` packets through `USBInterface.forward`, with
+  the `UsbTransfer` and its callback parked in the packet's own headroom; an IN comes back to
+  subscribers as the same packet. urt has bulk and interrupt endpoints and interface claims, proven
+  on the loopback. Remaining: `abort(handle)` (cancel a forwarded transfer), stall recovery
+  (CLEAR_FEATURE ENDPOINT_HALT), isochronous, and `UsbFrame` OW-header encode/decode so transfers
+  can cross the fabric to a remote port.
 - **DMA-capable pages.** The pool does not promise DMA-capable memory, and on a target where it is
   not (MT7621 KSEG, ESP32 PSRAM) the backend would bounce. The pool needs a DMA category, or the
   USB allocator needs a DMA page source. Armed IN pages are pinned until they complete, so arming
@@ -937,6 +938,11 @@ decisions are in [docs/wip/SYSTEM_IO.draft.md](docs/wip/SYSTEM_IO.draft.md). The
     change should drop the ones the new kind does not bind.
 
 ## Data model
+
+- **An enum `NamedArgument` crashes `Collection.create` without the enum registered**: a unittest
+  passing `NamedArgument("mode", UsbMode.device)` segfaults in the property set, because
+  `register_enum` only runs from module `init()`. The conversion should fail cleanly, or enum
+  properties should not depend on the runtime registry.
 
 - **`system_reboot()` loses the last log lines on bare metal**: log sinks flush from the main
   loop and the reset is immediate, so the reset button's "factory reset" notice never reaches the
