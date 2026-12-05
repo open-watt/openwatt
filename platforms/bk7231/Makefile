@@ -321,3 +321,21 @@ $(BUILDDIR)/urt/%.o: $(URT_BK)/%.c $(BUILDDIR)/compile-flags Makefile
 
 clean:
 	rm -rf build/
+
+ifeq ($(PLATFORM),bk7231n)
+BLE_RWIP_SOURCE := $(S)/driver/ble_5_x_rw/platform/7231n/rwip/src/rwip.c
+BLE_PROBE_DIR := $(BUILDDIR)/ble-controller-probe
+
+.PHONY: ble-controller-probe
+ble-controller-probe: $(BLE_PROBE_DIR)/rwip.o $(BLE_PROBE_DIR)/ble_h4_transport.o
+
+$(BLE_PROBE_DIR)/rwip.o: $(BLE_RWIP_SOURCE) ble_controller_only.h $(BUILDDIR)/compile-flags Makefile
+	@mkdir -p $(dir $@)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -include ble_controller_only.h -MMD -MP -c $< -o $@
+
+$(BLE_PROBE_DIR)/ble_h4_transport.o: ble_h4_transport.c $(BUILDDIR)/compile-flags Makefile
+	@mkdir -p $(dir $@)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -MMD -MP -c $< -o $@
+
+-include $(BLE_PROBE_DIR)/rwip.d $(BLE_PROBE_DIR)/ble_h4_transport.d
+endif
