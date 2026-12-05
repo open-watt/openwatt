@@ -223,6 +223,8 @@ ModuleRegistration[] collect_modules()
         result ~= collect_module!(protocol.ntp)();
         result ~= collect_module!(protocol.obd)();
         result ~= collect_module!(protocol.ppp)();
+        static if (has!"rf433")
+            result ~= collect_module!(protocol.rf433)();
 //        result ~= collect_module!(protocol.snmp)();
         result ~= collect_module!(protocol.spinel)();
         result ~= collect_module!(protocol.telnet)();
