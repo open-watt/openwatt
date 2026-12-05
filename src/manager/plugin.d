@@ -224,6 +224,8 @@ ModuleRegistration[] collect_modules()
         result ~= collect_module!(protocol.spinel)();
         result ~= collect_module!(protocol.telnet)();
         result ~= collect_module!(protocol.tesla)();
+        static if (has!"usb")
+            result ~= collect_module!(protocol.usb)();
         result ~= collect_module!(protocol.zigbee)();
 
         static if (has!"tls")
