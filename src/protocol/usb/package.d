@@ -9,6 +9,7 @@ import manager;
 import manager.console.session : Session;
 import manager.plugin;
 
+public import protocol.usb.acm;
 public import protocol.usb.iface;
 public import protocol.usb.packet;
 
@@ -28,6 +29,7 @@ nothrow @nogc:
         g_app.register_enum!UsbMode();
         g_app.register_enum!UsbRole();
         g_app.console.register_collection!USBInterface();
+        g_app.console.register_collection!UsbAcmStream();
         static if (usb_host_ports)
             g_app.console.register_command!(cmd_peers, "peers")("/interface/usb", &this);
         USBInterface._service_doorbell = register_doorbell(&USBInterface.service_ports, EventPriority.bulk);
