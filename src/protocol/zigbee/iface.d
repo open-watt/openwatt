@@ -21,10 +21,10 @@ import protocol.zigbee;
 import protocol.zigbee.aps;
 import protocol.zigbee.client;
 import protocol.zigbee.router;
+import protocol.zigbee.coordinator;
 version (zigbee_ezsp)
 {
     import protocol.ezsp.client;
-    import protocol.zigbee.coordinator;
     import protocol.zigbee.ezsp;
 }
 version (zigbee_nwk)
@@ -97,6 +97,11 @@ nothrow @nogc:
 
     // keeps a sleepy child's indirect messages for as long as it may take to poll
     void extend_timeout(EUI64 eui) {}
+
+    // leaves the network this interface coordinates and forgets it
+    void destroy_network() {}
+
+    void reboot_network() {}
 
     abstract void resolve_sender(ushort pan_id, ushort sender);
 
@@ -276,20 +281,27 @@ nothrow @nogc:
         restart();
     }
 
-    version (zigbee_ezsp)
+    bool is_coordinator() const pure
+        => _coordinator !is null;
+
+    void attach_coordiantor(ZigbeeCoordinator coordinator)
     {
-        bool is_coordinator() const pure
-            => _coordinator !is null;
+        _coordinator = coordinator;
+        mark_set!(typeof(this), "pan-id")();
+        restart();
+    }
 
-        void attach_coordiantor(ZigbeeCoordinator coordinator)
-        {
-            _coordinator = coordinator;
-            mark_set!(typeof(this), "pan-id")();
-            restart();
-        }
+    package inout(ZigbeeCoordinator) coordinator() inout pure
+        => _coordinator;
 
-        package inout(ZigbeeCoordinator) coordinator() inout pure
-            => _coordinator;
+    void destroy_network()
+    {
+        _backend.destroy_network();
+    }
+
+    void reboot_network()
+    {
+        _backend.reboot_network();
     }
 
 protected:
@@ -597,8 +609,7 @@ private:
 
     ZigbeeBackend _backend;
     ObjectRef!ZigbeeRouter _router;
-    version (zigbee_ezsp)
-        ZigbeeCoordinator _coordinator;
+    ZigbeeCoordinator _coordinator;
     version (zigbee_nwk)
         EUI64 _extended_pan_id;
 
