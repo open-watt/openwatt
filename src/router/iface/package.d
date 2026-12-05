@@ -41,7 +41,6 @@ public static import router.iface.bridge;
 public static import router.iface.endpoint;
 public static import router.iface.ethernet;
 public static import router.iface.group;
-public static import router.iface.i2c;
 public static import router.iface.udp;
 public static import router.iface.vlan;
 public static import router.iface.wifi;
@@ -2307,17 +2306,20 @@ unittest
     assert(a2.mtu(1514) is null && a2.actual_mtu == 1500);
 
     {
-        import router.iface.i2c : I2CFrame;
-        register_packet_codec!I2CFrame();
         ubyte[1488] payload;
 
-        // an exotic packet is checked again once its ow envelope (5 bytes plus an 8-byte i2c header) is built
-        StackPacket exotic;
-        exotic.init!I2CFrame(payload[0 .. 1487]);
-        assert(a2.forward(&exotic.packet) == 0);
-        ulong drops = a2.tx_dropped;
-        exotic.init!I2CFrame(payload[]);
-        assert(a2.forward(&exotic.packet) < 0 && a2.tx_dropped == drops + 1);
+        version (i2c)
+        {
+            import router.iface.i2c : I2CFrame;
+            register_packet_codec!I2CFrame();
+
+            StackPacket exotic;
+            exotic.init!I2CFrame(payload[0 .. 1487]);
+            assert(a2.forward(&exotic.packet) == 0);
+            ulong drops = a2.tx_dropped;
+            exotic.init!I2CFrame(payload[]);
+            assert(a2.forward(&exotic.packet) < 0 && a2.tx_dropped == drops + 1);
+        }
 
         // a vlan admits against its own mtu, which its parent cannot know
         VLANInterface tagged = Collection!VLANInterface().create("mtu-test-vlan", ObjectFlags.none, NamedArgument("interface", a2), NamedArgument("vlan", 20));

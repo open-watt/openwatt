@@ -74,9 +74,11 @@ ifeq ($(PLATFORM):$(origin FEATURES),bk7231n:undefined)
     endif
 endif
 
+PLATFORM_DEFAULT_WITHOUT :=
 ifneq ($(filter bk7231n bk7231t,$(PLATFORM)),)
     FEATURES ?= switch
     HEADLESS ?= 1
+    PLATFORM_DEFAULT_WITHOUT := i2c
 endif
 
 # -- Defaults ------------------------------------------------------------
@@ -118,9 +120,9 @@ override PLATFORM_WITHOUT += $(if $(filter 1,$(USE_MBEDTLS))$(filter windows,$(O
 include modules.mk
 
 # No source tier carries these; they build exactly as selected.
-MOD_UNTIERED := aes_gcm ecdsa fs wifi_radio wifi_sta wifi_ap
+MOD_UNTIERED := aes_gcm ecdsa fs i2c wifi_radio wifi_sta wifi_ap
 
-LEGACY_MODS_switch := $(MOD_UNTIERED) shell sync profile bridge vlan udp rdp pcap serial wpan ethernet i2c spi sfp modbus sunspec
+LEGACY_MODS_switch := $(MOD_UNTIERED) shell sync profile bridge vlan udp rdp pcap serial wpan ethernet spi sfp modbus sunspec
 LEGACY_MODS_switch-ip := $(LEGACY_MODS_switch) ip_stack inet inet6 tcp ip_forward ipv6_ra dhcp_client dhcp_server
 LEGACY_MODS_switch-http := $(LEGACY_MODS_switch-ip) http_server http_client http_binding websocket http_files api ota automation
 LEGACY_MODS_switch-https := $(LEGACY_MODS_switch-http) tls
@@ -138,7 +140,7 @@ $(foreach v,MODULES WITH WITHOUT PLATFORM_WITHOUT BOARD_WITHOUT,$(foreach t,$($v
 $(foreach t,$(filter $(PLATFORM_WITHOUT),$(MODULES) $(WITH)),$(error $t is not available on PLATFORM=$(PLATFORM)))
 
 ifneq ($(origin MODULES),command line)
-    $(call mod_root,default,default FEATURES=$(FEATURES),$(if $(filter full,$(FEATURES)),full,$(addsuffix ?,$(LEGACY_MODS_$(FEATURES)) $(PLATFORM_WITH))))
+    $(call mod_root,default,default FEATURES=$(FEATURES),$(if $(filter full,$(FEATURES)),full,$(addsuffix ?,$(filter-out $(PLATFORM_DEFAULT_WITHOUT),$(LEGACY_MODS_$(FEATURES))) $(PLATFORM_WITH))))
     MOD_ROOTS := default
     MOD_LEGACY_BARRED := $(LEGACY_BARRED)
 else ifneq ($(filter FEATURES,$(LEGACY_CLI)),)

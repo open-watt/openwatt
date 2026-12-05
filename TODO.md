@@ -349,8 +349,20 @@ backends still cannot do:
   the transmit-complete event RS485 needs. Nothing shows the shifter, so a flush waits a character
   time after the FIFO empties rather than for a status. It reports no RX gap.
 - **MT7621's UART interrupts are unverified on hardware**: it moved onto its 16550 interrupts (GIC
-  26-28) and runs only in the model, since no board here exposes its UART. Its I2C is synchronous,
-  and the netconsole copies the console UART until OpenWatt carries a UDP log sink.
+  26-28) and runs only in the model, since no board here exposes its UART. The netconsole copies
+  the console UART until OpenWatt carries a UDP log sink.
+- **MT7621's I2C is synchronous**: `i2c_hw_submit` polls the whole transfer, so a 256-byte read at
+  100 kHz holds the caller for about 25 ms. It wants the interrupt-driven shape BK7231 has.
+- **BK7231's I2C is unrun on hardware**: it takes one interrupt per byte. I2C2's status register
+  has RX FIFO empty, TX FIFO full and interrupt-mode fields the SDK never uses, which may be a
+  FIFO worth batching on; no GDMA request line serves either controller. The repeated start
+  between the write and read phases follows the SDK's start sequence, but the SDK itself never
+  issues one (its register read stops and starts again). Whether an SI follows the STOP is
+  unknown; one with no transfer pending is cleared. Transfer deadlines run on timers 3 and 4 of
+  the 32 kHz group, whose clock accuracy and restart-on-enable count are unchecked. A timeout or
+  cancel clears the bus by GPIO (up to nine SCL clocks while SDA is low, then a STOP), from the
+  timer interrupt for a timeout: about 121 us at 100 kHz, 1.42 ms at the slowest rate. Port 1
+  shares P0/P1 with UART2.
 - **Bouffalo delivers bytes that failed parity**: the FIFO keeps them, so the error is reported
   but the byte is not dropped.
 - **The suite covers UART and links only**: PWM, WS2812, watchdog and reset, I2C and SPI want the
@@ -1508,8 +1520,8 @@ this is what remains.
   `.rodata.str1.1`, and IDF's GNU ld keeps or drops that section whole, so an unused driver's
   strings stay in the image (the ESP32 BLE driver's are 320 B on smart-v30). lld keeps only the
   pieces it reaches. Get llc to emit unique string sections, or link the D object with lld.
-- **Prove the base-tier drivers strip once they are boxed** (#1054). `serial`, `i2c`, `spi`, `wpan`
-  and `ethernet` are in the switch tier, so WITHOUT= does not change what compiles. Build
+- **Prove the base-tier drivers strip once they are boxed** (#1054). `serial`, `spi`, `wpan` and
+  `ethernet` are in the switch tier, so WITHOUT= does not change what compiles. Build
   bk7231n, smart-v30 and bl808 without each and check with nm that its urt driver is gone. The
   console's raw `uart_hw_*`/`uart0_hw_puts` path may stay.
 - **IDF's PSA init links mbedtls whatever the modules.** The mbedtls component registers
@@ -1542,7 +1554,6 @@ this is what remains.
   - core -> http_client: protocol/http/package.d
   - core -> http_files: protocol/http/package.d
   - core -> http_server: protocol/http/package.d
-  - core -> i2c: driver/rtc/pcf85063.d, router/iface/package.d
   - core -> ip_stack: protocol/package.d
   - core -> modbus: protocol/package.d
   - core -> mqtt: protocol/package.d
