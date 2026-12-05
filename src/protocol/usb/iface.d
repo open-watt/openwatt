@@ -15,6 +15,7 @@ import manager.collection;
 import router.iface;
 import router.iface.packet;
 
+import protocol.usb.acm;
 import protocol.usb.packet;
 
 nothrow @nogc:
@@ -185,6 +186,8 @@ protected:
             g_app.cancel(&wakeup);
             _wakeup_armed = false;
         }
+        while (!_functions.empty)
+            unbind(0);
         if (_usb.is_open)
         {
             ubyte index = _usb.port;
@@ -199,6 +202,7 @@ private:
     String _port;
     String[3] _strings;
     Array!UsbPeer _peers;
+    Array!Function _functions;
     UsbIdentity _identity;
     const(char)[][3] _string_refs;
     ubyte[18] _device_descriptor;
@@ -210,6 +214,12 @@ private:
     ushort _product_id;
     UsbMode _mode;
     bool _wakeup_armed;
+
+    struct Function
+    {
+        UsbPeer peer;
+        ActiveObject object;
+    }
 
     __gshared USBInterface[num_usb] _active;
     package(protocol.usb) __gshared ubyte _service_doorbell;
@@ -271,6 +281,9 @@ private:
                     _peers.remove(i);
                     break;
                 }
+                for (size_t i = _functions.length; i-- > 0; )
+                    if (_functions[i].peer == info.peer)
+                        unbind(i);
                 log.info("detached");
                 if (_peers.empty)
                     set_link(false);
@@ -279,6 +292,8 @@ private:
             case UsbEvent.configured:
                 if (info.role == UsbRole.device)
                     set_link(info.configuration != 0);
+                else if (info.configuration != 0)
+                    bind_functions(info.peer);
                 break;
 
             case UsbEvent.setup:
@@ -300,6 +315,22 @@ private:
         const(ubyte)[] config = usb_config_descriptor(peer);
         if (config.length >= 9)
             usb_set_configuration(peer, config[5]);
+    }
+
+    // TODO: a registry of function drivers, matched by class or VID:PID, once there is more than one
+    void bind_functions(UsbPeer peer)
+    {
+        Array!ActiveObject found;
+        UsbAcmStream.bind(this, peer, found);
+        foreach (object; found[])
+            _functions ~= Function(peer, object);
+    }
+
+    void unbind(size_t i)
+    {
+        ActiveObject object = _functions[i].object;
+        _functions.remove(i);
+        object.destroy();
     }
 
     void service()

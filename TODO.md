@@ -1002,13 +1002,16 @@ Remaining, roughly in order:
   not (MT7621 KSEG, ESP32 PSRAM) the backend would bounce. The pool needs a DMA category, or the
   USB allocator needs a DMA page source. Armed IN pages are pinned until they complete, so arming
   depth needs a budget, and the reclaimer should cancel armed INs under pressure.
-- **Function drivers as dynamic objects.** On attach the port matches each function (class codes,
-  or VID:PID for vendor class) against a registry of driver backends and creates the native object
-  with `ObjectFlags.dynamic`: a `SerialStream` for ACM/FTDI/CP210x/CH34x (so `SerialStream` splits
-  into an abstract base and a UART backend), an `EthernetInterface` for ECM/NCM, a `BLEInterface`
-  for HCI. Names are the peer path by default; a rule object supplies a stable name and settings.
-  Configuration choice moves from "first configuration" to the drivers and rules. Unclaimed
-  functions stay listed by `peers`.
+- **Function drivers as dynamic objects.** A host port binds CDC ACM functions as dynamic
+  `/stream/usb-acm` objects when a peer is configured, and destroys them when it goes. Remaining:
+  a registry of drivers matched by class code or VID:PID once there is a second one (FTDI, CP210x,
+  CH34x serial; ECM/NCM `EthernetInterface`; HCI `BLEInterface`); stable names from a rule object
+  instead of `<port>.acm<n>`; configuration choice by the drivers rather than "first
+  configuration"; unclaimed functions listed by `peers`.
+- **ACM stream.** Line coding (`baud-rate` and framing via SET_LINE_CODING) and the notification
+  endpoint (serial state) are not used. TX copies each write into a USB packet; stream pages could
+  carry the headroom to go out in place. An RX transfer that cannot be armed for want of a page is
+  not retried.
 - **Device-role functions.** Functions exported by a device port contribute descriptor fragments;
   the port rebuilds its identity and reconnects when the set changes, and derives bcdDevice from
   the set so Windows does not apply a cached layout. Endpoint and FIFO budget is claimed per
