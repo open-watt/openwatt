@@ -1,6 +1,7 @@
 module router.iface.wifi;
 
 import urt.array;
+import urt.driver.wifi : wifi_default_ap_clients, wifi_min_ap_clients, wifi_max_ap_clients;
 import urt.lifetime;
 import urt.log;
 import urt.mem;
@@ -626,7 +627,7 @@ abstract class APInterface : WLANBaseInterface
 {
     alias Properties = AliasSeq!(Prop!("auth",             auth,             "configuration"),
                                  Prop!("client-isolation", client_isolation, "configuration"),
-                                 Prop!("max-clients",      max_clients,      "configuration"),
+                                 Elem!("max-clients", ubyte, Default!wifi_default_ap_clients, Min!wifi_min_ap_clients, Max!wifi_max_ap_clients, OnChange!max_clients_changed, Category!"configuration"),
                                  Prop!("hidden",           hidden,           "configuration"),
                                  Prop!("installation",     installation,     "configuration"));
 nothrow @nogc:
@@ -656,14 +657,12 @@ nothrow @nogc:
         mark_set!(typeof(this), "client-isolation")();
     }
 
-    final ubyte max_clients() const pure
-        => _max_clients;
+    final ubyte max_clients() const
+        => prop_read!(APInterface, "max-clients");
     final void max_clients(ubyte value)
-    {
-        _max_clients = value;
-        mark_set!(typeof(this), "max-clients")();
-        on_max_clients_changed(value);
-    }
+        => prop_write!(APInterface, "max-clients")(value);
+    final void max_clients_changed()
+        => on_max_clients_changed(max_clients);
 
     final bool hidden() const pure
         => _hidden;
@@ -686,7 +685,6 @@ protected:
 
 private:
     WifiAuth _auth;
-    ubyte _max_clients;
     bool _client_isolation;
     bool _hidden;
     WifiInstallation _installation;

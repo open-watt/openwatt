@@ -38,6 +38,7 @@ import urt.string;
 import urt.internal.sys.posix : posix_close = close;
 
 import urt.driver.wpa.authenticator;
+import urt.driver.wpa.beacon : build_beacon_head, build_beacon_tail;
 
 import driver.linux.nl80211;   // shared genl/netlink ABI + toolkit + WPA constants
 import driver.linux.raw : RawAdapter, ioctl, ifreq, SIOCGIFHWADDR, IFNAMSIZ;
@@ -395,59 +396,6 @@ private:
         if (reason)
             b.put_u16(NL80211_ATTR_REASON_CODE, reason);
         nl_ack(_cmd_fd, b, "DEL_STATION", true);
-    }
-
-    // --- 802.11 beacon construction ---
-
-    // Beacon head: mgmt header + fixed params + the IEs that precede the
-    // (kernel-inserted) TIM.
-    static size_t build_beacon_head(ubyte[] dst, const(ubyte)[6] ap_mac,
-                                    const(char)[] ssid, ubyte channel, bool privacy)
-    {
-        size_t p;
-        // 802.11 management header (24 bytes)
-        dst[p++] = 0x80; dst[p++] = 0x00;           // frame control: mgmt / beacon
-        dst[p++] = 0x00; dst[p++] = 0x00;           // duration
-        dst[p .. p + 6] = 0xFF; p += 6;             // addr1 = broadcast
-        dst[p .. p + 6] = ap_mac[]; p += 6;         // addr2 = SA = AP
-        dst[p .. p + 6] = ap_mac[]; p += 6;         // addr3 = BSSID = AP
-        dst[p++] = 0x00; dst[p++] = 0x00;           // sequence control
-        // fixed beacon parameters
-        dst[p .. p + 8] = 0; p += 8;                // timestamp (set by hw)
-        dst[p++] = 0x64; dst[p++] = 0x00;           // beacon interval = 100 TU
-        ushort cap = 0x0001 | 0x0020;               // ESS | ShortPreamble
-        if (privacy) cap |= 0x0010;                 // Privacy
-        dst[p++] = cap & 0xff; dst[p++] = (cap >> 8) & 0xff;
-        // SSID IE
-        dst[p++] = 0;
-        dst[p++] = cast(ubyte)ssid.length;
-        dst[p .. p + ssid.length] = cast(const(ubyte)[])ssid; p += ssid.length;
-        // Supported rates IE (1,2,5.5,11 basic + 6,9,12,18)
-        static immutable ubyte[8] rates = [0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24];
-        dst[p++] = 1; dst[p++] = rates.length;
-        dst[p .. p + rates.length] = rates[]; p += rates.length;
-        // DS parameter set IE (current channel)
-        dst[p++] = 3; dst[p++] = 1; dst[p++] = channel;
-        return p;
-    }
-
-    // Beacon tail: IEs that follow the TIM. ERP + extended rates + (RSN).
-    static size_t build_beacon_tail(ubyte[] dst, bool secured)
-    {
-        size_t p;
-        // ERP IE
-        dst[p++] = 42; dst[p++] = 1; dst[p++] = 0x00;
-        // Extended supported rates IE (24,36,48,54)
-        static immutable ubyte[4] ext = [0x30, 0x48, 0x60, 0x6c];
-        dst[p++] = 50; dst[p++] = ext.length;
-        dst[p .. p + ext.length] = ext[]; p += ext.length;
-        // RSN IE
-        if (secured)
-        {
-            dst[p .. p + wpa2_psk_ccmp_rsn_ie.length] = wpa2_psk_ccmp_rsn_ie[];
-            p += wpa2_psk_ccmp_rsn_ie.length;
-        }
-        return p;
     }
 
     // --- authenticator hook bridges (dispatch through g_active_ap) ---

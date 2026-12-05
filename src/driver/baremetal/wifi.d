@@ -31,8 +31,7 @@ nothrow @nogc:
 
     ~this() {}
 
-    version (Espressif) enum bool supports_apsta = true;
-    else enum bool supports_apsta = false;
+    enum bool supports_apsta = wifi_supports_apsta;
 
     enum type_name = "wifi";
     enum path = "/interface/wifi";
@@ -151,7 +150,7 @@ nothrow @nogc:
         if (sta_count > 1)
             return "only one STA per radio";
         if (!supports_apsta && sta_count > 0 && ap_count > 0)
-            return "concurrent AP+STA is not supported by this BL808 WiFi firmware";
+            return "concurrent AP+STA is not supported by this WiFi firmware";
         return null;
     }
 
@@ -189,7 +188,7 @@ protected:
         if (_num_client > 1)
             return "only one STA per radio";
         if (!supports_apsta && _num_ap > 0 && _num_client > 0)
-            return "concurrent AP+STA is not supported by this BL808 WiFi firmware";
+            return "concurrent AP+STA is not supported by this WiFi firmware";
         return super.status_message();
     }
 
@@ -906,8 +905,6 @@ nothrow @nogc:
     {
         if (_status_detail.length > 0)
             return _status_detail;
-        if (max_clients > wifi_max_ap_clients)
-            return "too many AP clients configured for this WiFi driver";
         auto r = dyn_cast!BuiltinWiFi(radio);
         if (!r)
             return "no radio configured";
@@ -922,17 +919,13 @@ protected:
         auto r = dyn_cast!BuiltinWiFi(radio);
         if (!r || !running || !r.running)
             return;
-        if (value > wifi_max_ap_clients)
-            return;
         if (!wifi_ap_set_max_clients(r.wifi, value))
-            log.error("AP max-clients update rejected by driver");
+            restart();
     }
 
     override bool validate() const
     {
         if (!super.validate())
-            return false;
-        if (max_clients > wifi_max_ap_clients)
             return false;
         auto r = dyn_cast!BuiltinWiFi(radio);
         if (!r)
@@ -1018,6 +1011,17 @@ protected:
                 break;
         }
         ap_cfg.channel = radio.channel != 0 ? radio.channel : radio.active_channel;
+        static if (wifi_ap_follows_sta_channel)
+            if (radio.has_sta_bound())
+            {
+                WifiStaLinkInfo link;
+                if (!wifi_get_sta_link_info(radio.wifi, link))
+                {
+                    _status_detail = "Waiting for STA channel";
+                    return CompletionStatus.continue_;
+                }
+                ap_cfg.channel = radio.active_channel;
+            }
         ap_cfg.max_clients = max_clients;
         ap_cfg.hidden = hidden;
 

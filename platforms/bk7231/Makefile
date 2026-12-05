@@ -282,6 +282,10 @@ ifeq ($(PLATFORM),bk7231n)
 SHIM_SRCS += $(URT_BK)/ota_flash.c
 endif
 
+ifeq ($(BK_NATIVE_AP),1)
+SHIM_SRCS += $(URT_BK)/rw_ap.c
+endif
+
 OBJS := $(patsubst $(S)/%.c,$(BUILDDIR)/%.o,$(SRCS))
 OBJS += $(patsubst $(URT_BK)/%.c,$(BUILDDIR)/urt/%.o,$(SHIM_SRCS))
 
