@@ -35,6 +35,7 @@ enum PacketType : ushort
     cpc         = 11,
     i2c         = 12,
     udp         = 13,
+    usb         = 14,
     obd         = 15,
     count
 }
@@ -572,6 +573,24 @@ Page* packet_page(Packet* packet, size_t head, size_t tail, FramingSiteArg site 
             room_copied(site, head, had_head, tail, had_tail);
     }
     return copy;
+}
+
+// the page under a packet it alone holds, its view set to the packet's bytes; the packet stays live, and takes the
+// page's view back with packet_resync when the page returns
+Page* packet_lend_page(Packet* packet)
+{
+    Page* page = packet.page;
+    debug assert(page_unique(page), "a shared page is not lent");
+    page.offset = cast(ushort)(packet._ptr - cast(void*)page);
+    page.length = packet._length;
+    return page;
+}
+
+void packet_resync(Packet* packet)
+{
+    Page* page = packet.page;
+    packet._ptr = page.data.ptr;
+    packet._length = page.length;
 }
 
 // makes a reference the caller owns storable: a pool packet as it is, a lent one copied
