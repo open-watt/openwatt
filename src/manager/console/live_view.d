@@ -1,5 +1,7 @@
 module manager.console.live_view;
 
+version (cli):
+
 import urt.array;
 import urt.string;
 import urt.string.ansi;

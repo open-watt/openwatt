@@ -1,5 +1,7 @@
 module protocol.telnet;
 
+version (telnet):
+
 import urt.lifetime;
 import urt.map;
 import urt.mem;

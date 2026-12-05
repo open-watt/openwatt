@@ -1,5 +1,7 @@
 module manager.console.graph;
 
+version (cli):
+
 // Time-series graph renderer for the terminal.
 //
 // Renders one or more series into a Bitmap (sample-and-hold semantics -

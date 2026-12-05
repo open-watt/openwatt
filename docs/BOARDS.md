@@ -21,8 +21,8 @@ make BOARD=smartevse-v30 PLATFORM=esp32
 A board lives at `platforms/<family>/boards/<name>/` and contains:
 
 - `board.mk`, required. It declares `BOARD_PLATFORM`, `BOARD_FLASH_SIZE`, and
-  `BOARD_PSRAM_SIZE`. Product defaults such as `FEATURES`, `HEADLESS` and
-  `TINY` also belong here. Use `?=` for values users may override. The board's
+  `BOARD_PSRAM_SIZE`. Product defaults such as `FEATURES`, `TINY` and
+  `BOARD_WITHOUT` also belong here. Use `?=` for values users may override. The board's
   own D version idents go in `BOARD_VERSIONS` (comma-separated), never
   `VERSIONS`: a caller's `VERSIONS` on the command line would silently replace
   them.
@@ -105,8 +105,8 @@ network.
 Its setup AP is at `192.168.4.1`. The RJ45 is `eth1`, a Motorcomm YT8531 on RGMII (`phy=yt8531`), built but not yet run.
 Espressif documents its fitted memory on the [S31 board page](https://esp32-s31.espressif.com/en).
 
-**SmartEVSE v3.0** replaces the stock SmartEVSE firmware in place. The build is `switch-http`,
-headless and tiny, with Modbus, the HTTP client and the file server compiled out, and the
+**SmartEVSE v3.0** replaces the stock SmartEVSE firmware in place. The build is `switch-http`
+and tiny, with Modbus, the HTTP client and the file server compiled out, and the
 `SmartEVSE` version set selects the EVSE hardware driver (`/driver/boards/smartevse`), its
 binding, the front panel, and RS485 on UART1. The image is app-only: it retains the stock partition
 table, NVS and SPIFFS, is uploaded through the stock web interface's `/update` page, and the open

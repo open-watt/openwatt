@@ -17,13 +17,15 @@ import manager.collection;
 import manager.console;
 import manager.console.command;
 import manager.console.function_command;
-import manager.console.live_view;
+version (cli) import manager.console.live_view;
 import manager.console.session;
 import manager.plugin;
 import manager.syslog;
 
 import router.stream;
 
+version (Tiny) { version = ExcludeAutocomplete; version = ExcludeHelpText; version = PlainViews; }
+version (cli) {} else { version = ExcludeAutocomplete; version = ExcludeHelpText; version = PlainViews; }
 
 struct RetainedLogMessage
 {
@@ -934,12 +936,17 @@ CommandState log_print(Session session, Nullable!Severity level, Nullable!(const
         }
     }
 
-    uint limit = max ? max.value : LogFollowState.default_max_messages;
-    if (limit == 0)
-        limit = 1;
-    if (limit > LogFollowState.max_messages)
-        limit = LogFollowState.max_messages;
-    return alloc!LogFollowState(session, filter, match ? match.value : null, limit, stream);
+    version (PlainViews)
+        return alloc!LogTailState(session, filter, match ? match.value : null);
+    else
+    {
+        uint limit = max ? max.value : LogFollowState.default_max_messages;
+        if (limit == 0)
+            limit = 1;
+        if (limit > LogFollowState.max_messages)
+            limit = LogFollowState.max_messages;
+        return alloc!LogFollowState(session, filter, match ? match.value : null, limit, stream);
+    }
 }
 
 Array!String log_print_suggest(bool is_value, const(char)[] name, const(char)[])
@@ -979,300 +986,383 @@ immutable string[16] tag_colors = [
     "\x1b[38;2;190;100;190m",  "\x1b[38;2;170;190;100m",
 ];
 
-final class LogFollowState : LiveViewState
+version (cli)
 {
-nothrow @nogc:
-
-    version (Tiny)
+    final class LogFollowState : LiveViewState
     {
-        enum default_max_messages = 64;
-        enum max_messages = 256;
-    }
-    else
-    {
-        enum default_max_messages = 256;
-        enum max_messages = 1024;
-    }
+    nothrow @nogc:
 
-    this(Session session, LogFilter filter, const(char)[] match, uint limit, bool stream)
-    {
-        super(session, null, LiveViewMode.auto_);
-        assert(limit > 0 && limit <= max_messages);
-        _log_module = get_module!LogModule;
-        _tag = filter.tag_prefix.make_string();
-        _match = match.make_string();
-        filter.tag_prefix = _tag[];
-        _filter = filter;
-        _limit = limit;
-        _stream = stream;
-        _follow = true;
-
-        if (_log_module.history_enabled)
+        version (Tiny)
         {
-            _log_module._history_reading = true;
-            scope (exit) _log_module._history_reading = false;
-            LogHistoryCursor cursor;
-            LogMessage msg;
-            while (_log_module.next_history(cursor, msg))
-            {
-                if (matches(msg))
-                    push(msg);
-            }
+            enum default_max_messages = 64;
+            enum max_messages = 256;
         }
-        if (_stream)
+        else
         {
+            enum default_max_messages = 256;
+            enum max_messages = 1024;
+        }
+
+        this(Session session, LogFilter filter, const(char)[] match, uint limit, bool stream)
+        {
+            super(session, null, LiveViewMode.auto_);
+            assert(limit > 0 && limit <= max_messages);
+            _log_module = get_module!LogModule;
+            _tag = filter.tag_prefix.make_string();
+            _match = match.make_string();
+            filter.tag_prefix = _tag[];
+            _filter = filter;
+            _limit = limit;
+            _stream = stream;
+            _follow = true;
+
+            if (_log_module.history_enabled)
+            {
+                _log_module._history_reading = true;
+                scope (exit) _log_module._history_reading = false;
+                LogHistoryCursor cursor;
+                LogMessage msg;
+                while (_log_module.next_history(cursor, msg))
+                {
+                    if (matches(msg))
+                        push(msg);
+                }
+            }
+            if (_stream)
+            {
+                foreach (i; 0 .. _count)
+                {
+                    LogMessage msg;
+                    if (get_message(i, msg))
+                        write_stream_message(msg);
+                }
+                _messages.clear();
+                _count = 0;
+                _stream_ready = true;
+            }
+            _consumer = _log_module.register_consumer(filter);
+        }
+
+        ~this()
+        {
+            close_consumer();
+        }
+
+        override CommandCompletionState update()
+        {
+            if (_stream)
+            {
+                if (_stream_cancelled)
+                {
+                    close_consumer();
+                    return CommandCompletionState.cancelled;
+                }
+
+                char[64] input = void;
+                ptrdiff_t count = session.read_input(input[]);
+                if (count > 0)
+                {
+                    foreach (c; input[0 .. count])
+                    {
+                        if (c == 'q' || c == '\x03')
+                        {
+                            close_consumer();
+                            return CommandCompletionState.finished;
+                        }
+                    }
+                }
+
+                poll();
+                return CommandCompletionState.in_progress;
+            }
+
+            CommandCompletionState state = super.update();
+            if (state >= CommandCompletionState.finished)
+                close_consumer();
+            return state;
+        }
+
+        override void request_cancel()
+        {
+            if (_stream)
+                _stream_cancelled = true;
+            else
+                super.request_cancel();
+        }
+
+        override uint content_height()
+        {
+            uint w = session.width();
+            if (w == 0)
+                w = 80;
+            uint total = 0;
             foreach (i; 0 .. _count)
             {
                 LogMessage msg;
-                if (get_message(i, msg))
-                    write_stream_message(msg);
+                if (!get_message(i, msg))
+                    continue;
+                const(char)[] line = format_log_for_session(msg, session.features);
+                uint visible = cast(uint)visible_width(line);
+                total += visible == 0 ? 1 : (visible + w - 1) / w;
             }
-            _messages.clear();
-            _count = 0;
-            _stream_ready = true;
+            return total;
         }
-        _consumer = _log_module.register_consumer(filter);
-    }
 
-    ~this()
-    {
-        close_consumer();
-    }
-
-    override CommandCompletionState update()
-    {
-        if (_stream)
+        override void render_content(uint offset, uint count, uint width)
         {
-            if (_stream_cancelled)
+            if (width == 0) width = 80;
+
+            // Find which logical entry corresponds to physical row 'offset'
+            uint phys = 0;
+            uint src = 0;
+            uint sub_offset = 0;
+            while (src < _count && phys < offset)
+            {
+                LogMessage msg;
+                if (!get_message(src, msg))
+                {
+                    ++src;
+                    continue;
+                }
+                const(char)[] line = format_log_for_session(msg, session.features);
+                uint visible = cast(uint)visible_width(line);
+                uint rows = visible == 0 ? 1 : (visible + width - 1) / width;
+                if (phys + rows > offset)
+                {
+                    sub_offset = offset - phys;
+                    phys = offset;
+                    break;
+                }
+                phys += rows;
+                ++src;
+            }
+
+            uint drawn = 0;
+            while (drawn < count && src < _count)
+            {
+                LogMessage msg;
+                if (!get_message(src, msg))
+                {
+                    ++src;
+                    continue;
+                }
+                const(char)[] line = format_log_for_session(msg, session.features);
+
+                uint visible = cast(uint)visible_width(line);
+                uint rows = visible == 0 ? 1 : (visible + width - 1) / width;
+
+                // For wrapped lines, we need to emit full line and let terminal wrap,
+                // but count physical rows used
+                if (sub_offset == 0 && drawn + rows <= count)
+                {
+                    session.write_output("\r", false);
+                    session.write_output(line, false);
+                    session.write_output("\x1b[K\r\n", false);
+                    drawn += rows;
+                }
+                else
+                {
+                    // Partial line (scrolled into middle of a wrapped entry)
+                    // Emit the visible portion starting from sub_offset
+                    uint start_col = sub_offset * width;
+                    uint remaining_rows = rows - sub_offset;
+                    if (remaining_rows > count - drawn)
+                        remaining_rows = count - drawn;
+
+                    session.write_output("\r", false);
+                    import urt.string.ansi : visible_slice;
+                    char[512] slice_buf = void;
+                    const(char)[] segment = line.visible_slice(slice_buf, start_col, start_col + width);
+                    session.write_output(segment, false);
+                    session.write_output("\x1b[K\r\n", false);
+                    drawn += remaining_rows;
+                    sub_offset = 0;
+                }
+                ++src;
+            }
+
+            while (drawn < count)
+            {
+                session.write_output("\x1b[K\r\n", false);
+                ++drawn;
+            }
+        }
+
+        override const(char)[] status_text()
+        {
+            if (_dropped)
+                return tconcat(_count, " log entries, ", _dropped, " older entries dropped");
+            return tconcat(_count, " log entries");
+        }
+
+    protected:
+        override void poll()
+        {
+            if (uint lost = _log_module.lost(_consumer))
+            {
+                if (_stream_ready && !session.offer_output(tconcat("[log: ", lost, " lines lost]"), true))
+                    return;
+                _log_module.clear_lost(_consumer);
+            }
+            LogMessage msg;
+            while (_log_module.next_message(_consumer, msg))
+            {
+                if (matches(msg) && !push(msg))
+                    break;
+                _log_module.acknowledge(_consumer);
+            }
+        }
+
+    private:
+        LogModule* _log_module;
+        LogConsumerHandle _consumer;
+        Array!RetainedLogMessage _messages;
+        String _tag;
+        String _match;
+        LogFilter _filter;
+        uint _head;
+        uint _count;
+        uint _dropped;
+        uint _limit;
+        bool _stream;
+        bool _stream_ready;
+        bool _stream_cancelled;
+
+        bool matches(scope ref const LogMessage msg)
+        {
+            if (!matches_filter(msg, _filter))
+                return false;
+            if (_match.length == 0)
+                return true;
+
+            import urt.string : contains_i;
+            return msg.message.contains_i(_match[]) || msg.tag.contains_i(_match[]) || msg.object_name.contains_i(_match[]) || severity_names[msg.severity].contains_i(_match[]);
+        }
+
+        // false leaves the message for the next pass: the session has no room for it
+        bool push(scope ref const LogMessage msg)
+        {
+            if (_stream_ready)
+                return write_stream_message(msg);
+
+            uint slot;
+            if (_count == _limit)
+            {
+                slot = _head;
+                _messages[slot].clear();
+                _head = (_head + 1) % _limit;
+                ++_dropped;
+            }
+            else
+            {
+                _messages ~= RetainedLogMessage.init;
+                slot = _count;
+                ++_count;
+            }
+            _messages[slot].assign(msg);
+            if (!_stream)
+                request_redraw();
+            return true;
+        }
+
+        bool get_message(uint index, out LogMessage msg)
+        {
+            if (index >= _count)
+                return false;
+            msg = _messages[(_head + index) % _limit].message();
+            return true;
+        }
+
+        bool write_stream_message(scope ref const LogMessage msg)
+            => session.offer_output(format_log_for_session(msg, session.features), true);
+
+        void close_consumer()
+        {
+            if (!_consumer.valid)
+                return;
+            _log_module.unregister_consumer(_consumer);
+            _consumer = LogConsumerHandle.init;
+        }
+    }
+}
+
+version (PlainViews)
+{
+    // plain /log/print: each new matching record as a line, until cancelled
+    final class LogTailState : CommandState
+    {
+    nothrow @nogc:
+
+        this(Session session, LogFilter filter, const(char)[] match)
+        {
+            super(session, null);
+            _log_module = get_module!LogModule;
+            _tag = filter.tag_prefix.make_string();
+            _match = match.make_string();
+            filter.tag_prefix = _tag[];
+            _filter = filter;
+            _consumer = _log_module.register_consumer(filter);
+        }
+
+        ~this()
+        {
+            close_consumer();
+        }
+
+        override CommandCompletionState update()
+        {
+            if (_cancelled)
             {
                 close_consumer();
                 return CommandCompletionState.cancelled;
             }
-
-            char[64] input = void;
-            ptrdiff_t count = session.read_input(input[]);
-            if (count > 0)
+            if (uint lost = _log_module.lost(_consumer))
             {
-                foreach (c; input[0 .. count])
-                {
-                    if (c == 'q' || c == '\x03')
-                    {
-                        close_consumer();
-                        return CommandCompletionState.finished;
-                    }
-                }
+                if (!session.offer_output(tconcat("[log: ", lost, " lines lost]"), true))
+                    return CommandCompletionState.in_progress;
+                _log_module.clear_lost(_consumer);
             }
-
-            poll();
+            LogMessage msg;
+            while (_log_module.next_message(_consumer, msg))
+            {
+                if (matches(msg) && !session.offer_output(format_log_text(msg), true))
+                    break;
+                _log_module.acknowledge(_consumer);
+            }
             return CommandCompletionState.in_progress;
         }
 
-        CommandCompletionState state = super.update();
-        if (state >= CommandCompletionState.finished)
-            close_consumer();
-        return state;
-    }
-
-    override void request_cancel()
-    {
-        if (_stream)
-            _stream_cancelled = true;
-        else
-            super.request_cancel();
-    }
-
-    override uint content_height()
-    {
-        uint w = session.width();
-        if (w == 0)
-            w = 80;
-        uint total = 0;
-        foreach (i; 0 .. _count)
+        override void request_cancel()
         {
-            LogMessage msg;
-            if (!get_message(i, msg))
-                continue;
-            const(char)[] line = format_log_for_session(msg, session.features);
-            uint visible = cast(uint)visible_width(line);
-            total += visible == 0 ? 1 : (visible + w - 1) / w;
-        }
-        return total;
-    }
-
-    override void render_content(uint offset, uint count, uint width)
-    {
-        if (width == 0) width = 80;
-
-        // Find which logical entry corresponds to physical row 'offset'
-        uint phys = 0;
-        uint src = 0;
-        uint sub_offset = 0;
-        while (src < _count && phys < offset)
-        {
-            LogMessage msg;
-            if (!get_message(src, msg))
-            {
-                ++src;
-                continue;
-            }
-            const(char)[] line = format_log_for_session(msg, session.features);
-            uint visible = cast(uint)visible_width(line);
-            uint rows = visible == 0 ? 1 : (visible + width - 1) / width;
-            if (phys + rows > offset)
-            {
-                sub_offset = offset - phys;
-                phys = offset;
-                break;
-            }
-            phys += rows;
-            ++src;
+            _cancelled = true;
         }
 
-        uint drawn = 0;
-        while (drawn < count && src < _count)
+    private:
+        LogModule* _log_module;
+        LogConsumerHandle _consumer;
+        String _tag;
+        String _match;
+        LogFilter _filter;
+        bool _cancelled;
+
+        bool matches(scope ref const LogMessage msg)
         {
-            LogMessage msg;
-            if (!get_message(src, msg))
-            {
-                ++src;
-                continue;
-            }
-            const(char)[] line = format_log_for_session(msg, session.features);
+            if (!matches_filter(msg, _filter))
+                return false;
+            if (_match.length == 0)
+                return true;
 
-            uint visible = cast(uint)visible_width(line);
-            uint rows = visible == 0 ? 1 : (visible + width - 1) / width;
-
-            // For wrapped lines, we need to emit full line and let terminal wrap,
-            // but count physical rows used
-            if (sub_offset == 0 && drawn + rows <= count)
-            {
-                session.write_output("\r", false);
-                session.write_output(line, false);
-                session.write_output("\x1b[K\r\n", false);
-                drawn += rows;
-            }
-            else
-            {
-                // Partial line (scrolled into middle of a wrapped entry)
-                // Emit the visible portion starting from sub_offset
-                uint start_col = sub_offset * width;
-                uint remaining_rows = rows - sub_offset;
-                if (remaining_rows > count - drawn)
-                    remaining_rows = count - drawn;
-
-                session.write_output("\r", false);
-                import urt.string.ansi : visible_slice;
-                char[512] slice_buf = void;
-                const(char)[] segment = line.visible_slice(slice_buf, start_col, start_col + width);
-                session.write_output(segment, false);
-                session.write_output("\x1b[K\r\n", false);
-                drawn += remaining_rows;
-                sub_offset = 0;
-            }
-            ++src;
+            import urt.string : contains_i;
+            return msg.message.contains_i(_match[]) || msg.tag.contains_i(_match[]) || msg.object_name.contains_i(_match[]) || severity_names[msg.severity].contains_i(_match[]);
         }
 
-        while (drawn < count)
+        void close_consumer()
         {
-            session.write_output("\x1b[K\r\n", false);
-            ++drawn;
-        }
-    }
-
-    override const(char)[] status_text()
-    {
-        if (_dropped)
-            return tconcat(_count, " log entries, ", _dropped, " older entries dropped");
-        return tconcat(_count, " log entries");
-    }
-
-protected:
-    override void poll()
-    {
-        if (uint lost = _log_module.lost(_consumer))
-        {
-            if (_stream_ready && !session.offer_output(tconcat("[log: ", lost, " lines lost]"), true))
+            if (!_consumer.valid)
                 return;
-            _log_module.clear_lost(_consumer);
+            _log_module.unregister_consumer(_consumer);
+            _consumer = LogConsumerHandle.init;
         }
-        LogMessage msg;
-        while (_log_module.next_message(_consumer, msg))
-        {
-            if (matches(msg) && !push(msg))
-                break;
-            _log_module.acknowledge(_consumer);
-        }
-    }
-
-private:
-    LogModule* _log_module;
-    LogConsumerHandle _consumer;
-    Array!RetainedLogMessage _messages;
-    String _tag;
-    String _match;
-    LogFilter _filter;
-    uint _head;
-    uint _count;
-    uint _dropped;
-    uint _limit;
-    bool _stream;
-    bool _stream_ready;
-    bool _stream_cancelled;
-
-    bool matches(scope ref const LogMessage msg)
-    {
-        if (!matches_filter(msg, _filter))
-            return false;
-        if (_match.length == 0)
-            return true;
-
-        import urt.string : contains_i;
-        return msg.message.contains_i(_match[]) || msg.tag.contains_i(_match[]) || msg.object_name.contains_i(_match[]) || severity_names[msg.severity].contains_i(_match[]);
-    }
-
-    // false leaves the message for the next pass: the session has no room for it
-    bool push(scope ref const LogMessage msg)
-    {
-        if (_stream_ready)
-            return write_stream_message(msg);
-
-        uint slot;
-        if (_count == _limit)
-        {
-            slot = _head;
-            _messages[slot].clear();
-            _head = (_head + 1) % _limit;
-            ++_dropped;
-        }
-        else
-        {
-            _messages ~= RetainedLogMessage.init;
-            slot = _count;
-            ++_count;
-        }
-        _messages[slot].assign(msg);
-        if (!_stream)
-            request_redraw();
-        return true;
-    }
-
-    bool get_message(uint index, out LogMessage msg)
-    {
-        if (index >= _count)
-            return false;
-        msg = _messages[(_head + index) % _limit].message();
-        return true;
-    }
-
-    bool write_stream_message(scope ref const LogMessage msg)
-        => session.offer_output(format_log_for_session(msg, session.features), true);
-
-    void close_consumer()
-    {
-        if (!_consumer.valid)
-            return;
-        _log_module.unregister_consumer(_consumer);
-        _consumer = LogConsumerHandle.init;
     }
 }
 

@@ -16,6 +16,8 @@ import manager.expression : NamedArgument, Script, is_truthy, make_script;
 import manager.signal;
 import manager.value : from_variant;
 
+version (Tiny) { version = ExcludeAutocomplete; version = ExcludeHelpText; }
+version (cli) {} else { version = ExcludeAutocomplete; version = ExcludeHelpText; }
 nothrow @nogc:
 
 
@@ -42,11 +44,7 @@ static immutable CommandClass exit_class = {
     exec: &exit_exec,
 };
 
-static immutable CommandDesc exit_desc = {
-    cls: &exit_class,
-    name: StringLit!"exit",
-    help_text: StringLit!("Terminate the console session.\nUsage: :exit"),
-};
+static immutable CommandDesc exit_desc = command_desc!("exit", "Terminate the console session.\nUsage: :exit")(&exit_class);
 
 CommandState exit_exec(ref Command, Session session, Scope*, const Variant[] args, const NamedArgument[] named_args, out Variant result)
 {
@@ -59,16 +57,13 @@ version (ExcludeHelpText) {} else
 {
     static immutable CommandClass help_class = {
         exec: &help_exec,
-        suggest: &help_suggest,
+        suggest: completion(&help_suggest),
     };
 
-    static immutable CommandDesc help_desc = {
-        cls: &help_class,
-        name: StringLit!"help",
-        help_text: StringLit!("Print help text for console commands. With no argument, lists\n"
-                            ~ "all available commands.\n"
-                            ~ "Usage: :help [command]"),
-    };
+    static immutable CommandDesc help_desc = command_desc!("help",
+        "Print help text for console commands. With no argument, lists\n"
+        ~ "all available commands.\n"
+        ~ "Usage: :help [command]")(&help_class);
 
     CommandState help_exec(ref Command, Session session, Scope*, const Variant[] args, const NamedArgument[] named_args, out Variant result)
     {
@@ -169,14 +164,11 @@ static immutable CommandClass set_class = {
     exec: &set_exec,
 };
 
-static immutable CommandDesc set_desc = {
-    cls: &set_class,
-    name: StringLit!"set",
-    help_text: StringLit!("Set one or more local variables. Variables created here are\n"
-             ~ "visible to the rest of the running script and to nested :if /\n"
-             ~ ":while bodies.\n"
-             ~ "Usage: :set name=value [name=value ...]"),
-};
+static immutable CommandDesc set_desc = command_desc!("set",
+    "Set one or more local variables. Variables created here are\n"
+    ~ "visible to the rest of the running script and to nested :if /\n"
+    ~ ":while bodies.\n"
+    ~ "Usage: :set name=value [name=value ...]")(&set_class);
 
 CommandState set_exec(ref Command, Session session, Scope*, const Variant[] args, const NamedArgument[] named_args, out Variant result)
 {
@@ -203,13 +195,10 @@ static immutable CommandClass put_class = {
     exec: &put_exec,
 };
 
-static immutable CommandDesc put_desc = {
-    cls: &put_class,
-    name: StringLit!"put",
-    help_text: StringLit!("Print one or more values, separated by spaces and followed by\n"
-             ~ "a newline.\n"
-             ~ "Usage: :put <value> [<value> ...]"),
-};
+static immutable CommandDesc put_desc = command_desc!("put",
+    "Print one or more values, separated by spaces and followed by\n"
+    ~ "a newline.\n"
+    ~ "Usage: :put <value> [<value> ...]")(&put_class);
 
 CommandState put_exec(ref Command, Session session, Scope*, const Variant[] args, const NamedArgument[] named_args, out Variant result)
 {
@@ -236,13 +225,10 @@ static immutable CommandClass eval_class = {
     exec: &eval_exec,
 };
 
-static immutable CommandDesc eval_desc = {
-    cls: &eval_class,
-    name: StringLit!"eval",
-    help_text: StringLit!("Evaluate an expression and yield its value as the script's\n"
-             ~ "result. Useful for the cond= of :while.\n"
-             ~ "Usage: :eval <expr>"),
-};
+static immutable CommandDesc eval_desc = command_desc!("eval",
+    "Evaluate an expression and yield its value as the script's\n"
+    ~ "result. Useful for the cond= of :while.\n"
+    ~ "Usage: :eval <expr>")(&eval_class);
 
 CommandState eval_exec(ref Command, Session session, Scope*, const Variant[] args, const NamedArgument[] named_args, out Variant result)
 {
@@ -256,14 +242,11 @@ static immutable CommandClass return_class = {
     exec: &return_exec,
 };
 
-static immutable CommandDesc return_desc = {
-    cls: &return_class,
-    name: StringLit!"return",
-    help_text: StringLit!("Stop running the current script and return <value> to whatever\n"
-             ~ "called it. From inside :if or :while, this exits the surrounding\n"
-             ~ "script too.\n"
-             ~ "Usage: :return [<value>]"),
-};
+static immutable CommandDesc return_desc = command_desc!("return",
+    "Stop running the current script and return <value> to whatever\n"
+    ~ "called it. From inside :if or :while, this exits the surrounding\n"
+    ~ "script too.\n"
+    ~ "Usage: :return [<value>]")(&return_class);
 
 CommandState return_exec(ref Command, Session session, Scope*, const Variant[] args, const NamedArgument[] named_args, out Variant result)
 {
@@ -280,14 +263,11 @@ static immutable CommandClass run_class = {
     exec: &run_exec,
 };
 
-static immutable CommandDesc run_desc = {
-    cls: &run_class,
-    name: StringLit!"run",
-    help_text: StringLit!("Execute a script value, or load and execute a script file from\n"
-             ~ "disk.\n"
-             ~ "Usage: :run script=<script-value>\n"
-             ~ "       :run file=<path>"),
-};
+static immutable CommandDesc run_desc = command_desc!("run",
+    "Execute a script value, or load and execute a script file from\n"
+    ~ "disk.\n"
+    ~ "Usage: :run script=<script-value>\n"
+    ~ "       :run file=<path>")(&run_class);
 
 CommandState run_exec(ref Command, Session session, Scope*, const Variant[] args, const NamedArgument[] named_args, out Variant result)
 {
@@ -332,13 +312,10 @@ static immutable CommandClass if_class = {
     exec: &if_exec,
 };
 
-static immutable CommandDesc if_desc = {
-    cls: &if_class,
-    name: StringLit!"if",
-    help_text: StringLit!("Run the then-branch if cond is truthy; otherwise run the\n"
-             ~ "else-branch (if given).\n"
-             ~ "Usage: :if cond=<value> then={ ... } [else={ ... }]"),
-};
+static immutable CommandDesc if_desc = command_desc!("if",
+    "Run the then-branch if cond is truthy; otherwise run the\n"
+    ~ "else-branch (if given).\n"
+    ~ "Usage: :if cond=<value> then={ ... } [else={ ... }]")(&if_class);
 
 CommandState if_exec(ref Command, Session session, Scope*, const Variant[] args, const NamedArgument[] named_args, out Variant result)
 {
@@ -368,13 +345,10 @@ static immutable CommandClass while_class = {
     exec: &while_exec,
 };
 
-static immutable CommandDesc while_desc = {
-    cls: &while_class,
-    name: StringLit!"while",
-    help_text: StringLit!("Repeat the do-block while cond returns truthy. Use :return to\n"
-             ~ "break out early.\n"
-             ~ "Usage: :while cond={ ... } do={ ... }"),
-};
+static immutable CommandDesc while_desc = command_desc!("while",
+    "Repeat the do-block while cond returns truthy. Use :return to\n"
+    ~ "break out early.\n"
+    ~ "Usage: :while cond={ ... } do={ ... }")(&while_class);
 
 CommandState while_exec(ref Command, Session session, Scope*, const Variant[] args, const NamedArgument[] named_args, out Variant result)
 {
@@ -473,13 +447,10 @@ static immutable CommandClass wait_class = {
     exec: &wait_exec,
 };
 
-static immutable CommandDesc wait_desc = {
-    cls: &wait_class,
-    name: StringLit!"wait",
-    help_text: StringLit!("Wait for a registered signal while the main loop continues to run.\n"
-             ~ "The optional timeout is implemented through the time signal provider.\n"
-             ~ "Usage: :wait on=<signal-uri> [timeout=<duration>]"),
-};
+static immutable CommandDesc wait_desc = command_desc!("wait",
+    "Wait for a registered signal while the main loop continues to run.\n"
+    ~ "The optional timeout is implemented through the time signal provider.\n"
+    ~ "Usage: :wait on=<signal-uri> [timeout=<duration>]")(&wait_class);
 
 CommandState wait_exec(ref Command, Session session, Scope*, const Variant[] args, const NamedArgument[] named_args, out Variant result)
 {

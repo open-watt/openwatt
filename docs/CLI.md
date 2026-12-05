@@ -31,6 +31,19 @@ The CLI is organized into a few top-level categories, each managing a different 
 
 Each of these top-level commands has its own set of sub-commands for more specific configuration.
 
+### The cli
+
+Command execution is core: startup scripts, the API, sync's `cmd` and remote console, and automation actions run
+commands in every build. The interactive front end is the `cli` module: `/console/session`, the prompt, the line
+editor with history and tab completion, `:help` and command help text, the stdio console (`--interactive`),
+`/protocol/telnet`, the `/sync console` command and the live views. A build without it (`WITHOUT=cli`) has no
+`/record/graph` or `/apps/energy/live`, which only make sense drawn; `--watch` on a print command prints once;
+`/log/print` streams each new record as a plain line until cancelled; and `/interface/wifi/scan` prints a
+status line each second while the radio scans, then the access points found. Tiny selects those plain forms
+too, with the cli present. It still accepts a remote console from a peer: each line is executed as it arrives and its
+output returned, with echo but no editing, history or prompt. A Tiny build keeps the cli but leaves out `:help`,
+command help text and tab completion; sync's `suggest` then answers empty.
+
 ### Saved Configuration
 
 - `/system/config/export` prints the running configuration as a command script,
@@ -270,7 +283,7 @@ that same structured record beyond delivery.
 | `info` | `/log/info <message>` | Emits an informational message with the `console` tag. |
 | `debug` | `/log/debug <message>` | Emits a debug message with the `console` tag. |
 | `trace` | `/log/trace <message>` | Emits a trace message with the `console` tag. |
-| `print` | `/log/print [--stream] [level=<severity>] [tag=<prefix>] [match=<text>] [max=<count>]` | Opens a live log consumer. Defaults to `level=trace` and `max=256` (64 on Tiny); `max` is capped at 1024 (256 on Tiny). |
+| `print` | `/log/print [--stream] [level=<severity>] [tag=<prefix>] [match=<text>] [max=<count>]` | Opens a live log consumer. Defaults to `level=trace` and `max=256` (64 on Tiny); `max` is capped at 1024 (256 on Tiny). Without the cli, or under Tiny, it streams each new matching record as a plain line until cancelled. |
 
 `/log/print` is a temporary log consumer. The scrollable view first copies
 matching history, when enabled, then accumulates new records up to `max`.
@@ -378,7 +391,7 @@ Examples:
 
 ### `/console/session`
 
-This collection creates the normal CLI `Session` directly and binds it to any
+This collection, part of the `cli` module, creates the normal CLI `Session` directly and binds it to any
 Stream. There is no separate configured-session wrapper and no login phase:
 once the stream and session are running, incoming bytes go directly to the
 command-line editor.

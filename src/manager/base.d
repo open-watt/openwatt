@@ -29,6 +29,8 @@ public import manager.collection : CID, Collection, CollectionType, collection_t
 //version = DebugStateFlow;
 enum DebugType = null;
 
+version (Tiny) { version = ExcludeAutocomplete; version = ExcludeHelpText; }
+version (cli) {} else { version = ExcludeAutocomplete; version = ExcludeHelpText; }
 nothrow @nogc:
 
 
@@ -253,8 +255,11 @@ struct Property
         }
 
         // synthesise suggest
-        static if (Suggests.length > 0)
-            prop.suggest = &SynthSuggest!Suggests;
+        version (ExcludeAutocomplete) {} else
+        {
+            static if (Suggests.length > 0)
+                prop.suggest = &SynthSuggest!Suggests;
+        }
 
         return prop;
     }
@@ -305,8 +310,11 @@ struct Property
             set_default!(T, T.init, true)(prop);
         prop.elem_format = &ElemFormat!Decl;
 
-        static if (is(typeof(suggest_completion!T)))
-            prop.suggest = &suggest_completion!T;
+        version (ExcludeAutocomplete) {} else
+        {
+            static if (is(typeof(suggest_completion!T)))
+                prop.suggest = &suggest_completion!T;
+        }
 
         alias Chk = FindElemOpt!("check", Decl.opts);
         static if (Chk.length)
