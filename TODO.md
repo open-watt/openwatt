@@ -336,7 +336,7 @@ and the panel left outstanding.
   and D0, so an on-target urt unittest image on BL618 prints nothing; OpenWatt's console comes
   from `system.conf`. The M0P Dock's console is TX GPIO23 / RX GPIO22, not the README's 14/15.
 - **M0P Dock runtime USB console**: USB-C connects to the BL618 USB controller. The ROM exposes
-  the download port, but OpenWatt needs an application-mode USB device and CDC ACM stream backend.
+  the download port, but OpenWatt needs a device-mode backend for it under `urt.driver.usb`.
   The vendor CDC probe enumerated and sent data over COM16 on Windows.
   Verify Windows enumeration, input, output, and unplug/replug before moving the default console.
 - **BL618 / BL808 M0 I2C/SPI**: field-test the shared I2C0 and SPI0 drivers when peripherals are
@@ -1032,14 +1032,18 @@ Remaining, roughly in order:
   CH34x serial; ECM/NCM `EthernetInterface`; HCI `BLEInterface`); stable names from a rule object
   instead of `<port>.acm<n>`; configuration choice by the drivers rather than "first
   configuration"; unclaimed functions listed by `peers`.
-- **ACM stream.** Line coding (`baud-rate` and framing via SET_LINE_CODING) and the notification
-  endpoint (serial state) are not used. TX copies each write into a USB packet; stream pages could
-  carry the headroom to go out in place. An RX transfer that cannot be armed for want of a page is
-  not retried.
-- **Device-role functions.** Functions exported by a device port contribute descriptor fragments;
-  the port rebuilds its identity and reconnects when the set changes, and derives bcdDevice from
-  the set so Windows does not apply a cached layout. Endpoint and FIFO budget is claimed per
-  function.
+- **ACM stream.** Line coding (`baud-rate` and framing via SET_LINE_CODING) is not sent by a host
+  stream, and a device stream keeps what the host sets without exposing it; the notification
+  endpoint (serial state) is declared but never serviced. TX copies each write into a USB packet;
+  stream pages could carry the headroom to go out in place. An RX transfer that cannot be armed
+  for want of a page is not retried.
+- **Device-role functions.** Exported functions describe themselves into the port's one
+  configuration, which the port rebuilds and reconnects on every export or withdrawal. Remaining:
+  an endpoint and FIFO budget per backend (the builder hands out endpoint numbers with no limit),
+  a second function type to prove the composite layout, and high-speed descriptors (the bulk size
+  follows the port's maximum speed, with no device qualifier or other-speed configuration). A host
+  that selects a configuration or the data interface's setting again without a reset cancels the
+  stream's transfers, and nothing restarts it in either direction.
 - **Backends.** DWC2 (ESP32-S2, S3, P4, S31 if it carries it; STM32 OTG) with the halt-on-NAK
   channel rotation a scarce channel count needs; ESP32 USB-Serial-JTAG as a fixed-function device
   port sharing the S3's PHY with OTG, which retires `/stream/usb-serial` and the S2's ROM console;

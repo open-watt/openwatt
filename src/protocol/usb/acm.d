@@ -4,6 +4,7 @@ version (usb):
 
 import urt.array;
 import urt.driver.usb;
+import urt.mem.pagepool : Page, page_alloc;
 import urt.mem.temp : tconcat;
 import urt.meta : AliasSeq;
 import urt.string;
@@ -25,9 +26,14 @@ nothrow @nogc:
 
 static if (num_usb > 0):
 
-// A CDC ACM serial function on a peer of a host port; the port creates it when the peer is configured and destroys
-// it when the peer goes.
-final class UsbAcmStream : Stream
+static if (usb_gadget_ports)
+    alias AcmBases = AliasSeq!(Stream, UsbFunction);
+else
+    alias AcmBases = AliasSeq!Stream;
+
+// A CDC ACM serial function. On a host port it is a peer's function, which the port creates when the peer is
+// configured and destroys when the peer goes. On a device port it is added by hand and exported to the host.
+final class UsbAcmStream : AcmBases
 {
     alias Properties = AliasSeq!(Prop!("usb", usb));
 nothrow @nogc:
@@ -44,66 +50,149 @@ nothrow @nogc:
 
     final inout(USBInterface) usb() inout pure
         => _usb;
-
-    // Creates a stream for each ACM function in the peer's active configuration.
-    static void bind(USBInterface port, UsbPeer peer, ref Array!ActiveObject functions)
+    final void usb(USBInterface value)
     {
-        const(ubyte)[] config = usb_config_descriptor(peer);
-        int comm = -1;
-        for (UsbDescriptors d = UsbDescriptors(config); !d.empty; d.popFront())
+        if (_usb.get is value)
+            return;
+        leave_port();
+        _usb = value;
+        mark_set!(typeof(this), "usb")();
+        restart();
+    }
+
+    static if (usb_host_ports)
+    {
+        // Creates a stream for each ACM function in the peer's active configuration.
+        static void bind(USBInterface port, UsbPeer peer, ref Array!ActiveObject functions)
         {
-            const(ubyte)[] b = d.front;
-            if (d.type == UsbDescriptorType.interface_ && b.length >= 9)
-                comm = b[3] == 0 && b[5] == UsbClass.cdc && b[6] == cdc_acm ? b[2] : -1;
-            else if (comm >= 0 && d.type == UsbDescriptorType.cs_interface && b.length >= 5 && b[2] == cdc_union)
+            const(ubyte)[] config = usb_config_descriptor(peer);
+            int comm = -1;
+            for (UsbDescriptors d = UsbDescriptors(config); !d.empty; d.popFront())
             {
-                UsbAcmStream s = Collection!UsbAcmStream().alloc(tconcat(port.name[], ".acm", comm), ObjectFlags.dynamic);
-                if (!s)
-                    continue;
-                s._usb = port;
-                s._peer = peer;
-                s._comm = cast(ubyte)comm;
-                s._data = b[4];
-                find_bulk(config, s._data, s._ep_rx, s._ep_tx);
-                Collection!UsbAcmStream().add(s);
-                functions ~= s;
-                comm = -1;
+                const(ubyte)[] b = d.front;
+                if (d.type == UsbDescriptorType.interface_ && b.length >= 9)
+                    comm = b[3] == 0 && b[5] == UsbClass.cdc && b[6] == cdc_acm ? b[2] : -1;
+                else if (comm >= 0 && d.type == UsbDescriptorType.cs_interface && b.length >= 5 && b[2] == cdc_union)
+                {
+                    UsbAcmStream s = Collection!UsbAcmStream().alloc(tconcat(port.name[], ".acm", comm), ObjectFlags.dynamic);
+                    if (!s)
+                        continue;
+                    s._usb = port;
+                    s._peer = peer;
+                    s._on_host = true;
+                    s._comm = cast(ubyte)comm;
+                    s._data = b[4];
+                    find_bulk(config, s._data, s._ep_rx, s._ep_tx);
+                    Collection!UsbAcmStream().add(s);
+                    functions ~= s;
+                    comm = -1;
+                }
+            }
+        }
+    }
+
+    static if (usb_gadget_ports)
+    {
+        // Device role: the port gives the function its interfaces and endpoints as it builds its configuration.
+        extern (C++) void describe(ref UsbConfigBuilder b)
+        {
+            _comm = b.add_interface();
+            _data = b.add_interface();
+            ubyte notify = b.endpoint_in();
+            _ep_tx = b.endpoint_in();
+            _ep_rx = b.endpoint_out();
+            ubyte mps_lo = cast(ubyte)b.bulk_max_packet, mps_hi = cast(ubyte)(b.bulk_max_packet >> 8);
+            ubyte[66] d = [ 8, UsbDescriptorType.association, _comm, 2, UsbClass.cdc, cdc_acm, 1, 0,
+                            9, UsbDescriptorType.interface_, _comm, 0, 1, UsbClass.cdc, cdc_acm, 1, 0,
+                            5, UsbDescriptorType.cs_interface, 0x00, 0x10, 0x01,
+                            5, UsbDescriptorType.cs_interface, 0x01, 0x00, _data,
+                            4, UsbDescriptorType.cs_interface, 0x02, 0x02,
+                            5, UsbDescriptorType.cs_interface, cdc_union, _comm, _data,
+                            7, UsbDescriptorType.endpoint, notify, UsbTransferType.interrupt, 8, 0, 16,
+                            9, UsbDescriptorType.interface_, _data, 0, 2, UsbClass.cdc_data, 0, 0, 0,
+                            7, UsbDescriptorType.endpoint, _ep_tx, UsbTransferType.bulk, mps_lo, mps_hi, 0,
+                            7, UsbDescriptorType.endpoint, _ep_rx, UsbTransferType.bulk, mps_lo, mps_hi, 0 ];
+            b.bytes ~= d[];
+        }
+
+        extern (C++) bool owns_interface(ubyte interface_) const pure
+            => interface_ == _comm || interface_ == _data;
+
+        // Device role: a class request to one of the function's interfaces.
+        extern (C++) bool on_setup(ref const UsbEventInfo info)
+        {
+            switch (info.setup.request)
+            {
+                case cdc_set_line_coding:
+                    if (!info.data || info.data.length < _line_coding.length)
+                        return false;
+                    _line_coding[] = (cast(const(ubyte)[])info.data.data)[0 .. _line_coding.length];
+                    usb_setup_reply(info.peer, null);
+                    return true;
+                case cdc_get_line_coding:
+                    Page* reply = page_alloc(_line_coding.length);
+                    if (!reply)
+                        return false;
+                    reply.data[] = _line_coding[];
+                    usb_setup_reply(info.peer, reply);
+                    return true;
+                case cdc_set_control_line_state:
+                    _line_state = info.setup.value;
+                    usb_setup_reply(info.peer, null);
+                    return true;
+                default:
+                    return false;
             }
         }
     }
 
 protected:
     override bool validate() const
-        => _usb !is null && _ep_rx && _ep_tx;
+        => _usb !is null && (!_on_host || (_ep_rx && _ep_tx));
 
     override CompletionStatus startup()
     {
-        if (!_usb.running)
+        USBInterface port = _usb;
+        if (!port.running)
             return CompletionStatus.continue_;
-        if (usb_claim_interface(_peer, _comm, 0).failed || usb_claim_interface(_peer, _data, 0).failed)
-            return CompletionStatus.error;
-        _usb.subscribe(&on_packet, PacketFilter(type: PacketType.usb, direction: PacketDirection.incoming));
+        if (_on_host)
+        {
+            if (usb_claim_interface(_peer, _comm, 0).failed || usb_claim_interface(_peer, _data, 0).failed)
+                return CompletionStatus.error;
+        }
+        else
+        {
+            if (port.role != UsbRole.device)
+                return CompletionStatus.continue_;
+            static if (usb_gadget_ports)
+            {
+                port.export_function(this);
+                _exported = true;
+            }
+        }
+        port.subscribe(&on_packet, PacketFilter(type: PacketType.usb, direction: PacketDirection.incoming));
+        port.subscribe(&port_signal);
         _subscribed = true;
-        set_line_state(acm_dtr | acm_rts);
-        arm_rx();
+        if (_on_host)
+        {
+            set_line_state(acm_dtr | acm_rts);
+            arm_rx();
+        }
+        else if (port.link_up)
+            host_configured();
         return CompletionStatus.complete;
     }
 
-    // Releasing the interfaces completes the transfers in flight, while the stream is still there to be told.
     override CompletionStatus shutdown()
     {
-        usb_release_interface(_peer, _data);
-        usb_release_interface(_peer, _comm);
-        if (_subscribed)
-        {
-            _usb.unsubscribe(&on_packet);
-            _subscribed = false;
-        }
+        leave_port();
         return super.shutdown();
     }
 
     override ptrdiff_t transmit(const(void)[] data)
     {
+        if (!_on_host && !_usb.link_up)
+            return data.length;
         if (_tx_in_flight >= tx_depth)
             return 0;
         size_t n = data.length < max_transfer ? data.length : max_transfer;
@@ -125,17 +214,69 @@ protected:
 private:
     enum ubyte cdc_acm = 0x02;
     enum ubyte cdc_union = 0x06;
+    enum ubyte cdc_set_line_coding = 0x20;
+    enum ubyte cdc_get_line_coding = 0x21;
     enum ubyte cdc_set_control_line_state = 0x22;
     enum ushort acm_dtr = 1, acm_rts = 2;
     enum ubyte rx_depth = 2, tx_depth = 2;
     enum size_t rx_size = 512, max_transfer = 1024;
 
-    USBInterface _usb;
+    ObjectRef!USBInterface _usb;
     UsbPeer _peer;
     ubyte _comm, _data;
     ubyte _ep_rx, _ep_tx;
     ubyte _rx_armed, _tx_in_flight;
     bool _subscribed;
+    static if (usb_host_ports)
+        bool _on_host;
+    else
+        enum _on_host = false;
+    static if (usb_gadget_ports)
+    {
+        bool _exported;
+        ushort _line_state;
+        ubyte[7] _line_coding = [ 0x00, 0xC2, 0x01, 0x00, 0, 0, 8 ];
+    }
+
+    // Giving the interfaces back completes the transfers in flight, while the stream is still there to be told.
+    void leave_port()
+    {
+        USBInterface port = _usb;
+        static if (usb_gadget_ports)
+            if (_exported)
+            {
+                port.withdraw_function(this);
+                _exported = false;
+                _peer = UsbPeer();
+            }
+        if (_on_host)
+        {
+            usb_release_interface(_peer, _data);
+            usb_release_interface(_peer, _comm);
+        }
+        if (_subscribed)
+        {
+            port.unsubscribe(&on_packet);
+            port.unsubscribe(&port_signal);
+            _subscribed = false;
+        }
+    }
+
+    void port_signal(ActiveObject, StateSignal signal)
+    {
+        if (signal == StateSignal.offline)
+            restart();
+        else if (signal == StateSignal.link_up && !_on_host)
+            host_configured();
+    }
+
+    void host_configured()
+    {
+        _peer = _usb.host_peer;
+        arm_rx();
+        if (running)
+            drain_tx(); // what the last host left queued
+    }
 
     void set_line_state(ushort lines)
     {
@@ -148,13 +289,15 @@ private:
         _usb.forward(p);
     }
 
-    // TODO: an IN that cannot be armed for want of a page is not retried; the armed depth needs a page budget
+    // A device takes a packet at a time, as a host may end a write on a full one.
+    // TODO: a transfer that cannot be armed for want of a page is not retried; the armed depth needs a page budget
     void arm_rx()
     {
         UsbPortInfo info = usb_port_info(_peer.port);
+        immutable size_t size = _on_host ? rx_size : usb_bulk_max_packet(info);
         while (_rx_armed < rx_depth)
         {
-            Packet* p = alloc_usb_packet(info, rx_size);
+            Packet* p = alloc_usb_packet(info, size);
             if (!p)
                 return;
             ref UsbFrame f = p.hdr!UsbFrame();
@@ -367,6 +510,137 @@ unittest
             if (t.page)
                 page_free(t.page);
         page_free(g.rx.page);
+        host.destroy();
+        Collection!BaseInterface().update_all();
+
+        // an ACM stream exported by a device port, seen by a host port on the other end of the cable
+        USBInterface gadget = Collection!USBInterface().create("acm-e2e-gadget", ObjectFlags.disabled, NamedArgument("port", "loop-device"));
+        gadget.mode = UsbMode.device;
+        gadget.vendor_id = 0x1209;
+        gadget.disabled = false;
+        host = Collection!USBInterface().create("acm-e2e-host", ObjectFlags.none, NamedArgument("port", "loop-host"));
+        UsbPort gadget_port;
+        gadget_port.port = loopback_device;
+        void pump_both()
+        {
+            foreach (_; 0 .. 64)
+            {
+                usb_service(gadget_port);
+                usb_service(host_port);
+                Collection!BaseInterface().update_all();
+                Collection!Stream().update_all();
+                MonoTime when;
+                if (usb_next_wakeup(host_port, when))
+                    while (getTime() < when) {}
+            }
+        }
+        pump_both();
+        assert(gadget.link_up && host.peers.length == 1);
+        assert(Collection!UsbAcmStream().get("acm-e2e-host.acm0") is null);
+
+        UsbAcmStream dev_acm = Collection!UsbAcmStream().create("acm-e2e", ObjectFlags.none, NamedArgument("usb", "acm-e2e-gadget"));
+        pump_both();
+        assert(dev_acm.running && gadget.link_up);
+        acm = Collection!UsbAcmStream().get("acm-e2e-host.acm0");
+        assert(acm && acm.running);
+        assert(dev_acm._line_state == (UsbAcmStream.acm_dtr | UsbAcmStream.acm_rts));
+
+        __gshared UsbTransfer.Status coding_status;
+        static void coding_done(ref UsbTransfer x) nothrow @nogc
+        {
+            coding_status = x.status;
+        }
+        static immutable ubyte[7] b9600_7e1 = [ 0x80, 0x25, 0, 0, 0, 2, 7 ];
+        UsbTransfer coding;
+        coding.callback = &coding_done;
+        coding.page = page_alloc(b9600_7e1.length);
+        (cast(ubyte[])coding.page.data)[] = b9600_7e1[];
+        coding.setup = UsbSetup(UsbRequestType.class_ | UsbRequestType.interface_, UsbAcmStream.cdc_set_line_coding, 0, acm._comm, b9600_7e1.length);
+        assert(usb_submit(host.peers[0], coding).succeeded);
+        pump_both();
+        assert(coding_status == UsbTransfer.Status.complete && dev_acm._line_coding == b9600_7e1);
+        (cast(ubyte[])coding.page.data)[] = 0;
+        coding.setup = UsbSetup(usb_dir_in | UsbRequestType.class_ | UsbRequestType.interface_, UsbAcmStream.cdc_get_line_coding, 0, acm._comm, b9600_7e1.length);
+        assert(usb_submit(host.peers[0], coding).succeeded);
+        pump_both();
+        assert(coding_status == UsbTransfer.Status.complete && coding.page.data == b9600_7e1[]);
+        page_free(coding.page);
+
+        Rx dev_rx;
+        rx.length = 0;
+        acm.rx_handler(&rx.recv);
+        dev_acm.rx_handler(&dev_rx.recv);
+        assert(acm.send_bytes("ping"));
+        pump_both();
+        assert(dev_rx.bytes[0 .. dev_rx.length] == "ping");
+        assert(dev_acm.send_bytes("pong"));
+        pump_both();
+        assert(rx.bytes[0 .. rx.length] == "pong");
+
+        // unplugged with output queued, the stream sends again once the host is back
+        acm.rx_handler(null);
+        ubyte[1000] block;
+        foreach (_; 0 .. 4)
+            assert(dev_acm.send_bytes(block[]));
+        usb_service(gadget_port);
+        usb_service(gadget_port);
+        usb_loopback_cable(false);
+        pump_both();
+        assert(!gadget.link_up && dev_acm.running && dev_acm._tx_in_flight == 0 && dev_acm.tx_queued() > 0);
+        usb_loopback_cable(true);
+        pump_both();
+        assert(dev_acm.tx_queued() == 0);
+        acm = Collection!UsbAcmStream().get("acm-e2e-host.acm0");
+        rx.length = 0;
+        acm.rx_handler(&rx.recv);
+        assert(dev_acm.send_bytes("pong"));
+        pump_both();
+        assert(rx.bytes[0 .. rx.length] == "pong");
+
+        // unplugged before a sent transfer is reported, the stream's next one is refused and counted once
+        acm.rx_handler(null);
+        foreach (_; 0 .. 4)
+            assert(dev_acm.send_bytes(block[]));
+        usb_loopback_cable(false);
+        pump_both();
+        assert(dev_acm._tx_in_flight == 0);
+        usb_loopback_cable(true);
+        dev_acm.restart();
+        pump_both();
+        acm = Collection!UsbAcmStream().get("acm-e2e-host.acm0");
+        assert(acm && acm.running && dev_acm.running && dev_acm._rx_armed == UsbAcmStream.rx_depth);
+
+        // the port restarted by what the stream's own reader does with its bytes, as a console command would
+        static struct Restart
+        {
+        nothrow @nogc:
+            USBInterface port;
+
+            void recv(Stream, const(void)[], MonoTime)
+            {
+                port.restart();
+            }
+        }
+        Restart restart = Restart(gadget);
+        dev_acm.rx_handler(&restart.recv);
+        assert(acm.send_bytes("restart"));
+        pump_both();
+        assert(dev_acm.running && dev_acm._rx_armed == UsbAcmStream.rx_depth);
+        acm = Collection!UsbAcmStream().get("acm-e2e-host.acm0");
+        assert(acm && acm.running);
+        dev_rx.length = 0;
+        dev_acm.rx_handler(&dev_rx.recv);
+        assert(acm.send_bytes("ping"));
+        pump_both();
+        assert(dev_rx.bytes[0 .. dev_rx.length] == "ping");
+
+        // withdrawn, the gadget reconnects without the function and the host's stream goes with it
+        dev_acm.destroy();
+        pump_both();
+        assert(gadget.link_up && host.peers.length == 1);
+        assert(Collection!UsbAcmStream().get("acm-e2e-host.acm0") is null);
+
+        gadget.destroy();
         host.destroy();
         Collection!BaseInterface().update_all();
     }
