@@ -1,4 +1,6 @@
-module protocol.tesla.vehicle_device;
+module protocol.tesla.vehicle.device;
+
+version (tesla_vehicle):
 
 import urt.meta : Alias;
 import urt.si.unit;

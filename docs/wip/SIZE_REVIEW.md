@@ -376,12 +376,12 @@ most of the remainder.
 
 ### S8. `proto_deserialise!T` `[ ]`
 
-[package.d:122](../../src/tools/protobuf/package.d#L122) unrolls a `static foreach` over
+[package.d:124](../../src/tools/protobuf/package.d#L124) unrolls a `static foreach` over
 `msg.tupleof` into a `switch` per message type: 3,540 B for `DeviceInfoResponse`, 2,592 for
 `ListEntitiesClimateResponse`, and so on across 33 instantiations.
 
 The field metadata is already a UDA on each field and `FieldInfo{id, wire, ty}` already exists at
-[package.d:36](../../src/tools/protobuf/package.d#L36). Emit `immutable FieldInfo[]` plus member
+[package.d:38](../../src/tools/protobuf/package.d#L38). Emit `immutable FieldInfo[]` plus member
 offsets per message and write one runtime walker. This is the "only the struct declarations
 remain" goal: the generated types themselves are cheap, the codec is what costs.
 
@@ -475,7 +475,7 @@ Each entry costs 16 bytes of pointer+length on 64-bit, 8 on 32-bit, before any s
 [message.d:122](../../src/protocol/modbus/message.d#L122) and
 [message.d:137](../../src/protocol/modbus/message.d#L137),
 [meter.d:445](../../src/apps/energy/meter.d#L445),
-[vehicle_session.d:811](../../src/protocol/tesla/vehicle_session.d#L811),
+[session.d:810](../../src/protocol/tesla/vehicle/session.d#L810),
 [log.d:23](../../third_party/urt/src/urt/log.d#L23),
 [time.d:1203](../../third_party/urt/src/urt/time.d#L1203).
 
@@ -512,7 +512,7 @@ parse_proto 1 sym, 616 bytes
 ```
 
 So `enum text = import(name)` and `enum ProtoSpec spec = parse_proto(...)` at
-[package.d:22-23](../../src/tools/protobuf/package.d#L22-L23) evaporate correctly. The single
+[package.d:24-25](../../src/tools/protobuf/package.d#L24-L25) evaporate correctly. The single
 `parse_proto` leak is covered by S5, and the real remaining cost is the codec matrix in S8.
 
 ### `[-]` `assert(__ctfe, msg)` as a size guard

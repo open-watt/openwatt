@@ -1,4 +1,6 @@
-module protocol.tesla.iface;
+module protocol.tesla.twc.iface;
+
+version (tesla_twc):
 
 import urt.log;
 import urt.map;
@@ -14,8 +16,7 @@ import manager.collection;
 import manager.console;
 import manager.plugin;
 
-import protocol.tesla;
-import protocol.tesla.twc;
+import protocol.tesla.twc.message;
 
 import router.iface;
 import router.iface.packet;

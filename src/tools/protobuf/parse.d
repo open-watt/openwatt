@@ -1,5 +1,7 @@
 module tools.protobuf.parse;
 
+version (protobuf):
+
 import tools.protobuf;
 import urt.array;
 import urt.string;

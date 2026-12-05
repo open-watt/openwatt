@@ -1,85 +1,55 @@
-module protocol.tesla;
+module protocol.tesla.vehicle;
+
+version (tesla_vehicle):
+
+import urt.meta.nullable;
+import urt.time;
 
 import manager;
 import manager.collection;
-import manager.features : has;
+import manager.console.session;
 import manager.plugin;
 
-import protocol.tesla.iface;
-import protocol.tesla.master;
-import protocol.tesla.binding;
-import protocol.tesla.twc;
-
-import router.iface;
-
-static if (has!"tesla_vehicle")
-{
-    import urt.meta.nullable;
-    import urt.time;
-
-    import manager.console.session;
-
-    import protocol.tesla.vehicle_codec;
-    import protocol.tesla.vehicle_device : register_vehicle_formats;
-    import protocol.tesla.vehicle_scanner;
-    import protocol.tesla.vehicle_session;
-}
+import protocol.tesla.vehicle.codec;
+import protocol.tesla.vehicle.device : register_vehicle_formats;
+import protocol.tesla.vehicle.retry;
+import protocol.tesla.vehicle.scanner;
+import protocol.tesla.vehicle.session;
 
 nothrow @nogc:
 
 
-struct TeslaProtocolModule
+struct TeslaVehicleModule
 {
-    mixin DeclareStaticModule!"protocol.tesla";
-    static __gshared TeslaProtocolModule module_state;
+    mixin DeclareStaticModule!"protocol.tesla.vehicle";
+    static __gshared TeslaVehicleModule module_state;
 nothrow @nogc:
 
     void init()
     {
-        register_packet_codec!TWCFrame();
-        g_app.register_enum!(TeslaTWCMaster.ChargerState)();
-        g_app.register_enum!TWCState();
+        register_vehicle_formats();
+        g_app.register_enum!TeslaSteeringWheelHeatLevel();
+        g_app.console.register_collection!TeslaVehicleScanner();
+        g_app.console.register_collection!TeslaVehicleSession();
 
-        g_app.console.register_collection!TeslaInterface();
-        g_app.console.register_collection!TeslaTWCMaster();
-        g_app.console.register_collection!TeslaTWCBinding();
-
-        static if (has!"tesla_vehicle")
-        {
-            register_vehicle_formats();
-            g_app.register_enum!TeslaSteeringWheelHeatLevel();
-            g_app.console.register_collection!TeslaVehicleScanner();
-            g_app.console.register_collection!TeslaVehicleSession();
-
-            version (Tiny) {}
-            else
-            {
-                g_app.console.register_command!(vehicle_get_charge, "get-charge")("/protocol/tesla/session", &this);
-                g_app.console.register_command!(vehicle_get_climate, "get-climate")("/protocol/tesla/session", &this);
-                g_app.console.register_command!(vehicle_charge_start, "charge-start")("/protocol/tesla/session", &this);
-                g_app.console.register_command!(vehicle_charge_stop, "charge-stop")("/protocol/tesla/session", &this);
-                g_app.console.register_command!(vehicle_set_amps, "set-amps")("/protocol/tesla/session", &this);
-                g_app.console.register_command!(vehicle_climate, "climate")("/protocol/tesla/session", &this);
-                g_app.console.register_command!(vehicle_set_temperature, "set-temperature")("/protocol/tesla/session", &this);
-            }
-            g_app.console.register_command!(vehicle_schedule_charging, "schedule-charging")("/protocol/tesla/session", &this);
-            g_app.console.register_command!(vehicle_backoff, "backoff")("/protocol/tesla/vehicle-scanner", &this);
-            g_app.console.register_command!(vehicle_reset_backoff, "reset-backoff")("/protocol/tesla/vehicle-scanner", &this);
-        }
+        g_app.console.register_command!(vehicle_get_charge, "get-charge")("/protocol/tesla/session", &this);
+        g_app.console.register_command!(vehicle_get_climate, "get-climate")("/protocol/tesla/session", &this);
+        g_app.console.register_command!(vehicle_charge_start, "charge-start")("/protocol/tesla/session", &this);
+        g_app.console.register_command!(vehicle_charge_stop, "charge-stop")("/protocol/tesla/session", &this);
+        g_app.console.register_command!(vehicle_set_amps, "set-amps")("/protocol/tesla/session", &this);
+        g_app.console.register_command!(vehicle_climate, "climate")("/protocol/tesla/session", &this);
+        g_app.console.register_command!(vehicle_set_temperature, "set-temperature")("/protocol/tesla/session", &this);
+        g_app.console.register_command!(vehicle_schedule_charging, "schedule-charging")("/protocol/tesla/session", &this);
+        g_app.console.register_command!(vehicle_backoff, "backoff")("/protocol/tesla/vehicle-scanner", &this);
+        g_app.console.register_command!(vehicle_reset_backoff, "reset-backoff")("/protocol/tesla/vehicle-scanner", &this);
     }
 
     void update()
     {
-        Collection!TeslaTWCMaster().update_all();
-
-        static if (has!"tesla_vehicle")
-        {
-            Collection!TeslaVehicleScanner().update_all();
-            Collection!TeslaVehicleSession().update_all();
-        }
+        Collection!TeslaVehicleScanner().update_all();
+        Collection!TeslaVehicleSession().update_all();
     }
 
-    static if (has!"tesla_vehicle"):
     void vehicle_backoff(Session session, TeslaVehicleScanner scanner, const(char)[] vin)
     {
         const(VehicleRetryState)* retry = scanner.retry_state(vin);
@@ -97,8 +67,6 @@ nothrow @nogc:
             session.write_line("VIN is not registered with this scanner");
     }
 
-    version (Tiny) {} else
-    {
     void vehicle_get_charge(Session session, TeslaVehicleSession vehicle)
     {
         if (!vehicle.is_ready)
@@ -210,8 +178,6 @@ nothrow @nogc:
             session.writef("climate temperature {0}C sent\n", celsius);
     }
 
-    }
-
     void vehicle_schedule_charging(Session session, TeslaVehicleSession vehicle, bool enabled, Nullable!TimeOfDay start)
     {
         if (enabled && !start)
@@ -227,5 +193,4 @@ nothrow @nogc:
         else
             session.write_line("charging schedule disable sent");
     }
-
 }

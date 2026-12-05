@@ -383,7 +383,7 @@ one primitive (most belong in urt) and its copies deleted:
   `cast(int)(l - r) < 0` in urt's `driver/esp32/ble.d`. One serial-number template over the bit
   width (3, 8, 32).
 - **Capped exponential backoff**: `min(base << n, cap)` in `manager/base.d` (restart), sync
-  `peering.d`, `tesla/vehicle_retry.d`, `zigbee/controller.d`, `dhcp/client.d` and `client6.d`,
+  `peering.d`, `tesla/vehicle/retry.d`, `zigbee/controller.d`, `dhcp/client.d` and `client6.d`,
   `tls/certificate.d`, `ip/linux_mirror.d`; retransmit timers in tcp.d (RTO), ashv2.d, cpc and
   sync `peer.d` (bounded only by `max_retries`, so its last interval is 64 s). One `Backoff`
   (base, cap, attempt, `next`, `reset`).
@@ -391,7 +391,7 @@ one primitive (most belong in urt) and its copies deleted:
   automation also holds the only throttle and token bucket. Share them as general pacers.
 - **Window with reserve** (limit, in flight, headroom): TCP's free window, sync `max_unacked` with
   `control_reserve`, `PriorityPacketQueue` `_max_in_flight` with `_reserved_slots`, and the
-  in-flight caps in BLE GATT, `driver/baremetal/ble.d`, `tesla/vehicle_session.d`. Sync channel
+  in-flight caps in BLE GATT, `driver/baremetal/ble.d`, `tesla/vehicle/session.d`. Sync channel
   credit is the next instance.
 - **Go-back-N ARQ**: ASHv2, CPC (near copy of ASH) and the sync control plane each keep an
   in-flight list, cumulative ack and doubling ack timeout. One engine built on the three above;
@@ -716,7 +716,7 @@ one primitive (most belong in urt) and its copies deleted:
   already-running master's heartbeat replies without a fresh slave announcement.
 
 - **Allow satisfied charging to turn fully off**: the vehicle model now carries
-  `charging.enabled` (`src/protocol/tesla/vehicle_device.d`), but `pick_enable_element`
+  `charging.enabled` (`src/protocol/tesla/vehicle/device.d`), but `pick_enable_element`
   (`src/apps/energy/control.d:415`) searches the control component and does not find it. Wire
   the two together. Until then, release bottoms out at 5 A instead of disabling charging.
 
@@ -733,7 +733,7 @@ one primitive (most belong in urt) and its copies deleted:
 
 ## Tesla vehicle BLE
 
-- **Move the Tesla vehicle shape into a profile**: `vehicle_device.d` builds the device from
+- **Move the Tesla vehicle shape into a profile**: `vehicle/device.d` builds the device from
   static element, type and unit tables because the BLE session writes straight to the data
   model. Every other binding takes its shape from a profile; give the vehicle session one and
   delete the tables and `register_vehicle_formats`.
@@ -1519,11 +1519,8 @@ Step 5 boxed the clean modules and compiles all of `src/`; these are what it lef
 - **Registered under their key but not boxed** (core imports them): `sync` (discovery and peering
   also use `udp`), `pcap`, `serial`, `bridge`, `wpan`, `ethernet`, `fs` (`/stream/file`).
   `vlan` and `udp` still register from `router.iface` init. Steps 10 and 11 cut these.
-- **`telnet` and tesla are excluded by make** (`features.mk`) when not selected, because they are not
-  boxed: telnet goes with the shell split (step 9), tesla with its `twc/` and `vehicle/` split. Until the split, a
-  `tesla_vehicle` build without `tesla_twc` still carries TWC, as master does. Drop the exclusions
-  when they land. `tools/protobuf` (used by esphome and tesla_vehicle) has no key and builds
-  everywhere; give it one with the tesla split.
+- **`telnet` is excluded by make** (`features.mk`) when not selected, because it is not boxed yet: it
+  goes with the shell split (step 9). Drop the exclusion when that lands.
 - **DNS listeners**: the v6, mDNS and LLMNR listeners in `protocol/dns/server.d` have no `inet6`
   gate. DoT and DoH adapt to `tls` and `http_server`.
 - **Registry rows still loose**: `http_files` should require `fs`; `ppp` requires `inet` but IPCP is
@@ -1578,7 +1575,7 @@ Step 5 boxed the clean modules and compiles all of `src/`; these are what it lef
 - **Module seams `tools/modlint.d --report` lists** (epic #919, steps 6 to 11). These top-level imports
   cross into a module the importer does not require (`a+b` is a file boxed or placed under both). Each
   is cut, or moved behind `has!`, by the step that boxes the module; modlint turns the report into
-  errors once the boxes land. The 12 `owns` rows left in `modules.mk` each go with a move or rename
+  errors once the boxes land. The 11 `owns` rows left in `modules.mk` each go with a move or rename
   planned in the design note. The register and carrier rules the design note gives step 5 are not in
   modlint yet: check `register_modules()` against the registry, and a carrier used outside its gate.
   - bridge -> ethernet: router/iface/bridge.d
@@ -1806,7 +1803,7 @@ Step 5 boxed the clean modules and compiles all of `src/`; these are what it lef
   and needs the clock past `probe_interval` (`src/protocol/obd/package.d:1034`). The structural
   answer is to stop reading the real clock in these tests: `handle_protocol_fault` and
   `issue_requests` call `getTime()` internally, so the time source has to be injectable before
-  the tests can anchor on a synthetic base the way `protocol.tesla.vehicle_session`'s first
+  the tests can anchor on a synthetic base the way `protocol.tesla.vehicle.session`'s first
   unittest already does.
 
 - **The doorbell coalescing unittest needs two cores**: `manager`'s test at
@@ -1850,7 +1847,7 @@ Step 5 boxed the clean modules and compiles all of `src/`; these are what it lef
 
 - **Settle the remaining binding asymmetries**: Tesla's `materialise` fires
   `notify_element_created` per element but never `tree_changed` or `online`
-  (`src/protocol/tesla/binding.d:291`), where SunSpec does (`sunspec.d:1160`); consumers that
+  (`src/protocol/tesla/twc/binding.d:203`), where SunSpec does (`sunspec.d:1160`); consumers that
   rebuild on `tree_changed` miss Tesla devices. MQTT accepts `ip6addr` and other non-scalar
   user types it cannot then sample (`src/protocol/mqtt/package.d:112`), and reverse-projects a
   `SysTime` into `MonoTime` by cast. `held_repeat` sets `_last_update` unconditionally on an
@@ -1907,7 +1904,7 @@ Step 5 boxed the clean modules and compiles all of `src/`; these are what it lef
   `fdwatch`.
 
 - **One SLIP codec for TWC and PPP**: TWC escapes and unescapes RFC 1055 SLIP by hand in
-  `protocol/tesla/iface.d`, and PPP's SLIP mode decodes the same scheme but is unfinished. When PPP
+  `protocol/tesla/twc/iface.d`, and PPP's SLIP mode decodes the same scheme but is unfinished. When PPP
   needs it, share one codec (escaped length, escape, unescape) between them.
 
 - **A rebooted sync authority waits for its members to notice**: after the Pi restarts, a member's

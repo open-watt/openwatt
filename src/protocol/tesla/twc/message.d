@@ -1,4 +1,6 @@
-module protocol.tesla.twc;
+module protocol.tesla.twc.message;
+
+version (tesla_twc):
 
 import urt.endian;
 
