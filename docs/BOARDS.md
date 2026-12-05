@@ -51,6 +51,11 @@ ESP-IDF output and generated `sdkconfig` files live below the board-specific
 OpenWatt object directory. Building two boards therefore cannot reuse one
 another's generated configuration.
 
+Bluetooth follows the `ble` module: a build that compiles it also applies
+`platforms/esp32-common/sdkconfig.ble.defaults`, and the platform and board
+defaults leave `CONFIG_BT_ENABLED` alone. A build regenerates its `sdkconfig`
+when the list of defaults files it applies changes.
+
 ## ESP unit-test builds
 
 `CONFIG=unittest` loads an optional platform `sdkconfig.unittest.defaults` before

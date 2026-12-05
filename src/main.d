@@ -36,8 +36,26 @@ nothrow @nogc:
 
 extern(C) void app_init_drivers()
 {
-    import urt.driver : urt_standard_init;
-    urt_standard_init();
+    import urt.driver : urt_platform_init;
+    urt_platform_init();
+
+    version (serial)
+    {
+        import urt.driver.uart : uart_init;
+        uart_init();
+    }
+    import urt.driver.nvs : nvs_init;
+    nvs_init();
+    version (ethernet)
+    {
+        import urt.driver.ethernet : eth_init;
+        eth_init();
+    }
+    version (wifi)
+    {
+        import urt.driver.wifi : wifi_radio_init;
+        wifi_radio_init();
+    }
 }
 
 int main(string[] args)
