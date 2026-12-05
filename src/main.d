@@ -51,6 +51,11 @@ extern(C) void app_init_drivers()
         import urt.driver.ethernet : eth_init;
         eth_init();
     }
+    version (i2c)
+    {
+        import urt.driver.i2c : i2c_init;
+        i2c_init();
+    }
     version (wifi_radio)
     {
         import urt.driver.wifi : wifi_radio_init;

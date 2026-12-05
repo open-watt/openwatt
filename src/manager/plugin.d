@@ -164,6 +164,7 @@ ModuleRegistration[] collect_modules()
     import router.iface;
     result ~= collect_module!(router.iface)();
     result ~= collect_module!(router.iface.bridge)();
+    import router.iface.i2c;
     result ~= collect_module!(router.iface.i2c)();
     result ~= collect_module!(router.iface.wifi)();
     import router.iface.wifi_ap;

@@ -1,5 +1,7 @@
 module router.iface.i2c;
 
+version (i2c):
+
 import urt.array;
 import urt.driver.i2c;
 import urt.endian;
@@ -196,6 +198,15 @@ nothrow @nogc:
             _queue.abort(tag, reason);
             return;
         }
+        static if (has_i2c_cancel)
+        {
+            if (_operation.is_pending)
+            {
+                i2c_cancel(_bus, _operation);
+                service_completion();
+                return;
+            }
+        }
         // The bus still owns the frame's buffers; it retires silently when the transfer ends.
         QueuedFrame* frame = _queue.find_in_flight(tag);
         if (!frame)
@@ -349,7 +360,7 @@ private:
                 read_data = _read_buffer.extend(frame.read_length);
             }
 
-            I2cTransfer transfer;
+            I2cTransfer transfer = void;
             transfer.address = frame.address;
             transfer.address_mode = frame.flags & I2CFrameFlags.ten_bit_address ? I2cAddressMode.ten_bit : I2cAddressMode.seven_bit;
             transfer.write_data = queued.packet.data;
@@ -390,16 +401,25 @@ private:
         _last_error = _operation.error;
         mark_set!(typeof(this), "last-error")();
 
-        MessageState message_state = state == I2cOperationState.complete ? MessageState.complete : MessageState.failed;
-        if (_active_cancelled)
-            message_state = MessageState.aborted;
+        static if (has_i2c_cancel)
+        {
+            MessageState message_state = state == I2cOperationState.complete ? MessageState.complete :
+                                         state != I2cOperationState.cancelled ? MessageState.failed :
+                                         _operation.write_acked ? MessageState.complete : MessageState.aborted;
+        }
+        else
+        {
+            MessageState message_state = state == I2cOperationState.complete ? MessageState.complete : MessageState.failed;
+            if (_active_cancelled)
+                message_state = MessageState.aborted;
+        }
 
         if (message_state == MessageState.complete)
         {
             ref request = queued.packet.hdr!I2CFrame;
             add_tx_frame(queued.packet.length);
 
-            if (request.read_length)
+            if (request.read_length && (!has_i2c_cancel || state == I2cOperationState.complete))
             {
                 StackPacket response;
                 ref frame = response.init!I2CFrame(_read_buffer[0 .. request.read_length]);

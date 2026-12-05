@@ -1,5 +1,7 @@
 module driver.rtc.pcf85063;
 
+version (i2c):
+
 import urt.log;
 import urt.result;
 import urt.time;
