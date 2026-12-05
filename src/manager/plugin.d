@@ -166,6 +166,8 @@ ModuleRegistration[] collect_modules()
     result ~= collect_module!(router.iface.bridge)();
     result ~= collect_module!(router.iface.i2c)();
     result ~= collect_module!(router.iface.wifi)();
+    import router.iface.wifi_ap;
+    result ~= collect_module!(router.iface.wifi_ap)();
     result ~= collect_module!(router.iface.wpan)();
     version (BL808)
     {

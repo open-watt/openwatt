@@ -29,6 +29,7 @@ module driver.linux.nl80211_ap;
 
 version (linux):
 version (WifiApKernel):
+version (wifi_ap):
 
 import urt.log;
 import urt.mem.temp;

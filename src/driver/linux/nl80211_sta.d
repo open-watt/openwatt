@@ -28,6 +28,7 @@ module driver.linux.nl80211_sta;
 
 version (linux):
 version (WifiStaKernel):
+version (wifi_sta):
 
 import urt.log;
 import urt.mem.temp;

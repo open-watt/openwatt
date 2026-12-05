@@ -50,7 +50,11 @@ version(Windows)
     import urt.internal.sys.windows.winsock2 : AF_INET, sockaddr_in;
     import driver.windows.iphlpapi;
     import driver.windows.ethernet : WindowsPcapEthernet;
-    import driver.windows.wifi : WindowsWifiRadio, WindowsWlan;
+    version (wifi_sta)
+    {
+        import driver.windows.wifi : WindowsWifiRadio;
+        import driver.windows.wifi_sta : WindowsWlan;
+    }
 }
 else version (Posix)
     import urt.internal.os : IPPROTO_IP, IP_MULTICAST_IF, SOL_SOCKET, SO_BROADCAST, os_setsockopt = setsockopt;
@@ -2565,15 +2569,18 @@ nothrow @nogc:
                     break;
                 }
             }
-            if (!iface)
+            version (wifi_sta)
             {
-                foreach (w; Collection!WindowsWlan().values)
+                if (!iface)
                 {
-                    auto r = dyn_cast!WindowsWifiRadio(w.radio);
-                    if (r && parse_npf_guid(r.adapter) == guid)
+                    foreach (w; Collection!WindowsWlan().values)
                     {
-                        iface = w;
-                        break;
+                        auto r = dyn_cast!WindowsWifiRadio(w.radio);
+                        if (r && parse_npf_guid(r.adapter) == guid)
+                        {
+                            iface = w;
+                            break;
+                        }
                     }
                 }
             }

@@ -66,13 +66,11 @@
 # -- Per-platform defaults -----------------------------------------------
 # Set BEFORE the ?= fallbacks below.
 
-ifeq ($(PLATFORM),bk7231n)
-    BK_NATIVE_AP ?= 1
-    ifeq ($(BK_NATIVE_AP):$(origin FEATURES):$(origin MODULES),1:undefined:undefined)
-        ifeq ($(filter wifi ip_stack inet udp dhcp_server,$(WITHOUT) $(BOARD_WITHOUT) $(PLATFORM_WITHOUT))$(filter 0,$(GATEWAY)),)
-            BK_AP_PROVISIONING := ip_stack inet dhcp_server
-            GATEWAY ?= 1
-        endif
+# What a platform's default set adds beyond its tier; BK7231N's provisioning AP serves DHCP.
+PLATFORM_WITH :=
+ifeq ($(PLATFORM):$(origin FEATURES),bk7231n:undefined)
+    ifeq ($(filter wifi wifi_radio wifi_ap ip_stack inet udp dhcp_server,$(WITHOUT) $(BOARD_WITHOUT))$(filter 0,$(GATEWAY)),)
+        PLATFORM_WITH := ip_stack inet dhcp_server
     endif
 endif
 
@@ -113,14 +111,16 @@ endif
 
 # What urt lacks on this platform cannot be selected; a board.mk drops more from its default set with BOARD_WITHOUT.
 override PLATFORM_WITHOUT += $(if $(filter 1,$(USE_MBEDTLS))$(filter windows,$(OS)),,aes_gcm) \
-    $(if $(filter 1,$(USE_SPIFFS) $(USE_LITTLEFS))$(filter windows linux ubuntu freebsd,$(OS))$(if $(filter bk7231n,$(PLATFORM)),$(BK_TUYA_UF_LIB)),,fs)
+    $(if $(filter 1,$(USE_SPIFFS) $(USE_LITTLEFS))$(filter windows linux ubuntu freebsd,$(OS))$(if $(filter bk7231n,$(PLATFORM)),$(BK_TUYA_UF_LIB)),,fs) \
+    $(if $(filter windows linux ubuntu,$(OS))$(filter bk7231n bk7231t bl808 esp32 esp32-s2 esp32-s3 esp32-s31 esp32-c2 esp32-c3 esp32-c5 esp32-c6,$(PLATFORM)),,wifi_radio) \
+    $(if $(filter windows,$(OS))$(filter bk7231t,$(PLATFORM)),wifi_ap)
 
 include modules.mk
 
 # No source tier carries these; they build exactly as selected.
-MOD_UNTIERED := aes_gcm ecdsa fs
+MOD_UNTIERED := aes_gcm ecdsa fs wifi_radio wifi_sta wifi_ap
 
-LEGACY_MODS_switch := $(MOD_UNTIERED) shell sync profile bridge vlan udp rdp pcap serial wifi wpan ethernet i2c spi sfp modbus sunspec
+LEGACY_MODS_switch := $(MOD_UNTIERED) shell sync profile bridge vlan udp rdp pcap serial wpan ethernet i2c spi sfp modbus sunspec
 LEGACY_MODS_switch-ip := $(LEGACY_MODS_switch) ip_stack inet inet6 tcp ip_forward ipv6_ra dhcp_client dhcp_server
 LEGACY_MODS_switch-http := $(LEGACY_MODS_switch-ip) http_server http_client http_binding websocket http_files api ota automation
 LEGACY_MODS_switch-https := $(LEGACY_MODS_switch-http) tls
@@ -138,7 +138,7 @@ $(foreach v,MODULES WITH WITHOUT PLATFORM_WITHOUT BOARD_WITHOUT,$(foreach t,$($v
 $(foreach t,$(filter $(PLATFORM_WITHOUT),$(MODULES) $(WITH)),$(error $t is not available on PLATFORM=$(PLATFORM)))
 
 ifneq ($(origin MODULES),command line)
-    $(call mod_root,default,default FEATURES=$(FEATURES),$(if $(filter full,$(FEATURES)),full,$(addsuffix ?,$(LEGACY_MODS_$(FEATURES)) $(BK_AP_PROVISIONING))))
+    $(call mod_root,default,default FEATURES=$(FEATURES),$(if $(filter full,$(FEATURES)),full,$(addsuffix ?,$(LEGACY_MODS_$(FEATURES)) $(PLATFORM_WITH))))
     MOD_ROOTS := default
     MOD_LEGACY_BARRED := $(LEGACY_BARRED)
 else ifneq ($(filter FEATURES,$(LEGACY_CLI)),)
@@ -149,7 +149,7 @@ else
     MOD_LEGACY_BARRED := $(if $(LEGACY_CLI),$(LEGACY_BARRED))
 endif
 $(call mod_root,with,WITH,$(WITH))
-$(call mod_resolve,$(MOD_ROOTS) with,$(WITHOUT) $(PLATFORM_WITHOUT) $(filter-out $(WITH),$(MOD_LEGACY_BARRED) $(BOARD_WITHOUT)))
+$(call mod_resolve,$(MOD_ROOTS) with,$(call mod_members,$(WITHOUT)) $(PLATFORM_WITHOUT) $(filter-out $(WITH),$(filter-out $(PLATFORM_WITH),$(MOD_LEGACY_BARRED)) $(call mod_members,$(BOARD_WITHOUT))))
 $(mod_report)
 
 MOD_TIER := $(firstword $(foreach t,switch switch-ip switch-http switch-https,$(if $(filter-out $(LEGACY_MODS_$t) $(MOD_UMBRELLAS),$(MOD_SET)),,$t)) full)
@@ -169,7 +169,7 @@ override HEADLESS := $(call legacy_axis,shell,0,1,$(HEADLESS))
 MOD_SELECTED := $(MOD_SET)
 MOD_EXPLAIN := $(foreach m,$(MOD_SET),$(subst $(mod_space),~,$(call mod_chain,$m)))
 $(call mod_root,build,FEATURES=$(FEATURES),$(if $(filter full,$(FEATURES)),full,$(addsuffix ?,$(LEGACY_MODS_$(FEATURES)))))
-$(call mod_resolve,build,$(LEGACY_BARRED) $(filter-out $(MOD_SELECTED),$(MOD_UNTIERED) ota))
+$(call mod_resolve,build,$(LEGACY_BARRED) $(filter-out $(MOD_SELECTED),$(MOD_UNTIERED) ota ip_forward ipv6_ra dhcp_server))
 $(mod_report)
 MOD_BUILD := $(MOD_SET)
 MOD_SET := $(MOD_SELECTED)

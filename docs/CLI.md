@@ -685,12 +685,12 @@ The existing `add bridge=... interface=...` form still works; omitting `name` ge
 
 ### `/interface/ap`
 
-An AP interface is one BSS served by a WiFi radio.
+An AP interface is one BSS served by a WiFi radio. Built with the `wifi_ap` module; Windows and BK7231T have no AP and leave it out.
 
 Standard BK7231N firmware supports an open, single-client AP. Its bring-up
-configuration starts `OpenWatt-BK9231N` at `192.168.4.1` with DHCP. Set
-`BK_NATIVE_AP=0` to omit AP support. A custom module selection needs
-`wifi`, `inet` and `dhcp_server` to include the bring-up configuration.
+configuration starts `OpenWatt-BK9231N` at `192.168.4.1` with DHCP. Build with
+`WITHOUT=wifi_ap` to omit AP support. A custom module selection needs
+`wifi_ap`, `inet` and `dhcp_server` to include the bring-up configuration.
 
 | Property | Access | Values | Default | Description |
 | --- | --- | --- | --- | --- |
@@ -984,7 +984,8 @@ peer has acknowledged the whole packet. Both ends must set `reliable=yes`.
 
 ### `/interface/wifi`
 
-This collection represents physical radios; WLAN and AP interfaces bind to them.
+This collection represents physical radios; WLAN and AP interfaces bind to them. Built with the `wifi_radio` module, which alone
+still scans, captures in monitor mode and sends raw frames.
 
 | Property | Access | Values | Default | Description |
 | --- | --- | --- | --- | --- |
@@ -1024,7 +1025,7 @@ identity, so only broadcast frames and `promiscuous` capture reach the interface
 
 ### `/interface/wlan`
 
-A WLAN interface is one station association bound to a WiFi radio.
+A WLAN interface is one station association bound to a WiFi radio. Built with the `wifi_sta` module.
 
 | Property | Access | Values | Default | Description |
 | --- | --- | --- | --- | --- |

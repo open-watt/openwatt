@@ -2,6 +2,7 @@ module driver.linux.hostapd;
 
 version (linux):
 version (WifiApDaemon):
+version (wifi_ap):
 
 import urt.conv;
 import urt.mem;
@@ -11,7 +12,7 @@ import urt.string;
 
 import urt.internal.sys.posix;
 
-import router.iface.wifi : WifiAuth;
+import router.iface.wifi_ap : WifiAuth;
 
 public import driver.linux.ctrl_iface;
 

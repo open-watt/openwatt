@@ -1547,7 +1547,7 @@ this is what remains.
   - core -> udp: router/iface/package.d
   - core -> vlan: router/iface/package.d
   - core -> websocket: protocol/http/package.d
-  - core -> wifi: router/iface/package.d
+  - core -> wifi_radio: router/iface/package.d
   - core -> wpan: router/iface/package.d
   - core -> zigbee: protocol/package.d
   - dhcp_client -> dhcp_server: protocol/dhcp/package.d
@@ -1571,8 +1571,17 @@ this is what remains.
   - udp -> sync: manager/sync/udp_server.d
   - vlan -> ethernet: router/iface/vlan.d
   - websocket -> sync: manager/sync/ws_server.d
-  - wifi -> ethernet: router/iface/wifi.d
-- **A Linux build without IP does not link**: `driver/linux/wifi.d` calls
+  - wifi_radio -> ethernet: router/iface/wifi.d
+- **BL808 M0's role split is untested on hardware** (epic #919): open registers a `wpa_funcs` table whose
+  STA and AP entries are inert stubs until `wifi_sta_init` / `wifi_ap_init` fill them at boot. Confirm on a
+  board that STA joins and the AP admits a WPA2 client, and that a build without one role never sees the
+  firmware call its stub with a live VIF.
+- **BK7231 AP deadline goes through the ops table**: `wifi_hw_service_deadline` fetches the AP deadline
+  with an indirect call (`_ap_ops.deadline`). A radio-owned deadline slot the AP arms would drop
+  `ap_deadline` and the call, about 100 B on BK7231N.
+- **A Linux build without `can` does not link**: `MODULES=l2` (or `MODULES=wifi_radio`) fails with an
+  undefined `CANInterface.adapter() const`; something outside the `can` module still names it.
+- **A Linux build without IP does not link**: `driver/linux/wifi_sta.d` and `driver/linux/wifi_ap.d` call
   `protocol.ip.linux_mirror.mirror_refresh_interface` under `KernelMirror` alone, so
   `FEATURES=switch` (or any set without `ip_stack`) on Linux fails at link. Gate the mirror calls on
   `ip_stack` as `driver/linux/bridge.d` does.
