@@ -1114,10 +1114,8 @@ nothrow @nogc:
                 return;
             }
 
-            size_t prop_idx = size_t.max;
-            foreach (i, p; obj.properties())
-                if (p.name[] == prop) { prop_idx = i; break; }
-            if (prop_idx == size_t.max)
+            size_t prop_idx;
+            if (!obj.properties().find(prop, prop_idx))
                 return;
 
             SyncPeer correlate = null;
@@ -1156,10 +1154,8 @@ nothrow @nogc:
             return;
         }
 
-        size_t prop_idx = size_t.max;
-        foreach (i, p; obj.properties())
-            if (p.name[] == prop) { prop_idx = i; break; }
-        if (prop_idx == size_t.max)
+        size_t prop_idx;
+        if (!obj.properties().find(prop, prop_idx))
             return;
         echo_set(obj, prop_idx, from, seq);
     }
@@ -1182,10 +1178,8 @@ nothrow @nogc:
             // fan out to our other bound peers.
             obj.reset(prop);
 
-            size_t prop_idx = size_t.max;
-            foreach (i, p; obj.properties())
-                if (p.name[] == prop) { prop_idx = i; break; }
-            if (prop_idx == size_t.max)
+            size_t prop_idx;
+            if (!obj.properties().find(prop, prop_idx))
                 return;
 
             SyncPeer correlate = null;
@@ -1217,10 +1211,8 @@ nothrow @nogc:
         // Authoritative: reset, then fan out reset to all bound peers.
         obj.reset(prop);
 
-        size_t prop_idx = size_t.max;
-        foreach (i, p; obj.properties())
-            if (p.name[] == prop) { prop_idx = i; break; }
-        if (prop_idx == size_t.max)
+        size_t prop_idx;
+        if (!obj.properties().find(prop, prop_idx))
             return;
 
         echo_reset(obj, prop_idx, prop, from, seq);

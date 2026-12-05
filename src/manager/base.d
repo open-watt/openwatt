@@ -340,9 +340,16 @@ nothrow @nogc:
         assert((flags & ~(ObjectFlags.dynamic | ObjectFlags.temporary | ObjectFlags.disabled | ObjectFlags.remote)) == 0,
                "`flags` may only contain Dynamic, Temporary, Disabled, or Remote");
 
-        debug foreach (i, p; type_info.properties)
-            foreach (j; 0 .. i)
-                assert(type_info.properties[j].name[] != p.name[], tconcat("Property '", p.name[], "' on ", type_info.type[], " shadows a base class property"));
+        debug
+        {
+            auto props = type_info.properties;
+            foreach (i; 0 .. props.length)
+            {
+                auto p = props[i];
+                foreach (j; 0 .. i)
+                    assert(props[j].name[] != p.name[], tconcat("Property '", p.name[], "' on ", type_info.type[], " shadows a base class property"));
+            }
+        }
 
         _typeInfo = type_info;
         _id = id;
@@ -365,10 +372,11 @@ nothrow @nogc:
     {
         if (!_prop_elements)
             return;
-        foreach (i, p; _typeInfo.properties)
-            if (p.elem_format)
+        auto props = _typeInfo.properties;
+        foreach (i; 0 .. props.length)
+            if (props[i].elem_format)
                 _prop_elements[i].teardown();
-        free((cast(void*)_prop_elements)[0 .. _typeInfo.properties.length * Element.sizeof]);
+        free((cast(void*)_prop_elements)[0 .. props.length * Element.sizeof]);
         _prop_elements = null;
     }
 
@@ -481,7 +489,7 @@ nothrow @nogc:
     }
 
     // return a list of properties that can be set on this object
-    final const(Property*)[] properties() const
+    final PropertyList properties() const
         => _typeInfo.properties;
 
     final ref inout(Element) prop_element(size_t index) inout pure
@@ -536,40 +544,31 @@ nothrow @nogc:
     // get and set and reset (to default) properties
     final Variant get(scope const(char)[] property)
     {
-        foreach (p; properties())
-        {
-            if (p.name[] == property)
-            {
-                // some properties aren't get-able...
-                if (p.get)
-                    return p.get(this, *p);
-                return Variant();
-            }
-        }
+        size_t index;
+        auto p = properties().find(property, index);
+        if (p && p.get)
+            return p.get(this, *p);
         // TODO: should we return empty if the property doesn't exist; or should we complain somehow?
         return Variant();
     }
 
     final StringResult set(scope const(char)[] property, ref const Variant value)
     {
-        foreach (i, p; properties())
+        size_t index;
+        auto p = properties().find(property, index);
+        if (!p)
+            return set_unknown_property(property, value);
+        if (!p.set || p.read_only)
+            return StringResult(tconcat("Property '", property, "' is read-only"));
+        auto r = p.set(value, this, *p);
+        if (r)
         {
-            if (p.name[] == property)
-            {
-                if (!p.set || p.read_only)
-                    return StringResult(tconcat("Property '", property, "' is read-only"));
-                auto r = p.set(value, this, *p);
-                if (r)
-                {
-                    // safety-net tracking for old-style classes; for new-style
-                    // the wrapper already did the same mark (idempotent OR).
-                    _props_set |= ulong(1) << i;
-                    mark_dirty(i);
-                }
-                return r;
-            }
+            // safety-net tracking for old-style classes; for new-style
+            // the wrapper already did the same mark (idempotent OR).
+            _props_set |= ulong(1) << index;
+            mark_dirty(index);
         }
-        return set_unknown_property(property, value);
+        return r;
     }
 
     StringResult set_unknown_property(scope const(char)[] property, ref const Variant value)
@@ -580,63 +579,45 @@ nothrow @nogc:
     final package StringResult sync_apply(scope const(char)[] property, ref const Variant value)
     {
         // the authority's echo bypasses the read-only gate: a proxy cannot recompute derived state
-        foreach (i, p; properties())
+        size_t index;
+        auto p = properties().find(property, index);
+        if (!p)
+            return set_unknown_property(property, value);
+        if (!p.set)
+            return StringResult(tconcat("Property '", property, "' is read-only"));
+        auto r = p.set(value, this, *p);
+        if (r)
         {
-            if (p.name[] == property)
-            {
-                if (!p.set)
-                    return StringResult(tconcat("Property '", property, "' is read-only"));
-                auto r = p.set(value, this, *p);
-                if (r)
-                {
-                    _props_set |= ulong(1) << i;
-                    mark_dirty(i);
-                }
-                return r;
-            }
+            _props_set |= ulong(1) << index;
+            mark_dirty(index);
         }
-        return set_unknown_property(property, value);
+        return r;
     }
 
     final void reset(scope const(char)[] property)
     {
-        foreach (i, p; properties())
-        {
-            if (p.name[] == property)
-            {
-                if (p.read_only)
-                    return;
-                if (p.set)
-                {
-                    Variant scratch;
-                    if (auto def = p.default_value(scratch))
-                        p.set(*def, this, *p);
-                }
-                _props_set &= ~(ulong(1) << i);
-                mark_dirty(i);
-                return;
-            }
-        }
+        size_t index;
+        if (auto p = properties().find(property, index))
+            reset_property(*p, index);
     }
 
     final package StringResult sync_reset(scope const(char)[] property)
     {
-        foreach (p; properties())
-        {
-            if (p.name[] == property)
-            {
-                reset(property);
-                return StringResult.success;
-            }
-        }
-        return StringResult(tconcat("No property '", property, "' for ", name[]));
+        size_t index;
+        auto p = properties().find(property, index);
+        if (!p)
+            return StringResult(tconcat("No property '", property, "' for ", name[]));
+        reset_property(*p, index);
+        return StringResult.success;
     }
 
     final Variant gather(scope const(char)[][] patterns...)
     {
-        auto props = Array!VariantKVP(Reserve, 16);
-        foreach (p; properties)
+        auto values = Array!VariantKVP(Reserve, 16);
+        auto props = properties();
+        foreach (i; 0 .. props.length)
         {
+            auto p = props[i];
             if (!p.get)
                 continue;
 
@@ -653,9 +634,9 @@ nothrow @nogc:
             }
 
             if (add_item)
-                props.emplaceBack(p.name[], p.get(this, *p));
+                values.emplaceBack(p.name[], p.get(this, *p));
         }
-        return Variant(props[]);
+        return Variant(values[]);
     }
 
     // get the whole config
@@ -665,8 +646,10 @@ nothrow @nogc:
     final void export_config(ref MutableString!0 buf, const(char)[] path)
     {
         bool any = false;
-        foreach (i, p; properties())
+        auto props = properties();
+        foreach (i; 0 .. props.length)
         {
+            auto p = props[i];
             if (!p.get || !p.set || p.read_only)
                 continue;
             if (!(_props_set & (1uL << i)))
@@ -795,12 +778,27 @@ private:
     String _comment;
     Element* _prop_elements;
 
+    void reset_property(ref const Property p, size_t index)
+    {
+        if (p.read_only)
+            return;
+        if (p.set)
+        {
+            Variant scratch;
+            if (auto def = p.default_value(scratch))
+                p.set(*def, this, p);
+        }
+        _props_set &= ~(ulong(1) << index);
+        mark_dirty(index);
+    }
+
     void build_prop_elements()
     {
-        const(Property*)[] props = _typeInfo.properties;
+        auto props = _typeInfo.properties;
         bool any = false;
-        foreach (p; props)
+        foreach (i; 0 .. props.length)
         {
+            auto p = props[i];
             if (p.elem_format)
             {
                 any = true;
@@ -814,8 +812,9 @@ private:
         (cast(ubyte[])mem)[] = 0;
         _prop_elements = cast(Element*)mem.ptr;
 
-        foreach (i, p; props)
+        foreach (i; 0 .. props.length)
         {
+            auto p = props[i];
             if (!p.elem_format)
                 continue;
             ref Element e = _prop_elements[i];
@@ -1416,10 +1415,71 @@ enum prop_mask(T, string[] props) = () {
     return m;
 }();
 
-const(Property*)[] all_properties(Type)()
+struct PropertyList
 {
-    __gshared const props = all_properties_impl!(Type, 0)();
-    return props[];
+nothrow @nogc:
+
+    const(PropertyStrip)* strip = &empty_property_strip;
+
+    size_t length() const pure
+        => strip.length;
+
+    pragma(inline, true)
+    const(Property)* opIndex(size_t index) const pure
+        => property_at(strip, index);
+
+    const(Property)* find(scope const(char)[] name, out size_t index) const
+    {
+        foreach (i; 0 .. length)
+        {
+            auto p = property_at(strip, i);
+            if (p.name[] == name)
+            {
+                index = i;
+                return p;
+            }
+        }
+        return null;
+    }
+
+private:
+    pragma(inline, false)
+    static const(Property)* property_at(const(PropertyStrip)* current, size_t index) pure
+    {
+        assert(index < current.length);
+        while (index < current.first)
+            current = current.parent;
+        return &current.local[index - current.first];
+    }
+}
+
+package struct PropertyStrip
+{
+    const(PropertyStrip)* parent;
+    const(Property)* local;
+    ushort first, length;
+}
+
+// Point at flash so LDC keeps even the empty strip out of .bss.
+private __gshared const PropertyStrip empty_property_strip = PropertyStrip(null, MaterialProperties!BaseObject.ptr, 0, 0);
+
+package template property_strip(T)
+{
+    static if (is(T == BaseObject))
+        enum const(PropertyStrip)* parent = null;
+    else
+        enum parent = property_strip!(BaseClassOf!T);
+
+    static if (has_local_properties!T && T.Properties.length != 0)
+    {
+        enum count = total_prop_count!T;
+        static assert(count <= ushort.max);
+        static const PropertyStrip strip = PropertyStrip(parent, MaterialProperties!T.ptr,
+            count - T.Properties.length, count);
+        enum property_strip = &strip;
+    }
+    else
+        enum property_strip = parent;
 }
 
 void register_object_state_handler(StateSignalHandler handler) nothrow @nogc
@@ -1570,31 +1630,6 @@ template elem_decl(Type, string prop)
 }
 
 alias ElemType(Type, string prop) = elem_decl!(Type, prop).T;
-
-auto all_properties_impl(Type, size_t allocCount)()
-{
-    import urt.traits : Unqual;
-
-    static if (is(Type S == super) && S.length && !is(Unqual!(S[0]) == Object))
-    {
-        alias Super = Unqual!(S[0]);
-        static if (has_local_properties!Type)
-            enum PropCount = Type.Properties.length;
-        else
-            enum PropCount = 0;
-        auto result = all_properties_impl!(Super, PropCount + allocCount)();
-    }
-    else
-    {
-        enum PropCount = Type.Properties.length;
-        const(Property)*[PropCount + allocCount] result;
-    }
-
-    static foreach (i; 0 .. PropCount)
-        result[result.length - allocCount - PropCount + i] = &MaterialProperties!Type[i];
-
-    return result;
-}
 
 template FilterOverloads(alias Filter, alias Symbol)
 {
@@ -2057,6 +2092,15 @@ unittest
     ElemTestObject o = alloc!ElemTestObject(table.allocate("elem-test-o", 0));
     table.bind(o.id, o);
     enum gain = prop_index!(ElemTestObject, "gain");
+    static assert(property_strip!ActiveTestObject is property_strip!ActiveObject);
+    auto property_list = collection_type_info!ElemTestObject().properties;
+    assert(PropertyList.init.length == 0);
+    assert(property_list.length == total_prop_count!ElemTestObject);
+    assert(property_list[0].name[] == "name");
+    assert(property_list[gain].name[] == "gain");
+    assert(property_list[gain + 1].name[] == "checked");
+    size_t found;
+    assert(property_list.find("gain", found) is property_list[gain] && found == gain);
 
     static assert(is(typeof(dyn_cast!ElemTestObject(cast(BaseObject)null)) == ElemTestObject));
     static assert(is(typeof(dyn_cast!ElemTestObject(cast(const(BaseObject))null)) == const(ElemTestObject)));

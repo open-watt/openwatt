@@ -321,8 +321,12 @@ CommandState collection_reset_exec(ref Command, Session session, Scope* _scope, 
     {
         if (args.length == 0)
         {
-            foreach (ref prop; item.properties)
+            auto props = item.properties;
+            foreach (i; 0 .. props.length)
+            {
+                auto prop = props[i];
                 item.reset(prop.name[]);
+            }
         }
         else
         {
@@ -530,8 +534,10 @@ void populate_collection_table(ref Table table, BaseCollection collection)
 void add_collection_columns(ref Table table, BaseCollection collection)
 {
     table.add_column("");
-    foreach (p; collection.type_info.properties)
+    auto props = collection.type_info.properties;
+    foreach (i; 0 .. props.length)
     {
+        auto p = props[i];
         if (!is_printed(p))
             continue;
         auto alignment = is_numeric_prop(p.type[0][]) ? Table.TextAlign.right : Table.TextAlign.left;
@@ -542,9 +548,13 @@ void add_collection_columns(ref Table table, BaseCollection collection)
 void add_collection_cells(ref Table table, BaseCollection collection, BaseObject item)
 {
     table.cell(format_flags(item.flags));
-    foreach (p; collection.type_info.properties)
+    auto props = collection.type_info.properties;
+    foreach (i; 0 .. props.length)
+    {
+        auto p = props[i];
         if (is_printed(p))
             table.cell(p.get(item, *p));
+    }
 }
 
 bool is_printed(const(Property)* p)
@@ -659,16 +669,14 @@ MutableString!0 complete(const(char)[] cmdLine, BaseCollection collection, Sugge
     }
 
     // complete properties
-    Array!(const(Property)*) itemProps;
-    if (item)
-        itemProps = item.properties();
-    const(Property*)[] props = item ? itemProps[] : collection.type_info.properties;
+    auto props = item ? item.properties() : collection.type_info.properties;
 
     size_t equals = lastTok.findFirst('=');
     if (equals == lastTok.length)
     {
-        foreach (ref p; props)
+        foreach (i; 0 .. props.length)
         {
+            auto p = props[i];
             if (((flags & SuggestFlags.OnlyGet) && !p.get) ||
                 ((flags & SuggestFlags.OnlySet) && !p.set))
                 continue;
@@ -685,8 +693,9 @@ MutableString!0 complete(const(char)[] cmdLine, BaseCollection collection, Sugge
                     return result;
 
                 result[$-1] = '=';
-                foreach (ref p; props)
+                foreach (i; 0 .. props.length)
                 {
+                    auto p = props[i];
                     if (p.name[] != lastTok[0 .. $-1])
                         continue;
 
@@ -702,8 +711,9 @@ MutableString!0 complete(const(char)[] cmdLine, BaseCollection collection, Sugge
     }
     else if (!(flags & SuggestFlags.NoValues))
     {
-        foreach (ref p; props)
+        foreach (i; 0 .. props.length)
         {
+            auto p = props[i];
             if (p.name[] != lastTok[0 .. equals])
                 continue;
 
@@ -765,17 +775,15 @@ Array!String suggest(const(char)[] cmdLine, BaseCollection collection, SuggestFl
     }
 
     // get the property list
-    Array!(const(Property)*) itemProps;
-    if (item)
-        itemProps = item.properties();
-    const(Property*)[] props = item ? itemProps[] : collection.type_info.properties;
+    auto props = item ? item.properties() : collection.type_info.properties;
 
     // if the partial argument alrady contains an '='
     size_t equals = lastTok.findFirst('=');
     if (equals == lastTok.length)
     {
-        foreach (ref p; props)
+        foreach (i; 0 .. props.length)
         {
+            auto p = props[i];
             if (((flags & SuggestFlags.OnlyGet) && !p.get) ||
                 ((flags & SuggestFlags.OnlySet) && !p.set))
                 continue;
@@ -785,8 +793,9 @@ Array!String suggest(const(char)[] cmdLine, BaseCollection collection, SuggestFl
     }
     else if (!(flags & SuggestFlags.NoValues))
     {
-        foreach (ref p; props)
+        foreach (i; 0 .. props.length)
         {
+            auto p = props[i];
             if (p.name[] == lastTok[0 .. equals])
             {
                 if (p.suggest)

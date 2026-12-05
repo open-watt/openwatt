@@ -1165,7 +1165,7 @@ nothrow @nogc:
 
             ulong sent_bits = 0;
             auto props = obj.properties();
-            foreach (i, p; props)
+            foreach (i; 0 .. props.length)
             {
                 ulong mask = ulong(1) << i;
                 if (!(dirty & mask))
@@ -1175,6 +1175,7 @@ nothrow @nogc:
                     encode_set(peer, obj, i, 0);
                 else
                 {
+                    auto p = props[i];
                     debug assert_reset_matches_init(obj, *p);
                     encode_reset(peer, obj.id, p.name[], 0);
                 }
@@ -1314,8 +1315,9 @@ private:
         auto props = obj.properties();
         ulong set_bits = obj.props_set;
         bool any = false;
-        foreach (i, p; props)
+        foreach (i; 0 .. props.length)
         {
+            auto p = props[i];
             ulong mask = ulong(1) << i;
             if (!(set_bits & mask))
                 continue;
