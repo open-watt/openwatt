@@ -3,7 +3,9 @@ module protocol.usb.iface;
 version (usb):
 
 import urt.array;
+import urt.crc;
 import urt.driver.usb;
+import urt.lifetime : move;
 import urt.log;
 import urt.string;
 import urt.time;
@@ -22,6 +24,34 @@ nothrow @nogc:
 
 
 static if (num_usb > 0):
+
+// A device port's configuration, which its exported functions describe themselves into.
+struct UsbConfigBuilder
+{
+nothrow @nogc:
+    Array!ubyte bytes;
+    ushort bulk_max_packet;
+    ubyte interfaces;
+    ubyte next_in = 1;
+    ubyte next_out = 1;
+
+    ubyte add_interface()
+        => interfaces++;
+    ubyte endpoint_in()
+        => cast(ubyte)(usb_dir_in | next_in++);
+    ubyte endpoint_out()
+        => next_out++;
+}
+
+// A function a device port exports: it describes itself into the port's configuration and answers the class
+// requests to its interfaces.
+extern (C++) interface UsbFunction
+{
+nothrow @nogc:
+    void describe(ref UsbConfigBuilder b);
+    bool owns_interface(ubyte interface_) const pure;
+    bool on_setup(ref const UsbEventInfo info);
+}
 
 final class USBInterface : BaseInterface
 {
@@ -119,6 +149,23 @@ nothrow @nogc:
     final const(UsbPeer)[] peers() const pure
         => _peers[];
 
+    // Device role: the host's handle while it is connected.
+    final UsbPeer host_peer() const pure
+        => _host;
+
+    // Device role: a function joins the port's configuration, and the host sees the port reconnect.
+    final void export_function(UsbFunction function_)
+    {
+        _exports ~= function_;
+        reconnect();
+    }
+
+    final void withdraw_function(UsbFunction function_)
+    {
+        _exports.remove_first(function_);
+        reconnect();
+    }
+
     // A PacketType.usb packet is one transfer to its frame's peer. An IN comes back to subscribers as the same packet,
     // its frame holding the status; the callback reports either direction.
     override int transmit(Packet* packet, MessageCallback callback, const(QueuePolicy)* policy)
@@ -200,12 +247,14 @@ private:
     String[3] _strings;
     Array!UsbPeer _peers;
     Array!Function _functions;
+    Array!UsbFunction _exports;
+    Array!ubyte _config;
     UsbIdentity _identity;
     const(char)[][3] _string_refs;
     ubyte[18] _device_descriptor;
-    ubyte[9] _config_descriptor;
     const(ubyte)[][1] _config_refs;
     UsbPort _usb;
+    UsbPeer _host;
     int _next_handle;
     ushort _vendor_id;
     ushort _product_id;
@@ -227,14 +276,38 @@ private:
             restart();
     }
 
-    // A device with no functions yet: one configuration, no interfaces.
+    void reconnect()
+    {
+        if (!_usb.is_open || usb_role(_usb) != UsbRole.device)
+            return;
+        usb_device_stop(_usb);
+        if (!start_device())
+            restart();
+    }
+
+    // One configuration of the exported functions. bcdDevice follows the configuration, so a host never applies a
+    // driver binding it cached for another function set under the same VID:PID.
     bool start_device()
     {
-        _device_descriptor = [ 18, UsbDescriptorType.device, 0x00, 0x02, 0, 0, 0, 64,
+        UsbConfigBuilder b;
+        b.bulk_max_packet = usb_port_info(_usb.port).max_speed >= UsbSpeed.high ? 512 : 64;
+        static immutable ubyte[9] head = [ 9, UsbDescriptorType.configuration, 0, 0, 0, 1, 0, 0x80, 50 ];
+        b.bytes ~= head[];
+        foreach (f; _exports[])
+            f.describe(b);
+        ubyte[] config = b.bytes[];
+        config[2] = cast(ubyte)config.length;
+        config[3] = cast(ubyte)(config.length >> 8);
+        config[4] = b.interfaces;
+        _config = b.bytes.move;
+        ushort version_ = calculate_crc!(Algorithm.crc16_usb)(_config[]);
+        bool composite = !_exports.empty;
+        _device_descriptor = [ 18, UsbDescriptorType.device, 0x00, 0x02,
+                               composite ? UsbClass.misc : 0, composite ? 2 : 0, composite ? 1 : 0, 64,
                                cast(ubyte)_vendor_id, cast(ubyte)(_vendor_id >> 8), cast(ubyte)_product_id, cast(ubyte)(_product_id >> 8),
-                               0x00, 0x01, _strings[0].length ? 1 : 0, _strings[1].length ? 2 : 0, _strings[2].length ? 3 : 0, 1 ];
-        _config_descriptor = [ 9, UsbDescriptorType.configuration, 9, 0, 0, 1, 0, 0x80, 50 ];
-        _config_refs[0] = _config_descriptor[];
+                               cast(ubyte)version_, cast(ubyte)(version_ >> 8),
+                               _strings[0].length ? 1 : 0, _strings[1].length ? 2 : 0, _strings[2].length ? 3 : 0, 1 ];
+        _config_refs[0] = _config[];
         foreach (i, ref s; _strings)
             _string_refs[i] = s[];
         _identity = UsbIdentity(_device_descriptor[], _config_refs[], _string_refs[]);
@@ -294,6 +367,12 @@ private:
                 break;
 
             case UsbEvent.setup:
+                if ((info.setup.request_type & UsbRequestType.recipient_mask) == UsbRequestType.interface_)
+                {
+                    foreach (f; _exports[])
+                        if (f.owns_interface(cast(ubyte)info.setup.index) && f.on_setup(info))
+                            return;
+                }
                 usb_setup_stall(info.peer);
                 break;
 
@@ -301,7 +380,11 @@ private:
                 set_link(false);
                 break;
 
-            case UsbEvent.connected, UsbEvent.reset, UsbEvent.suspended, UsbEvent.resumed, UsbEvent.interface_changed:
+            case UsbEvent.connected:
+                _host = info.peer;
+                break;
+
+            case UsbEvent.reset, UsbEvent.suspended, UsbEvent.resumed, UsbEvent.interface_changed:
                 break;
         }
     }
@@ -355,7 +438,7 @@ private:
         ref const UsbFrame f = packet.hdr!UsbFrame();
         if (callback)
             callback(handle, message_state(f.status));
-        if (f.is_in && running)
+        if (receives(f) && running)
             return dispatch(packet);
         if (f.status == UsbTransfer.Status.complete)
             add_tx_frame(packet.length);
@@ -363,6 +446,9 @@ private:
             add_tx_drop();
         packet_free(packet);
     }
+
+    bool receives(ref const UsbFrame f)
+        => f.endpoint ? ((f.endpoint & usb_dir_in) != 0) == (usb_role(_usb) == UsbRole.host) : f.setup.is_in;
 
     static MessageState message_state(UsbTransfer.Status status) pure
     {

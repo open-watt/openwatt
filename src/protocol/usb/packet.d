@@ -78,9 +78,6 @@ Packet* usb_unpark(ref UsbTransfer xfer)
 UsbInFlight* usb_in_flight(ref UsbTransfer xfer)
     => cast(UsbInFlight*)&xfer;
 
-bool is_in(ref const UsbFrame f) pure
-    => ((f.endpoint ? f.endpoint : f.setup.request_type) & usb_dir_in) != 0;
-
 
 unittest
 {
