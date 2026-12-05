@@ -1111,6 +1111,9 @@
     <DCompile Include="src\protocol\tls\stream.d">
       <Filter>src\protocol\tls</Filter>
     </DCompile>
+    <DCompile Include="src\protocol\usb\acm.d">
+      <Filter>src\protocol\usb</Filter>
+    </DCompile>
     <DCompile Include="src\protocol\usb\iface.d">
       <Filter>src\protocol\usb</Filter>
     </DCompile>
