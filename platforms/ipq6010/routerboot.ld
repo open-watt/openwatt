@@ -9,8 +9,11 @@ PHDRS
 SECTIONS
 {
     . = routerboot_load_address;
-    .text : { KEEP(*(.text.start)) *(.text .text.*) } :image
+    .text : { KEEP(*(.text.start)) *(.text.vectors) *(.text .text.*) } :image
     .rodata : { *(.rodata .rodata.*) } :image
-    .probe_stack : { *(.probe_stack) } :image
+    .data : { *(.data .data.*) } :image
+    .bss : { *(.bss .bss.*) *(COMMON) } :image
+    /* Occupying file bytes after BSS makes RouterBOOT copy the zero fill. */
+    .probe_stack : { KEEP(*(.probe_stack)) } :image
     /DISCARD/ : { *(.note.GNU-stack) *(.eh_frame*) *(.comment) }
 }

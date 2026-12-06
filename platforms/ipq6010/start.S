@@ -38,6 +38,15 @@ translation_off:
     msr spsel, #1
     adr x0, stack_top
     mov sp, x0
+    adr x0, vectors
+    cmp x9, #4
+    b.eq vectors_el1
+    msr vbar_el2, x0
+    b vectors_ready
+vectors_el1:
+    msr vbar_el1, x0
+vectors_ready:
+    isb
     bl probe_main
 halt:
     dsb sy
@@ -92,10 +101,53 @@ cache_done:
     ret
     .size clean_data_cache, . - clean_data_cache
 
+    .section .text.vectors, "ax", %progbits
+    .balign 2048
+vectors:
+    .macro vector target
+    b \target
+    .balign 128
+    .endm
+    .rept 4
+    vector halt
+    .endr
+    vector halt
+    vector irq_entry
+    .rept 10
+    vector halt
+    .endr
+
+    .type irq_entry, %function
+irq_entry:
+    /* D follows AAPCS64. Save caller-clobbered registers across the IRQ. */
+    stp x0, x1, [sp, #-160]!
+    stp x2, x3, [sp, #16]
+    stp x4, x5, [sp, #32]
+    stp x6, x7, [sp, #48]
+    stp x8, x9, [sp, #64]
+    stp x10, x11, [sp, #80]
+    stp x12, x13, [sp, #96]
+    stp x14, x15, [sp, #112]
+    stp x16, x17, [sp, #128]
+    stp x18, x30, [sp, #144]
+    bl ipq6010_irq
+    ldp x18, x30, [sp, #144]
+    ldp x16, x17, [sp, #128]
+    ldp x14, x15, [sp, #112]
+    ldp x12, x13, [sp, #96]
+    ldp x10, x11, [sp, #80]
+    ldp x8, x9, [sp, #64]
+    ldp x6, x7, [sp, #48]
+    ldp x4, x5, [sp, #32]
+    ldp x2, x3, [sp, #16]
+    ldp x0, x1, [sp], #160
+    eret
+    .size irq_entry, . - irq_entry
+
     .section .probe_stack, "aw", %progbits
     .balign 16
     /* RouterBOOT copies file bytes only. Keep the stack inside that range. */
-    .space 512
+    .space 2048
 stack_top:
 
     .section .note.GNU-stack,"",%progbits
