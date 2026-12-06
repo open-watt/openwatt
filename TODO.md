@@ -354,9 +354,6 @@ backends still cannot do:
 - **MT7621 I2C fault paths need board tests**: START cleared TRI on the RB760iGS without an SM0
   interrupt, so Timer 0 on line 30 drives command completion. Exercise a missing-address NACK,
   timeout with SCL held low, cancellation during both phases, and GPIO bus clear with SDA held low.
-- **IPv6 router advertisements fault on MT7621**: `ra_prefix` in `src/protocol/ip/nd.d` loads a
-  word from an unaligned prefix option. A RAM image with `WITHOUT="inet6 ipv6_ra"` bypasses
-  this failure for I2C board testing.
 - **BK7231's I2C is unrun on hardware**: it takes one interrupt per byte. I2C2's status register
   has RX FIFO empty, TX FIFO full and interrupt-mode fields the SDK never uses, which may be a
   FIFO worth batching on; no GDMA request line serves either controller. The repeated start
