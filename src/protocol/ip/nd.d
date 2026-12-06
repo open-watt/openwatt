@@ -219,7 +219,7 @@ void on_router_advert(ref IPStack stack, ref const IPv6Header ip, const(ubyte)[]
     SlaacIface* state = slaac_iface_state(station);
     state.ra_seen = link_local_of(station) != IPv6Addr.any;
 
-    ra_route(station, IPv6NetworkAddress(IPv6Addr.any, 0), router, loadBigEndian(cast(const(ushort)*)(message.ptr + 6)), now);
+    ra_route(station, IPv6NetworkAddress(IPv6Addr.any, 0), router, bigEndianToNative!ushort(message[6 .. 8]), now);
 
     while (options.length)
     {
@@ -481,8 +481,9 @@ void ra_prefix(ref IPStack stack, EthernetStation iface, const(ubyte)[] option, 
 {
     ubyte prefix_length = option[2];
     ubyte flags = option[3];
-    uint valid = loadBigEndian(cast(const(uint)*)(option.ptr + 4));
-    uint preferred = loadBigEndian(cast(const(uint)*)(option.ptr + 8));
+    // Ethernet frames can leave these fields two bytes off a word boundary.
+    uint valid = bigEndianToNative!uint(option[4 .. 8]);
+    uint preferred = bigEndianToNative!uint(option[8 .. 12]);
     if (prefix_length > 128 || preferred > valid)
         return;
     IPv6NetworkAddress prefix = IPv6NetworkAddress(load_ipv6_address(option.ptr + 16), prefix_length);
