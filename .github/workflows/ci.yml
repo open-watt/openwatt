@@ -298,6 +298,30 @@ jobs:
             bin/${{ matrix.build_name || matrix.platform }}_release/fw.uf2
           ota-path: ${{ matrix.ota_image && format('bin/{0}_release/{1}', matrix.build_name || matrix.platform, matrix.ota_image) || '' }}
 
+  ipq6010-routerboot:
+    name: Bare-metal AArch64 (hAP ax2)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Setup LDC
+        uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ldc-1.43.0
+      - name: Install AArch64 binutils
+        uses: ./.github/actions/apt-install
+        with:
+          key: aarch64-binutils
+          packages: binutils-aarch64-linux-gnu
+      - name: Build and check the RouterBOOT ELF
+        # LDC targets aarch64-none-elf. Binutils links without a host sysroot.
+        run: make -j2 BOARD=hap-ax2 CONFIG=release CROSS_COMPILE=aarch64-linux-gnu- check
+      - name: Upload the RAM-boot image
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware_hap-ax2_routerboot
+          path: bin/ipq6010_hap-ax2_release/kernel
+          if-no-files-found: error
+
   report-binary-sizes:
     runs-on: ubuntu-latest
     needs: [baremetal, cross-esp]

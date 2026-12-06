@@ -25,6 +25,10 @@
 URT_DIR    := third_party/urt
 URT_SRCDIR := $(URT_DIR)/src
 
+ifeq ($(PLATFORM),ipq6010)
+    BOARD ?= hap-ax2
+endif
+
 # Discover a board's standard board.mk before platform resolution. BOARD
 # describes fitted hardware; PLATFORM describes the SoC/toolchain. An explicit
 # PLATFORM wins over the board's default.
@@ -50,6 +54,10 @@ ifdef BOARD
     PLATFORM ?= $(BOARD_PLATFORM)
     CPU_HZ ?= $(BOARD_CPU_HZ)
 endif
+
+ifeq ($(PLATFORM),ipq6010)
+include platforms/ipq6010/platform.mk
+else
 
 # Flash coredumps require both ESP-IDF support and a dedicated partition. Keep
 # the feature opt-in so ordinary images retain all available storage.
@@ -886,3 +894,4 @@ release unittest:
 	@echo "$@ build started"
 	@$(MAKE) --no-print-directory CONFIG=$@ build
 	@echo "$@ build finished"
+endif
