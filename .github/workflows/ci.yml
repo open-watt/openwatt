@@ -191,12 +191,13 @@ jobs:
             compiler: ldc-1.43.0
             toolchain: mipsel-linux-gnu
             apt_key: mipsel
-            packages: gcc-mipsel-linux-gnu meson ninja-build
+            packages: gcc-mipsel-linux-gnu meson ninja-build zlib1g-dev
             make_args: BOARD=rb760igs
             build_name: mt7621_rb760igs
             size_key: rb760igs
             artifact: rb760igs
             image: kernel
+            ota_image: bootimage
           - platform: rp2350
             toolchain: arm-none-eabi
           - platform: stm32h7
@@ -287,6 +288,22 @@ jobs:
           if [ "$build_failed" = false ]; then
             echo "packed=true" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Package RB760iGS RouterBOOT flash image
+        if: matrix.platform == 'mt7621' && steps.measure.outputs.packed == 'true'
+        shell: bash
+        env:
+          BIN_DIR: bin/${{ matrix.build_name }}_release
+          NPK_PACKER_REF: 97cc2ff9c306630cbb45772c7faa4c01ea4bee18
+          NPK_PACKER_SHA256: 689b23f5512f51b9242cafc30aea319ab472d13a26a64f72a0c172a47ee21441
+        run: |
+          source_file="$RUNNER_TEMP/npk_pack_kernel.c"
+          packer="$RUNNER_TEMP/npk_pack_kernel"
+          curl -fsSL --retry 3 -o "$source_file" \
+            "https://raw.githubusercontent.com/openwrt/firmware-utils/$NPK_PACKER_REF/src/npk_pack_kernel.c"
+          printf '%s  %s\n' "$NPK_PACKER_SHA256" "$source_file" | sha256sum --check
+          cc -O2 "$source_file" -lz -o "$packer"
+          "$packer" "$BIN_DIR/kernel" "$BIN_DIR/${{ matrix.ota_image }}"
 
       - name: Upload firmware
         if: ${{ github.event_name == 'push' && steps.measure.outputs.packed == 'true' }}
