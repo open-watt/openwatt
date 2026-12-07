@@ -2,8 +2,11 @@ name: Upload firmware
 description: Publish firmware and its standalone OTA artifact when available.
 inputs:
   name:
-    description: Firmware artifact name
+    description: Base firmware artifact name
     required: true
+  firmware-suffix:
+    description: Suffix for the primary firmware artifact
+    default: ''
   path:
     description: Paths to the firmware images
     required: true
@@ -17,7 +20,7 @@ runs:
     - name: Upload firmware image
       uses: actions/upload-artifact@v6
       with:
-        name: ${{ inputs.name }}
+        name: ${{ inputs.name }}${{ inputs.firmware-suffix }}
         path: ${{ inputs.path }}
         if-no-files-found: error
         overwrite: true

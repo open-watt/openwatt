@@ -196,6 +196,7 @@ jobs:
             build_name: mt7621_rb760igs
             size_key: rb760igs
             artifact: rb760igs
+            firmware_suffix: _netboot
             image: kernel
             ota_image: bootimage
           - platform: rp2350
@@ -310,6 +311,7 @@ jobs:
         uses: ./.github/actions/upload-firmware
         with:
           name: firmware_${{ matrix.artifact || matrix.build_name || matrix.platform }}
+          firmware-suffix: ${{ matrix.firmware_suffix || '' }}
           path: |
             bin/${{ matrix.build_name || matrix.platform }}_release/${{ matrix.upload_image || matrix.image || 'fw.bin' }}
             bin/${{ matrix.build_name || matrix.platform }}_release/fw.uf2
