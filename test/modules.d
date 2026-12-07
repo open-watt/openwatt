@@ -48,6 +48,7 @@ int main(string[] args)
     expect("board removal skipped", ["BOARD_WITHOUT=aes_gcm"], ["ble", "http_client"], ["tesla_vehicle", "aes_gcm"]);
     expect("board removal named", ["BOARD_WITHOUT=aes_gcm", "WITH=tesla_vehicle"], [], [], "BOARD_WITHOUT=aes_gcm: required by tesla_vehicle (WITH)");
     expect("board removal overridden", ["BOARD_WITHOUT=ecdsa", "WITH=ecdsa"], ["ecdsa"]);
+    expect("umbrella restored", ["BOARD_WITHOUT=wifi", "WITH=wifi"], ["wifi_radio", "wifi_sta"]);
     expect("platform removal", ["PLATFORM_WITHOUT=fs aes_gcm", "MODULES=tesla_vehicle tls"], [], [], "PLATFORM_WITHOUT=aes_gcm: required by tesla_vehicle (MODULES)");
     version (Posix)
         expect("platform removal kept", ["USE_MBEDTLS=0", "PLATFORM_WITHOUT=", "WITH=aes_gcm"], [], [], "aes_gcm is not available on PLATFORM=");
