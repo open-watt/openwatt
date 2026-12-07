@@ -73,7 +73,7 @@ ifeq ($(PLATFORM),esp32-s2)
     TINY ?= 0
 endif
 
-ifneq ($(filter bk7231n bk7231t,$(PLATFORM)),)
+ifeq ($(PLATFORM),bk7231n)
     RAM_IMAGE ?= deflate
 endif
 
@@ -82,6 +82,10 @@ endif
 # Defer git until uRT collects build facts, so metadata-only goals stay cheap.
 ifeq ($(origin BUILD_ID),undefined)
     BUILD_ID = $(shell $(if $(filter release,$(CONFIG)),git describe --exact-match --tags --dirty 2>/dev/null | grep -E '^[A-Za-z0-9._/-]+$$' ||) git describe --always --dirty --abbrev=12 --match='' 2>/dev/null || echo unknown)
+endif
+
+ifneq ($(filter-out bk7231n,$(filter bk7231%,$(PLATFORM))),)
+    $(error PLATFORM=$(PLATFORM) is not a target: BK7231N is the only Beken target, and BK7231T was removed (TODO.md, "BK7231T target removed", records what reinstating it needs))
 endif
 
 URT_NOBUILD_GOALS := explain-modules module-versions windows-props modlint release unittest routeros-clean bk7231-clean esp-monitor esp-check-isr
@@ -312,7 +316,7 @@ endif
 ifeq ($(PLATFORM),rp2350)
     CONF_DIR := platforms/rp2350
 endif
-ifneq ($(filter bk7231n bk7231t,$(PLATFORM)),)
+ifeq ($(PLATFORM),bk7231n)
     BK_PLATFORM_DIR := platforms/bk7231
     CONF_DIR := $(BK_PLATFORM_DIR)/$(PLATFORM)
 endif
@@ -350,7 +354,7 @@ ifdef BAREMETAL_DIR
     BAREMETAL_LD := $(URT_PLATFORMS)/bl808_d0/bl808_d0.ld
   else ifeq ($(PLATFORM),bl618)
     BAREMETAL_LD := $(URT_PLATFORMS)/bl618/bl618.ld
-  else ifneq ($(filter bk7231n bk7231t,$(PLATFORM)),)
+  else ifeq ($(PLATFORM),bk7231n)
     BAREMETAL_LD := $(URT_PLATFORMS)/bk7231/$(PLATFORM).ld
   else ifeq ($(PLATFORM),rp2350)
     BAREMETAL_LD := $(URT_PLATFORMS)/rp2350/rp2350.ld
@@ -371,14 +375,10 @@ ifdef BAREMETAL_DIR
   endif
 
   # BK7231: link vendor runtime, drivers and WiFi/BLE blobs
-  ifneq ($(filter bk7231n bk7231t,$(PLATFORM)),)
+  ifeq ($(PLATFORM),bk7231n)
     BK_SDK_ROOT  ?= ../OpenBK7231T_App
     BK_BEKEN_LIB := $(BK_PLATFORM_DIR)/build/$(PLATFORM)/libbeken.a
-    ifeq ($(PLATFORM),bk7231n)
-      BK_BLOB_DIR := $(BK_SDK_ROOT)/sdk/OpenBK7231N/platforms/bk7231n/bk7231n_os/beken378/lib
-    else
-      BK_BLOB_DIR := $(BK_SDK_ROOT)/sdk/OpenBK7231T/platforms/bk7231t/bk7231t_os/beken378/lib
-    endif
+    BK_BLOB_DIR := $(BK_SDK_ROOT)/sdk/OpenBK7231N/platforms/bk7231n/bk7231n_os/beken378/lib
     DFLAGS := $(DFLAGS) -L$(BK_BEKEN_LIB) -L$(BK_BLOB_DIR)/librwnx.a -L$(BK_BLOB_DIR)/libble.a
     ifneq ($(BK_UF_ARCHIVE),)
       DFLAGS += -L$(BK_UF_ARCHIVE) -L--wrap=strcmp -L--wrap=strncpy
@@ -453,7 +453,7 @@ else
 endif
 MODLINT_RUN ?= dmd -run
 BINSTATS_LEDGER = $(if $(filter release,$(CONFIG)),--ledger "$$("$(DC)" --version 2>/dev/null | head -1)" --commit "$$(git rev-parse --short HEAD 2>/dev/null || echo -)" --date "$$(date +%F)")
-BINSTATS_IMAGE := $(if $(filter bl808_d0,$(PLATFORM)),d0fw.bin,$(if $(filter bl618 bk7231n bk7231t rp2350 stm32%,$(PLATFORM)),fw.bin))
+BINSTATS_IMAGE := $(if $(filter bl808_d0,$(PLATFORM)),d0fw.bin,$(if $(filter bl618 bk7231n rp2350 stm32%,$(PLATFORM)),fw.bin))
 ifneq ($(filter mt7621 ipq4018 ipq6010,$(PLATFORM)),)
     BINSTATS_IMAGE := kernel
 endif
@@ -570,7 +570,7 @@ endif
 
 # -- BK7231 SDK build (must come after $(TARGET) so it doesn't become default goal)
 
-ifneq ($(filter bk7231n bk7231t,$(PLATFORM)),)
+ifeq ($(PLATFORM),bk7231n)
 .PHONY: bk7231-sdk bk7231-clean
 
 bk7231-sdk:
@@ -614,10 +614,6 @@ ifeq ($(PLATFORM),bl808_d0)
 endif
 ifeq ($(PLATFORM),bl618)
 	riscv64-unknown-elf-objcopy -O binary $(TARGET) $(TARGETDIR)/fw.bin
-endif
-ifeq ($(PLATFORM),bk7231t)
-	arm-none-eabi-objcopy -O binary -R .bss -R .tbss -R '.tbss.*' -R .ARM.attributes -R '.debug*' $(TARGET) $(TARGETDIR)/fw.bin
-	python3 $(RAM_IMAGE_PACKER) --nm $(BAREMETAL_NM) --format $(RAM_IMAGE) $(TARGET) $(TARGETDIR)/fw.bin
 endif
 ifneq ($(filter rp2350 stm32%,$(PLATFORM)),)
 	arm-none-eabi-objcopy -O binary -R .bss -R .tbss -R '.tbss.*' -R .ARM.attributes -R '.debug*' $(TARGET) $(TARGETDIR)/fw.bin

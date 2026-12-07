@@ -658,12 +658,11 @@ one primitive (most belong in urt) and its copies deleted:
   unsupported; development requires access to an old offline car.
 
 - **[#655, SDK acceptance] Select and pin a supported SDK revision**:
-  Compare clean and incremental full N/T SDK builds with the selected revision.
+  Compare clean and incremental full N SDK builds with the selected revision.
   Full firmware and mode-retry cancellation/rebind still need hardware acceptance.
   Candidate evidence: SDK archives built against OpenBK7231T_App `fd131f3c`
-  (N SDK `244bdfe8`, T SDK `12c68122`), with repeat builds preserving timestamps.
-  The corrected N firmware links and packs successfully; T links but has the
-  packed-size follow-up below. Neither result establishes boot acceptance.
+  (N SDK `244bdfe8`), with repeat builds preserving timestamps.
+  The corrected N firmware links and packs successfully, which does not establish boot acceptance.
 
 - **[uRT Variant, deferred policy] Define erased-class downcasts**:
   Variant's current ancestry checks describe the stored type. Add a policy handoff
@@ -684,23 +683,11 @@ one primitive (most belong in urt) and its copies deleted:
   interrupt-context logging. Keep synthetic L-SIG input disabled pending explicit
   buffer-length/metadata handling.
 
-- **[Beken T, separate-session follow-up] Investigate packed firmware size**:
-  T is provisional: no hardware is available, and T-specific differences remain
-  unimplemented. N is the required Beken target. The maintainer authorizes
-  dropping T from CI if it fails; its current uRT cross job passes. The local
-  T packaging failure is separate from N support. The tested T firmware links, but `pack_ram_image.py` rejects the image as 2,006 bytes too large
-  (about 2 KB, not 2 MB). Both N and T builds used `CONFIG=release`, `TINY=1`,
-  `FEATURES=switch`, `HEADLESS=1`, `-Oz`, no RTTI, exceptions, IP or TLS.
-  BK7231N now packs successfully at 1,079,206 bytes after the minimal-state audit. Evidence uses LDC 1.43,
-  arm-none-eabi GCC 15 and the SDK revisions above. Rebuilding the SDK with
-  `-Oz` instead of `-Os` produces the same overflow; that experiment was not
-  adopted. Preserve the partition boundary and required behavior when reducing
-  size. N is the target for this session and passes; investigate T separately.
-  No comparable earlier size/map has yet established when growth occurred or
-  whether a previously excluded blob was retained. Bisect in a new session if
-  that difference is not immediately apparent. The failed build's `fw.bin` is
-  an unpacked intermediate, not flashable.
-  Logs: `.tmp/urt258-evidence/final-openwatt-t-link.log` and `t-size-link.log`.
+- **BK7231T target removed**: there is no test board, so `PLATFORM=bk7231t` was deleted from the
+  build (urt keeps its port). Reinstating it needs a board to boot and test on, the urt port brought
+  up to N's level (its boot list lost spi, fft and i2s, its wifi radio init is unchecked against its
+  blob, and its packed image overflowed the partition by about 2 KB at `TINY=1`), and a Tuya UF
+  archive built for T, which neither OpenBK SDK fork carries.
 
 - **WPA pairwise rekey**: the shared supplicant handles initial PTK installation
   and GTK rotation, but does not yet renegotiate a PTK on an established link.
@@ -1787,8 +1774,7 @@ Step 5 boxed the clean modules and compiles all of `src/`; these are what it lef
   bring-up, every urt driver has its own init, and OpenWatt's `app_init_drivers()` calls the ones
   its modules select (open-watt/urt#462).
   - The BK7231N boot list (drv_model, sctrl, icu, wdt, flash) needs a board boot before it can be
-    trusted. The BK7231T was not built; it lost spi, fft and i2s from boot on the reading that nothing
-    reaches them, and its wifi radio init has not been checked against its blob.
+    trusted.
   - MT7621's console reaches the wire through the frame engine, so `WITHOUT=ethernet` would leave
     it silent once ethernet is boxed. It needs a UDP log sink or the console moved off GE1.
   - OpenWatt's desktop builds keep ModuleInfo, so `urt.driver.windows.ble`'s COM classes (and

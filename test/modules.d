@@ -34,6 +34,7 @@ int main(string[] args)
     expect("umbrella drops", ["MODULES=ip", "WITHOUT=tcp"], ["inet", "udp"], ["ip", "tcp"]);
     expect("weak require", ["MODULES=gateway", "WITHOUT=inet6"], ["ip_forward", "dhcp_server"], ["ipv6_ra"]);
     expect("weak require taken", ["MODULES=gateway ipv6"], ["ipv6_ra"]);
+    expect("removed chip", ["PLATFORM=bk7231t", "OS=baremetal", "BAREMETAL_LIBC=x", "BAREMETAL_LIBM=x"], [], [], "PLATFORM=bk7231t is not a target");
     expect("with", ["WITH=sfp", "WITHOUT=rdp"], ["sfp"], ["rdp"]);
     expect("without required", ["MODULES=mqtt", "WITHOUT=tcp"], [], [], "WITHOUT=tcp: required by mqtt (MODULES)");
     expect("unknown", ["WITH=ipp"], [], [], "unknown module 'ipp'; did you mean ip?");

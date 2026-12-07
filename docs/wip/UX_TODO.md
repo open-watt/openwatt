@@ -597,8 +597,8 @@ A group-wide aggregate is available only if the whole group is in one island.
   the session is absent. Explain that reconnects preserve latches; explicit reset,
   key change, VIN/scanner removal or process restart clears them. Permission
   changes in the vehicle require an explicit reset. Reset never replays controls.
-- Beken `/system/sysinfo` reports SRAM and, on BK7231N, DTCM pools. Render pool
-  names and counts dynamically; BK7231T has no DTCM pool.
+- Beken `/system/sysinfo` reports SRAM and DTCM pools. Render pool
+  names and counts dynamically.
 - Keep DHCPv6 client/server/lease controls unavailable: only the codec exists.
 - Remove `/protocol/tesla/crypto-test` from diagnostic actions; the command was removed.
 - Migrate `/protocol/ip/ping6` and `/interface/ethernet/ping` callers to

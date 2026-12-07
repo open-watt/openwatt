@@ -715,7 +715,7 @@ The existing `add bridge=... interface=...` form still works; omitting `name` ge
 
 ### `/interface/ap`
 
-An AP interface is one BSS served by a WiFi radio. Built with the `wifi_ap` module; Windows and BK7231T have no AP and leave it out.
+An AP interface is one BSS served by a WiFi radio. Built with the `wifi_ap` module; Windows has no AP and leaves it out.
 
 Standard BK7231N firmware supports an open, single-client AP. Its bring-up
 configuration starts `OpenWatt-BK9231N` at `192.168.4.1` with DHCP. Build with
