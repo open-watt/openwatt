@@ -1256,7 +1256,7 @@ otherwise one to three presses each within `click-gap` of the last are a
 | Property | Values | Default | Description |
 | --- | --- | --- | --- |
 | `kind` | `capture`, `button`, `switch`, `light` | `capture` | What the line is. |
-| `gpio` | line number, or a list of up to three for a `light` | required | The line. Two lines make a red and green light and three a red, green and blue one, listed in that order and sharing one `active` level. Every other kind, and a `ws2812` light, takes one line. A line can belong to one binding only, except that `ws2812` lights share theirs. |
+| `gpio` | line number, or a list of up to three for a `light` | required unless `adc-channel` is set | The line. Two lines make a red and green light and three a red, green and blue one, listed in that order and sharing one `active` level. Every other kind, and a `ws2812` light, takes one line. A line can belong to one binding only, except that `ws2812` lights share theirs. |
 | `chip` | controller index | `0` | The GPIO controller, on hosts with several (`/dev/gpiochipN`). Only `capture` reaches a controller other than `0`. |
 | `component` | component path | required except for `capture` | Where the component goes in `device`. |
 | `active` | `high`, `low` | `high` | The line level that means pressed or on. |
@@ -1264,6 +1264,10 @@ otherwise one to three presses each within `click-gap` of the last are a
 | `debounce` | duration | `30ms` for `button`, `0` otherwise | How long a level must hold. |
 | `hold` | duration | `1s` | Press duration that makes a `hold`. |
 | `click-gap` | duration | `300ms` | Longest gap between the presses of a multi-click. |
+| `adc-channel` | channel number | none | Reads a `button` from an ADC input instead of `gpio`, on platforms with an ADC. |
+| `adc-unit` | unit index | `0` | The ADC that has the channel. |
+| `adc-rate` | samples per second | `100` | How often the input is read. Buttons on one input must agree. |
+| `active-mv` | millivolt ranges | required with `adc-channel` | Voltages that mean pressed, such as `0-30,700-799`. |
 | `drive` | `io`, `ws2812` | `io` | `io` drives the light's own lines. `ws2812` drives one pixel of a chain on `gpio`. |
 | `index` | `0` to `15` | `0` | The light's pixel on a `ws2812` chain; several lights on one `gpio` share the chain. |
 | `pwm-channel` | read-only | | `hardware`, `software` or `none`, for the first line that has a channel. |
@@ -1277,13 +1281,18 @@ A WS2812 pixel or a light with two or three lines also has `colour`, `indicate_c
 
 `capture` also reports `records`, `buckets`, `edge-rate`, `last-edge`,
 `backend`, `clock`, `stream-start` and `anchor-error` as status. A `button`'s `backend` is
-`interrupt` where its edges arrive on an event link, or `sampled` where it reads the line
-every `debounce`.
+`interrupt` where its edges arrive on an event link, `sampled` where it reads the line
+every `debounce`, or `adc`.
+
+Several buttons can share one ADC input through a resistor ladder. Each names the voltages at
+which it counts as pressed, including those where another button is held too. A press or release
+needs two readings in a row to agree; `debounce` does not apply.
 
 ```
 /binding/gpio add name=reset-button device=system component=panel.reset kind=button gpio=18 active=low
 /binding/gpio add name=power-led device=system component=panel.status kind=light gpio=16
 /binding/gpio add name=rgb-led device=system component=panel.rgb kind=light gpio=12,13,14 active=low
+/binding/gpio add name=s1-button device=system component=panel.s1 kind=button adc-channel=3 active-mv="0-30,700-799"
 /element/set element=system.panel.status.indicate value=blink
 ```
 
