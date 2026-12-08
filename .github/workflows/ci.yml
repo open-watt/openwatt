@@ -176,13 +176,14 @@ jobs:
     runs-on: ${{ matrix.runner || 'ubuntu-latest' }}
     outputs:
       rb760igs: ${{ steps.measure.outputs.rb760igs }}
+      hap-ax2: ${{ steps.measure.outputs.hap-ax2 }}
       bl808: ${{ steps.measure.outputs.bl808 }}
       rp2350: ${{ steps.measure.outputs.rp2350 }}
       devebox-h7xx-m: ${{ steps.measure.outputs.devebox-h7xx-m }}
       bk7231n: ${{ steps.measure.outputs.bk7231n }}
     strategy:
       matrix:
-        platform: [bl808, rp2350, stm32h7, bk7231n, mt7621]
+        platform: [bl808, rp2350, stm32h7, bk7231n, mt7621, ipq6010]
         include:
           - platform: bl808
             toolchain: riscv64-unknown-elf
@@ -196,6 +197,13 @@ jobs:
             build_name: mt7621_rb760igs
             size_key: rb760igs
             artifact: rb760igs
+            image: kernel
+          - platform: ipq6010
+            toolchain: aarch64-none-elf
+            make_args: BOARD=hap-ax2
+            build_name: ipq6010_hap-ax2
+            size_key: hap-ax2
+            artifact: hap-ax2_routerboot
             image: kernel
           - platform: rp2350
             toolchain: arm-none-eabi
@@ -232,10 +240,15 @@ jobs:
       # arm links newlib's libc.a through the gcc-arm-none-eabi-lib alternative, so newlib
       # is explicit here; its libstdc++-arm-none-eabi-newlib recommend (463MB) is not linked.
       - name: Install cross toolchain
+        if: matrix.toolchain != 'aarch64-none-elf'
         uses: ./.github/actions/apt-install
         with:
           key: ${{ matrix.apt_key || matrix.toolchain }}
           packages: ${{ matrix.packages || format('gcc-{0} picolibc-{0}', matrix.toolchain) }}${{ matrix.toolchain == 'arm-none-eabi' && ' libnewlib-arm-none-eabi' || '' }}
+
+      - name: Install ARM64 cross-toolchain
+        if: matrix.toolchain == 'aarch64-none-elf'
+        run: bash third_party/urt/tools/install-aarch64-none-elf.sh
 
       - name: Setup MIPS sysroot
         if: matrix.platform == 'mt7621'

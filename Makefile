@@ -88,6 +88,20 @@ URT_NOBUILD_GOALS := explain-modules module-versions windows-props modlint relea
 include $(URT_DIR)/platforms.mk
 include features.mk
 
+ifeq ($(PLATFORM),ipq6010)
+    ifndef ROUTERBOOT_LOAD_ADDRESS
+        $(error PLATFORM=ipq6010 requires a RouterBOOT layout; use BOARD=hap-ax2)
+    endif
+    BAREMETAL_DIR := $(URT_SRCDIR)/urt/driver/ipq6010
+    BAREMETAL_SRCS := start.S runtime-entry.S
+    IPQ6010_LD := platforms/ipq6010/runtime.ld
+    IPQ6010_ELF_CHECK := platforms/ipq6010/check-elf.py
+    IPQ6010_LAYOUT := -Wl,--defsym=runtime_load_address=$(ROUTERBOOT_LOAD_ADDRESS),--defsym=runtime_load_bias=$(ROUTERBOOT_LOAD_BIAS) \
+        -Wl,--defsym=runtime_readonly_block=$(ROUTERBOOT_FLASH_SNAPSHOT_BASE),--defsym=routerboot_hard_config_offset=$(ROUTERBOOT_HARD_CONFIG_OFFSET) \
+        -Wl,--defsym=routerboot_hard_config_size=$(ROUTERBOOT_HARD_CONFIG_SIZE)
+    D_OUTPUT := $(OBJDIR)/openwatt.o
+endif
+
 ifneq ($(BK_TUYA_UF_LIB),)
   ifneq ($(PLATFORM),bk7231n)
     $(error BK_TUYA_UF_LIB requires PLATFORM=bk7231n)
@@ -358,7 +372,7 @@ endif
 RSPFILE := $(OBJDIR)/sources.rsp
 
 ifeq ($(COMPILER),ldc)
-    COMPILE_CMD = "$(DC)" $(DFLAGS) -of$(TARGET) -od$(OBJDIR) -deps=$(DEPFILE) $(BAREMETAL_OBJS) $(VENDOR_OBJS) @$(RSPFILE)
+    COMPILE_CMD = "$(DC)" $(DFLAGS) -of$(or $(D_OUTPUT),$(TARGET)) -od$(OBJDIR) -deps=$(DEPFILE) $(BAREMETAL_OBJS) $(VENDOR_OBJS) @$(RSPFILE)
 else
     COMPILE_CMD = "$(DC)" $(DFLAGS) -of$(TARGET) -od$(OBJDIR) -makedeps @$(RSPFILE) > $(DEPFILE)
 endif
@@ -409,7 +423,7 @@ endif
 MODLINT_RUN ?= dmd -run
 BINSTATS_LEDGER = $(if $(filter release,$(CONFIG)),--ledger "$$("$(DC)" --version 2>/dev/null | head -1)" --commit "$$(git rev-parse --short HEAD 2>/dev/null || echo -)" --date "$$(date +%F)")
 BINSTATS_IMAGE := $(if $(filter bl808_d0,$(PLATFORM)),d0fw.bin,$(if $(filter bl618 bk7231n bk7231t rp2350 stm32%,$(PLATFORM)),fw.bin))
-ifeq ($(PLATFORM),mt7621)
+ifneq ($(filter mt7621 ipq6010,$(PLATFORM)),)
     BINSTATS_IMAGE := kernel
 endif
 
@@ -435,8 +449,23 @@ ifeq ($(ROUTEROS_BUILD),1)
     EXTRA_ARTEFACTS := $(TARGETDIR)/openwatt.tar
 endif
 
+ifeq ($(PLATFORM),ipq6010)
+    EXTRA_ARTEFACTS := $(TARGETDIR)/kernel
+endif
+
 .PHONY: build
 build: $(TARGET) $(EXTRA_ARTEFACTS)
+
+ifeq ($(PLATFORM),ipq6010)
+.PHONY: check
+check: build
+
+$(TARGET): $(IPQ6010_LD) $(BOARD_MAKEFILES)
+
+$(TARGETDIR)/kernel: $(TARGET) $(IPQ6010_ELF_CHECK)
+	$(BAREMETAL_GCC:-gcc=-objcopy) --strip-all $< $@
+	python3 $(IPQ6010_ELF_CHECK) $@ $(ROUTERBOOT_LOAD_ADDRESS)
+endif
 
 .PHONY: module-versions windows-props modlint
 module-versions:
@@ -544,7 +573,11 @@ endif
 ifneq ($(filter rp2350 stm32%,$(PLATFORM)),)
 	arm-none-eabi-objcopy -O binary -R .bss -R .tbss -R '.tbss.*' -R .ARM.attributes -R '.debug*' $(TARGET) $(TARGETDIR)/fw.bin
 endif
-ifeq ($(PLATFORM),mt7621)
+ifeq ($(PLATFORM),ipq6010)
+	$(BAREMETAL_GCC) -nostartfiles -specs=nosys.specs -Wl,--gc-sections,--build-id=none,--no-warn-rwx-segments \
+	    $(IPQ6010_LAYOUT) -Wl,-T,$(IPQ6010_LD) \
+	    -o $@ $(BAREMETAL_OBJS) $(D_OUTPUT) $(VENDOR_OBJS) -lm
+else ifeq ($(PLATFORM),mt7621)
 	@# RouterBOOT loads an ELF, over TFTP or as the `kernel` file in flash.
 	$(BAREMETAL_GCC:-gcc=-strip) -o $(TARGETDIR)/kernel $(TARGET)
 endif
@@ -553,7 +586,7 @@ ifneq ($(filter esp%,$(PLATFORM)),)
 	@echo "=== D object ready: $(TARGET) ==="
 	@echo "To build flashable firmware:  make esp-idf-build PLATFORM=$(PLATFORM)$(if $(BOARD), BOARD=$(BOARD)) CONFIG=$(CONFIG)"
 	@echo "To flash:                     make esp-flash PLATFORM=$(PLATFORM)$(if $(BOARD), BOARD=$(BOARD))"
-else ifeq ($(filter bl808 bk7231n,$(PLATFORM)),)
+else ifeq ($(filter bl808 bk7231n ipq6010,$(PLATFORM)),)
 	-@$(BINSTATS) $(TARGET) $(if $(BINSTATS_IMAGE),--image $(TARGETDIR)/$(BINSTATS_IMAGE)) $(BINSTATS_LEDGER)
 endif
 	@tmp=$$(mktemp "$(BUILD_STAMP).XXXXXX") && printf 'STAMPED_FLAGS := |%s|\nSTAMPED_SOURCES := %s\n' "$$OW_STAMP_FLAGS" "$$OW_STAMP_SOURCES" > "$$tmp" && $(call publish_tmp,$(BUILD_STAMP))
@@ -867,7 +900,7 @@ ifeq ($(ROUTEROS_BUILD),1)
 	@$(MAKE) --no-print-directory routeros-clean
 endif
 
-BUILD_FLAGS := $(DFLAGS) $(RAM_IMAGE) $(RAM_IMAGE_PACKER)
+BUILD_FLAGS := $(DFLAGS) $(RAM_IMAGE) $(RAM_IMAGE_PACKER)$(if $(IPQ6010_LAYOUT), $(IPQ6010_LAYOUT))
 
 # What the last successful build compiled; the bars keep the flags' whitespace exact.
 HASH_SIGN := \#

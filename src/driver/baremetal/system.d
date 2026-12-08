@@ -24,6 +24,11 @@ ulong unique_device_id()
         import urt.driver.rp2350.identity : chip_unique_id;
         return chip_unique_id();
     }
+    else version (HapAx2)
+    {
+        import driver.boards.hap_ax2_identity : board_unique_id;
+        return board_unique_id();
+    }
     else version (RouterBoot)
     {
         import urt.driver.routerboot : board_unique_id;

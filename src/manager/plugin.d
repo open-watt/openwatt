@@ -110,6 +110,12 @@ ModuleRegistration[] collect_modules()
         result ~= collect_module!(driver.boards.smartevse)();
     }
 
+    version (HapAx2)
+    {
+        import driver.boards.hap_ax2;
+        result ~= collect_module!(driver.boards.hap_ax2)();
+    }
+
     version (linux)
     {
         import driver.linux.fdwatch;
