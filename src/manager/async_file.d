@@ -1,15 +1,30 @@
 module manager.async_file;
 
-import urt.file : FileQueueSupported;
+import urt.file : EmbeddedFileWorkerSupported, FileQueueSupported;
 
-version (FreeRTOS)
+enum reactor_files_supported = FileQueueSupported || EmbeddedFileWorkerSupported;
+
+version (Embedded)
 {
-    version (UseLittleFS) version = ReactorEmbeddedStorage;
-    else version (UseSpiffs) version = ReactorEmbeddedStorage;
-}
+    import manager.console.session : Session;
 
-version (ReactorEmbeddedStorage) enum reactor_files_supported = true;
-else enum reactor_files_supported = FileQueueSupported;
+    void mount_filesystem(Session session, const(char)[] backend, const(char)[] path) nothrow @nogc
+    {
+        static if (EmbeddedFileWorkerSupported)
+        {
+            if (backend == "auto")
+            {
+                version (UseLittleFS) backend = "littlefs";
+                else version (UseSpiffs) backend = "spiffs";
+                else version (UseTuyaUF) backend = "uf";
+            }
+            if (!mount_file_backend(path, backend))
+                session.write_line("filesystem mount failed");
+        }
+        else if (backend != "auto" || path != "/")
+            session.write_line("filesystem backend unavailable");
+    }
+}
 
 static if (reactor_files_supported)
 {
@@ -24,7 +39,7 @@ static if (reactor_files_supported)
 
 nothrow @nogc:
 
-    bool mount_startup_files()
+    bool register_startup_files()
     {
         static if (FileQueueSupported)
         {
@@ -38,23 +53,34 @@ nothrow @nogc:
                 import urt.driver.fs.littlefs : register_littlefs_filesystem;
                 if (!register_littlefs_filesystem())
                     return false;
-                enum root = "littlefs";
             }
             version (UseSpiffs)
             {
                 import urt.driver.fs.spiffs : register_spiffs_filesystem;
                 if (!register_spiffs_filesystem())
                     return false;
-                version (UseLittleFS) {}
-                else enum root = "spiffs";
             }
-            return mount_file_backend("", root);
+            version (UseTuyaUF)
+            {
+                import urt.driver.fs.tuya_uf : register_tuya_uf_filesystem;
+                if (!register_tuya_uf_filesystem())
+                    return false;
+            }
+            return true;
         }
     }
+
+    bool have_startup_files()
+        => file_mounts.has_root();
 
     void init_file_completions()
     {
         _doorbell = register_doorbell(&dispatch_completed, EventPriority.control);
+        version (BareMetal)
+        {
+            import urt.driver.fs.preempt_worker : embedded_file_worker_wake;
+            embedded_file_worker_wake(&wake_file_worker);
+        }
     }
 
     // Keep this operation and the request's borrowed storage alive until reactor delivery.
@@ -145,8 +171,22 @@ private:
         return false;
     }
 
+    version (BareMetal)
+    {
+        void wake_file_worker()
+        {
+            ring(_doorbell);
+        }
+    }
+
     void dispatch_completed(MonoTime)
     {
+        version (BareMetal)
+        {
+            import urt.driver.fs.preempt_worker : service_embedded_file_worker;
+            if (service_embedded_file_worker())
+                ring(_doorbell);
+        }
         auto pending = _pending;
         _pending = null;
         while (pending)

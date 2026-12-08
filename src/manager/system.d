@@ -364,7 +364,17 @@ version (HasFilesystem)
                 session.write_line("open handles: ", Fs.open_handles());
         }
         else
-            session.write_line(Fs.available() ? "Tuya UF: mounted" : "Tuya UF: not mounted");
+        {
+            import manager.async_file : reactor_files_supported;
+
+            static if (reactor_files_supported)
+            {
+                import manager.async_file : have_startup_files;
+                session.write_line(have_startup_files() ? "Tuya UF: root configured" : "Tuya UF: no root configured");
+            }
+            else
+                session.write_line(Fs.available() ? "Tuya UF: mounted" : "Tuya UF: not mounted");
+        }
     }
 
     void fs_write(Session session, const(char)[] name, const(char)[] text)

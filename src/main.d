@@ -3,7 +3,7 @@ module main;
 import urt.array;
 import urt.build : build_id;
 import urt.driver.debugger : DebugFreeze, debug_freeze;
-import urt.fibre : Fibre;
+import urt.fibre : AwakenEvent, Fibre, ResumeHandler;
 import urt.file : DirEntry, DirectoryHandle, FileAttributes, FileHandle, FileOpenMode, FileRequest, file_exists, load_file;
 import urt.lifetime : move;
 import urt.log;
@@ -30,7 +30,10 @@ import driver.watchdog;
 
 import driver.system : reboot_pending;
 
-version (Embedded) version = ImportSystemConf;
+version (Embedded)
+    private immutable platform_system_config = import("system.conf");
+else
+    private enum platform_system_config = "";
 
 version (Windows)    version = SoftwareWatchdogFeed;
 else version (linux) version = SoftwareWatchdogFeed;
@@ -163,9 +166,9 @@ int main(string[] args)
     log_info("system", "OpenWatt build ", build_id);
     static if (reactor_files_supported)
     {
-        if (!mount_startup_files())
+        if (!register_startup_files())
         {
-            log_error("system", "could not mount the startup filesystem");
+            log_error("system", "could not register the startup filesystem");
             return -1;
         }
     }
@@ -192,24 +195,21 @@ int main(string[] args)
 
     Session startup_session = g_app.console.createSession!Session();
 
+    static if (platform_system_config.length)
+    {
+        Array!char system_script;
+        system_script ~= platform_system_config;
+        if (!g_app.console.execute_script(startup_session, system_script.move))
+            return -1;
+    }
+
     BootConfiguration boot = { config_path, config_path_explicit, interactive_mode, stderr_redirected };
     static if (reactor_files_supported)
-        Fibre* boot_fibre;
-    static if (reactor_files_supported)
     {
-        boot_fibre = alloc!Fibre(&BootConfiguration.run, null, &boot, 8192);
-        if (!boot_fibre)
-        {
-            log_error("system", "could not allocate the startup fibre");
-            return -1;
-        }
-        // The storage callback rings the reactor, which resumes this fibre.
-        boot_fibre.resume();
-    }
-    else
-        BootConfiguration.run(&boot);
-    static if (reactor_files_supported)
+        Fibre* boot_fibre;
         scope(exit) if (boot_fibre) free(boot_fibre);
+    }
+    bool boot_started;
 
     Indication booting = indicate(Gesture.booting);
     bool startup_pending;
@@ -226,8 +226,41 @@ int main(string[] args)
 
     for (;;)
     {
-        if (boot.done && reboot_pending())
+        if ((!boot_started || boot.done) && reboot_pending())
             break;
+
+        if (!boot_started && startup_session.is_idle())
+        {
+            boot_started = true;
+            static if (reactor_files_supported)
+            {
+                if (!have_startup_files())
+                {
+                    log_error("system", "no root filesystem mounted by system.conf");
+                    exit_code = -1;
+                    break;
+                }
+                boot_fibre = alloc!Fibre(&BootConfiguration.run, &BootConfiguration.on_yield, &boot, 8192);
+                if (!boot_fibre)
+                {
+                    log_error("system", "could not allocate the startup fibre");
+                    exit_code = -1;
+                    break;
+                }
+                boot_fibre.resume();
+            }
+            else
+                BootConfiguration.run(&boot);
+        }
+
+        static if (reactor_files_supported)
+        {
+            if (boot.waiting && boot.waiting.ready())
+            {
+                boot.waiting = null;
+                boot_fibre.resume();
+            }
+        }
 
         if (boot.done && !boot_applied)
         {
@@ -299,6 +332,13 @@ nothrow @nogc:
     Array!char combined_config;
     int status;
     bool done;
+    AwakenEvent waiting;
+
+    static ResumeHandler on_yield(ref Fibre fibre, AwakenEvent event)
+    {
+        (cast(BootConfiguration*)fibre.user_data).waiting = event;
+        return null;
+    }
 
     static void run(void* context)
     {
@@ -317,11 +357,6 @@ nothrow @nogc:
         //   4. user.conf        - personal overrides
         //   5. process session  - generated CLI commands
 
-        version (ImportSystemConf)
-            static immutable system_conf = import("system.conf");
-        else
-            enum system_conf = "";
-
         version (BK7231N) enum bringup_available = has!"wifi_ap" && has!"inet" && has!"dhcp_server";
         else enum bringup_available = true;
         static if (bringup_available && __traits(compiles, import("default.conf")))
@@ -330,7 +365,7 @@ nothrow @nogc:
             enum default_conf = "";
 
         // combine all layers
-        bool loaded_configuration;
+        bool loaded_configuration = platform_system_config.length != 0;
 
         version (Embedded) {}
         else
@@ -386,13 +421,7 @@ nothrow @nogc:
         if (conf is null && config_path_explicit)
             log_error("system", "config '", config_path, "' could not be loaded");
 
-        static if (system_conf.length > 0)
-        {
-            combined_config ~= system_conf;
-            combined_config ~= '\n';
-            loaded_configuration = true;
-        }
-        else
+        static if (!platform_system_config.length)
         {
             char[] sys_conf = config_files.load("conf/system.conf");
             if (sys_conf !is null)

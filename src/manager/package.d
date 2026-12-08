@@ -452,6 +452,12 @@ nothrow @nogc:
         console.register_command!(config_export, "export")("/system/config", this);
         console.register_command!(config_save, "save")("/system/config", this);
 
+        version (Embedded)
+        {
+            import manager.async_file : mount_filesystem;
+            console.register_command!(mount_filesystem, "mount")("/system/fs", this);
+        }
+
         version (HasFilesystem)
         {
             version (HasFormatFilesystem)
