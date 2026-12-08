@@ -33,6 +33,9 @@ left in place they are dead weight whose reason is invisible in the code.
 - Validate boot-guard OTA handoff on ESP32 hardware with NVS write/commit failures
   and power loss before/after image acceptance and rollback slot selection. Also
   exercise record loss/corruption and the power-on gesture on embedded targets.
+- Route config saves and filesystem-backed boot records through the reactor before using a
+  network mount that requires reactor progress for boot storage. Move desktop file execution to
+  native IOCP and Linux `io_uring` completions where supported.
   Host fault-injection tests and cross-compilation do not substitute for these checks.
 
 - Give `ObjectRef` an `opCast(bool)` that tests for a stored identity, preserving

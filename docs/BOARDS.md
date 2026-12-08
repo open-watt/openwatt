@@ -33,7 +33,8 @@ A board lives at `platforms/<family>/boards/<name>/` and contains:
   a clock measured at boot; boot reports a board value the part disagrees with.
   An embedded board with an SFP cage sets `SFP ?= 1`; the cage and
   `/interface/sfp` are not built for embedded targets otherwise.
-- `system.conf`, required. It replaces the platform's baked-in startup script.
+- `system.conf`, required. It replaces the platform's baked-in startup script, so on a
+  platform with a filesystem it mounts the root (`/system/fs mount backend=auto path=/`).
 - `sdkconfig.defaults`, required for Espressif boards. ESP-IDF applies it after
   the platform defaults, so board values override the reference development
   board.

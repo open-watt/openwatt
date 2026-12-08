@@ -359,7 +359,7 @@ static assert(BootRecord.sizeof == 80 && BootRecord.state.offsetof == 4 && BootR
 
 enum boot_state_path = "conf/boot.state";
 
-static if (use_checksum_commit)
+static if (!has_nvs && has!"fs")
 {
     bool valid_boot_state_revision(const(char)[] data)
     {
@@ -387,27 +387,34 @@ bool read_state()
             return false;
         size = r.size;
     }
-    else static if (use_checksum_commit)
+    else static if (has!"fs")
     {
-        import urt.mem : free, memcpy;
-        import manager.config_revision : load_config_revision;
+        if (use_checksum_commit(boot_state_path, true))
+        {
+            import urt.mem : free, memcpy;
+            import manager.config_revision : load_config_revision;
 
-        char[] data = load_config_revision(boot_state_path, &valid_boot_state_revision);
-        if (data is null)
-            return false;
-        scope(exit) free(data);
-        memcpy(&record, data.ptr, BootRecord.sizeof);
-        size = BootRecord.sizeof;
+            auto data = load_config_revision(boot_state_path, &valid_boot_state_revision);
+            if (data !is null)
+            {
+                memcpy(&record, data.ptr, BootRecord.sizeof);
+                size = BootRecord.sizeof;
+                free(data);
+            }
+        }
+        if (size == 0)
+        {
+            // Older deployments may have stored a fixed boot record on this mount.
+            File file;
+            if (!file.open(boot_state_path, FileOpenMode.ReadExisting))
+                return false;
+            scope(exit) file.close();
+            if (file.get_size() != BootRecord.sizeof || !file.read((&record)[0 .. 1], size))
+                return false;
+        }
     }
     else
-    {
-        File file;
-        if (!file.open(boot_state_path, FileOpenMode.ReadExisting))
-            return false;
-        scope(exit) file.close();
-        if (file.get_size() != BootRecord.sizeof || !file.read((&record)[0 .. 1], size))
-            return false;
-    }
+        return false;
     if (!record.valid(size))
         return false;
     _state = _stored = record.state;
@@ -438,18 +445,22 @@ bool persist_state(const(ubyte)[] data)
         if (!nvs_write(nvs, "boot", data) || !nvs_commit(nvs))
             return false;
     }
-    else static if (use_checksum_commit)
+    else static if (has!"fs")
     {
-        import manager.config_revision : save_config_revision;
-        int revision;
-        return !!save_config_revision(boot_state_path, cast(const(char)[])data, revision);
+        if (use_checksum_commit(boot_state_path, true))
+        {
+            import manager.config_revision : save_config_revision;
+            int revision;
+            return !!save_config_revision(boot_state_path, cast(const(char)[])data, revision);
+        }
+        return replace_state_file("conf", data);
     }
-    else if (!replace_state_file("conf", data))
+    else
         return false;
     return true;
 }
 
-static if (!has_nvs && !use_checksum_commit)
+static if (!has_nvs && has!"fs")
 {
     bool replace_state_file(const(char)[] directory, const(ubyte)[] data)
     {
@@ -463,24 +474,12 @@ static if (!has_nvs && !use_checksum_commit)
         if (!file.write(data, written) || written != data.length || !file.flush())
             return false;
         file.close();
-        version (Windows)
-        {
-            import urt.internal.sys.windows.winbase : MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH;
-            import urt.string : twstringz;
-            return MoveFileExW(temporary.twstringz, path.twstringz,
-                              MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
-        }
+        if (!rename_file(temporary, path))
+            return false;
+        version (Posix)
+            return !!sync_directory(directory);
         else
-        {
-            if (!rename_file(temporary, path))
-                return false;
-            version (Posix)
-            {
-                if (!file.open(directory, FileOpenMode.ReadExisting) || !file.flush())
-                    return false;
-            }
             return true;
-        }
     }
 }
 
@@ -548,7 +547,7 @@ unittest
     assert(write_state!persist() && _stored.trusted_revision == 7 && writes == 4);
 
     version (FreeStanding) {}
-    else static if (!has_nvs && !use_checksum_commit)
+    else static if (!has_nvs && has!"fs")
     {
         import urt.mem : free;
         char[256] buffer;
