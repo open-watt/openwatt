@@ -320,25 +320,24 @@ version (HasFilesystem)
     import urt.file : close, delete_file, File, FileOpenMode, get_size, open, save_file;
     import urt.mem.temp : tconcat;
     import urt.result : Result;
+    import manager.async_file : reactor_files_supported;
     import manager.console.command : CommandState, CommandCompletionState;
     import router.stream.file : FileProducer;
 
     // Whichever backend is built; littlefs wins when both are.
     version (UseLittleFS)
     {
-        import urt.fs.littlefs;
+        import urt.driver.fs.littlefs;
         private alias Fs = LittleFsBackend;
-        private alias FsFormatState = LittleFsFormatState;
     }
     else version (UseSpiffs)
     {
-        import urt.fs.spiffs;
+        import urt.driver.fs.spiffs;
         private alias Fs = SpiffsBackend;
-        private alias FsFormatState = SpiffsFormatState;
     }
     else
     {
-        import urt.fs.tuya_uf : TuyaUfBackend;
+        import urt.driver.fs.tuya_uf : TuyaUfBackend;
         private alias Fs = TuyaUfBackend;
     }
 
@@ -346,6 +345,14 @@ version (HasFilesystem)
     {
         version (HasFormatFilesystem)
         {
+            static if (reactor_files_supported)
+            {
+                if (filesystem_formatting)
+                {
+                    session.write_line("format: in progress");
+                    return;
+                }
+            }
             ulong total, used;
             if (!Fs.info(total, used))
             {
@@ -357,7 +364,17 @@ version (HasFilesystem)
                 session.write_line("open handles: ", Fs.open_handles());
         }
         else
-            session.write_line(Fs.available() ? "Tuya UF: mounted" : "Tuya UF: not mounted");
+        {
+            import manager.async_file : reactor_files_supported;
+
+            static if (reactor_files_supported)
+            {
+                import manager.async_file : have_startup_files;
+                session.write_line(have_startup_files() ? "Tuya UF: root configured" : "Tuya UF: no root configured");
+            }
+            else
+                session.write_line(Fs.available() ? "Tuya UF: mounted" : "Tuya UF: not mounted");
+        }
     }
 
     void fs_write(Session session, const(char)[] name, const(char)[] text)
@@ -422,51 +439,85 @@ version (HasFilesystem)
 
     version (HasFormatFilesystem):
 
-    // The format runs on its own task, because on a multi-megabyte partition it
-    // blocks for long enough to starve the watchdog.
-    class FormatCommandState : CommandState
+    static if (reactor_files_supported)
     {
-    nothrow @nogc:
+        import urt.file : FileAdmission, FileOperation, FileRequest;
+        import urt.internal.stdc.errno : EBUSY;
+        import manager.async_file : ReactorFileOperation;
 
-        ~this() {}
+        __gshared bool filesystem_formatting;
 
-        this(Session session)
+        final class FormatCommandState : CommandState
         {
-            super(session, null);
-        }
+        nothrow @nogc:
 
-        override CommandCompletionState update()
-        {
-            final switch (format_state())
+            this(Session session)
             {
-                case FsFormatState.running:
+                super(session, null);
+            }
+
+            ~this() {}
+
+            FileAdmission submit()
+                => _operation.submit(FileRequest.format(), &completed, cast(void*)this);
+
+            override CommandCompletionState update()
+            {
+                if (!_done)
                     return CommandCompletionState.in_progress;
-                case FsFormatState.complete:
+                if (_result)
+                {
                     session.write_line("format: complete");
                     return CommandCompletionState.finished;
-                case FsFormatState.failed:
-                    session.write_line("format: failed");
-                    return CommandCompletionState.error;
-                case FsFormatState.idle:
-                    return CommandCompletionState.finished;
+                }
+                if (_result.system_code == EBUSY)
+                    session.write_line("format: close open files and directories first");
+                else
+                    session.write_line("format: failed (", _result.system_code, ")");
+                return CommandCompletionState.error;
+            }
+
+            // A partition rewrite has no safe interruption point.
+            override void request_cancel()
+            {
+            }
+
+        private:
+            ReactorFileOperation _operation;
+            Result _result;
+            bool _done;
+
+            static void completed(void* context, ref FileOperation operation)
+            {
+                auto command = cast(FormatCommandState)context;
+                command._result = operation.result();
+                command._done = true;
+                filesystem_formatting = false;
             }
         }
 
-        // A partition rewrite has no safe interruption point.
-        override void request_cancel()
+        CommandState fs_format(Session session)
         {
-        }
-    }
-
-    CommandState fs_format(Session session)
-    {
-        if (format_state() != FsFormatState.running && !format_begin())
-        {
+            if (filesystem_formatting)
+            {
+                session.write_line("format: already in progress");
+                return null;
+            }
+            auto command = alloc!FormatCommandState(session);
+            if (command)
+            {
+                session.close_history();
+                if (command.submit() == FileAdmission.accepted)
+                {
+                    filesystem_formatting = true;
+                    session.write_line("format: erasing filesystem...");
+                    return command;
+                }
+                free(command);
+            }
             session.write_line("format: could not start");
             return null;
         }
-        session.write_line("format: erasing filesystem...");
-        return alloc!FormatCommandState(session);
     }
 }
 

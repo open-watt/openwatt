@@ -3,14 +3,18 @@ module main;
 import urt.array;
 import urt.build : build_id;
 import urt.driver.debugger : DebugFreeze, debug_freeze;
-import urt.file : load_file, file_exists;
+import urt.fibre : AwakenEvent, Fibre, ResumeHandler;
+import urt.file : DirEntry, DirectoryHandle, FileAttributes, FileHandle, FileOpenMode, FileRequest, file_exists, load_file;
+import urt.lifetime : move;
 import urt.log;
 import urt.mem;
+import urt.result : Result;
 import urt.string.format : tconcat;
 import urt.system;
 import urt.time;
 
 import manager;
+import manager.async_file;
 import manager.bootguard;
 import manager.collection;
 import manager.console.session : Session, default_console_session_name;
@@ -26,7 +30,10 @@ import driver.watchdog;
 
 import driver.system : reboot_pending;
 
-version (Embedded) version = ImportSystemConf;
+version (Embedded)
+    private immutable platform_system_config = import("system.conf");
+else
+    private enum platform_system_config = "";
 
 version (Windows)    version = SoftwareWatchdogFeed;
 else version (linux) version = SoftwareWatchdogFeed;
@@ -157,7 +164,17 @@ int main(string[] args)
         set_bootstrap_log_sink(register_log_sink(&stderr_log_sink, null));
 
     log_info("system", "OpenWatt build ", build_id);
+    static if (reactor_files_supported)
+    {
+        if (!register_startup_files())
+        {
+            log_error("system", "could not register the startup filesystem");
+            return -1;
+        }
+    }
     create_application();
+    static if (reactor_files_supported)
+        init_file_completions();
     if (profile_path && !g_app.override_profile_path(profile_path))
     {
         log_error("system", "Invalid profile path override: ", profile_path);
@@ -178,164 +195,25 @@ int main(string[] args)
 
     Session startup_session = g_app.console.createSession!Session();
 
-    // Config layering:
-    //   1. process defaults - generated CLI commands
-    //   2. system.conf      - the platform itself; always applies
-    //   3. default.conf     - filesystem or built-in fallback when there is no startup.conf
-    //      or startup.conf  - regular configuration (--config overrides path)
-    //   4. user.conf        - personal overrides
-    //   5. process session  - generated CLI commands
-
-    version (ImportSystemConf)
-        static immutable system_conf = import("system.conf");
-    else
-        enum system_conf = "";
-
-    version (BK7231N) enum bringup_available = has!"wifi_ap" && has!"inet" && has!"dhcp_server";
-    else enum bringup_available = true;
-    static if (bringup_available && __traits(compiles, import("default.conf")))
-        static immutable default_conf = import("default.conf");
-    else
-        enum default_conf = "";
-
-    // combine all layers
-    Array!char combined_config;
-    bool loaded_configuration;
-
-    version (Embedded) {}
-    else
+    static if (platform_system_config.length)
     {
-        append_process_defaults(combined_config, !interactive_mode || stderr_redirected);
-        if (interactive_mode)
-            append_interactive_session_defaults(combined_config);
-    }
-
-    // An explicit --config bypasses the boot guard.
-    BootDecision decision;
-    int newest_revision = config_path_explicit ? 0 : newest_config_revision(saved_config_file);
-    bool has_startup = file_exists(config_path) || file_exists("startup.conf");
-    if (!config_path_explicit)
-        decision = boot_guard_begin(newest_revision, has_startup);
-    char[] conf = null;
-    bool using_saved_config = false;
-    int revision = 0;
-    Rung rung = Rung.startup;
-    if (!config_path_explicit && decision.rung == Rung.saved)
-    {
-        conf = load_config_revision(saved_config_file, &valid_saved_config, decision.retire_revision, &revision);
-        using_saved_config = conf !is null;
-        if (using_saved_config)
-            rung = Rung.saved;
-    }
-    if (conf is null && (config_path_explicit || decision.rung <= Rung.startup))
-    {
-        conf = cast(char[])load_file(config_path);
-        if (conf is null && !config_path_explicit)
-            conf = cast(char[])load_file("startup.conf");
-    }
-    if (conf is null)
-        rung = Rung.defaults;
-    if (!config_path_explicit)
-        boot_guard_loaded(rung, revision);
-
-    version (CoreDump)
-    {
-        import driver.esp32.crash : export_pending_crash_dump;
-        export_pending_crash_dump();
-    }
-
-    if (conf is null && config_path_explicit)
-        log_error("system", "config '", config_path, "' could not be loaded");
-
-    static if (system_conf.length > 0)
-    {
-        combined_config ~= system_conf;
-        combined_config ~= '\n';
-        loaded_configuration = true;
-    }
-    else
-    {
-        char[] sys_conf = cast(char[])load_file("conf/system.conf");
-        if (sys_conf !is null)
-        {
-            combined_config ~= sys_conf;
-            combined_config ~= '\n';
-            free(sys_conf);
-            loaded_configuration = true;
-        }
-    }
-
-    if (conf !is null)
-    {
-        if (using_saved_config)
-            log_info("system", "using saved configuration '", saved_config_file, "'; startup script skipped");
-        else if (newest_revision > 0 && decision.rung != Rung.saved)
-            log_warning("system", "using startup.conf; the saved configuration is skipped by the boot guard");
-        else static if (default_conf.length > 0)
-            log_info("system", "using startup.conf from the filesystem; bring-up defaults skipped");
-        combined_config ~= conf;
-        combined_config ~= '\n';
-        free(conf);
-        loaded_configuration = true;
-    }
-    else if (!config_path_explicit)
-    {
-        if (decision.one_shot || (decision.rung == Rung.defaults && (newest_revision || has_startup)))
-            log_warning("system", "boot guard: running bring-up defaults");
-        char[] fallback_conf = cast(char[])load_file("conf/default.conf");
-        if (fallback_conf is null)
-            fallback_conf = cast(char[])load_file("default.conf");
-        if (fallback_conf !is null)
-        {
-            log_info("system", "using default.conf from the filesystem");
-            combined_config ~= fallback_conf;
-            combined_config ~= '\n';
-            free(fallback_conf);
-            loaded_configuration = true;
-        }
-        else static if (default_conf.length > 0)
-        {
-            log_info("system", "using built-in default.conf");
-            combined_config ~= default_conf;
-            combined_config ~= '\n';
-            loaded_configuration = true;
-        }
-    }
-
-    char[] user_conf = decision.one_shot ? null : cast(char[])load_file("conf/user.conf");
-    if (user_conf is null && !decision.one_shot)
-        user_conf = cast(char[])load_file("user.conf");
-    if (user_conf !is null)
-    {
-        combined_config ~= user_conf;
-        combined_config ~= '\n';
-        free(user_conf);
-        loaded_configuration = true;
-    }
-
-    version (Embedded) {}
-    else if (interactive_mode)
-        activate_interactive_session(combined_config);
-
-    if (!loaded_configuration)
-    {
-        log_error("system", "No configuration loaded (tried system.conf, ", config_path,
-                  ", startup.conf, conf/default.conf, default.conf, user.conf)");
-        if (!interactive_mode)
+        Array!char system_script;
+        system_script ~= platform_system_config;
+        if (!g_app.console.execute_script(startup_session, system_script.move))
             return -1;
     }
+
+    BootConfiguration boot = { config_path, config_path_explicit, interactive_mode, stderr_redirected };
+    static if (reactor_files_supported)
+    {
+        Fibre* boot_fibre;
+        scope(exit) if (boot_fibre) free(boot_fibre);
+    }
+    bool boot_started;
 
     Indication booting = indicate(Gesture.booting);
-    bool startup_pending = false;
-    if (combined_config.length > 0)
-    {
-        import urt.lifetime : move;
-        if (!g_app.console.execute_script(startup_session, combined_config.move))
-        {
-            return -1;
-        }
-        startup_pending = !startup_session.is_idle();
-    }
+    bool startup_pending;
+    bool boot_applied;
 
     // stop the computer from sleeping while this application is running...
     set_system_idle_params(IdleParams.system_required);
@@ -344,27 +222,65 @@ int main(string[] args)
         log_info("system", "Entering main loop");
 
     ObjectRef!Session interactive_session;
-    bool keep_running = true;
     int exit_code;
 
-    if (!startup_pending)
+    for (;;)
     {
-        finish_startup(startup_session, booting, interactive_mode, interactive_session);
-        if (interactive_mode && !interactive_session)
-        {
-            log_error("system", "Interactive console session failed to start");
-            keep_running = false;
-            exit_code = -1;
-        }
-    }
-
-    while (keep_running)
-    {
-        // handle any expired timers (heartbeat-driven update() lives in here).
-        MonoTime next_deadline = g_app.process_due();
-
-        if (reboot_pending())
+        if ((!boot_started || boot.done) && reboot_pending())
             break;
+
+        if (!boot_started && startup_session.is_idle())
+        {
+            boot_started = true;
+            static if (reactor_files_supported)
+            {
+                if (!have_startup_files())
+                {
+                    log_error("system", "no root filesystem mounted by system.conf");
+                    exit_code = -1;
+                    break;
+                }
+                boot_fibre = alloc!Fibre(&BootConfiguration.run, &BootConfiguration.on_yield, &boot, 8192);
+                if (!boot_fibre)
+                {
+                    log_error("system", "could not allocate the startup fibre");
+                    exit_code = -1;
+                    break;
+                }
+                boot_fibre.resume();
+            }
+            else
+                BootConfiguration.run(&boot);
+        }
+
+        static if (reactor_files_supported)
+        {
+            if (boot.waiting && boot.waiting.ready())
+            {
+                boot.waiting = null;
+                boot_fibre.resume();
+            }
+        }
+
+        if (boot.done && !boot_applied)
+        {
+            static if (reactor_files_supported)
+            {
+                free(boot_fibre);
+                boot_fibre = null;
+            }
+            if (boot.status < 0 ||
+                (boot.combined_config.length && !g_app.console.execute_script(startup_session, boot.combined_config.move)))
+            {
+                exit_code = -1;
+                break;
+            }
+            boot_applied = true;
+            startup_pending = true;
+        }
+
+        // Handle expired timers, including the normal application heartbeat.
+        MonoTime next_deadline = g_app.process_due();
 
         if (startup_pending && startup_session.is_idle())
         {
@@ -377,7 +293,7 @@ int main(string[] args)
                 break;
             }
         }
-        else if (!startup_pending && interactive_mode &&
+        else if (boot_applied && !startup_pending && interactive_mode &&
                  (!interactive_session || !interactive_session.attached()))
             break;
 
@@ -405,6 +321,280 @@ int main(string[] args)
 
 
 private:
+
+struct BootConfiguration
+{
+nothrow @nogc:
+    const(char)[] config_path;
+    bool config_path_explicit;
+    bool interactive_mode;
+    bool stderr_redirected;
+    Array!char combined_config;
+    int status;
+    bool done;
+    AwakenEvent waiting;
+
+    static ResumeHandler on_yield(ref Fibre fibre, AwakenEvent event)
+    {
+        (cast(BootConfiguration*)fibre.user_data).waiting = event;
+        return null;
+    }
+
+    static void run(void* context)
+    {
+        auto boot = cast(BootConfiguration*)context;
+        boot.status = boot.load();
+        boot.done = true;
+    }
+
+    int load()
+    {
+        // Config layering:
+        //   1. process defaults - generated CLI commands
+        //   2. system.conf      - the platform itself; always applies
+        //   3. default.conf     - filesystem or built-in fallback when there is no startup.conf
+        //      or startup.conf  - regular configuration (--config overrides path)
+        //   4. user.conf        - personal overrides
+        //   5. process session  - generated CLI commands
+
+        version (BK7231N) enum bringup_available = has!"wifi_ap" && has!"inet" && has!"dhcp_server";
+        else enum bringup_available = true;
+        static if (bringup_available && __traits(compiles, import("default.conf")))
+            static immutable default_conf = import("default.conf");
+        else
+            enum default_conf = "";
+
+        // combine all layers
+        bool loaded_configuration = platform_system_config.length != 0;
+
+        version (Embedded) {}
+        else
+        {
+            append_process_defaults(combined_config, !interactive_mode || stderr_redirected);
+            if (interactive_mode)
+                append_interactive_session_defaults(combined_config);
+        }
+
+        BootstrapConfigFiles config_files;
+
+        // An explicit --config bypasses the boot guard.
+        BootDecision decision;
+        static if (reactor_files_supported)
+            int newest_revision = config_path_explicit ? 0 : newest_config_revision(saved_config_file, config_files);
+        else
+            int newest_revision = config_path_explicit ? 0 : newest_config_revision(saved_config_file);
+        bool has_startup = config_files.exists(config_path, config_path_explicit) || config_files.exists("startup.conf");
+        if (!config_path_explicit)
+            decision = boot_guard_begin(newest_revision, has_startup);
+        char[] conf = null;
+        bool using_saved_config = false;
+        int revision = 0;
+        Rung rung = Rung.startup;
+        if (!config_path_explicit && decision.rung == Rung.saved)
+        {
+            static if (reactor_files_supported)
+                conf = load_config_revision(saved_config_file, &valid_saved_config, decision.retire_revision,
+                                            &revision, config_files);
+            else
+                conf = load_config_revision(saved_config_file, &valid_saved_config, decision.retire_revision, &revision);
+            using_saved_config = conf !is null;
+            if (using_saved_config)
+                rung = Rung.saved;
+        }
+        if (conf is null && (config_path_explicit || decision.rung <= Rung.startup))
+        {
+            conf = config_files.load(config_path, config_path_explicit);
+            if (conf is null && !config_path_explicit)
+                conf = config_files.load("startup.conf");
+        }
+        if (conf is null)
+            rung = Rung.defaults;
+        if (!config_path_explicit)
+            boot_guard_loaded(rung, revision);
+
+        version (CoreDump)
+        {
+            import driver.esp32.crash : export_pending_crash_dump;
+            export_pending_crash_dump();
+        }
+
+        if (conf is null && config_path_explicit)
+            log_error("system", "config '", config_path, "' could not be loaded");
+
+        static if (!platform_system_config.length)
+        {
+            char[] sys_conf = config_files.load("conf/system.conf");
+            if (sys_conf !is null)
+            {
+                combined_config ~= sys_conf;
+                combined_config ~= '\n';
+                free(sys_conf);
+                loaded_configuration = true;
+            }
+        }
+
+        if (conf !is null)
+        {
+            if (using_saved_config)
+                log_info("system", "using saved configuration '", saved_config_file, "'; startup script skipped");
+            else if (newest_revision > 0 && decision.rung != Rung.saved)
+                log_warning("system", "using startup.conf; the saved configuration is skipped by the boot guard");
+            else static if (default_conf.length > 0)
+                log_info("system", "using startup.conf from the filesystem; bring-up defaults skipped");
+            combined_config ~= conf;
+            combined_config ~= '\n';
+            free(conf);
+            loaded_configuration = true;
+        }
+        else if (!config_path_explicit)
+        {
+            if (decision.one_shot || (decision.rung == Rung.defaults && (newest_revision || has_startup)))
+                log_warning("system", "boot guard: running bring-up defaults");
+            char[] fallback_conf = config_files.load("conf/default.conf");
+            if (fallback_conf is null)
+                fallback_conf = config_files.load("default.conf");
+            if (fallback_conf !is null)
+            {
+                log_info("system", "using default.conf from the filesystem");
+                combined_config ~= fallback_conf;
+                combined_config ~= '\n';
+                free(fallback_conf);
+                loaded_configuration = true;
+            }
+            else static if (default_conf.length > 0)
+            {
+                log_info("system", "using built-in default.conf");
+                combined_config ~= default_conf;
+                combined_config ~= '\n';
+                loaded_configuration = true;
+            }
+        }
+
+        char[] user_conf = decision.one_shot ? null : config_files.load("conf/user.conf");
+        if (user_conf is null && !decision.one_shot)
+            user_conf = config_files.load("user.conf");
+        if (user_conf !is null)
+        {
+            combined_config ~= user_conf;
+            combined_config ~= '\n';
+            free(user_conf);
+            loaded_configuration = true;
+        }
+
+        version (Embedded) {}
+        else if (interactive_mode)
+            activate_interactive_session(combined_config);
+
+        if (!loaded_configuration)
+        {
+            log_error("system", "No configuration loaded (tried system.conf, ", config_path,
+                      ", startup.conf, conf/default.conf, default.conf, user.conf)");
+            if (!interactive_mode)
+                return -1;
+        }
+        return 0;
+    }
+}
+
+struct BootstrapConfigFiles
+{
+nothrow @nogc:
+    bool exists(const(char)[] path, bool host_path = false)
+    {
+        static if (reactor_files_supported)
+        {
+            FileAttributes attributes;
+            size_t bytes;
+            return submit_and_wait(FileRequest.stat(path, attributes), bytes, host_path);
+        }
+        else
+            return file_exists(path);
+    }
+
+    char[] load(const(char)[] path, bool host_path = false)
+    {
+        static if (reactor_files_supported)
+        {
+            FileHandle handle;
+            size_t bytes;
+            if (!submit_and_wait(FileRequest.open(handle, path, FileOpenMode.ReadExisting), bytes, host_path))
+                return null;
+            scope(exit) submit_and_wait(FileRequest.close(handle), bytes, host_path);
+
+            ulong size;
+            if (!submit_and_wait(FileRequest.get_size(handle, size), bytes, host_path) || size > size_t.max)
+                return null;
+            auto buffer = alloc(cast(size_t)size);
+            if (buffer is null && size != 0)
+                return null;
+
+            size_t total;
+            while (total < buffer.length)
+            {
+                if (!submit_and_wait(FileRequest.read_at(handle, buffer[total .. $], total), bytes, host_path))
+                {
+                    free(buffer);
+                    return null;
+                }
+                if (bytes == 0)
+                    break;
+                total += bytes;
+            }
+            return cast(char[])buffer[0 .. total];
+        }
+        else
+            return cast(char[])load_file(path);
+    }
+
+    static if (reactor_files_supported)
+    {
+        alias Scan = DirectoryHandle;
+
+        Result stat(const(char)[] path, out FileAttributes attributes)
+        {
+            size_t bytes;
+            return await_file(FileRequest.stat(path, attributes), bytes);
+        }
+
+        Result remove(const(char)[] path)
+        {
+            size_t bytes;
+            return await_file(FileRequest.remove(path), bytes);
+        }
+
+        Result rename(const(char)[] source, const(char)[] destination)
+        {
+            size_t bytes;
+            return await_file(FileRequest.rename(source, destination), bytes);
+        }
+
+        Result open_scan(ref Scan directory, const(char)[] path)
+        {
+            size_t bytes;
+            return await_file(FileRequest.open_directory(directory, path == "." ? null : path), bytes);
+        }
+
+        bool read_scan(ref Scan directory, out DirEntry entry)
+        {
+            bool end;
+            return await_file(FileRequest.read_directory(directory, entry), end).succeeded() && !end;
+        }
+
+        void close_scan(ref Scan directory)
+        {
+            size_t bytes;
+            await_file(FileRequest.close_directory(directory), bytes);
+        }
+    }
+
+private:
+    static if (reactor_files_supported)
+    {
+        bool submit_and_wait(FileRequest request, out size_t bytes, bool native_path)
+            => await_file(request, bytes, native_path).succeeded();
+    }
+}
+
 
 void append_process_defaults(ref Array!char config, bool log_enabled)
 {

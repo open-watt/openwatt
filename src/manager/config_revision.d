@@ -21,19 +21,20 @@ enum retained_config_revisions = use_checksum_commit ? 2 : 5;
 enum use_checksum_commit = has!"fs" && !file_supports_rename;
 alias RevisionValidator = bool function(const(char)[]) nothrow @nogc;
 
-char[] load_config_revision(const(char)[] base, RevisionValidator validate = null, bool rollback = false, int* loaded = null)
+char[] load_config_revision(Files = SyncRevisionFiles)(const(char)[] base, RevisionValidator validate = null,
+    bool rollback = false, int* loaded = null, Files files = Files.init)
 {
-    auto revisions = list_revisions(base);
+    auto revisions = list_revisions(base, false, null, files);
     foreach (i, revision; revisions[])
     {
         const(char)[] path = tconcat(base, '.', revision);
-        char[] data = cast(char[])load_file(path);
+        char[] data = files.load(path);
         if (data is null)
         {
             static if (use_checksum_commit)
             {
                 FileAttributes attributes;
-                if (!get_file_attributes(path, attributes) || attributes.size >= revision_footer_size)
+                if (!files.stat(path, attributes) || attributes.size >= revision_footer_size)
                     continue;
             }
             else
@@ -43,9 +44,9 @@ char[] load_config_revision(const(char)[] base, RevisionValidator validate = nul
         {
             free(data);
             static if (use_checksum_commit)
-                Result retired = delete_file(path);
+                Result retired = files.remove(path);
             else
-                Result retired = rename_file(path, tconcat(path, ".bad"));
+                Result retired = files.rename(path, tconcat(path, ".bad"));
             if (!retired)
             {
                 log_error("config", "cannot retire revision '", path, "'");
@@ -56,7 +57,7 @@ char[] load_config_revision(const(char)[] base, RevisionValidator validate = nul
             continue;
         }
         static if (use_checksum_commit)
-            prune_revisions(base, revisions[i .. $], retained_config_revisions);
+            prune_revisions(base, revisions[i .. $], retained_config_revisions, files);
         log_info("config", "loaded revision '", path, "'");
         if (loaded)
             *loaded = revision;
@@ -145,9 +146,9 @@ Result save_config_revision(const(char)[] base, const(char)[] data, out int revi
     return Result.success;
 }
 
-int newest_config_revision(const(char)[] base)
+int newest_config_revision(Files = SyncRevisionFiles)(const(char)[] base, Files files = Files.init)
 {
-    auto revisions = list_revisions(base);
+    auto revisions = list_revisions(base, false, null, files);
     return revisions.empty ? 0 : revisions[0];
 }
 
@@ -175,7 +176,7 @@ private:
 
 enum revision_footer_size = 18;
 
-void prune_revisions(const(char)[] base, const(int)[] revisions, size_t keep)
+void prune_revisions(Files = SyncRevisionFiles)(const(char)[] base, const(int)[] revisions, size_t keep, Files files = Files.init)
 {
     foreach (old; revisions[keep < revisions.length ? keep : revisions.length .. $])
     {
@@ -193,7 +194,8 @@ const(char)[] parent_path(const(char)[] path)
     return ".";
 }
 
-Array!int list_revisions(const(char)[] base, bool include_incomplete = false, bool* scanned = null)
+Array!int list_revisions(Files = SyncRevisionFiles)(const(char)[] base, bool include_incomplete = false,
+    bool* scanned = null, Files files = Files.init)
 {
     const(char)[] filename = base;
     foreach_reverse (i, c; base)
@@ -203,16 +205,12 @@ Array!int list_revisions(const(char)[] base, bool include_incomplete = false, bo
             break;
         }
     Array!int revisions;
-    Directory directory;
-    static if (use_checksum_commit)
-        Result opened = directory.open_for_create(parent_path(base));
-    else
-        Result opened = directory.open(parent_path(base));
-    if (!opened)
+    Files.Scan directory;
+    if (!files.open_scan(directory, parent_path(base)))
         return revisions.move;
-    scope(exit) directory.close();
+    scope(exit) files.close_scan(directory);
     DirEntry entry;
-    while (directory.read(entry))
+    while (files.read_scan(directory, entry))
     {
         if (entry.is_directory || !entry.name.startsWith(filename) || entry.name.length <= filename.length || entry.name[filename.length] != '.')
             continue;
@@ -229,6 +227,41 @@ Array!int list_revisions(const(char)[] base, bool include_incomplete = false, bo
             *scanned = true;
     return revisions.move;
 }
+
+struct SyncRevisionFiles
+{
+nothrow @nogc:
+    alias Scan = Directory;
+
+    char[] load(const(char)[] path)
+        => cast(char[])load_file(path);
+
+    Result stat(const(char)[] path, out FileAttributes attributes)
+        => get_file_attributes(path, attributes);
+
+    Result remove(const(char)[] path)
+        => delete_file(path);
+
+    Result rename(const(char)[] source, const(char)[] destination)
+        => rename_file(source, destination);
+
+    Result open_scan(ref Scan directory, const(char)[] path)
+    {
+        static if (use_checksum_commit)
+            return directory.open_for_create(path);
+        else
+            return directory.open(path);
+    }
+
+    bool read_scan(ref Scan directory, out DirEntry entry)
+        => directory.read(entry);
+
+    void close_scan(ref Scan directory)
+    {
+        directory.close();
+    }
+}
+
 
 bool revision_number(const(char)[] text, out int number) pure
 {
