@@ -2,11 +2,13 @@ module manager;
 
 import urt.array;
 import urt.conv : parse_float;
+import urt.driver.timer_queue : TimerQueue, next_periodic_deadline;
 import urt.file : Directory, DirEntry, open, read, close;
 import urt.lifetime : move;
 import urt.log : writeWarning;
 import urt.map;
 import urt.mem;
+import urt.mem.freelist : FreeList;
 import urt.mem.reclaim;
 import urt.mem.temp : tconcat, tformat;
 import urt.meta.enuminfo : VoidEnumInfo;
@@ -523,6 +525,8 @@ nothrow @nogc:
         clear_encoding_registry();
         unregister_reclaimer(&reclaim_element_history);
         unsubscribe_clock_change(&notify_wallclock_change);
+        while (auto timer = _timers.pop_due(ulong.max))
+            _timer_pool.free(timer);
         _wake_event.destroy();
         g_app = null;
     }
@@ -743,50 +747,41 @@ nothrow @nogc:
     // MAIN THREAD ONLY; off-thread/ISR callers post a message to schedule a new event
     void schedule(MonoTime when, TimerHandler handler)
     {
-        _timer_when ~= when;
-        _timer_handler ~= handler;
+        auto timer = _timer_pool.alloc();
+        timer.deadline = when.ticks;
+        timer.handler = handler;
+        _timers.insert(*timer);
     }
 
     uint cancel(TimerHandler handler, uint count = 1)
     {
-        uint removed = 0;
-        foreach (i, h; _timer_handler)
+        static struct CancelTimer
         {
-            if (h is handler)
-            {
-                _timer_remove(i);
-                if (++removed == count)
-                    return removed;
-            }
+            TimerHandler handler;
+            ReactorTimerPool* pool;
+
+            bool matches(ref ReactorTimer timer) nothrow @nogc
+                => timer.handler is handler;
+
+            void dispose(ReactorTimer* timer) nothrow @nogc
+                => pool.free(timer);
         }
-        return removed;
+
+        auto cancellation = CancelTimer(handler, &_timer_pool);
+        return _timers.remove_matching(cancellation, count);
     }
 
     MonoTime process_due()
     {
-        MonoTime now = getTime();
-    again:
-        size_t next = size_t.max;
-        MonoTime next_when = MonoTime(ulong.max);
-        foreach (i, w; _timer_when)
+        immutable now = getTime().ticks;
+        while (auto timer = _timers.pop_due(now))
         {
-            if (w < next_when)
-            {
-                next = i;
-                next_when = w;
-            }
-        }
-        if (next == size_t.max)
-            return MonoTime(ulong.max);
-        if (next_when <= now)
-        {
-            MonoTime scheduled = next_when;
-            TimerHandler handler = _timer_handler[next];
-            _timer_remove(next);
+            auto handler = timer.handler;
+            auto scheduled = MonoTime(timer.deadline);
+            _timer_pool.free(timer);
             handler(scheduled);
-            goto again;
         }
-        return next_when;
+        return MonoTime(_timers.deadline());
     }
 
     void subscribe_wallclock_change(WallclockHandler h)
@@ -1457,8 +1452,16 @@ private:
 
     Array!WallclockHandler _wallclock_handlers;
 
-    Array!MonoTime _timer_when;
-    Array!TimerHandler _timer_handler;
+    struct ReactorTimer
+    {
+        ReactorTimer* next;
+        ulong deadline;
+        TimerHandler handler;
+    }
+
+    TimerQueue!ReactorTimer _timers;
+    alias ReactorTimerPool = FreeList!(ReactorTimer, 1, false, MemFlags.none);
+    ReactorTimerPool _timer_pool;
 
     Reactor _wake_event;
 
@@ -1494,12 +1497,6 @@ private:
                      " ctx=", worst_event_ctx);
     }
 
-    void _timer_remove(size_t i)
-    {
-        _timer_when.removeSwapLast(i);
-        _timer_handler.removeSwapLast(i);
-    }
-
     // legacy 20Hz update poll; slated for removal once its remaining supports migrate off it
     void tick(MonoTime scheduled)
     {
@@ -1518,11 +1515,8 @@ private:
         foreach (handler; _heartbeat_handlers)
             handler(now);
 
-        MonoTime next = scheduled + 1.seconds;
-        now = getTime();
-        if (next <= now) // stalled: skip missed beats but hold the 1s grid
-            next += ((now - next).as!"seconds" + 1).seconds;
-        schedule(next, &heartbeat);
+        immutable next = next_periodic_deadline(scheduled.ticks, 1.seconds.ticks, getTime().ticks);
+        schedule(MonoTime(next), &heartbeat);
     }
 
     Array!HeartbeatHandler _heartbeat_handlers;
