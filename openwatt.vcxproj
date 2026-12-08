@@ -712,6 +712,7 @@
       <ExcludedFromBuild>true</ExcludedFromBuild>
     </DCompile>
     <DCompile Include="third_party\urt\src\urt\driver\soft_pwm.d" />
+    <DCompile Include="third_party\urt\src\urt\driver\soft_timer.d" />
     <DCompile Include="third_party\urt\src\urt\driver\spi.d" />
     <DCompile Include="third_party\urt\src\urt\driver\stm32\event.d">
       <ExcludedFromBuild>true</ExcludedFromBuild>
@@ -750,6 +751,7 @@
       <ExcludedFromBuild>true</ExcludedFromBuild>
     </DCompile>
     <DCompile Include="third_party\urt\src\urt\driver\timer.d" />
+    <DCompile Include="third_party\urt\src\urt\driver\timer_queue.d" />
     <DCompile Include="third_party\urt\src\urt\driver\uart.d" />
     <DCompile Include="third_party\urt\src\urt\driver\uart_core.d" />
     <DCompile Include="third_party\urt\src\urt\driver\wifi.d" />

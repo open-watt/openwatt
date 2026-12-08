@@ -1656,6 +1656,9 @@
     <DCompile Include="third_party\urt\src\urt\driver\soft_pwm.d">
       <Filter>third_party\urt\src\urt\driver</Filter>
     </DCompile>
+    <DCompile Include="third_party\urt\src\urt\driver\soft_timer.d">
+      <Filter>third_party\urt\src\urt\driver</Filter>
+    </DCompile>
     <DCompile Include="third_party\urt\src\urt\driver\spi.d">
       <Filter>third_party\urt\src\urt\driver</Filter>
     </DCompile>
@@ -1696,6 +1699,9 @@
       <Filter>third_party\urt\src\urt\driver\stm32</Filter>
     </DCompile>
     <DCompile Include="third_party\urt\src\urt\driver\timer.d">
+      <Filter>third_party\urt\src\urt\driver</Filter>
+    </DCompile>
+    <DCompile Include="third_party\urt\src\urt\driver\timer_queue.d">
       <Filter>third_party\urt\src\urt\driver</Filter>
     </DCompile>
     <DCompile Include="third_party\urt\src\urt\driver\uart.d">
