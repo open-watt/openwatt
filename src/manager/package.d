@@ -33,6 +33,7 @@ import manager.reactor;
 import manager.profile : Profile, load_profile;
 import manager.secret;
 import manager.signal;
+import manager.async_file : reactor_files_supported;
 import manager.saved_config;
 import manager.system;
 
@@ -454,7 +455,8 @@ nothrow @nogc:
         version (HasFilesystem)
         {
             version (HasFormatFilesystem)
-                console.register_command!(fs_format, "format")("/system/fs", this);
+                static if (reactor_files_supported)
+                    console.register_command!(fs_format, "format")("/system/fs", this);
             console.register_command!(fs_info, "info")("/system/fs", this);
             console.register_command!(fs_write, "write")("/system/fs", this);
             console.register_command!(fs_read, "read")("/system/fs", this);

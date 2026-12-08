@@ -292,8 +292,11 @@
     <Filter Include="third_party\urt\src\urt\driver\riscv">
       <UniqueIdentifier>{8872B8C0-F947-5C3A-985C-30F58BECECEB}</UniqueIdentifier>
     </Filter>
-    <Filter Include="third_party\urt\src\urt\fs">
-      <UniqueIdentifier>{2930E131-40F0-5CDD-8373-968A29388B4E}</UniqueIdentifier>
+    <Filter Include="third_party\urt\src\urt\driver\fs">
+      <UniqueIdentifier>{cc5d2067-7fb7-4d82-84e7-acda5b8bc967}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="third_party\urt\src\urt\file">
+      <UniqueIdentifier>{6b0735f2-c618-4635-a9da-4119273482d1}</UniqueIdentifier>
     </Filter>
     <Filter Include="third_party\urt\src\urt\internal\sys\posix">
       <UniqueIdentifier>{3878FC99-CA16-5457-AA6F-9FB93A135937}</UniqueIdentifier>
@@ -569,6 +572,9 @@
     </DCompile>
     <DCompile Include="src\main.d">
       <Filter>src</Filter>
+    </DCompile>
+    <DCompile Include="src\manager\async_file.d">
+      <Filter>src\manager</Filter>
     </DCompile>
     <DCompile Include="src\manager\base.d">
       <Filter>src\manager</Filter>
@@ -1764,8 +1770,11 @@
     <DCompile Include="third_party\urt\src\urt\fibre.d">
       <Filter>third_party\urt\src\urt</Filter>
     </DCompile>
-    <DCompile Include="third_party\urt\src\urt\file.d">
-      <Filter>third_party\urt\src\urt</Filter>
+    <DCompile Include="third_party\urt\src\urt\file\sync.d">
+      <Filter>third_party\urt\src\urt\file</Filter>
+    </DCompile>
+    <DCompile Include="third_party\urt\src\urt\file\package.d">
+      <Filter>third_party\urt\src\urt\file</Filter>
     </DCompile>
     <DCompile Include="third_party\urt\src\urt\format\json.d">
       <Filter>third_party\urt\src\urt\format</Filter>
@@ -1773,14 +1782,20 @@
     <DCompile Include="third_party\urt\src\urt\format\xml.d">
       <Filter>third_party\urt\src\urt\format</Filter>
     </DCompile>
-    <DCompile Include="third_party\urt\src\urt\fs\flat_directory.d">
-      <Filter>third_party\urt\src\urt\fs</Filter>
+    <DCompile Include="third_party\urt\src\urt\driver\fs\flat_directory.d">
+      <Filter>third_party\urt\src\urt\driver\fs</Filter>
     </DCompile>
-    <DCompile Include="third_party\urt\src\urt\fs\littlefs.d">
-      <Filter>third_party\urt\src\urt\fs</Filter>
+    <DCompile Include="third_party\urt\src\urt\driver\fs\host.d">
+      <Filter>third_party\urt\src\urt\driver\fs</Filter>
     </DCompile>
-    <DCompile Include="third_party\urt\src\urt\fs\spiffs.d">
-      <Filter>third_party\urt\src\urt\fs</Filter>
+    <DCompile Include="third_party\urt\src\urt\driver\fs\native.d">
+      <Filter>third_party\urt\src\urt\driver\fs</Filter>
+    </DCompile>
+    <DCompile Include="third_party\urt\src\urt\driver\fs\littlefs.d">
+      <Filter>third_party\urt\src\urt\driver\fs</Filter>
+    </DCompile>
+    <DCompile Include="third_party\urt\src\urt\driver\fs\spiffs.d">
+      <Filter>third_party\urt\src\urt\driver\fs</Filter>
     </DCompile>
     <DCompile Include="third_party\urt\src\urt\hash.d">
       <Filter>third_party\urt\src\urt</Filter>

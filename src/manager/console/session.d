@@ -365,6 +365,12 @@ nothrow @nogc:
     final bool is_idle() const pure
         => _current_command is null;
 
+    final void close_history()
+    {
+        if (_history_file.is_open())
+            _history_file.close();
+    }
+
     final void close_session()
     {
         if (_current_command)
@@ -868,12 +874,6 @@ protected:
             }
         }
         _history_cursor = cast(uint)_history.length;
-    }
-
-    final void close_history()
-    {
-        if (_history_file.is_open())
-            _history_file.close();
     }
 
     final void add_to_history(const(char)[] line)
