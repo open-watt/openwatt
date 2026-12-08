@@ -3,11 +3,15 @@ module protocol.gpio;
 version (gpio):
 
 import urt.atomic;
+import urt.array : Array;
 import urt.attribute : critical, isr_safe;
+import urt.conv : parse_uint;
+import urt.driver.adc;
 import urt.driver.event;
 import urt.driver.gpio;
 import urt.driver.pwm;
 import urt.driver.ws2812;
+import urt.mem : alloc, free;
 import urt.meta : AliasSeq;
 import urt.result;
 import urt.si.quantity : Quantity;
@@ -58,6 +62,181 @@ enum LightDrive : ubyte
     ws2812,
 }
 
+private enum bool has_adc_buttons = num_adc > 0;
+
+static if (has_adc_buttons)
+{
+    private struct AdcButtonUnit
+    {
+        Adc adc;
+        uint channels;
+    }
+
+    private struct AdcButtonSource
+    {
+    nothrow @nogc:
+        AdcButtonSource* next;
+        GpioBinding buttons;
+        AdcButtonUnit* unit;
+        AdcInput input;
+        ushort rate;
+
+        static __gshared AdcButtonSource* sources;
+        static __gshared AdcButtonUnit[num_adc] units;
+
+        static bool add(GpioBinding button)
+        {
+            AdcButtonUnit* unit = &units[button._adc_unit];
+            for (AdcButtonSource* source = sources; source; source = source.next)
+            {
+                if (source.unit != unit || source.input.channel != button._adc_channel)
+                    continue;
+                if (source.rate != button._adc_rate)
+                {
+                    button.log.error("ADC buttons sharing an input must use the same adc-rate");
+                    return false;
+                }
+                source.insert(button);
+                return true;
+            }
+
+            AdcButtonSource* source = alloc!AdcButtonSource();
+            if (!source)
+                return false;
+            if (!unit.channels && !adc_open(unit.adc, AdcConfig(button._adc_unit)))
+            {
+                button.log.error("cannot open ADC unit ", button._adc_unit);
+                free(source);
+                return false;
+            }
+            if (!adc_input_open(unit.adc, source.input, AdcInputConfig(button._adc_channel, AdcAttenuation.db12, 12)))
+            {
+                button.log.error("cannot open ADC input ", button._adc_unit, "/", button._adc_channel);
+                if (!unit.channels)
+                    adc_close(unit.adc);
+                free(source);
+                return false;
+            }
+            ++unit.channels;
+            source.unit = unit;
+            source.rate = button._adc_rate;
+            source.next = sources;
+            sources = source;
+            source.insert(button);
+            g_app.schedule(getTime() + source.interval(), &source.sample);
+            return true;
+        }
+
+        void remove(GpioBinding button)
+        {
+            GpioBinding* link = &buttons;
+            while (*link !is button)
+                link = &(*link)._adc_next;
+            *link = button._adc_next;
+            button._adc_next = null;
+            button._adc_source = null;
+            if (buttons)
+                return;
+
+            g_app.cancel(&sample);
+            AdcButtonSource* me = &this;
+            AdcButtonSource** source_link = &sources;
+            while (*source_link != me)
+                source_link = &(*source_link).next;
+            *source_link = next;
+            adc_input_close(input);
+            if (!--unit.channels)
+                adc_close(unit.adc);
+            free(me);
+        }
+
+        private void insert(GpioBinding button)
+        {
+            button._adc_source = &this;
+            button._adc_next = buttons;
+            buttons = button;
+        }
+
+        private Duration interval() const pure
+            => usecs(1_000_000 / rate);
+
+        private void sample(MonoTime scheduled)
+        {
+            uint millivolts;
+            bool valid = cast(bool)adc_read_mv(unit.adc, input, millivolts);
+            SysTime timestamp = getSysTime();
+            MonoTime now = getTime();
+            for (GpioBinding button = buttons; button; button = button._adc_next)
+                button.receive_adc_sample(valid, millivolts, timestamp, now);
+
+            MonoTime next_sample = scheduled + interval();
+            if (next_sample <= now)
+                next_sample = now + interval();
+            g_app.schedule(next_sample, &sample);
+        }
+    }
+}
+
+version (unittest)
+    private enum bool build_adc_button_tests = true;
+else
+    private enum bool build_adc_button_tests = false;
+
+static if (has_adc_buttons || build_adc_button_tests)
+{
+    private struct AdcBand
+    {
+        uint low;
+        uint high;
+    }
+
+    // Inclusive millivolt ranges separated by commas. A single voltage is a one-value band.
+    private bool parse_adc_bands(const(char)[] text, Array!AdcBand* bands = null)
+    {
+        while (text.length)
+        {
+            size_t taken;
+            ulong low = text.parse_uint(&taken);
+            if (!taken || low > uint.max)
+                return false;
+            text = text[taken .. $];
+            ulong high = low;
+            if (text.length && text[0] == '-')
+            {
+                high = text[1 .. $].parse_uint(&taken);
+                if (!taken || high < low || high > uint.max)
+                    return false;
+                text = text[taken + 1 .. $];
+            }
+            if (bands)
+                *bands ~= AdcBand(cast(uint)low, cast(uint)high);
+            if (!text.length)
+                return true;
+            if (text[0] != ',')
+                return false;
+            text = text[1 .. $];
+        }
+        return false;
+    }
+
+    private enum AdcButtonCandidate : ubyte
+    {
+        unknown,
+        released,
+        pressed,
+    }
+
+    private bool agree_adc_button(ref AdcButtonCandidate candidate, bool valid, bool pressed)
+    {
+        AdcButtonCandidate next = !valid ? AdcButtonCandidate.unknown :
+                                  pressed ? AdcButtonCandidate.pressed : AdcButtonCandidate.released;
+        bool agrees = valid && next == candidate;
+        candidate = next;
+        return agrees;
+    }
+}
+
+
 final class GpioBinding : ProtocolBinding
 {
     static if (has_gpio_sampler)
@@ -93,9 +272,64 @@ final class GpioBinding : ProtocolBinding
     }
     else
         alias CaptureProperties = AliasSeq!();
+    static if (has_adc_buttons)
+    {
+        alias AdcProperties = AliasSeq!(Prop!("adc-unit", adc_unit),
+                                        Prop!("adc-channel", adc_channel),
+                                        Prop!("adc-rate", adc_rate),
+                                        Prop!("active-mv", active_mv));
+
+    nothrow @nogc:
+        final ubyte adc_unit() const pure
+            => _adc_unit;
+        final void adc_unit(ubyte value)
+        {
+            if (_adc_unit == value)
+                return;
+            _adc_unit = value;
+            mark_set!(typeof(this), "adc-unit")();
+            restart();
+        }
+
+        final ubyte adc_channel() const pure
+            => _adc_channel;
+        final void adc_channel(ubyte value)
+        {
+            if (_adc_channel == value)
+                return;
+            _adc_channel = value;
+            mark_set!(typeof(this), "adc-channel")();
+            restart();
+        }
+
+        final ushort adc_rate() const pure
+            => _adc_rate;
+        final void adc_rate(ushort value)
+        {
+            if (_adc_rate == value)
+                return;
+            _adc_rate = value;
+            mark_set!(typeof(this), "adc-rate")();
+            restart();
+        }
+
+        final ref const(String) active_mv() const pure
+            => _active_mv;
+        final void active_mv(String value)
+        {
+            if (_active_mv == value)
+                return;
+            _active_mv = value.move;
+            mark_set!(typeof(this), "active-mv")();
+            restart();
+        }
+    }
+    else
+        alias AdcProperties = AliasSeq!();
     alias Properties = AliasSeq!(Prop!("kind", kind),
                                  Prop!("chip", chip),
                                  Prop!("gpio", gpio),
+                                 AdcProperties,
                                  Prop!("component", component),
                                  Prop!("active", active),
                                  Prop!("pull", pull),
@@ -151,8 +385,16 @@ nothrow @nogc:
         => _gpio;
     final void gpio(uint value)
     {
-        if (_gpio == value)
+        if (_gpio == value && !uses_adc())
             return;
+        static if (has_adc_buttons)
+        {
+            if (uses_adc())
+            {
+                _adc_channel = ubyte.max;
+                mark_set!(typeof(this), "adc-channel")();
+            }
+        }
         _gpio = value;
         mark_set!(typeof(this), "gpio")();
         restart();
@@ -250,7 +492,7 @@ nothrow @nogc:
     final const(char)[] backend() const pure
     {
         if (_kind == GpioKind.button)
-            return _link.is_open ? "interrupt" : "sampled";
+            return uses_adc() ? "adc" : _link.is_open ? "interrupt" : "sampled";
         static if (has_gpio_sampler)
             return _sampler.backend_name();
         else
@@ -262,7 +504,15 @@ nothrow @nogc:
 
     final override bool validate() const
     {
-        if (_device.empty || _gpio == uint.max)
+        if (_device.empty)
+            return false;
+        static if (has_adc_buttons)
+        {
+            if (uses_adc())
+                return _kind == GpioKind.button && !_component.empty && _adc_unit < num_adc &&
+                       _adc_rate && parse_adc_bands(_active_mv[]);
+        }
+        if (_gpio == uint.max)
             return false;
         if (_kind == GpioKind.capture)
             return true;
@@ -367,6 +617,14 @@ nothrow @nogc:
             _sampler.close();
         }
         link_close(_link);
+        static if (has_adc_buttons)
+        {
+            g_app.cancel(&publish_adc_button);
+            if (_adc_source)
+                _adc_source.remove(this);
+            _adc_bands.clear();
+            _adc_candidate = AdcButtonCandidate.unknown;
+        }
         if (_observing)
             _element.invalidate();
         _observing = false;
@@ -441,6 +699,14 @@ nothrow @nogc:
 private:
     enum bool has_gpio = num_gpio > 0;
 
+    bool uses_adc() const pure
+    {
+        static if (has_adc_buttons)
+            return _adc_channel != ubyte.max;
+        else
+            return false;
+    }
+
     static immutable string[GpioKind.max + 1] templates = [ null, "Button", "Switch", "Light" ];
     static immutable ushort[GpioKind.max + 1] default_debounce_ms = [ 0, 30, 0, 0 ];
     static immutable ButtonEvent[3] click_events = [ ButtonEvent.click, ButtonEvent.double_, ButtonEvent.triple ];
@@ -493,6 +759,55 @@ private:
     bool _unsettled;
     bool _phase;
 
+    static if (has_adc_buttons)
+    {
+        String _active_mv;
+        Array!AdcBand _adc_bands;
+        AdcButtonSource* _adc_source;
+        GpioBinding _adc_next;
+        SysTime _adc_timestamp;
+        ushort _adc_rate = 100;
+        ubyte _adc_unit;
+        ubyte _adc_channel = ubyte.max;
+        AdcButtonCandidate _adc_candidate;
+        bool _adc_pending_state;
+
+        void receive_adc_sample(bool valid, uint millivolts, SysTime timestamp, MonoTime now)
+        {
+            bool pressed;
+            if (valid)
+            {
+                foreach (ref const band; _adc_bands)
+                {
+                    if (band.low <= millivolts && millivolts <= band.high)
+                    {
+                        pressed = true;
+                        break;
+                    }
+                }
+            }
+            if (agree_adc_button(_adc_candidate, valid, pressed) && (!_observing || pressed != _pressed))
+            {
+                _adc_pending_state = pressed;
+                _adc_timestamp = timestamp;
+                // Element subscribers may reconfigure a binding, so deliver outside the source's list walk.
+                g_app.schedule(now, &publish_adc_button);
+            }
+        }
+
+        void publish_adc_button(MonoTime)
+        {
+            if (_observing)
+                transition(_adc_pending_state, _adc_timestamp);
+            else
+            {
+                _pressed = _adc_pending_state;
+                _observing = true;
+                _element.value(_pressed, _adc_timestamp);
+            }
+        }
+    }
+
     static Element* report(Element* e)
     {
         e.sampling_mode = SamplingMode.report;
@@ -537,6 +852,16 @@ private:
 
     CompletionStatus start_button()
     {
+        static if (has_adc_buttons)
+        {
+            if (uses_adc())
+            {
+                if (!parse_adc_bands(_active_mv[], &_adc_bands) || !AdcButtonSource.add(this))
+                    return CompletionStatus.error;
+                set_device_online(true);
+                return CompletionStatus.complete;
+            }
+        }
         static if (has_gpio)
         {
             gpio_input_init(_gpio, _pull);
@@ -615,10 +940,10 @@ private:
         g_app.schedule(now + debounce, &sample);
     }
 
-    void transition(bool pressed)
+    void transition(bool pressed, SysTime timestamp = getSysTime())
     {
         _pressed = pressed;
-        _element.value(pressed);
+        _element.value(pressed, timestamp);
         MonoTime now = getTime();
         if (pressed)
         {
@@ -939,4 +1264,25 @@ nothrow @nogc:
         g_app.console.register_collection!GpioBinding();
         GpioBinding._edge_doorbell = register_doorbell(&GpioBinding.sweep_edges, EventPriority.control);
     }
+}
+
+
+unittest
+{
+    Array!AdcBand bands;
+    assert(parse_adc_bands("0-30,700-799,900", &bands));
+    assert(bands.length == 3 && bands[0] == AdcBand(0, 30) &&
+           bands[1] == AdcBand(700, 799) && bands[2] == AdcBand(900, 900));
+    assert(!parse_adc_bands("") && !parse_adc_bands("30-0") && !parse_adc_bands("0-30,"));
+    assert(!parse_adc_bands("1-4294967296") && !parse_adc_bands("0--30"));
+
+    AdcButtonCandidate candidate;
+    assert(!agree_adc_button(candidate, true, false));
+    assert(agree_adc_button(candidate, true, false));
+    assert(!agree_adc_button(candidate, true, true));
+    assert(!agree_adc_button(candidate, false, false));
+    assert(!agree_adc_button(candidate, true, true));
+    assert(!agree_adc_button(candidate, true, false));
+    assert(!agree_adc_button(candidate, true, true));
+    assert(agree_adc_button(candidate, true, true));
 }
