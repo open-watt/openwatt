@@ -332,6 +332,11 @@ and the panel left outstanding.
   helpers. The assembly review is complete; isolated LDC 1.43 / LLVM 22 `-Oz` probes of both
   functions and their numeric tables are 528 bytes below the original on ARM968E-S, 116 bytes
   above on RV32IMAFC and 184 above on Cortex-M4. These are not firmware totals.
+- **BL618 urt test images have no console**: urt brings up UART0 only on BL808 M0 (`uart0_early_init`)
+  and D0, so an on-target urt unittest image on BL618 prints nothing; OpenWatt's console comes
+  from `system.conf`. The M0P Dock's console is TX GPIO23 / RX GPIO22, not the README's 14/15.
+- **urt's on-target `object` unittest asserts on BL808 M0 and BL618** at `src/object.d:2066` (the
+  `Blitted` postblit test), halting the run before any later module; undiagnosed.
 
 ## Driver contracts (2026-10-04)
 
@@ -372,6 +377,38 @@ backends still cannot do:
   ownership and the ESP32 pin claims are built and model-tested only.
 - **Bouffalo's vendor printf** (picolibc stdout) still writes the console directly; hook it into
   urt.log as BK7231 does with `ow_log_vendor`.
+
+## urt.driver.flash (2026-12-09)
+
+`urt.driver.flash` (urt#481) addresses the flash a chip executes from by partition. Its review
+deferred these:
+
+- **ESP32 uses raw `esp_flash_*`**: encrypted partitions read as ciphertext, `readonly` is
+  ignored, and IDF's dangerous-write check aborts on the bootloader, partition table or running app,
+  all of which the port lists. Use `esp_partition_*` or refuse those partitions; every app slot
+  maps to `application`, so the running one is not identifiable.
+- **The program contract is per port**: Beken's verify rejects a bit-clearing overprogram, and its
+  half protection refuses the bootloader and application partitions the port lists as writable.
+  `FlashPartition` has no read-only bit, and its public `address`/`size` let a caller forge a
+  partition (Beken OTA builds its own, checked against the SDK table first).
+- **BL808/BL618 table checks**: a zero-size or unaligned entry is no longer rejected, one entry with
+  `active > 1` ends enumeration, and the FW entry's inactive slot is not offered as `update`.
+  Every `partition()` call reads and CRCs both tables.
+- **Enumeration cost**: ESP walks a malloced iterator per index; Beken copies the name per call.
+- **RP2350**: flash size is fixed at 4 MiB, ATRANS translation is not handled, the boot RAM XIP
+  stub is copied before every operation, and nothing reads back a write.
+- **Alignment** checks assume power-of-two sizes; `set_ram_flash(image, 0)` divides by zero.
+- **Unexercised ports**: nothing calls the ESP, STM32, RP2350 or BL618 ports yet, and none has run
+  on hardware. BL618 has no boot2 partition table in OpenWatt's image, so it finds no partitions.
+  The STM32 and RP2350 filesystem partitions appear only on a board that ends `FLASH` early.
+- **BL808/BL618 XIP handling covers 24-bit dual/quad I/O only**: `bl_common/flash.d` leaves and
+  re-arms continuous read from the instruction-bus registers, but a flash above 16 MB keeps its mode
+  byte in iahb_2, so the re-arm would send mode 0 and hang the next fetch. Burst wrap is decided from
+  the spi mode alone; the vendor also honours the boot header's no-wrap flag, so a quad board with
+  no-wrap set would get wrap_32. A failed exit or re-arm is ignored, as in the vendor driver.
+- **Interrupt latency during erase**: XIP ports mask interrupts for one sector erase (up to about
+  400 ms on BL808/BL618); STM32 F4/F7 stall flash-resident handlers for a 128/256 KiB sector erase
+  (1-4 s). Keeping the interrupt path in RAM would let interrupts run during an erase.
 
 ## Flow-control duplication (2026-10-08)
 
@@ -1573,6 +1610,10 @@ Step 5 boxed the clean modules and compiles all of `src/`; these are what it lef
 - **ESP32-C3 release does not link on master** (90b2db3d, ESP-IDF v6.1): `urt.driver.esp32.ble` and
   `driver.baremetal.ble` reference 29 NimBLE symbols (`ble_gap_*`, `ble_gattc_*`, `ble_att_mtu`) the
   C3 IDF build does not provide. Enable the BT host in the C3 sdkconfig, or drop `ble` there.
+- **The size ledger misreads writable code sections**: `tools/binstats.d` `elf_footprint` tests the
+  exec flag before the write flag, so RP2350's `.data` (which carries `.ramfunc` code) counts as
+  flash and drops out of RAM: #1081 reported RP2350 RAM -15,694 B where it really grew about 1 KB.
+  Classify by `SHF_WRITE` first.
 - **binstats links with the target's `CC`**: rdmd builds `tools/binstats.d` from the recipe, which
   inherits a command-line `CC`. With a cold rdmd cache, a bk7231n build (`CC=arm-none-eabi-gcc`)
   links the host tool with the ARM compiler, the step fails as ignored, and no size summary prints.
