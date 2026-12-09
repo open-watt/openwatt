@@ -234,6 +234,13 @@ nothrow @nogc:
     override ubyte channel() const pure
         => iface.coordinator ? iface.coordinator.channel : 0;
 
+    // the NCP answers its own node and power descriptors
+    override ubyte mac_capabilities() const pure
+        => 0x8F; // coordinator: alternate PAN coordinator, FFD, mains, receiver on, allocates addresses
+
+    override ushort power_descriptor() const pure
+        => 0xC110; // receiver on when idle, mains available and in use, level full
+
 private:
 
     MonoTime _last_ping;

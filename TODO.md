@@ -1091,6 +1091,16 @@ one primitive (most belong in urt) and its copies deleted:
   added or removed meanwhile corrupts the iteration, and `remove_all_nodes` frees the node it is
   iterating (reached when `network_formed` sees a new extended PAN id).
 
+- **Local ZDO answers** (review of the descriptor answers, 2026-12-10): `send_zdo_status` drops every
+  error reply to a broadcast request, but an `nwk_addr_req` for our EUI with the extended request type
+  is broadcast and still owed its not_supported. NWK_addr and IEEE_addr error replies carry only the
+  status, without the addresses the format has. Every backend reports mains power; none can yet be told
+  that its board runs from a battery. The node descriptor's manufacturer
+  code is 0xFFFF, and a router or coordinator answers DEVICE_NOT_FOUND for its children instead of
+  their cached descriptors. Match_Desc and extended nwk_addr are unsupported. The server mask sets
+  neither Primary Trust Center nor Network Manager on a coordinator that forms the network. Endpoints
+  0xF1-0xFE answer INVALID_EP rather than NOT_ACTIVE.
+
 - **Expose scheduling validation metrics**: queue wait by PCP, deadline promotions and
   expiries, queue rejection and DEI eviction counts, reserved-slot dispatches,
   user-command submission-to-completion latency, and reactive receive-to-dispatch latency.
