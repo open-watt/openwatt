@@ -101,6 +101,7 @@ nothrow @nogc:
     abstract ushort node_id() const pure;
     abstract EUI64 eui() const pure;
     abstract ubyte channel() const pure;
+    abstract ubyte mac_capabilities() const pure;
 
 protected:
     ZigbeeInterface iface;
@@ -179,6 +180,9 @@ nothrow @nogc:
 
     EUI64 eui() const pure
         => _backend ? _backend.eui : EUI64.broadcast;
+
+    ubyte mac_capabilities() const pure
+        => _backend ? _backend.mac_capabilities : 0;
 
     bool network_up() const pure
         => _network_up;
