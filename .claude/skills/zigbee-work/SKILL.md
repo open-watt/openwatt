@@ -28,12 +28,12 @@ You are working on the Zigbee subsystem of OpenWatt. This skill provides deep ar
 
 ```
 ZigbeeInterface (protocol/zigbee/iface.d)
-    ├── owns _ezsp_client: EZSPClient (serial transport)
-    ├── owns _coordinator: ZigbeeCoordinator (network mgmt)
+    ├── owns _backend: ZigbeeBackend, chosen by the property set last
+    │     └── EzspBackend (ezsp.d, module zigbee_ezsp): ezsp-client=, the NCP runs NWK + APS;
+    │           status_handler() ← EZSP_StackStatusHandler, counter polling (200ms idle, 2s max)
+    ├── _coordinator: ZigbeeCoordinator (network mgmt, zigbee_ezsp only)
     ├── _queue (PriorityPacketQueue), _pending (Map tag→PendingMessage)
-    ├── _network_status: EmberStatus (NETWORK_UP/DOWN)
-    ├── counter polling: 10s interval (was 10ms)
-    └── status_handler() ← EZSP_StackStatusHandler callback
+    └── _network_up, set by the backend
 
 EZSPClient (protocol/ezsp/client.d)
     ├── owns _ash: ASHInterface (created on stream set)
@@ -219,7 +219,7 @@ Full nuclear option (used by explicit destroy command, NOT normal shutdown):
 ### Update (zigbee.d:268+)
 - If EZSP client not running → `restart()`
 - Send queued messages (PCP priority order: highest rank first)
-- Counter poll every 10s (EZSP_ReadAndClearCounters)
+- Counter poll every 200ms while the queue is idle, at most 2s apart (EZSP_ReadAndClearCounters)
 
 ### Incoming Message Flow (zigbee.d:689-814)
 1. Look up sender in `nodes_by_pan`
