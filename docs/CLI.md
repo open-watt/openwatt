@@ -192,8 +192,8 @@ command says so.
 `/system/sleep <duration>` pauses the session for the given duration. It is latent, so
 Ctrl-C cancels it, which makes it useful for pacing a startup script.
 
-`/system/reboot [bootloader=<n>] [crash=<bool>] [hang=<bool>]` restarts the node. Without
-arguments it performs a normal restart. `crash=true` aborts the process instead, which the
+`/system/reboot [bootloader=<n>] [netboot=<bool>] [crash=<bool>] [hang=<bool>]` restarts the
+node. Without arguments it performs a normal restart. `crash=true` aborts the process instead, which the
 boot guard counts as a crash; it exists to exercise the guard. `hang=true` stalls the main
 loop until the watchdog resets the node, to exercise the watchdog; where none is armed it
 hangs for good.
@@ -206,11 +206,15 @@ implement this, and elsewhere the command reports that the platform has no bootl
 mode and does not reboot. If the bootloader cannot be entered, the command says so and the
 node keeps running.
 
+`netboot=true` restarts into the board's bootloader with a one-shot network boot armed: it asks
+BOOTP/TFTP for an image and falls back to the image in flash when nobody answers. Where the board
+cannot arm one, the command says so and does not reboot. A platform may offer both modes; given
+both, `bootloader=` wins.
+
 **Platform notes**
 
-- hEX S: `bootloader=` arms RouterBOOT's "try Ethernet once" instead. The next boot asks
-  BOOTP/TFTP for an image and falls back to the image in flash when nobody answers. The other
-  RouterBOOT boards read their factory data without writing flash, and have no bootloader mode.
+- hEX S: `netboot=` arms RouterBOOT's "try Ethernet once" in its soft_config. The other
+  RouterBOOT boards read their factory data without writing flash, and have no netboot.
 - BL808: `bootloader=` enters the boot ROM's UART/USB download mode, which the vendor flash tools
   speak.
 

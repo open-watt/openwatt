@@ -10,8 +10,17 @@ enum ResetClass : ubyte
     deliberate,     // a reset we or the operator asked for
 }
 
-version (RouterBoot)     public import driver.routerboot : has_download_mode, system_reset_to_bootloader;
-else                     public import urt.driver.reset : has_download_mode, system_reset_to_bootloader;
+public import urt.driver.reset : has_download_mode, system_reset_to_bootloader;
+
+version (MT7621) version (RouterBoot) version = RouterBootNetboot;
+
+version (RouterBootNetboot) public import driver.routerboot : has_netboot, system_reset_to_netboot;
+else
+{
+    enum bool has_netboot = false;
+
+    bool system_reset_to_netboot() nothrow @nogc => false;
+}
 
 version (Windows)        public import driver.windows.system;
 else version (linux)     public import driver.linux.system;

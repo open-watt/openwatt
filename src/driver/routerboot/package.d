@@ -86,10 +86,10 @@ bool board_base_mac(ref ubyte[6] address)
 
 version (MT7621)
 {
-    enum bool has_download_mode = true;
+    enum bool has_netboot = true;
 
     // Arms RouterBOOT's "try Ethernet once, then NAND" for the next reset; RouterBOOT disarms it itself.
-    bool system_reset_to_bootloader()
+    bool system_reset_to_netboot()
     {
         import urt.driver.reset : system_reset;
 
@@ -97,12 +97,6 @@ version (MT7621)
             return false;
         system_reset();
     }
-}
-else
-{
-    enum bool has_download_mode = false;
-
-    bool system_reset_to_bootloader() => false;
 }
 
 private:

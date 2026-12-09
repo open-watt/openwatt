@@ -2510,9 +2510,11 @@ Hanging improvements to the three RouterBOOT boards: the hEX S (RB760iGS, MT7621
 
 #### Every board
 
-- **No board installs itself.** Each runs only as a RAM image that RouterBOOT netboots. Writing
-  the image into RouterBOOT's boot filesystem would let a board boot it from flash, and update
-  without a netboot.
+- **No board installs itself.** Each runs only as a RAM image that RouterBOOT netboots, armed by
+  hand or, on the hEX S, by `/system/reboot netboot=true`. Writing the image into RouterBOOT's
+  boot filesystem would let a board boot it from flash, and update without a netboot.
+- **`netboot=` works only on the hEX S.** The hAP boards' soft_config is not written: the ac2
+  reads its NOR by bit-banging the BLSP pins, and the ax2 reads the copy RouterBOOT leaves in RAM.
 - **The SPI NOR driver lives in uRT as an MT7621 module.** `urt.driver.mt7621.spi_nor` is the
   common 25-series command set (read, status, write enable, 4K erase, page program) over
   `urt.driver.spi`; only its port, chip select and memory-mapped window are the hEX S's. Make it a
