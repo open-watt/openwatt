@@ -1095,7 +1095,8 @@ The coprocessor stays on its network when the interface restarts, is disabled or
 stay paired. No command makes it leave the network. Joining opens when the coprocessor starts and stays open; no
 command closes it. A change to the coordinator's `/protocol/zigbee/endpoint` items takes effect the next time the
 interface restarts, which then resets the coprocessor and resumes the same network. Endpoint ids are unique within
-a node.
+a node, which takes at most 76 endpoints. An endpoint takes at most 34 clusters, `in-clusters` and `out-clusters`
+together.
 
 | Property | Access | Values | Default | Description |
 | --- | --- | --- | --- | --- |
