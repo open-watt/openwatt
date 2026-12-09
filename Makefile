@@ -88,6 +88,17 @@ URT_NOBUILD_GOALS := explain-modules module-versions windows-props modlint relea
 include $(URT_DIR)/platforms.mk
 include features.mk
 
+ROUTERBOOT_ELF_CHECK := tools/check-routerboot-elf.py
+
+ifeq ($(PLATFORM),ipq4018)
+    ifndef BOARD_RUNTIME_BASE
+        $(error PLATFORM=ipq4018 requires a RouterBOOT layout; use BOARD=hap-ac2)
+    endif
+    IPQ4018_LD := $(URT_DIR)/platforms/ipq4018/ipq4018.ld
+    D_OUTPUT := $(OBJDIR)/openwatt.o
+    DFLAGS := $(DFLAGS) -c
+endif
+
 ifeq ($(PLATFORM),ipq6010)
     ifndef ROUTERBOOT_LOAD_ADDRESS
         $(error PLATFORM=ipq6010 requires a RouterBOOT layout; use BOARD=hap-ax2)
@@ -95,7 +106,6 @@ ifeq ($(PLATFORM),ipq6010)
     BAREMETAL_DIR := $(URT_SRCDIR)/urt/driver/ipq6010
     BAREMETAL_SRCS := start.S runtime-entry.S
     IPQ6010_LD := platforms/ipq6010/runtime.ld
-    IPQ6010_ELF_CHECK := platforms/ipq6010/check-elf.py
     IPQ6010_LAYOUT := -Wl,--defsym=runtime_load_address=$(ROUTERBOOT_LOAD_ADDRESS),--defsym=runtime_load_bias=$(ROUTERBOOT_LOAD_BIAS) \
         -Wl,--defsym=runtime_readonly_block=$(ROUTERBOOT_FLASH_SNAPSHOT_BASE),--defsym=routerboot_hard_config_offset=$(ROUTERBOOT_HARD_CONFIG_OFFSET) \
         -Wl,--defsym=routerboot_hard_config_size=$(ROUTERBOOT_HARD_CONFIG_SIZE)
@@ -423,7 +433,7 @@ endif
 MODLINT_RUN ?= dmd -run
 BINSTATS_LEDGER = $(if $(filter release,$(CONFIG)),--ledger "$$("$(DC)" --version 2>/dev/null | head -1)" --commit "$$(git rev-parse --short HEAD 2>/dev/null || echo -)" --date "$$(date +%F)")
 BINSTATS_IMAGE := $(if $(filter bl808_d0,$(PLATFORM)),d0fw.bin,$(if $(filter bl618 bk7231n bk7231t rp2350 stm32%,$(PLATFORM)),fw.bin))
-ifneq ($(filter mt7621 ipq6010,$(PLATFORM)),)
+ifneq ($(filter mt7621 ipq4018 ipq6010,$(PLATFORM)),)
     BINSTATS_IMAGE := kernel
 endif
 
@@ -449,12 +459,30 @@ ifeq ($(ROUTEROS_BUILD),1)
     EXTRA_ARTEFACTS := $(TARGETDIR)/openwatt.tar
 endif
 
-ifeq ($(PLATFORM),ipq6010)
+ifneq ($(filter ipq4018 ipq6010,$(PLATFORM)),)
     EXTRA_ARTEFACTS := $(TARGETDIR)/kernel
 endif
 
 .PHONY: build
 build: $(TARGET) $(EXTRA_ARTEFACTS)
+
+ifeq ($(PLATFORM),ipq4018)
+IPQ4018_DIR := platforms/ipq4018
+.PHONY: check
+check: build
+
+$(TARGET): $(IPQ4018_LD) $(BOARD_MAKEFILES)
+
+$(OBJDIR)/runtime.bin: $(TARGET)
+	$(BAREMETAL_GCC:-gcc=-objcopy) -O binary $< $@
+
+$(OBJDIR)/netboot.o: $(IPQ4018_DIR)/netboot.S $(OBJDIR)/runtime.bin
+	$(BAREMETAL_GCC) $(BAREMETAL_CFLAGS) -DPAYLOAD='"$(OBJDIR)/runtime.bin"' -c -o $@ $<
+
+$(TARGETDIR)/kernel: $(OBJDIR)/netboot.o $(IPQ4018_DIR)/routerboot.ld $(ROUTERBOOT_ELF_CHECK)
+	$(BAREMETAL_GCC:-gcc=-ld) --build-id=none --no-warn-rwx-segments -s -z max-page-size=4096 --defsym=runtime_base=$(BOARD_RUNTIME_BASE) --defsym=runtime_scratch=$(BOARD_RUNTIME_BASE)+$(BOARD_RUNTIME_RAM_SIZE)-4096 -T $(IPQ4018_DIR)/routerboot.ld -o $@ $<
+	python3 $(ROUTERBOOT_ELF_CHECK) $@ 0
+endif
 
 ifeq ($(PLATFORM),ipq6010)
 .PHONY: check
@@ -462,9 +490,9 @@ check: build
 
 $(TARGET): $(IPQ6010_LD) $(BOARD_MAKEFILES)
 
-$(TARGETDIR)/kernel: $(TARGET) $(IPQ6010_ELF_CHECK)
+$(TARGETDIR)/kernel: $(TARGET) $(ROUTERBOOT_ELF_CHECK)
 	$(BAREMETAL_GCC:-gcc=-objcopy) --strip-all $< $@
-	python3 $(IPQ6010_ELF_CHECK) $@ $(ROUTERBOOT_LOAD_ADDRESS)
+	python3 $(ROUTERBOOT_ELF_CHECK) $@ $(ROUTERBOOT_LOAD_ADDRESS)
 endif
 
 .PHONY: module-versions windows-props modlint
@@ -573,7 +601,11 @@ endif
 ifneq ($(filter rp2350 stm32%,$(PLATFORM)),)
 	arm-none-eabi-objcopy -O binary -R .bss -R .tbss -R '.tbss.*' -R .ARM.attributes -R '.debug*' $(TARGET) $(TARGETDIR)/fw.bin
 endif
-ifeq ($(PLATFORM),ipq6010)
+ifeq ($(PLATFORM),ipq4018)
+	$(BAREMETAL_GCC) $(BAREMETAL_CFLAGS) --specs=picolibc.specs -nostartfiles -Wl,--gc-sections,--build-id=none,--no-warn-rwx-segments \
+	    -Wl,--defsym=runtime_base=$(BOARD_RUNTIME_BASE),--defsym=runtime_ram_size=$(BOARD_RUNTIME_RAM_SIZE),--defsym=ddr_size=$(subst MB,M,$(BOARD_RAM_SIZE)) -T $(IPQ4018_LD) \
+	    -o $@ $(BAREMETAL_OBJS) $(D_OUTPUT) $(VENDOR_OBJS) -lm
+else ifeq ($(PLATFORM),ipq6010)
 	$(BAREMETAL_GCC) -nostartfiles -specs=nosys.specs -Wl,--gc-sections,--build-id=none,--no-warn-rwx-segments \
 	    $(IPQ6010_LAYOUT) -Wl,-T,$(IPQ6010_LD) \
 	    -o $@ $(BAREMETAL_OBJS) $(D_OUTPUT) $(VENDOR_OBJS) -lm
@@ -586,7 +618,7 @@ ifneq ($(filter esp%,$(PLATFORM)),)
 	@echo "=== D object ready: $(TARGET) ==="
 	@echo "To build flashable firmware:  make esp-idf-build PLATFORM=$(PLATFORM)$(if $(BOARD), BOARD=$(BOARD)) CONFIG=$(CONFIG)"
 	@echo "To flash:                     make esp-flash PLATFORM=$(PLATFORM)$(if $(BOARD), BOARD=$(BOARD))"
-else ifeq ($(filter bl808 bk7231n ipq6010,$(PLATFORM)),)
+else ifeq ($(filter bl808 bk7231n ipq4018 ipq6010,$(PLATFORM)),)
 	-@$(BINSTATS) $(TARGET) $(if $(BINSTATS_IMAGE),--image $(TARGETDIR)/$(BINSTATS_IMAGE)) $(BINSTATS_LEDGER)
 endif
 	@tmp=$$(mktemp "$(BUILD_STAMP).XXXXXX") && printf 'STAMPED_FLAGS := |%s|\nSTAMPED_SOURCES := %s\n' "$$OW_STAMP_FLAGS" "$$OW_STAMP_SOURCES" > "$$tmp" && $(call publish_tmp,$(BUILD_STAMP))
