@@ -3,12 +3,11 @@ module driver.boards.hap_ax2;
 version (HapAx2):
 
 import urt.driver.ethernet : EthLinkInfo;
-import urt.driver.ipq6010.ethernet : set_conduit_address, set_conduit_link;
+import urt.driver.qualcomm.ethernet : set_conduit_link;
 import urt.time;
 
 import manager.plugin;
 
-import driver.boards.hap_ax2_identity : board_base_mac;
 import driver.switches : ForwardingDomain;
 import driver.switches.ipq6010 : init_switch = init, poll_link, switch_driver;
 
@@ -18,13 +17,7 @@ struct HapAx2Module
 {
     mixin DeclareStaticModule!"board.hap_ax2";
 
-    static void init() nothrow @nogc
-    {
-        ubyte[6] address;
-        if (board_base_mac(address))
-            set_conduit_address(address);
-        service_switch();
-    }
+    static void init() nothrow @nogc { service_switch(); }
     static void pre_update() nothrow @nogc { service_switch(); }
 }
 

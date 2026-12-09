@@ -1,7 +1,6 @@
 module manager.system;
 
 import urt.array;
-import urt.driver.reset : has_download_mode, system_reset_to_bootloader;
 import urt.log;
 import urt.mem;
 import urt.mem.pagepool;
@@ -14,7 +13,7 @@ import urt.variant : Variant;
 
 import manager.bootguard : boot_guard_status;
 
-import driver.system : reset_reason, system_reboot;
+import driver.system : has_download_mode, reset_reason, system_reboot, system_reset_to_bootloader;
 
 import manager : get_module, g_app;
 import manager.console.session;

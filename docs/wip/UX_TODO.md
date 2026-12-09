@@ -3,6 +3,13 @@
 Client-visible changes land here as dated task sections; UX clients (sync consumers) work
 through them and remove sections as they are absorbed.
 
+## 2026-12-09: MikroTik node IDs come from the serial
+
+Every RouterBOOT board derives its node ID (and the `openwatt-XXXX` hostname) one way: a hex
+serial parses, any other printable serial hashes, and the MAC stands in otherwise. The hEX S used
+to parse only exactly 12 uppercase hex digits and fall back to the MAC, so a hEX S with any other
+serial, or a hAP ax2 with a hex one, gets a new ID and appears as a new node.
+
 ## 2026-12-01: charge-session estimates move from the vehicle to the energy device
 
 - `battery.session_delivered` and `battery.soc_floor` no longer appear on a `Vehicle` device.

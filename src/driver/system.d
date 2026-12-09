@@ -10,6 +10,9 @@ enum ResetClass : ubyte
     deliberate,     // a reset we or the operator asked for
 }
 
+version (RouterBoot)     public import driver.routerboot : has_download_mode, system_reset_to_bootloader;
+else                     public import urt.driver.reset : has_download_mode, system_reset_to_bootloader;
+
 version (Windows)        public import driver.windows.system;
 else version (linux)     public import driver.linux.system;
 else version (Espressif) public import driver.esp32.system;

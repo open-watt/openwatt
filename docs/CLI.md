@@ -208,8 +208,9 @@ node keeps running.
 
 **Platform notes**
 
-- RouterBOOT boards: `bootloader=` arms RouterBOOT's "try Ethernet once" instead. The next boot
-  asks BOOTP/TFTP for an image and falls back to the image in flash when nobody answers.
+- hEX S: `bootloader=` arms RouterBOOT's "try Ethernet once" instead. The next boot asks
+  BOOTP/TFTP for an image and falls back to the image in flash when nobody answers. The other
+  RouterBOOT boards read their factory data without writing flash, and have no bootloader mode.
 - BL808: `bootloader=` enters the boot ROM's UART/USB download mode, which the vendor flash tools
   speak.
 
