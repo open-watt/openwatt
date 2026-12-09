@@ -311,6 +311,14 @@ jobs:
             bin/${{ matrix.build_name || matrix.platform }}_release/fw.uf2
           ota-path: ${{ matrix.ota_image && format('bin/{0}_release/{1}', matrix.build_name || matrix.platform, matrix.ota_image) || '' }}
 
+      - name: Upload ELF
+        if: ${{ !cancelled() && steps.measure.outcome == 'success' }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: elf_${{ matrix.size_key || matrix.platform }}
+          path: bin/${{ matrix.build_name || matrix.platform }}_release/openwatt
+          retention-days: 7
+
   report-binary-sizes:
     runs-on: ubuntu-latest
     needs: [baremetal, cross-esp]
@@ -538,3 +546,13 @@ jobs:
             ${{ env.BIN_DIR }}/bootloader.bin
             ${{ env.BIN_DIR }}/partition-table.bin
             ${{ env.BIN_DIR }}/ota_data_initial.bin
+
+      - name: Upload ELF
+        if: ${{ !cancelled() && steps.measure.outcome == 'success' }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: elf_${{ matrix.target.size_key || matrix.target.name }}
+          path: |
+            obj/${{ matrix.target.name }}${{ matrix.target.board && format('_{0}', matrix.target.board) || '' }}_release${{ matrix.target.coredump && '_coredump' || '' }}/esp-idf/openwatt.elf
+            obj/${{ matrix.target.name }}${{ matrix.target.board && format('_{0}', matrix.target.board) || '' }}_release${{ matrix.target.coredump && '_coredump' || '' }}/esp-idf/openwatt.map
+          retention-days: 7
