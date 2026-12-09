@@ -74,9 +74,12 @@ endif
 
 # -- Module selection ----------------------------------------------------
 
+# The storage driver.fs mounts at the root; a platform with none leaves fs out.
+FS_BACKEND := $(if $(filter windows linux ubuntu freebsd,$(OS)),host,$(if $(filter 1,$(USE_SPIFFS)),spiffs,$(if $(filter 1,$(USE_LITTLEFS)),littlefs,$(if $(and $(filter bk7231n,$(PLATFORM)),$(BK_TUYA_UF_LIB)),uf))))
+
 # What urt lacks on this platform cannot be selected; a board.mk drops more from its default set with BOARD_WITHOUT.
 override PLATFORM_WITHOUT += $(if $(filter 1,$(USE_MBEDTLS))$(filter windows,$(OS)),,aes_gcm) \
-    $(if $(filter 1,$(USE_SPIFFS) $(USE_LITTLEFS))$(filter windows linux ubuntu freebsd,$(OS))$(if $(filter bk7231n,$(PLATFORM)),$(BK_TUYA_UF_LIB)),,fs) \
+    $(if $(FS_BACKEND),,fs) \
     $(if $(filter windows linux ubuntu,$(OS))$(filter bk7231n bk7231t bl808 esp32 esp32-s2 esp32-s3 esp32-s31 esp32-c2 esp32-c3 esp32-c5 esp32-c6,$(PLATFORM)),,wifi_radio) \
     $(if $(filter windows,$(OS))$(filter bk7231t,$(PLATFORM)),wifi_ap)
 

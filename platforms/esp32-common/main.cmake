@@ -44,6 +44,13 @@ set(ESP32_SYS_SOURCES "${ESP32_SYS_DIR}/main.c"
 if(IDF_LOG_ENABLED)
     list(APPEND ESP32_SYS_SOURCES "${ESP32_SYS_DIR}/idf_log.c")
 endif()
+set(OW_FS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../src/driver/fs")
+if(OW_FS AND USE_LITTLEFS)
+    list(APPEND ESP32_SYS_SOURCES "${OW_FS_DIR}/littlefs_glue.c")
+endif()
+if(OW_FS AND USE_SPIFFS)
+    list(APPEND ESP32_SYS_SOURCES "${OW_FS_DIR}/spiffs_glue.c")
+endif()
 
 idf_component_register(SRCS ${ESP32_SYS_SOURCES}
                        INCLUDE_DIRS ""

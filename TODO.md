@@ -410,6 +410,32 @@ deferred these:
   400 ms on BL808/BL618); STM32 F4/F7 stall flash-resident handlers for a 128/256 KiB sector erase
   (1-4 s). Keeping the interrupt path in RAM would let interrupts run during an erase.
 
+## Async filesystem (2026-12-09)
+
+`manager.fs` and the `driver.fs` backends are built and unit-tested but nothing uses them yet;
+callers still go through `urt.file`.
+
+- **Step 2, switch callers**: register `FileSystemModule` in `plugin.d`, mount the platform's
+  backend at `/` during boot, and move config load/save, console history, the file server, OTA
+  staging and profiles onto `manager.fs`. Whole-file load/save needs async composites over
+  open/read/close. A missing root mount at boot is a degraded state to report, not a fatal one.
+- **Step 3, delete urt's copies**: urt's backends, `urt.fs.flat_directory`, the littlefs C glue,
+  the SPIFFS section of `idf_shim.c` and the Tuya UF wrappers go. The vendored littlefs, the Beken
+  `--wrap` of UF's `Malloc`/`Free`/`PrintErrLog` and `urt_beken_uf_log` stay in urt until then;
+  move them to OpenWatt with the last caller.
+- **Worker executor**: only the inline executor exists, so a slow flash erase blocks the main
+  loop. A worker thread executor (urt#480's thread model) completes off-thread; `complete()`
+  already publishes with release and rings the doorbell.
+- **`await_file` cannot be aborted** while a request is pending: an aborted fibre's `yield`
+  returns at once, so the loop spins until the backend completes. It needs a cancel path, or
+  abort must wait.
+- **Not ported from urt.file**: `copy_file`, `get_temp_filename`, `get_path`,
+  `sync_directory`, and SPIFFS's direct IDF mount at a VFS path. Port them when a caller needs one.
+- **Windows host rename is not atomic**: the destination is deleted before urt's `rename_file`; use
+  `MoveFileExW(MOVEFILE_REPLACE_EXISTING)` and advertise `atomic_replace`.
+- **BL808 littlefs and BK UF format run inline** on the main loop (ESP formats on its own FreeRTOS
+  task); they move to the worker executor that comes with urt#480.
+
 ## Flow-control duplication (2026-10-08)
 
 Windows, retransmit, backoff and rate machinery is reimplemented per protocol. Each cluster wants
