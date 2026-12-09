@@ -2623,6 +2623,8 @@ telnet console and passes Ethernet loopback on hardware.
   but no bite has been observed to reset the board, and RouterBOOT boots flash afterwards, so the
   RAM image and its boot-guard record are lost until there is a flash image.
 - **The runtime window is 16 MB of the board's 128 MB** (`BOARD_RUNTIME_RAM_SIZE`).
+- **The panel bindings are untested on hardware**: the PWR and USR LEDs and the RES/WPS and MODE
+  buttons follow the OpenWrt device tree.
 - **Ethernet only works after a netboot.** uRT adopts the EDMA rings RouterBOOT left running and
   finds the live TX queue by the TFTP ACK it last sent; a flash boot needs a full ESS and EDMA
   bring-up. When no queue passes the test, `start_dma` fails on every open without saying
