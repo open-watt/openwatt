@@ -10,7 +10,8 @@ import urt.time;
 import manager : g_app;
 import manager.plugin;
 
-import driver.switches.ipq4018 : poll_link;
+import driver.switches : ForwardingDomain;
+import driver.switches.ipq4018 : poll_link, switch_driver;
 
 nothrow @nogc:
 
@@ -25,12 +26,23 @@ private:
 
 struct SwitchService
 {
+    bool ready;
+
     void service(MonoTime scheduled) nothrow @nogc
     {
-        EthLinkInfo info;
-        immutable up = poll_link(info);
-        set_conduit_link(up, info);
-        immutable next = next_periodic_deadline(scheduled.ticks, msecs(100).ticks, getTime().ticks);
+        if (!ready)
+        {
+            enum ports = switch_driver.ports;
+            const ForwardingDomain[1] domains = [ForwardingDomain(ports, ports, ports, ports, false)];
+            ready = switch_driver.configure(domains[]);
+        }
+        if (ready)
+        {
+            EthLinkInfo info;
+            immutable up = poll_link(info);
+            set_conduit_link(up, info);
+        }
+        immutable next = next_periodic_deadline(scheduled.ticks, msecs(ready ? 100 : 1000).ticks, getTime().ticks);
         g_app.schedule(MonoTime(next), &service);
     }
 }

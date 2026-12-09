@@ -2532,6 +2532,9 @@ Hanging improvements to the three RouterBOOT boards: the hEX S (RB760iGS, MT7621
   run one conduit plus a `driver.switches` driver; converge the hEX S on that model.
 - **The RouterBOOT ELF check does not verify `e_flags`.** ARM ELF records its EABI version and
   float ABI there; check them against the build.
+- **The hAP switches never learn addresses.** The ac2 and ax2 run one domain with learning off, so
+  every jack-to-jack frame floods to all jacks and to the CPU's EDMA ring. Program the CPU port and
+  enable learning.
 - **The hAP boards poll their switch's link every 100 ms.** No link interrupt is wired from the
   ac2's QCA8K or the ax2's PHYs; find one and drop the timer.
 - **The hAP boards duplicate their switch service.** `SwitchService` in `hap_ac2.d` and
