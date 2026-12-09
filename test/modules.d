@@ -47,6 +47,8 @@ int main(string[] args)
         expect("preset binary only", ["FEATURES=" ~ preset, "WITHOUT=pcap_cli"], ["pcap_binary"], ["pcap_cli"]);
         expect("preset no capture", ["FEATURES=" ~ preset, "WITHOUT=pcap"], ["sync"], ["pcap", "pcap_binary", "pcap_cli"]);
     }
+    expect("zigbee without ezsp", ["MODULES=zigbee"], ["zigbee", "profile"], ["ezsp", "zigbee_ezsp"]);
+    expect("zigbee over ezsp", ["MODULES=zigbee_ezsp"], ["zigbee", "ezsp", "zigbee_ezsp"]);
     expect("with", ["WITH=sfp", "WITHOUT=rdp"], ["sfp"], ["rdp"]);
     expect("without required", ["MODULES=mqtt", "WITHOUT=tcp"], [], [], "WITHOUT=tcp: required by mqtt (MODULES)");
     expect("unknown", ["WITH=ipp"], [], [], "unknown module 'ipp'; did you mean ip?");
