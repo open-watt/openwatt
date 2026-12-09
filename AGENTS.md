@@ -393,7 +393,7 @@ Protocol implementations. Several protocols carry their own packet interface (`i
 - **GoodWe** (`protocol/goodwe/`): AA55 vendor protocol decoder + binding.
 
 **Wireless / radio:**
-- **Zigbee** (`protocol/zigbee/`): full stack — `iface.d` packet interface, `aps.d` APS layer, `coordinator.d` network formation / security / join handling, `router.d` ZDO base, `controller.d` async node-interview loop, `client.d` runtime Node/Endpoint objects, `zcl.d` / `zdo.d` cluster and discovery handling.
+- **Zigbee** (`protocol/zigbee/`): full stack — `iface.d` packet interface over a backend (`ezsp.d` drives an EZSP NCP), `aps.d` APS layer, `coordinator.d` network formation / security / join handling, `router.d` ZDO base, `controller.d` async node-interview loop, `client.d` runtime Node/Endpoint objects, `zcl.d` / `zdo.d` cluster and discovery handling.
 - **EZSP** (`protocol/ezsp/`): EmberZNet Serial Protocol driver — `client.d` command queue, `ashv2.d` ASHv2 framing over serial (BaseInterface), `commands.d` command definitions. Consumed by Zigbee, not used standalone.
 - **BLE** (`protocol/ble/`): Bluetooth LE link layer as a packet interface, advert dispatch, client/device objects. Tesla vehicle session logic also lives here (see [[tesla_ble_architecture]]).
 

@@ -27,10 +27,14 @@ import manager.plugin;
 import manager.profile;
 import manager.sample.spec : stream_be_context, stream_le_context;
 
-import protocol.ezsp;
-import protocol.ezsp.client;
+version (zigbee_ezsp)
+{
+    import protocol.ezsp;
+    import protocol.ezsp.client;
+    import protocol.ezsp.commands;
+    import protocol.zigbee.coordinator;
+}
 import protocol.zigbee.client;
-import protocol.zigbee.coordinator;
 import protocol.zigbee.controller;
 import protocol.zigbee.router;
 import protocol.zigbee.zcl;
@@ -365,11 +369,13 @@ nothrow @nogc:
         g_app.console.register_collection!ZigbeeInterface();
         g_app.console.register_collection!ZigbeeNode();
         g_app.console.register_collection!ZigbeeRouter();
-        g_app.console.register_collection!ZigbeeCoordinator();
+        version (zigbee_ezsp)
+            g_app.console.register_collection!ZigbeeCoordinator();
         g_app.console.register_collection!ZigbeeEndpoint();
         g_app.console.register_collection!ZigbeeController();
 
-        g_app.console.register_command!scan("/protocol/zigbee", &this);
+        version (zigbee_ezsp)
+            g_app.console.register_command!scan("/protocol/zigbee", &this);
         g_app.console.register_command!(nodes_print, "nodes")("/protocol/zigbee", &this);
         g_app.console.register_command!(zcl_read, "read")("/protocol/zigbee", &this);
         g_app.console.register_command!(zcl_write, "write")("/protocol/zigbee", &this);
@@ -635,23 +641,23 @@ nothrow @nogc:
             c.work_pending();
     }
 
-    // some useful tools zigbee...
-    import protocol.ezsp.commands;
-
-    // /protocol/zigbee/scan command
-    EnergyScanState scan(Session session, const(char)[] ezsp_client, Nullable!bool energy_scan)
+    version (zigbee_ezsp)
     {
-        EZSPClient c = Collection!EZSPClient().get(ezsp_client);
-        if (!c)
+        // /protocol/zigbee/scan command
+        EnergyScanState scan(Session session, const(char)[] ezsp_client, Nullable!bool energy_scan)
         {
-            session.write_line("EZSP client does not exist: ", ezsp_client);
-            return null;
-        }
+            EZSPClient c = Collection!EZSPClient().get(ezsp_client);
+            if (!c)
+            {
+                session.write_line("EZSP client does not exist: ", ezsp_client);
+                return null;
+            }
 
-        EnergyScanState state = alloc!EnergyScanState(session, c);
-        c.set_message_handler(&state.message_handler);
-        c.send_command!EZSP_StartScan(&state.start_scan, energy_scan ? EzspNetworkScanType.ENERGY_SCAN : EzspNetworkScanType.ACTIVE_SCAN, 0x07FFF800, energy_scan ? 1 : 3);
-        return state;
+            EnergyScanState state = alloc!EnergyScanState(session, c);
+            c.set_message_handler(&state.message_handler);
+            c.send_command!EZSP_StartScan(&state.start_scan, energy_scan ? EzspNetworkScanType.ENERGY_SCAN : EzspNetworkScanType.ACTIVE_SCAN, 0x07FFF800, energy_scan ? 1 : 3);
+            return state;
+        }
     }
 
     CommandState nodes_print(Session session)
@@ -957,102 +963,105 @@ private:
 
 __gshared ushort tuya_seq = 0x8000; // shared between tuya_read and tuya_write, offset from controller's counter
 
-final class EnergyScanState : CommandState
+version (zigbee_ezsp)
 {
-nothrow @nogc:
-
-    ~this() {}
-
-    CommandCompletionState state = CommandCompletionState.in_progress;
-
-    EZSPClient client;
-    bool finished = false;
-
-    MonoTime start_time;
-
-    this(Session session, EZSPClient client)
+    final class EnergyScanState : CommandState
     {
-        super(session, null);
-        this.client = client;
-        start_time = getTime();
-    }
+    nothrow @nogc:
 
-    override CommandCompletionState update()
-    {
-        if (state == CommandCompletionState.cancel_requested)
+        ~this() {}
+
+        CommandCompletionState state = CommandCompletionState.in_progress;
+
+        EZSPClient client;
+        bool finished = false;
+
+        MonoTime start_time;
+
+        this(Session session, EZSPClient client)
         {
-            client.send_command!EZSP_StopScan(&stop_scan);
-            state = CommandCompletionState.cancel_pending;
-        }
-        else if (getTime() - start_time > 5.seconds)
-        {
-            session.write_line("Zigbee scan timed out");
-            state = CommandCompletionState.timeout;
+            super(session, null);
+            this.client = client;
+            start_time = getTime();
         }
 
-        return state;
-    }
-
-    override void request_cancel()
-    {
-        if (state == CommandCompletionState.in_progress)
-            state = CommandCompletionState.cancel_requested;
-    }
-
-    void start_scan(sl_status state)
-    {
-        if (state != sl_status.OK)
+        override CommandCompletionState update()
         {
-            session.write_line("Zigbee scan failed: ", state);
-            this.state = CommandCompletionState.error;
+            if (state == CommandCompletionState.cancel_requested)
+            {
+                client.send_command!EZSP_StopScan(&stop_scan);
+                state = CommandCompletionState.cancel_pending;
+            }
+            else if (getTime() - start_time > 5.seconds)
+            {
+                session.write_line("Zigbee scan timed out");
+                state = CommandCompletionState.timeout;
+            }
+
+            return state;
         }
-        else
-            session.write_line("Zigbee scan started");
-    }
 
-    void stop_scan(EmberStatus status)
-    {
-        // the scan is stopped...
-        assert(false, "TODO: test this!");
-
-        // flag as finished, but maybe we should flag an error state to emit a message or something?
-        state = CommandCompletionState.cancelled;
-    }
-
-    void message_handler(ubyte sequence, ushort command, const(ubyte)[] message) nothrow @nogc
-    {
-        switch (command)
+        override void request_cancel()
         {
-            case EZSP_EnergyScanResultHandler.Command:
-                EZSP_EnergyScanResultHandler.Response r;
-                if (message.ezsp_deserialise(r) == 0)
-                    return;
-                session.writef("Energy scan: channel {0} = {1}dBm\n", r.channel, r.maxRssiValue);
-                break;
-            case EZSP_NetworkFoundHandler.Command:
-                EZSP_NetworkFoundHandler.Response r;
-                if (message.ezsp_deserialise(r) == 0)
-                    return;
-                session.writef("Network found: channel={0} PAN-ID={1,04x} ({2, 0}) {'ALLOW-JOIN', ?3} - lqi: {4}({5}dBm)\n", r.networkFound.channel, r.networkFound.panId, cast(void[])r.networkFound.extendedPanId[], r.networkFound.allowingJoin, r.lastHopLqi, r.lastHopRssi);
-                break;
-            case EZSP_ScanCompleteHandler.Command:
-                EZSP_ScanCompleteHandler.Response r;
-                if (message.ezsp_deserialise(r) == 0)
-                    return;
-                if (r.status == EmberStatus.SUCCESS)
-                {
-                    session.write_line("Zigbee scan complete");
-                    state = CommandCompletionState.finished;
-                }
-                else
-                {
-                    session.write_line("Zigbee scan failed at channel: ", r.channel);
-                    state = CommandCompletionState.error;
-                }
-                break;
-            default:
-                session.writef("Zigbee message: {0} 0x{1,04x} - {2}", sequence, command, cast(void[])message);
-                break;
+            if (state == CommandCompletionState.in_progress)
+                state = CommandCompletionState.cancel_requested;
+        }
+
+        void start_scan(sl_status state)
+        {
+            if (state != sl_status.OK)
+            {
+                session.write_line("Zigbee scan failed: ", state);
+                this.state = CommandCompletionState.error;
+            }
+            else
+                session.write_line("Zigbee scan started");
+        }
+
+        void stop_scan(EmberStatus status)
+        {
+            // the scan is stopped...
+            assert(false, "TODO: test this!");
+
+            // flag as finished, but maybe we should flag an error state to emit a message or something?
+            state = CommandCompletionState.cancelled;
+        }
+
+        void message_handler(ubyte sequence, ushort command, const(ubyte)[] message) nothrow @nogc
+        {
+            switch (command)
+            {
+                case EZSP_EnergyScanResultHandler.Command:
+                    EZSP_EnergyScanResultHandler.Response r;
+                    if (message.ezsp_deserialise(r) == 0)
+                        return;
+                    session.writef("Energy scan: channel {0} = {1}dBm\n", r.channel, r.maxRssiValue);
+                    break;
+                case EZSP_NetworkFoundHandler.Command:
+                    EZSP_NetworkFoundHandler.Response r;
+                    if (message.ezsp_deserialise(r) == 0)
+                        return;
+                    session.writef("Network found: channel={0} PAN-ID={1,04x} ({2, 0}) {'ALLOW-JOIN', ?3} - lqi: {4}({5}dBm)\n", r.networkFound.channel, r.networkFound.panId, cast(void[])r.networkFound.extendedPanId[], r.networkFound.allowingJoin, r.lastHopLqi, r.lastHopRssi);
+                    break;
+                case EZSP_ScanCompleteHandler.Command:
+                    EZSP_ScanCompleteHandler.Response r;
+                    if (message.ezsp_deserialise(r) == 0)
+                        return;
+                    if (r.status == EmberStatus.SUCCESS)
+                    {
+                        session.write_line("Zigbee scan complete");
+                        state = CommandCompletionState.finished;
+                    }
+                    else
+                    {
+                        session.write_line("Zigbee scan failed at channel: ", r.channel);
+                        state = CommandCompletionState.error;
+                    }
+                    break;
+                default:
+                    session.writef("Zigbee message: {0} 0x{1,04x} - {2}", sequence, command, cast(void[])message);
+                    break;
+            }
         }
     }
 }

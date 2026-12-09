@@ -1086,6 +1086,9 @@
     <DCompile Include="src\protocol\zigbee\coordinator.d">
       <Filter>src\protocol\zigbee</Filter>
     </DCompile>
+    <DCompile Include="src\protocol\zigbee\ezsp.d">
+      <Filter>src\protocol\zigbee</Filter>
+    </DCompile>
     <DCompile Include="src\protocol\zigbee\iface.d">
       <Filter>src\protocol\zigbee</Filter>
     </DCompile>

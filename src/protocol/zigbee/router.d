@@ -11,7 +11,8 @@ import urt.string;
 import manager;
 import manager.collection;
 
-import protocol.ezsp.client;
+version (zigbee_ezsp)
+    import protocol.ezsp.client;
 import protocol.zigbee;
 import protocol.zigbee.client;
 import protocol.zigbee.aps;
@@ -103,54 +104,56 @@ protected:
     override CompletionStatus shutdown()
         => super.shutdown();
 
-    final inout(EZSPClient) get_ezsp() inout pure
+    version (zigbee_ezsp)
     {
-        if (auto i = zigbee_iface())
-            return i.ezsp_client;
-        return null;
-    }
-
-    void subscribe_client(EZSPClient client, bool subscribe)
-    {
-        client.set_callback_handler!EZSP_IdConflictHandler(subscribe ? &id_conflict_handler : null);
-        client.set_callback_handler!EZSP_IncomingRouteErrorHandler(subscribe ? &incoming_route_error_handler : null);
-        client.set_callback_handler!EZSP_PollHandler(subscribe ? &poll_handler : null);
-    }
-
-    final void id_conflict_handler(EmberNodeId id)
-    {
-        log.warningf("Zigbee: NCP detected an address conflict for node {0,04x}; dropping its local mapping", id);
-        get_module!ZigbeeProtocolModule.detach_node(pan_id, id);
-    }
-
-    final void incoming_route_error_handler(EmberStatus status, EmberNodeId target)
-    {
-        // TODO: this is called when a route error message is received.
-        //       the error indicates that a problem routing to or from the target node was encountered.
-        version (DebugZigbee)
-            log.debugf("incoming route error from target {0,04x} - status: {1}", target, status);
-    }
-
-    final void poll_handler(EmberNodeId childId, bool transmitExpected)
-    {
-        version (DebugZigbee)
-            log.debugf("receive poll request from {0,04x} - transmit_expected: {1}", childId, transmitExpected);
-
-        ZigbeeProtocolModule* mod_zb = get_module!ZigbeeProtocolModule;
-        NodeMap* n = mod_zb.find_node(pan_id, childId);
-        if (n)
+        final inout(EZSPClient) get_ezsp() inout pure
         {
-            // only a sleepy child polls; classify an unknown node from its behaviour rather than
-            // waiting on a node descriptor exchange that needs this classification to succeed
-            if (n.desc.type == NodeType.unknown)
+            if (auto i = zigbee_iface())
+                return i.ezsp_client;
+            return null;
+        }
+
+        void subscribe_client(EZSPClient client, bool subscribe)
+        {
+            client.set_callback_handler!EZSP_IdConflictHandler(subscribe ? &id_conflict_handler : null);
+            client.set_callback_handler!EZSP_IncomingRouteErrorHandler(subscribe ? &incoming_route_error_handler : null);
+            client.set_callback_handler!EZSP_PollHandler(subscribe ? &poll_handler : null);
+        }
+
+        final void id_conflict_handler(EmberNodeId id)
+        {
+            log.warningf("Zigbee: NCP detected an address conflict for node {0,04x}; dropping its local mapping", id);
+            get_module!ZigbeeProtocolModule.detach_node(pan_id, id);
+        }
+
+        final void incoming_route_error_handler(EmberStatus status, EmberNodeId target)
+        {
+            // TODO: this is called when a route error message is received.
+            //       the error indicates that a problem routing to or from the target node was encountered.
+            version (DebugZigbee)
+                log.debugf("incoming route error from target {0,04x} - status: {1}", target, status);
+        }
+
+        final void poll_handler(EmberNodeId childId, bool transmitExpected)
+        {
+            version (DebugZigbee)
+                log.debugf("receive poll request from {0,04x} - transmit_expected: {1}", childId, transmitExpected);
+
+            ZigbeeProtocolModule* mod_zb = get_module!ZigbeeProtocolModule;
+            NodeMap* n = mod_zb.find_node(pan_id, childId);
+            if (n)
             {
-                n.desc.type = NodeType.sleepy_end_device;
-                arm_extended_timeout(*n);
+                // only a sleepy child polls; classify an unknown node from its behaviour rather than
+                // waiting on a node descriptor exchange that needs this classification to succeed
+                if (n.desc.type == NodeType.unknown)
+                {
+                    n.desc.type = NodeType.sleepy_end_device;
+                    arm_extended_timeout(*n);
+                }
+                mod_zb.note_awake(n);
             }
-            mod_zb.note_awake(n);
         }
     }
-
 
     override ZDOReply handle_zdo_frame(ref const APSFrame aps, const(Packet)* p)
     {

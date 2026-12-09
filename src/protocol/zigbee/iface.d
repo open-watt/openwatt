@@ -7,6 +7,7 @@ import urt.endian;
 import urt.lifetime;
 import urt.log;
 import urt.map;
+import urt.mem;
 import urt.mem.temp;
 import urt.meta.nullable;
 import urt.result;
@@ -18,11 +19,15 @@ import manager;
 import manager.collection;
 import manager.element;
 
-import protocol.ezsp.client;
 import protocol.zigbee;
 import protocol.zigbee.aps;
 import protocol.zigbee.client;
-import protocol.zigbee.coordinator;
+version (zigbee_ezsp)
+{
+    import protocol.ezsp.client;
+    import protocol.zigbee.coordinator;
+    import protocol.zigbee.ezsp;
+}
 
 import router.iface;
 import router.iface.mac;
@@ -53,20 +58,65 @@ EUI64 zigbee_multicast_addr(ushort group)
     => EUI64(0x3, 0, 0, 0, 0, 0, group >> 8, cast(ubyte)group);
 
 
-enum uint queue_timeout = 10_000; // milliseconds - safety net only; message_sent_handler is the real completion path
+enum uint queue_timeout = 10_000; // milliseconds - safety net only; the backend's delivery report is the real completion path
 
 // IEEE 802.15.4 O-QPSK in the 2.4GHz band; the only PHY zigbee runs on here
 enum ieee802154_phy_bitrate = 250_000;
 
 
+abstract class ZigbeeBackend
+{
+nothrow @nogc:
+
+    this(ZigbeeInterface iface)
+    {
+        this.iface = iface;
+    }
+
+    abstract void release();
+
+    abstract inout(BaseObject) foundation() inout pure;
+
+    abstract CompletionStatus startup();
+    abstract CompletionStatus shutdown();
+
+    abstract void detach();
+
+    abstract ZigbeeResult send(ubyte tag, ref const APSFrame hdr, const(ubyte)[] data, ubyte priority);
+
+    void cancel(ubyte tag) {}
+
+    void update() {}
+
+    abstract void resolve_sender(ushort pan_id, ushort sender);
+
+    abstract ushort pan_id() const pure;
+    abstract ushort node_id() const pure;
+    abstract EUI64 eui() const pure;
+    abstract ubyte channel() const pure;
+
+protected:
+    ZigbeeInterface iface;
+}
+
+
 final class ZigbeeInterface : BaseInterface
 {
-    alias Properties = AliasSeq!(Prop!("ezsp-client", ezsp_client),
+    version (zigbee_ezsp)
+        private alias EzspProperties = AliasSeq!(Prop!("ezsp-client", ezsp_client));
+    else
+        private alias EzspProperties = AliasSeq!();
+
+    alias Properties = AliasSeq!(EzspProperties,
                                  Prop!("max-in-flight", max_in_flight),
                                  Prop!("pan-id", pan_id));
 nothrow @nogc:
 
-    ~this() {}
+    ~this()
+    {
+        if (_backend)
+            _backend.release();
+    }
 
     enum type_name = "zigbee";
     enum path = "/interface/zigbee";
@@ -79,29 +129,20 @@ nothrow @nogc:
 
     // Properties...
 
-    inout(EZSPClient) ezsp_client() inout pure
-        => _ezsp_client;
-    StringResult ezsp_client(EZSPClient value)
+    version (zigbee_ezsp)
     {
-        if (!value)
-            return StringResult("ezsp-client cannot be null");
-        if (_ezsp_client is value)
-            return StringResult.success;
-        if (_subscribed)
+        inout(EZSPClient) ezsp_client() inout pure
+            => _backend ? dyn_cast!EZSPClient(_backend.foundation) : null;
+        StringResult ezsp_client(EZSPClient value)
         {
-            _ezsp_client.unsubscribe(&ezsp_state_change);
-            set_ezsp_callbacks(false);
-            if (is_coordinator)
-                _coordinator.subscribe_client(_ezsp_client, false);
-            _subscribed = false;
+            if (!value)
+                return StringResult("ezsp-client cannot be null");
+            if (ezsp_client is value)
+                return StringResult.success;
+            set_backend(alloc!EzspBackend(this, value));
+            mark_set!(typeof(this), "ezsp-client")();
+            return StringResult.success;
         }
-
-        _ezsp_client = value;
-        _network_status = EmberStatus.NETWORK_DOWN;
-        mark_set!(typeof(this), "ezsp-client")();
-
-        restart();
-        return StringResult.success;
     }
 
     ubyte max_in_flight() const pure
@@ -123,11 +164,17 @@ nothrow @nogc:
         return StringResult.success;
     }
 
-    bool is_coordinator() const pure
-        => _coordinator !is null;
-
     ushort pan_id() const pure
-        => _coordinator ? _coordinator.pan_id : 0;
+        => _backend ? _backend.pan_id : 0;
+
+    ushort node_id() const pure
+        => _backend ? _backend.node_id : 0xFFFE;
+
+    EUI64 eui() const pure
+        => _backend ? _backend.eui : EUI64.broadcast;
+
+    bool network_up() const pure
+        => _network_up;
 
     // API...
 
@@ -142,6 +189,7 @@ nothrow @nogc:
                 pm.callback(msg_handle, reason);
             _pending.remove(t);
         }
+        _backend.cancel(t);
         _queue.abort(t);
     }
 
@@ -157,17 +205,20 @@ nothrow @nogc:
     final override ubyte tx_floor() const
         => _queue.floor();
 
-//package: // TODO: should this be hidden in some way?
-    void attach_coordiantor(ZigbeeCoordinator coordinator)
+    version (zigbee_ezsp)
     {
-        _coordinator = coordinator;
-        mark_set!(typeof(this), "pan-id")();
-        restart();
-    }
+        bool is_coordinator() const pure
+            => _coordinator !is null;
 
-    package void network_state_changed()
-    {
-        mark_set!(typeof(this), "pan-id")();
+        void attach_coordiantor(ZigbeeCoordinator coordinator)
+        {
+            _coordinator = coordinator;
+            mark_set!(typeof(this), "pan-id")();
+            restart();
+        }
+
+        package inout(ZigbeeCoordinator) coordinator() inout pure
+            => _coordinator;
     }
 
 protected:
@@ -177,82 +228,33 @@ protected:
         => 8;
 
     override bool validate() const
-        => _ezsp_client !is null;
+        => _backend !is null && _backend.foundation !is null;
 
     override CompletionStatus startup()
     {
-        if (!_ezsp_client.running)
-            return CompletionStatus.continue_;
+        CompletionStatus s = _backend.startup();
+        if (s != CompletionStatus.complete)
+            return s;
 
-        if (!_subscribed)
-            set_ezsp_callbacks(true);
-
-        if (is_coordinator)
-        {
-            if (_coordinator.ready)
-            {
-                _ezsp_client.subscribe(&ezsp_state_change);
-                _coordinator.subscribe_client(_ezsp_client, true);
-                _subscribed = true;
-                _queue.init(_max_in_flight, _max_in_flight > 1 ? 1 : 0, PCP.vo, this);
-                _queue.set_queue_timeout(queue_timeout.msecs);
-                _queue.set_transport_timeout(queue_timeout.msecs);
-                return CompletionStatus.complete;
-            }
-        }
-        else
-        {
-            if (_ezsp_client.stack_type == EZSPStackType.coordinator)
-            {
-                writeError("EZSP device must run router firmware be used as an interface");
-                return CompletionStatus.error;
-            }
-
-            _ezsp_client.subscribe(&ezsp_state_change);
-            _subscribed = true;
-
-            writeError("Zigbee router mode is not implemented");
-            return CompletionStatus.error;
-        }
-        return CompletionStatus.continue_;
+        _queue.init(_max_in_flight, _max_in_flight > 1 ? 1 : 0, PCP.vo, this);
+        _queue.set_queue_timeout(queue_timeout.msecs);
+        _queue.set_transport_timeout(queue_timeout.msecs);
+        return CompletionStatus.complete;
     }
 
     override void online()
     {
         super.online();
-
-        // the radio's O-QPSK PHY rate, not the host UART's; the NCP link is never the constraint here
         set_link_speed(ieee802154_phy_bitrate);
     }
 
     override CompletionStatus shutdown()
     {
-        // if the network is still up, leave before tearing down context
-        if (_ezsp_client && _network_status == EmberStatus.NETWORK_UP)
+        if (_backend)
         {
-            if (_ezsp_client.running)
-            {
-                if (!_leave_sent)
-                {
-                    _ezsp_client.send_command!EZSP_LeaveNetwork(null);
-                    _leave_sent = true;
-                }
-                // wait for status_handler to confirm NETWORK_DOWN
-                return CompletionStatus.continue_;
-            }
-
-            _network_status = EmberStatus.NETWORK_DOWN;
-        }
-        _leave_sent = false;
-
-        set_ezsp_callbacks(false);
-
-        if (_subscribed)
-        {
-            _ezsp_client.unsubscribe(&ezsp_state_change);
-            if (is_coordinator)
-                _coordinator.subscribe_client(_ezsp_client, false);
-            _subscribed = false;
+            CompletionStatus s = _backend.shutdown();
+            if (s != CompletionStatus.complete)
+                return s;
         }
 
         get_module!ZigbeeProtocolModule.detach_all_nodes(this);
@@ -266,36 +268,18 @@ protected:
         _pending.clear();
         _queue.abort_all();
 
-        _last_ping = MonoTime();
-        _counter_pending = false;
-
-        if (_ezsp_client)
-            _network_status = EmberStatus.NETWORK_DOWN;
+        _network_up = false;
 
         return CompletionStatus.complete;
     }
 
     override void update()
     {
-        MonoTime now = getTime();
-
-        _queue.timeout_stale(now);
+        _queue.timeout_stale(getTime());
 
         send_queued_messages();
 
-        // Counter polling - 200ms when idle, 2s hard maximum
-        long ping_elapsed = (now - _last_ping).as!"msecs";
-        if (ping_elapsed >= 2000 || (ping_elapsed >= 200 && !_queue.has_pending() && _queue.in_flight_count() == 0))
-        {
-            _last_ping = now;
-            if (!_counter_pending)
-            {
-                _counter_pending = _ezsp_client.send_command!EZSP_ReadAndClearCounters(
-                    &counter_response_handler, null, pcp_priority_map[PCP.bk], true);
-            }
-        }
-
-        // TODO: should we poll EZSP_NetworkState? or expect the state change callback to inform us?
+        _backend.update();
 
         super.update();
     }
@@ -307,19 +291,11 @@ protected:
         switch (packet.type)
         {
             case PacketType.zigbee_aps:
-                // the APS code follows this switch...
                 break;
 
             case PacketType.zigbee_nwk:
-                if (_ezsp_client)
-                {
-                    writeWarning("Zigbee: cannot send raw NWK frames via EZSP");
-                    goto default;
-                }
-
                 writeWarning("Zigbee: raw NWK transmit is not implemented");
-                packet_free(packet);
-                return -1;
+                return drop_tx(packet);
 
             default:
                 return drop_tx(packet);
@@ -338,7 +314,7 @@ protected:
         version (DebugZigbeeLatency)
         {
             ref const aps = pending.aps;
-            writeDebugf("ZBLAT txreq t={0} dst={1,04x} ep={2,02x} cl={3,04x} tag={4} ezspq={5}", zblat_us(), aps.dst, aps.dst_endpoint, aps.cluster_id, tag, _ezsp_client ? _ezsp_client.queued_count() : 0);
+            writeDebugf("ZBLAT txreq t={0} dst={1,04x} ep={2,02x} cl={3,04x} tag={4}", zblat_us(), aps.dst, aps.dst_endpoint, aps.cluster_id, tag);
         }
 
         send_queued_messages();
@@ -359,7 +335,7 @@ protected:
         ubyte tlv_len = 20;
         tmp[6] = 1; // FCS_TYPE len
         tmp[12] = 3; tmp[14] = 3; // channel
-        tmp[16] = _coordinator.channel;
+        tmp[16] = _backend.channel;
         if (dir == PacketDirection.incoming)
         {
             tmp[20] = 1; tmp[22] = 4; // RSSI
@@ -405,6 +381,106 @@ protected:
         sink(data);
     }
 
+package:
+
+    void network_state_changed()
+    {
+        mark_set!(typeof(this), "pan-id")();
+    }
+
+    void set_network_up(bool up)
+    {
+        _network_up = up;
+    }
+
+    ref IfStatus if_status()
+        => _status;
+
+    void tx_dropped()
+    {
+        add_tx_drop();
+    }
+
+    bool tx_idle() const
+        => !_queue.has_pending() && _queue.in_flight_count() == 0;
+
+    void tx_accepted(ubyte tag, ubyte aps_counter)
+    {
+        if (auto pm = tag in _pending)
+        {
+            pm.aps.counter = aps_counter;
+            _status.tx_bytes += pm.message_length;
+
+            version (DebugZigbeeMessageFlow)
+                writeDebugf("Zigbee: APS       sent ({0,03}) {1,4}ms - {2, 04x}:{3, 02x}->{4, 04x}:{5, 02x} [{6}:{7, 04x}]", tag, (getTime() - pm.send_time).as!"msecs", pm.aps.src, pm.aps.src_endpoint, pm.aps.dst, pm.aps.dst_endpoint, profile_name(pm.aps.profile_id), pm.aps.cluster_id);
+
+            if (pm.callback)
+                pm.callback(tag, MessageState.in_flight);
+        }
+    }
+
+    void tx_complete(ubyte tag, MessageState state)
+    {
+        if (auto pm = tag in _pending)
+        {
+            version (DebugZigbeeLatency)
+                writeDebugf("ZBLAT txair t={0} dst={1,04x} ep={2,02x} cl={3,04x} tag={4} state={5} submit_dt={6}ms", zblat_us(), pm.aps.dst, pm.aps.dst_endpoint, pm.aps.cluster_id, tag, state, (getTime() - pm.send_time).as!"msecs");
+            if (state == MessageState.delivery_failed)
+                writeWarningf("Zigbee: APS delivery FAILED ({0,3}) {1,4}ms - {2, 04x}:{3, 02x}->{4, 04x}:{5, 02x} [{6}:{7, 04x}]", tag, (getTime() - pm.send_time).as!"msecs", pm.aps.src, pm.aps.src_endpoint, pm.aps.dst, pm.aps.dst_endpoint, profile_name(pm.aps.profile_id), pm.aps.cluster_id);
+            else version (DebugZigbeeMessageFlow)
+                writeDebugf("Zigbee: APS  {0} ({1,03}) {2,4}ms - {3, 04x}:{4, 02x}->{5, 04x}:{6, 02x} [{7}:{8, 04x}]", state, tag, (getTime() - pm.send_time).as!"msecs", pm.aps.src, pm.aps.src_endpoint, pm.aps.dst, pm.aps.dst_endpoint, profile_name(pm.aps.profile_id), pm.aps.cluster_id);
+        }
+        _queue.complete(tag, state);
+        send_queued_messages();
+    }
+
+    void receive(ref StackPacket p, EUI64 sender_eui = EUI64())
+    {
+        ref hdr = p.packet.hdr!APSFrame;
+
+        ZigbeeProtocolModule* mod_zb = get_module!ZigbeeProtocolModule;
+        NodeMap* n = mod_zb.find_node(hdr.pan_id, hdr.src);
+        if (!n)
+        {
+            if (sender_eui != EUI64())
+            {
+                n = mod_zb.attach_node(sender_eui, hdr.pan_id, hdr.src);
+                n.via = this;
+            }
+            else
+                _backend.resolve_sender(hdr.pan_id, hdr.src);
+        }
+        else
+        {
+            n.seen();
+            n.lqi = hdr.last_hop_lqi;
+            n.rssi = hdr.last_hop_rssi;
+
+            if (n.device)
+            {
+                if (Element* e = n.device.find_element("status.network.zigbee.rssi"))
+                    e.value = n.rssi;
+                if (Element* e = n.device.find_element("status.network.zigbee.lqi"))
+                    e.value = n.lqi;
+            }
+
+            if (n.desc.type == NodeType.sleepy_end_device)
+            {
+                // TODO: we can try and send some queued messages here?
+            }
+        }
+
+        if (n)
+            mod_zb.note_awake(n);
+
+        version (DebugZigbeeMessageFlow)
+            writeDebugf("Zigbee: APS recv ({0, 03}) - {1, 04x}:{2, 02x}<-{3, 04x}:{4, 02x} [{5}:{6, 04x}] - [{7}]", hdr.counter, hdr.dst, hdr.dst_endpoint, hdr.src, hdr.src_endpoint, profile_name(hdr.profile_id), hdr.cluster_id, p.data);
+        version (DebugZigbeeLatency)
+            writeDebugf("ZBLAT rx    t={0} src={1,04x} ep={2,02x} cl={3,04x}", zblat_us(), hdr.src, hdr.src_endpoint, hdr.cluster_id);
+
+        incoming_packet(&p.packet);
+    }
+
 private:
 
     // the 127-byte PSDU less FCS 2, intra-PAN MAC header 9, NWK header 8, and NWK security 18
@@ -431,22 +507,27 @@ private:
         MonoTime send_time;
     }
 
-    ObjectRef!EZSPClient _ezsp_client;
+    ZigbeeBackend _backend;
+    version (zigbee_ezsp)
+        ZigbeeCoordinator _coordinator;
 
-    // this is used to store the sender EUI64 for the next incoming message
-    EUI64 _sender_eui;
-    package(protocol.zigbee) EmberStatus _network_status;
-    ZigbeeCoordinator _coordinator;
-
-    bool _leave_sent;
-    bool _subscribed;
-    bool _counter_pending;
+    bool _network_up;
     ubyte _max_in_flight = 3;
-
-    MonoTime _last_ping;
 
     PriorityPacketQueue _queue;
     Map!(ubyte, PendingMessage) _pending;
+
+    void set_backend(ZigbeeBackend backend)
+    {
+        if (_backend)
+        {
+            _backend.detach();
+            _backend.release();
+        }
+        _backend = backend;
+        _network_up = false;
+        restart();
+    }
 
     void send_queued_messages()
     {
@@ -454,10 +535,8 @@ private:
         {
             const(ubyte)[] data = cast(const(ubyte)[])frame.packet.data();
 
-            // carry the packet's 802.1p priority (as a rank) into the EZSP queue so a high-priority
-            // response jumps ahead of queued background traffic instead of waiting behind it FIFO
             ubyte priority = pcp_priority_map[frame.pcp];
-            ZigbeeResult result = send_message(frame.tag, frame.packet.hdr!APSFrame, data, priority);
+            ZigbeeResult result = _backend.send(frame.tag, frame.packet.hdr!APSFrame, data, priority);
             if (result != ZigbeeResult.success)
             {
                 add_tx_drop();
@@ -466,136 +545,13 @@ private:
         }
     }
 
-    ZigbeeResult send_message(ubyte tag, ref const APSFrame hdr, const(ubyte)[] data, ubyte priority = 1)
-    {
-        if (_ezsp_client)
-        {
-            if (hdr.type != APSFrameType.data)
-            {
-                writeWarning("Zigbee: cannot send non-data APS frames via EZSP");
-                return ZigbeeResult.unsupported;
-            }
-
-            EmberApsFrame aps;
-            aps.profileId = hdr.profile_id;
-            aps.clusterId = hdr.cluster_id;
-            aps.sourceEndpoint = hdr.src_endpoint;
-            aps.destinationEndpoint = hdr.dst_endpoint;
-            aps.options = hdr.security ? EmberApsOption.ENCRYPTION : EmberApsOption.NONE;
-            aps.sequence = hdr.counter;
-
-            void* user_data = cast(void*)size_t(tag);
-            bool sent;
-            if (hdr.delivery_mode == APSDeliveryMode.broadcast)
-                sent = _ezsp_client.send_command!EZSP_SendBroadcast(&send_message_response, EmberNodeId(hdr.dst), aps, 0, tag, data, user_data, priority);
-            else if (hdr.delivery_mode == APSDeliveryMode.group)
-            {
-                aps.groupId = hdr.dst;
-                sent = _ezsp_client.send_command!EZSP_SendMulticast(&send_message_response, aps, 0, 7, tag, data, user_data, priority);
-            }
-            else
-            {
-                aps.options |= EmberApsOption.RETRY;
-
-                NodeMap* n = get_module!ZigbeeProtocolModule.find_node(hdr.pan_id, hdr.dst);
-                if (!n)
-                    aps.options |= EmberApsOption.ENABLE_ROUTE_DISCOVERY;
-
-                // TODO: handle fragmentation...
-                if (hdr.fragmentation != APSFragmentation.none)
-                {
-                    aps.options |= EmberApsOption.FRAGMENT;
-                    if (hdr.fragmentation == APSFragmentation.first)
-                        aps.groupId = cast(ushort)(hdr.block_number << 8);
-                    else
-                        aps.groupId = hdr.block_number;
-                }
-
-                sent = _ezsp_client.send_command!EZSP_SendUnicast(&send_message_response, EmberOutgoingMessageType.DIRECT, EmberNodeId(hdr.dst), aps, tag, data, user_data, priority);
-            }
-            if (!sent)
-            {
-                version (DebugZigbeeMessageFlow)
-                    writeDebugf("Zigbee: APS dispatch FAILED ({0,03}) - {1, 04x}:{2, 02x}->{3, 04x}:{4, 02x} [{5}:{6, 04x}]", tag, hdr.src, hdr.src_endpoint, hdr.dst, hdr.dst_endpoint, profile_name(hdr.profile_id), hdr.cluster_id);
-                return ZigbeeResult.failed;
-            }
-
-            version (DebugZigbeeMessageFlow)
-                writeDebugf("Zigbee: APS dispatch ({0,03}) - {1, 04x}:{2, 02x}->{3, 04x}:{4, 02x} [{5}:{6, 04x}] - [{7}]", tag, hdr.src, hdr.src_endpoint, hdr.dst, hdr.dst_endpoint, profile_name(hdr.profile_id), hdr.cluster_id, cast(void[])data);
-        }
-        else
-        {
-            writeWarning("Zigbee: no transport is available for APS transmit");
-            return ZigbeeResult.no_network;
-        }
-
-        return ZigbeeResult.success;
-    }
-
-    void send_message_response(void* user_data, EmberStatus status, ubyte aps_sequence)
-    {
-        ubyte tag = cast(ubyte)(cast(size_t)user_data);
-
-        if (status != EmberStatus.SUCCESS)
-        {
-            add_tx_drop();
-
-            if (status == EmberStatus.NETWORK_DOWN)
-                _network_status = EmberStatus.NETWORK_DOWN;
-
-            version (DebugZigbeeMessageFlow)
-                writeDebugf("Zigbee: APS send FAILED ({0,03}): EmberStatus {1, 02x}", tag, status);
-
-            _queue.complete(tag, MessageState.failed);
-            send_queued_messages();
-            return;
-        }
-
-        if (auto pm = tag in _pending)
-        {
-            pm.aps.counter = aps_sequence;
-            _status.tx_bytes += pm.message_length; // packet counter is adjusted by counter_response_handler()
-
-            version (DebugZigbeeMessageFlow)
-                writeDebugf("Zigbee: APS       sent ({0,03}) {1,4}ms - {2, 04x}:{3, 02x}->{4, 04x}:{5, 02x} [{6}:{7, 04x}]", tag, (getTime() - pm.send_time).as!"msecs", pm.aps.src, pm.aps.src_endpoint, pm.aps.dst, pm.aps.dst_endpoint, profile_name(pm.aps.profile_id), pm.aps.cluster_id);
-
-            if (pm.callback)
-                pm.callback(tag, MessageState.in_flight);
-        }
-    }
-
-    void message_sent_handler(EmberOutgoingMessageType type, ushort index_or_destination, EmberApsFrame aps_frame, ubyte message_tag, EmberStatus status, const(ubyte)[] message) nothrow
-    {
-        if (auto pm = message_tag in _pending)
-        {
-            version (DebugZigbeeLatency)
-                writeDebugf("ZBLAT txair t={0} dst={1,04x} ep={2,02x} cl={3,04x} tag={4} status={5} submit_dt={6}ms", zblat_us(), pm.aps.dst, pm.aps.dst_endpoint, pm.aps.cluster_id, message_tag, status, (getTime() - pm.send_time).as!"msecs");
-            if (status != EmberStatus.SUCCESS)
-                writeWarningf("Zigbee: APS delivery FAILED: {0} ({1,3}) {2,4}ms - {3, 04x}:{4, 02x}->{5, 04x}:{6, 02x} [{7}:{8, 04x}]", status, message_tag, (getTime() - pm.send_time).as!"msecs", pm.aps.src, pm.aps.src_endpoint, pm.aps.dst, pm.aps.dst_endpoint, profile_name(pm.aps.profile_id), pm.aps.cluster_id);
-            else
-            {
-                version (DebugZigbeeMessageFlow)
-                    writeDebugf("Zigbee: APS  delivered ({0,03}) {1,4}ms - {2, 04x}:{3, 02x}->{4, 04x}:{5, 02x} [{6}:{7, 04x}]", message_tag, (getTime() - pm.send_time).as!"msecs", pm.aps.src, pm.aps.src_endpoint, pm.aps.dst, pm.aps.dst_endpoint, profile_name(pm.aps.profile_id), pm.aps.cluster_id);
-            }
-        }
-        else
-        {
-            version (DebugZigbeeMessageFlow)
-                writeDebugf("Zigbee: APS unsolicited message sent ({0,03}) - {1, 04x}:{2, 02x}->{3, 04x}:{4, 02x} [{5}:{6, 04x}] - [{7}]", message_tag, _coordinator.node_id, aps_frame.sourceEndpoint, index_or_destination, aps_frame.destinationEndpoint, profile_name(aps_frame.profileId), aps_frame.clusterId, cast(void[])message);
-        }
-
-        _queue.complete(message_tag, status == EmberStatus.SUCCESS ? MessageState.complete : MessageState.delivery_failed);
-        send_queued_messages();
-    }
-
     void on_frame_complete(int tag, MessageState state)
     {
-        // a transport timeout means the EZSP layer completed but the MessageSent callback never
-        // arrived; with the completion contract below this, that should be rare enough to shout about
         if (state == MessageState.timeout)
-            log.warningf("APS transport timeout (tag {0}); MessageSent callback lost", tag);
+            log.warningf("APS transport timeout (tag {0}); the backend never completed it", tag);
 
         ubyte t = cast(ubyte)tag;
+        _backend.cancel(t);
         if (auto pm = t in _pending)
         {
             if (pm.callback)
@@ -603,246 +559,4 @@ private:
             _pending.remove(t);
         }
     }
-
-    void set_ezsp_callbacks(bool enable) nothrow
-    {
-        _ezsp_client.set_message_handler(enable ? &unhandled_message : null);
-        _ezsp_client.set_callback_handler!EZSP_StackStatusHandler(enable ? &status_handler : null);
-        _ezsp_client.set_callback_handler!EZSP_IncomingSenderEui64Handler(enable ? &incoming_message_sender : null);
-        _ezsp_client.set_callback_handler!EZSP_IncomingMessageHandler(enable ? &incoming_message_handler : null);
-        _ezsp_client.set_callback_handler!EZSP_MessageSentHandler(enable ? &message_sent_handler : null);
-        _ezsp_client.set_callback_handler!EZSP_MacPassthroughMessageHandler(enable ? &mac_passthrough_handler : null);
-        _ezsp_client.set_callback_handler!EZSP_CustomFrameHandler(enable ? &custom_frame_handler : null);
-        _ezsp_client.set_callback_handler!EZSP_CounterRolloverHandler(enable ? &counter_rollover_handler : null);
-    }
-
-    void ezsp_state_change(ActiveObject, StateSignal signal) nothrow
-    {
-        // an ASH reconnect resets the NCP, so the network never survives the client going down
-        if (signal == StateSignal.offline || signal == StateSignal.destroyed)
-            restart();
-    }
-
-    void status_handler(EmberStatus status)
-    {
-        writeInfo("Zigbee: EZSP NETWORK STATUS CHANGE: ", status);
-
-        if (status == EmberStatus.NETWORK_UP || status == EmberStatus.NETWORK_DOWN)
-            _network_status = status;
-        else if (status == EmberStatus.NETWORK_OPENED)
-        {
-            // accept joins
-        }
-        else if (status == EmberStatus.NETWORK_CLOSED)
-        {
-            // no longer accept joins
-        }
-    }
-
-    void incoming_message_sender(ubyte[8] sender) nothrow
-    {
-        _sender_eui = EUI64(sender);
-    }
-    void incoming_message_handler(EmberIncomingMessageType type, EmberApsFrame aps_frame, ubyte last_hop_lqi, int8s last_hop_rssi, EmberNodeId sender, ubyte bindingIndex, ubyte addressIndex, const(ubyte)[] message) nothrow
-    {
-        if (_coordinator.node_id == 0xFFFE)
-            return; // not joined to a network...
-
-        StackPacket p;
-        ref hdr = p.init!APSFrame(message);
-        switch (type)
-        {
-            case EmberIncomingMessageType.UNICAST:
-            case EmberIncomingMessageType.UNICAST_REPLY:
-                // EZSP only provides unicast messages if they were destined for "me"
-                hdr.dst = _coordinator.node_id;
-                hdr.delivery_mode = APSDeliveryMode.unicast;
-                break;
-            case EmberIncomingMessageType.MULTICAST_LOOPBACK:
-                if (sender != 0)
-                    writeWarningf("Zigbee: multicast loopback has unexpected sender {0,04x}", sender);
-                // TODO: this loopback message may be useful to bridge to other zigbee interfaces...?
-                //       we'll ignore it for now!
-                return;
-            case EmberIncomingMessageType.MULTICAST:
-                hdr.dst = aps_frame.groupId;
-                hdr.delivery_mode = APSDeliveryMode.group;
-                break;
-            case EmberIncomingMessageType.BROADCAST_LOOPBACK:
-                if (sender != 0)
-                    writeWarningf("Zigbee: broadcast loopback has unexpected sender {0,04x}", sender);
-                // TODO: this loopback message may be useful to bridge to other zigbee interfaces...?
-                //       we'll ignore it for now!
-                return;
-            case EmberIncomingMessageType.BROADCAST:
-                hdr.dst = 0xFFFF;
-                hdr.delivery_mode = APSDeliveryMode.broadcast;
-                break;
-            case EmberIncomingMessageType.MANY_TO_ONE_ROUTE_REQUEST:
-                writeWarning("TODO: Zigbee many-to-one route request is ignored");
-                return;
-            default:
-                writeWarning("Zigbee: unhandled incoming message type: ", cast(int)type);
-                return;
-        }
-
-        hdr.type = APSFrameType.data;
-        hdr.pan_id = _coordinator.pan_id;
-        hdr.src = sender;
-        hdr.security = (aps_frame.options & EmberApsOption.ENCRYPTION) ? true : false;
-        hdr.ack_request = false;
-
-        hdr.dst_endpoint = aps_frame.destinationEndpoint;
-        hdr.src_endpoint = aps_frame.sourceEndpoint;
-        hdr.cluster_id = aps_frame.clusterId;
-        hdr.profile_id = aps_frame.profileId;
-        hdr.counter = aps_frame.sequence;
-
-        hdr.flags |= aps_frame.options & EmberApsOption.ZDO_RESPONSE_REQUIRED;
-
-        // TODO: do we need bookkeeping for messages that expect replies?
-        //       older stack's required explicit SendReply for reply messages, and I can't determine if it's safe to ignore SendReply these days...
-        //       What do we keep? How do we match the NCP bookkeeping expectations for SendReply translation?
-
-        if (aps_frame.options & EmberApsOption.FRAGMENT)
-        {
-            hdr.block_number = cast(ubyte)aps_frame.groupId;
-            if (hdr.block_number == 0)
-            {
-                hdr.fragmentation = APSFragmentation.first;
-                hdr.block_number = aps_frame.groupId >> 8;
-            }
-            else
-                hdr.fragmentation = APSFragmentation.fragment;
-            hdr.ack_bitfield = 0; // TODO: ???
-        }
-        else
-        {
-            hdr.fragmentation = APSFragmentation.none;
-            hdr.block_number = 0;
-            hdr.ack_bitfield = 0;
-        }
-
-        hdr.last_hop_lqi = last_hop_lqi;
-        hdr.last_hop_rssi = last_hop_rssi;
-
-        // record sender...
-        ZigbeeProtocolModule* mod_zb = get_module!ZigbeeProtocolModule;
-        auto n = mod_zb.find_node(_coordinator.pan_id, sender);
-        if (!n)
-        {
-            if (_sender_eui != EUI64())
-            {
-                n = mod_zb.attach_node(_sender_eui, _coordinator.pan_id, sender);    
-                n.via = this;
-                _sender_eui = EUI64();
-            }
-            else
-                _ezsp_client.send_command!EZSP_LookupEui64ByNodeId(&lookup_eui_response, sender, cast(void*)(size_t(_coordinator.pan_id) << 16 | sender));
-        }
-        else
-        {
-            n.seen();
-            n.lqi = last_hop_lqi;
-            n.rssi = last_hop_rssi;
-
-            if (n.device)
-            {
-                if (Element* e = n.device.find_element("status.network.zigbee.rssi"))
-                    e.value = n.rssi;
-                if (Element* e = n.device.find_element("status.network.zigbee.lqi"))
-                    e.value = n.lqi;
-            }
-
-            if (n.desc.type == NodeType.sleepy_end_device)
-            {
-                // TODO: we can try and send some queued messages here?
-            }
-        }
-
-        if (n)
-            mod_zb.note_awake(n);
-
-        version (DebugZigbeeMessageFlow)
-            writeDebugf("Zigbee: APS recv ({0, 03}) - {1, 04x}:{2, 02x}<-{3, 04x}:{4, 02x} [{5}:{6, 04x}] - [{7}]", hdr.counter, hdr.dst, hdr.dst_endpoint, hdr.src, hdr.src_endpoint, profile_name(hdr.profile_id), hdr.cluster_id, cast(void[])message);
-        version (DebugZigbeeLatency)
-            writeDebugf("ZBLAT rx    t={0} src={1,04x} ep={2,02x} cl={3,04x}", zblat_us(), hdr.src, hdr.src_endpoint, hdr.cluster_id);
-
-        incoming_packet(&p.packet);
-    }
-
-    void lookup_eui_response(void* user_data, EmberStatus status, EmberEUI64 eui64)
-    {
-        ushort sender = cast(ushort)(cast(size_t)user_data);
-        // the network may have gone down, or come up as another, while the lookup was out
-        if (_coordinator.node_id == 0xFFFE || cast(ushort)(cast(size_t)user_data >> 16) != _coordinator.pan_id)
-            return;
-        ZigbeeProtocolModule* mod_zb = get_module!ZigbeeProtocolModule;
-
-        if (status == EmberStatus.SUCCESS)
-        {
-            auto n = mod_zb.attach_node(EUI64(eui64[]), _coordinator.pan_id, sender);
-            n.seen();
-            n.via = this;
-            mod_zb.note_awake(n);
-        }
-        else
-            mod_zb.discover_node(this, _coordinator.pan_id, sender);
-    }
-
-    void mac_passthrough_handler(EmberMacPassthroughType message_type, ubyte last_hop_lqi, int8s last_hop_rssi, const(ubyte)[] message) nothrow
-    {
-        writeWarningf("TODO: Zigbee MAC passthrough frame ignored: type={0}, length={1}", message_type, message.length);
-    }
-
-    void counter_response_handler(ushort[EmberCounterType.TYPE_COUNT] counters) nothrow
-    {
-        _counter_pending = false;
-
-        // TODO: consider; should we count MAC_TX/RX_XXX or APS_DATA_TX/RX_XXX?
-        _status.rx_packets += counters[EmberCounterType.MAC_RX_BROADCAST];
-        _status.tx_packets += counters[EmberCounterType.MAC_TX_BROADCAST];
-        _status.rx_packets += counters[EmberCounterType.MAC_RX_UNICAST];
-        _status.tx_packets += counters[EmberCounterType.MAC_TX_UNICAST_SUCCESS];
-        _status.tx_dropped += counters[EmberCounterType.MAC_TX_UNICAST_FAILED];
-
-        // TODO: is there any other statistics we want to collect or log?
-        //       useful debug information?
-    }
-
-    void counter_rollover_handler(EmberCounterType type) nothrow
-    {
-        switch (type)
-        {
-            case EmberCounterType.MAC_RX_BROADCAST:
-                _status.rx_packets += 0x10000; break;
-            case EmberCounterType.MAC_TX_BROADCAST:
-                _status.tx_packets += 0x10000; break;
-            case EmberCounterType.MAC_RX_UNICAST:
-                _status.rx_packets += 0x10000; break;
-            case EmberCounterType.MAC_TX_UNICAST_SUCCESS:
-                _status.tx_packets += 0x10000; break;
-            case EmberCounterType.MAC_TX_UNICAST_FAILED:
-                _status.tx_dropped += 0x10000; break;
-            default:
-                // should we log this? is it interesting?
-                writeWarning("Zigbee: EZSP counter rollover - ", type);
-                break;
-        }
-    }
-
-    void custom_frame_handler(const(ubyte)[] payload) nothrow
-    {
-        writeWarningf("TODO: Zigbee custom EZSP frame ignored: length={0}", payload.length);
-    }
-
-    void unhandled_message(ubyte sequence, ushort command, const(ubyte)[] message) nothrow
-    {
-        switch (command)
-        {
-            default:
-                writeErrorf("Zigbee: unhandled EZSP message: x{0,04x}", command);
-        }
-    }
-
 }
