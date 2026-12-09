@@ -1067,6 +1067,11 @@ one primitive (most belong in urt) and its copies deleted:
   async work before the fibre check; find which object owns the fibre and why its `shutdown()` does
   not end it.
 
+- **Zigbee backend seam follow-ups** (review of the backend split, 2026-12-10): the energy scan
+  (`EnergyScanState` and `scan` in `package.d`) is EZSP-only code wrapped in `version (zigbee_ezsp)`;
+  move it into `ezsp.d`. A delivery failure logs without the EmberStatus;
+  carry the backend's status into `tx_complete` so the warning names it.
+
 - **Expose scheduling validation metrics**: queue wait by PCP, deadline promotions and
   expiries, queue rejection and DEI eviction counts, reserved-slot dispatches,
   user-command submission-to-completion latency, and reactive receive-to-dispatch latency.
