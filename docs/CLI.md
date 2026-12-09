@@ -35,8 +35,10 @@ Each of these top-level commands has its own set of sub-commands for more specif
 
 - `/system/config/export` prints the running configuration as a command script,
   excluding dynamic, temporary and remote objects.
-- `/system/config/save [file=<base>]` saves a numbered revision and keeps the latest five.
-  The default is `conf/config.conf.1`, `.2`, etc.; the command reports the filename.
+- `/system/config/save [file=<base>]` saves a numbered revision. On a filesystem that can
+  rename, it keeps the latest five; otherwise each revision carries a CRC footer and the
+  latest two are kept. The default is `conf/config.conf.1`, `.2`, etc.; the command reports
+  the filename.
 - `/system/sysinfo` shows whether the configuration has unsaved changes. Saving to the
   default path clears that indication.
 
@@ -152,9 +154,18 @@ as the reference expands.
 Node-wide state and lifecycle.
 
 On BK7231N, pass `BK_TUYA_UF_LIB=/path/to/libtuya_iot.a` to build with Tuya UF.
-`/system/fs` provides `info`, `ls`, `read`, `write` and `rm` on a recognized
-factory UF volume. Config saves and boot checkpoints keep two numbered,
-CRC-checked revisions. UF builds omit `/system/fs/format`.
+`/system/fs` provides `info`, `ls`, `read`, `write` and `rm` on the root filesystem. UF
+builds omit `/system/fs/format`.
+
+On embedded builds, `/system/fs/mount backend=<name> path=<prefix>` mounts a compiled
+filesystem backend (`littlefs`, `spiffs` or `uf`; `auto` picks the one built). Each
+platform's `system.conf` mounts the root with `path=/` before configuration is read.
+Without a root, boot uses the built-in bring-up defaults. Desktop builds always have the
+host filesystem at the root.
+
+`/system/fs/info` prints the root's usage and open handle count where the backend reports
+them, `root configured, capacity unavailable` where it does not, and `no root configured`
+without a root.
 
 `/system/hostname` prints the node's hostname; `/system/set-hostname <name>` sets it, and
 also stamps the log HOSTNAME field.
