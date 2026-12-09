@@ -332,6 +332,11 @@ and the panel left outstanding.
   helpers. The assembly review is complete; isolated LDC 1.43 / LLVM 22 `-Oz` probes of both
   functions and their numeric tables are 528 bytes below the original on ARM968E-S, 116 bytes
   above on RV32IMAFC and 184 above on Cortex-M4. These are not firmware totals.
+- **BL618 urt test images have no console**: urt brings up UART0 only on BL808 M0 (`uart0_early_init`)
+  and D0, so an on-target urt unittest image on BL618 prints nothing; OpenWatt's console comes
+  from `system.conf`. The M0P Dock's console is TX GPIO23 / RX GPIO22, not the README's 14/15.
+- **urt's on-target `object` unittest asserts on BL808 M0 and BL618** at `src/object.d:2066` (the
+  `Blitted` postblit test), halting the run before any later module; undiagnosed.
 
 ## Driver contracts (2026-10-04)
 
@@ -372,6 +377,126 @@ backends still cannot do:
   ownership and the ESP32 pin claims are built and model-tested only.
 - **Bouffalo's vendor printf** (picolibc stdout) still writes the console directly; hook it into
   urt.log as BK7231 does with `ow_log_vendor`.
+
+## urt.driver.flash (2026-12-09)
+
+`urt.driver.flash` (urt#481) addresses the flash a chip executes from by partition. Its review
+deferred these:
+
+- **ESP32 uses raw `esp_flash_*`**: encrypted partitions read as ciphertext, `readonly` is
+  ignored, and IDF's dangerous-write check aborts on the bootloader, partition table or running app,
+  all of which the port lists. Use `esp_partition_*` or refuse those partitions; every app slot
+  maps to `application`, so the running one is not identifiable.
+- **The program contract is per port**: Beken's verify rejects a bit-clearing overprogram, and its
+  half protection refuses the bootloader and application partitions the port lists as writable.
+  `FlashPartition` has no read-only bit, and its public `address`/`size` let a caller forge a
+  partition (Beken OTA builds its own, checked against the SDK table first).
+- **BL808/BL618 table checks**: a zero-size or unaligned entry is no longer rejected, one entry with
+  `active > 1` ends enumeration, and the FW entry's inactive slot is not offered as `update`.
+  Every `partition()` call reads and CRCs both tables.
+- **Enumeration cost**: ESP walks a malloced iterator per index; Beken copies the name per call.
+- **RP2350**: flash size is fixed at 4 MiB, ATRANS translation is not handled, the boot RAM XIP
+  stub is copied before every operation, and nothing reads back a write.
+- **Alignment** checks assume power-of-two sizes; `set_ram_flash(image, 0)` divides by zero.
+- **Unexercised ports**: nothing calls the ESP, STM32, RP2350 or BL618 ports yet, and none has run
+  on hardware. BL618 has no boot2 partition table in OpenWatt's image, so it finds no partitions.
+  The STM32 and RP2350 filesystem partitions appear only on a board that ends `FLASH` early.
+- **BL808/BL618 XIP handling covers 24-bit dual/quad I/O only**: `bl_common/flash.d` leaves and
+  re-arms continuous read from the instruction-bus registers, but a flash above 16 MB keeps its mode
+  byte in iahb_2, so the re-arm would send mode 0 and hang the next fetch. Burst wrap is decided from
+  the spi mode alone; the vendor also honours the boot header's no-wrap flag, so a quad board with
+  no-wrap set would get wrap_32. A failed exit or re-arm is ignored, as in the vendor driver.
+- **Interrupt latency during erase**: XIP ports mask interrupts for one sector erase (up to about
+  400 ms on BL808/BL618); STM32 F4/F7 stall flash-resident handlers for a 128/256 KiB sector erase
+  (1-4 s). Keeping the interrupt path in RAM would let interrupts run during an erase.
+
+## urt driver batch (2026-12-10)
+
+urt#480 (E907 preemptible worker), #482 (I2C), #483 (SPI) and #484 (SD/MMC) left these. Nothing
+in #482, #483 or #484 has run on hardware.
+
+**Preemptible worker (#480)**
+- Measure the E907 2K IRQ stack under WiFi/AP load on BL808 M0 and BL618 (236/2048 was the timer
+  load only), and reclaim main-stack space now that IRQs no longer run on it.
+- Nothing guards an IRQ-stack overflow: it runs into the top of the main stack. A heartbeat canary
+  or a PMP guard would catch it.
+- `_clic_dispatch` costs about 46 instructions each way, mostly 20 FP saves; lazy FP save via
+  mstatus.FS is the lever if latency matters.
+- Beken and Cortex-M publish `running` from new places and have not run on hardware; run the
+  2000 x 5us resume loop and the two-worker test on BK7231N, RP2350 and STM32F4.
+- The park reserve (E907 refuses within 512 bytes of the fibre stack base) is missing on Beken and
+  Cortex-M; move it into `slice_preempt`'s callers.
+- A handler that sets MIE lets the next IRQ run on mscratch's stack with no reserve check.
+- `co_swap` does not save fcsr, so a fibre's rounding mode leaks into the next.
+
+**I2C (#482)**
+- `/interface/i2c` `validate()` requires both `sda-gpio` and `scl-gpio`, so controller-owned pins
+  cannot be selected; accept both unset (reject exactly one) and document it in `docs/CLI.md`.
+- Bus recovery on timeout runs inside the timer ISR on STM32, MT7621 and BK7231 (up to about 1 ms
+  plus 20 half-periods); move it to thread context.
+- GPIO read-modify-writes in STM32 and MT7621 recovery run with interrupts live and can lose an
+  ISR's update to another pin on the same register.
+- `i2c_complete` is `@critical` while its callers stay in flash; decide all-or-nothing (and match
+  SPI).
+- STM32: `num_i2c` is 4 on every F7 (F72x/F73x have 3); the route tables are hand-transcribed
+  (generate them as `tools/stm32_uart_routes.py` does); the H7 refuses 1 MHz Fm+ until ANFOFF is
+  carried per port, and returns `failed` where `invalid_parameter` fits; reads over 255 bytes
+  reload per byte (ES0290/ES0392); a master BERR is cleared and the transfer continues per the
+  errata, so only a protocol check catches the corruption; `Job.half_us` would wrap below 2 kHz;
+  `timing()` tests run only in an STM32 unittest build CI never executes.
+- MT7621's on-target test needs pull-ups on GPIO3/GPIO4.
+- Further ports: IPQ6010 QUP, BL808/BL618 (refuse combined writes over 4 bytes and packets over
+  256), RP2350, STM32F4 v1. Also a zero-length probe for bus scans and multi-buffer writes.
+
+**SPI (#483)**
+- Yielded fibres resume once per `Application.update`, and MT7621 yields per 36-byte shift (a 4K
+  NOR read is about 114 ticks). Resume them as a regular-priority event per flush before any fibre,
+  such as the filesystem worker, does SPI on MT7621.
+- MT7621 NOR: a failed status read or an overlong program clears `_busy` while the part may still
+  be in WIP; keep it raised until a status read succeeds. `netboot_once` failing to program after
+  its erase leaves soft_config blank while `_found[1]` still points at it.
+- `nor_program`'s 260-byte frame and `netboot_once`'s 4K `Sector` sit on the stack, a fibre stack
+  when called from one.
+- MT7621 and IPQ6010 claim controllers with a ubyte `atomicExchange`, a masked LL/SC loop on
+  MIPS32; use a uint.
+- MT7621 completes inside `spi_submit`, so a callback that resubmits recurses unbounded; `spi_hw_open`
+  divides by zero before `cpu_hz` is set.
+- Only the ESP32 backend rejects an interrupt caller, which the contract claims for all.
+- IPQ6010 QUP has no recovery from a state-change timeout (no `QUP_SW_RESET` path).
+- ESP32: the bus is held from open to close, which blocks DFS and light sleep under
+  `CONFIG_PM_ENABLE`; the P4 refuses reads whose length is not a cache-line multiple; the shim
+  mirrors IDF internals and `#error`s on any IDF other than v6.1.0; a refused buffer surfaces as
+  `failed`, not `invalid_parameter`.
+- `SpiTransfer.duplex` defaults to false, so equal-length buffers mean write-then-read; audit
+  new consumers.
+- Tidy: `mt7621/spi.d`'s three-line header, and `spi.d`'s unittest block sits above `private:`.
+
+**SD/MMC (#484)**
+- A card must be identified and read on ESP32, S3, P4, STM32F4, F7 and H7, covering the F4/F7 DMA
+  drain (and 8-byte SCR reads against the INCR4 burst), D0 busy, F7/H7 cache maintenance and the
+  card-change debounce on a real socket.
+- No `sdmmc_cancel`: after a card is removed the host cannot close until the pending command's
+  timeout, seconds for an erase or an R1b.
+- Dual-core ESP: `link_close` does not wait for a GPIO ISR running on the other core; link close
+  should synchronise with an in-flight handler. The esp_timer `IsrOneShot` path has no test; arm,
+  re-arm, close and a cross-core race need an S3 bench run.
+- ESP: no `SDMMC_SLOT_FLAG_INTERNAL_PULLUP` option; the P4's slot-0 LDO is never set up;
+  `timeout * blocks` multiplies before the clamp; open's failure path leaves `sdmmc_host_init`
+  undone, and closing the last slot never deinitialises the host; the shim uses IDF's legacy
+  `sdmmc_host_*` API, and IDF's own 100 ms data timeout may fire before the caller's bound;
+  `TimerCallback` is handed to C as `esp_timer_cb_t` (an ABI pun; an extern(C) type would be exact).
+- STM32H7: the CMDTRANS error path, BUSYD0 sampled at CMDREND (RM0433 samples again 2 SDMMC_CK
+  later), and the abort order and missing FIFORST all need a bench check; the kernel clock is
+  assumed to be pll1_q = 100 MHz rather than read from RCC.
+- STM32F4/F7: DMA2 stream 3 is claimed with no arbitration (SPI1_TX on F4 collides); DTEN stays
+  armed after a failed CMD17; the slowest bus is about 186 kHz, so 100 kHz is silently raised;
+  `card_edge` is `@critical` while its callee runs from flash.
+- XIP compare backends run `isr_oneshot_arm` from flash, so an arm from an interrupt while flash is
+  busy would fault.
+- `SdmmcCardChange` carries no host or context; `_watches` lands in .data (`Link.slot` = 0xFF);
+  `SdmmcCommand` / `SdmmcOperation` carry multi-line comments.
+- Out of scope so far: H7/F7 SDMMC2, alternate STM32 pads, Bouffalo SDH or a generic SDHCI core,
+  UHS-I, SDIO.
 
 ## Flow-control duplication (2026-10-08)
 
@@ -1573,6 +1698,10 @@ Step 5 boxed the clean modules and compiles all of `src/`; these are what it lef
 - **ESP32-C3 release does not link on master** (90b2db3d, ESP-IDF v6.1): `urt.driver.esp32.ble` and
   `driver.baremetal.ble` reference 29 NimBLE symbols (`ble_gap_*`, `ble_gattc_*`, `ble_att_mtu`) the
   C3 IDF build does not provide. Enable the BT host in the C3 sdkconfig, or drop `ble` there.
+- **The size ledger misreads writable code sections**: `tools/binstats.d` `elf_footprint` tests the
+  exec flag before the write flag, so RP2350's `.data` (which carries `.ramfunc` code) counts as
+  flash and drops out of RAM: #1081 reported RP2350 RAM -15,694 B where it really grew about 1 KB.
+  Classify by `SHF_WRITE` first.
 - **binstats links with the target's `CC`**: rdmd builds `tools/binstats.d` from the recipe, which
   inherits a command-line `CC`. With a cold rdmd cache, a bk7231n build (`CC=arm-none-eabi-gcc`)
   links the host tool with the ARM compiler, the step fails as ignored, and no size summary prints.

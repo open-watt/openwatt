@@ -16,6 +16,7 @@ set(MAIN_PRIV_REQUIRES esp_hal_uart esp_rom esp_event esp_timer esp_driver_gpio 
                        esp_driver_gptimer esp_adc driver nvs_flash mbedtls app_update)
 list(APPEND MAIN_PRIV_REQUIRES esp_driver_i2c)
 list(APPEND MAIN_PRIV_REQUIRES esp_driver_spi)
+list(APPEND MAIN_PRIV_REQUIRES esp_driver_sdmmc)
 if(NOT OW_NO_WIFI)
     list(APPEND MAIN_PRIV_REQUIRES esp_wifi)
 endif()
