@@ -66,8 +66,6 @@ left in place they are dead weight whose reason is invisible in the code.
 
 - Separate Element's unseen state from a valid zero timestamp; held-value dedup
   currently treats SysTime.init as unseen on clocks whose epoch starts at zero.
-- Support or explicitly reject Linux builds without mbedTLS: uRT KeyPair currently
-  fails a static assertion before the backend-independent unit tests can run.
 - Endian codegen follow-up: investigate LLVM array-return lowering for ARM native
   double stores and Beken/Xtensa swapped stores; direct pointer-output comparisons
   are shorter, but returning the same byte array recreates the existing sequence.
@@ -93,23 +91,17 @@ Outstanding work and follow-ups, including point fixes and work awaiting a desig
 When an item lands, delete it or reduce it to the work that remains;
 the commit history and linked design documents carry the implementation record.
 
-## HIGH PRIORITY: a target with no crypto backend fails in the field, not at build
+## HIGH PRIORITY: EC crypto without mbedTLS asserts at runtime
 
-`aes_gcm_encrypt`/`decrypt` and the ECDH helpers are dispatchers to mbedtls or Windows CNG;
-bare metal has no third branch and returns `unsupported` at runtime. SHA-256 and HMAC do
-have software implementations, and the CSPRNG has hardware backends on Beken and RP2350,
-so randomness is real on those two and absent on every other bare-metal target. An image
-still builds cleanly and then cannot do TLS or a Tesla vehicle session, and nothing says so
-until it is running on a device.
-
-The Tesla and TLS unit tests are gated on `has_crypto` to keep the suite moving. That is a
-holding action, not an answer. Options, cheapest first:
-
-- let a crypto cap gate the features themselves, so an image that cannot do AES-GCM fails
-  to build rather than failing on a customer's device (`tesla_vehicle` already requires the
-  `aes_gcm` module, which platforms without a backend drop; `tls` does not yet require one);
-- add a software AES-GCM to urt, which serves every bare-metal target;
-- bring a trimmed mbedtls to bare metal if ECDH is genuinely needed there.
+Implement it, or port mbedTLS, for STM32, RP2350, BK7231N, IPQ4018, IPQ6010 and MT7621 bare metal (and any build with
+`USE_MBEDTLS=0`), then drop the `ecdsa` exclusion in `features.mk`. urt's ECDH P-256 and PKI entry
+points dispatch to mbedTLS or Windows CNG and otherwise `assert(false, "TODO: ...")`, so those builds
+leave out `ecdsa` and with it `tls`, `tesla_vehicle` and EC secrets; `WITH=tls` still builds them and
+stops on first use. SHA-1, SHA-256, HMAC, PBKDF2, AES key wrap and AES-GCM have urt
+software paths and work everywhere; the CSPRNG has hardware backends on Beken, RP2350 and STM32 only,
+and none on a Linux host without mbedTLS (`getrandom` would serve), so a host unittest run with
+`USE_MBEDTLS=0` stops in urt's WPA four-way handshake test.
+Options: software P-256 ECDH and ECDSA in urt, or a trimmed mbedTLS on bare metal.
 
 ## HIGH PRIORITY: saved configuration can lose state on reboot (#665)
 
@@ -162,7 +154,7 @@ holding action, not an answer. Options, cheapest first:
     `platforms.mk`). Without one these parts have no `startup.conf`, no saved revisions and no
     boot store, so the bring-up defaults are their only rung and the gesture counter never
     survives a power loss. Each needs a LittleFS block device over its own flash, a region
-    carved out of the linker `FLASH` region, and `FS_BACKEND` defaulting to `littlefs`. RP2350: the
+    carved out of the linker `FLASH` region, and `littlefs` in the platform's `platform.mk`. RP2350: the
     bootrom's `flash_range_erase`/`flash_range_program`, called from RAM with XIP exited and
     interrupts off, then the QMI XIP configuration restored, as pico-sdk's `flash.c` does.
     The library itself is already in urt (`third_party/littlefs`, v2.11.3); only the block
@@ -194,8 +186,8 @@ holding action, not an answer. Options, cheapest first:
   - The reset gesture on a BOOT button; safe-state indication in the beacon and on an LED.
   - Wire up retained wall time on BK7231, BL618 and STM32; verify counter registers and
     reset/power-loss behavior on hardware.
-- **The BK7231N `switch-ip` build no longer fits**: `make PLATFORM=bk7231n CONFIG=release
-  FEATURES=switch-ip HEADLESS=1 MODBUS=0` links but the packed image is 157,830 bytes over
+- **The BK7231N node with TCP and IPv6 no longer fits**: `make PLATFORM=bk7231n CONFIG=release
+  WITH="inet6 tcp"` links but the packed image is 157,830 bytes over
   `_image_limit` on master (2026-09-22); on 2026-09-09 it had 4,640 bytes spare.
 
 ## Driver audit (2026-09-30): STM32, RP2350, serial, panel
@@ -1748,6 +1740,50 @@ Step 5 boxed the clean modules and compiles all of `src/`; these are what it lef
   `tesla_vehicle` build without `tesla_twc` still carries TWC, as master does. Drop the exclusions
   when they land. `tools/protobuf` (used by esphome and tesla_vehicle) has no key and builds
   everywhere; give it one with the tesla split.
+- **Native CAN lives inside `can`**: the module carries the stream protocol (serial CAN adapters, which
+  run anywhere, so `can` stays in `endpoint`) and the native backends (SocketCAN on Linux, TWAI where
+  urt's `num_can` is non-zero: ESP32, S2, S3, S31, P4, C3, C5, C6, H2). Split the native backend into a
+  driver module so platform lists name it; STM32 bxCAN and FDCAN have no urt driver.
+- **Hardware crypto backends**: urt reaches AES-GCM and ECDSA only through mbedTLS or Windows CNG.
+  Chips with an AES or ECC/ECDSA block in silicon or ROM (the ESP32 family, whose ECDSA block is on
+  only some parts; BL808 and BL618's security engine; STM32 parts with CRYP or PKA; MT7621's crypto
+  engine) use it once urt has a backend that drives that block. Check each part's
+  datasheet and ROM when it lands.
+- **`wpa_sta` and `wpa_ap` modules**: the in-tree supplicant and authenticator (urt `driver/wpa`, used by
+  the BK7231 `wifi.d`, BL808 M0 `wifi_wpa.d` and OpenWatt's `driver/linux/nl80211_sta.d` and
+  `nl80211_ap.d`) are always built. Make each a module: `wifi_sta` uses the supplicant (`wpa_sta`) when
+  present and `wifi_ap` the authenticator (`wpa_ap`); without one, that side joins or serves only open
+  networks. A Beken that joins WPA networks and runs an open provisioning AP then carries no authenticator.
+  The Wi-Fi platforms that run them name them.
+- **Move the ESP port to our WPA and strip ESP-IDF's supplicant**: urt's `idf_shim` hands the SSID and PSK
+  to `esp_wifi_set_config`, and IDF's supplicant does the handshake. IDF attaches its supplicant through
+  registered callbacks (`esp_wifi_register_wpa_cb_internal` and friends), so ours could register in its
+  place and IDF's could be dropped. Part of the mbedtls that IDF's PSA init links on smart-v30 is that
+  supplicant's crypto (see "IDF's PSA init links mbedtls whatever the modules").
+- **Split crypto into per-feature modules**: `aes_gcm` and `ecdsa` are the only crypto keys, and `ecdsa`
+  names what is urt's whole `crypto/pki.d`. Make each feature a module (`aes`, `gcm`, `chacha`,
+  `aes_keywrap`, `ecdh`, `pki`, `pbkdf2`, `hmac`, `rsa` if anything uses it). Consumers hard-require what
+  they use (`tls` requires `pki`, `tesla_vehicle` and `wpa` what they call), an adaptive consumer such as a
+  future ssh tests `has!` for anything extra, and a `crypto` group with weak members selects everything for a
+  full build (today `crypto` gathers `aes_gcm` and `ecdsa`). Check with nm that an
+  unselected feature links out. Not all of urt's crypto comes from mbedTLS: BK7231N has none and runs WPA's
+  HMAC-SHA1, PBKDF2 and AES key wrap. TLS cipher suites follow the mbedTLS configuration, not modules;
+  selecting suites through modules is further work.
+- **urt builds a silent stub for a driver the chip lacks**: the `uart`, `i2c`, `spi`, `ethernet`, `wifi`
+  and `wpan` front-ends in `urt/driver/` fall back to a zero count whose calls return `unsupported`, so
+  `WITH=ethernet` on an ESP32-S3 builds and does nothing. Each should fail to compile where no backend exists.
+  The same holds for `gpio` and `ble` (Windows has no GPIO backend; BLE has none off Espressif, Windows
+  and Linux) and for `i2c`, `spi`, `wpan` and `sfp` on Linux.
+- **Peripherals the silicon has and the port does not drive**: chip lists name only what urt drives.
+  Not listed yet: BL808 Ethernet, BLE, I2C, SPI and 802.15.4; BL618 Wi-Fi, BLE, I2C, SPI and 802.15.4;
+  MT7621 SPI; IPQ4018 and IPQ6010 UART and I2C; BK7231N SPI and BLE; ESP8266 Wi-Fi; RP2350 and STM32 I2C and SPI; STM32F4/F7/H7 Ethernet.
+  Linux lacks I2C (`/dev/i2c-*` with `I2C_RDWR`), SPI (`spidev`), 802.15.4 (`AF_IEEE802154`, or a spinel
+  radio) and SFP module EEPROM (`ETHTOOL_GMODULEEEPROM`). List each with its driver.
+- **`test/build_stamps.d` writes and deletes fixed paths in the tree**: its probe sources under
+  `src/manager/` are removed on exit even if a file of that name was already there. Generate them in
+  the scratch directory it creates, or under a name it has checked is free.
+- **Platform facts still in the Makefile**: `platform.mk` holds only module selection. `TINY` for esp32-s2, `RAM_IMAGE`
+  for BK7231, the coredump platform list and the `CONF_DIR` mappings still branch on `PLATFORM` in the Makefile.
 - **DNS listeners**: the v6, mDNS and LLMNR listeners in `protocol/dns/server.d` have no `inet6`
   gate. DoT and DoH adapt to `tls` and `http_server`.
 - **Registry rows still loose**: `http_files` should require `fs`; `ppp` requires `inet` but IPCP is
@@ -1797,7 +1833,7 @@ Step 5 boxed the clean modules and compiles all of `src/`; these are what it lef
   `ESP_SYSTEM_INIT_FN(mbedtls_psa_crypto_init)`, and its kept init section reaches the PSA
   drivers. smart-v30 without `ecdsa` still carries mbedtls ECP, MPI, GCM and RSA (about 31 KB
   with PSA), none of it from urt. Trim it with the `CONFIG_MBEDTLS_*` choices the wifi
-  supplicant can do without.
+  supplicant can do without, or drop IDF's supplicant (see "Move the ESP port to our WPA").
 - **ESP32-C3 release does not link on master** (90b2db3d, ESP-IDF v6.1): `urt.driver.esp32.ble` and
   `driver.baremetal.ble` reference 29 NimBLE symbols (`ble_gap_*`, `ble_gattc_*`, `ble_att_mtu`) the
   C3 IDF build does not provide. Enable the BT host in the C3 sdkconfig, or drop `ble` there.
@@ -1967,10 +2003,10 @@ Step 5 boxed the clean modules and compiles all of `src/`; these are what it lef
   a link comes back, as RFC 4862 wants, and the automation `object:` provider cannot trigger on
   link transitions, since the manager cannot read an interface's link.
 
-- **A bare ESP32-H2 release build does not fit**: `FEATURES` defaults to `full`, which links at
+- **A bare ESP32-H2 release build does not fit**: its default set is `full` less the `gateway`, which links at
   about 2.7 MB against the 1.8125 MB OTA slot, so `make esp-idf-build PLATFORM=esp32-h2
   CONFIG=release` fails the partition check. The IP tiers buy nothing on a part with no IP
-  interface, so the choice is `switch`, which fits with room to spare but drops the BLE and
+  interface, so the choice is the L2 node set, which fits with room to spare but drops the BLE and
   Zigbee stacks, or `full` in a single-app layout, which gives up OTA. Set it in `features.mk`.
 
 - **`/stream/serial device=uart0` produces nothing on the ESP32-H2**: `device=uart1` with
@@ -2444,9 +2480,9 @@ The DevEBox H7 boots and runs OpenWatt with a console, per-bank TLSF pools and D
   line (F4) or the receiver timeout at 3.5 characters (F7) and the half/full transfer interrupts
   raising the RX event; transmit wants DMA from the TX ring. Neither family has run on hardware.
 
-- **The JZ-F407VET6 image is ~70 KB over its 512 KB flash** (`BOARD=jz-f407vet6`, `switch`,
-  TINY). Candidates: CLI helpers (~76 KB), the element catalogue (15.5 KB), libm trig (~15 KB),
-  the two sync encoders; `HEADLESS=1` gates almost nothing. The APM32's ROM DFU reports a 1 MB
+- **The JZ-F407VET6 image was ~70 KB over its 512 KB flash** as an L2 node (TINY); the board now
+  takes `serial shell sync`, so remeasure. Candidates: CLI helpers (~76 KB), the element catalogue
+  (15.5 KB), libm trig (~15 KB), the two sync encoders; `WITHOUT=shell` gates almost nothing. The APM32's ROM DFU reports a 1 MB
   sector layout, so read the factory flash-size register before trimming: the part may be a VG.
 - **F4 and F7 have never run on hardware.** The APM32F407 board is the first F4 candidate.
 - **No stack guard.** The stack sits at the top of core RAM with statics below it; an overflow

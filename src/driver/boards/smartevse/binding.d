@@ -1,6 +1,6 @@
 module driver.boards.smartevse.binding;
 
-version (SmartEVSE):
+version (smartevse):
 
 import urt.mem.alloc : alloc;
 import urt.meta : AliasSeq;

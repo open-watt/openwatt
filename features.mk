@@ -8,114 +8,45 @@
 #   FEATURE_EXCLUDES Sources (relative to $(SRCDIR)) left out of the build.
 #
 # Every source under src/ is compiled; each module's `version (key):`
-# box decides what it contributes. The legacy variables below give the
-# default set when MODULES is not on the command line; platforms and
-# board.mk files still set them.
-#
-#   FEATURES        switch      - L2 packet fabric, no IP; a coprocessor data plane.
-#                   switch-ip   - switch + the IP stack and DHCP.
-#                   switch-http - switch-ip + HTTP, API, sync and OTA, without TLS.
-#                   switch-https - switch-http + TLS.
-#                   full        - every module (the default).
-#
-#   TINY            Set by third_party/urt/platforms.mk for small targets; a
-#                   size hint. GATEWAY defaults to 0 under it.
-#
-#   HEADLESS=1      drops shell. MODBUS, HTTP_CLIENT, HTTP_FILESERVER, IPV6,
-#   GATEWAY, RDP, SFP drop modbus, http_client, http_files, inet6,
-#                   ip_forward/ipv6_ra/dhcp_server, rdp and sfp when 0.
-#                   SFP defaults to 1 on Windows, Linux and unittest builds.
+# box decides what it contributes. The set merges two lists:
+# PLATFORM_MODULES, the drivers platforms/<platform>/platform.mk names and
+# a board's board.mk edits, and APP_MODULES, the application: `full` unless
+# the platform or the board names another. MODULES on the command line
+# replaces the application list.
 # =======================================================================
 
-# -- Per-platform defaults -----------------------------------------------
-# Set BEFORE the ?= fallbacks below.
+LEGACY_FLAGS := HEADLESS:shell MODBUS:modbus HTTP_CLIENT:http_client HTTP_FILESERVER:http_files IPV6:inet6 GATEWAY:gateway RDP:rdp SFP:sfp
+legacy_set = $(filter command line environment file override,$(origin $1))
+$(if $(call legacy_set,FEATURES),$(error FEATURES= was removed; use MODULES))
+$(foreach f,$(LEGACY_FLAGS),$(if $(call legacy_set,$(firstword $(subst :, ,$f))),$(error $(subst :,= was removed; use WITH=,$f) or WITHOUT=$(lastword $(subst :, ,$f)))))
+$(if $(call legacy_set,PLATFORM_WITHOUT),$(error PLATFORM_WITHOUT= was removed; a platform names its drivers in PLATFORM_MODULES in platforms/<platform>/platform.mk))
+$(if $(call legacy_set,BOARD_WITHOUT),$(error BOARD_WITHOUT= was removed; a board.mk edits PLATFORM_MODULES))
 
-# What a platform's default set adds beyond its tier; BK7231N's provisioning AP serves DHCP.
-PLATFORM_WITH :=
-ifeq ($(PLATFORM):$(origin FEATURES),bk7231n:undefined)
-    ifeq ($(filter wifi wifi_radio wifi_ap ip_stack inet udp dhcp_server,$(WITHOUT) $(BOARD_WITHOUT))$(filter 0,$(GATEWAY)),)
-        PLATFORM_WITH := ip_stack inet dhcp_server
-    endif
+ifndef BOARD
+    platform_dirs := $(patsubst platforms/%/platform.mk,%,$(wildcard platforms/*/platform.mk))
+    platform_dir := $(or $(filter $(subst -,,$(PLATFORM)),$(platform_dirs)),$(strip $(foreach d,$(platform_dirs),$(if $(filter $d%,$(subst -,,$(PLATFORM))),$d))),$(filter $(OS:ubuntu=linux),$(platform_dirs)))
+    $(if $(word 2,$(platform_dir)),$(error PLATFORM=$(PLATFORM) matches several platform folders: $(platform_dir)))
+    include $(addprefix platforms/,$(addsuffix /platform.mk,$(platform_dir)))
+endif
+APP_MODULES ?= full
+ifeq ($(CONFIG),unittest)
+    PLATFORM_MODULES += i2c spi gpio wpan ethernet sfp ble pcf85063 power_regulator $(if $(filter linux,$(OS)),littlefs)
 endif
 
-PLATFORM_DEFAULT_WITHOUT :=
-ifeq ($(PLATFORM),bk7231n)
-    FEATURES ?= switch
-    HEADLESS ?= 1
-    PLATFORM_DEFAULT_WITHOUT := i2c
-endif
+MOD_SELECTORS := MODULES WITH WITHOUT BOARD TINY
+$(foreach v,MODULES WITH WITHOUT PLATFORM_MODULES APP_MODULES,$(foreach t,$($v),$(if $(findstring %,$t)$(findstring ?,$t)$(findstring !,$t),$(error $v: '$t' is not a module name))))
 
-# -- Defaults ------------------------------------------------------------
-
-FEATURES ?= full
-HEADLESS ?= 0
-MODBUS ?= 1
-HTTP_CLIENT ?= 1
-HTTP_FILESERVER ?= 1
-IPV6 ?= 1
-ifeq ($(TINY),1)
-  GATEWAY ?= 0
-endif
-GATEWAY ?= 1
-ifneq ($(filter windows linux,$(OS))$(filter unittest,$(CONFIG)),)
-  SFP ?= 1
-endif
-SFP ?= 0
-RDP ?= 1
-
-# -- Validate ------------------------------------------------------------
-
-ifeq ($(filter $(FEATURES),switch switch-ip switch-http switch-https full),)
-    $(error Unknown FEATURES='$(FEATURES)'; valid: switch | switch-ip | switch-http | switch-https | full)
-endif
-ifneq ($(filter-out 0 1,$(MODBUS) $(HTTP_CLIENT) $(HTTP_FILESERVER) $(IPV6) $(GATEWAY) $(RDP) $(SFP)),)
-    $(error MODBUS, HTTP_CLIENT, HTTP_FILESERVER, IPV6, GATEWAY, RDP and SFP must be 0 or 1)
-endif
-
-# -- Module selection ----------------------------------------------------
-
-# The backend driver.fs mounts at the root; a board.mk picks another with FS_BACKEND, and a platform with none leaves fs out.
-FS_BACKEND ?= $(if $(filter windows linux ubuntu freebsd,$(OS)),hostfs,$(if $(filter esp% bl808,$(PLATFORM)),littlefs,$(if $(and $(filter bk7231n,$(PLATFORM)),$(BK_TUYA_UF_LIB)),tuya_uf)))
-FS_MODULES := $(FS_BACKEND) $(if $(filter unittest/linux,$(CONFIG)/$(OS)),littlefs)
-
-# What urt lacks on this platform cannot be selected; a board.mk drops more from its default set with BOARD_WITHOUT.
-override PLATFORM_WITHOUT += $(if $(filter 1,$(USE_MBEDTLS))$(filter windows,$(OS)),,aes_gcm) \
-    $(if $(FS_BACKEND),,fs) $(filter-out $(FS_MODULES),hostfs littlefs spiffs tuya_uf) \
-    $(if $(filter windows linux ubuntu,$(OS))$(filter bk7231n bl808 esp32 esp32-s2 esp32-s3 esp32-s31 esp32-c2 esp32-c3 esp32-c5 esp32-c6,$(PLATFORM)),,wifi_radio) \
-    $(if $(filter windows,$(OS)),wifi_ap)
-
-include modules.mk
-
-LEGACY_MODS_switch := aes_gcm ecdsa fs hostfs littlefs spiffs tuya_uf i2c wifi_radio wifi_sta wifi_ap shell sync profile bridge vlan udp rdp pcap serial wpan ethernet spi sfp
-LEGACY_MODS_switch-ip := $(LEGACY_MODS_switch) ip_stack inet inet6 tcp ip_forward ipv6_ra dhcp_client dhcp_server
-LEGACY_MODS_switch-http := $(LEGACY_MODS_switch-ip) http_server http_client http_binding websocket http_files api ota automation
-LEGACY_MODS_switch-https := $(LEGACY_MODS_switch-http) tls
-
-LEGACY_BARRED = $(if $(filter 0,$(MODBUS)),modbus) $(if $(filter 0,$(HTTP_CLIENT)),http_client) \
-    $(if $(filter 0,$(HTTP_FILESERVER)),http_files) $(if $(filter 0,$(IPV6)),inet6) \
-    $(if $(filter 0,$(GATEWAY)),ip_forward ipv6_ra dhcp_server) $(if $(filter 0,$(RDP)),rdp) \
-    $(if $(filter 0,$(SFP)),sfp) $(if $(filter 1,$(HEADLESS)),shell)
-
-mod_comma := ,
-MOD_SELECTORS := MODULES WITH WITHOUT BOARD BOARD_WITHOUT PLATFORM_WITHOUT TINY FEATURES HEADLESS MODBUS HTTP_CLIENT HTTP_FILESERVER IPV6 GATEWAY RDP SFP
-LEGACY_CLI := $(foreach v,FEATURES HEADLESS MODBUS HTTP_CLIENT HTTP_FILESERVER IPV6 GATEWAY RDP SFP,$(if $(filter command line,$(origin $v)),$v))
-$(foreach v,$(LEGACY_CLI),$(warning $v= is deprecated; select modules with MODULES$(mod_comma) WITH and WITHOUT))
-$(foreach v,MODULES WITH WITHOUT PLATFORM_WITHOUT BOARD_WITHOUT,$(foreach t,$($v),$(if $(findstring %,$t)$(findstring ?,$t),$(error $v: '$t' is not a module name))))
-$(foreach t,$(filter $(PLATFORM_WITHOUT),$(MODULES) $(WITH)),$(error $t is not available on PLATFORM=$(PLATFORM)))
-
+# urt backs EC crypto only with mbedTLS or Windows CNG; elsewhere ecdsa comes only when WITH or MODULES asks for it.
+override MOD_WITHOUT := $(WITHOUT) $(if $(filter $(VERSION_FLAG)MbedTLS,$(DFLAGS))$(filter windows,$(OS))$(filter ecdsa,$(call mod_closure,$(WITH) $(if $(filter command line,$(origin MODULES)),$(MODULES)))),,ecdsa)
+MOD_PLATFORM := $(if $(BOARD),BOARD=$(BOARD),PLATFORM=$(PLATFORM))
+$(call mod_root,platform,platform $(MOD_PLATFORM),$(patsubst %,%?,$(patsubst %?,%,$(call mod_prune,$(PLATFORM_MODULES),$(MOD_WITHOUT)))))
 ifneq ($(origin MODULES),command line)
-    $(call mod_root,default,default FEATURES=$(FEATURES),$(if $(filter full,$(FEATURES)),full,$(addsuffix ?,$(filter-out $(PLATFORM_DEFAULT_WITHOUT),$(LEGACY_MODS_$(FEATURES))) $(PLATFORM_WITH))))
-    MOD_ROOTS := default
-    MOD_LEGACY_BARRED := $(LEGACY_BARRED)
-else ifneq ($(filter FEATURES,$(LEGACY_CLI)),)
-    $(error MODULES replaces FEATURES; give one of them)
+    $(call mod_root,app,application $(MOD_PLATFORM),$(call mod_prune,$(APP_MODULES),$(MOD_WITHOUT)))
 else
-    $(call mod_root,modules,MODULES,$(MODULES))
-    MOD_ROOTS := modules
-    MOD_LEGACY_BARRED := $(if $(LEGACY_CLI),$(LEGACY_BARRED))
+    $(call mod_root,app,MODULES,$(MODULES))
 endif
 $(call mod_root,with,WITH,$(WITH))
-$(call mod_resolve,$(MOD_ROOTS) with,$(call mod_members,$(WITHOUT)) $(PLATFORM_WITHOUT) $(filter-out $(call mod_members,$(WITH)),$(filter-out $(PLATFORM_WITH),$(MOD_LEGACY_BARRED)) $(call mod_members,$(BOARD_WITHOUT))))
+$(call mod_resolve,platform app with,$(MOD_WITHOUT))
 $(mod_report)
 
 $(foreach m,$(mod_uncarried),$(warning module $m adapts to $(subst $(mod_space), or ,$(MOD_CARRIERS_$m)) and none is selected; it does nothing))

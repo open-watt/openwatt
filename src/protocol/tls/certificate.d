@@ -196,7 +196,7 @@ nothrow @nogc:
 
     inout(void)* get_key_context() inout
     {
-        version (Posix)
+        version (MbedTLS)
             return cast(inout(void)*)_keypair.pk;
         else
             return null;

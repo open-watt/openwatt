@@ -1,6 +1,6 @@
 module driver.boards.smartevse.hardware;
 
-version (SmartEVSE):
+version (smartevse):
 
 import urt.atomic : MemoryOrder, atomicLoad, atomicStore;
 import urt.attribute : critical, isr_safe;

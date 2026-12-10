@@ -23,7 +23,7 @@
 
 module driver.boards.smartevse.evse;
 
-version (SmartEVSE):
+version (smartevse):
 
 import urt.driver.gpio;
 

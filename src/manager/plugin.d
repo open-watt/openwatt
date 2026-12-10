@@ -130,7 +130,7 @@ ModuleRegistration[] collect_modules()
     import router.port;
     result ~= collect_module!(router.port)();
 
-    version (SmartEVSE)
+    version (smartevse)
     {
         import driver.boards.smartevse;
         result ~= collect_module!(driver.boards.smartevse)();

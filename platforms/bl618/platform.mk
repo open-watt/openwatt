@@ -1,0 +1,2 @@
+PLATFORM ?= bl618
+PLATFORM_MODULES := serial gpio

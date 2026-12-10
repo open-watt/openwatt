@@ -20,19 +20,32 @@ make BOARD=smartevse-v30 PLATFORM=esp32
 
 A board lives at `platforms/<family>/boards/<name>/` and contains:
 
-- `board.mk`, required. It declares `BOARD_PLATFORM`, `BOARD_FLASH_SIZE`, and
-  `BOARD_PSRAM_SIZE`. Product defaults such as `FEATURES`, `HEADLESS` and
-  `TINY` also belong here. Use `?=` for values users may override. The board's
+- `board.mk`, required. It declares `BOARD_FLASH_SIZE` and `BOARD_PSRAM_SIZE`,
+  and `BOARD_PLATFORM` only where the family folder holds several chips
+  (`stm32`); otherwise the folder is the platform. The family's `platform.mk`
+  is read before `board.mk` and must not depend on the chip, so
+  `PLATFORM_MODULES` arrives as the family's driver list, and the board edits
+  it to what it wires (`PLATFORM_MODULES += sfp`,
+  `PLATFORM_MODULES := $(filter-out i2c gpio ble littlefs,$(PLATFORM_MODULES)) smartevse spiffs`);
+  the list names the filesystem backend too, so a board swaps it the same way;
+  the board's own circuitry is a driver module in `modules.mk`, whose
+  drivers are deal-breakers (`smartevse` takes `spi!`), so it drops out when
+  the board removes them, and `WITH` puts them back. Where urt has no EC
+  crypto backend (no mbedTLS, not Windows) the build leaves out `ecdsa`, and
+  with it `tls`, unless `WITH` asks for it. The board
+  names its application in `APP_MODULES` (`node ip ipv6 dhcp_client web` on
+  smartevse-v30); without one it takes the platform's, `full` on most.
+  `MODULES` on the command line replaces the application list, and `WITH`
+  and `WITHOUT` adjust the set. Product defaults such as `TINY` also belong here. Use `?=` for
+  values users may override. The board's
   own D version idents go in `BOARD_VERSIONS` (comma-separated), never
   `VERSIONS`: a caller's `VERSIONS` on the command line would silently replace
   them.
-  A board that wires a PHY to an Espressif EMAC sets `USE_ETHERNET := 1`; the
-  driver is never built otherwise, since the MAC alone is not a port.
+  A board that wires a PHY to an Espressif EMAC sets `USE_ETHERNET := 1` and
+  adds `ethernet` to its list; the MAC alone is not a port.
   A board on a part whose clock is configured rather than fixed (MT7621) sets
   `BOARD_CPU_HZ`, so timekeeping reads the counter directly instead of scaling
   a clock measured at boot; boot reports a board value the part disagrees with.
-  An embedded board with an SFP cage sets `SFP ?= 1`; the cage and
-  `/interface/sfp` are not built for embedded targets otherwise.
 - `system.conf`, required. It replaces the platform's baked-in startup script.
 - `sdkconfig.defaults`, required for Espressif boards. ESP-IDF applies it after
   the platform defaults, so board values override the reference development
