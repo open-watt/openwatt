@@ -1,6 +1,6 @@
 module driver.fs.spiffs;
 
-version (fs_spiffs):
+version (spiffs):
 
 import urt.result : InternalResult, Result;
 

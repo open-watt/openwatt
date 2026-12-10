@@ -120,7 +120,7 @@ ifneq ($(BK_TUYA_UF_LIB),)
   ifneq ($(PLATFORM),bk7231n)
     $(error BK_TUYA_UF_LIB requires PLATFORM=bk7231n)
   endif
-  BK_UF_ARCHIVE := $(if $(filter fs_tuya_uf,$(MOD_SET)),$(abspath $(BK_TUYA_UF_LIB)))
+  BK_UF_ARCHIVE := $(if $(filter tuya_uf,$(MOD_SET)),$(abspath $(BK_TUYA_UF_LIB)))
 endif
 
 ifneq ($(filter esp32%,$(PLATFORM)),)
@@ -181,7 +181,7 @@ endif
 DFLAGS := $(DFLAGS) $(FEATURE_DFLAGS)
 
 OW_LFS_DIR := third_party/littlefs
-ifneq ($(filter fs_littlefs,$(MOD_SET)),)
+ifneq ($(filter littlefs,$(MOD_SET)),)
   OW_FS_OBJS := $(addprefix $(OBJDIR)/driver_fs/,littlefs_glue.o lfs.o lfs_util.o)
   ifeq ($(CONFIG)/$(OS),unittest/linux)
     OW_FS_CC := cc $(if $(filter x86,$(ARCH)),-m32) -O1 -I$(OW_LFS_DIR) -DLFS_NO_DEBUG -DLFS_NO_WARN -DLFS_NO_ERROR
@@ -904,7 +904,7 @@ endif
 			-DOPENWATT_COREDUMP=$(COREDUMP) \
 			-DPRESERVE_NVS=$(if $(filter 1,$(PRESERVE_NVS)),1,0) \
 			-DUSE_LWIP=$(if $(filter 1,$(USE_INTERNAL_IP_STACK)),0,1) \
-			-DUSE_ETHERNET=$(USE_ETHERNET) -DOW_FS_BACKEND=$(or $(patsubst fs_%,%,$(filter fs_littlefs fs_spiffs,$(MOD_SET))),none) build'
+			-DUSE_ETHERNET=$(USE_ETHERNET) -DOW_FS_BACKEND=$(or $(filter littlefs spiffs,$(MOD_SET)),none) build'
 	cp "$(ESP_BUILD_DIR)/openwatt.bin" "$(TARGETDIR)/openwatt.bin"
 	$(if $(BOARD_OTA_FILENAME),cp "$(ESP_BUILD_DIR)/openwatt.bin" "$(TARGETDIR)/$(BOARD_OTA_FILENAME)")
 	cp "$(ESP_BUILD_DIR)/bootloader/bootloader.bin" "$(TARGETDIR)/bootloader.bin"

@@ -466,7 +466,7 @@
     <DCompile Include="src\driver\fs\flat_directory.d">
       <Filter>src\driver\fs</Filter>
     </DCompile>
-    <DCompile Include="src\driver\fs\host.d">
+    <DCompile Include="src\driver\fs\hostfs.d">
       <Filter>src\driver\fs</Filter>
     </DCompile>
     <DCompile Include="src\driver\fs\littlefs.d">

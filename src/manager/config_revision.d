@@ -399,7 +399,7 @@ unittest
     else
     {
         import urt.file : host_create_directory = create_directory, host_remove_directory = remove_directory;
-        import driver.fs.host : host_backend;
+        import driver.fs.hostfs : host_backend;
 
         enum root = "config_revision_test.tmp";
         enum base = "owr/state";

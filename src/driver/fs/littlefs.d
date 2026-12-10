@@ -1,6 +1,6 @@
 module driver.fs.littlefs;
 
-version (fs_littlefs):
+version (littlefs):
 
 import urt.driver.flash : FlashAttributes, FlashPartition, FlashUse, find_flash_partition;
 import driver.flash : FlashRegion, platform_flash_region;

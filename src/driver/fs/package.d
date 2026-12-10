@@ -12,13 +12,13 @@ import manager.fs : Command, CommandKind, FileRequest, FileVolumeInfo, not_found
 
 public import urt.file : DirEntry, FileAttributeFlag, FileAttributes, FileOpenFlags, FileOpenMode;
 
-version (fs_host)
-    import driver.fs.host : host_backend;
-version (fs_littlefs)
+version (hostfs)
+    import driver.fs.hostfs : host_backend;
+version (littlefs)
     import driver.fs.littlefs : littlefs_backend;
-version (fs_spiffs)
+version (spiffs)
     import driver.fs.spiffs : spiffs_backend;
-version (fs_tuya_uf)
+version (tuya_uf)
     import driver.fs.tuya_uf : tuya_uf_backend;
 
 version (FreeRTOS) {}
@@ -72,20 +72,20 @@ FileBackend find_file_backend(const(char)[] name, const(char)[] region, const(ch
 {
     if (path.length)
     {
-        version (fs_host)
+        version (hostfs)
             if (name == "host" && !region.length)
                 return host_backend(path);
         return FileBackend();
     }
     if (!region.length)
         return FileBackend();
-    version (fs_littlefs)
+    version (littlefs)
         if (name == "littlefs")
             return littlefs_backend(region);
-    version (fs_spiffs)
+    version (spiffs)
         if (name == "spiffs")
             return spiffs_backend(region);
-    version (fs_tuya_uf)
+    version (tuya_uf)
         if (name == "uf" && region == "uf")
             return tuya_uf_backend();
     return FileBackend();
@@ -93,13 +93,13 @@ FileBackend find_file_backend(const(char)[] name, const(char)[] region, const(ch
 
 FileBackend root_file_backend()
 {
-    version (fs_host)
+    version (hostfs)
         return host_backend();
-    else version (fs_littlefs)
+    else version (littlefs)
         return littlefs_backend();
-    else version (fs_spiffs)
+    else version (spiffs)
         return spiffs_backend();
-    else version (fs_tuya_uf)
+    else version (tuya_uf)
         return tuya_uf_backend();
     else
         return FileBackend();

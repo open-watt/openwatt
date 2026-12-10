@@ -1,6 +1,6 @@
-module driver.fs.host;
+module driver.fs.hostfs;
 
-version (fs_host):
+version (hostfs):
 
 import urt.array : Array;
 import urt.file;

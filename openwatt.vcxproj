@@ -103,7 +103,7 @@
     <DCompile Include="src\driver\font\render.d" />
     <DCompile Include="src\driver\font\small.d" />
     <DCompile Include="src\driver\fs\flat_directory.d" />
-    <DCompile Include="src\driver\fs\host.d" />
+    <DCompile Include="src\driver\fs\hostfs.d" />
     <DCompile Include="src\driver\fs\littlefs.d" />
     <DCompile Include="src\driver\fs\package.d" />
     <DCompile Include="src\driver\fs\spiffs.d" />

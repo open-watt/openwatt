@@ -75,18 +75,18 @@ endif
 # -- Module selection ----------------------------------------------------
 
 # The backend driver.fs mounts at the root; a board.mk picks another with FS_BACKEND, and a platform with none leaves fs out.
-FS_BACKEND ?= $(if $(filter windows linux ubuntu freebsd,$(OS)),host,$(if $(filter esp% bl808,$(PLATFORM)),littlefs,$(if $(and $(filter bk7231n,$(PLATFORM)),$(BK_TUYA_UF_LIB)),tuya_uf)))
-FS_MODULES := fs_$(FS_BACKEND) $(if $(filter unittest/linux,$(CONFIG)/$(OS)),fs_littlefs)
+FS_BACKEND ?= $(if $(filter windows linux ubuntu freebsd,$(OS)),hostfs,$(if $(filter esp% bl808,$(PLATFORM)),littlefs,$(if $(and $(filter bk7231n,$(PLATFORM)),$(BK_TUYA_UF_LIB)),tuya_uf)))
+FS_MODULES := $(FS_BACKEND) $(if $(filter unittest/linux,$(CONFIG)/$(OS)),littlefs)
 
 # What urt lacks on this platform cannot be selected; a board.mk drops more from its default set with BOARD_WITHOUT.
 override PLATFORM_WITHOUT += $(if $(filter 1,$(USE_MBEDTLS))$(filter windows,$(OS)),,aes_gcm) \
-    $(if $(FS_BACKEND),,fs) $(filter-out $(FS_MODULES),fs_host fs_littlefs fs_spiffs fs_tuya_uf) \
+    $(if $(FS_BACKEND),,fs) $(filter-out $(FS_MODULES),hostfs littlefs spiffs tuya_uf) \
     $(if $(filter windows linux ubuntu,$(OS))$(filter bk7231n bl808 esp32 esp32-s2 esp32-s3 esp32-s31 esp32-c2 esp32-c3 esp32-c5 esp32-c6,$(PLATFORM)),,wifi_radio) \
     $(if $(filter windows,$(OS)),wifi_ap)
 
 include modules.mk
 
-LEGACY_MODS_switch := aes_gcm ecdsa fs fs_host fs_littlefs fs_spiffs fs_tuya_uf i2c wifi_radio wifi_sta wifi_ap shell sync profile bridge vlan udp rdp pcap serial wpan ethernet spi sfp
+LEGACY_MODS_switch := aes_gcm ecdsa fs hostfs littlefs spiffs tuya_uf i2c wifi_radio wifi_sta wifi_ap shell sync profile bridge vlan udp rdp pcap serial wpan ethernet spi sfp
 LEGACY_MODS_switch-ip := $(LEGACY_MODS_switch) ip_stack inet inet6 tcp ip_forward ipv6_ra dhcp_client dhcp_server
 LEGACY_MODS_switch-http := $(LEGACY_MODS_switch-ip) http_server http_client http_binding websocket http_files api ota automation
 LEGACY_MODS_switch-https := $(LEGACY_MODS_switch-http) tls

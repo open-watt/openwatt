@@ -698,7 +698,7 @@ unittest
     {
         import urt.file : host_create_directory = create_directory, host_remove_directory = remove_directory;
         import manager.fs : create_directory, mount_filesystem, process_file_completions, remove_directory, unmount_filesystem;
-        import driver.fs.host : host_backend;
+        import driver.fs.hostfs : host_backend;
 
         enum root = "bootguard_test.tmp";
         assert(host_create_directory(root));

@@ -1609,10 +1609,10 @@ const(char)[] destination_path(const(char)[] dest) pure
 }
 
 
-version (fs_host) unittest
+version (hostfs) unittest
 {
     import urt.file : create_directory, remove_directory;
-    import driver.fs.host : host_backend;
+    import driver.fs.hostfs : host_backend;
 
     assert(create_directory("fileserver_test.tmp"));
     assert(mount_filesystem("up", host_backend("fileserver_test.tmp")));
