@@ -663,6 +663,8 @@ expose these properties in addition to the common interface properties above:
 | `cfm-level` | read/write | `0` to `7` | `7` | 802.1ag maintenance level used for CFM loopback. |
 | `mac` | read/write; VLAN read-only | MAC address | driver, parent, or generated address | Address used by the station on its Ethernet segment. |
 
+RouterBOARD Ethernet and SFP interfaces default to their physical port’s factory MAC. On the hEX S, ether1 through ether5 use the base MAC through base + 4, and SFP uses base + 5. Each hAP switch uses the base MAC. Renaming the interface preserves that mapping.
+
 A driver-backed station adopts the driver's address so its source address
 matches the address accepted by the medium. A supported `mac` assignment is
 accepted only after the driver has reprogrammed that address, which drops that

@@ -58,11 +58,6 @@ extern(C) void app_init_drivers()
     {
         import urt.driver.ethernet : eth_init;
         eth_init();
-        version (routerboot)
-        {
-            import driver.boards.routerboot : routerboot_init_ethernet;
-            routerboot_init_ethernet();
-        }
     }
     version (i2c)
     {
