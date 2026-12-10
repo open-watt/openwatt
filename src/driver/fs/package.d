@@ -14,6 +14,8 @@ public import urt.file : DirEntry, FileAttributeFlag, FileAttributes, FileOpenFl
 
 version (fs_host)
     import driver.fs.host : host_backend;
+version (fs_fatfs)
+    import driver.fs.fatfs : fatfs_backend;
 version (fs_littlefs)
     import driver.fs.littlefs : littlefs_backend;
 version (fs_spiffs)
@@ -72,9 +74,14 @@ FileBackend find_file_backend(const(char)[] name, const(char)[] region, const(ch
 {
     if (path.length)
     {
+        if (region.length)
+            return FileBackend();
         version (fs_host)
-            if (name == "host" && !region.length)
+            if (name == "host")
                 return host_backend(path);
+        version (fs_fatfs)
+            if (name == "fatfs")
+                return fatfs_backend(path);
         return FileBackend();
     }
     if (!region.length)
@@ -239,7 +246,10 @@ private:
     struct DirectoryState
     {
         int fd;
-        char[256] name = void;
+        static if (__traits(hasMember, Backend, "directory_name_size"))
+            char[Backend.directory_name_size] name = void;
+        else
+            char[256] name = void;
         static if (Backend.flat)
             FlatDirectory flat;
     }

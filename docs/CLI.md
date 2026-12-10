@@ -171,6 +171,15 @@ The mount requires exactly one source. Each flash filesystem driver owns
 one volume, and the same host directory cannot be mounted twice.
 `TINY` builds leave `mount` out.
 
+On Linux, build with `make WITH=fs_fatfs` to enable FatFs. Use an existing,
+writable FAT12/16/32 disk image with 512-byte sectors, for example
+`/system/fs/mount fs=fatfs path=/tmp/data.img mountpoint=fat/`. The image
+uses an advisory lock. Close any other users of it first. OpenWatt
+recognises the filesystem when it first accesses the mount. It never
+formats an image when mounting it. Prepare a blank image with an external
+tool such as `mkfs.fat`. The FAT mount supports file and directory I/O
+and UTF-8 long filenames. Rename and exFAT are unavailable.
+
 Every file path OpenWatt takes (`--config`, `--profile-path`, certificate and
 key files, pcap and `/stream/file` files, the file server's `root=`, `:run
 file=`) is relative to a mount: a leading `/` is dropped, and `:`, `\`, `.`

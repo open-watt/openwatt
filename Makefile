@@ -190,6 +190,14 @@ ifneq ($(filter fs_littlefs,$(MOD_SET)),)
   endif
 endif
 
+ifneq ($(filter fs_fatfs,$(MOD_SET)),)
+  OW_FATFS_DIR := third_party/fatfs
+  OW_FATFS_OBJS := $(addprefix $(OBJDIR)/fatfs/,ff.o ffunicode.o fatfs_glue.o fatfs_image.o)
+  OW_FATFS_HEADERS := $(addprefix $(OW_FATFS_DIR)/,ff.h ffconf.h diskio.h)
+  OW_FATFS_CC := $(CC) $(if $(filter x86,$(ARCH)),-m32) $(CPPFLAGS) $(CFLAGS) -Os -I$(OW_FATFS_DIR)
+  SOURCES += $(OW_FATFS_OBJS)
+endif
+
 # Allocation lifetime profiler (urt.mem.profile): logs an event per
 # allocation for host-side analysis; ~50 bytes of target state.
 ifeq ($(ALLOC_PROFILE),1)
@@ -432,6 +440,16 @@ $(OBJDIR)/driver_fs/%.o: $(SRCDIR)/driver/fs/%.c
 $(OBJDIR)/driver_fs/%.o: $(OW_LFS_DIR)/%.c
 	@mkdir -p $(@D)
 	$(OW_FS_CC) -c -o $@ $<
+endif
+
+ifdef OW_FATFS_OBJS
+$(OBJDIR)/fatfs/%.o: $(SRCDIR)/driver/fs/%.c $(OW_FATFS_HEADERS)
+	@mkdir -p $(@D)
+	$(OW_FATFS_CC) -c -o $@ $<
+
+$(OBJDIR)/fatfs/%.o: $(OW_FATFS_DIR)/%.c $(OW_FATFS_HEADERS)
+	@mkdir -p $(@D)
+	$(OW_FATFS_CC) -c -o $@ $<
 endif
 
 # -- Main target -------------------------------------------------------

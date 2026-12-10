@@ -14,7 +14,7 @@ import urt.thread : Thread, thread_join, thread_spawn;
 
 import manager.fs : Command, CommandKind, FileRequest;
 
-import driver.fs : FileBackend, FileBackendOps, FileCaps;
+import driver.fs : FileBackend, FileBackendOps, FileCaps, Runner;
 
 nothrow @nogc:
 
@@ -39,6 +39,26 @@ FileBackend host_backend(const(char)[] root = null)
 }
 
 
+bool acquire_host_file_worker()
+{
+    if (_worker_users || start_worker())
+    {
+        ++_worker_users;
+        return true;
+    }
+    return false;
+}
+
+void release_host_file_worker()
+{
+    if (!--_worker_users)
+        stop_worker();
+}
+
+void submit_host_file_job(Runner runner, void* context, ref FileRequest request)
+    => post(Job(runner, context, &request));
+
+
 private:
 
 struct HostRoot
@@ -49,6 +69,7 @@ struct HostRoot
 
 struct Job
 {
+    Runner runner;
     void* context;
     FileRequest* request;
 }
@@ -58,7 +79,7 @@ __gshared Thread _worker;
 __gshared Mutex _lock;
 __gshared Semaphore _wake;
 __gshared Array!Job _jobs;
-__gshared uint _mounts;
+__gshared uint _worker_users;
 
 immutable FileBackendOps ops = {
     execute: &execute,
@@ -69,11 +90,8 @@ immutable FileBackendOps ops = {
 
 bool start(void* context)
 {
-    if (!_mounts++ && !start_worker())
-    {
-        _mounts = 0;
+    if (!acquire_host_file_worker())
         return false;
-    }
     if (context)
         (cast(HostRoot*)context).mounted = true;
     return true;
@@ -81,8 +99,7 @@ bool start(void* context)
 
 void stop(void* context)
 {
-    if (!--_mounts)
-        stop_worker();
+    release_host_file_worker();
     if (!context)
         return;
     HostRoot* root = cast(HostRoot*)context;
@@ -91,9 +108,7 @@ void stop(void* context)
 }
 
 void execute(void* context, ref FileRequest request)
-{
-    post(Job(context, &request));
-}
+    => submit_host_file_job(&run, context, request);
 
 bool start_worker()
 {
@@ -138,7 +153,7 @@ void work()
         _lock.unlock();
         if (!job.request)
             return;
-        run(job.context, *job.request);
+        job.runner(job.context, *job.request);
     }
 }
 
