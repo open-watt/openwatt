@@ -9,7 +9,7 @@ _start:
     adr r0, payload
     ldr r1, payload_size
     ldr r2, =runtime_base
-    ldr r3, =runtime_scratch       /* Upper page of the future IRQ stack. */
+    ldr r3, =runtime_scratch       /* Last usable DDR page, reclaimed by the IRQ stack after relocation. */
 
     /* Copy the relocation routine outside both the source and destination. */
     add r4, r0, r1

@@ -5,7 +5,8 @@ BOARD_PSRAM_SIZE := 0MB
 BOARD_RAM_SIZE := 128MB
 BOARD_VERSIONS := HapAc2 RouterBoot
 BOARD_RUNTIME_BASE := 0x80208000
-BOARD_RUNTIME_RAM_SIZE := 16M
+# MikroTik's qcom_reserve keeps the 16 MiB firmware window at 0x87000000.
+BOARD_RUNTIME_RAM_SIZE := (0x87000000-$(BOARD_RUNTIME_BASE))
 
 ifneq ($(filter-out $(BOARD_PLATFORM),$(PLATFORM)),)
     $(error BOARD=hap-ac2 requires PLATFORM=$(BOARD_PLATFORM))

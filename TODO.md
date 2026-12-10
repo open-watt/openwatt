@@ -2527,9 +2527,6 @@ Hanging improvements to the three RouterBOOT boards: the hEX S (RB760iGS, MT7621
   as base 36 would give each a collision-free ID by one rule, at the cost of every hEX S's ID.
 - **The hAP images link with GNU ld**, which has no identical-code folding. The hAP ac2 runtime
   was 224 KB smaller linked by LDC's lld with `--icf=all`.
-- **The caches and MMU are off** on IPQ4018 and IPQ6010, so DDR is uncached and Strongly-ordered.
-  Turning them on needs a shared uRT DMA layer (allocation, bus addresses, cache maintenance) for
-  the EDMA rings; the hEX S's uncached buffers would move onto it too.
 - **The hEX S switch is five interfaces.** `ether1-5` each own an MT7530 port, where the hAP boards
   run one conduit plus a `driver.switches` driver; converge the hEX S on that model.
 - **The RouterBOOT ELF check does not verify `e_flags`.** ARM ELF records its EABI version and
@@ -2541,7 +2538,7 @@ Hanging improvements to the three RouterBOOT boards: the hEX S (RB760iGS, MT7621
   ac2's QCA8K or the ax2's PHYs; find one and drop the timer.
 - **The hAP boards duplicate their switch service.** `SwitchService` in `hap_ac2.d` and
   `hap_ax2.d` differ only in how the switch is brought up; share it in `driver.switches`.
-- **`driver.routerboot` has no tests.** `find_tag`, `board_unique_id` and `is_netboot_ack` are
+- **`driver.routerboot` has no tests.** `find_tag` and `board_unique_id` are
   pure; uRT's former on-target test of the NOR read and the soft_config CRC was not carried over.
 - **The QGIC2 never programs a line's trigger type.** EDMA RX works on both SoCs with the reset
   configuration, but the IPQ4019 device tree declares those lines edge-triggered.
@@ -2624,16 +2621,11 @@ telnet console and passes Ethernet loopback on hardware.
 - **A watchdog bite is unverified and does not return to OpenWatt.** The KPSS watchdog is armed,
   but no bite has been observed to reset the board, and RouterBOOT boots flash afterwards, so the
   RAM image and its boot-guard record are lost until there is a flash image.
-- **The runtime window is 16 MB of the board's 128 MB** (`BOARD_RUNTIME_RAM_SIZE`).
+- Validate on-demand DMA allocation under concurrent traffic on all three boards. Follow up with cached Ethernet payload buffers and TX/RX cache maintenance at each ownership handoff.
 - **The panel bindings are untested on hardware**: the PWR and USR LEDs and the RES/WPS and MODE
   buttons follow the OpenWrt device tree.
-- **Ethernet only works after a netboot.** uRT adopts the EDMA rings RouterBOOT left running and
-  finds the live TX queue by the TFTP ACK it last sent; a flash boot needs a full ESS and EDMA
-  bring-up. When no queue passes the test, `start_dma` fails on every open without saying
-  why.
-- **uRT's IPQ4018 handover cannot back out.** A failed `start_dma` leaves RouterBOOT's rings
-  stopped with nothing restoring them, and RRD valid bits are never cleared once the overlap ends,
-  so a stale descriptor would pass as new.
+- Verify Ethernet from power-on once an ac2 flash image is available. The RAM image resets ESS,
+  checks all descriptor bases cleared, and initializes both queue-zero rings at first open.
 - **An IPQ4018 fault or assert reboots silently.** No RAM survives PS_HOLD, so `reset_record_crash`
   keeps nothing, and `assert_reset` discards file, line and message where MT7621 prints them.
 - **`driver.routerboot` holds hAP ac2 board facts**: the NOR's BLSP pins, its search window and copy
