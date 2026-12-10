@@ -1643,7 +1643,9 @@ The `access` property sets how far the mount goes beyond reading:
   stream to a temporary as the body arrives, so they are not limited by the
   server's `max-request-body`, and the target is only replaced once the
   upload completes: an interrupted transfer leaves the previous file
-  untouched.
+  untouched. A filesystem that cannot replace a file atomically (SPIFFS)
+  refuses a `PUT` over an existing file with `409`, so delete it first; one
+  without rename (UF) answers every `PUT` with `501`.
 - `webdav`: upgrades the mount to a WebDAV server, so filesystem clients
   (davfs2, rclone, Windows Explorer, macOS Finder) can mount it. Adds
   `PROPFIND` (Depth 0 and 1; infinity is refused, clients walk), `MKCOL`,

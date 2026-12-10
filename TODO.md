@@ -517,10 +517,6 @@ from the build's backend in `FileSystemModule.init`.
   fibre, timer) is another 3.3 KB on BK7231N; consider a smaller Tiny implementation.
 - **Peak heap at boot is unmeasured**: the boot guard and secret store each allocate an 872 B
   revision job per operation, and both can be live at boot. Take a heap watermark on BK7231N.
-- **A failed SPIFFS replacement loses the destination**: SPIFFS cannot rename over an existing
-  file, so `driver.fs` removes the destination first, and a rename that then fails leaves neither
-  file; an upload then also deletes its temporary. Rename the destination aside and restore it on
-  failure, or refuse to replace and let the caller decide.
 
 - **Shutdown drops work still in flight after five seconds**: `shutdown_application` runs the loop
   while fs is busy, then the deinit phase stops the mounts, leaking a transfer or log writer that
@@ -532,8 +528,7 @@ from the build's backend in `FileSystemModule.init`.
   Linux survives it. Unittests therefore pump `process_file_completions()` instead of creating an
   Application. Find which Windows module init or deinit cannot run twice.
 - **HTTP upload has no backpressure**: PUT bodies queue in pool pages until written; a slow
-  executor can exhaust the pool. Needs a parser/server pause and resume hook. Uploads also need
-  rename, so a backend without it (UF) answers 500.
+  executor can exhaust the pool. Needs a parser/server pause and resume hook.
 - **Stream traffic log removed**: `Stream.set_log_file` had no caller, so the per-stream .tx/.rx
   log is gone. pcap keeps its own bounded append writer (`LogFile` in `router/pcap.d`); it belongs
   beside `FileTransfer` in `manager.fs`, and pcap's time-based flush still polls in `post_update`.

@@ -3,6 +3,13 @@
 Client-visible changes land here as dated task sections; UX clients (sync consumers) work
 through them and remove sections as they are absorbed.
 
+## 2026-12-11: file uploads over an existing file
+
+- On a node whose filesystem cannot replace a file atomically (SPIFFS: smartevse-v30), a file
+  server `PUT` over an existing file answers `409` and stores nothing. The web file browser should
+  offer to delete the file and upload again. A node without rename (UF: BK7231N) answers every
+  `PUT` with `501`; hide upload there.
+
 ## 2026-12-09: MikroTik node IDs come from the serial
 
 Every RouterBOOT board derives its node ID (and the `openwatt-XXXX` hostname) one way: a hex

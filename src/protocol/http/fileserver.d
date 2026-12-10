@@ -726,7 +726,9 @@ private:
             if (!result)
             {
                 writeWarning("fileserver: could not swap '", tmp[], "' into place: ", result.system_code);
-                return reply.send(500);
+                reply.send(result == InternalResult.already_exists ? 409 : result == InternalResult.unsupported ? 501 : 500);
+                delete_file(arm(Step.erase), tmp[]);
+                return;
             }
             writeInfo("fileserver: stored '", target[], "'");
             reply.send(replaced ? 200 : 201);

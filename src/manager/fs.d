@@ -178,7 +178,7 @@ Result get_file_attributes(ref FileRequest request, const(char)[] path, ref File
     return submit(request);
 }
 
-// An existing destination is replaced, atomically where the mount has FileCaps.atomic_replace.
+// An existing destination is replaced where the mount has FileCaps.atomic_replace, and refused elsewhere.
 Result rename_file(ref FileRequest request, const(char)[] source, const(char)[] destination)
 {
     Command* c = stage(request, CommandKind.rename, null, source);

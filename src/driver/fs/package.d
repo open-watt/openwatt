@@ -255,9 +255,8 @@ private:
             ulong size;
             if (!Backend.stat(source, size))
                 return failure(source);
-            if (source == destination)
-                return Result.success;
-            Backend.remove(destination);
+            if (Backend.stat(destination, size))
+                return InternalResult.already_exists;
         }
         return check(Backend.rename(source, destination));
     }
