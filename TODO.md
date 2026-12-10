@@ -914,9 +914,108 @@ one primitive (most belong in urt) and its copies deleted:
 - **Radio features the stack layers will need**: hardware auto-ack and frame-pending table,
   coordinator mode, energy detect and channel scan, `receive_at`/`transmit_at`, MAC security
   offload. Add each with its consumer (Zigbee NWK over wpan, Thread), not speculatively.
+  The Zigbee end device needed none of them. Its next steps do: a channel setter that hops
+  without a restart plus energy detect (scan), the received acknowledgement's frame-pending bit
+  (a sleepy end device polling its parent), CSMA-CA with MAC retries (it retries from a timer
+  today), and the frame-pending table with coordinator mode (router and coordinator roles).
+- **A layer that takes over `pan-id` and `short-address` writes them as configuration.** Zigbee
+  sets both through the public setters while joined and restores the defaults when it stops, so a
+  value the user configured is lost. Give the stack layers a way to hold the radio's identity that
+  is not the user's property.
 - A rejected ISR event post (reactor ISR queue full) is retried by the next radio event or the
   1s heartbeat; a quiet radio holds frames for up to a second after such a burst.
 - Linux backend over an nl802154/AF_IEEE802154 socket so a host can drive a USB dongle.
+
+## Native Zigbee stack (`zigbee_nwk`)
+
+`/interface/zigbee wpan=...` runs NWK and APS in OpenWatt as a receiver-on end device joining by MAC
+association. Codecs, security and the join and data paths are unit-tested against a fake radio. On
+an ESP32-C5 it joins an EZSP coordinator's live network (association, transport key, device
+announce) and, with a `/protocol/zigbee/node` on the interface to answer ZDO, the coordinator's
+interview completes. No sniffer has watched it.
+
+- **BLE scanning still takes half the reception on ESP.** The urt wpan driver holds coexistence
+  priority for the length of a transmit, which fixed the lost acks (C5, five joins, BLE scanning
+  50 ms in every 100: 15 acked and 258 failed before, 50 and 2 after). Idle receive stays at the
+  IDF default below a BLE scan window, because the IDF driver shares one priority between
+  transmit and receive and raising it starves BLE outright, so frames arriving inside a scan
+  window are presumably lost; unmeasured. A router needs an answer, likely a shorter BLE scan duty
+  while a Zigbee interface runs.
+- **BLE receives nothing on the C5 until the 802.15.4 radio is enabled.** `ble1` runs and counts
+  zero packets while `wpan1` has no channel, and 14 a second from the moment it has one, with
+  `wifi1` disabled or failing alike. Not diagnosed; the failing WiFi init is the first suspect.
+- **The C5 bring-up image is out of internal RAM with native Zigbee running.** 139 of 193 KB is
+  used at boot and `wifi1` fails radio init in a loop; once `zb1` and a node were up beside it, a
+  2832-byte DMA allocation failed continuously and the stack stopped receiving. Disabling `wifi1`
+  avoids it.
+- **Radio extended address on ESP**: the C5 reports `AC:B0:C0:FF:FE:A3:BD:10` for a base MAC of
+  `10:BD:A3:C0:B0:AC`, so the MAC is reversed around the `FF:FE`. The layer's reversal for the air
+  matches the radio's address filter (the association response arrives), so the fault is in what
+  the driver reports (wpan section).
+- **The interface's packet counters miss most native traffic**: `zb1` showed 3 transmitted packets
+  after answering a whole interview.
+- **No persistence, no rejoin.** Every start is a fresh association, which needs the network to
+  permit joining, and after a reboot the outgoing frame counter restarts from zero under a key
+  the trust center hands out again. Store the network key, frame counter, addresses and parent, and implement the
+  secured NWK rejoin (rejoin request and response) so a restart rejoins instead.
+- **One channel only.** The scan sends beacon requests on the radio's configured channel. A real
+  scan needs channel hopping and energy detect from the radio (wpan section).
+- **Trust center link key exchange is not done**: request-key, verify-key and confirm-key. A
+  Zigbee 3.0 trust center that requires it removes the device after its timeout. Install codes and
+  a configurable link key are absent too; the well-known `ZigBeeAlliance09` key is the only one.
+- **APS**: fragmentation is not implemented (a send that needs it returns unsupported; a received
+  fragment is dropped with a warning), outgoing data is never APS-encrypted, group frames are
+  delivered without a group table, and there is no binding table.
+- **NWK commands received and only logged**: rejoin response, network update, network report, link
+  power delta. A network update that moves the PAN or channel is therefore missed.
+- **Transmit is paced in the layer, not the MAC.** One frame is in flight at a time; a missing
+  acknowledgement or busy channel is retried from a timer with a short random delay because the
+  radio does a single CCA and no retransmission. Replace it when the driver offers CSMA-CA and
+  MAC retries.
+- **APS ack wait is fixed** at 1.6 s with 3 retries; a sleepy destination needs the longer
+  indirect-transmission wait.
+- **ZDO server side is minimal**: node, power, active-endpoint and simple descriptor requests are
+  answered; match descriptor, bind, the management requests and everything else are not.
+- **Raw NWK transmit** (`PacketType.zigbee_nwk`) is not accepted by the interface.
+- **The end device trusts only its parent and the trust center it first heard.** Frames from any
+  other MAC source are dropped, a leave request is obeyed only from the parent or 0x0000, and a
+  second transport key naming another trust center is ignored. A parent change or trust center
+  swap needs the rejoin path above.
+- **Network key update by broadcast is missed.** A trust center that distributes the next key in
+  a transport key secured only at the NWK layer is ignored (the end device takes a transport key
+  only under the link key), so its switch key finds no key and the device stops hearing the
+  network. The outgoing frame counter also restarts when the backend is recreated (`wpan=` set
+  again, or the interface removed and added) under a key the trust center hands out again.
+- **The builtin wpan has no transport timeout.** If the radio never reports a transmit done, the
+  frame stays in flight and the NWK transmit ring wedges behind it.
+- **A keyed peer can claim another node's EUI.** A device announce or a frame carrying a source
+  IEEE address re-homes whatever node holds that EUI, the coordinator's own included. The NCP's
+  address table and sender lookup are taken unchecked, and the address table sync attaches Ember's
+  reserved ids 0xFFFD and 0xFFFC as nodes.
+- **Native NWK/APS review leftovers.** A switch key is obeyed from any NWK-secured source, not
+  only the trust center. A trust center link key update is taken from any APS
+  source, and the trust center's first APS counter is not recorded. APS accepts the data and key-load key ids where only the
+  link key is expected. The end-device-initiator bit is never set. A first attempt that fails at the
+  MAC never reports in flight, and the MAC result ignores its handle. There is no transmit watchdog once up, the device announce can go out before
+  the interface is running, and an APS cancel leaves its NWK job queued. The decrypt copy into
+  `plain` trusts the radio's frame length. Unit tests are missing for timers, retries, scan
+  failure, ack timeout, cancel, switch key, network status and `NwkBackend`.
+- **Next: split `ZigbeeRouter` the way `ZigbeeInterface` was split, then the router role.**
+  `router.d` reaches into EZSP for its id-conflict, route-error and poll handlers (gated on
+  `zigbee_ezsp` today). Give it the same two halves: the EZSP half keeps those handlers and lets
+  the NCP route; the native half makes the node a router when one is configured on a `wpan`
+  interface, joining with the router capability and maintaining the neighbour and routing tables:
+  link status, route discovery and route record, many-to-one and source routing, relaying and
+  broadcast retransmission, child management and indirect transmission. `NwkLayer` is written for
+  an end device (everything goes to the parent, nothing is relayed) and grows with it. Needs the
+  frame-pending table from the radio for sleepy children.
+- **After the router: the same split for `ZigbeeCoordinator`**, with the trust center role:
+  network formation, address assignment, key distribution. It drives EZSP directly today and is
+  built only with `zigbee_ezsp`.
+- **CCM* is local.** `protocol/zigbee/nwk/security.d` builds CCM*, the MMO hash and the keyed
+  hash on `aes_ecb_encrypt`. Switch the CCM to urt's `aes_ccm` once open-watt/urt#276 lands.
+- **The EZSP backend's move out of `iface.d` is compile-checked and unit-tested only**; run it
+  against the Pi's coordinator before relying on it.
 
 ## Zigbee latency and robustness
 

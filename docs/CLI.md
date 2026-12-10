@@ -1028,6 +1028,36 @@ identity, so only broadcast frames and `promiscuous` capture reach the interface
 /interface/wpan/add name=wpan1 channel=15 promiscuous=yes
 ```
 
+### `/interface/zigbee`
+
+A Zigbee network membership, delivering and accepting APS frames as `zigbee_aps` packets. It runs
+over one of two foundations, and setting either replaces the other:
+
+- `ezsp-client` (module `zigbee_ezsp`): an EmberZNet NCP runs the network and APS layers. This is
+  the only foundation `/protocol/zigbee/coordinator` and `/protocol/zigbee/scan` work with.
+- `wpan` (module `zigbee_nwk`): the network and APS layers run in OpenWatt over a raw 802.15.4
+  radio. The interface joins an existing network as an end device that keeps its receiver on: it
+  asks for beacons on the radio's configured `channel`, associates with the best parent that
+  permits joining, and comes up once the trust center has sent the network key. It takes over the
+  radio's `pan-id` and `short-address` while it runs and clears them when it stops. Nothing is
+  kept across restarts, so the network must permit joining each time the interface starts.
+  ZDO requests are answered by a `/protocol/zigbee/node` on the interface; without one a
+  coordinator's interview of the device fails.
+
+| Property | Access | Values | Default | Description |
+| --- | --- | --- | --- | --- |
+| `ezsp-client` | read/write | EZSP client name | none | NCP foundation. Present when `zigbee_ezsp` is built. |
+| `wpan` | read/write | wpan interface name | none | Raw radio foundation. Present when `zigbee_nwk` is built. |
+| `extended-pan-id` | read/write | EUI-64 | none | Network to join over `wpan`; unset joins any network that permits it. |
+| `max-in-flight` | read/write | integer | | Limit on APS messages awaiting completion. |
+| `pan-id` | read-only | `0x0000` to `0xFFFF` | | PAN of the joined network. |
+
+```text
+/interface/wpan/add name=wpan1 channel=15
+/interface/zigbee/add name=zb1 wpan=wpan1
+/protocol/zigbee/node/add name=node1 interface=zb1
+```
+
 ### `/interface/wlan`
 
 A WLAN interface is one station association bound to a WiFi radio. Built with the `wifi_sta` module.

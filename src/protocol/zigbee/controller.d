@@ -28,6 +28,7 @@ import manager.series;
 import protocol.zigbee;
 import protocol.zigbee.aps;
 import protocol.zigbee.client;
+import protocol.zigbee.iface : is_node_address;
 import protocol.zigbee.zcl;
 import protocol.zigbee.zdo;
 
@@ -311,6 +312,8 @@ protected:
                     }
 
                     const eui = EUI64(message[0..8]);
+                    if (!is_node_address(eui, unk.id))
+                        return;
                     NodeMap* n = zb_mod.attach_node(eui, unk.pan_id, unk.id);
                     n.via = unk.via;
                     version (DebugZigbeeController)

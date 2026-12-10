@@ -923,6 +923,8 @@ private:
             return; // we are not handling events yet
 
         auto eui = EUI64(new_node_eui64);
+        if (!is_node_address(eui, new_node_id))
+            return;
 
         if (policy_decision == EmberJoinDecision.DENY_JOIN)
         {
@@ -969,7 +971,7 @@ private:
     void get_child_data(EmberStatus status, EmberChildData childData)
     {
         ZigbeeCoordinator coordinator = iface.coordinator;
-        if (status != EmberStatus.SUCCESS || !coordinator || !coordinator.running)
+        if (status != EmberStatus.SUCCESS || !coordinator || !coordinator.running || !is_node_address(EUI64(childData.eui64), childData.id))
             return;
         iface.log.debugf("child {0, 04x} [{1}] {2}", childData.id, EUI64(childData.eui64), childData.type);
         coordinator.child_changed(childData.id, EUI64(childData.eui64), cast(NodeType)childData.type, true);
@@ -985,6 +987,8 @@ private:
 
         // TODO: is there a way to know if a child that left has left the network completely?
         auto eui = EUI64(child_eui64);
+        if (!is_node_address(eui, child_id))
+            return;
         iface.log.debugf("child {0} - {1, 04x} [{2}] {3}", joining ? "join" : "left", child_id, eui, child_type);
         coordinator.child_changed(child_id, eui, cast(NodeType)child_type, joining);
     }
