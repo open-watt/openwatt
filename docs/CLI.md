@@ -732,6 +732,12 @@ configuration starts `OpenWatt-BK9231N` at `192.168.4.1` with DHCP. Build with
 
 ### `/interface/ble`
 
+On a BK7231N built with `WITH=ble_scan`, passive legacy advertisement reception
+starts when the Wi-Fi radio comes online. Run `/interface/ble/scan` to see
+HCI startup progress, the report count, and the latest
+advertiser address, RSSI and hexadecimal advertising data. The count includes
+repeat advertisements. Scanning continues until reboot.
+
 A BLE interface is one Bluetooth LE radio. It scans continuously while running,
 feeding discovered advertisements to `/protocol/ble/device/print`, and carries
 connections opened by `/protocol/ble/client` entries.

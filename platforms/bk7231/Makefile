@@ -280,6 +280,10 @@ endif
 
 OBJS := $(patsubst $(S)/%.c,$(BUILDDIR)/%.o,$(SRCS))
 OBJS += $(patsubst $(URT_BK)/%.c,$(BUILDDIR)/urt/%.o,$(SHIM_SRCS))
+ifneq ($(BK_BLE_SCAN),)
+RWIP := driver/ble_5_x_rw/platform/7231n/rwip/src/rwip
+OBJS := $(filter-out $(BUILDDIR)/$(RWIP).o,$(OBJS)) $(BUILDDIR)/scanner/rwip.o $(BUILDDIR)/scanner/ble_h4_transport.o $(BUILDDIR)/scanner/ble_scan.o
+endif
 ifneq ($(BK_TUYA_UF_LIB),)
 OBJS += $(BUILDDIR)/ow/tuya_uf_glue.o
 endif
@@ -302,6 +306,14 @@ $(BUILDDIR)/archive-inputs: FORCE
 	@if cmp -s $@.tmp $@; then rm -f $@.tmp; else mv -f $@.tmp $@; fi
 
 FORCE:
+
+$(BUILDDIR)/scanner/rwip.o: $(S)/$(RWIP).c ble_controller_only.h $(BUILDDIR)/compile-flags
+	@mkdir -p $(dir $@)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -include ble_controller_only.h -MMD -MP -c $< -o $@
+
+$(BUILDDIR)/scanner/%.o: %.c $(BUILDDIR)/compile-flags
+	@mkdir -p $(dir $@)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -MMD -MP -c $< -o $@
 
 $(BUILDDIR)/compile-flags: FORCE
 	@mkdir -p $(dir $@)

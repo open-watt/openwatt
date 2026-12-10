@@ -381,6 +381,9 @@
     <DCompile Include="src\driver\baremetal\ble.d">
       <Filter>src\driver\baremetal</Filter>
     </DCompile>
+    <DCompile Include="src\driver\baremetal\ble_scan.d">
+      <Filter>src\driver\baremetal</Filter>
+    </DCompile>
     <DCompile Include="src\driver\baremetal\ethernet.d">
       <Filter>src\driver\baremetal</Filter>
     </DCompile>
