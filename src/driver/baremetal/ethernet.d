@@ -44,10 +44,13 @@ nothrow @nogc:
     }
 
     final String device() const pure => _port.device;
-    final void device(String value) { set_wiring!"device"(_port.device, value); }
-
-    final ubyte port() const pure => _port.port;
-    final void port(ubyte value) { set_wiring!"port"(_port.port, value); }
+    final const(char)[] device(String value)
+    {
+        if (_port.switch_slot && value != _port.device)
+            return "a switch port takes its device from the switch";
+        set_wiring!"device"(_port.device, value);
+        return null;
+    }
 
     final EthPhy phy() const pure => _port.config.phy;
     final void phy(EthPhy value) { set_wiring!"phy"(_port.config.phy, value); }
@@ -142,7 +145,6 @@ nothrow @nogc:
     }
 
     alias CommonProperties = AliasSeq!(Prop!("device", device),
-                                       Prop!("port", port),
                                        Prop!("phy", phy),
                                        Prop!("phy-address", phy_address),
                                        Prop!("mdc-gpio", mdc_gpio),
@@ -176,6 +178,32 @@ nothrow @nogc:
     final Duplex duplex() const pure
         => _duplex;
 
+    final ubyte switch_slot() const pure
+        => _port.switch_slot;
+
+    final ubyte port_index() const pure
+        => _port.port;
+
+    final void bind_switch_port(ubyte switch_slot, String device, ubyte port)
+    {
+        _port.switch_slot = switch_slot;
+        _port.device = device;
+        _port.port = port;
+        restart();
+    }
+
+    final void unbind_switch_port()
+    {
+        _port.device = null;
+        _port.port = 0;
+        restart();
+    }
+
+    final void release_switch_port()
+    {
+        _port.switch_slot = 0;
+    }
+
     override const(char)[] status_message() const
     {
         if (_port.eth.is_open && !_port.link_up)
@@ -183,7 +211,7 @@ nothrow @nogc:
         return super.status_message();
     }
 
-    // TODO: say why; an unknown device or a port the MAC does not have fails silently.
+    // TODO: say why; an unknown device, a switch device, or a port its switch has let go fails silently.
     override bool validate() const
         => port_valid(_port);
 
@@ -339,6 +367,7 @@ nothrow @nogc:
     bool full_duplex = true;
     bool link_up;
     bool close_refused;
+    ubyte switch_slot;  // the switch that owns the port; 0 for none
 
     static if (has_eth_timestamp)
     {
@@ -347,23 +376,25 @@ nothrow @nogc:
     }
 }
 
-// Unnamed means the first MAC, so single-MAC boards need no device property.
-ubyte port_resolve(ref const MacPort p)
+// Unnamed means the first MAC of the kind, so a board with one needs no device property.
+ubyte mac_resolve(const(char)[] device, bool is_switch)
 {
-    if (!p.device)
-        return 0;
-    foreach (mac; 0 .. num_ethernet)
+    foreach (ubyte mac; 0 .. num_ethernet)
     {
-        if (eth_name(cast(ubyte)mac) == p.device[])
-            return cast(ubyte)mac;
+        if (device.length ? eth_name(mac) == device : (eth_ports(mac) > 1) == is_switch)
+            return mac;
     }
     return ubyte.max;
 }
 
+// A switch's port is bound while it has a device, and never falls back to a MAC of its own.
+ubyte port_resolve(ref const MacPort p)
+    => p.switch_slot && !p.device ? ubyte.max : mac_resolve(p.device[], false);
+
 bool port_valid(ref const MacPort p)
 {
     immutable mac = port_resolve(p);
-    return mac < num_ethernet && p.port < eth_ports(mac);
+    return mac < num_ethernet && (p.switch_slot ? p.port < eth_ports(mac) : eth_ports(mac) == 1);
 }
 
 const(char)[] port_attach(ref MacPort p)

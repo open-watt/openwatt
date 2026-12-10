@@ -837,17 +837,40 @@ adds:
 /interface/ethernet/add name=eth1 phy=yt8531 phy-reset-gpio=7
 ```
 
-Most boards have one MAC wired to one PHY and need neither property below. On a part with more
-than one MAC, `device` picks the MAC. Where a MAC is wired to a switch chip, each of the switch's
-ports is its own interface, picked with `port`, and a port no interface uses stays off.
+Most boards have one MAC wired to one PHY and need no `device`. On a part with more than one MAC,
+`device` picks the MAC. A MAC with a switch chip built in is not an ethernet device: it is the
+device of a `/interface/switch`, which creates the interface of each front port.
 
 | Property | Default | Description |
 | --- | --- | --- |
-| `device` | unset | The MAC, by the vendor's name for it. Unset means the part's first MAC. |
-| `port` | `0` | The switch port behind `device`, in the chip's numbering. Only for a MAC wired to a switch. |
+| `device` | unset | The MAC, by the platform's name for it (`ge2`), or `eth<n>` where the platform has none. Unset means the part's first MAC that is not a switch. A switch port takes it from its switch and refuses a change. |
+
+### `/interface/switch`
+
+A switch chip built into a MAC. The switch is not an interface and the MAC's CPU port has none: the
+switch creates one `/interface/ethernet` per front port, and those are the interfaces to configure,
+address and bridge.
+
+| Property | Default | Description |
+| --- | --- | --- |
+| `device` | unset | The switch device, `switch<n>` in the part's MAC order. Unset means the part's first switch. |
+| `port-names` | `<switch>-<n>` | Names of the port interfaces, in the chip's port order. A port past the end of the list is named after the switch, counted from 1. |
+
+- A switch fails to start, and says why in its status, when its `device` is unknown, is not a
+  switch or is held by another switch, when two of its ports would share a name, or when a port's
+  name belongs to an interface the switch did not create. It never takes over an existing
+  interface.
+- A port forwards only to and from the CPU.
+- The properties set on a port are saved under its name and applied again after a reboot, except
+  `disabled`: the board creates its ports enabled.
+- A port keeps its interface and its settings while its switch is disabled or is given another
+  `device`, but is `Invalid` and does not run until the switch starts again. A port whose name
+  leaves `port-names` is removed when the switch next starts, and removing the switch removes its
+  ports.
+- Removing a port restarts its switch, which creates the port again with default settings.
 
 ```text
-/interface/ethernet/add name=ether2 port=1
+/interface/switch/add name=switch1 device=switch0 port-names=ether1,ether2,ether3,ether4,ether5
 ```
 
 ### `/interface/i2c`

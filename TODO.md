@@ -2645,8 +2645,9 @@ Hanging improvements to the three RouterBOOT boards: the hEX S (RB760iGS, MT7621
   as base 36 would give each a collision-free ID by one rule, at the cost of every hEX S's ID.
 - **The hAP images link with GNU ld**, which has no identical-code folding. The hAP ac2 runtime
   was 224 KB smaller linked by LDC's lld with `--icf=all`.
-- **The hEX S switch is five interfaces.** `ether1-5` each own an MT7530 port, where the hAP boards
-  run one conduit plus a `driver.switches` driver; converge the hEX S on that model.
+- **The hAP boards do not use `/interface/switch`.** The hEX S declares a switch object on its
+  switch device, which creates the port interfaces; the hAP boards run one ethernet interface plus
+  a `driver.switches` driver. Converge them on the hEX S model.
 - **The hAP switches never learn addresses.** The ac2 and ax2 run one domain with learning off, so
   every jack-to-jack frame floods to all jacks and to the CPU's EDMA ring. Program the CPU port and
   enable learning.
@@ -2683,13 +2684,45 @@ also broadcasts console output as UDP.
 - **Ethernet and the MT7530 switch.** Standalone ports take the platform's MAC offset by front
   port (etherN = base + N-1, as RouterOS assigns them); design and remaining phases in
   `docs/wip/SWITCH.md`.
-  Every claimed port is isolated and CPU-only, and bridges forward in software. Open items in the
-  driver:
+  Every port is isolated and CPU-only, and bridges forward in software. Open items in the switch
+  object:
+  - **External switch chips.** Only a switch built into the MAC's driver can be a
+    `/interface/switch`. An off-chip switch will take `driver=<chip>` plus the MAC device it hangs
+    off and a management channel (an MDIO address, or an I2C or SPI side channel); no such driver
+    exists yet.
+  - **Device naming and discovery** differ per class (UART, I2C, ethernet, switch). Make them
+    uniform: lookup by name plus an enumerate call (hosts hotplug, so not a fixed index table), a
+    console listing, and `device=` completion. A host passes the OS name through (`ttyUSB0`,
+    `enp3s0`); a synthesised number follows the hardware's peripheral numbering, not enumeration
+    order.
+  - **One binder per device.** Only a switch refuses a device another switch holds. Make "device
+    in use by X" the rule for every class, and give the user a persisted way to remove or override
+    a board-declared object: adding a switch to a MAC whose board file declares an ethernet
+    interface needs it, and so does the next item.
+  - Disabling a port does not survive a reboot: `system.conf` creates the ports enabled and the
+    saved configuration only ever re-enables (the boot-created object limitation under #665).
+  - A saved configuration creates every port by name, which is refused while the switch owns that
+    name. Saved under port names the board no longer uses, it creates plain ethernet interfaces
+    of those names, which take the first single-port MAC.
+  - A hEX S configuration saved before `/interface/switch` existed carries `port=N` on
+    `/interface/ethernet` and may name `ge1`. The property is gone and those lines are refused,
+    `ge1` is no longer a device, and nothing migrates either.
+  - A port the operator removes restarts the whole switch, so every port's link bounces, and the
+    port that replaces it has default settings. A renamed port is replaced the same way the next
+    time the switch starts.
+  - An ethernet interface that names a switch device, or an unknown one, reports `Invalid` with no
+    reason, as does a port whose switch is stopped.
+  - **No test drives the switch object.** Hosts have no built-in MAC (`num_ethernet == 0`), so
+    `EthSwitch` and `BuiltinEthernet` do not compile in a unittest build, and its lifecycle
+    (ports created bound, unbind and rebind across a restart, name checks, ownership) is checked
+    by reading. A fake `eth_hw_*` backend for unittest builds would cover it.
+
+  Open items in the driver:
   - Three consecutive runs on 2026-09-25 took a lease but never answered the PC's ARP or ping;
     every run since answered all of them. Unexplained; the interrupt path has since stopped acking
     after its last ring check, which could lose a wakeup. If it recurs, capture with `DebugARP` on,
     which shows whether the request arrives and the reply is sent.
-  - Unclaimed ports stay powered and merely isolated; power their PHYs down once the netconsole is gone.
+  - A port that is disabled stays powered and merely isolated; power its PHY down once the netconsole is gone.
   - Receive trusts the frame engine's special-tag untag (`rxd2` VTAG, port in `rxd3`). 802.1Q frames on a
     front port pass inline both ways (ether1.3 takes a DHCP lease); 802.1ad is untested.
   - DMA buffers are uncached and transmit waits for each release; move to cached buffers with MIPS L1/L2
