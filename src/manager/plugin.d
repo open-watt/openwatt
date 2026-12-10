@@ -217,7 +217,8 @@ ModuleRegistration[] collect_modules()
     static if (has!"wpan" && is(WpanModule))
         result ~= collect_module!(driver.wpan)();
 
-    import driver.sfp;
+    import driver.baremetal.eth_switch, driver.sfp;
+    result ~= collect_module!(driver.baremetal.eth_switch)();
     result ~= collect_module!(driver.sfp)();
 
     import driver.power.regulator, driver.rtc.pcf85063;
