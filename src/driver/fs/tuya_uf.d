@@ -2,7 +2,9 @@ module driver.fs.tuya_uf;
 
 version (fs_tuya_uf):
 
+import urt.driver.bk7231.alloc : sdk_free = free, sdk_malloc = malloc;
 import urt.driver.flash : FlashPartition, flash_erase, flash_program, flash_read;
+import urt.log : log_warning;
 import urt.mem : alloc, free;
 
 import driver.fs : FileBackend, StorageBackend;
@@ -269,4 +271,14 @@ extern(C)
     int uf_write(void* volume, Handle* file, const(void)* buffer, uint length, uint* transferred);
     int uf_get_size(void* volume, const(char)* name, uint* size);
     int uf_delete(void* volume, const(char)* name);
+
+    void* Malloc(uint bytes)
+        => sdk_malloc(bytes);
+
+    void Free(void* p)
+        => sdk_free(p);
+
+    // tuya_uf_glue.c forwards UF's PrintErrLog here.
+    void ow_uf_log(const(char)* message, size_t length)
+        => log_warning("uf", message[0 .. length]);
 }

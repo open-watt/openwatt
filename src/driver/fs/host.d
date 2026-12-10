@@ -309,7 +309,8 @@ void close_directory(Directory* dir)
 
 unittest
 {
-    import manager.fs : report_backend_stack;
+    import manager.fs : mount_filesystem, report_backend_stack, unmount_filesystem;
+    import driver.fs : stack_workload;
 
     assert(host_path(null, null) == "." && host_path("a", "b") == "a/b" && host_path("/", "etc") == "/etc" && host_path("C:/", "x") == "C:/x");
     assert(create_directory("fs_host_test.tmp"));
@@ -366,5 +367,8 @@ unittest
     }
 
     report_backend_stack("host");
+    assert(mount_filesystem("conf", host_backend("fs_host_test.tmp")));
+    stack_workload("host");
+    assert(unmount_filesystem("conf"));
     assert(remove_directory("fs_host_test.tmp"));
 }

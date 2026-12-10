@@ -2,7 +2,6 @@ module router.stream;
 
 import urt.array;
 import urt.conv;
-import urt.file;
 import urt.inet;
 import urt.lifetime;
 import urt.log;
@@ -33,8 +32,6 @@ public static import router.stream.file;
 public static import router.stream.memory;
 public static import router.stream.serial;
 public static import router.stream.usb_serial;
-
-version = SupportLogging;
 
 nothrow @nogc:
 
@@ -366,7 +363,6 @@ nothrow @nogc:
 
     ~this()
     {
-        set_log_file(null);
     }
 
     // Properties...
@@ -563,27 +559,6 @@ nothrow @nogc:
         return null;
     }
 
-    final void set_log_file(const(char)[] base_filename)
-    {
-        version (SupportLogging)
-        {
-            if (_log[0].is_open())
-                _log[0].close();
-            if (_log[1].is_open())
-                _log[1].close();
-            _logging = false;
-            if (base_filename)
-            {
-                // TODO: should we not append, and instead bump a number on the end of the filename and write a new one?
-                //       probably want to separate the logs for each session...?
-                //       and should we disable buffering? kinda slow, but if we crash, we want to know what crashed it, right?
-                _log[0].open(tconcat(base_filename, ".tx"), FileOpenMode.WriteAppend, FileOpenFlags.Sequential /+| FileOpenFlags.NoBuffering+/);
-                _log[1].open(tconcat(base_filename, ".rx"), FileOpenMode.WriteAppend, FileOpenFlags.Sequential /+| FileOpenFlags.NoBuffering+/);
-                _logging = _log[0].is_open() || _log[1].is_open();
-            }
-        }
-    }
-
 protected:
 
     // a source with no receive event is read through poll_rx, at this interval, while a handler takes its bytes
@@ -765,14 +740,6 @@ protected:
     StreamStatus _status;
     StreamOptions _options;
 
-    version (SupportLogging)
-    {
-        bool _logging;
-        File[2] _log;
-    }
-    else
-        enum _logging = false;
-
     RecvHandler _incoming;
     Array!TapHandler _taps;
 
@@ -813,16 +780,6 @@ protected:
             MonoTime t = getTime();
             foreach (h; _taps[])
                 h(this, !rx, buffer, t);
-        }
-
-        version (SupportLogging)
-        {
-            if (!_logging || !_log[rx].is_open)
-                return;
-            size_t written;
-            _log[rx].write(buffer, written);
-            // TODO: do we want to assert the write was successful? maybe disk full? should probably not crash the app...
-//            assert(written == buffer.length, "Failed to write to log file...?");
         }
     }
 

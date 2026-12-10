@@ -10,6 +10,26 @@ serial parses, any other printable serial hashes, and the MAC stands in otherwis
 to parse only exactly 12 uppercase hex digits and fall back to the MAC, so a hEX S with any other
 serial, or a hAP ax2 with a hex one, gets a new ID and appears as a new node.
 
+## 2026-12-09: asynchronous file commands
+
+- `/system/config/save` answers when the write lands, a loop pass or more later, with the same
+  messages. `config-dirty` stays true until the save lands, so a Save button should wait for the
+  command to finish before reading it.
+- `/system/fs` text changed: `read` and `write` failures lose the "(backend error N)" suffix;
+  `info` reports `info: not mounted`, `info: filesystem busy` (a format is running) or
+  `info: not supported` (desktop); `format` is always present and may answer
+  `format: not supported` or `format: filesystem busy`; `mount backend=<name> [path=<host dir>] at=<prefix>`
+  is new. A client that parses these lines must match the new text.
+- Desktop file paths are relative to a mount, never absolute host paths: `--config`,
+  `--profile-path`, certificate and key files, pcap files, `/stream/file`, the file server's
+  `root=` and `:run file=`. A leading `/` is dropped and `:` or `\` is refused, so `C:/x` and
+  `/etc/x` no longer reach the host. A client or installer that writes such paths mounts the host
+  directory first, `/system/fs/mount backend=host path=/ at=root` (`path=C:/` on Windows), and
+  writes `root/etc/x`. `--config` is read before any mount and stays relative to the working
+  directory.
+- The file server refuses paths containing `..`, `:` or `\` with 404, and a PUT on a store
+  without rename (BK7231N) answers 500. The JSON directory listing is unchanged.
+
 ## 2026-12-01: charge-session estimates move from the vehicle to the energy device
 
 - `battery.session_delivered` and `battery.soc_floor` no longer appear on a `Vehicle` device.

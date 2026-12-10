@@ -130,12 +130,13 @@ protected:
 
     override CompletionStatus startup()
     {
-        if (!_zigbee_profile)
-            _zigbee_profile = g_app.acquire_profile("zigbee");
+        if (!_endpoint.running)
+            return CompletionStatus.continue_;
+        if (!_zigbee_profile && g_app.acquire_profile("zigbee", _zigbee_profile) == CompletionStatus.continue_)
+            return CompletionStatus.continue_;
         foreach (ref sample; _sample_elements.values)
             attach_model_element(sample.element, sample.access);
-
-        return _endpoint.running ? CompletionStatus.complete : CompletionStatus.continue_;
+        return CompletionStatus.complete;
     }
 
     override void online()

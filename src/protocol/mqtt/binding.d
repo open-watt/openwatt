@@ -151,8 +151,9 @@ nothrow @nogc:
 
     override CompletionStatus startup()
     {
-        if (!materialise())
-            return CompletionStatus.error;
+        CompletionStatus materialised = materialise();
+        if (materialised != CompletionStatus.complete)
+            return materialised;
 
         ActiveObject src = active_source();
         if (!src || !src.running)

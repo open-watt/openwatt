@@ -74,8 +74,8 @@ endif
 
 # -- Module selection ----------------------------------------------------
 
-# The backend driver.fs mounts at the root; a platform with none leaves fs out.
-FS_BACKEND := $(if $(filter windows linux ubuntu freebsd,$(OS)),host,$(if $(filter 1,$(USE_SPIFFS)),spiffs,$(if $(filter 1,$(USE_LITTLEFS)),littlefs,$(if $(and $(filter bk7231n,$(PLATFORM)),$(BK_TUYA_UF_LIB)),tuya_uf))))
+# The backend driver.fs mounts at the root; a board.mk picks another with FS_BACKEND, and a platform with none leaves fs out.
+FS_BACKEND ?= $(if $(filter windows linux ubuntu freebsd,$(OS)),host,$(if $(filter esp% bl808,$(PLATFORM)),littlefs,$(if $(and $(filter bk7231n,$(PLATFORM)),$(BK_TUYA_UF_LIB)),tuya_uf)))
 FS_MODULES := fs_$(FS_BACKEND) $(if $(filter unittest/linux,$(CONFIG)/$(OS)),fs_littlefs)
 
 # What urt lacks on this platform cannot be selected; a board.mk drops more from its default set with BOARD_WITHOUT.

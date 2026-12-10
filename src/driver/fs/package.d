@@ -369,6 +369,130 @@ private:
     }
 }
 
+version (unittest)
+{
+    // Every request kind, the whole-file transfers and the config users, against a backend mounted at "conf".
+    void stack_workload(const(char)[] backend)
+    {
+        import urt.io : writeln;
+        import urt.string : startsWith;
+        import manager.config_revision : ConfigRevisions, erase_config_revisions, load_config_revision, newest_config_revision, save_config_revision;
+        import manager.fs;
+        import manager.secret : flush_secret_store, load_secret_store, secret_store_file, store_secret_material;
+
+        FileRequest request;
+        bool run(scope Result delegate(ref FileRequest) nothrow @nogc submit)
+            => !!run_file_request(request, submit);
+
+        FileTransfer transfer;
+        ConfigRevisions revisions;
+        void settle()
+        {
+            process_file_completions(() => !revisions.pending);
+        }
+
+        writeln("fs stack: workload on ", backend);
+        {
+            File file;
+            ulong value;
+            char[16] buffer;
+            assert(run((ref r) => open(r, file, "conf/io.bin", FileOpenMode.WriteTruncate)));
+            assert(run((ref r) => write(r, file, "hello world")) && request.bytes == 11);
+            assert(run((ref r) => write_at(r, file, "W", 6)));
+            assert(run((ref r) => flush(r, file)));
+            assert(run((ref r) => get_size(r, file, value)) && value == 11);
+            assert(run((ref r) => set_pos(r, file, 2)));
+            assert(run((ref r) => get_pos(r, file, value)) && value == 2);
+            assert(run((ref r) => close(r, file)));
+            assert(run((ref r) => open(r, file, "conf/io.bin", FileOpenMode.ReadExisting)));
+            assert(run((ref r) => read_at(r, file, buffer[], 6)) && buffer[0 .. request.bytes] == "World");
+            assert(run((ref r) => read(r, file, buffer[])) && buffer[0 .. request.bytes] == "hello World");
+            assert(run((ref r) => close(r, file)));
+            report_backend_stack("file io");
+        }
+        {
+            Directory dir;
+            DirEntry entry;
+            FileAttributes attributes;
+            assert(run((ref r) => create_directory(r, "conf/sub")));
+            assert(run_file_transfer(transfer, (ref t) => save_file(t, "conf/sub/a", "a")));
+            assert(run((ref r) => open(r, dir, "conf/sub")));
+            assert(run((ref r) => read(r, dir, entry)) && !request.at_end && entry.name == "a");
+            assert(run((ref r) => read(r, dir, entry)) && request.at_end);
+            assert(run((ref r) => close(r, dir)));
+            assert(run((ref r) => rename_file(r, "conf/sub/a", "conf/sub/b")));
+            assert(run((ref r) => get_file_attributes(r, "conf/sub/b", attributes)) && attributes.size == 1);
+            assert(run((ref r) => delete_file(r, "conf/sub/b")));
+            assert(run((ref r) => remove_directory(r, "conf/sub")));
+            assert(run((ref r) => delete_file(r, "conf/io.bin")));
+            report_backend_stack("directory");
+        }
+        {
+            assert(run_file_transfer(transfer, (ref t) => save_file(t, "conf/whole", "part one, ", "part two")));
+            assert(run_file_transfer(transfer, (ref t) => load_file(t, "conf/whole")) && cast(char[])transfer.data == "part one, part two");
+            free(transfer.data);
+            transfer.data = null;
+            assert(run((ref r) => delete_file(r, "conf/whole")));
+            report_backend_stack("whole files");
+        }
+        {
+            assert(save_config_revision(revisions, "conf/rev", "first") == Result.success);
+            settle();
+            assert(revisions.result && revisions.revision == 1);
+            assert(save_config_revision(revisions, "conf/rev", "second") == Result.success);
+            settle();
+            assert(revisions.result && revisions.revision == 2);
+            assert(newest_config_revision(revisions, "conf/rev") == Result.success);
+            settle();
+            assert(revisions.result && revisions.revision == 2);
+            assert(load_config_revision(revisions, "conf/rev") == Result.success);
+            settle();
+            assert(revisions.result && revisions.data.startsWith("second\n"));
+            free(revisions.data);
+            revisions.data = null;
+            assert(erase_config_revisions(revisions, "conf/rev") == Result.success);
+            settle();
+            assert(revisions.result);
+            report_backend_stack("config revisions");
+        }
+        {
+            static immutable ubyte[4] hash = [1, 2, 3, 4];
+            ubyte[8] plain = [9, 8, 7, 6, 5, 4, 3, cast(ubyte)backend.length];
+            static void settled(void* done, Result) nothrow @nogc
+            {
+                *cast(bool*)done = true;
+            }
+            bool done;
+            assert(load_secret_store(&settled, &done) == Result.success);
+            process_file_completions(() => done);
+            store_secret_material(hash[], plain[]);
+            done = false;
+            Result flushed;
+            assert(flush_secret_store(&settled, &done, flushed));
+            process_file_completions(() => done);
+            assert(erase_config_revisions(revisions, secret_store_file) == Result.success);
+            settle();
+            assert(revisions.result);
+            report_backend_stack("secrets");
+        }
+        {
+            FileRequest second;
+            File file;
+            FileAttributes attributes;
+            char[4] buffer;
+            assert(!run((ref r) => open(r, file, "conf/missing", FileOpenMode.ReadExisting)) && !file.is_open());
+            assert(run_file_request(request, (ref r) => get_file_attributes(r, "conf/a//b", attributes)) == InternalResult.invalid_parameter);
+            assert(run((ref r) => open(r, file, "conf/busy", FileOpenMode.WriteTruncate)));
+            assert(read(request, file, buffer[]) == Result.success);
+            assert(read(second, file, buffer[]) == file_busy);
+            process_file_completions(() => !request.pending);
+            assert(run_file_request(second, (ref r) => close(r, file)));
+            assert(run((ref r) => delete_file(r, "conf/busy")));
+            report_backend_stack("refusals");
+        }
+    }
+}
+
 private:
 
 alias Runner = void function(void* context, ref FileRequest request) nothrow @nogc;

@@ -545,8 +545,9 @@ protected:
         SFPInterface sfp = _iface.get;
         if (!sfp || !sfp.running)
             return CompletionStatus.continue_;
-        if (!materialise())
-            return CompletionStatus.error;
+        CompletionStatus materialised = materialise();
+        if (materialised != CompletionStatus.complete)
+            return materialised;
         sfp.subscribe_changes(&changed);
         sfp.subscribe(&interface_state_change);
         _subscribed = true;
@@ -564,10 +565,10 @@ protected:
         return super.shutdown();
     }
 
-    override bool materialise()
+    override CompletionStatus materialise()
     {
         if (_built)
-            return true;
+            return CompletionStatus.complete;
         DeviceBuilder builder = g_app.devices.open(_device[]);
         _device_instance = builder.device;
         _bound_device = _device_instance;
@@ -597,7 +598,7 @@ protected:
         g_app.request_rebind();
         builder.commit();
         _built = true;
-        return true;
+        return CompletionStatus.complete;
     }
 
 private:

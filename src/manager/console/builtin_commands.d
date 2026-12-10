@@ -1,7 +1,6 @@
 module manager.console.builtin_commands;
 
 import urt.array;
-import urt.file : load_file;
 import urt.mem;
 import urt.result : StringResult;
 import urt.string;
@@ -12,9 +11,12 @@ import urt.variant;
 import manager;
 import manager.console;
 import manager.console.command;
+import manager.features : has;
 import manager.expression : NamedArgument, Script, is_truthy, make_script;
 import manager.signal;
 import manager.value : from_variant;
+
+version (fs) import fs = manager.fs;
 
 nothrow @nogc:
 
@@ -295,26 +297,23 @@ CommandState run_exec(ref Command, Session session, Scope*, const Variant[] args
     if (parent is null)
         return null;
 
-    Script body_;
     foreach (ref na; named_args)
     {
-        if (na.name == "file" && na.value.isString)
+        if (na.name != "file" || !na.value.isString)
+            continue;
+        const(char)[] path = na.value.asString;
+        static if (has!"fs")
         {
-            const(char)[] path = na.value.asString;
-            void[] buf = load_file(path);
-            if (buf is null)
-            {
-                session.write_output(tconcat("Error: cannot read `", path, "`"), true);
-                return null;
-            }
-            body_ = make_script(cast(const(char)[])buf);
-            free(buf);
-            break;
+            RunFileState state = alloc!RunFileState(session, parent, path);
+            if (fs.load_file(state.transfer, state.path[]) == fs.Result.success)
+                return state;
+            free(state);
         }
+        session.write_output(tconcat("Error: cannot read `", path, "`"), true);
+        return null;
     }
 
-    if (body_.empty)
-        body_ = find_script(args, named_args, "script");
+    Script body_ = find_script(args, named_args, "script");
 
     if (body_.empty)
     {
@@ -325,6 +324,74 @@ CommandState run_exec(ref Command, Session session, Scope*, const Variant[] args
     return alloc!Context(
         session, parent.root_scope, parent.script_scope,
         body_, parent.locals, Context.FrameKind.function_);
+}
+
+
+version (fs)
+final class RunFileState : CommandState
+{
+nothrow @nogc:
+
+    fs.FileTransfer transfer;
+    String path;
+
+    ~this()
+    {
+        free(_body);
+        free(transfer.data);
+    }
+
+    this(Session session, Context parent, const(char)[] path)
+    {
+        super(session);
+        _parent = parent;
+        this.path = path.make_string();
+    }
+
+    override CommandCompletionState update()
+    {
+        if (transfer.pending())
+            return _cancelled ? CommandCompletionState.cancel_pending : CommandCompletionState.in_progress;
+        if (!_body)
+        {
+            if (_cancelled)
+                return CommandCompletionState.cancelled;
+            if (!transfer.result)
+            {
+                session.write_output(tconcat("Error: cannot read `", path, "`"), true);
+                return CommandCompletionState.finished;
+            }
+            Script script = make_script(cast(const(char)[])transfer.data);
+            _body = alloc!Context(session, _parent.root_scope, _parent.script_scope, script, _parent.locals, Context.FrameKind.function_);
+            free(transfer.data);
+            transfer.data = null;
+        }
+        CommandCompletionState cs = _body.update();
+        if (cs >= CommandCompletionState.finished)
+            result = _body.result.move;
+        return cs;
+    }
+
+    override void request_cancel()
+    {
+        _cancelled = true;
+        if (_body)
+            _body.request_cancel();
+    }
+
+    override bool consumes_input() const pure
+        => _body !is null && _body.consumes_input();
+
+    override void receive_input(const(char)[] data)
+    {
+        if (_body)
+            _body.receive_input(data);
+    }
+
+private:
+    Context _parent;
+    Context _body;
+    bool _cancelled;
 }
 
 

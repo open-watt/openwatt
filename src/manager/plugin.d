@@ -104,7 +104,8 @@ bool module_names_unique(scope const ModuleRegistration[] modules)
 ModuleRegistration[] collect_modules()
 {
     ModuleRegistration[] result;
-    import manager.log, manager.cron, manager.object_signal, manager.panel, manager.record;
+    import manager.fs, manager.log, manager.cron, manager.object_signal, manager.panel, manager.record;
+    result ~= collect_module!(manager.fs)();
     result ~= collect_module!(manager.log)();
     result ~= collect_module!(manager.cron)();
     result ~= collect_module!(manager.object_signal)();

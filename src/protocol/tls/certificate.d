@@ -9,7 +9,6 @@ import urt.crypto.pem;
 import urt.crypto.pki;
 import urt.digest.sha;
 import urt.encoding;
-import urt.file;
 import urt.format.json;
 import urt.lifetime;
 import urt.log;
@@ -22,6 +21,8 @@ import manager.base;
 import manager.collection;
 import manager.console;
 import manager.plugin;
+
+version (fs) import fs = manager.fs;
 
 version (ACME)
 {
@@ -252,6 +253,8 @@ protected:
         final switch (_type)
         {
             case CertType.certificate:
+                if (_load != FileLoad.ready)
+                    return load_files();
                 return start_certificate();
             case CertType.self_signed:
                 return start_self_signed();
@@ -265,6 +268,11 @@ protected:
 
     override CompletionStatus shutdown()
     {
+        if (_load == FileLoad.loading)
+            return CompletionStatus.continue_;
+        release_files(0, _loaded.length);
+        _load = FileLoad.idle;
+
         version (DebugCertificate)
             writeDebug("Certificate '", name, "': shutdown");
 
@@ -303,8 +311,11 @@ protected:
     }
 
 private:
+    enum FileLoad : ubyte { idle, loading, ready }
+
     CertType _type;
     CertStatus _status;
+    FileLoad _load;
 
     String _domain;
     String _email;
@@ -317,6 +328,16 @@ private:
 
     KeyPair _keypair;       // live cert's private key (only set when cert is issued)
     CertRef _certref;       // live cert context (only set when cert is issued)
+
+    // certificate: cert_file, key_file; acme: cached cert, cached key, account key, account url
+    void[][4] _loaded;
+
+    version (fs)
+    {
+        fs.FileTransfer _file;
+        MutableString!0 _file_path;
+        ubyte _file_index;
+    }
 
     version (ACME)
     {
@@ -365,10 +386,8 @@ private:
 
     CompletionStatus start_certificate()
     {
-        version (DebugCertificate)
-            writeDebug("Certificate '", name, "': loading from files cert='", _cert_file, "' key='", _key_file, "'");
-
-        auto cert_data = cast(ubyte[])load_file(_cert_file[]);
+        scope (exit) release_files(0, 2);
+        auto cert_data = cast(ubyte[])_loaded[0];
         if (cert_data is null)
         {
             writeError("Certificate '", name, "': failed to read certificate file '", _cert_file, "'");
@@ -378,7 +397,7 @@ private:
         version (DebugCertificate)
             writeDebug("Certificate '", name, "': read cert file, ", cast(uint)cert_data.length, " bytes");
 
-        auto key_data = cast(ubyte[])load_file(_key_file[]);
+        auto key_data = cast(ubyte[])_loaded[1];
         if (key_data is null)
         {
             writeError("Certificate '", name, "': failed to read key file '", _key_file, "'");
@@ -490,6 +509,66 @@ private:
         }
     }
 
+    CompletionStatus load_files()
+    {
+        if (_load == FileLoad.idle)
+        {
+            version (DebugCertificate)
+                writeDebug("Certificate '", name, "': loading files");
+            version (fs)
+            {
+                _load = FileLoad.loading;
+                _file_index = 0;
+                load_next();
+            }
+            else
+                _load = FileLoad.ready;
+        }
+        return CompletionStatus.continue_;
+    }
+
+    void release_files(size_t first, size_t end)
+    {
+        foreach (ref data; _loaded[first .. end])
+        {
+            free(data);
+            data = null;
+        }
+    }
+
+    version (fs)
+    {
+        // shutdown() waits for the sequence, so the certificate outlives every load
+        void load_next()
+        {
+            static immutable string[4] suffixes = [ ".cert.pem", ".key.pem", ".acme-account.key", ".acme-account.url" ];
+            while (_file_index < _loaded.length)
+            {
+                size_t i = _file_index++;
+                _file_path.clear();
+                if (_type != CertType.certificate)
+                    _file_path.append("conf/cert/", name[], suffixes[i]);
+                else if (i < 2)
+                    _file_path.append(i ? _key_file[] : _cert_file[]);
+                if (_file_path.empty)
+                    continue;
+                _file.callback = &file_loaded;
+                _file.user_data = cast(void*)this;
+                if (fs.load_file(_file, _file_path[]) == fs.Result.success)
+                    return;
+            }
+            _load = FileLoad.ready;
+        }
+
+        static void file_loaded(ref fs.FileTransfer io)
+        {
+            Certificate c = cast(Certificate)io.user_data;
+            c._loaded[c._file_index - 1] = io.data;
+            io.data = null;
+            c.load_next();
+        }
+    }
+
     version (ACME):
 
     CompletionStatus start_acme()
@@ -504,6 +583,9 @@ private:
             update_acme();
             return _status == CertStatus.issued ? CompletionStatus.complete : CompletionStatus.continue_;
         }
+
+        if (_load != FileLoad.ready)
+            return load_files();
 
         _status_msg.clear();
 
@@ -1447,24 +1529,13 @@ private:
         return 0;
     }
 
-    /// Try loading a previously cached ACME cert + key from disk.
-    /// Returns true if a valid, non-expired cert was loaded.
     bool try_load_cached_cert()
     {
-        MutableString!0 cert_path, key_path;
-        cert_path.concat("conf/cert/", name[], ".cert.pem");
-        key_path.concat("conf/cert/", name[], ".key.pem");
-
-        auto cert_data = cast(ubyte[])load_file(cert_path[]);
-        if (cert_data is null)
+        scope (exit) release_files(0, 2);
+        auto cert_data = cast(ubyte[])_loaded[0];
+        auto key_data = cast(ubyte[])_loaded[1];
+        if (cert_data is null || key_data is null)
             return false;
-
-        auto key_data = cast(ubyte[])load_file(key_path[]);
-        if (key_data is null)
-        {
-            free(cert_data);
-            return false;
-        }
 
         version (DebugCertificate)
             writeDebug("Certificate '", name, "': found cached cert (", cast(uint)cert_data.length, "B) + key (", cast(uint)key_data.length, "B)");
@@ -1473,8 +1544,6 @@ private:
         if (!r)
         {
             writeWarningf("Certificate '{0}': cached certificate failed to load, err={1,08x}", name, r.system_code);
-            free(cert_data);
-            free(key_data);
             return false;
         }
 
@@ -1484,8 +1553,6 @@ private:
         {
             writeWarning("Certificate '", name, "': cached certificate has expired, will re-issue");
             _certref.free_cert();
-            free(cert_data);
-            free(key_data);
             return false;
         }
 
@@ -1494,8 +1561,6 @@ private:
         {
             writeWarningf("Certificate '{0}': cached private key failed to load, err={1,08x}", name, r.system_code);
             _certref.free_cert();
-            free(cert_data);
-            free(key_data);
             return false;
         }
 
@@ -1505,37 +1570,16 @@ private:
             writeWarningf("Certificate '{0}': cached key/cert association failed, err={1,08x}", name, r.system_code);
             _certref.free_cert();
             _keypair.free_keypair();
-            free(cert_data);
-            free(key_data);
             return false;
         }
-
-        free(cert_data);
-        free(key_data);
 
         _status = CertStatus.issued;
         writeInfo("Certificate '", name, "': loaded cached ACME certificate (expires ", _expiry, ")");
         return true;
     }
 
-    /// Save the issued ACME cert and private key to disk for reuse.
     void save_acme_cert(const(ubyte)[] cert_pem)
     {
-        MutableString!0 cert_path, key_path;
-        cert_path.concat("conf/cert/", name[], ".cert.pem");
-        key_path.concat("conf/cert/", name[], ".key.pem");
-
-        // Ensure conf/cert/ directory exists
-        create_directory("conf/cert");
-
-        // Save certificate PEM
-        if (!save_file(cert_path[], cert_pem))
-        {
-            writeWarning("Certificate '", name, "': failed to save certificate to '", cert_path[], "'");
-            return;
-        }
-
-        // Export and save private key as PEM
         Array!ubyte key_der;
         auto r = _keypair.export_private_key(key_der);
         if (!r)
@@ -1543,24 +1587,12 @@ private:
             writeWarningf("Certificate '{0}': failed to export private key, err={1,08x}", name, r.system_code);
             return;
         }
-
         auto key_pem = encode_pem(key_der[], "EC PRIVATE KEY");
-        if (!save_file(key_path[], key_pem[]))
-        {
-            writeWarning("Certificate '", name, "': failed to save private key to '", key_path[], "'");
-            return;
-        }
-
-        version (DebugCertificate)
-            writeDebug("Certificate '", name, "': saved cert (", cast(uint)cert_pem.length, "B) + key (", cast(uint)key_pem.length, "B) to conf/cert/");
-        writeInfo("Certificate '", name, "': certificate and key saved to disk");
+        save_files(name[], ".cert.pem", cert_pem, ".key.pem", cast(const(ubyte)[])key_pem[]);
     }
 
     void save_acme_account()
     {
-        create_directory("conf/cert");
-
-        // Save account key
         Array!ubyte key_der;
         auto r = _account_key.export_private_key(key_der);
         if (!r)
@@ -1568,58 +1600,25 @@ private:
             writeWarningf("Certificate '{0}': failed to export ACME account key, err={1,08x}", name, r.system_code);
             return;
         }
-
-        MutableString!0 key_path;
-        key_path.concat("conf/cert/", name[], ".acme-account.key");
-        if (!save_file(key_path[], key_der[]))
-        {
-            writeWarning("Certificate '", name, "': failed to save ACME account key");
-            return;
-        }
-
-        // Save account URL
-        MutableString!0 url_path;
-        url_path.concat("conf/cert/", name[], ".acme-account.url");
-        if (!save_file(url_path[], cast(const(ubyte)[])_acme_account_url[]))
-        {
-            writeWarning("Certificate '", name, "': failed to save ACME account URL");
-            return;
-        }
-
-        version (DebugCertificate)
-            writeDebug("Certificate '", name, "': saved ACME account to conf/cert/");
+        save_files(name[], ".acme-account.key", key_der[], ".acme-account.url", cast(const(ubyte)[])_acme_account_url[]);
     }
 
     bool try_load_acme_account()
     {
-        MutableString!0 key_path, url_path;
-        key_path.concat("conf/cert/", name[], ".acme-account.key");
-        url_path.concat("conf/cert/", name[], ".acme-account.url");
-
-        auto key_data = cast(ubyte[])load_file(key_path[]);
-        if (key_data is null)
+        scope (exit) release_files(2, 4);
+        auto key_data = cast(ubyte[])_loaded[2];
+        auto url_data = cast(const(char)[])_loaded[3];
+        if (key_data is null || url_data is null)
             return false;
-
-        auto url_data = cast(char[])load_file(url_path[]);
-        if (url_data is null)
-        {
-            free(key_data);
-            return false;
-        }
 
         auto r = key_data.import_private_key(_account_key);
         if (!r)
         {
             writeWarningf("Certificate '{0}': cached ACME account key failed to load, err={1,08x}", name, r.system_code);
-            free(key_data);
-            free(cast(ubyte[])url_data);
             return false;
         }
 
-        _acme_account_url = url_data[0 .. url_data.length].make_string();
-
-        free(key_data);
-        free(cast(ubyte[])url_data);
+        _acme_account_url = url_data.make_string();
 
         version (DebugCertificate)
             writeDebug("Certificate '", name, "': loaded ACME account key + URL=", _acme_account_url);
@@ -1629,6 +1628,84 @@ private:
 
 
 private:
+
+version (ACME)
+{
+    version (fs)
+    {
+        struct CertificateSave
+        {
+        nothrow @nogc:
+            @disable this(this);
+
+            String name;
+            MutableString!0[2] paths;
+            Array!ubyte[2] data;
+            fs.FileRequest request;
+            fs.FileTransfer file;
+            ubyte saved;
+
+            static void directory_made(ref fs.FileRequest request)
+            {
+                (cast(CertificateSave*)request.user_data).next();
+            }
+
+            void next()
+            {
+                if (saved == paths.length)
+                    return finish();
+                file.callback = &file_saved;
+                file.user_data = &this;
+                if (fs.save_file(file, paths[saved][], data[saved][]) != fs.Result.success)
+                    finish();
+            }
+
+            static void file_saved(ref fs.FileTransfer io)
+            {
+                auto job = cast(CertificateSave*)io.user_data;
+                if (!io.result)
+                    return job.finish();
+                ++job.saved;
+                job.next();
+            }
+
+            void finish()
+            {
+                if (saved < paths.length)
+                    writeWarning("Certificate '", name, "': failed to save '", paths[saved], "'");
+                else
+                    writeInfo("Certificate '", name, "': saved ", paths[0], " and ", paths[1]);
+                free(&this);
+            }
+        }
+
+        void save_files(const(char)[] name, const(char)[] first_suffix, const(ubyte)[] first, const(char)[] second_suffix, const(ubyte)[] second)
+        {
+            CertificateSave* job = alloc!CertificateSave();
+            if (!job)
+            {
+                writeWarning("Certificate '", name, "': out of memory saving to conf/cert/");
+                return;
+            }
+            job.name = name.make_string();
+            job.paths[0].concat("conf/cert/", name, first_suffix);
+            job.paths[1].concat("conf/cert/", name, second_suffix);
+            job.data[0] = first;
+            job.data[1] = second;
+            job.request.callback = &CertificateSave.directory_made;
+            job.request.user_data = job;
+            if (fs.create_directory(job.request, "conf/cert") != fs.Result.success)
+                job.next();
+        }
+    }
+    else
+    {
+        void save_files(const(char)[] name, const(char)[] first_suffix, const(ubyte)[], const(char)[] second_suffix, const(ubyte)[])
+        {
+            writeWarning("Certificate '", name, "': no filesystem to save ", first_suffix, " and ", second_suffix);
+        }
+    }
+}
 
 Array!char base64url(const(ubyte)[] data)
 {

@@ -210,8 +210,9 @@ nothrow @nogc:
 
     override CompletionStatus startup()
     {
-        if (!materialise())
-            return CompletionStatus.error;
+        CompletionStatus materialised = materialise();
+        if (materialised != CompletionStatus.complete)
+            return materialised;
 
         if (!_engine)
         {
@@ -269,7 +270,7 @@ nothrow @nogc:
 
 protected:
 
-    override bool materialise()
+    override CompletionStatus materialise()
     {
         DeviceBuilder builder = g_app.devices.open(_device[]);
         _bound_device = builder.device;
@@ -294,7 +295,7 @@ protected:
         _applied = add_element!float(builder, control, "applied");
 
         g_app.request_rebind();
-        return true;
+        return CompletionStatus.complete;
     }
 
 private:

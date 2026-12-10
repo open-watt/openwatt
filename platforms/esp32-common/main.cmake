@@ -37,17 +37,13 @@ set(LITTLEFS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../third_party/littlefs")
 
 set(ESP32_SYS_SOURCES "${ESP32_SYS_DIR}/main.c"
                       "${ESP32_SYS_DIR}/idf_shim.c"
-                      "${ESP32_SYS_DIR}/littlefs_port.c"
-                      "${URT_INTERNAL_DIR}/littlefs.c"
-                      "${LITTLEFS_DIR}/lfs.c"
-                      "${LITTLEFS_DIR}/lfs_util.c"
                       "${URT_INTERNAL_DIR}/mbedtls.c")
 if(IDF_LOG_ENABLED)
     list(APPEND ESP32_SYS_SOURCES "${ESP32_SYS_DIR}/idf_log.c")
 endif()
 set(OW_FS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../src/driver/fs")
 if(OW_FS_BACKEND STREQUAL "littlefs")
-    list(APPEND ESP32_SYS_SOURCES "${OW_FS_DIR}/littlefs_glue.c")
+    list(APPEND ESP32_SYS_SOURCES "${OW_FS_DIR}/littlefs_glue.c" "${LITTLEFS_DIR}/lfs.c" "${LITTLEFS_DIR}/lfs_util.c")
 elseif(OW_FS_BACKEND STREQUAL "spiffs")
     list(APPEND ESP32_SYS_SOURCES "${OW_FS_DIR}/spiffs_glue.c")
 endif()
@@ -61,17 +57,9 @@ if(PRESERVE_NVS)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE OW_PRESERVE_NVS)
 endif()
 
-if(USE_SPIFFS)
-    target_compile_definitions(${COMPONENT_LIB} PRIVATE OW_USE_SPIFFS=1)
-endif()
-
-# littlefs talks to esp_partition directly, so it needs no VFS and no newlib.
 # LFS_NO_DEBUG/_WARN keep its logging out of the image; asserts stay on.
 target_include_directories(${COMPONENT_LIB} PRIVATE "${LITTLEFS_DIR}")
 target_compile_definitions(${COMPONENT_LIB} PRIVATE LFS_NO_DEBUG LFS_NO_WARN)
-if(USE_LITTLEFS)
-    target_compile_definitions(${COMPONENT_LIB} PRIVATE OW_USE_LITTLEFS=1)
-endif()
 if(OPENWATT_COREDUMP)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE OW_ENABLE_COREDUMP=1)
 endif()

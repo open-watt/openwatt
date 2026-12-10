@@ -167,7 +167,8 @@ extern(C)
 unittest
 {
     import urt.driver.flash : set_ram_flash;
-    import manager.fs : report_backend_stack;
+    import manager.fs : mount_filesystem, report_backend_stack, unmount_filesystem;
+    import driver.fs : stack_workload;
 
     static __gshared ubyte[64 * 1024] image;
 
@@ -224,4 +225,7 @@ unittest
     }
 
     report_backend_stack("littlefs");
+    assert(mount_filesystem("conf", "littlefs"));
+    stack_workload("littlefs over RAM flash");
+    assert(unmount_filesystem("conf"));
 }
