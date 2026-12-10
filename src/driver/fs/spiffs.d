@@ -11,11 +11,23 @@ import driver.fs : FileBackend, StorageBackend;
 nothrow @nogc:
 
 
-FileBackend spiffs_backend()
-    => FileBackend(null, &StorageBackend!Spiffs.ops);
+FileBackend spiffs_backend(const(char)[] region = null)
+{
+    if (_active || region.length >= _label.length)
+        return FileBackend();
+    foreach (ch; region)
+        if (!ch)
+            return FileBackend();
+    _label[] = 0;
+    _label[0 .. region.length] = region;
+    return FileBackend(null, &StorageBackend!Spiffs.ops);
+}
 
 
 private:
+
+__gshared char[17] _label;
+__gshared bool _active;
 
 // SPIFFS_OBJ_NAME_LEN caps a whole path at 31 characters.
 struct Spiffs
@@ -24,6 +36,18 @@ static nothrow @nogc:
     enum name = "spiffs";
     enum flat = true;
     enum atomic_rename = false;
+
+    bool start()
+    {
+        _active = ow_spiffs_select(_label[0] ? _label.ptr : null);
+        return _active;
+    }
+
+    void stop()
+    {
+        if (ow_spiffs_release())
+            _active = false;
+    }
 
     int last_error()
         => ow_spiffs_last_error();
@@ -90,6 +114,8 @@ extern(C) void ow_spiffs_formatted(void* context, int ok)
 
 extern(C)
 {
+    bool ow_spiffs_select(const(char)* label);
+    bool ow_spiffs_release();
     int ow_spiffs_format(FormatDone done, void* context);
     int ow_spiffs_last_error();
     int ow_spiffs_scan_open();

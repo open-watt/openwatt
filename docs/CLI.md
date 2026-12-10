@@ -161,18 +161,22 @@ while a format runs, or `info: not supported` where the backend reports no
 capacity (the host). `format` erases the root filesystem and prints
 `format: complete` or `format: failed`; it cannot be cancelled, and a backend
 without one prints `format: not supported`.
-`mount backend=<name> [path=<host directory>] at=<prefix>` mounts the named
-backend the build carries (`host`, `littlefs`, `spiffs` or `uf`) at a path
-prefix; `path=` names the host directory a `host` mount serves and is refused
-for the others. The same backend, or the same host directory, cannot be
-mounted twice. `TINY` builds leave `mount` out.
+`mount fs=<name> mountpoint=<prefix> region=<name>` mounts a flash
+filesystem carried by the build (`littlefs`, `spiffs` or `uf`).
+LittleFS takes a filesystem partition name from the platform, SPIFFS takes
+its ESP-IDF partition label, and Tuya UF takes `region=uf` for the board's
+factory volume. For example, `/system/fs/mount fs=littlefs region=storage mountpoint=data/`.
+With `fs=host`, use `path=<host directory>` in place of `region=`.
+The mount requires exactly one source. Each flash filesystem driver owns
+one volume, and the same host directory cannot be mounted twice.
+`TINY` builds leave `mount` out.
 
 Every file path OpenWatt takes (`--config`, `--profile-path`, certificate and
 key files, pcap and `/stream/file` files, the file server's `root=`, `:run
 file=`) is relative to a mount: a leading `/` is dropped, and `:`, `\`, `.`
 and `..` components are refused. On the desktop the root mount is the working
 directory; any other host directory needs a mount of its own, such as
-`/system/fs/mount backend=host path=/ at=root` (or `path=C:/` on Windows),
+`/system/fs/mount fs=host path=/ mountpoint=root/` (or `path=C:/` on Windows),
 after which `/etc/openwatt/cert.pem` is `root/etc/openwatt/cert.pem`. A mount
 the configuration makes serves what it uses afterwards; `--config` is read
 before any mount, so it names a file under the working directory.

@@ -98,6 +98,8 @@
     <DCompile Include="src\driver\esp32\system.d" />
     <DCompile Include="src\driver\esp32\watchdog.d" />
     <DCompile Include="src\driver\ethernet.d" />
+    <DCompile Include="src\driver\flash\nor.d" />
+    <DCompile Include="src\driver\flash\package.d" />
     <DCompile Include="src\driver\font\render.d" />
     <DCompile Include="src\driver\font\small.d" />
     <DCompile Include="src\driver\fs\flat_directory.d" />
@@ -127,6 +129,7 @@
     <DCompile Include="src\driver\linux\wifi_ap.d" />
     <DCompile Include="src\driver\linux\wifi_sta.d" />
     <DCompile Include="src\driver\linux\wpa_supplicant.d" />
+    <DCompile Include="src\driver\routerboot\package.d" />
     <DCompile Include="src\driver\power\hardware.d" />
     <DCompile Include="src\driver\power\regulator.d" />
     <DCompile Include="src\driver\rtc\pcf85063.d" />
@@ -601,6 +604,7 @@
     <DCompile Include="third_party\urt\src\urt\driver\freertos\fibre.d">
       <ExcludedFromBuild>true</ExcludedFromBuild>
     </DCompile>
+    <DCompile Include="third_party\urt\src\urt\driver\flash.d" />
     <DCompile Include="third_party\urt\src\urt\driver\gpio.d" />
     <DCompile Include="third_party\urt\src\urt\driver\i2c.d" />
     <DCompile Include="third_party\urt\src\urt\driver\irq.d" />
@@ -632,9 +636,6 @@
       <ExcludedFromBuild>true</ExcludedFromBuild>
     </DCompile>
     <DCompile Include="third_party\urt\src\urt\driver\mt7621\package.d">
-      <ExcludedFromBuild>true</ExcludedFromBuild>
-    </DCompile>
-    <DCompile Include="third_party\urt\src\urt\driver\mt7621\spi_nor.d">
       <ExcludedFromBuild>true</ExcludedFromBuild>
     </DCompile>
     <DCompile Include="third_party\urt\src\urt\driver\mt7621\syscalls.d">
@@ -675,7 +676,6 @@
     <DCompile Include="third_party\urt\src\urt\driver\riscv\csr.d">
       <ExcludedFromBuild>true</ExcludedFromBuild>
     </DCompile>
-    <DCompile Include="third_party\urt\src\urt\driver\routerboot.d" />
     <DCompile Include="third_party\urt\src\urt\driver\rp2350\bootrom.d">
       <ExcludedFromBuild>true</ExcludedFromBuild>
     </DCompile>
@@ -794,9 +794,6 @@
     <DCompile Include="third_party\urt\src\urt\file.d" />
     <DCompile Include="third_party\urt\src\urt\format\json.d" />
     <DCompile Include="third_party\urt\src\urt\format\xml.d" />
-    <DCompile Include="third_party\urt\src\urt\fs\flat_directory.d" />
-    <DCompile Include="third_party\urt\src\urt\fs\littlefs.d" />
-    <DCompile Include="third_party\urt\src\urt\fs\spiffs.d" />
     <DCompile Include="third_party\urt\src\urt\hash.d" />
     <DCompile Include="third_party\urt\src\urt\inet.d" />
     <DCompile Include="third_party\urt\src\urt\internal\aa.d" />

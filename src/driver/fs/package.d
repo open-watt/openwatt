@@ -68,21 +68,25 @@ nothrow @nogc:
 }
 
 version (Tiny) {} else
-FileBackend find_file_backend(const(char)[] name, const(char)[] path = null)
+FileBackend find_file_backend(const(char)[] name, const(char)[] region, const(char)[] path)
 {
-    version (fs_host)
-        if (name == "host")
-            return host_backend(path);
     if (path.length)
+    {
+        version (fs_host)
+            if (name == "host" && !region.length)
+                return host_backend(path);
+        return FileBackend();
+    }
+    if (!region.length)
         return FileBackend();
     version (fs_littlefs)
         if (name == "littlefs")
-            return littlefs_backend();
+            return littlefs_backend(region);
     version (fs_spiffs)
         if (name == "spiffs")
-            return spiffs_backend();
+            return spiffs_backend(region);
     version (fs_tuya_uf)
-        if (name == "uf")
+        if (name == "uf" && region == "uf")
             return tuya_uf_backend();
     return FileBackend();
 }
@@ -112,8 +116,18 @@ template StorageBackend(Backend)
     static if (Backend.flat)
         import driver.fs.flat_directory : FlatDirectory;
 
+    static if (__traits(hasMember, Backend, "start"))
+    {
+        bool start(void*)
+            => Backend.start();
+        enum start_backend = &start;
+    }
+    else
+        enum start_backend = null;
+
     immutable FileBackendOps ops = {
         execute: &execute,
+        start: start_backend,
         stop: &stop,
         caps: cast(FileCaps)(
             rename_caps |

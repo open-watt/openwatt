@@ -19,10 +19,11 @@
 // Distinct from every LFS_ERR_*, so an exhausted handle table is not misread as a filesystem fault.
 #define OW_LFS_ERR_NO_HANDLES (-1000)
 
-extern bool ow_littlefs_flash_region(uint32_t *size, uint32_t *erase_size);
-extern bool ow_littlefs_flash_read(uint32_t offset, void *buffer, uint32_t size);
-extern bool ow_littlefs_flash_program(uint32_t offset, const void *data, uint32_t size);
-extern bool ow_littlefs_flash_erase(uint32_t offset, uint32_t size);
+extern void *ow_littlefs_flash_region(uint32_t *size, uint32_t *erase_size, uint32_t *program_size);
+extern bool ow_littlefs_flash_read(void *context, uint32_t offset, void *buffer, uint32_t size);
+extern bool ow_littlefs_flash_program(void *context, uint32_t offset, const void *data, uint32_t size);
+extern bool ow_littlefs_flash_erase(void *context, uint32_t offset, uint32_t size);
+extern bool ow_littlefs_flash_sync(void *context);
 
 static lfs_t ow_lfs;
 static bool ow_lfs_configured;
@@ -53,33 +54,37 @@ static struct lfs_config ow_lfs_config;
 
 static int ow_lfs_bd_read(const struct lfs_config *c, lfs_block_t block, lfs_off_t off, void *buffer, lfs_size_t size)
 {
-    return ow_littlefs_flash_read(block * c->block_size + off, buffer, size) ? 0 : LFS_ERR_IO;
+    return ow_littlefs_flash_read(c->context, block * c->block_size + off, buffer, size) ? 0 : LFS_ERR_IO;
 }
 
 static int ow_lfs_bd_prog(const struct lfs_config *c, lfs_block_t block, lfs_off_t off, const void *buffer, lfs_size_t size)
 {
-    return ow_littlefs_flash_program(block * c->block_size + off, buffer, size) ? 0 : LFS_ERR_IO;
+    return ow_littlefs_flash_program(c->context, block * c->block_size + off, buffer, size) ? 0 : LFS_ERR_IO;
 }
 
 static int ow_lfs_bd_erase(const struct lfs_config *c, lfs_block_t block)
 {
-    return ow_littlefs_flash_erase(block * c->block_size, c->block_size) ? 0 : LFS_ERR_IO;
+    return ow_littlefs_flash_erase(c->context, block * c->block_size, c->block_size) ? 0 : LFS_ERR_IO;
 }
 
 static int ow_lfs_bd_sync(const struct lfs_config *c)
 {
-    (void)c;
-    return 0;
+    return ow_littlefs_flash_sync(c->context) ? 0 : LFS_ERR_IO;
 }
 
 static bool ow_lfs_configure(void)
 {
     if (ow_lfs_configured)
         return true;
-    uint32_t size, erase_size;
-    if (!ow_littlefs_flash_region(&size, &erase_size))
+    uint32_t size, erase_size, program_size;
+    void *region = ow_littlefs_flash_region(&size, &erase_size, &program_size);
+    if (!region || !program_size || !erase_size || size < erase_size)
+        return false;
+    uint32_t prog_size = program_size > OW_LFS_PROG_SIZE ? program_size : OW_LFS_PROG_SIZE;
+    if (prog_size % program_size || OW_LFS_CACHE_SIZE % prog_size || erase_size % OW_LFS_CACHE_SIZE)
         return false;
 
+    ow_lfs_config.context        = region;
     ow_lfs_config.read           = &ow_lfs_bd_read;
     ow_lfs_config.prog           = &ow_lfs_bd_prog;
     ow_lfs_config.erase          = &ow_lfs_bd_erase;
@@ -87,7 +92,7 @@ static bool ow_lfs_configure(void)
     ow_lfs_config.block_size     = erase_size;
     ow_lfs_config.block_count    = size / erase_size;
     ow_lfs_config.read_size      = OW_LFS_READ_SIZE;
-    ow_lfs_config.prog_size      = OW_LFS_PROG_SIZE;
+    ow_lfs_config.prog_size      = prog_size;
     ow_lfs_config.block_cycles   = OW_LFS_BLOCK_CYCLES;
     ow_lfs_config.cache_size     = OW_LFS_CACHE_SIZE;
     ow_lfs_config.lookahead_size = OW_LFS_LOOKAHEAD_SIZE;
