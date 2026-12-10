@@ -219,6 +219,11 @@ ModuleRegistration[] collect_modules()
     result ~= collect_module!(driver.rtc.pcf85063)();
 
     import driver.ble, driver.can;
+    version (ble_scan)
+    {
+        import driver.baremetal.ble_scan;
+        result ~= collect_module!(driver.baremetal.ble_scan)();
+    }
     import protocol.ble, protocol.can, protocol.cpc, protocol.dhcp, protocol.dns, protocol.esphome, protocol.ezsp,
            protocol.goodwe, protocol.gpio, protocol.http, protocol.http.binding, protocol.ip, protocol.modbus,
            protocol.mqtt, protocol.ntp, protocol.obd, protocol.ppp, protocol.spinel, protocol.tls,

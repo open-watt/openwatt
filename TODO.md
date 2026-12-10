@@ -659,6 +659,23 @@ one primitive (most belong in urt) and its copies deleted:
   support. Class-to-interface dynamic casts still use an unsupported runtime
   assertion; define their contract or reject them at compile time separately.
 
+- **BK7231N BLE within 160–170 KB additional flash**: gate advertisement scanning/forwarding,
+  GATT client and advertising/GATT server independently in the build. Share controller bring-up,
+  HCI transport and event dispatch. Measure the packed application and OTA images for each role
+  and all three together. On the 2026-12-11 default release link experiment the baseline was
+  857,365 bytes. Retaining the controller and in-memory H4 transport from #1045 added 108,837
+  bytes; including the existing OpenWatt BLE module brought the delta to 138,734. The stock
+  vendor host plus OpenWatt BLE added 214,085 bytes and exceeded the OTA limit by 29,952.
+  A controller-only size probe removing direct-radio-test references saved 3,354 packed bytes;
+  also removing selected extended/periodic HCI command references saved 8,893 bytes total.
+  For a shipping cut, reconcile the command tables, supported-feature reporting and reset
+  hooks, and verify required peer discovery and connections on hardware.
+  The opt-in `ble_scan` module now starts passive legacy scanning after Wi-Fi radio bring-up.
+  The COM4 BK7231N received advertisements on two boots at -59 and -67 dBm after HCI Reset,
+  event masks and scan configuration completed. The tested release packed to 967,778 bytes
+  (606,000-byte OTA). Verify sustained scanning alongside Wi-Fi traffic, serial status
+  readback, and RAM headroom. Advertisement forwarding and the GATT roles remain open.
+
 - **[Beken STA, hardware acceptance] Validate the merged integration**:
   Validate cold boot, association/recovery after lost confirmations, GTK rotation,
   mode changes, allocation failures, RX/TX pressure and shutdown on a pinned SDK.

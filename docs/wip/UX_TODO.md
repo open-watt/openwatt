@@ -3,6 +3,13 @@
 Client-visible changes land here as dated task sections; UX clients (sync consumers) work
 through them and remove sections as they are absorbed.
 
+## 2026-12-11 BK7231N passive scan diagnostics
+
+- On builds exposing `/interface/ble/scan`, a diagnostics view can show the
+  received report count and latest advertiser, RSSI and payload. Opening the
+  view reads scan status. The firmware starts scanning after Wi-Fi radio bring-up.
+
+
 ## 2026-12-09: MikroTik node IDs come from the serial
 
 Every RouterBOOT board derives its node ID (and the `openwatt-XXXX` hostname) one way: a hex

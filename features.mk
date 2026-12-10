@@ -84,6 +84,7 @@ override PLATFORM_WITHOUT += $(if $(filter 1,$(USE_MBEDTLS))$(filter windows,$(O
     $(if $(filter windows linux ubuntu,$(OS))$(filter bk7231n bk7231t bl808 esp32 esp32-s2 esp32-s3 esp32-s31 esp32-c2 esp32-c3 esp32-c5 esp32-c6,$(PLATFORM)),,wifi_radio) \
     $(if $(filter windows,$(OS))$(filter bk7231t,$(PLATFORM)),wifi_ap)
 
+override PLATFORM_WITHOUT += $(if $(filter bk7231n,$(PLATFORM)),,ble_scan)
 include modules.mk
 
 LEGACY_MODS_switch := aes_gcm ecdsa fs fs_host fs_littlefs fs_spiffs fs_tuya_uf i2c wifi_radio wifi_sta wifi_ap shell sync profile bridge vlan udp rdp pcap serial wpan ethernet spi sfp

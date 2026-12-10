@@ -380,6 +380,9 @@ ifdef BAREMETAL_DIR
       BK_BLOB_DIR := $(BK_SDK_ROOT)/sdk/OpenBK7231T/platforms/bk7231t/bk7231t_os/beken378/lib
     endif
     DFLAGS := $(DFLAGS) -L$(BK_BEKEN_LIB) -L$(BK_BLOB_DIR)/librwnx.a -L$(BK_BLOB_DIR)/libble.a
+    ifneq ($(filter ble_scan,$(MOD_SET)),)
+      DFLAGS += -L--wrap=rwip_eif_get
+    endif
     ifneq ($(BK_UF_ARCHIVE),)
       DFLAGS += -L$(BK_UF_ARCHIVE) -L--wrap=strcmp -L--wrap=strncpy
     endif
@@ -574,7 +577,7 @@ ifneq ($(filter bk7231n bk7231t,$(PLATFORM)),)
 .PHONY: bk7231-sdk bk7231-clean
 
 bk7231-sdk:
-	$(MAKE) -C $(BK_PLATFORM_DIR) PLATFORM=$(PLATFORM) BK_TUYA_UF_LIB=$(BK_UF_ARCHIVE) $(if $(BK_SDK_ROOT),BK_SDK_ROOT=$(abspath $(BK_SDK_ROOT)))
+	$(MAKE) -C $(BK_PLATFORM_DIR) PLATFORM=$(PLATFORM) BK_BLE_SCAN=$(filter ble_scan,$(MOD_SET)) BK_TUYA_UF_LIB=$(BK_UF_ARCHIVE) $(if $(BK_SDK_ROOT),BK_SDK_ROOT=$(abspath $(BK_SDK_ROOT)))
 
 bk7231-clean:
 	$(MAKE) -C $(BK_PLATFORM_DIR) clean
