@@ -303,8 +303,8 @@ bool mount_filesystem(const(char)[] prefix, FileBackend backend)
 }
 
 version (Tiny) {} else
-bool mount_filesystem(const(char)[] prefix, const(char)[] backend, const(char)[] path = null)
-    => mount_filesystem(prefix, find_file_backend(backend, path));
+bool mount_filesystem(const(char)[] mountpoint, const(char)[] filesystem, const(char)[] region, const(char)[] path = null)
+    => mount_filesystem(mountpoint, find_file_backend(filesystem, region, path));
 
 bool unmount_filesystem(const(char)[] prefix)
 {

@@ -637,6 +637,17 @@ unittest
         enum root = "command_test.tmp";
         assert(create_directory(root));
         scope(exit) remove_directory(root);
+
+        import manager.system : fs_mount;
+        console.register_command!(fs_mount, "mount")("/system/fs", cast(void*)null);
+        run_script(*console, "/system/fs/mount fs=host mountpoint=files/", out_, r);
+        assert(out_[].contains("specify exactly one"));
+        run_script(*console, "/system/fs/mount fs=host mountpoint=files/ path=" ~ root ~ " region=storage", out_, r);
+        assert(out_[].contains("specify exactly one"));
+        run_script(*console, "/system/fs/mount fs=host mountpoint=files/ path=" ~ root, out_, r);
+        assert(out_[].contains("mounted host") && fs.mounted("files/test"));
+        assert(fs.unmount_filesystem("files/"));
+
         assert(fs.mount_filesystem("", host_backend(root)));
         scope(exit) fs.unmount_filesystem("");
 

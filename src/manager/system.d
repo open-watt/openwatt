@@ -352,12 +352,19 @@ version (fs)
     }
 
     version (Tiny) {} else
-    void fs_mount(Session session, const(char)[] backend, Nullable!(const(char)[]) path, const(char)[] at)
+    void fs_mount(Session session, const(char)[] fs, const(char)[] mountpoint, Nullable!(const(char)[]) region, Nullable!(const(char)[]) path)
     {
-        if (fs.mount_filesystem(at, backend, path ? path.value : null))
-            session.write_line("mounted ", backend, " at '", at, "'");
+        import manager.fs : mount_filesystem;
+
+        if (!!region == !!path)
+        {
+            session.write_line("mount: specify exactly one of region= or path=");
+            return;
+        }
+        if (mount_filesystem(mountpoint, fs, region ? region.value : null, path ? path.value : null))
+            session.write_line("mounted ", fs, " at '", mountpoint, "'");
         else
-            session.write_line("mount failed: ", backend, " at '", at, "'");
+            session.write_line("mount failed: ", fs, " at '", mountpoint, "'");
     }
 }
 

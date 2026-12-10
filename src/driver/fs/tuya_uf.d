@@ -3,7 +3,8 @@ module driver.fs.tuya_uf;
 version (fs_tuya_uf):
 
 import urt.driver.bk7231.alloc : sdk_free = free, sdk_malloc = malloc;
-import urt.driver.flash : FlashPartition, flash_erase, flash_program, flash_read;
+import urt.driver.flash : FlashPartition;
+import driver.flash : FlashRegion, platform_flash_region;
 import urt.log : log_warning;
 import urt.mem : alloc, free;
 
@@ -153,7 +154,7 @@ enum directory_magic = 0x98764321;
 enum Mode : ubyte { create = 1, read = 2, update = 3 }
 
 // Tuya's BK7231N platform 0.0.28 storage adapter describes a single 96 KiB volume.
-immutable FlashPartition _partition = { address: 0x1D2000, size: 0x18000, erase_size: sector_size, program_size: 1 };
+__gshared FlashPartition _partition = { address: 0x1D2000, size: 0x18000, erase_size: sector_size, program_size: 1 };
 
 // ABI of the UF core shipped in the Tuya BK7231N SDK.
 struct Entry
@@ -204,6 +205,7 @@ struct Geometry
 static assert(Directory.sizeof == sector_size && Handle.sizeof == 108 && Geometry.sizeof == 48);
 
 __gshared void* _volume;
+__gshared FlashRegion _region;
 
 bool mount()
 {
@@ -212,14 +214,15 @@ bool mount()
     auto directory = cast(Directory*)alloc(Directory.sizeof).ptr;
     if (!directory)
         return false;
+    _region = platform_flash_region(_partition);
     // UF initialises an unknown volume, so only recognised metadata is mounted.
     bool recognised = read_directory(0, *directory) || read_directory(sector_size, *directory);
     free(directory);
     if (!recognised)
         return false;
     const Geometry geometry = {
-        sector_size, &ow_uf_read_flash, &ow_uf_write_flash, &ow_uf_erase_flash, null, 1,
-        [Range(_partition.address, _partition.size), Range.init, Range.init]
+        _region.erase_size, &ow_uf_read_flash, &ow_uf_write_flash, &ow_uf_erase_flash, null, 1,
+        [Range(_partition.address, _region.size), Range.init, Range.init]
     };
     return uf_init(&_volume, &geometry) == 0;
 }
@@ -227,7 +230,7 @@ bool mount()
 bool read_directory(uint offset, ref Directory directory)
 {
     auto bytes = (cast(ubyte*)&directory)[0 .. Directory.sizeof];
-    if (!flash_read(_partition, offset, bytes) || directory.magic != directory_magic || directory.count > directory.entries.length)
+    if (!_region.read(offset, bytes) || directory.magic != directory_magic || directory.count > directory.entries.length)
         return false;
     uint checksum;
     foreach (b; bytes[8 .. $])
@@ -254,13 +257,13 @@ Handle* handle(int fd)
     => cast(Handle*)cast(size_t)fd;
 
 extern(C) int ow_uf_read_flash(uint address, void* buffer, uint length)
-    => flash_read(_partition, address - _partition.address, (cast(ubyte*)buffer)[0 .. length]) ? 0 : -1;
+    => _region.read(address - _partition.address, (cast(ubyte*)buffer)[0 .. length]) ? 0 : -1;
 
 extern(C) int ow_uf_write_flash(uint address, const(void)* buffer, uint length)
-    => flash_program(_partition, address - _partition.address, (cast(const(ubyte)*)buffer)[0 .. length]) ? 0 : -1;
+    => _region.program(address - _partition.address, (cast(const(ubyte)*)buffer)[0 .. length]) ? 0 : -1;
 
 extern(C) int ow_uf_erase_flash(uint address, uint length)
-    => length == sector_size && flash_erase(_partition, address - _partition.address, length) ? 0 : -1;
+    => length == sector_size && _region.erase(address - _partition.address, length) ? 0 : -1;
 
 extern(C)
 {

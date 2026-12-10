@@ -2,7 +2,8 @@ module driver.fs.littlefs;
 
 version (fs_littlefs):
 
-import urt.driver.flash : FlashPartition, FlashUse, find_flash_partition, flash_erase, flash_program, flash_read;
+import urt.driver.flash : FlashAttributes, FlashPartition, FlashUse, find_flash_partition;
+import driver.flash : FlashRegion, platform_flash_region;
 import urt.result : InternalResult, Result;
 
 import manager.fs : FileRequest;
@@ -15,8 +16,21 @@ version (Espressif)
 nothrow @nogc:
 
 
-FileBackend littlefs_backend()
-    => FileBackend(null, &StorageBackend!LittleFs.ops);
+FileBackend littlefs_backend(const(char)[] region = null)
+{
+    if (_active)
+        return FileBackend();
+    version (Espressif)
+        if (!region.length)
+            region = "storage";
+    bool found = region.length ? find_flash_partition(region, _partition) : find_flash_partition(FlashUse.filesystem, _partition);
+    // LittleFS uses raw I/O and can repair or format the selected region.
+    if (!found || _partition.use != FlashUse.filesystem ||
+        _partition.attributes & (FlashAttributes.encrypted | FlashAttributes.read_only))
+        return FileBackend();
+    _region = platform_flash_region(_partition);
+    return FileBackend(null, &StorageBackend!LittleFs.ops);
+}
 
 
 private:
@@ -93,8 +107,17 @@ static nothrow @nogc:
             request.complete(InternalResult.failed);
     }
 
+    bool start()
+    {
+        _active = true;
+        return true;
+    }
+
     void stop()
-        => ow_littlefs_unmount();
+    {
+        ow_littlefs_unmount();
+        _active = false;
+    }
 }
 
 enum lfs_err_noent = -2;
@@ -107,38 +130,40 @@ extern(C) void ow_littlefs_formatted(void* context, int ok)
 }
 
 __gshared FlashPartition _partition;
+__gshared FlashRegion _region;
+__gshared bool _active;
 
-extern(C) bool ow_littlefs_flash_region(uint* size, uint* erase_size)
+extern(C) void* ow_littlefs_flash_region(uint* size, uint* erase_size, uint* program_size)
 {
-    version (Espressif)
-        bool found = find_flash_partition("storage", _partition);
-    else
-        bool found = find_flash_partition(FlashUse.filesystem, _partition);
-    *size = _partition.size;
-    *erase_size = _partition.erase_size;
-    return found;
+    *size = _region.size;
+    *erase_size = _region.erase_size;
+    *program_size = _region.program_size;
+    return &_region;
 }
 
-extern(C) bool ow_littlefs_flash_read(uint offset, ubyte* buffer, uint size)
-{
-    version (Espressif)
-        watchdog_feed();
-    return flash_read(_partition, offset, buffer[0 .. size]);
-}
-
-extern(C) bool ow_littlefs_flash_program(uint offset, const(ubyte)* data, uint size)
+extern(C) bool ow_littlefs_flash_read(void* context, uint offset, ubyte* buffer, uint size)
 {
     version (Espressif)
         watchdog_feed();
-    return flash_program(_partition, offset, data[0 .. size]);
+    return (cast(FlashRegion*)context).read(offset, buffer[0 .. size]);
 }
 
-extern(C) bool ow_littlefs_flash_erase(uint offset, uint size)
+extern(C) bool ow_littlefs_flash_program(void* context, uint offset, const(ubyte)* data, uint size)
 {
     version (Espressif)
         watchdog_feed();
-    return flash_erase(_partition, offset, size);
+    return (cast(FlashRegion*)context).program(offset, data[0 .. size]);
 }
+
+extern(C) bool ow_littlefs_flash_erase(void* context, uint offset, uint size)
+{
+    version (Espressif)
+        watchdog_feed();
+    return (cast(FlashRegion*)context).erase(offset, size);
+}
+
+extern(C) bool ow_littlefs_flash_sync(void* context)
+    => (cast(FlashRegion*)context).sync();
 
 extern(C)
 {
@@ -188,7 +213,10 @@ unittest
         FileVolumeInfo info;
         char[16] buffer;
 
-        assert(mount_filesystem("/", "littlefs"));
+        assert(!mount_filesystem("/", "littlefs", "missing"));
+        assert(!mount_filesystem("/", "littlefs", "ram", "/"));
+        assert(mount_filesystem("/", "littlefs", "ram"));
+        assert(!mount_filesystem("other/", "littlefs", "ram"));
         assert(!run((ref r) => get_file_attributes(r, "x", attributes)));
         assert(run((ref r) => format_filesystem(r, "/")));
 
@@ -214,7 +242,7 @@ unittest
 
         assert(run((ref r) => get_volume_info(r, "/", info)) && info.name == "littlefs" && info.total == image.length && info.used && info.open_handles == 0);
 
-        assert(unmount_filesystem("/") && mount_filesystem("", "littlefs"));
+        assert(unmount_filesystem("/") && mount_filesystem("", "littlefs", "ram"));
         assert(run((ref r) => open(r, file, "dir/b.txt", FileOpenMode.ReadExisting)));
         assert(run((ref r) => read_at(r, file, buffer[], 6)) && buffer[0 .. request.bytes] == "world");
         assert(run((ref r) => read(r, file, buffer[])) && buffer[0 .. request.bytes] == "hello world");
@@ -225,7 +253,7 @@ unittest
     }
 
     report_backend_stack("littlefs");
-    assert(mount_filesystem("conf", "littlefs"));
+    assert(mount_filesystem("conf/", "littlefs", "ram"));
     stack_workload("littlefs over RAM flash");
     assert(unmount_filesystem("conf"));
 }

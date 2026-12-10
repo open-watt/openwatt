@@ -593,6 +593,21 @@ from the build's backend in `FileSystemModule.init`.
 - **BL808 littlefs format runs on the main loop** in one delivery (ESP formats on its own FreeRTOS
   task, BK UF on the preemptible worker); it moves with the E907 port.
 
+- **Additional flash providers and consumers**: add an external SPI NOR provider over
+  `urt.driver.spi` and pass a region per LittleFS mount when exposing multiple devices.
+  Move flash-backed UF to `driver.flash` and evaluate the ESP-IDF SPIFFS integration
+  separately. A flash translation layer can expose rewritable sectors to FatFs over a
+  raw flash region.
+- **Optional FatFs for removable block media**: vendor patched upstream FatFs R0.16 in
+  `third_party/fatfs` and gate its glue and C objects on `fs_fatfs`. Keep the configured root
+  separate from the compiled backend set so LittleFS and an SD mount can coexist. Start with
+  a Linux disk-image workload and the WT99P4C5-S1 SD slot. uRT supplies SD/MMC host commands,
+  so settle the sector provider and worker before enabling a board. Check ESP-IDF FatFs symbol
+  ownership, keep the `manager.fs` reactor free of blocking media I/O, and drain pending I/O
+  before invalidating handles on removal. Resolve the generic remove-first rename and define
+  filename and seek limits before advertising FAT write support. Measure linked flash, RAM,
+  and worker stack with and without the module before enabling it by default.
+
 ## Flow-control duplication (2026-10-08)
 
 Windows, retransmit, backoff and rate machinery is reimplemented per protocol. Each cluster wants

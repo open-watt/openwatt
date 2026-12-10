@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "esp_partition.h"
 #include "esp_spiffs.h"
 
 #define OW_SPIFFS_ROOT "/spiffs"
@@ -18,6 +19,23 @@
 static int ow_spiffs_last_errno = 0;
 static bool ow_spiffs_registered = false;
 static int ow_spiffs_mount_state = 0;
+static const esp_partition_t *ow_spiffs_partition;
+
+bool ow_spiffs_select(const char *label)
+{
+    ow_spiffs_partition = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_SPIFFS, label);
+    return ow_spiffs_partition != NULL;
+}
+
+bool ow_spiffs_release(void)
+{
+    if (ow_spiffs_registered && esp_vfs_spiffs_unregister(ow_spiffs_partition->label) != ESP_OK)
+        return false;
+    ow_spiffs_partition = NULL;
+    ow_spiffs_registered = false;
+    ow_spiffs_mount_state = 0;
+    return true;
+}
 
 static bool ow_spiffs_ready(void)
 {
@@ -28,7 +46,7 @@ static bool ow_spiffs_ready(void)
 
     esp_vfs_spiffs_conf_t conf = {
         .base_path = OW_SPIFFS_ROOT,
-        .partition_label = NULL,
+        .partition_label = ow_spiffs_partition->label,
         .max_files = 4,
         .format_if_mount_failed = false,
     };
@@ -81,7 +99,7 @@ int ow_spiffs_info(uint64_t *total, uint64_t *used)
     if (!ow_spiffs_ready())
         return -1;
     size_t t = 0, u = 0;
-    esp_err_t err = esp_spiffs_info(NULL, &t, &u);
+    esp_err_t err = esp_spiffs_info(ow_spiffs_partition->label, &t, &u);
     *total = t;
     *used = u;
     return err == ESP_OK ? 0 : -1;
@@ -248,13 +266,13 @@ static void *ow_spiffs_done_context;
 
 static void ow_spiffs_format_task(void *argument)
 {
-    (void)argument;
-    esp_err_t err = esp_spiffs_format(NULL);
+    const esp_partition_t *partition = argument;
+    esp_err_t err = esp_spiffs_format(partition->label);
     if (err == ESP_OK)
     {
         // Formatting leaves the partition mounted but unregistered, which would block the next registration.
-        if (!ow_spiffs_registered && esp_spiffs_mounted(NULL))
-            esp_vfs_spiffs_unregister(NULL);
+        if (!ow_spiffs_registered && esp_spiffs_mounted(partition->label))
+            esp_vfs_spiffs_unregister(partition->label);
         ow_spiffs_mount_state = 0;
     }
     ow_spiffs_done(ow_spiffs_done_context, err == ESP_OK);
@@ -265,6 +283,6 @@ int ow_spiffs_format(ow_spiffs_format_done done, void *context)
 {
     ow_spiffs_done = done;
     ow_spiffs_done_context = context;
-    return xTaskCreate(ow_spiffs_format_task, "ow-spiffs-fmt", 4096, NULL, tskIDLE_PRIORITY + 1, NULL) == pdPASS ? 0 : -1;
+    return xTaskCreate(ow_spiffs_format_task, "ow-spiffs-fmt", 4096, (void *)ow_spiffs_partition, tskIDLE_PRIORITY + 1, NULL) == pdPASS ? 0 : -1;
 }
 
