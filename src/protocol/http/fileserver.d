@@ -23,8 +23,6 @@ import protocol.http.server;
 import router.stream;
 import router.stream.file : FileProducer;
 
-version (Tiny) {} else version = WebDAV;
-
 nothrow @nogc:
 
 
@@ -151,7 +149,7 @@ protected:
         if (!server)
             return CompletionStatus.continue_;
 
-        version (WebDAV) {} else
+        version (webdav) {} else
         {
             if (_access == FileServerAccess.webdav)
                 writeWarning("fileserver: webdav is not in this build; serving read-write");
@@ -160,7 +158,7 @@ protected:
         HTTPMethodSet methods = HTTPMethodSet.GET | HTTPMethodSet.HEAD | HTTPMethodSet.OPTIONS;
         if (_access >= FileServerAccess.write)
             methods |= HTTPMethodSet.DELETE;
-        version (WebDAV)
+        version (webdav)
         {
             if (_access == FileServerAccess.webdav)
                 methods |= HTTPMethodSet.PROPFIND | HTTPMethodSet.MKCOL | HTTPMethodSet.COPY |
@@ -378,7 +376,7 @@ private:
     bool _registered;
     bool _auth_required;
     FileServerAccess _access;
-    version (WebDAV)
+    version (webdav)
         uint _lock_seq;
     Array!(Upload*) _uploads;
     Array!Stream _transfers;    // destroyed with the mount
@@ -430,7 +428,7 @@ private:
         if (status != 0)
             return send_status(ver, stream, status, request);
 
-        version (WebDAV)
+        version (webdav)
         {
             switch (request.method)
             {
@@ -452,7 +450,7 @@ private:
 
         if (request.method == HTTPMethod.DELETE)
         {
-            version (WebDAV)
+            version (webdav)
             {
                 if (_access == FileServerAccess.webdav)
                 {
@@ -523,7 +521,7 @@ private:
         String allow = StringLit!"GET, HEAD, OPTIONS";
         if (_access >= FileServerAccess.write)
             allow = StringLit!"GET, HEAD, PUT, DELETE, OPTIONS";
-        version (WebDAV)
+        version (webdav)
         {
             if (_access == FileServerAccess.webdav)
             {
@@ -690,7 +688,7 @@ private:
         return send_status(ver, stream, 200, request);
     }
 
-    version (WebDAV)
+    version (webdav)
     {
         int handle_propfind(ref const HTTPMessage request, ref Stream stream, const(char)[] fs_path)
         {
@@ -1077,7 +1075,7 @@ private void append_json_escaped(ref Array!char json, const(char)[] s)
 }
 
 
-version (WebDAV):
+version (webdav):
 private:
 
 void append_response(ref Array!char xml, const(char)[] href, bool is_dir, ulong size, const(SysTime)* mtime, String mime)
