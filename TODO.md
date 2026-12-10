@@ -148,7 +148,7 @@ holding action, not an answer. Options, cheapest first:
   ESP32 no-op and RP2350 stop-only implementations.
 - **Boot guard follow-ups**:
   - **BK7231 and BL618 arm no hardware watchdog.** `driver.baremetal.watchdog` drives one only on
-    the BL808 M0, IPQ4018, MT7621, RP2350 and STM32, so a hang elsewhere never resets and never counts. Arm
+    the BL808 M0, IPQ4018, IPQ6010, MT7621, RP2350 and STM32, so a hang elsewhere never resets and never counts. Arm
     each part's watchdog from `watchdog_init`; the record already classifies the resulting
     reset (`running` left in place reads as a watchdog). Bouffalo also has no `system_reset()`:
     its reset needs the vendor's clock-switch sequence from TCM (`GLB_SW_System_Reset`), so its
@@ -2639,6 +2639,14 @@ Hanging improvements to the three RouterBOOT boards: the hEX S (RB760iGS, MT7621
   `hap_ax2.d` differ only in how the switch is brought up; share it in `driver.switches`.
 - **The NOR read and the soft_config CRC have no test.** uRT's former on-target test of them was not
   carried over to `driver.routerboot`.
+- **A crash record keeps no detail.** Each board keeps its reset record in DDR that RouterBOOT
+  leaves alone (probed on hardware across a software reset and a watchdog bite), but the record
+  holds only the mark: a fault's PC and cause, and an assert's file, line and message, are lost.
+  Keep them in `@persist` beside the record and report them on the next boot.
+- **A watchdog bite can drop `@persist` stores on the hAP boards.** RAM is write-back cached, and
+  only the record's own stores and `system_reset` clean the persist page to DRAM; a store left
+  dirty when the KPSS watchdog bites is lost. Map the page uncached, which on the ac2 needs a
+  second-level table for the MiB the runtime shares.
 - **The QGIC2 never programs a line's trigger type.** EDMA RX works on both SoCs with the reset
   configuration, but the IPQ4019 device tree declares those lines edge-triggered.
 
@@ -2651,11 +2659,8 @@ also broadcasts console output as UDP.
 
 - **The netconsole is a bring-up probe.** Broadcasting console output from a fixed IP is a board
   hack inside the chip driver; it becomes a UDP log sink.
-- **Only a watchdog reset is identifiable.** `RSTSTAT` latches the watchdog and software-reset
-  causes (write-1-to-clear), but a deliberate `/system/reboot` and a fault's reset are both
-  software resets, so every other boot classifies as `unknown` and counts a boot-guard strike. A
-  retained reset record needs RAM that survives RouterBOOT, which is untested; until NVS exists the
-  boot guard keeps no state across resets anyway.
+- **The boot guard keeps no state across resets** until NVS exists, though the reset record (in the
+  page below the stack guard, written through KSEG1) now tells a deliberate reset from a crash.
 - **Ethernet and the MT7530 switch.** Standalone ports take the platform's MAC offset by front
   port (etherN = base + N-1, as RouterOS assigns them); design and remaining phases in
   `docs/wip/SWITCH.md`.
@@ -2717,16 +2722,14 @@ also broadcasts console output as UDP.
 position-independent ELF that copies the runtime to `0x80208000`. It completes DHCP, serves the
 telnet console and passes Ethernet loopback on hardware.
 
-- **A watchdog bite is unverified and does not return to OpenWatt.** The KPSS watchdog is armed,
-  but no bite has been observed to reset the board, and RouterBOOT boots flash afterwards, so the
-  RAM image and its boot-guard record are lost until there is a flash image.
+- **The KPSS watchdog's cause bit does not survive to the next boot** on the ac2 or the ax2, so a
+  bite classifies only through the record's `running` mark, as an unexpected reset. A bark
+  interrupt ahead of the bite could write a `watchdog` mark into the record.
 - Validate on-demand DMA allocation under concurrent traffic on all three boards. Follow up with cached Ethernet payload buffers and TX/RX cache maintenance at each ownership handoff.
 - **The panel bindings are untested on hardware**: the PWR and USR LEDs and the RES/WPS and MODE
   buttons follow the OpenWrt device tree.
 - Verify Ethernet from power-on once an ac2 flash image is available. The RAM image resets ESS,
   checks all descriptor bases cleared, and initializes both queue-zero rings at first open.
-- **An IPQ4018 fault or assert reboots silently.** No RAM survives PS_HOLD, so `reset_record_crash`
-  keeps nothing, and `assert_reset` discards file, line and message where MT7621 prints them.
 - **`driver.routerboot` holds hAP ac2 board facts**: the NOR's BLSP pins, its search window and copy
   size belong in the board, and `_loaded` caches only success, so a missing hard_config re-reads
   the flash on every call. The whole copy (4 KB on the hEX S, 8 KB on the ac2) stays in BSS to
@@ -2738,10 +2741,6 @@ telnet console and passes Ethernet loopback on hardware.
 `make BOARD=hap-ax2` builds a RouterBOOT RAM image for the MikroTik hAP ax2 (IPQ6010). It
 completes DHCP and serves the telnet console on hardware.
 
-- **The hAP ax2's stack meter always reads full.** IPQ6010's `runtime-entry.S` never paints the
-  stack, so `/system/sysinfo` reports 64 KB of 64 KB; paint it as IPQ4018's `start.S` does.
-- **IPQ6010 halts on a fault.** The KPSS watchdog in `urt.driver.qualcomm.watchdog` serves both
-  SoCs; the hAP ax2 could arm it as the ac2 does.
 - **No Wi-Fi.** Both radios are unsupported.
 - **IPQ6010 RX interrupts rest on RouterBOOT's settings.** The datapath keeps RX_INT_CTRL as
   RouterBOOT left it (0 on the ax2) and never clears RXDESC_INT_STAT; set both explicitly.

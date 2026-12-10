@@ -36,10 +36,11 @@ version (MT7621)
     // Arms RouterBOOT's "try Ethernet once, then NAND" for the next reset; RouterBOOT disarms it itself.
     bool system_reset_to_netboot()
     {
-        import urt.driver.reset : system_reset;
+        import urt.driver.reset : ResetMark, reset_record_mark, system_reset;
 
         if (!netboot_once())
             return false;
+        reset_record_mark(ResetMark.deliberate);
         system_reset();
     }
 }
