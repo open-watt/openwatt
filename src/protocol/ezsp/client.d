@@ -235,26 +235,19 @@ nothrow @nogc:
 
             auto fail = _queued_requests[i].fail_shim;
             void* cb = _queued_requests[i].cb_funcptr, inst = _queued_requests[i].cb_instance;
-
-            if (i < _in_flight)
-            {
-                // the NCP still owes a response for this slot; keep it so the reply stream stays aligned
-                _queued_requests[i].response_shim = null;
-                _queued_requests[i].fail_shim = null;
-                _queued_requests[i].cb_funcptr = null;
-                _queued_requests[i].cb_instance = null;
-                _queued_requests[i].user_data = null;
-            }
-            else
-            {
-                packet_free(_queued_requests[i].request);
-                _queued_requests.remove(i);
-                mark_set!(typeof(this), "queued")();
-            }
-
+            forget_request(i);
             if (fail)
                 fail(cb, inst, user_data);
             return;
+        }
+    }
+
+    final void cancel_requests_for(const(void)* instance)
+    {
+        for (size_t i = _queued_requests.length; i-- > 0; )
+        {
+            if (_queued_requests[i].cb_instance is instance)
+                forget_request(i);
         }
     }
 
@@ -860,6 +853,25 @@ private:
             return false;
         }
         return true;
+    }
+
+    void forget_request(size_t i)
+    {
+        if (i < _in_flight)
+        {
+            // the NCP still owes a response for this slot; keep it so the reply stream stays aligned
+            _queued_requests[i].response_shim = null;
+            _queued_requests[i].fail_shim = null;
+            _queued_requests[i].cb_funcptr = null;
+            _queued_requests[i].cb_instance = null;
+            _queued_requests[i].user_data = null;
+        }
+        else
+        {
+            packet_free(_queued_requests[i].request);
+            _queued_requests.remove(i);
+            mark_set!(typeof(this), "queued")();
+        }
     }
 
     // a request submitted while a send is handing off waits for the outer pass, which keeps the wire in queue order

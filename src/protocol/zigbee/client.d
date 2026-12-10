@@ -18,8 +18,11 @@ import urt.util : InPlace, Default;
 import manager;
 import manager.collection;
 
-import protocol.ezsp.client;
-import protocol.ezsp.commands;
+version (zigbee_ezsp)
+{
+    import protocol.ezsp.client;
+    import protocol.ezsp.commands;
+}
 import protocol.zigbee;
 import protocol.zigbee.aps;
 import protocol.zigbee.zcl;
@@ -94,15 +97,19 @@ nothrow @nogc:
     {
         if (!value)
             return StringResult("interface cannot be null");
+        if (_interface is value)
+            return StringResult.success;
         if (_interface)
-        {
-            if (_interface is value)
-                return StringResult.success;
             _interface.unsubscribe(&incoming_packet);
+        if (_subscribed)
+        {
+            _interface.unsubscribe(&interface_state_change);
+            _subscribed = false;
         }
         _interface = value;
         _interface.subscribe(&incoming_packet, PacketFilter(type: PacketType.zigbee_aps));
         mark_set!(typeof(this), "interface")();
+        restart();
         return StringResult.success;
     }
 
@@ -555,16 +562,19 @@ nothrow @nogc:
     }
 
     final bool is_network_up() const pure
-        => zigbee_iface()._network_status == EmberStatus.NETWORK_UP;
+        => zigbee_iface().network_up;
 
     final void arm_extended_timeout(ref NodeMap node)
     {
-        if (node.desc.type != NodeType.sleepy_end_device)
-            return;
-        ZigbeeInterface i = zigbee_iface();
-        if (!i || !i.ezsp_client)
-            return;
-        i.ezsp_client.send_command!EZSP_SetExtendedTimeout(null, node.eui.b, true);
+        version (zigbee_ezsp)
+        {
+            if (node.desc.type != NodeType.sleepy_end_device)
+                return;
+            ZigbeeInterface i = zigbee_iface();
+            if (!i || !i.ezsp_client)
+                return;
+            i.ezsp_client.send_command!EZSP_SetExtendedTimeout(null, node.eui.b, true);
+        }
     }
 
 protected:
@@ -581,6 +591,12 @@ protected:
         mark_set!(typeof(this), "node-id")();
     }
 
+    final void interface_state_change(ActiveObject, StateSignal signal)
+    {
+        if (signal == StateSignal.offline)
+            restart();
+    }
+
     struct Endpoint
     {
         ubyte id;
@@ -593,6 +609,7 @@ protected:
     EUI64 _eui = EUI64.broadcast;
     ushort _node_id = 0xFFFE;
     ubyte _seq = 8;
+    bool _subscribed;
 
     this(const(CollectionTypeInfo)* type_info, CID id, ObjectFlags flags)
     {
@@ -606,10 +623,31 @@ protected:
         => _interface !is null;
 
     override CompletionStatus startup()
-        => _interface.running ? CompletionStatus.complete : CompletionStatus.continue_;
+    {
+        if (!_interface.running)
+            return CompletionStatus.continue_;
+
+        if (!is_coordinator)
+        {
+            if (ZigbeeInterface zi = zigbee_iface())
+            {
+                set_eui(zi.eui);
+                set_node_id(zi.node_id);
+            }
+            _interface.subscribe(&interface_state_change);
+            _subscribed = true;
+        }
+        return CompletionStatus.complete;
+    }
 
     override CompletionStatus shutdown()
     {
+        if (_subscribed)
+        {
+            _interface.unsubscribe(&interface_state_change);
+            _subscribed = false;
+        }
+
         while (!_zdo_requests.empty)
             abort_zdo_request_at(_zdo_requests.length - 1, ZigbeeResult.aborted);
         while (!_zcl_requests.empty)
