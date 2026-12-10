@@ -20,12 +20,15 @@ enum ModulePhase : ubyte
 }
 
 alias ModuleHook = void function() nothrow @nogc;
+alias ModuleQuery = bool function() nothrow @nogc;
 
 struct ModuleRegistration
 {
     string name;
     void* state;
     ModuleHook[has_application_shutdown ? ModulePhase.max + 1 : ModulePhase.deinit] hooks;
+    static if (has_application_shutdown)
+        ModuleQuery busy;
 
     void run(ModulePhase phase) const nothrow @nogc
     {
@@ -45,6 +48,19 @@ struct ModuleRegistration
         else
             hook();
     }
+
+    static if (has_application_shutdown)
+    bool is_busy() const nothrow @nogc
+    {
+        if (!busy)
+            return false;
+        if (!state)
+            return busy();
+        bool delegate() nothrow @nogc dg;
+        dg.ptr = cast(void*)state;
+        dg.funcptr = busy;
+        return dg();
+    }
 }
 
 mixin template DeclareStaticModule(string name)
@@ -61,6 +77,15 @@ void run_module_phase(ModulePhase phase, scope const(ModuleRegistration)[] modul
 {
     foreach (ref entry; modules)
         entry.run(phase);
+}
+
+static if (has_application_shutdown)
+bool any_module_busy(scope const(ModuleRegistration)[] modules = registrations) nothrow @nogc
+{
+    foreach (ref entry; modules)
+        if (entry.is_busy())
+            return true;
+    return false;
 }
 
 static assert(module_names_unique(registrations), "Duplicate module name");
@@ -280,6 +305,11 @@ ModuleRegistration describe_static_module(T)()
             result.hooks[__traits(getMember, ModulePhase, phase)] = &hook;
         }
     }}
+    static if (has_application_shutdown && __traits(hasMember, T, "busy"))
+    {
+        static assert(__traits(isStaticFunction, T.busy) != stateful, T.stringof ~ ".busy must match the module's state");
+        result.busy = &T.busy;
+    }
     return result;
 }
 

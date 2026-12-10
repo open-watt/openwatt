@@ -315,6 +315,14 @@ void ring(ubyte doorbell)
         g_app._wake_event.set();
 }
 
+// Answers every rung doorbell, for unittests that stand in for the main loop.
+version (unittest)
+void flush_doorbells()
+{
+    MonoTime now = getTime();
+    g_doorbells.answer(g_doorbells.take(), (DoorbellHandler handler, ubyte) { handler(now); });
+}
+
 // in an ISR; true when it woke a task of higher priority than the one it interrupted
 bool ring_from_isr(ubyte doorbell)
     => g_doorbells.ring(doorbell) && g_app && g_app._wake_event.set_from_isr();
@@ -322,6 +330,13 @@ bool ring_from_isr(ubyte doorbell)
 static if (has_application_shutdown)
 void shutdown_application()
 {
+    MonoTime deadline = getTime() + 5.seconds;
+    while (any_module_busy() && getTime() < deadline)
+    {
+        MonoTime next = g_app.process_due();
+        g_app.wait_for_wake(next < deadline ? next : deadline);
+        g_app.process_events();
+    }
     run_module_phase(ModulePhase.deinit);
 
     free(g_app);

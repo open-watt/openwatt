@@ -37,6 +37,9 @@
     <Filter Include="src\driver\esp32">
       <UniqueIdentifier>{2bf6c5e3-4b61-4d2c-9a5f-1e7d6c0ab9a8}</UniqueIdentifier>
     </Filter>
+    <Filter Include="src\driver\fs">
+      <UniqueIdentifier>{3b6e1f42-8c1d-4a7e-9f25-6d0c2a4e8b71}</UniqueIdentifier>
+    </Filter>
     <Filter Include="src\driver\linux">
       <UniqueIdentifier>{8391f7e5-f4d3-41c4-b7ae-16195ad3ccbd}</UniqueIdentifier>
     </Filter>
@@ -452,6 +455,12 @@
     </DCompile>
     <DCompile Include="src\driver\font\small.d">
       <Filter>src\driver\font</Filter>
+    </DCompile>
+    <DCompile Include="src\driver\fs\host.d">
+      <Filter>src\driver\fs</Filter>
+    </DCompile>
+    <DCompile Include="src\driver\fs\package.d">
+      <Filter>src\driver\fs</Filter>
     </DCompile>
     <DCompile Include="src\driver\linux\ble.d">
       <Filter>src\driver\linux</Filter>

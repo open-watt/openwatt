@@ -498,6 +498,34 @@ in #482, #483 or #484 has run on hardware.
 - Out of scope so far: H7/F7 SDMMC2, alternate STM32 pads, Bouffalo SDH or a generic SDHCI core,
   UHS-I, SDIO.
 
+## Async filesystem (2026-12-09)
+
+`manager.fs` and the `driver.fs` backends are built and unit-tested but nothing uses them yet;
+callers still go through `urt.file`.
+
+- **Step 2, switch callers**: register `FileSystemModule` in `plugin.d`, mount the platform's
+  backend at `/` during boot, and move config load/save, console history, the file server, OTA
+  staging and profiles onto `manager.fs`. Whole-file load/save needs async composites over
+  open/read/close. A missing root mount at boot is a degraded state to report, not a fatal one.
+- **Step 3, delete urt's copies**: urt's backends, `urt.fs.flat_directory`, the littlefs C glue,
+  the SPIFFS section of `idf_shim.c` and the Tuya UF wrappers go. The vendored littlefs, the Beken
+  `--wrap` of UF's `Malloc`/`Free`/`PrintErrLog` and `urt_beken_uf_log` stay in urt until then;
+  move them to OpenWatt with the last caller.
+- **Flash erase holds off preemption on XIP targets**: the worker parks only where an interrupt can
+  land. BL808/BL618 (`bl_common/flash.d`) and RP2350 run each sector's program or erase from RAM
+  with interrupts masked; STM32 stalls every fetch from the bank being erased; BK7231 leaves
+  interrupts enabled but stalls flash-resident code, and its `flash_busy` flag fails any other
+  flash change (OTA) while the worker is parked inside one. A sector erase therefore blocks for its
+  full duration unless the driver splits it: erase suspend/resume where the part supports it, or a
+  RAM-resident status poll with interrupts enabled.
+- **urt's `read_at`/`write_at` move a Windows handle's position**: ReadFile/WriteFile at an
+  OVERLAPPED offset on a synchronous handle update the file pointer, unlike `pread`/`pwrite`. The
+  host backend restores it; fix it in urt and drop that.
+- **Not ported from urt.file**: `copy_file`, `get_temp_filename`, `get_path`, and SPIFFS's direct
+  IDF mount at a VFS path. Port them when a caller needs one.
+- **BL808 littlefs format runs on the main loop** in one delivery (ESP formats on its own FreeRTOS
+  task, BK UF on the preemptible worker); it moves with the E907 port.
+
 ## Flow-control duplication (2026-10-08)
 
 Windows, retransmit, backoff and rate machinery is reimplemented per protocol. Each cluster wants

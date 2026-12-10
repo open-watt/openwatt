@@ -25,6 +25,7 @@ $(call module, sync,          )
 $(call module, profile,       )
 $(call module, automation,    )
 $(call module, fs,            )
+$(call module, fs_host,       fs)
 $(call module, aes_gcm,       )
 $(call module, ecdsa,         )
 

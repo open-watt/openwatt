@@ -100,6 +100,8 @@
     <DCompile Include="src\driver\ethernet.d" />
     <DCompile Include="src\driver\font\render.d" />
     <DCompile Include="src\driver\font\small.d" />
+    <DCompile Include="src\driver\fs\host.d" />
+    <DCompile Include="src\driver\fs\package.d" />
     <DCompile Include="src\driver\linux\ble.d" />
     <DCompile Include="src\driver\linux\bridge.d" />
     <DCompile Include="src\driver\linux\can.d" />
@@ -164,6 +166,7 @@
     <DCompile Include="src\manager\element.d" />
     <DCompile Include="src\manager\expression.d" />
     <DCompile Include="src\manager\features.d" />
+    <DCompile Include="src\manager\fs.d" />
     <DCompile Include="src\manager\id.d" />
     <DCompile Include="src\manager\log.d" />
     <DCompile Include="src\manager\object_signal.d" />
