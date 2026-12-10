@@ -1118,11 +1118,14 @@ nothrow @nogc:
                 expand_all = true;
         }
 
-        if (watch)
+        version (cli)
         {
-            auto view = alloc!DeviceTreeView(session, this, pattern);
-            view.default_expand = expand_all;
-            return view;
+            if (watch)
+            {
+                auto view = alloc!DeviceTreeView(session, this, pattern);
+                view.default_expand = expand_all;
+                return view;
+            }
         }
 
         return alloc!DevicePrint(session, this, pattern);
@@ -1703,185 +1706,188 @@ private:
 }
 
 
-final class DeviceTreeView : TreeViewState
+version (cli)
 {
-nothrow @nogc:
-
-    ~this() {}
-
-    this(Session session, Application app, const(char)[] pattern)
+    final class DeviceTreeView : TreeViewState
     {
-        super(session, null);
-        _app = app;
-        if (pattern.length > 0)
+    nothrow @nogc:
+
+        ~this() {}
+
+        this(Session session, Application app, const(char)[] pattern)
         {
-            _pattern = pattern.make_string();
-            compute_auto_expand();
+            super(session, null);
+            _app = app;
+            if (pattern.length > 0)
+            {
+                _pattern = pattern.make_string();
+                compute_auto_expand();
+            }
         }
-    }
 
-    override void configure_columns(ref Table table)
-    {
-        table.add_column("value");
-        table.add_column("age", Table.TextAlign.right);
-    }
-
-    override bool default_expanded(const(char)[] id)
-    {
-        if (super.default_expanded(id))
-            return true;
-        if (_pattern.length == 0)
-            return false;
-        uint start = 0;
-        foreach (end; _auto_expand_ends[])
+        override void configure_columns(ref Table table)
         {
-            if (_auto_expand_paths[start .. end] == id)
+            table.add_column("value");
+            table.add_column("age", Table.TextAlign.right);
+        }
+
+        override bool default_expanded(const(char)[] id)
+        {
+            if (super.default_expanded(id))
                 return true;
-            start = end;
-        }
-        return false;
-    }
-
-    override void walk_tree(scope TreeYield yield)
-    {
-        import urt.mem.temp : tconcat;
-
-        SysTime now = getSysTime();
-        Array!char path;
-
-        void emit_element(Element* e, uint depth, bool is_last)
-        {
-            TreeNodeInfo info = TreeNodeInfo(path[], e.id[], depth, is_last, false);
-            yield(info, (ref Table t) {
-                t.cell(e.value);
-                t.cell(e.last_update && e.sampling_mode != SamplingMode.constant
-                    ? tformat("{0,t2.1}", now - e.last_update) : "");
-            });
-        }
-
-        void emit_component(Component c, uint depth, bool is_last)
-        {
-            const(char)[] label = c.name.length ? tconcat(c.id[], " (", c.name[], ")") : c.id[];
-            size_t total = c.elements.length + c.components.length;
-            TreeNodeInfo info = TreeNodeInfo(path[], label, depth, is_last, total > 0);
-            bool descend = yield(info, (ref Table t) {
-                t.cell(c.template_.length ? tconcat("[", c.template_[], "]") : "");
-                t.cell("");
-            });
-
-            if (!descend || total == 0)
-                return;
-
-            size_t emitted;
-            size_t reset = path.length;
-            foreach (e; c.elements)
+            if (_pattern.length == 0)
+                return false;
+            uint start = 0;
+            foreach (end; _auto_expand_ends[])
             {
-                ++emitted;
-                path ~= '.';
-                path ~= e.id[];
-                emit_element(e, depth + 1, emitted == total);
-                path.resize(reset);
+                if (_auto_expand_paths[start .. end] == id)
+                    return true;
+                start = end;
             }
-            foreach (sc; c.components)
+            return false;
+        }
+
+        override void walk_tree(scope TreeYield yield)
+        {
+            import urt.mem.temp : tconcat;
+
+            SysTime now = getSysTime();
+            Array!char path;
+
+            void emit_element(Element* e, uint depth, bool is_last)
             {
-                ++emitted;
-                path ~= '.';
-                path ~= sc.id[];
-                emit_component(sc, depth + 1, emitted == total);
-                path.resize(reset);
+                TreeNodeInfo info = TreeNodeInfo(path[], e.id[], depth, is_last, false);
+                yield(info, (ref Table t) {
+                    t.cell(e.value);
+                    t.cell(e.last_update && e.sampling_mode != SamplingMode.constant
+                        ? tformat("{0,t2.1}", now - e.last_update) : "");
+                });
             }
-        }
 
-        size_t total_devs = _app.devices.length;
-        size_t emitted_devs;
-        foreach (dev; _app.devices.values)
-        {
-            ++emitted_devs;
-            path.clear();
-            path ~= dev.id[];
-            emit_component(dev, 0, emitted_devs == total_devs);
-        }
-    }
-
-private:
-    Application _app;
-    String _pattern;
-    Array!char _auto_expand_paths;
-    Array!uint _auto_expand_ends;
-
-    void compute_auto_expand()
-    {
-        Array!char path;
-
-        void add_with_ancestors(const(char)[] p)
-        {
-            size_t end = p.length;
-            while (end > 0)
+            void emit_component(Component c, uint depth, bool is_last)
             {
-                const(char)[] sub = p[0 .. end];
-                bool present;
-                uint start = 0;
-                foreach (e; _auto_expand_ends[])
+                const(char)[] label = c.name.length ? tconcat(c.id[], " (", c.name[], ")") : c.id[];
+                size_t total = c.elements.length + c.components.length;
+                TreeNodeInfo info = TreeNodeInfo(path[], label, depth, is_last, total > 0);
+                bool descend = yield(info, (ref Table t) {
+                    t.cell(c.template_.length ? tconcat("[", c.template_[], "]") : "");
+                    t.cell("");
+                });
+
+                if (!descend || total == 0)
+                    return;
+
+                size_t emitted;
+                size_t reset = path.length;
+                foreach (e; c.elements)
                 {
-                    if (_auto_expand_paths[start .. e] == sub)
+                    ++emitted;
+                    path ~= '.';
+                    path ~= e.id[];
+                    emit_element(e, depth + 1, emitted == total);
+                    path.resize(reset);
+                }
+                foreach (sc; c.components)
+                {
+                    ++emitted;
+                    path ~= '.';
+                    path ~= sc.id[];
+                    emit_component(sc, depth + 1, emitted == total);
+                    path.resize(reset);
+                }
+            }
+
+            size_t total_devs = _app.devices.length;
+            size_t emitted_devs;
+            foreach (dev; _app.devices.values)
+            {
+                ++emitted_devs;
+                path.clear();
+                path ~= dev.id[];
+                emit_component(dev, 0, emitted_devs == total_devs);
+            }
+        }
+
+    private:
+        Application _app;
+        String _pattern;
+        Array!char _auto_expand_paths;
+        Array!uint _auto_expand_ends;
+
+        void compute_auto_expand()
+        {
+            Array!char path;
+
+            void add_with_ancestors(const(char)[] p)
+            {
+                size_t end = p.length;
+                while (end > 0)
+                {
+                    const(char)[] sub = p[0 .. end];
+                    bool present;
+                    uint start = 0;
+                    foreach (e; _auto_expand_ends[])
                     {
-                        present = true;
-                        break;
+                        if (_auto_expand_paths[start .. e] == sub)
+                        {
+                            present = true;
+                            break;
+                        }
+                        start = e;
                     }
-                    start = e;
-                }
-                if (!present)
-                {
-                    _auto_expand_paths ~= sub;
-                    _auto_expand_ends ~= cast(uint)_auto_expand_paths.length;
-                }
-                size_t prev_dot = end;
-                foreach_reverse (i, c; sub)
-                {
-                    if (c == '.')
+                    if (!present)
                     {
-                        prev_dot = i;
-                        break;
+                        _auto_expand_paths ~= sub;
+                        _auto_expand_ends ~= cast(uint)_auto_expand_paths.length;
                     }
+                    size_t prev_dot = end;
+                    foreach_reverse (i, c; sub)
+                    {
+                        if (c == '.')
+                        {
+                            prev_dot = i;
+                            break;
+                        }
+                    }
+                    if (prev_dot == end)
+                        break;
+                    end = prev_dot;
                 }
-                if (prev_dot == end)
-                    break;
-                end = prev_dot;
             }
-        }
 
-        void check(const(char)[] p)
-        {
-            if (wildcard_match(_pattern[], p))
-                add_with_ancestors(p);
-        }
-
-        void walk_paths(Component c)
-        {
-            check(path[]);
-            foreach (e; c.elements)
+            void check(const(char)[] p)
             {
-                size_t r = path.length;
-                path ~= '.';
-                path ~= e.id[];
+                if (wildcard_match(_pattern[], p))
+                    add_with_ancestors(p);
+            }
+
+            void walk_paths(Component c)
+            {
                 check(path[]);
-                path.resize(r);
+                foreach (e; c.elements)
+                {
+                    size_t r = path.length;
+                    path ~= '.';
+                    path ~= e.id[];
+                    check(path[]);
+                    path.resize(r);
+                }
+                foreach (sc; c.components)
+                {
+                    size_t r = path.length;
+                    path ~= '.';
+                    path ~= sc.id[];
+                    walk_paths(sc);
+                    path.resize(r);
+                }
             }
-            foreach (sc; c.components)
-            {
-                size_t r = path.length;
-                path ~= '.';
-                path ~= sc.id[];
-                walk_paths(sc);
-                path.resize(r);
-            }
-        }
 
-        foreach (dev; _app.devices.values)
-        {
-            path.clear();
-            path ~= dev.id[];
-            walk_paths(dev);
+            foreach (dev; _app.devices.values)
+            {
+                path.clear();
+                path ~= dev.id[];
+                walk_paths(dev);
+            }
         }
     }
 }

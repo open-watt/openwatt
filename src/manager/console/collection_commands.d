@@ -15,10 +15,12 @@ import manager.base;
 import manager.collection;
 import manager.console;
 import manager.console.command;
-import manager.console.live_view;
+version (cli) import manager.console.live_view;
 import manager.console.session : ClientFeatures;
 import manager.console.table;
 
+version (Tiny) { version = ExcludeAutocomplete; version = ExcludeHelpText; }
+version (cli) {} else { version = ExcludeAutocomplete; version = ExcludeHelpText; }
 nothrow @nogc:
 
 
@@ -71,17 +73,14 @@ void init_shared_commands(ref Console console)
 
 static immutable CommandClass collection_add_class = {
     exec: &collection_add_exec,
-    suggest: &collection_suggest!(SuggestFlags.Add),
-    complete: &collection_complete!(SuggestFlags.Add),
+    suggest: completion(&collection_suggest!(SuggestFlags.Add)),
+    complete: completion(&collection_complete!(SuggestFlags.Add)),
 };
 
-static immutable CommandDesc collection_add_desc = {
-    cls: &collection_add_class,
-    name: StringLit!"add",
-    help_text: StringLit!("Create a new item in this collection, setting any given\n"
-             ~ "properties on it.\n"
-             ~ "Usage: add [name=<value>] [<property>=<value> ...]"),
-};
+static immutable CommandDesc collection_add_desc = command_desc!("add",
+    "Create a new item in this collection, setting any given\n"
+    ~ "properties on it.\n"
+    ~ "Usage: add [name=<value>] [<property>=<value> ...]")(&collection_add_class);
 
 CommandState collection_add_exec(ref Command, Session session, Scope* _scope, const Variant[] args, const NamedArgument[] named_args, out Variant result)
 {
@@ -151,15 +150,11 @@ CommandState collection_add_exec(ref Command, Session session, Scope* _scope, co
 
 static immutable CommandClass collection_remove_class = {
     exec: &collection_remove_exec,
-    suggest: &collection_suggest!(SuggestFlags.Remove),
-    complete: &collection_complete!(SuggestFlags.Remove),
+    suggest: completion(&collection_suggest!(SuggestFlags.Remove)),
+    complete: completion(&collection_complete!(SuggestFlags.Remove)),
 };
 
-static immutable CommandDesc collection_remove_desc = {
-    cls: &collection_remove_class,
-    name: StringLit!"remove",
-    help_text: StringLit!("Remove the named item from this collection.\nUsage: remove <name>"),
-};
+static immutable CommandDesc collection_remove_desc = command_desc!("remove", "Remove the named item from this collection.\nUsage: remove <name>")(&collection_remove_class);
 
 CommandState collection_remove_exec(ref Command, Session session, Scope* _scope, const Variant[] args, const NamedArgument[] named_args, out Variant result)
 {
@@ -184,15 +179,11 @@ CommandState collection_remove_exec(ref Command, Session session, Scope* _scope,
 
 static immutable CommandClass collection_get_class = {
     exec: &collection_get_exec,
-    suggest: &collection_suggest!(SuggestFlags.Get),
-    complete: &collection_complete!(SuggestFlags.Get),
+    suggest: completion(&collection_suggest!(SuggestFlags.Get)),
+    complete: completion(&collection_complete!(SuggestFlags.Get)),
 };
 
-static immutable CommandDesc collection_get_desc = {
-    cls: &collection_get_class,
-    name: StringLit!"get",
-    help_text: StringLit!("Read the value of a property on a named item.\nUsage: get <name> <property>"),
-};
+static immutable CommandDesc collection_get_desc = command_desc!("get", "Read the value of a property on a named item.\nUsage: get <name> <property>")(&collection_get_class);
 
 CommandState collection_get_exec(ref Command, Session session, Scope* _scope, const Variant[] args, const NamedArgument[] named_args, out Variant result)
 {
@@ -229,15 +220,11 @@ CommandState collection_get_exec(ref Command, Session session, Scope* _scope, co
 
 static immutable CommandClass collection_set_class = {
     exec: &collection_set_exec,
-    suggest: &collection_suggest!(SuggestFlags.Set),
-    complete: &collection_complete!(SuggestFlags.Set),
+    suggest: completion(&collection_suggest!(SuggestFlags.Set)),
+    complete: completion(&collection_complete!(SuggestFlags.Set)),
 };
 
-static immutable CommandDesc collection_set_desc = {
-    cls: &collection_set_class,
-    name: StringLit!"set",
-    help_text: StringLit!("Change one or more properties on an existing item.\nUsage: set <name> <property>=<value> [<property>=<value> ...]"),
-};
+static immutable CommandDesc collection_set_desc = command_desc!("set", "Change one or more properties on an existing item.\nUsage: set <name> <property>=<value> [<property>=<value> ...]")(&collection_set_class);
 
 CommandState collection_set_exec(ref Command, Session session, Scope* _scope, const Variant[] args, const NamedArgument[] named_args, out Variant result)
 {
@@ -286,18 +273,15 @@ CommandState collection_set_exec(ref Command, Session session, Scope* _scope, co
 
 static immutable CommandClass collection_reset_class = {
     exec: &collection_reset_exec,
-    suggest: &collection_suggest!(SuggestFlags.Reset),
-    complete: &collection_complete!(SuggestFlags.Reset),
+    suggest: completion(&collection_suggest!(SuggestFlags.Reset)),
+    complete: completion(&collection_complete!(SuggestFlags.Reset)),
 };
 
-static immutable CommandDesc collection_reset_desc = {
-    cls: &collection_reset_class,
-    name: StringLit!"reset",
-    help_text: StringLit!("Reset properties to their defaults. With no arguments, resets\n"
-             ~ "every property on every item. With a name, scopes to one item;\n"
-             ~ "with property names, scopes to those properties.\n"
-             ~ "Usage: reset [<name>] [<property> ...]"),
-};
+static immutable CommandDesc collection_reset_desc = command_desc!("reset",
+    "Reset properties to their defaults. With no arguments, resets\n"
+    ~ "every property on every item. With a name, scopes to one item;\n"
+    ~ "with property names, scopes to those properties.\n"
+    ~ "Usage: reset [<name>] [<property> ...]")(&collection_reset_class);
 
 CommandState collection_reset_exec(ref Command, Session session, Scope* _scope, const Variant[] args, const NamedArgument[] named_args, out Variant result)
 {
@@ -350,15 +334,11 @@ CommandState collection_reset_exec(ref Command, Session session, Scope* _scope, 
 
 static immutable CommandClass collection_list_class = {
     exec: &collection_list_exec,
-    suggest: &collection_suggest!(SuggestFlags.Reset),
-    complete: &collection_complete!(SuggestFlags.Reset),
+    suggest: completion(&collection_suggest!(SuggestFlags.Reset)),
+    complete: completion(&collection_complete!(SuggestFlags.Reset)),
 };
 
-static immutable CommandDesc collection_list_desc = {
-    cls: &collection_list_class,
-    name: StringLit!"list",
-    help_text: StringLit!("List the names of all items in this collection.\nUsage: list"),
-};
+static immutable CommandDesc collection_list_desc = command_desc!("list", "List the names of all items in this collection.\nUsage: list")(&collection_list_class);
 
 CommandState collection_list_exec(ref Command, Session session, Scope* _scope, const Variant[] args, const NamedArgument[] named_args, out Variant result)
 {
@@ -380,18 +360,15 @@ CommandState collection_list_exec(ref Command, Session session, Scope* _scope, c
 
 static immutable CommandClass collection_print_class = {
     exec: &collection_print_exec,
-    suggest: &collection_suggest!(SuggestFlags.Reset),
-    complete: &collection_complete!(SuggestFlags.Reset),
+    suggest: completion(&collection_suggest!(SuggestFlags.Reset)),
+    complete: completion(&collection_complete!(SuggestFlags.Reset)),
 };
 
-static immutable CommandDesc collection_print_desc = {
-    cls: &collection_print_class,
-    name: StringLit!"print",
-    help_text: StringLit!("Show a table of all items in this collection and their\n"
-             ~ "properties. Use --watch for a live view; --json for machine\n"
-             ~ "output.\n"
-             ~ "Usage: print [--watch|-w] [--json]"),
-};
+static immutable CommandDesc collection_print_desc = command_desc!("print",
+    "Show a table of all items in this collection and their\n"
+    ~ "properties. Use --watch for a live view; --json for machine\n"
+    ~ "output.\n"
+    ~ "Usage: print [--watch|-w] [--json]")(&collection_print_class);
 
 CommandState collection_print_exec(ref Command cmd, Session session, Scope* _scope, const Variant[] args, const NamedArgument[] named_args, out Variant result)
 {
@@ -413,8 +390,9 @@ CommandState collection_print_exec(ref Command cmd, Session session, Scope* _sco
             watch_mode = true;
     }
 
-    if (watch_mode)
-        return alloc!CollectionWatchState(session, &cmd, collection);
+    version (cli)
+        if (watch_mode)
+            return alloc!CollectionWatchState(session, &cmd, collection);
     return alloc!CollectionPrint(session, &cmd, collection);
 }
 
@@ -427,53 +405,56 @@ Array!String collection_suggest(SuggestFlags flags)(ref Command, ref Console, co
 MutableString!0 collection_complete(SuggestFlags flags)(ref Command, ref Console, const(char)[] cmd_line, Scope* _scope, Scope*)
 {
     version (ExcludeAutocomplete)
-        return null;
+        return MutableString!0();
     else
         return .complete(cmd_line, _scope.collection, flags);
 }
 
 
-final class CollectionWatchState : LiveViewState
+version (cli)
 {
-nothrow @nogc:
-
-    ~this() {}
-
-    this(Session session, Command* command, BaseCollection collection)
+    final class CollectionWatchState : LiveViewState
     {
-        super(session, command);
-        _collection = collection;
-    }
+    nothrow @nogc:
 
-    override uint content_height()
-        => cast(uint)_collection.item_count;
+        ~this() {}
 
-    override uint header_rows()
-        => 1;
-
-    override void render_content(uint offset, uint count, uint width)
-    {
-        if (width != _prev_width)
+        this(Session session, Command* command, BaseCollection collection)
         {
-            _sticky_widths[] = 0;
-            _prev_width = width;
+            super(session, command);
+            _collection = collection;
         }
 
-        Table table;
-        populate_collection_table(table, _collection);
-        table.render_viewport(session, offset, count, _sticky_widths[]);
-    }
+        override uint content_height()
+            => cast(uint)_collection.item_count;
 
-    override const(char)[] status_text()
-    {
-        import urt.string.format : tformat;
-        return tformat("{0} items", _collection.item_count);
-    }
+        override uint header_rows()
+            => 1;
 
-private:
-    BaseCollection _collection;
-    size_t[Table.max_cols] _sticky_widths;
-    uint _prev_width;
+        override void render_content(uint offset, uint count, uint width)
+        {
+            if (width != _prev_width)
+            {
+                _sticky_widths[] = 0;
+                _prev_width = width;
+            }
+
+            Table table;
+            populate_collection_table(table, _collection);
+            table.render_viewport(session, offset, count, _sticky_widths[]);
+        }
+
+        override const(char)[] status_text()
+        {
+            import urt.string.format : tformat;
+            return tformat("{0} items", _collection.item_count);
+        }
+
+    private:
+        BaseCollection _collection;
+        size_t[Table.max_cols] _sticky_widths;
+        uint _prev_width;
+    }
 }
 
 

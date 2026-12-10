@@ -21,9 +21,9 @@
 #   TINY            Set by third_party/urt/platforms.mk for small targets; a
 #                   size hint. GATEWAY defaults to 0 under it.
 #
-#   HEADLESS=1      drops shell. MODBUS, HTTP_CLIENT, HTTP_FILESERVER, IPV6,
-#   GATEWAY, RDP, SFP drop modbus, http_client, http_files, inet6,
-#                   ip_forward/ipv6_ra/dhcp_server, rdp and sfp when 0.
+#   MODBUS, HTTP_CLIENT, HTTP_FILESERVER, IPV6, GATEWAY, RDP, SFP drop modbus,
+#                   http_client, http_files, inet6, ip_forward/ipv6_ra/dhcp_server,
+#                   rdp and sfp when 0.
 #                   SFP defaults to 1 on Windows, Linux and unittest builds.
 # =======================================================================
 
@@ -41,14 +41,12 @@ endif
 PLATFORM_DEFAULT_WITHOUT :=
 ifneq ($(filter bk7231n bk7231t,$(PLATFORM)),)
     FEATURES ?= switch
-    HEADLESS ?= 1
     PLATFORM_DEFAULT_WITHOUT := i2c
 endif
 
 # -- Defaults ------------------------------------------------------------
 
 FEATURES ?= full
-HEADLESS ?= 0
 MODBUS ?= 1
 HTTP_CLIENT ?= 1
 HTTP_FILESERVER ?= 1
@@ -82,7 +80,7 @@ override PLATFORM_WITHOUT += $(if $(filter 1,$(USE_MBEDTLS))$(filter windows,$(O
 
 include modules.mk
 
-LEGACY_MODS_switch := aes_gcm ecdsa fs i2c wifi_radio wifi_sta wifi_ap shell sync profile bridge vlan udp rdp pcap serial wpan ethernet spi sfp
+LEGACY_MODS_switch := aes_gcm ecdsa fs i2c wifi_radio wifi_sta wifi_ap cli sync profile bridge vlan udp rdp pcap serial wpan ethernet spi sfp
 LEGACY_MODS_switch-ip := $(LEGACY_MODS_switch) ip_stack inet inet6 tcp ip_forward ipv6_ra dhcp_client dhcp_server
 LEGACY_MODS_switch-http := $(LEGACY_MODS_switch-ip) http_server http_client http_binding websocket http_files api ota automation
 LEGACY_MODS_switch-https := $(LEGACY_MODS_switch-http) tls
@@ -90,11 +88,11 @@ LEGACY_MODS_switch-https := $(LEGACY_MODS_switch-http) tls
 LEGACY_BARRED = $(if $(filter 0,$(MODBUS)),modbus) $(if $(filter 0,$(HTTP_CLIENT)),http_client) \
     $(if $(filter 0,$(HTTP_FILESERVER)),http_files) $(if $(filter 0,$(IPV6)),inet6) \
     $(if $(filter 0,$(GATEWAY)),ip_forward ipv6_ra dhcp_server) $(if $(filter 0,$(RDP)),rdp) \
-    $(if $(filter 0,$(SFP)),sfp) $(if $(filter 1,$(HEADLESS)),shell)
+    $(if $(filter 0,$(SFP)),sfp)
 
 mod_comma := ,
-MOD_SELECTORS := MODULES WITH WITHOUT BOARD BOARD_WITHOUT PLATFORM_WITHOUT TINY FEATURES HEADLESS MODBUS HTTP_CLIENT HTTP_FILESERVER IPV6 GATEWAY RDP SFP
-LEGACY_CLI := $(foreach v,FEATURES HEADLESS MODBUS HTTP_CLIENT HTTP_FILESERVER IPV6 GATEWAY RDP SFP,$(if $(filter command line,$(origin $v)),$v))
+MOD_SELECTORS := MODULES WITH WITHOUT BOARD BOARD_WITHOUT PLATFORM_WITHOUT TINY FEATURES MODBUS HTTP_CLIENT HTTP_FILESERVER IPV6 GATEWAY RDP SFP
+LEGACY_CLI := $(foreach v,FEATURES MODBUS HTTP_CLIENT HTTP_FILESERVER IPV6 GATEWAY RDP SFP,$(if $(filter command line,$(origin $v)),$v))
 $(foreach v,$(LEGACY_CLI),$(warning $v= is deprecated; select modules with MODULES$(mod_comma) WITH and WITHOUT))
 $(foreach v,MODULES WITH WITHOUT PLATFORM_WITHOUT BOARD_WITHOUT,$(foreach t,$($v),$(if $(findstring %,$t)$(findstring ?,$t),$(error $v: '$t' is not a module name))))
 $(foreach t,$(filter $(PLATFORM_WITHOUT),$(MODULES) $(WITH)),$(error $t is not available on PLATFORM=$(PLATFORM)))
@@ -117,8 +115,8 @@ $(mod_report)
 $(foreach m,$(mod_uncarried),$(warning module $m adapts to $(subst $(mod_space), or ,$(MOD_CARRIERS_$m)) and none is selected; it does nothing))
 MOD_EXPLAIN := $(foreach m,$(MOD_SET),$(subst $(mod_space),~,$(call mod_chain,$m)))
 
-# TODO: telnet is boxed by the shell split (step 9) and tesla by its twc/vehicle split; until then their sources build only when selected.
-FEATURE_EXCLUDES := $(if $(filter telnet,$(MOD_SET)),,protocol/telnet/%)     $(if $(filter tesla_twc tesla_vehicle,$(MOD_SET)),$(if $(filter tesla_vehicle,$(MOD_SET)),,protocol/tesla/vehicle_%),protocol/tesla/%)
+# TODO: tesla is boxed by its twc/vehicle split; until then its sources build only when selected.
+FEATURE_EXCLUDES := $(if $(filter tesla_twc tesla_vehicle,$(MOD_SET)),$(if $(filter tesla_vehicle,$(MOD_SET)),,protocol/tesla/vehicle_%),protocol/tesla/%)
 
 FEATURE_DFLAGS += $(addprefix $(VERSION_FLAG),$(MOD_SET))
 

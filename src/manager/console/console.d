@@ -21,6 +21,8 @@ import manager.expression;
 
 import router.stream : Stream;
 
+version (Tiny) { version = ExcludeAutocomplete; version = ExcludeHelpText; }
+version (cli) {} else { version = ExcludeAutocomplete; version = ExcludeHelpText; }
 nothrow @nogc:
 
 
@@ -281,7 +283,7 @@ nothrow @nogc:
     MutableString!0 complete(const(char)[] cmdLine, Scope* _cur_scope)
     {
         version (ExcludeAutocomplete)
-            return null;
+            return MutableString!0();
         else
         {
             size_t i = 0;
@@ -299,7 +301,7 @@ nothrow @nogc:
     Array!String suggest(const(char)[] cmdLine, Scope* _cur_scope)
     {
         version (ExcludeAutocomplete)
-            return null;
+            return Array!String();
         else
         {
             size_t i = 0;
@@ -681,9 +683,12 @@ unittest
     assert(console.script_scope.find_command(*console, "put") !is null);
     assert(console.root.find_command(*console, "put") is null);
 
-    MutableString!0 c = console.complete(":pu", console.root);
-    assert(c[].startsWith(":put"));
+    version (ExcludeAutocomplete) {} else
+    {
+        MutableString!0 c = console.complete(":pu", console.root);
+        assert(c[].startsWith(":put"));
 
-    Array!String suggestions = console.suggest(":r", console.root);
-    assert(suggestions.length == 2);   // return, run
+        Array!String suggestions = console.suggest(":r", console.root);
+        assert(suggestions.length == 2);   // return, run
+    }
 }

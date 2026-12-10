@@ -1,5 +1,7 @@
 module protocol.telnet.stream;
 
+version (telnet):
+
 import urt.array;
 import urt.log;
 import urt.mem;

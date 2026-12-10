@@ -98,7 +98,7 @@ int main(string[] args)
     for (size_t i = 1; i < args.length; ++i)
     {
         if (args[i] == "--interactive" || args[i] == "-i")
-            interactive_mode = true;
+            interactive_mode = has!"cli";
         else if (args[i] == "--config" || args[i] == "-c")
         {
             if (i + 1 < args.length)

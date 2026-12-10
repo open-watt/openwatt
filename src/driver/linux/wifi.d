@@ -26,7 +26,9 @@ import manager;
 import manager.collection;
 import manager.console;
 import manager.console.command : CommandState, CommandCompletionState;
-import manager.console.live_view : LiveViewState;
+version (cli) import manager.console.live_view : LiveViewState;
+version (Tiny) version = PlainViews;
+version (cli) {} else version = PlainViews;
 import manager.console.table : Table;
 import manager.plugin;
 
@@ -1195,86 +1197,191 @@ uint channel_to_freq(ubyte ch, WifiBand band) pure
 
 // Live view of nearby APs: re-scans on a timer and redraws a table each poll.
 // Modelled on CollectionWatchState (the collection `print --watch` live view).
-private final class WifiScanView : LiveViewState
+version (cli)
 {
-nothrow @nogc:
-
-    this(Session session, LinuxWifiRadio radio)
+    private final class WifiScanView : LiveViewState
     {
-        super(session, null);
-        _radio = radio;
-        radio.subscribe(&radio_state_changed);
-        refresh();
-    }
+    nothrow @nogc:
 
-    ~this()
-    {
-        if (_radio)
-            _radio.unsubscribe(&radio_state_changed);
-    }
-
-    override uint content_height()
-        => cast(uint)_count;
-
-    override uint header_rows()
-        => 1;
-
-    override CommandCompletionState update()
-    {
-        if (_radio && getSysTime() - _last_refresh >= 2.seconds)
+        this(Session session, LinuxWifiRadio radio)
+        {
+            super(session, null);
+            _radio = radio;
+            radio.subscribe(&radio_state_changed);
             refresh();
-        return super.update();
-    }
-
-    override void render_content(uint offset, uint count, uint width)
-    {
-        if (width != _prev_width)
-        {
-            _sticky_widths[] = 0;
-            _prev_width = width;
         }
 
-        Table table;
-        table.add_column("BSSID");
-        table.add_column("CH", Table.TextAlign.right);
-        table.add_column("SIGNAL", Table.TextAlign.right);
-        table.add_column("SSID");
-        foreach (ref res; _results[0 .. _count])
+        ~this()
         {
-            table.add_row();
-            table.cell(tconcat(MACAddress(res.bssid)));
-            table.cell(tconcat(res.channel));
-            table.cell(tconcat(res.rssi, " dBm"));
-            table.cell(res.ssid);
+            if (_radio)
+                _radio.unsubscribe(&radio_state_changed);
         }
-        table.render_viewport(session, offset, count, _sticky_widths[]);
+
+        override uint content_height()
+            => cast(uint)_count;
+
+        override uint header_rows()
+            => 1;
+
+        override CommandCompletionState update()
+        {
+            if (_radio && getSysTime() - _last_refresh >= 2.seconds)
+                refresh();
+            return super.update();
+        }
+
+        override void render_content(uint offset, uint count, uint width)
+        {
+            if (width != _prev_width)
+            {
+                _sticky_widths[] = 0;
+                _prev_width = width;
+            }
+
+            Table table;
+            table.add_column("BSSID");
+            table.add_column("CH", Table.TextAlign.right);
+            table.add_column("SIGNAL", Table.TextAlign.right);
+            table.add_column("SSID");
+            foreach (ref res; _results[0 .. _count])
+            {
+                table.add_row();
+                table.cell(tconcat(MACAddress(res.bssid)));
+                table.cell(tconcat(res.channel));
+                table.cell(tconcat(res.rssi, " dBm"));
+                table.cell(res.ssid);
+            }
+            table.render_viewport(session, offset, count, _sticky_widths[]);
+        }
+
+        override const(char)[] status_text()
+            => tconcat(_count, " APs | rescans every 2s");
+
+    private:
+        ObjectRef!LinuxWifiRadio _radio;
+        WifiScanResult[64] _results = void;
+        size_t _count;
+        SysTime _last_refresh;
+        size_t[Table.max_cols] _sticky_widths;
+        uint _prev_width;
+
+        void radio_state_changed(ActiveObject radio, StateSignal signal)
+        {
+            if (signal != StateSignal.destroyed)
+                return;
+            radio.unsubscribe(&radio_state_changed);
+            _radio = null;
+            request_cancel();
+        }
+
+        void refresh()
+        {
+            _count = _radio.dump_scan_results(_results[]);
+            _radio.trigger_scan();
+            _last_refresh = getSysTime();
+        }
     }
+}
 
-    override const(char)[] status_text()
-        => tconcat(_count, " APs | rescans every 2s");
-
-private:
-    ObjectRef!LinuxWifiRadio _radio;
-    WifiScanResult[64] _results = void;
-    size_t _count;
-    SysTime _last_refresh;
-    size_t[Table.max_cols] _sticky_widths;
-    uint _prev_width;
-
-    void radio_state_changed(ActiveObject radio, StateSignal signal)
+version (PlainViews)
+{
+    // plain /interface/wifi/scan: a status line each second until the radio's scan completes, then the access points found
+    private final class WifiScanStatus : CommandState
     {
-        if (signal != StateSignal.destroyed)
-            return;
-        radio.unsubscribe(&radio_state_changed);
-        _radio = null;
-        request_cancel();
-    }
+    nothrow @nogc:
 
-    void refresh()
-    {
-        _count = _radio.dump_scan_results(_results[]);
-        _radio.trigger_scan();
-        _last_refresh = getSysTime();
+        enum Duration scan_timeout = 10.seconds;
+
+        ~this()
+        {
+            stop_scan();
+        }
+
+        this(Session session, LinuxWifiRadio radio)
+        {
+            super(session, null);
+            _radio = radio;
+            _start = getTime();
+            WifiScanConfig cfg;
+            _pending = radio.start_scan(cfg, &scan_done);
+        }
+
+        override CommandCompletionState update()
+        {
+            if (_cancelled)
+            {
+                stop_scan();
+                return CommandCompletionState.cancelled;
+            }
+            LinuxWifiRadio r = _radio;
+            if (!r)
+                return CommandCompletionState.error;
+            if (!_pending && !_done)
+            {
+                session.write_line("could not start a scan on ", r.name[]);
+                return CommandCompletionState.error;
+            }
+            MonoTime now = getTime();
+            if (_pending)
+            {
+                if (now - _start >= scan_timeout)
+                {
+                    stop_scan();
+                    session.write_line("scan timed out");
+                    return CommandCompletionState.error;
+                }
+                if (_last_status == MonoTime.init || now - _last_status >= 1.seconds)
+                {
+                    _last_status = now;
+                    session.write_line("scanning on ", r.name[], "...");
+                }
+                return CommandCompletionState.in_progress;
+            }
+            if (!_ok)
+            {
+                session.write_line("the scan on ", r.name[], " failed");
+                return CommandCompletionState.error;
+            }
+            foreach (ref res; _results[0 .. _count])
+                session.write_line(MACAddress(res.bssid), "  ch ", res.channel, "  ", res.rssi, " dBm  ", res.ssid);
+            session.write_line(_count, " access points");
+            return CommandCompletionState.finished;
+        }
+
+        override void request_cancel()
+        {
+            _cancelled = true;
+        }
+
+    private:
+        ObjectRef!LinuxWifiRadio _radio;
+        MonoTime _start;
+        MonoTime _last_status;
+        WifiScanResult[32] _results = void;
+        ubyte _count;
+        bool _pending;
+        bool _done;
+        bool _ok;
+        bool _cancelled;
+
+        void scan_done(scope const(WifiScanResult)[] results, bool ok)
+        {
+            _pending = false;
+            _done = true;
+            _ok = ok;
+            size_t n = results.length < _results.length ? results.length : _results.length;
+            _results[0 .. n] = results[0 .. n];
+            _count = cast(ubyte)n;
+        }
+
+        void stop_scan()
+        {
+            if (!_pending)
+                return;
+            _pending = false;
+            if (LinuxWifiRadio r = _radio)
+                r.cancel_scan();
+        }
     }
 }
 
@@ -1333,7 +1440,10 @@ nothrow @nogc:
             session.write_line("no wifi radio found");
             return null;
         }
-        return alloc!WifiScanView(session, r);
+        version (PlainViews)
+            return alloc!WifiScanStatus(session, r);
+        else
+            return alloc!WifiScanView(session, r);
     }
 
 private:
@@ -1430,6 +1540,7 @@ private:
 }
 
 
+version (cli)
 unittest
 {
     auto console = Console(null, StringLit!"scan-test");
@@ -1447,5 +1558,48 @@ unittest
     assert(view._radio is null);
     assert(view.update() == CommandCompletionState.cancelled);
     free(view);
+    radio.destroy();
+}
+
+version (PlainViews)
+unittest
+{
+    auto console = Console(null, StringLit!"scan-status-test");
+    auto session = console.createSession!StringSession();
+    scope(exit)
+    {
+        console.destroy_session(session);
+        Collection!Session().update_all();
+    }
+    auto radio = Collection!LinuxWifiRadio().create("scan-status-radio", cast(ObjectFlags)(ObjectFlags.dynamic | ObjectFlags.disabled));
+
+    auto scan = alloc!WifiScanStatus(session, radio);
+    assert(scan.update() == CommandCompletionState.error && session.getOutput() == "could not start a scan on scan-status-radio\n", "a radio that is down cannot scan");
+    free(scan);
+
+    session.clearOutput();
+    scan = alloc!WifiScanStatus(session, radio);
+    scan._pending = true;
+    assert(scan.update() == CommandCompletionState.in_progress);
+    assert(session.getOutput() == "scanning on scan-status-radio...\n", "a status line while the scan runs");
+    session.clearOutput();
+    scan.scan_done(null, true);
+    assert(scan.update() == CommandCompletionState.finished);
+    assert(session.getOutput() == "0 access points\n", "the results when the radio completes the scan");
+    free(scan);
+
+    session.clearOutput();
+    scan = alloc!WifiScanStatus(session, radio);
+    scan._pending = true;
+    scan.scan_done(null, false);
+    assert(scan.update() == CommandCompletionState.error && session.getOutput() == "the scan on scan-status-radio failed\n", "an aborted scan is a failure, not an empty result");
+    free(scan);
+
+    scan = alloc!WifiScanStatus(session, radio);
+    scan._pending = true;
+    assert(scan.update() == CommandCompletionState.in_progress);
+    scan.request_cancel();
+    assert(scan.update() == CommandCompletionState.cancelled && !scan._pending, "cancelling stops it and releases the scan");
+    free(scan);
     radio.destroy();
 }

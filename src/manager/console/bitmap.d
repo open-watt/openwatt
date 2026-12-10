@@ -1,5 +1,7 @@
 module manager.console.bitmap;
 
+version (cli):
+
 // Terminal bitmap rendering.
 //
 // Bitmap is a small ARGB pixel buffer with basic raster primitives. blit_row

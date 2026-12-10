@@ -9,7 +9,7 @@ Target architecture for OpenWatt's console session system. Sessions provide inte
 
 ## Design Principles
 
-1. **One Session class** — all transports use the same Session, backed by a Stream
+1. **One Session class** — all transports use the same Session, backed by a Stream. Its interactive half (line editor, history, completion, prompt, `/console/session`) builds only with the `cli` module; command execution and output paging are core
 2. **Protocol lives in the Stream** — TelnetStream strips IAC, ConsoleStream wraps stdin/stdout, SSHStream handles SSH framing
 3. **Side-channel for OOB data** — terminal size, echo mode, features, break signals flow through TerminalChannel, not mixed into the byte stream
 4. **Streams are composable** — TelnetStream wraps TCPStream, SSHStream wraps TCPStream; the Session doesn't know or care what's underneath
