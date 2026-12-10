@@ -95,9 +95,9 @@ third_party/urt/platforms/bl808_m0/      bl808_m0.ld, vendor C (above)
 third_party/urt/platforms/bl808_d0/      bl808_d0.ld, D0's mbedtls archive
 third_party/urt/src/urt/driver/bl808/    both BL808 cores: clock, ipc (mailbox), xram (frame channels), pwm, reset, watchdog, ws2812
 third_party/urt/src/urt/driver/bl808_d0/ D0: start.S, I2C, SPI, IRQ (PLIC), timer
-third_party/urt/src/urt/driver/bl808_m0/ M0: start.S + start.d (chip bring-up, D0 inflate and launch), flash.d (native, runs from RAM), event, WiFi
+third_party/urt/src/urt/driver/bl808_m0/ M0: start.S + start.d (chip bring-up, D0 inflate and launch), event, WiFi
 third_party/urt/src/urt/driver/bl618/    shared E907 pool (BL618 and M0): UART, IRQ (CLIC), timer, syscalls
-third_party/urt/src/urt/driver/bl_common/ BL808 and BL618: heap, uart, gpio, hbn, identity, system, trng, exception
+third_party/urt/src/urt/driver/bl_common/ BL808 and BL618: heap, uart, gpio, hbn, identity, system, trng, exception, flash (urt.driver.flash; runs from RAM)
 src/driver/bl808/xram.d                  /interface/xram
 src/driver/bl808/ipc_ids.d               mailbox ids both cores use
 ```

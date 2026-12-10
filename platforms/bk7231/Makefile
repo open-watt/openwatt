@@ -279,7 +279,7 @@ override CPPFLAGS += -DURT_BEKEN_TUYA_UF
 endif
 
 ifeq ($(PLATFORM),bk7231n)
-SHIM_SRCS += $(URT_BK)/ota_flash.c $(URT_BK)/rw_ap.c
+SHIM_SRCS += $(URT_BK)/rw_ap.c
 endif
 
 OBJS := $(patsubst $(S)/%.c,$(BUILDDIR)/%.o,$(SRCS))
