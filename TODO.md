@@ -965,6 +965,19 @@ one primitive (most belong in urt) and its copies deleted:
   iterating (reached when `network_formed` sees a new extended PAN id). The endpoint registration
   stops quietly at the first destroyed endpoint.
 
+- **Local ZDO answers** (review of the descriptor answers, 2026-12-10): `send_zdo_status` drops every
+  error reply to a broadcast request, but an `nwk_addr_req` for our EUI with the extended request type
+  is broadcast and still owed its not_supported. A malformed descriptor request gets a reply with no
+  NWKAddrOfInterest. The power descriptor is hardcoded to mains, the node descriptor's manufacturer
+  code is 0xFFFF, and a router or coordinator answers DEVICE_NOT_FOUND for its children instead of
+  their cached descriptors. Match_Desc and extended nwk_addr are unsupported, and none of the
+  descriptor replies has a unit test. The server mask sets neither Primary Trust Center nor Network
+  Manager on a coordinator that forms the network. An endpoint with more than 34 clusters answers
+  INSUFFICIENT_SPACE, which Simple_Desc_rsp does not define: refuse the count when the endpoint is
+  configured. Endpoints 0xF1-0xFE answer INVALID_EP rather than NOT_ACTIVE. A disabled or invalid
+  endpoint is still listed, and two endpoint objects with one id are listed twice. A node on a
+  non-Zigbee interface would dereference a null `zigbee_iface()` answering a node descriptor.
+
 - **Expose scheduling validation metrics**: queue wait by PCP, deadline promotions and
   expiries, queue rejection and DEI eviction counts, reserved-slot dispatches,
   user-command submission-to-completion latency, and reactive receive-to-dispatch latency.

@@ -580,6 +580,8 @@ protected:
             restart();
     }
 
+    enum active_ep_capacity = 76;
+
     struct Endpoint
     {
         ubyte id;
@@ -850,10 +852,89 @@ protected:
                 buffer[10..12] = _node_id.nativeToLittleEndian!ushort;
                 return send_zdo_payload(aps, buffer[0..12]);
 
-            case node_desc_req:
-            case power_desc_req:
-            case simple_desc_req:
-            case active_ep_req:
+            case node_desc_req,
+                 power_desc_req,
+                 active_ep_req,
+                 simple_desc_req:
+                bool simple = aps.cluster_id == simple_desc_req;
+                if (req_data.length < (simple ? 4 : 3))
+                    return send_zdo_status(aps, req_data[0], ZDOStatus.inv_requesttype);
+
+                ushort addr = req_data[1..3].littleEndianToNative!ushort;
+                buffer[0] = req_data[0];
+                buffer[2..4] = addr.nativeToLittleEndian;
+                size_t len = 4;
+                ZDOStatus status = ZDOStatus.success;
+                if (addr != _node_id)
+                    status = is_router ? ZDOStatus.device_not_found : ZDOStatus.inv_requesttype;
+                else if (aps.cluster_id == node_desc_req)
+                {
+                    buffer[4] = is_coordinator ? 0 : is_router ? 1 : 2;
+                    buffer[5] = 0x40; // 2.4GHz
+                    buffer[6] = zigbee_iface().mac_capabilities;
+                    buffer[7..9] = ushort(0xFFFF).nativeToLittleEndian; // manufacturer code: not specified
+                    buffer[9] = 82; // maximum buffer size
+                    buffer[10..12] = ushort(82).nativeToLittleEndian; // maximum incoming transfer
+                    buffer[12..14] = ushort(22 << 9).nativeToLittleEndian; // server mask: stack compliance revision only
+                    buffer[14..16] = ushort(82).nativeToLittleEndian; // maximum outgoing transfer
+                    buffer[16] = 0;
+                    len = 17;
+                }
+                else if (aps.cluster_id == power_desc_req)
+                {
+                    buffer[4] = 0x10; // receiver on when idle, mains available
+                    buffer[5] = 0xC1; // running from mains, level full
+                    len = 6;
+                }
+                else if (aps.cluster_id == active_ep_req)
+                {
+                    buffer[len++] = cast(ubyte)_endpoints.length;
+                    foreach (ref e; _endpoints[])
+                        buffer[len++] = e.id;
+                }
+                else
+                {
+                    ZigbeeEndpoint ep;
+                    foreach (ref e; _endpoints[])
+                    {
+                        if (e.id == req_data[3])
+                            ep = e.endpoint;
+                    }
+                    if (!ep)
+                        status = req_data[3] == 0 || req_data[3] > 0xF0 ? ZDOStatus.invalid_ep : ZDOStatus.not_active;
+                    else if (8 + (ep.in_clusters.length + ep.out_clusters.length) * 2 > 76)
+                        status = ZDOStatus.insufficient_space;
+                    else
+                    {
+                        buffer[5] = req_data[3];
+                        buffer[6..8] = ep.profile_id.nativeToLittleEndian;
+                        buffer[8..10] = ep.device.nativeToLittleEndian;
+                        buffer[10] = 0; // device version
+                        len = 11;
+                        const(ushort)[][2] lists = [ ep.in_clusters, ep.out_clusters ];
+                        foreach (clusters; lists)
+                        {
+                            buffer[len++] = cast(ubyte)clusters.length;
+                            foreach (c; clusters)
+                            {
+                                buffer[len .. len + 2] = c.nativeToLittleEndian;
+                                len += 2;
+                            }
+                        }
+                        buffer[4] = cast(ubyte)(len - 5);
+                    }
+                }
+
+                if (status != ZDOStatus.success)
+                {
+                    if (aps.delivery_mode != APSDeliveryMode.unicast)
+                        return ZDOReply.intentionally_none;
+                    if (aps.cluster_id == active_ep_req || simple)
+                        buffer[len++] = 0;
+                }
+                buffer[1] = status;
+                return send_zdo_payload(aps, buffer[0 .. len]);
+
             case match_desc_req,
                  parent_annce,
                  system_server_discovery_req,
@@ -881,6 +962,9 @@ protected:
 
     final ZDOReply send_zdo_status(ref const APSFrame aps, ubyte seq, ZDOStatus status)
     {
+        // a broadcast request is answered only by a node that can satisfy it
+        if (aps.delivery_mode != APSDeliveryMode.unicast)
+            return ZDOReply.intentionally_none;
         int tag = send_zdo_response(aps.src, aps.cluster_id | 0x8000, seq, status, null);
         return tag > 0 ? ZDOReply.sent : ZDOReply.impossible;
     }
@@ -1111,13 +1195,19 @@ private:
         return _endpoints.length;
     }
 
-    void add_endpoint(ZigbeeEndpoint endpoint)
+    const(char)[] add_endpoint(ZigbeeEndpoint endpoint)
     {
         if (find_endpoint(endpoint) < _endpoints.length)
-            return; // TODO: error or assert or something?!
-        ref Endpoint ep = _endpoints.pushBack();
+            return null;
+        if (_endpoints.length == active_ep_capacity)
+            return "node has no room for another endpoint";
+        size_t i = 0;
+        while (i < _endpoints.length && _endpoints[i].id <= endpoint.endpoint)
+            ++i;
+        ref Endpoint ep = _endpoints.insert_emplace(i);
         ep.id = endpoint.endpoint;
         ep.endpoint = endpoint;
+        return null;
     }
 
     void remove_endpoint(ZigbeeEndpoint endpoint)
@@ -1163,15 +1253,16 @@ nothrow @nogc:
     {
         if (!value)
             return "node cannot be null";
-        if (_node)
-        {
-            if (_node is value)
-                return null;
-            _node.remove_endpoint(this);
-        }
-        _node = value;
+        if (_node is value)
+            return null;
         if (_endpoint != 0)
-            _node.add_endpoint(this);
+        {
+            if (const(char)[] error = value.add_endpoint(this))
+                return error;
+        }
+        if (_node)
+            _node.remove_endpoint(this);
+        _node = value;
         mark_set!(typeof(this), "node")();
         return null;
     }
@@ -1186,7 +1277,13 @@ nothrow @nogc:
             _node.remove_endpoint(this);
         _endpoint = value;
         if (_node)
-            _node.add_endpoint(this);
+        {
+            if (const(char)[] error = _node.add_endpoint(this))
+            {
+                _endpoint = 0;
+                return error;
+            }
+        }
         mark_set!(typeof(this), "endpoint-id")();
         return null;
     }
