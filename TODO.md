@@ -2630,8 +2630,6 @@ Hanging improvements to the three RouterBOOT boards: the hEX S (RB760iGS, MT7621
   was 224 KB smaller linked by LDC's lld with `--icf=all`.
 - **The hEX S switch is five interfaces.** `ether1-5` each own an MT7530 port, where the hAP boards
   run one conduit plus a `driver.switches` driver; converge the hEX S on that model.
-- **The RouterBOOT ELF check does not verify `e_flags`.** ARM ELF records its EABI version and
-  float ABI there; check them against the build.
 - **The hAP switches never learn addresses.** The ac2 and ax2 run one domain with learning off, so
   every jack-to-jack frame floods to all jacks and to the CPU's EDMA ring. Program the CPU port and
   enable learning.
@@ -2639,8 +2637,8 @@ Hanging improvements to the three RouterBOOT boards: the hEX S (RB760iGS, MT7621
   ac2's QCA8K or the ax2's PHYs; find one and drop the timer.
 - **The hAP boards duplicate their switch service.** `SwitchService` in `hap_ac2.d` and
   `hap_ax2.d` differ only in how the switch is brought up; share it in `driver.switches`.
-- **`driver.routerboot` has no tests.** `find_tag` and `board_unique_id` are
-  pure; uRT's former on-target test of the NOR read and the soft_config CRC was not carried over.
+- **The NOR read and the soft_config CRC have no test.** uRT's former on-target test of them was not
+  carried over to `driver.routerboot`.
 - **The QGIC2 never programs a line's trigger type.** EDMA RX works on both SoCs with the reset
   configuration, but the IPQ4019 device tree declares those lines edge-triggered.
 
