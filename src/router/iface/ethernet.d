@@ -132,6 +132,17 @@ protected:
             mark_assigned!(EthernetStation, "mac")();
     }
 
+    // The port has already accepted this address. Publish it without invoking
+    // the operator setter, which would retain a factory default as an override.
+    final void report_port_mac(ref MACAddress value)
+    {
+        if (mac != value)
+        {
+            prop_element(prop_index!(EthernetStation, "mac")).store_record((&value)[0 .. 1]);
+            mark_assigned!(EthernetStation, "mac")();
+        }
+    }
+
     final void adopt_generated_mac()
     {
         adopt_mac(generate_mac_address(name[]));

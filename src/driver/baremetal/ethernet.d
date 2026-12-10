@@ -212,9 +212,10 @@ protected:
                 _caps |= InterfaceCaps.tx_checksum;
             mark_set!(typeof(this), "caps")();
 
-            MACAddress hardware;
-            if (port_address(_port, hardware))
-                adopt_mac(hardware);
+            MACAddress address;
+            if (!port_address(_port, address))
+                return CompletionStatus.error;
+            report_port_mac(address);
 
             if (!_port.auto_negotiate)
                 apply_link_mode();
@@ -395,16 +396,29 @@ bool port_detach(ref MacPort p, out bool first_attempt)
     return true;
 }
 
-// An operator-assigned address overrides the hardware's; otherwise the owner adopts `hardware`.
-bool port_address(ref MacPort p, out MACAddress hardware)
+// Apply the effective address on every open, including after a port or device change.
+bool port_address(ref MacPort p, out MACAddress address)
 {
-    if (p.assigned_mac != MACAddress.init)
+    address = p.assigned_mac;
+    if (address == MACAddress.init)
     {
-        if (eth_set_address(p.eth, p.assigned_mac.b).failed)
-            p.owner.log.warning("driver rejected hardware address");
-        return false;
+        version (routerboot)
+        {
+            import driver.boards.routerboot : board_port_mac;
+            if (!board_port_mac(p.eth.mac, p.eth.port, address.b))
+                address = MACAddress.init;
+        }
+        if (address == MACAddress.init &&
+            eth_get_hardware_address(p.eth.mac, p.eth.port, address.b).failed)
+        {
+            address = MACAddress.init;
+            return true;
+        }
     }
-    return eth_get_hardware_address(p.eth.mac, p.eth.port, hardware.b).succeeded;
+    if (eth_set_address(p.eth, address.b).succeeded)
+        return true;
+    p.owner.log.warning("driver rejected Ethernet address");
+    return false;
 }
 
 const(char)[] port_apply_mac(ref MacPort p, ref MACAddress value)
