@@ -30,12 +30,10 @@
 # -- Per-platform defaults -----------------------------------------------
 # Set BEFORE the ?= fallbacks below.
 
-# What a platform's default set adds beyond its tier; BK7231N's provisioning AP serves DHCP.
-PLATFORM_WITH :=
+# BK7231N's default set adds DHCP beyond its tier: its provisioning AP serves it and its station takes a lease.
+PLATFORM_DHCP :=
 ifeq ($(PLATFORM):$(origin FEATURES),bk7231n:undefined)
-    ifeq ($(filter wifi wifi_radio wifi_ap ip_stack inet udp dhcp_server,$(WITHOUT) $(BOARD_WITHOUT))$(filter 0,$(GATEWAY)),)
-        PLATFORM_WITH := ip_stack inet dhcp_server
-    endif
+    PLATFORM_DHCP := $(if $(filter 0,$(GATEWAY)),,dhcp_server) dhcp_client
 endif
 
 PLATFORM_DEFAULT_WITHOUT :=
@@ -81,6 +79,19 @@ override PLATFORM_WITHOUT += $(if $(filter 1,$(USE_MBEDTLS))$(filter windows,$(O
     $(if $(filter windows,$(OS))$(filter bk7231t,$(PLATFORM)),wifi_ap)
 
 include modules.mk
+
+PLATFORM_WITH :=
+ifneq ($(PLATFORM_DHCP),)
+    PLATFORM_EXCLUDED := $(call mod_members,$(WITHOUT)) $(filter-out $(WITH),$(call mod_members,$(BOARD_WITHOUT)))
+    ifneq ($(filter dhcp_server,$(PLATFORM_DHCP)),)
+        ifeq ($(filter wifi_radio wifi_ap ip_stack inet udp dhcp_server,$(PLATFORM_EXCLUDED)),)
+            PLATFORM_WITH += ip_stack inet dhcp_server
+        endif
+    endif
+    ifeq ($(filter wifi_radio wifi_sta ip_stack inet udp dhcp_client,$(PLATFORM_EXCLUDED)),)
+        PLATFORM_WITH += ip_stack inet dhcp_client
+    endif
+endif
 
 LEGACY_MODS_switch := aes_gcm ecdsa fs i2c wifi_radio wifi_sta wifi_ap shell sync profile bridge vlan udp rdp pcap serial wpan ethernet spi sfp
 LEGACY_MODS_switch-ip := $(LEGACY_MODS_switch) ip_stack inet inet6 tcp ip_forward ipv6_ra dhcp_client dhcp_server
