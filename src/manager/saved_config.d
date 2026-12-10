@@ -17,7 +17,7 @@ static if (has!"fs")
 {
     import urt.mem : alloc, free;
 
-    import manager.config_revision : ConfigRevisions, save_config_revision;
+    import manager.config_revision : ConfigRevisions, max_revision_base, save_config_revision;
 }
 
 nothrow @nogc:
@@ -78,6 +78,12 @@ CommandState config_save(Session session, Nullable!(const(char)[]) file)
 {
     static if (has!"fs")
     {
+        const(char)[] path = file ? file.value : saved_config_file;
+        if (path.length > max_revision_base)
+        {
+            session.write_line("path too long; previous configuration revision retained");
+            return null;
+        }
         ConfigSave* job = alloc!ConfigSave();
         if (!job)
         {
@@ -91,7 +97,6 @@ CommandState config_save(Session session, Nullable!(const(char)[]) file)
             session.write_line("configuration export is invalid; previous revision retained");
             return null;
         }
-        const(char)[] path = file ? file.value : saved_config_file;
         job.path = path.make_string();
         job.primary = path == saved_config_file;
         ConfigSaveCommand command = alloc!ConfigSaveCommand(session, job);
@@ -176,56 +181,53 @@ static if (has!"fs")
             while (g_config_saves)
             {
                 Result flushed;
-                if (flush_secret_store(&secrets_flushed, g_config_saves, flushed) || save(g_config_saves, flushed))
+                if (flush_secret_store(&g_config_saves.secrets_flushed, flushed) || g_config_saves.save(flushed))
                     return;
             }
         }
 
-        static void secrets_flushed(void* context, Result result)
+        void secrets_flushed(Result flushed)
         {
-            if (!save(cast(ConfigSave*)context, result))
+            if (!save(flushed))
                 advance();
         }
 
-        static bool save(ConfigSave* job, Result flushed)
+        bool save(Result flushed)
         {
-            job.secrets_failed = !flushed;
-            job.result = flushed;
-            if (flushed)
+            secrets_failed = !flushed;
+            result = flushed;
+            if (!flushed)
             {
-                job.io.callback = &saved;
-                job.io.user_data = job;
-                job.result = save_config_revision(job.io, job.path[], job.text[]);
-                if (job.result == Result.success)
-                    return true;
+                finish();
+                return false;
             }
-            finish(job);
-            return false;
+            io.callback = &saved;
+            save_config_revision(io, path[], text[]);
+            return true;
         }
 
-        static void saved(ref ConfigRevisions io)
+        void saved(ref ConfigRevisions io)
         {
-            auto job = cast(ConfigSave*)io.user_data;
-            job.result = io.result;
-            finish(job);
+            result = io.result;
+            finish();
             advance();
         }
 
-        static void finish(ConfigSave* job)
+        void finish()
         {
             import manager.bootguard : boot_guard_config_saved;
 
-            g_config_saves = job.next;
-            if (job.primary)
+            g_config_saves = next;
+            if (primary)
             {
-                if (job.result)
+                if (result)
                     boot_guard_config_saved();
                 else if (!config_unsaved())
                     g_app.config_dirty = true;
             }
-            job.done = true;
-            if (!job.command)
-                free(job);
+            done = true;
+            if (!command)
+                free(&this);
         }
     }
 

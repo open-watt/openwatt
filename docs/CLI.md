@@ -625,7 +625,7 @@ managed-item properties above:
 | `mtu` | read/write | The packet size requested from and accepted by producers. It may exceed `l2mtu`, which then bounds `actual-mtu`, so a configured value survives a link whose capacity changes. Until set it follows the link: `l2mtu` less the frame header, or 1500 where nothing limits the link. |
 | `l2mtu` | read-only | What the link carries, set by the driver: the 1514-byte frame on Ethernet and WiFi (header included, FCS excluded), the link's own limit elsewhere (CAN 8, BLE 251 for the largest LL data payload, CPC 256 or less after its handshake), and 65535 where the interface imposes none (bridge, WebSocket). A VLAN reports its parent's, less 4 on an Ethernet port or bridge with a finite size. |
 | `max-l2mtu` | read-only | Set by the driver beside `l2mtu` and equal to it for now; a VLAN derives it from its parent's as it does `l2mtu`. It will carry the hardware's largest jumbo once `l2mtu` is writable on Ethernet. |
-| `pcap` | write-only | Attaches the interface to a named packet capture. |
+| `pcap` | write-only | Attaches the interface to a named packet capture, made with `/tools/pcap/add name=<name> file=<path>`. A capture whose file failed to open or write takes a new `file=` from another `add` of the same name. |
 | `led` | read/write | A [`Light`](COMPONENT_TEMPLATES.md#light) that shows the link, such as `system.panel.sfp`: its `switch` follows `link-status`, and traffic sends it a `pulse` at most every 100ms. The light may appear after the interface. |
 | `last-status-change-time` | read-only | Time of the most recent link-status change. |
 | `connected` | read-only | Connection state: `unknown`, `disconnected`, or `connected`. |
@@ -1647,7 +1647,9 @@ The `access` property sets how far the mount goes beyond reading:
   stream to a temporary as the body arrives, so they are not limited by the
   server's `max-request-body`, and the target is only replaced once the
   upload completes: an interrupted transfer leaves the previous file
-  untouched.
+  untouched. A filesystem that cannot replace a file atomically (SPIFFS)
+  refuses a `PUT` over an existing file with `409`, so delete it first; one
+  without rename (UF) answers every `PUT` with `501`.
 - `webdav`: upgrades the mount to a WebDAV server, so filesystem clients
   (davfs2, rclone, Windows Explorer, macOS Finder) can mount it. Adds
   `PROPFIND` (Depth 0 and 1; infinity is refused, clients walk), `MKCOL`,

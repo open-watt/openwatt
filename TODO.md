@@ -516,10 +516,6 @@ from the build's backend in `FileSystemModule.init`.
   fibre, timer) is another 3.3 KB on BK7231N; consider a smaller Tiny implementation.
 - **Peak heap at boot is unmeasured**: the boot guard and secret store each allocate an 872 B
   revision job per operation, and both can be live at boot. Take a heap watermark on BK7231N.
-- **A failed SPIFFS replacement loses the destination**: SPIFFS cannot rename over an existing
-  file, so `driver.fs` removes the destination first, and a rename that then fails leaves neither
-  file; an upload then also deletes its temporary. Rename the destination aside and restore it on
-  failure, or refuse to replace and let the caller decide.
 
 - **Shutdown drops work still in flight after five seconds**: `shutdown_application` runs the loop
   while fs is busy, then the deinit phase stops the mounts, leaking a transfer or log writer that
@@ -531,8 +527,7 @@ from the build's backend in `FileSystemModule.init`.
   Linux survives it. Unittests therefore pump `process_file_completions()` instead of creating an
   Application. Find which Windows module init or deinit cannot run twice.
 - **HTTP upload has no backpressure**: PUT bodies queue in pool pages until written; a slow
-  executor can exhaust the pool. Needs a parser/server pause and resume hook. Uploads also need
-  rename, so a backend without it (UF) answers 500.
+  executor can exhaust the pool. Needs a parser/server pause and resume hook.
 - **Stream traffic log removed**: `Stream.set_log_file` had no caller, so the per-stream .tx/.rx
   log is gone. pcap keeps its own bounded append writer (`LogFile` in `router/pcap.d`); it belongs
   beside `FileTransfer` in `manager.fs`, and pcap's time-based flush still polls in `post_update`.
@@ -541,6 +536,13 @@ from the build's backend in `FileSystemModule.init`.
 - **pcap writer**: the Section Header Block's section length counts the SHB itself, and `LogFile`
   finds its origin with `get_size` then writes with `write_at` (three seeks a record on a descriptor
   backend) where `WriteAppend` plus one `get_pos` would do.
+- **Completions still inside the call**: `boot_guard_read` calls `ready` at once when there is no
+  file to read (NVS, unmounted) or its `ConfigRevisions` cannot be allocated, and
+  `load_secret_store` calls `done` at once when out of memory. Boot tolerates it; nothing else
+  in the async contract does.
+- **Console history on an unusable path**: a refused load used to drop the `HistoryLog`; it now
+  stays and every append submits a save that fails. Stop appending after a load that fails other
+  than not-found.
 - **The BK7231N fs worker stack**: 2.5 KiB with no guard, sized from static prologue analysis of
   the CI ELF and the host paint test (`stack_workload`); confirm the high-water on the bench by
   painting the stack at creation and scanning it at retire.

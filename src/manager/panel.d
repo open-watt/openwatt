@@ -15,8 +15,6 @@ import manager.plugin;
 
 static if (has!"fs")
 {
-    import urt.result : Result;
-
     import urt.mem : alloc, free;
 
     import manager.config_revision : ConfigRevisions, erase_config_revisions;
@@ -367,30 +365,24 @@ static if (has!"fs")
 
         void next()
         {
-            revisions.callback = &revisions_erased;
-            revisions.user_data = &this;
-            while (erased < bases.length)
+            if (erased < bases.length)
             {
-                if (erase_config_revisions(revisions, bases[erased++]) == Result.success)
-                    return;
-                failed = true;
+                revisions.callback = &revisions_erased;
+                return erase_config_revisions(revisions, bases[erased++]);
             }
             request.callback = &fleet_id_removed;
-            request.user_data = &this;
-            if (delete_file(request, fleet_id_file) != Result.success)
-                finish(false);
+            delete_file(request, fleet_id_file);
         }
 
-        static void revisions_erased(ref ConfigRevisions io)
+        void revisions_erased(ref ConfigRevisions io)
         {
-            auto erase = cast(FactoryErase*)io.user_data;
-            erase.failed |= !io.result;
-            erase.next();
+            failed |= !io.result;
+            next();
         }
 
-        static void fleet_id_removed(ref FileRequest request)
+        void fleet_id_removed(ref FileRequest request)
         {
-            (cast(FactoryErase*)request.user_data).finish(request.result || missing(request.result));
+            finish(request.result || missing(request.result));
         }
 
         void finish(bool removed)

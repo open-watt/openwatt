@@ -105,7 +105,6 @@ FileBackend root_file_backend()
         return FileBackend();
 }
 
-// A backend over integer descriptors: open/read/write/seek/close plus either dir_* (hierarchical) or scan_* (flat names).
 template StorageBackend(Backend)
 {
     enum has_rename = __traits(hasMember, Backend, "rename");
@@ -269,9 +268,8 @@ private:
             ulong size;
             if (!Backend.stat(source, size))
                 return failure(source);
-            if (source == destination)
-                return Result.success;
-            Backend.remove(destination);
+            if (Backend.stat(destination, size))
+                return InternalResult.already_exists;
         }
         return check(Backend.rename(source, destination));
     }
@@ -385,7 +383,6 @@ private:
 
 version (unittest)
 {
-    // Every request kind, the whole-file transfers and the config users, against a backend mounted at "conf".
     void stack_workload(const(char)[] backend)
     {
         import urt.io : writeln;
@@ -395,7 +392,7 @@ version (unittest)
         import manager.secret : flush_secret_store, load_secret_store, secret_store_file, store_secret_material;
 
         FileRequest request;
-        bool run(scope Result delegate(ref FileRequest) nothrow @nogc submit)
+        bool run(scope void delegate(ref FileRequest) nothrow @nogc submit)
             => !!run_file_request(request, submit);
 
         FileTransfer transfer;
@@ -450,21 +447,21 @@ version (unittest)
             report_backend_stack("whole files");
         }
         {
-            assert(save_config_revision(revisions, "conf/rev", "first") == Result.success);
+            save_config_revision(revisions, "conf/rev", "first");
             settle();
             assert(revisions.result && revisions.revision == 1);
-            assert(save_config_revision(revisions, "conf/rev", "second") == Result.success);
+            save_config_revision(revisions, "conf/rev", "second");
             settle();
             assert(revisions.result && revisions.revision == 2);
-            assert(newest_config_revision(revisions, "conf/rev") == Result.success);
+            newest_config_revision(revisions, "conf/rev");
             settle();
             assert(revisions.result && revisions.revision == 2);
-            assert(load_config_revision(revisions, "conf/rev") == Result.success);
+            load_config_revision(revisions, "conf/rev");
             settle();
             assert(revisions.result && revisions.data.startsWith("second\n"));
             free(revisions.data);
             revisions.data = null;
-            assert(erase_config_revisions(revisions, "conf/rev") == Result.success);
+            erase_config_revisions(revisions, "conf/rev");
             settle();
             assert(revisions.result);
             report_backend_stack("config revisions");
@@ -472,19 +469,24 @@ version (unittest)
         {
             static immutable ubyte[4] hash = [1, 2, 3, 4];
             ubyte[8] plain = [9, 8, 7, 6, 5, 4, 3, cast(ubyte)backend.length];
-            static void settled(void* done, Result) nothrow @nogc
+            static struct Done
             {
-                *cast(bool*)done = true;
+                bool set;
+            nothrow @nogc:
+                void settled(Result)
+                {
+                    set = true;
+                }
             }
-            bool done;
-            assert(load_secret_store(&settled, &done) == Result.success);
-            process_file_completions(() => done);
+            Done done;
+            load_secret_store(&done.settled);
+            process_file_completions(() => done.set);
             store_secret_material(hash[], plain[]);
-            done = false;
+            done.set = false;
             Result flushed;
-            assert(flush_secret_store(&settled, &done, flushed));
-            process_file_completions(() => done);
-            assert(erase_config_revisions(revisions, secret_store_file) == Result.success);
+            assert(flush_secret_store(&done.settled, flushed));
+            process_file_completions(() => done.set);
+            erase_config_revisions(revisions, secret_store_file);
             settle();
             assert(revisions.result);
             report_backend_stack("secrets");
@@ -497,8 +499,8 @@ version (unittest)
             assert(!run((ref r) => open(r, file, "conf/missing", FileOpenMode.ReadExisting)) && !file.is_open());
             assert(run_file_request(request, (ref r) => get_file_attributes(r, "conf/a//b", attributes)) == InternalResult.invalid_parameter);
             assert(run((ref r) => open(r, file, "conf/busy", FileOpenMode.WriteTruncate)));
-            assert(read(request, file, buffer[]) == Result.success);
-            assert(read(second, file, buffer[]) == file_busy);
+            read(request, file, buffer[]);
+            assert(run_file_request(second, (ref r) => read(r, file, buffer[])) == file_busy);
             process_file_completions(() => !request.pending);
             assert(run_file_request(second, (ref r) => close(r, file)));
             assert(run((ref r) => delete_file(r, "conf/busy")));
@@ -528,7 +530,6 @@ version (PreemptibleFileWorker)
     __gshared PreemptibleWorker _worker;
 }
 
-// Synchronous backends run one request at a time: on a preemptible worker where the platform has one, else inline.
 void run_serially(Runner run, void* context, ref FileRequest request)
 {
     if (_doorbell == ubyte.max)
@@ -541,7 +542,6 @@ void run_serially(Runner run, void* context, ref FileRequest request)
     ring(_doorbell);
 }
 
-// One request, or one timeslice of it, per ring, so the main loop runs between them.
 void step(MonoTime)
 {
     version (PreemptibleFileWorker)

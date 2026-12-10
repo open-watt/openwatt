@@ -110,7 +110,6 @@ int ow_spiffs_last_error(void)
     return ow_spiffs_last_errno;
 }
 
-// SPIFFS is flat: the VFS lists every object name at the mount root.
 #define OW_SPIFFS_MAX_SCANS 2
 
 static DIR *ow_spiffs_scans[OW_SPIFFS_MAX_SCANS];

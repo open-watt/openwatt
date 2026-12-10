@@ -653,11 +653,7 @@ unittest
 
         enum filename = "command_run_file.tmp";
         fs.FileTransfer save;
-        save.callback = (ref fs.FileTransfer) {};
-        assert(fs.save_file(save, filename, ":put from-file") == fs.Result.success);
-        while (save.pending())
-            fs.process_file_completions();
-        assert(save.result);
+        assert(fs.run_file_transfer(save, (ref t) => fs.save_file(t, filename, ":put from-file")));
 
         run_script(*console, ":run file=" ~ filename, out_, r);
         assert(out_[] == "from-file\n");
@@ -665,11 +661,7 @@ unittest
         assert(out_[].contains("cannot read"));
 
         fs.FileRequest remove;
-        remove.callback = (ref fs.FileRequest) {};
-        assert(fs.delete_file(remove, filename) == fs.Result.success);
-        while (remove.pending())
-            fs.process_file_completions();
-        assert(remove.result);
+        assert(fs.run_file_request(remove, (ref r) => fs.delete_file(r, filename)));
     }
 
     // :help <name> prints meaningful text for known commands; unknown names produce an error.

@@ -43,7 +43,7 @@ else
 bool missing(Result result)
     => result.system_code == not_found.system_code || file_result(result) == FileResult.NotFound;
 
-alias FileCompletion = void function(ref FileRequest request) nothrow @nogc;
+alias FileCompletion = void delegate(ref FileRequest request) nothrow @nogc;
 
 struct FileVolumeInfo
 {
@@ -78,164 +78,150 @@ private:
     FileHandle _handle;
 }
 
-// Paths, buffers, outputs and the handle are borrowed until the callback; one request per handle at a time.
-Result open(ref FileRequest request, ref File file, const(char)[] path, FileOpenMode mode, FileOpenFlags flags = FileOpenFlags.None)
+// Paths, buffers, outputs and the handle are borrowed until the callback, which every submission gets.
+void open(ref FileRequest request, ref File file, const(char)[] path, FileOpenMode mode, FileOpenFlags flags = FileOpenFlags.None)
 {
     Command* c = stage(request, CommandKind.open, &file._handle, path);
-    if (!c)
-        return InternalResult.invalid_parameter;
     c.mode = mode;
     c.flags = flags;
-    return submit(request);
+    submit(request);
 }
 
-Result close(ref FileRequest request, ref File file)
-    => stage(request, CommandKind.close, &file._handle) ? submit(request) : InternalResult.invalid_parameter;
-
-Result read(ref FileRequest request, ref File file, void[] buffer)
+void close(ref FileRequest request, ref File file)
 {
-    Command* c = stage(request, CommandKind.read, &file._handle);
-    if (!c)
-        return InternalResult.invalid_parameter;
-    c.buffer = buffer;
-    return submit(request);
+    stage(request, CommandKind.close, &file._handle);
+    submit(request);
 }
 
-Result read_at(ref FileRequest request, ref File file, void[] buffer, ulong offset)
+void read(ref FileRequest request, ref File file, void[] buffer)
+{
+    stage(request, CommandKind.read, &file._handle).buffer = buffer;
+    submit(request);
+}
+
+void read_at(ref FileRequest request, ref File file, void[] buffer, ulong offset)
 {
     Command* c = stage(request, CommandKind.read_at, &file._handle);
-    if (!c)
-        return InternalResult.invalid_parameter;
     c.buffer = buffer;
     c.offset = offset;
-    return submit(request);
+    submit(request);
 }
 
-Result write(ref FileRequest request, ref File file, const(void)[] data)
+void write(ref FileRequest request, ref File file, const(void)[] data)
 {
-    Command* c = stage(request, CommandKind.write, &file._handle);
-    if (!c)
-        return InternalResult.invalid_parameter;
-    c.data = data;
-    return submit(request);
+    stage(request, CommandKind.write, &file._handle).data = data;
+    submit(request);
 }
 
-Result write_at(ref FileRequest request, ref File file, const(void)[] data, ulong offset)
+void write_at(ref FileRequest request, ref File file, const(void)[] data, ulong offset)
 {
     Command* c = stage(request, CommandKind.write_at, &file._handle);
-    if (!c)
-        return InternalResult.invalid_parameter;
     c.data = data;
     c.offset = offset;
-    return submit(request);
+    submit(request);
 }
 
-Result get_size(ref FileRequest request, ref File file, ref ulong size)
+void get_size(ref FileRequest request, ref File file, ref ulong size)
 {
-    Command* c = stage(request, CommandKind.get_size, &file._handle);
-    if (!c)
-        return InternalResult.invalid_parameter;
-    c.value = &size;
-    return submit(request);
+    stage(request, CommandKind.get_size, &file._handle).value = &size;
+    submit(request);
 }
 
-Result set_size(ref FileRequest request, ref File file, ulong size)
+void set_size(ref FileRequest request, ref File file, ulong size)
 {
-    Command* c = stage(request, CommandKind.set_size, &file._handle);
-    if (!c)
-        return InternalResult.invalid_parameter;
-    c.offset = size;
-    return submit(request);
+    stage(request, CommandKind.set_size, &file._handle).offset = size;
+    submit(request);
 }
 
-Result get_pos(ref FileRequest request, ref File file, ref ulong position)
+void get_pos(ref FileRequest request, ref File file, ref ulong position)
 {
-    Command* c = stage(request, CommandKind.get_pos, &file._handle);
-    if (!c)
-        return InternalResult.invalid_parameter;
-    c.value = &position;
-    return submit(request);
+    stage(request, CommandKind.get_pos, &file._handle).value = &position;
+    submit(request);
 }
 
-Result set_pos(ref FileRequest request, ref File file, ulong position)
+void set_pos(ref FileRequest request, ref File file, ulong position)
 {
-    Command* c = stage(request, CommandKind.set_pos, &file._handle);
-    if (!c)
-        return InternalResult.invalid_parameter;
-    c.offset = position;
-    return submit(request);
+    stage(request, CommandKind.set_pos, &file._handle).offset = position;
+    submit(request);
 }
 
-Result flush(ref FileRequest request, ref File file)
-    => stage(request, CommandKind.flush, &file._handle) ? submit(request) : InternalResult.invalid_parameter;
-
-Result get_file_attributes(ref FileRequest request, const(char)[] path, ref FileAttributes attributes)
+void flush(ref FileRequest request, ref File file)
 {
-    Command* c = stage(request, CommandKind.stat, null, path);
-    if (!c)
-        return InternalResult.invalid_parameter;
-    c.attributes = &attributes;
-    return submit(request);
+    stage(request, CommandKind.flush, &file._handle);
+    submit(request);
 }
 
-// An existing destination is replaced, atomically where the mount has FileCaps.atomic_replace.
-Result rename_file(ref FileRequest request, const(char)[] source, const(char)[] destination)
+void get_file_attributes(ref FileRequest request, const(char)[] path, ref FileAttributes attributes)
 {
-    Command* c = stage(request, CommandKind.rename, null, source);
-    if (!c)
-        return InternalResult.invalid_parameter;
-    c.destination = destination;
-    return submit(request);
+    stage(request, CommandKind.stat, null, path).attributes = &attributes;
+    submit(request);
 }
 
-Result delete_file(ref FileRequest request, const(char)[] path)
-    => stage(request, CommandKind.remove, null, path) ? submit(request) : InternalResult.invalid_parameter;
+// An existing destination is replaced where the mount has FileCaps.atomic_replace, and refused elsewhere.
+void rename_file(ref FileRequest request, const(char)[] source, const(char)[] destination)
+{
+    stage(request, CommandKind.rename, null, source).destination = destination;
+    submit(request);
+}
 
-Result create_directory(ref FileRequest request, const(char)[] path)
-    => stage(request, CommandKind.create_directory, null, path) ? submit(request) : InternalResult.invalid_parameter;
+void delete_file(ref FileRequest request, const(char)[] path)
+{
+    stage(request, CommandKind.remove, null, path);
+    submit(request);
+}
 
-Result remove_directory(ref FileRequest request, const(char)[] path)
-    => stage(request, CommandKind.remove_directory, null, path) ? submit(request) : InternalResult.invalid_parameter;
+void create_directory(ref FileRequest request, const(char)[] path)
+{
+    stage(request, CommandKind.create_directory, null, path);
+    submit(request);
+}
+
+void remove_directory(ref FileRequest request, const(char)[] path)
+{
+    stage(request, CommandKind.remove_directory, null, path);
+    submit(request);
+}
 
 // for_create lets a flat mount list a prefix before its first file exists.
-Result open(ref FileRequest request, ref Directory directory, const(char)[] path, bool for_create = false)
-    => stage(request, for_create ? CommandKind.open_directory_for_create : CommandKind.open_directory, &directory._handle, path) ? submit(request) : InternalResult.invalid_parameter;
+void open(ref FileRequest request, ref Directory directory, const(char)[] path, bool for_create = false)
+{
+    stage(request, for_create ? CommandKind.open_directory_for_create : CommandKind.open_directory, &directory._handle, path);
+    submit(request);
+}
 
 // The entry's name lives until the next read or the close.
-Result read(ref FileRequest request, ref Directory directory, ref DirEntry entry)
+void read(ref FileRequest request, ref Directory directory, ref DirEntry entry)
 {
-    Command* c = stage(request, CommandKind.read_directory, &directory._handle);
-    if (!c)
-        return InternalResult.invalid_parameter;
-    c.entry = &entry;
-    return submit(request);
+    stage(request, CommandKind.read_directory, &directory._handle).entry = &entry;
+    submit(request);
 }
 
-Result close(ref FileRequest request, ref Directory directory)
-    => stage(request, CommandKind.close_directory, &directory._handle) ? submit(request) : InternalResult.invalid_parameter;
-
-Result format_filesystem(ref FileRequest request, const(char)[] mount_point)
-    => stage(request, CommandKind.format, null, mount_point) ? submit(request) : InternalResult.invalid_parameter;
-
-Result get_volume_info(ref FileRequest request, const(char)[] path, ref FileVolumeInfo info)
+void close(ref FileRequest request, ref Directory directory)
 {
-    Command* c = stage(request, CommandKind.volume_info, null, path);
-    if (!c)
-        return InternalResult.invalid_parameter;
-    c.volume = &info;
-    return submit(request);
+    stage(request, CommandKind.close_directory, &directory._handle);
+    submit(request);
 }
 
-alias FileTransferCompletion = void function(ref FileTransfer transfer) nothrow @nogc;
+void format_filesystem(ref FileRequest request, const(char)[] mount_point)
+{
+    stage(request, CommandKind.format, null, mount_point);
+    submit(request);
+}
 
-// A whole-file load or save over open, read or write, a save's flush, and close.
+void get_volume_info(ref FileRequest request, const(char)[] path, ref FileVolumeInfo info)
+{
+    stage(request, CommandKind.volume_info, null, path).volume = &info;
+    submit(request);
+}
+
+alias FileTransferCompletion = void delegate(ref FileTransfer transfer) nothrow @nogc;
+
 struct FileTransfer
 {
 nothrow @nogc:
     @disable this(this);
 
     FileTransferCompletion callback;
-    void* user_data;
 
     // A load's bytes, the caller's to free once the callback has run.
     void[] data;
@@ -257,26 +243,115 @@ private:
     Result _result;
     Step _step;
     bool _load;
+
+    void begin(const(char)[] path, FileOpenMode mode)
+    {
+        _request.callback = &advance;
+        _result = Result.success;
+        _size = 0;
+        _step = Step.open;
+        open(_request, _file, path, mode);
+    }
+
+    void advance(ref FileRequest request)
+    {
+        Result result = request.result;
+        if (_step == Step.close)
+            return finish(_result ? result : _result);
+        if (!result)
+        {
+            _result = result;
+            if (_step == Step.open)
+                return finish(result);
+            return step(Step.close);
+        }
+        final switch (_step)
+        {
+            case Step.idle:
+            case Step.close:
+                assert(false);
+            case Step.open:
+                return step(_load ? Step.size : _source.length ? Step.write : Step.flush);
+            case Step.size:
+                if (_size > size_t.max || (data = alloc(cast(size_t)_size)).length != _size)
+                {
+                    _result = InternalResult.no_memory;
+                    return step(Step.close);
+                }
+                _size = 0;
+                return step(data.length ? Step.read : Step.close);
+            case Step.read:
+                _size += request.bytes;
+                return step(request.bytes && _size < data.length ? Step.read : Step.close);
+            case Step.write:
+                _size += request.bytes;
+                if (!request.bytes)
+                    _result = InternalResult.failed;
+                else if (_size == _source.length && _tail.length)
+                {
+                    _source = _tail;
+                    _tail = null;
+                    _size = 0;
+                }
+                return step(!_result ? Step.close : _size < _source.length ? Step.write : Step.flush);
+            case Step.flush:
+                return step(Step.close);
+        }
+    }
+
+    void step(Step next)
+    {
+        _step = next;
+        switch (next)
+        {
+            case Step.size:
+                return get_size(_request, _file, _size);
+            case Step.read:
+                return read(_request, _file, data[cast(size_t)_size .. $]);
+            case Step.write:
+                return write(_request, _file, _source[cast(size_t)_size .. $]);
+            case Step.flush:
+                return flush(_request, _file);
+            default:
+                return close(_request, _file);
+        }
+    }
+
+    void finish(Result result)
+    {
+        _step = Step.idle;
+        _result = result;
+        if (_load)
+        {
+            if (result)
+                data = data[0 .. cast(size_t)_size];
+            else
+            {
+                free(data);
+                data = null;
+            }
+        }
+        if (callback)
+            callback(this);
+    }
 }
 
 // The path is borrowed until the open completes, a save's data and tail until the callback.
-Result load_file(ref FileTransfer transfer, const(char)[] path)
+void load_file(ref FileTransfer transfer, const(char)[] path)
 {
-    if (transfer.pending())
-        return InternalResult.invalid_parameter;
+    assert(!transfer.pending());
     transfer.data = null;
     transfer._load = true;
-    return begin(transfer, path, FileOpenMode.ReadExisting);
+    transfer.begin(path, FileOpenMode.ReadExisting);
 }
 
-Result save_file(ref FileTransfer transfer, const(char)[] path, const(void)[] data, const(void)[] tail = null, FileOpenMode mode = FileOpenMode.WriteTruncate)
+void save_file(ref FileTransfer transfer, const(char)[] path, const(void)[] data, const(void)[] tail = null, FileOpenMode mode = FileOpenMode.WriteTruncate)
 {
-    if (transfer.pending())
-        return InternalResult.invalid_parameter;
+    assert(!transfer.pending());
     transfer._source = data.length ? data : tail;
     transfer._tail = data.length ? tail : null;
     transfer._load = false;
-    return begin(transfer, path, mode);
+    transfer.begin(path, mode);
 }
 
 bool mount_filesystem(const(char)[] prefix, FileBackend backend)
@@ -293,8 +368,6 @@ bool mount_filesystem(const(char)[] prefix, FileBackend backend)
     }
     if (!free_slot || (backend.ops.start && !backend.ops.start(backend.context)))
         return false;
-    if (_doorbell == ubyte.max)
-        _doorbell = register_doorbell(&deliver, EventPriority.control);
     free_slot.prefix = prefix.make_string();
     // Field by field: LDC copies a struct through a pointer with byte stores on strict-alignment cores.
     free_slot.backend.context = backend.context;
@@ -340,10 +413,9 @@ nothrow @nogc:
     @disable this(this);
 
     FileCompletion callback;
-    void* user_data;
 
     bool pending() const
-        => _mount !is null;
+        => _queued;
 
     Result result() const
         => _result;
@@ -357,7 +429,7 @@ nothrow @nogc:
     ref Command command() return
         => _command;
 
-    // Exactly once per accepted request, from any context but an ISR.
+    // Exactly once per submission, from any context but an ISR.
     void complete(Result result, size_t bytes = 0, bool at_end = false)
     {
         _result = result;
@@ -375,6 +447,7 @@ private:
     FileRequest* _next;
     shared bool _done;
     bool _end;
+    bool _queued;
 }
 
 enum CommandKind : ubyte
@@ -465,116 +538,11 @@ __gshared FileRequest* _pending_head;
 __gshared FileRequest* _pending_tail;
 __gshared ubyte _doorbell = ubyte.max;
 
-Result begin(ref FileTransfer transfer, const(char)[] path, FileOpenMode mode)
-{
-    transfer._request.callback = &advance;
-    transfer._request.user_data = &transfer;
-    transfer._result = Result.success;
-    transfer._size = 0;
-    Result submitted = open(transfer._request, transfer._file, path, mode);
-    if (submitted == Result.success)
-        transfer._step = FileTransfer.Step.open;
-    return submitted;
-}
-
-void advance(ref FileRequest request)
-{
-    auto t = cast(FileTransfer*)request.user_data;
-    alias Step = FileTransfer.Step;
-    Result result = request.result;
-    if (t._step == Step.close)
-        return finish(*t, t._result ? result : t._result);
-    if (!result)
-    {
-        t._result = result;
-        if (t._step == Step.open)
-            return finish(*t, result);
-        return step(*t, Step.close);
-    }
-    final switch (t._step)
-    {
-        case Step.idle:
-        case Step.close:
-            assert(false);
-        case Step.open:
-            return step(*t, t._load ? Step.size : t._source.length ? Step.write : Step.flush);
-        case Step.size:
-            if (t._size > size_t.max || (t.data = alloc(cast(size_t)t._size)).length != t._size)
-            {
-                t._result = InternalResult.no_memory;
-                return step(*t, Step.close);
-            }
-            t._size = 0;
-            return step(*t, t.data.length ? Step.read : Step.close);
-        case Step.read:
-            t._size += request.bytes;
-            return step(*t, request.bytes && t._size < t.data.length ? Step.read : Step.close);
-        case Step.write:
-            t._size += request.bytes;
-            if (!request.bytes)
-                t._result = InternalResult.failed;
-            else if (t._size == t._source.length && t._tail.length)
-            {
-                t._source = t._tail;
-                t._tail = null;
-                t._size = 0;
-            }
-            return step(*t, !t._result ? Step.close : t._size < t._source.length ? Step.write : Step.flush);
-        case Step.flush:
-            return step(*t, Step.close);
-    }
-}
-
-void step(ref FileTransfer t, FileTransfer.Step next)
-{
-    alias Step = FileTransfer.Step;
-    t._step = next;
-    Result submitted;
-    switch (next)
-    {
-        case Step.size:
-            submitted = get_size(t._request, t._file, t._size);
-            break;
-        case Step.read:
-            submitted = read(t._request, t._file, t.data[cast(size_t)t._size .. $]);
-            break;
-        case Step.write:
-            submitted = write(t._request, t._file, t._source[cast(size_t)t._size .. $]);
-            break;
-        case Step.flush:
-            submitted = flush(t._request, t._file);
-            break;
-        default:
-            submitted = close(t._request, t._file);
-            break;
-    }
-    assert(submitted == Result.success);
-}
-
-void finish(ref FileTransfer t, Result result)
-{
-    t._step = FileTransfer.Step.idle;
-    t._result = result;
-    if (t._load)
-    {
-        if (result)
-            t.data = t.data[0 .. cast(size_t)t._size];
-        else
-        {
-            free(t.data);
-            t.data = null;
-        }
-    }
-    if (t.callback)
-        t.callback(t);
-}
-
-// Null while the request is pending. Fields the kind does not read keep stale values.
+// Fields the kind does not read keep stale values.
 pragma(inline, false)
 Command* stage(ref FileRequest request, CommandKind kind, FileHandle* handle, const(char)[] path = null)
 {
-    if (request.pending())
-        return null;
+    assert(!request.pending());
     Command* c = &request._command;
     c.kind = kind;
     c.handle = handle;
@@ -582,19 +550,23 @@ Command* stage(ref FileRequest request, CommandKind kind, FileHandle* handle, co
     return c;
 }
 
-Result submit(ref FileRequest request)
+void submit(ref FileRequest request)
 {
     Command* command = &request._command;
     Mount* mount;
-    Result submitted = route(*command, mount);
-    if (submitted != Result.success)
-        return submitted;
-    FileCaps needs = required_caps(command.kind);
-    if ((mount.backend.ops.caps & needs) != needs)
-        return InternalResult.unsupported;
-    if (mount.formatting || (command.kind == CommandKind.format && (mount.handles || mount.in_flight)))
-        return file_busy;
-
+    if (_doorbell == ubyte.max)
+        _doorbell = register_doorbell(&deliver, EventPriority.control);
+    request._mount = null;
+    request._next = null;
+    request._queued = true;
+    if (_pending_tail)
+        _pending_tail._next = &request;
+    else
+        _pending_head = &request;
+    _pending_tail = &request;
+    Result refused = admit(*command, mount);
+    if (refused != Result.success)
+        return request.complete(refused);
     if (command.kind == CommandKind.format)
         mount.formatting = true;
     else if (command.kind == CommandKind.volume_info)
@@ -603,14 +575,20 @@ Result submit(ref FileRequest request)
         command.handle._busy = true;
     ++mount.in_flight;
     request._mount = mount;
-    request._next = null;
     atomicStore!(MemoryOrder.relaxed)(request._done, false);
-    if (_pending_tail)
-        _pending_tail._next = &request;
-    else
-        _pending_head = &request;
-    _pending_tail = &request;
     mount.backend.ops.execute(mount.backend.context, request);
+}
+
+Result admit(ref Command command, out Mount* mount)
+{
+    Result refused = route(command, mount);
+    if (refused != Result.success)
+        return refused;
+    FileCaps needs = required_caps(command.kind);
+    if ((mount.backend.ops.caps & needs) != needs)
+        return InternalResult.unsupported;
+    if (mount.formatting || (command.kind == CommandKind.format && (mount.handles || mount.in_flight)))
+        return file_busy;
     return Result.success;
 }
 
@@ -709,7 +687,9 @@ void deliver(MonoTime)
         if (atomicLoad!(MemoryOrder.acquire)(request._done))
         {
             unlink(*request);
-            settle(*request);
+            request._queued = false;
+            if (request._mount)
+                settle(*request);
             if (request.callback)
                 request.callback(*request);
         }
@@ -776,7 +756,6 @@ version (unittest)
 
     __gshared size_t[CommandKind.max + 1] backend_high_water;
 
-    // Paints span bytes downward from just below this frame; returns the top of the painted run.
     pragma(inline, false)
     size_t paint_stack(size_t span)
     {
@@ -788,7 +767,6 @@ version (unittest)
         return top;
     }
 
-    // The depth below origin of the deepest word overwritten since paint_stack.
     pragma(inline, false)
     size_t stack_used(size_t top, size_t span, size_t origin)
     {
@@ -819,22 +797,18 @@ version (unittest)
         }
     }
 
-    Result run_file_request(ref FileRequest request, scope Result delegate(ref FileRequest) nothrow @nogc submit)
+    Result run_file_request(ref FileRequest request, scope void delegate(ref FileRequest) nothrow @nogc submit)
     {
         request.callback = null;
-        Result submitted = submit(request);
-        if (submitted != Result.success)
-            return submitted;
+        submit(request);
         process_file_completions(() => !request.pending);
         return request.result;
     }
 
-    Result run_file_transfer(ref FileTransfer transfer, scope Result delegate(ref FileTransfer) nothrow @nogc submit)
+    Result run_file_transfer(ref FileTransfer transfer, scope void delegate(ref FileTransfer) nothrow @nogc submit)
     {
         transfer.callback = null;
-        Result submitted = submit(transfer);
-        if (submitted != Result.success)
-            return submitted;
+        submit(transfer);
         process_file_completions(() => !transfer.pending);
         return transfer.result;
     }
@@ -901,74 +875,98 @@ unittest
     {
         static __gshared char[16] order;
         static __gshared uint length;
-        static __gshared FileRequest* resubmit;
-        static __gshared FileAttributes again;
     nothrow @nogc:
-        static void note(ref FileRequest request)
-        {
-            assert(!request.pending());
-            order[length++] = cast(char)cast(size_t)request.user_data;
-            if (&request is resubmit)
-            {
-                resubmit = null;
-                assert(get_file_attributes(request, "again", again) == Result.success);
-            }
-        }
         static const(char)[] seen()
             => order[0 .. length];
     }
 
+    static struct Tag
+    {
+        char id;
+        bool resubmit;
+        FileAttributes again;
+    nothrow @nogc:
+        void note(ref FileRequest request)
+        {
+            assert(!request.pending());
+            Log.order[Log.length++] = id;
+            if (resubmit)
+            {
+                resubmit = false;
+                get_file_attributes(request, "again", again);
+            }
+        }
+    }
+
+    static Result settled(ref FileRequest request)
+    {
+        assert(request.pending());
+        deliver(MonoTime());
+        assert(!request.pending());
+        return request.result;
+    }
+
     Fake root, data;
     FileAttributes attributes;
+    Tag single = Tag('s'), one = Tag('1'), two = Tag('2'), three = Tag('3');
     FileRequest request;
-    request.callback = &Log.note;
-    request.user_data = cast(void*)'s';
+    request.callback = &single.note;
 
-    assert(get_file_attributes(request, "x", attributes) == not_mounted);
+    get_file_attributes(request, "x", attributes);
+    assert(settled(request) == not_mounted);
     assert(mount_filesystem("/data/", FileBackend(&data, &plain)));
     assert(!mount_filesystem("data", FileBackend(&root, &rich)));
     assert(!mount_filesystem("", FileBackend(&data, &plain)));
     assert(!mount_filesystem("a//b", FileBackend(&root, &rich)));
-    assert(get_file_attributes(request, "database/x", attributes) == not_mounted);
+    get_file_attributes(request, "database/x", attributes);
+    assert(settled(request) == not_mounted);
     assert(mount_filesystem("/", FileBackend(&root, &rich)));
     assert(file_caps("/database") == rich.caps && file_caps("data/x") == plain.caps && file_caps("data") == plain.caps);
     static immutable string[7] bad_paths = ["a//b", "../x", "a/./b", "a/..", "C:/x", "a\\b", "a//"];
     foreach (bad; bad_paths)
-        assert(get_file_attributes(request, bad, attributes) == InternalResult.invalid_parameter);
+    {
+        get_file_attributes(request, bad, attributes);
+        assert(settled(request) == InternalResult.invalid_parameter);
+    }
 
-    assert(get_file_attributes(request, "/database/x", attributes) == Result.success);
+    Log.length = 0;
+    get_file_attributes(request, "/database/x", attributes);
     assert(request.pending() && root.queued == 1 && root.queue[0].command().path == "database/x");
-    assert(get_file_attributes(request, "x", attributes) == InternalResult.invalid_parameter);
     root.finish(0);
     assert(request.pending() && Log.seen == "");
     deliver(MonoTime());
     assert(!request.pending() && Log.seen == "s" && attributes.size == "database/x".length);
 
-    assert(get_file_attributes(request, "/data/", attributes) == Result.success);
+    get_file_attributes(request, "/data/", attributes);
     assert(data.queue[0].command().path.length == 0);
     data.finish(0);
     deliver(MonoTime());
 
-    assert(rename_file(request, "a", "data/b") == InternalResult.unsupported);
-    assert(rename_file(request, "data/a", "data/b") == InternalResult.unsupported);
-    assert(format_filesystem(request, "data/x") == InternalResult.invalid_parameter);
+    rename_file(request, "a", "data/b");
+    assert(settled(request) == InternalResult.unsupported);
+    rename_file(request, "data/a", "data/b");
+    assert(settled(request) == InternalResult.unsupported);
+    format_filesystem(request, "data/x");
+    assert(settled(request) == InternalResult.invalid_parameter);
     FileVolumeInfo info;
-    assert(get_volume_info(request, "x", info) == InternalResult.unsupported);
+    get_volume_info(request, "x", info);
+    assert(settled(request) == InternalResult.unsupported);
 
-    Log.length = 0;
     root.queued = 0;
     File file;
     ubyte[4] buffer;
     FileRequest first, second, third;
-    first.callback = second.callback = third.callback = &Log.note;
-    first.user_data = cast(void*)'1';
-    second.user_data = cast(void*)'2';
-    third.user_data = cast(void*)'3';
-    assert(open(first, file, "state", FileOpenMode.ReadExisting) == Result.success);
-    assert(read(second, file, buffer[]) == InternalResult.invalid_parameter);
-    assert(open(second, file, "state", FileOpenMode.ReadExisting) == InternalResult.invalid_parameter);
-    assert(get_file_attributes(second, "a", attributes) == Result.success);
-    assert(get_file_attributes(third, "b", attributes) == Result.success);
+    first.callback = &one.note;
+    second.callback = &two.note;
+    third.callback = &three.note;
+    open(first, file, "state", FileOpenMode.ReadExisting);
+    read(second, file, buffer[]);
+    assert(settled(second) == InternalResult.invalid_parameter);
+    open(second, file, "state", FileOpenMode.ReadExisting);
+    assert(settled(second) == InternalResult.invalid_parameter);
+    Log.length = 0;
+    get_file_attributes(second, "a", attributes);
+    get_file_attributes(third, "b", attributes);
     root.finish(2);
     root.finish(0);
     deliver(MonoTime());
@@ -977,33 +975,34 @@ unittest
     deliver(MonoTime());
     assert(Log.seen == "132");
 
-    assert(read(first, file, buffer[]) == Result.success);
-    assert(close(second, file) == file_busy);
-    assert(format_filesystem(third, "/") == file_busy);
+    read(first, file, buffer[]);
+    close(second, file);
+    assert(settled(second) == file_busy);
+    format_filesystem(third, "/");
+    assert(settled(third) == file_busy);
     assert(!unmount_filesystem(""));
-    deliver(MonoTime());
     root.finish(3, Result.success, 4);
     deliver(MonoTime());
     assert(first.bytes == 4);
-    assert(format_filesystem(third, "/") == file_busy);
-    assert(close(second, file) == Result.success);
-    deliver(MonoTime());
+    format_filesystem(third, "/");
+    assert(settled(third) == file_busy);
+    close(second, file);
     root.finish(4, InternalResult.failed);
     deliver(MonoTime());
     assert(!file.is_open() && second.result.failed);
 
-    assert(format_filesystem(third, "") == Result.success);
-    assert(get_file_attributes(first, "x", attributes) == file_busy);
-    assert(open(first, file, "x", FileOpenMode.Write) == file_busy);
+    format_filesystem(third, "");
+    get_file_attributes(first, "x", attributes);
+    assert(settled(first) == file_busy);
+    open(first, file, "x", FileOpenMode.Write);
+    assert(settled(first) == file_busy);
     data.queued = 0;
-    assert(get_file_attributes(first, "data/x", attributes) == Result.success);
-    deliver(MonoTime());
+    get_file_attributes(first, "data/x", attributes);
     deliver(MonoTime());
     data.finish(0);
     root.finish(5);
     deliver(MonoTime());
-    assert(open(first, file, "x", FileOpenMode.Write) == Result.success);
-    deliver(MonoTime());
+    open(first, file, "x", FileOpenMode.Write);
     root.finish(6, InternalResult.failed);
     deliver(MonoTime());
     assert(!file.is_open());
@@ -1011,8 +1010,8 @@ unittest
     Log.length = 0;
     root.queued = 0;
     root.inline = true;
-    Log.resubmit = &first;
-    assert(get_file_attributes(first, "once", attributes) == Result.success);
+    one.resubmit = true;
+    get_file_attributes(first, "once", attributes);
     deliver(MonoTime());
     assert(Log.seen == "1" && first.pending() && root.queue[1].command().path == "again");
     deliver(MonoTime());
@@ -1021,5 +1020,6 @@ unittest
     assert(unmount_filesystem("/data") && data.stopped);
     assert(unmount_filesystem("/") && root.stopped);
     assert(!unmount_filesystem("/"));
-    assert(get_file_attributes(first, "x", attributes) == not_mounted);
+    get_file_attributes(first, "x", attributes);
+    assert(settled(first) == not_mounted);
 }

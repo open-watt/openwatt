@@ -55,7 +55,13 @@ nothrow @nogc:
         static if (has!"fs")
         {
             if (pcap_file)
-                return false;
+            {
+                if (!pcap_file.dead)
+                    return false;
+                pcap_file.close();
+                packet_buffers.clear();
+                next_interface_index = 0;
+            }
             pcap_file = LogFile.open(filename, overwrite, queue_limit);
             if (!pcap_file)
                 return false;
@@ -307,7 +313,10 @@ nothrow @nogc:
         {
             if (pcap.name == name)
             {
-                session.write_line("PCAP interface '", name, "' already exists");
+                if (pcap.open_file(file))
+                    log_info(ModuleName, "reopened PCAP interface '", name, "' to file: ", file);
+                else
+                    session.write_line("PCAP interface '", name, "' already exists");
                 return;
             }
         }
@@ -392,7 +401,6 @@ void align_block(ref Array!ubyte buffer)
 
 version (fs)
 {
-    // Appends with one write in flight; once closed it drains its queue, closes the file and frees itself.
     struct LogFile
     {
     nothrow @nogc:
@@ -405,14 +413,8 @@ version (fs)
                 return null;
             log._path = path.make_string();
             log._limit = queue_limit;
-            log._request.callback = &advance;
-            log._request.user_data = log;
-            if (fs.open(log._request, log._file, log._path[], truncate ? fs.FileOpenMode.WriteTruncate : fs.FileOpenMode.Write, fs.FileOpenFlags.Sequential) != fs.Result.success)
-            {
-                log_warning("log", "couldn't open '", path, "'");
-                free(log);
-                return null;
-            }
+            log._request.callback = &log.advance;
+            fs.open(log._request, log._file, log._path[], truncate ? fs.FileOpenMode.WriteTruncate : fs.FileOpenMode.Write, fs.FileOpenFlags.Sequential);
             return log;
         }
 
@@ -429,6 +431,9 @@ version (fs)
                 pump();
             return true;
         }
+
+        bool dead() const
+            => _step == Step.dead;
 
         // length_at receives the bytes logged, as a ulong, at that offset from where the log began.
         void close(uint length_at = uint.max)
@@ -473,23 +478,17 @@ version (fs)
         void submit(Step next)
         {
             _step = next;
-            fs.Result submitted;
             switch (next)
             {
                 case Step.size:
-                    submitted = fs.get_size(_request, _file, _origin);
-                    break;
+                    return fs.get_size(_request, _file, _origin);
                 case Step.write:
-                    submitted = fs.write_at(_request, _file, _writing[], _origin + _written);
-                    break;
+                    return fs.write_at(_request, _file, _writing[], _origin + _written);
                 case Step.patch:
-                    submitted = fs.write_at(_request, _file, (&_written)[0 .. 1], _origin + _length_at);
-                    break;
+                    return fs.write_at(_request, _file, (&_written)[0 .. 1], _origin + _length_at);
                 default:
-                    submitted = fs.close(_request, _file);
-                    break;
+                    return fs.close(_request, _file);
             }
-            assert(submitted == fs.Result.success);
         }
 
         void fail()
@@ -512,29 +511,28 @@ version (fs)
             free(&this);
         }
 
-        static void advance(ref fs.FileRequest request)
+        void advance(ref fs.FileRequest request)
         {
-            LogFile* log = cast(LogFile*)request.user_data;
-            if (log._step != Step.close && (!request.result || (log._step == Step.write && !request.bytes)))
-                return log.fail();
-            final switch (log._step)
+            if (_step != Step.close && (!request.result || (_step == Step.write && !request.bytes)))
+                return fail();
+            final switch (_step)
             {
                 case Step.open:
-                    return log.submit(Step.size);
+                    return submit(Step.size);
                 case Step.size:
-                    return log.pump();
+                    return pump();
                 case Step.write:
-                    log._written += request.bytes;
-                    log._writing.remove(0, request.bytes);
-                    if (log._writing.length)
-                        return log.submit(Step.write);
-                    return log.pump();
+                    _written += request.bytes;
+                    _writing.remove(0, request.bytes);
+                    if (_writing.length)
+                        return submit(Step.write);
+                    return pump();
                 case Step.patch:
-                    return log.submit(Step.close);
+                    return submit(Step.close);
                 case Step.close:
-                    log._step = Step.dead;
-                    if (log._closing)
-                        log.release();
+                    _step = Step.dead;
+                    if (_closing)
+                        release();
                     return;
                 case Step.idle:
                 case Step.dead:

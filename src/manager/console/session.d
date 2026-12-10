@@ -1621,6 +1621,7 @@ nothrow @nogc:
     Array!char queued;
     Array!char sending;
     bool truncate;
+    bool sending_truncates;
 
     static HistoryLog* load(Session session, const(char)[] path)
     {
@@ -1629,28 +1630,25 @@ nothrow @nogc:
             return null;
         log.session = session;
         log.path = path.make_string();
-        log.transfer.callback = &completed;
-        log.transfer.user_data = log;
-        if (fs.load_file(log.transfer, log.path[]) == fs.Result.success)
-            return log;
-        free(log);
-        return null;
+        log.transfer.callback = &log.completed;
+        fs.load_file(log.transfer, log.path[]);
+        return log;
     }
 
-    // the session is gone; what is queued is still written, then the log frees itself
     static void release(HistoryLog* log)
     {
         log.session = null;
-        pump(log);
+        log.pump();
     }
 
     void append(const(char)[] line)
     {
-        if (queued.length + line.length + 1 > queue_limit)
-            return;
-        queued ~= line;
-        queued ~= '\n';
-        pump(&this);
+        if (queued.length + line.length + 1 <= queue_limit)
+        {
+            queued ~= line;
+            queued ~= '\n';
+        }
+        pump();
     }
 
     void rewrite(const(MutableString!0)[] entries)
@@ -1665,37 +1663,44 @@ nothrow @nogc:
     }
 
 private:
-    static void completed(ref fs.FileTransfer transfer)
+    void completed(ref fs.FileTransfer transfer)
     {
-        HistoryLog* log = cast(HistoryLog*)transfer.user_data;
         if (transfer.data.ptr)
         {
-            if (log.session)
-                log.session.history_loaded(cast(const(char)[])transfer.data);
+            if (session)
+                session.history_loaded(cast(const(char)[])transfer.data);
             free(transfer.data);
             transfer.data = null;
         }
-        pump(log);
+        else if (transfer.result == fs.file_busy && !sending.empty)
+        {
+            if (!truncate)
+            {
+                sending ~= queued[];
+                sending.move(queued);
+                truncate = sending_truncates;
+            }
+            if (!session)
+                free(&this);
+            return;
+        }
+        pump();
     }
 
-    static void pump(HistoryLog* log)
+    void pump()
     {
-        if (log.transfer.pending())
+        if (transfer.pending())
             return;
-        if (!log.queued.empty)
+        if (!queued.empty)
         {
-            log.queued.move(log.sending);
-            fs.Result submitted = fs.save_file(log.transfer, log.path[], log.sending[], null, log.truncate ? fs.FileOpenMode.WriteTruncate : fs.FileOpenMode.WriteAppend);
-            if (submitted == fs.Result.success)
-            {
-                log.truncate = false;
-                return;
-            }
-            if (submitted == fs.file_busy)
-                log.sending.move(log.queued);
+            queued.move(sending);
+            sending_truncates = truncate;
+            truncate = false;
+            fs.save_file(transfer, path[], sending[], null, sending_truncates ? fs.FileOpenMode.WriteTruncate : fs.FileOpenMode.WriteAppend);
+            return;
         }
-        if (!log.session)
-            free(log);
+        if (!session)
+            free(&this);
     }
 }
 

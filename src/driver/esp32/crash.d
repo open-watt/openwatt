@@ -25,15 +25,9 @@ void export_pending_crash_dump()
         log.error("out of memory exporting the crash dump");
         return;
     }
-    job.request.callback = &CrashExport.request_done;
-    job.request.user_data = job;
-    job.transfer.user_data = job;
-    job.transfer.callback = &CrashExport.sequence_loaded;
-    if (load_file(job.transfer, "crash.seq") != Result.success)
-    {
-        job.number = 1;
-        job.prune(0);
-    }
+    job.request.callback = &job.request_done;
+    job.transfer.callback = &job.sequence_loaded;
+    load_file(job.transfer, "crash.seq");
 }
 
 
@@ -68,9 +62,8 @@ nothrow @nogc:
     char[10] sequence;
     ubyte[1024] buffer;
 
-    static void sequence_loaded(ref FileTransfer t)
+    void sequence_loaded(ref FileTransfer t)
     {
-        auto job = cast(CrashExport*)t.user_data;
         uint value;
         foreach (char c; cast(const(char)[])t.data)
         {
@@ -85,26 +78,25 @@ nothrow @nogc:
         }
         free(t.data);
         t.data = null;
-        job.number = value < uint.max ? value + 1 : value;
-        job.prune(job.number - 1);
+        number = value < uint.max ? value + 1 : value;
+        prune(number - 1);
     }
 
-    static void sequence_saved(ref FileTransfer t)
+    void sequence_saved(ref FileTransfer t)
     {
-        auto job = cast(CrashExport*)t.user_data;
         if (!t.result)
         {
             log.error("could not record crash dump sequence");
-            return job.finish();
+            return finish();
         }
         if (!urt_crash_dump_clear())
         {
             log.error("could not clear exported crash dump");
-            return job.finish();
+            return finish();
         }
-        log.warning("saved crash dump ", job.path[], " (", job.size, " bytes)");
-        job.exported = true;
-        job.prune(job.number);
+        log.warning("saved crash dump ", path[], " (", size, " bytes)");
+        exported = true;
+        prune(number);
     }
 
     // the newest kept_dumps stay and every older one goes, whatever numbers are already missing
@@ -114,7 +106,7 @@ nothrow @nogc:
             return pruned();
         newest = newest_kept;
         count = 0;
-        submit(Step.open_directory, open(request, directory, null));
+        open(arm(Step.open_directory), directory, null);
     }
 
     void pruned()
@@ -122,66 +114,62 @@ nothrow @nogc:
         if (exported || !urt_crash_dump_size(&size) || size == 0)
             return finish();
         dump_path(path, number);
-        submit(Step.open, open(request, file, path[], FileOpenMode.WriteTruncate, FileOpenFlags.Sequential));
+        open(arm(Step.open), file, path[], FileOpenMode.WriteTruncate, FileOpenFlags.Sequential);
     }
 
-    static void request_done(ref FileRequest r)
+    void request_done(ref FileRequest r)
     {
-        auto job = cast(CrashExport*)r.user_data;
         Result result = r.result;
-        final switch (job.step)
+        final switch (step)
         {
             case Step.open_directory:
                 if (!result)
-                    return job.pruned();
-                return job.submit(Step.read_directory, read(r, job.directory, job.entry));
+                    return pruned();
+                return read(arm(Step.read_directory), directory, entry);
             case Step.read_directory:
                 if (result && !r.at_end)
                 {
                     uint n;
-                    if (dump_number(job.entry.name, n) && n <= job.newest - kept_dumps)
-                        job.stale[job.count++] = n;
-                    if (job.count < job.stale.length)
-                        return job.submit(Step.read_directory, read(r, job.directory, job.entry));
+                    if (dump_number(entry.name, n) && n <= newest - kept_dumps)
+                        stale[count++] = n;
+                    if (count < stale.length)
+                        return read(r, directory, entry);
                 }
-                return job.submit(Step.close_directory, close(r, job.directory));
+                return close(arm(Step.close_directory), directory);
             case Step.close_directory:
-                job.removed = 0;
-                return job.remove_next();
+                removed = 0;
+                return remove_next();
             case Step.remove:
                 if (!result)
-                    return job.pruned();
-                ++job.removed;
-                return job.remove_next();
+                    return pruned();
+                ++removed;
+                return remove_next();
             case Step.open:
                 if (!result)
                 {
-                    log.error("could not create crash dump ", job.path[]);
-                    return job.finish();
+                    log.error("could not create crash dump ", path[]);
+                    return finish();
                 }
-                return job.write_next();
+                return write_next();
             case Step.write:
                 if (!result || !r.bytes)
-                    return job.abandon();
-                job.offset += r.bytes;
-                return job.write_next();
+                    return abandon();
+                offset += r.bytes;
+                return write_next();
             case Step.flush:
-                job.flushed = result;
-                return job.submit(Step.close, close(r, job.file));
+                flushed = result;
+                return close(arm(Step.close), file);
             case Step.close:
-                if (job.abandoned)
-                    return job.finish();
-                if (!job.flushed || !result)
+                if (abandoned)
+                    return finish();
+                if (!flushed || !result)
                 {
-                    log.error("could not flush crash dump ", job.path[]);
-                    return job.finish();
+                    log.error("could not flush crash dump ", path[]);
+                    return finish();
                 }
-                write_number(job.sequence[], job.number);
-                job.transfer.callback = &sequence_saved;
-                if (save_file(job.transfer, "crash.seq", job.sequence[]) == Result.success)
-                    return;
-                log.error("could not record crash dump sequence");
-                return job.finish();
+                write_number(sequence[], number);
+                transfer.callback = &sequence_saved;
+                return save_file(transfer, "crash.seq", sequence[]);
         }
     }
 
@@ -190,7 +178,7 @@ nothrow @nogc:
         if (removed < count)
         {
             dump_path(path, stale[removed]);
-            return submit(Step.remove, delete_file(request, path[]));
+            return delete_file(arm(Step.remove), path[]);
         }
         if (count == stale.length)
             return prune(newest);
@@ -202,29 +190,26 @@ nothrow @nogc:
         if (offset == chunk_end)
         {
             if (offset == size)
-                return submit(Step.flush, flush(request, file));
+                return flush(arm(Step.flush), file);
             chunk_start = offset;
             chunk_end = offset + (size - offset < buffer.length ? size - offset : buffer.length);
             if (!urt_crash_dump_read(offset, buffer.ptr, chunk_end - chunk_start))
                 return abandon();
         }
-        submit(Step.write, write(request, file, buffer[offset - chunk_start .. chunk_end - chunk_start]));
+        write(arm(Step.write), file, buffer[offset - chunk_start .. chunk_end - chunk_start]);
     }
 
     void abandon()
     {
         log.error("could not save crash dump ", path[]);
         abandoned = true;
-        submit(Step.close, close(request, file));
+        close(arm(Step.close), file);
     }
 
-    void submit(Step next, Result submitted)
+    ref FileRequest arm(Step next) return
     {
         step = next;
-        if (submitted == Result.success)
-            return;
-        log.error("crash dump export stopped: ", submitted.system_code);
-        finish();
+        return request;
     }
 
     void finish()

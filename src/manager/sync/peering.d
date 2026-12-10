@@ -667,11 +667,8 @@ private:
         static if (has!"fs")
         {
             _allegiance_io.callback = &allegiance_loaded;
-            _allegiance_io.user_data = &this;
             _allegiance_unknown = true;
-            Result submitted = load_file(_allegiance_io, fleet_id_file);
-            if (submitted != Result.success)
-                allegiance_read(submitted, null);
+            load_file(_allegiance_io, fleet_id_file);
         }
     }
 
@@ -688,7 +685,6 @@ private:
             if (!_secret.length)
             {
                 _allegiance_erase.callback = &allegiance_erased;
-                _allegiance_erase.user_data = &this;
                 delete_file(_allegiance_erase, fleet_id_file);
                 return;
             }
@@ -701,11 +697,7 @@ private:
                 _allegiance_text[cluster.length + 1 .. $ - 1] = _secret[];
                 _allegiance_text[$ - 1] = '\n';
                 _allegiance_io.callback = &allegiance_saved;
-                _allegiance_io.user_data = &this;
-                if (save_file(_allegiance_io, fleet_id_file, _allegiance_text) == Result.success)
-                    return;
-                free(_allegiance_text);
-                _allegiance_text = null;
+                return save_file(_allegiance_io, fleet_id_file, _allegiance_text);
             }
             log.warning("couldn't persist fleet allegiance to ", fleet_id_file, "; adoption is ephemeral this boot");
         }
@@ -713,14 +705,13 @@ private:
 
     static if (has!"fs")
     {
-        static void allegiance_loaded(ref FileTransfer io)
+        void allegiance_loaded(ref FileTransfer io)
         {
-            auto m = cast(SyncPeeringModule*)io.user_data;
-            m.allegiance_read(io.result, cast(const(char)[])io.data);
+            allegiance_read(io.result, cast(const(char)[])io.data);
             free(io.data);
             io.data = null;
-            if (m._allegiance_dirty)
-                m.persist_allegiance();
+            if (_allegiance_dirty)
+                persist_allegiance();
         }
 
         void allegiance_read(Result result, const(char)[] s)
@@ -748,22 +739,20 @@ private:
                 log.error("couldn't read fleet allegiance from ", fleet_id_file, "; claims are refused until /sync/peering reset");
         }
 
-        static void allegiance_saved(ref FileTransfer io)
+        void allegiance_saved(ref FileTransfer io)
         {
-            auto m = cast(SyncPeeringModule*)io.user_data;
-            free(m._allegiance_text);
-            m._allegiance_text = null;
+            free(_allegiance_text);
+            _allegiance_text = null;
             if (!io.result)
                 log.warning("couldn't persist fleet allegiance to ", fleet_id_file, "; adoption is ephemeral this boot");
-            if (m._allegiance_dirty)
-                m.persist_allegiance();
+            if (_allegiance_dirty)
+                persist_allegiance();
         }
 
-        static void allegiance_erased(ref FileRequest request)
+        void allegiance_erased(ref FileRequest)
         {
-            auto m = cast(SyncPeeringModule*)request.user_data;
-            if (m._allegiance_dirty)
-                m.persist_allegiance();
+            if (_allegiance_dirty)
+                persist_allegiance();
         }
     }
 

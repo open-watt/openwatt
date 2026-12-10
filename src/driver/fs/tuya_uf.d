@@ -100,7 +100,6 @@ static nothrow @nogc:
     bool set_size(int fd, ulong length)
         => size(fd) == length;
 
-    // UF commits every mutation through synchronous flash callbacks.
     bool sync(int fd)
         => true;
 

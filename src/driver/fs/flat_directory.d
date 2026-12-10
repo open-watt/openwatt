@@ -8,7 +8,6 @@ import manager.fs : not_found;
 
 nothrow @nogc:
 
-// Directory entries synthesized from the slash-separated names a flat Backend's scan_open/scan_read/scan_close report.
 struct FlatDirectory
 {
 nothrow @nogc:
