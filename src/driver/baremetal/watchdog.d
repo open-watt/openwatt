@@ -21,6 +21,11 @@ else version (MT7621)
     import urt.driver.mt7621.watchdog : wdt_feed, wdt_start, wdt_stop;
     version = HardwareWatchdog;
 }
+else version (IPQ4018)
+{
+    import urt.driver.qualcomm.watchdog : wdt_feed, wdt_start, wdt_stop;
+    version = HardwareWatchdog;
+}
 else version (RP2350)
 {
     import urt.driver.rp2350.watchdog : wdt_feed, wdt_start, wdt_stop;

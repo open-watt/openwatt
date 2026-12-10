@@ -2,6 +2,17 @@ module driver.switches;
 
 struct ForwardingDomain
 {
+nothrow @nogc:
+
+    this(uint members, uint unknown_unicast, uint unknown_multicast, uint broadcast, bool learning) pure
+    {
+        this.members = members;
+        this.unknown_unicast = unknown_unicast;
+        this.unknown_multicast = unknown_multicast;
+        this.broadcast = broadcast;
+        this.learning = learning;
+    }
+
     uint members;
     uint unknown_unicast;
     uint unknown_multicast;

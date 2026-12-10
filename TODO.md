@@ -148,7 +148,7 @@ holding action, not an answer. Options, cheapest first:
   ESP32 no-op and RP2350 stop-only implementations.
 - **Boot guard follow-ups**:
   - **BK7231 and BL618 arm no hardware watchdog.** `driver.baremetal.watchdog` drives one only on
-    the BL808 M0, MT7621, RP2350 and STM32, so a hang elsewhere never resets and never counts. Arm
+    the BL808 M0, IPQ4018, MT7621, RP2350 and STM32, so a hang elsewhere never resets and never counts. Arm
     each part's watchdog from `watchdog_init`; the record already classifies the resulting
     reset (`running` left in place reads as a watchdog). Bouffalo also has no `system_reset()`:
     its reset needs the vendor's clock-switch sequence from TCM (`GLB_SW_System_Reset`), so its
@@ -2485,12 +2485,73 @@ at 12MHz by clean UART framing. Outstanding:
 - **The WS2812 on GPIO8 has not lit**, because D0 has not run; the D0 bit-bang backend moved
   behind `urt.driver.ws2812` untested.
 
-### MT7621 bring-up follow-ups (2026-09-26)
+### Allocator and alignment follow-ups from the MT7621 port (2026-09-26)
+
+- **Check whether BL618, BL808 M0 and BK7231N corrupt their TLSF heaps.** `vendor.mk` forces
+  `TLSF_ALIGN_SIZE_LOG2=3` on them (urt 51f84f0) so 8-byte requests skip memalign's gap, but on
+  32-bit TLSF's 4-byte size field then makes blocks alternate between 8- and 4-aligned and its size
+  arithmetic stops matching the physical layout: the MT7621 corrupted its heap within the first
+  unittest module, and builds without the define. Getting the no-gap intent back needs TLSF
+  patched to an 8-byte header overhead on 32-bit.
+- **Audit the `align(1)` structs.** LDC loads `align(1)` fields at their natural alignment, so a
+  misaligned one traps on MIPS and silently rotates on ARMv5 (BK7231). `urt.uuid.GUID` now stores
+  bytes; the DHCP message, TCP header, GoodWe AA55 and Linux mgmt structs are unaudited. Worth an
+  upstream LDC report: `DtoAlignment(VarDeclaration*)` knows the field alignment but member loads
+  ignore it.
+- **RP2350 and STM32 still run picolibc's malloc behind a stash-header wrapper**
+  (`urt/driver/{rp2350,stm32}/alloc.d`, identical copies). MT7621 moved to the vendored TLSF with
+  its own C entry points, so no libc allocator links; the same would suit them. RP2350's `_sbrk`
+  is dead code: picolibc's malloc calls its own weak `sbrk` over the same linker symbols.
+
+### MikroTik RouterBOARD ledger
+
+Hanging improvements to the three RouterBOOT boards: the hEX S (RB760iGS, MT7621), the hAP ac2
+(IPQ4018) and the hAP ax2 (IPQ6010).
+
+#### Every board
+
+- **No board installs itself.** Each runs only as a RAM image that RouterBOOT netboots, armed by
+  hand or, on the hEX S, by `/system/reboot netboot=true`. Writing the image into RouterBOOT's
+  boot filesystem would let a board boot it from flash, and update without a netboot.
+- **`netboot=` works only on the hEX S.** The hAP boards' soft_config is not written: the ac2
+  reads its NOR by bit-banging the BLSP pins, and the ax2 reads the copy RouterBOOT leaves in RAM.
+- **The SPI NOR driver lives in uRT as an MT7621 module.** `urt.driver.mt7621.spi_nor` is the
+  common 25-series command set (read, status, write enable, 4K erase, page program) over
+  `urt.driver.spi`; only its port, chip select and memory-mapped window are the hEX S's. Make it a
+  chip driver in OpenWatt (`driver/flash/spi_nor`) that a board opens on its bus and chip select,
+  leaving uRT the controllers and the execute-in-place `urt.driver.flash`. Then share uRT's IPQ6010
+  QUP SPI backend with IPQ4018 (the same BLSP QUP) and drop the ac2's bit-bang, open the ax2's NOR
+  through it, and have `driver.routerboot` read and write every board's configs through the driver.
+- **Node IDs come from the serial: a hex serial parses, any other hashes.** MikroTik serials are
+  11-12 characters of digits and capitals (older ones hex, newer ones not), so reading every serial
+  as base 36 would give each a collision-free ID by one rule, at the cost of every hEX S's ID.
+- **The hAP images link with GNU ld**, which has no identical-code folding. The hAP ac2 runtime
+  was 224 KB smaller linked by LDC's lld with `--icf=all`.
+- **The caches and MMU are off** on IPQ4018 and IPQ6010, so DDR is uncached and Strongly-ordered.
+  Turning them on needs a shared uRT DMA layer (allocation, bus addresses, cache maintenance) for
+  the EDMA rings; the hEX S's uncached buffers would move onto it too.
+- **The hEX S switch is five interfaces.** `ether1-5` each own an MT7530 port, where the hAP boards
+  run one conduit plus a `driver.switches` driver; converge the hEX S on that model.
+- **The RouterBOOT ELF check does not verify `e_flags`.** ARM ELF records its EABI version and
+  float ABI there; check them against the build.
+- **The hAP switches never learn addresses.** The ac2 and ax2 run one domain with learning off, so
+  every jack-to-jack frame floods to all jacks and to the CPU's EDMA ring. Program the CPU port and
+  enable learning.
+- **The hAP boards poll their switch's link every 100 ms.** No link interrupt is wired from the
+  ac2's QCA8K or the ax2's PHYs; find one and drop the timer.
+- **The hAP boards duplicate their switch service.** `SwitchService` in `hap_ac2.d` and
+  `hap_ax2.d` differ only in how the switch is brought up; share it in `driver.switches`.
+- **`driver.routerboot` has no tests.** `find_tag`, `board_unique_id` and `is_netboot_ack` are
+  pure; uRT's former on-target test of the NOR read and the soft_config CRC was not carried over.
+- **The QGIC2 never programs a line's trigger type.** EDMA RX works on both SoCs with the reset
+  configuration, but the IPQ4019 device tree declares those lines edge-triggered.
+
+#### hEX S
 
 `make BOARD=rb760igs` builds an image that RouterBOOT netboots on the MikroTik hEX S (RB760iGS): an
 ELF linked at `0x80001000`, running from RAM. The unittest image passes on the hardware, and a
 4-minute soak answers every ping and HTTP request. The hEX S has no serial header, so the platform
-also broadcasts console output as UDP. Outstanding:
+also broadcasts console output as UDP.
 
 - **The netconsole is a bring-up probe.** Broadcasting console output from a fixed IP is a board
   hack inside the chip driver; it becomes a UDP log sink.
@@ -2524,12 +2585,6 @@ also broadcasts console output as UDP. Outstanding:
   EEPROM; diagnostics from PHY cable test/temperature or SFP DDM), assembled from the PHY via the
   ethernet driver or switch side-channel plus the bound cage, with absent fields creating no
   Element.
-- **Check whether BL618, BL808 M0 and BK7231N corrupt their TLSF heaps.** `vendor.mk` forces
-  `TLSF_ALIGN_SIZE_LOG2=3` on them (urt 51f84f0) so 8-byte requests skip memalign's gap, but on
-  32-bit TLSF's 4-byte size field then makes blocks alternate between 8- and 4-aligned and its size
-  arithmetic stops matching the physical layout: the MT7621 corrupted its heap within the first
-  unittest module, and builds without the define. Getting the no-gap intent back needs TLSF
-  patched to an 8-byte header overhead on 32-bit.
 - **The SFP PHY's link state is polled.** The MT7530 reports copper link changes on shared GIC
   line 23. No AR8033 interrupt route is documented for the RB760iGS. The cage's GPIO events
   report module presence and loss of signal separately from negotiated PHY link state.
@@ -2544,20 +2599,11 @@ also broadcasts console output as UDP. Outstanding:
   "minor" filesystem holding `kernel`. Flash boot needs that written; config persistence needs
   somewhere that is not RouterBOOT's. The NOR has a PIO driver private to the platform
   (`urt.driver.mt7621.spi_nor`), used only to arm netboot; it is not a `urt.driver.spi` backend.
-- **The recovery rung wears the soft_config sector.** A firmware that crashes on its defaults
-  arms netboot every fourth boot, and RouterBOOT disarms it again: two erases of one 4K sector
-  per cycle, about 70 days of a one-minute crash loop to the NOR's 100k-cycle endurance. Back off
-  (only every Nth descent) if a crash loop that long is plausible.
 - **Check the model against the build.** hard_config carries the board code (`RB760iGS`) and the
   RAM size (tag 0x0D); warn when an image runs on a board it was not built for, and take the RAM
   size from there instead of `board.mk`.
 - **No wall clock.** Neither the SoC nor the board has an RTC; the default config needs an NTP
   client. There is no TRNG driver either, so `crypto_random_bytes` is unsupported.
-- **Audit the `align(1)` structs.** LDC loads `align(1)` fields at their natural alignment, so a
-  misaligned one traps on MIPS and silently rotates on ARMv5 (BK7231). `urt.uuid.GUID` now stores
-  bytes; the DHCP message, TCP header, GoodWe AA55 and Linux mgmt structs are unaudited. Worth an
-  upstream LDC report: `DtoAlignment(VarDeclaration*)` knows the field alignment but member loads
-  ignore it.
 - **UART2/UART3 are pinmuxed to GPIO on the hEX S** (per the OpenWrt DTS), and the UART driver
   does not touch GPIOMODE.
 - **Only one VPE of one core runs.** The 1004Kc pair has four VPEs. A second VPE running only reflex
@@ -2568,10 +2614,46 @@ also broadcasts console output as UDP. Outstanding:
   1004Kc has Config3.ULRI.
 - **The sysroot is hand-built.** picolibc and compiler-rt builtins are built locally per
   `third_party/urt/platforms/mt7621/README.txt`; CI has no MIPS job.
-- **RP2350 and STM32 still run picolibc's malloc behind a stash-header wrapper**
-  (`urt/driver/{rp2350,stm32}/alloc.d`, identical copies). MT7621 moved to the vendored TLSF with
-  its own C entry points, so no libc allocator links; the same would suit them. RP2350's `_sbrk`
-  is dead code: picolibc's malloc calls its own weak `sbrk` over the same linker symbols.
+
+#### hAP ac2
+
+`make BOARD=hap-ac2` builds a RouterBOOT RAM image for the MikroTik hAP ac2 (IPQ4018): a
+position-independent ELF that copies the runtime to `0x80208000`. It completes DHCP, serves the
+telnet console and passes Ethernet loopback on hardware.
+
+- **A watchdog bite is unverified and does not return to OpenWatt.** The KPSS watchdog is armed,
+  but no bite has been observed to reset the board, and RouterBOOT boots flash afterwards, so the
+  RAM image and its boot-guard record are lost until there is a flash image.
+- **The runtime window is 16 MB of the board's 128 MB** (`BOARD_RUNTIME_RAM_SIZE`).
+- **The panel bindings are untested on hardware**: the PWR and USR LEDs and the RES/WPS and MODE
+  buttons follow the OpenWrt device tree.
+- **Ethernet only works after a netboot.** uRT adopts the EDMA rings RouterBOOT left running and
+  finds the live TX queue by the TFTP ACK it last sent; a flash boot needs a full ESS and EDMA
+  bring-up. When no queue passes the test, `start_dma` fails on every open without saying
+  why.
+- **uRT's IPQ4018 handover cannot back out.** A failed `start_dma` leaves RouterBOOT's rings
+  stopped with nothing restoring them, and RRD valid bits are never cleared once the overlap ends,
+  so a stale descriptor would pass as new.
+- **An IPQ4018 fault or assert reboots silently.** No RAM survives PS_HOLD, so `reset_record_crash`
+  keeps nothing, and `assert_reset` discards file, line and message where MT7621 prints them.
+- **`driver.routerboot` holds hAP ac2 board facts**: the NOR's BLSP pins, its search window and copy
+  size belong in the board, and `_loaded` caches only success, so a missing hard_config re-reads
+  the flash on every call. The whole copy (4 KB on the hEX S, 8 KB on the ac2) stays in BSS to
+  serve two tags.
+- **No Wi-Fi.** Both radios are unsupported.
+
+#### hAP ax2
+
+`make BOARD=hap-ax2` builds a RouterBOOT RAM image for the MikroTik hAP ax2 (IPQ6010). It
+completes DHCP and serves the telnet console on hardware.
+
+- **The hAP ax2's stack meter always reads full.** IPQ6010's `runtime-entry.S` never paints the
+  stack, so `/system/sysinfo` reports 64 KB of 64 KB; paint it as IPQ4018's `start.S` does.
+- **IPQ6010 halts on a fault.** The KPSS watchdog in `urt.driver.qualcomm.watchdog` serves both
+  SoCs; the hAP ax2 could arm it as the ac2 does.
+- **No Wi-Fi.** Both radios are unsupported.
+- **IPQ6010 RX interrupts rest on RouterBOOT's settings.** The datapath keeps RX_INT_CTRL as
+  RouterBOOT left it (0 on the ax2) and never clears RXDESC_INT_STAT; set both explicitly.
 
 ### Template instantiation is 32% of the BK7231N image (2026-09-12)
 

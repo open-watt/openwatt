@@ -35,6 +35,7 @@ TARGETS = {
     "bl808": "`PLATFORM=bl808`, combined M0+D0 flash image and M0 static RAM.",
     "rp2350": "`PLATFORM=rp2350`, raw `fw.bin`.",
     "hap-ax2": "`BOARD=hap-ax2`, stripped RouterBOOT `kernel` ELF.",
+    "hap-ac2": "`BOARD=hap-ac2`, stripped RouterBOOT `kernel` ELF.",
     "rb760igs": "`BOARD=rb760igs`, stripped RouterBOOT `kernel` ELF.",
     "devebox-h7xx-m": "`BOARD=devebox-h7xx-m`, raw `fw.bin`.",
     "bk7231n": "`PLATFORM=bk7231n`, deflate-packed flash image.",

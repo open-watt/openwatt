@@ -2,7 +2,7 @@ module driver.switches.ipq6010;
 
 version (HapAx2):
 
-import urt.driver.arm64.timer : GenericTimer;
+import urt.driver.qualcomm.timer : GenericTimer;
 import urt.driver.ethernet : EthLinkInfo, EthSpeed;
 import urt.driver.ipq6010.mdio : mdio_clock_running, mdio_read;
 

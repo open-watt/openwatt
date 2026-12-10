@@ -173,9 +173,11 @@ jobs:
         run: ./bin/x86_64_linux_unittest/openwatt_test
 
   baremetal:
+    name: baremetal (${{ matrix.platform }}${{ matrix.size_key && format(', {0}', matrix.size_key) || '' }})
     runs-on: ${{ matrix.runner || 'ubuntu-latest' }}
     outputs:
       rb760igs: ${{ steps.measure.outputs.rb760igs }}
+      hap-ac2: ${{ steps.measure.outputs.hap-ac2 }}
       hap-ax2: ${{ steps.measure.outputs.hap-ax2 }}
       bl808: ${{ steps.measure.outputs.bl808 }}
       rp2350: ${{ steps.measure.outputs.rp2350 }}
@@ -183,7 +185,7 @@ jobs:
       bk7231n: ${{ steps.measure.outputs.bk7231n }}
     strategy:
       matrix:
-        platform: [bl808, rp2350, stm32h7, bk7231n, mt7621, ipq6010]
+        platform: [bl808, rp2350, stm32h7, bk7231n, mt7621, ipq4018, ipq6010]
         include:
           - platform: bl808
             toolchain: riscv64-unknown-elf
@@ -197,6 +199,13 @@ jobs:
             build_name: mt7621_rb760igs
             size_key: rb760igs
             artifact: rb760igs
+            image: kernel
+          - platform: ipq4018
+            toolchain: arm-none-eabi
+            make_args: BOARD=hap-ac2
+            build_name: ipq4018_hap-ac2
+            size_key: hap-ac2
+            artifact: hap-ac2_routerboot
             image: kernel
           - platform: ipq6010
             toolchain: aarch64-none-elf
@@ -404,6 +413,7 @@ jobs:
           exit 1
 
   cross-esp:
+    name: cross-esp (${{ matrix.target.name }}${{ matrix.target.board && format(', {0}', matrix.target.board) || '' }})
     runs-on: ubuntu-latest
     timeout-minutes: 40
     outputs:

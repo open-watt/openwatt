@@ -1,7 +1,6 @@
 module manager.system;
 
 import urt.array;
-import urt.driver.reset : has_download_mode, system_reset_to_bootloader;
 import urt.log;
 import urt.mem;
 import urt.mem.pagepool;
@@ -14,7 +13,7 @@ import urt.variant : Variant;
 
 import manager.bootguard : boot_guard_status;
 
-import driver.system : reset_reason, system_reboot;
+import driver.system : has_download_mode, has_netboot, reset_reason, system_reboot, system_reset_to_bootloader, system_reset_to_netboot;
 
 import manager : get_module, g_app;
 import manager.console.session;
@@ -278,7 +277,7 @@ void show_time(Session session)
     session.write_line(getDateTime());
 }
 
-void reboot(Session session, Nullable!uint bootloader, Nullable!bool crash, Nullable!bool hang)
+void reboot(Session session, Nullable!uint bootloader, Nullable!bool netboot, Nullable!bool crash, Nullable!bool hang)
 {
     if (crash && crash.value)
     {
@@ -305,6 +304,18 @@ void reboot(Session session, Nullable!uint bootloader, Nullable!bool crash, Null
             session.write_line("reboot: no bootloader mode on this platform");
             return;
         }
+    }
+    if (netboot && netboot.value)
+    {
+        static if (has_netboot)
+        {
+            session.write_line("reboot: netbooting...");
+            if (!system_reset_to_netboot())
+                session.write_line("reboot: could not arm a netboot");
+        }
+        else
+            session.write_line("reboot: no netboot on this platform");
+        return;
     }
     session.write_line("reboot: rebooting...");
     system_reboot();

@@ -3,12 +3,13 @@ module driver.boards.hap_ax2;
 version (HapAx2):
 
 import urt.driver.ethernet : EthLinkInfo;
-import urt.driver.ipq6010.ethernet : set_conduit_address, set_conduit_link;
+import urt.driver.qualcomm.ethernet : set_conduit_link;
+import urt.driver.timer_queue : next_periodic_deadline;
 import urt.time;
 
+import manager : g_app;
 import manager.plugin;
 
-import driver.boards.hap_ax2_identity : board_base_mac;
 import driver.switches : ForwardingDomain;
 import driver.switches.ipq6010 : init_switch = init, poll_link, switch_driver;
 
@@ -18,38 +19,32 @@ struct HapAx2Module
 {
     mixin DeclareStaticModule!"board.hap_ax2";
 
-    static void init() nothrow @nogc
-    {
-        ubyte[6] address;
-        if (board_base_mac(address))
-            set_conduit_address(address);
-        service_switch();
-    }
-    static void pre_update() nothrow @nogc { service_switch(); }
+    static void init() nothrow @nogc { _switch.service(getTime()); }
 }
 
 private:
 
-__gshared MonoTime _next_poll;
-__gshared bool _switch_ready;
-
-void service_switch()
+struct SwitchService
 {
-    immutable now = getTime();
-    if (now < _next_poll)
-        return;
-    if (!_switch_ready)
-    {
-        _next_poll = now + msecs(1000);
-        enum ports = switch_driver.ports;
-        const ForwardingDomain[1] domains = [ForwardingDomain(ports, ports, ports, ports, false)];
-        _switch_ready = init_switch() && switch_driver.configure(domains[]);
-        if (!_switch_ready)
-            return;
-    }
+    bool ready;
 
-    _next_poll = now + msecs(100);
-    EthLinkInfo info;
-    immutable up = poll_link(info);
-    set_conduit_link(up, info);
+    void service(MonoTime scheduled) nothrow @nogc
+    {
+        if (!ready)
+        {
+            enum ports = switch_driver.ports;
+            const ForwardingDomain[1] domains = [ForwardingDomain(ports, ports, ports, ports, false)];
+            ready = init_switch() && switch_driver.configure(domains[]);
+        }
+        if (ready)
+        {
+            EthLinkInfo info;
+            immutable up = poll_link(info);
+            set_conduit_link(up, info);
+        }
+        immutable next = next_periodic_deadline(scheduled.ticks, msecs(ready ? 100 : 1000).ticks, getTime().ticks);
+        g_app.schedule(MonoTime(next), &service);
+    }
 }
+
+__gshared SwitchService _switch;
