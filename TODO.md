@@ -2684,12 +2684,64 @@ also broadcasts console output as UDP.
 - **Ethernet and the MT7530 switch.** Standalone ports take the platform's MAC offset by front
   port (etherN = base + N-1, as RouterOS assigns them); design and remaining phases in
   `docs/wip/SWITCH.md`.
-  Every port is isolated and CPU-only, and bridges forward in software. Open items in the switch
-  object:
+  A port is isolated and CPU-only until it is bridged; the ports of one bridge are a hardware
+  group. On the hEX S a standalone port and a group of two have exchanged traffic with another
+  switch, two groups have stayed apart, and a group forwards between its jacks without the CPU;
+  the remaining checks are listed in
+  `docs/wip/SWITCH.md`. Open items in the switch object:
+  - **A bridge's hardware group is its position among the bridges, counted in a byte**, so the
+    257th bridge shares the first one's group and the two leak, and the 256th forwards in software.
+    Key the group on something unique to the bridge, such as its CID slot.
+  - **The MT7530 keeps learning on a grouped port that is closed or alone in its group**, where the
+    Qualcomm layer makes such a port standalone. A closed grouped jack with a live cable fills FID 1
+    with addresses its peers' frames then die on in the port matrix instead of flooding to the CPU.
+    Make it standalone, as the Qualcomm layer does.
+  - **Unicast to the CPU side floods the group.** The chip learns only on front ports and the CPU
+    port does not learn, so a frame to the bridge's own address, or to a station behind a software
+    member, reaches the CPU and every port of the group. That is all routed traffic on a LAN
+    bridge. Worse, a station that moves from a grouped port to a software member of the same
+    bridge (sfp1) keeps its entry on the old port, and the group cannot reach it until the entry
+    ages out. Learning on the CPU port is not the fix: a frame from a station on a grouped port
+    that the CPU sends back into the chip (a VLAN interface on that port bridged to another port)
+    would move the station's entry to the CPU port, the flap Linux's mt7530 driver left hardware
+    CPU learning to avoid. Either write the addresses the bridge holds on its CPU side to the chip
+    as static entries on the CPU port, as Linux's assisted learning does, or learn on the CPU port
+    and set the special tag's per-frame SA_DIS bit on every frame that entered through the same
+    chip, which needs the frame's origin at `wire_send`. First in line.
+  - Groups share one address table (VLAN 0, FID 1) and are kept apart only by the port matrix. An
+    address seen in two groups is learned once, and a lookup that lands on a port outside the
+    source's matrix is dropped, not flooded. Give each group its own table (a VID or FID per
+    group) once that can be proven on hardware.
+  - A group change is not atomic with the receive ring: frames the chip forwarded under the old
+    groups can still be queued when the bridge's domains change.
+  - A link flap on a grouped port closes and reopens it: two passes over the port registers and
+    two address flushes.
+  - `g_bridge_members_changed`, like the Linux offload hooks beside it, is one global slot, so a
+    build has one consumer. Make the bridge's change notification a subscription. Every bridge
+    signal recomputes the groups of every switch against every bridge; narrow it to the bridge
+    that changed.
+  - A group still forwards the reserved addresses the chip has no trap for
+    (01-80-C2-00-00-04 to -0D, and -0F), which a software bridge drops.
+  - **VLAN membership is one VLAN per port.** A filtering bridge egresses a frame only on a port
+    whose `pvid` equals its VLAN, so there is no trunk port. Agreed model, port-centric: `tagged=`
+    (a VLAN set, `10,20,30-40`) beside `pvid=` in the port settings struct the bridge and
+    `/interface/bridge/port` share, so the bridge's own CPU side takes it too and no implicit port
+    record exists for the bridge. A read-only per-VLAN print gives the transposed view.
+  - A bridge with `vlan-filtering=true` is not offloaded. With `tagged=` in place, a urt call
+    beside `eth_set_port_groups` programs each port's VLAN set into the chip's VLAN table.
+  - **Port mirroring.** Agreed model: `mirror=none|rx|tx|both` in the same shared port settings
+    (so the bridge's CPU side can be a source) and `mirror-target=<interface>` on the bridge. The
+    chips have one monitor port per switch, so a second mirroring bridge on one switch cannot be
+    offloaded, and a hardware group can only be mirrored by the chip. Mirroring a port outside any
+    bridge needs a home on `/interface/switch`.
   - **External switch chips.** Only a switch built into the MAC's driver can be a
     `/interface/switch`. An off-chip switch will take `driver=<chip>` plus the MAC device it hangs
     off and a management channel (an MDIO address, or an I2C or SPI side channel); no such driver
     exists yet.
+  - **Switch statistics.** A port interface counts only the frames that reach or leave the CPU;
+    hardware-switched traffic and the chip's real CPU-port counters are invisible. The switch
+    should expose the chip's MIB counters: the CPU port, and per-port totals including
+    hardware-forwarded frames.
   - **Device naming and discovery** differ per class (UART, I2C, ethernet, switch). Make them
     uniform: lookup by name plus an enumerate call (hosts hotplug, so not a fixed index table), a
     console listing, and `device=` completion. A host passes the OS name through (`ttyUSB0`,
@@ -2718,6 +2770,10 @@ also broadcasts console output as UDP.
     by reading. A fake `eth_hw_*` backend for unittest builds would cover it.
 
   Open items in the driver:
+  - A group change flushes every learned address in the chip, not only those of the ports that
+    moved.
+  - Switch init still builds on RouterBOOT's state (PHY power, port MACs); do the full reset and
+    bring-up ourselves.
   - Three consecutive runs on 2026-09-25 took a lease but never answered the PC's ARP or ping;
     every run since answered all of them. Unexplained; the interrupt path has since stopped acking
     after its last ring check, which could lose a wakeup. If it recurs, capture with `DebugARP` on,
