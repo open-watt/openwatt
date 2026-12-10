@@ -2,7 +2,8 @@ module driver.fs.littlefs;
 
 version (fs_littlefs):
 
-import urt.driver.flash : FlashPartition, FlashUse, find_flash_partition, flash_erase, flash_program, flash_read;
+import urt.driver.flash : FlashPartition, FlashUse, find_flash_partition;
+import driver.flash : FlashRegion, platform_flash_region;
 import urt.result : InternalResult, Result;
 
 import manager.fs : FileRequest;
@@ -107,38 +108,46 @@ extern(C) void ow_littlefs_formatted(void* context, int ok)
 }
 
 __gshared FlashPartition _partition;
+__gshared FlashRegion _region;
 
-extern(C) bool ow_littlefs_flash_region(uint* size, uint* erase_size)
+extern(C) void* ow_littlefs_flash_region(uint* size, uint* erase_size, uint* program_size)
 {
     version (Espressif)
         bool found = find_flash_partition("storage", _partition);
     else
         bool found = find_flash_partition(FlashUse.filesystem, _partition);
-    *size = _partition.size;
-    *erase_size = _partition.erase_size;
-    return found;
+    if (!found)
+        return null;
+    _region = platform_flash_region(_partition);
+    *size = _region.size;
+    *erase_size = _region.erase_size;
+    *program_size = _region.program_size;
+    return &_region;
 }
 
-extern(C) bool ow_littlefs_flash_read(uint offset, ubyte* buffer, uint size)
+extern(C) bool ow_littlefs_flash_read(void* context, uint offset, ubyte* buffer, uint size)
 {
     version (Espressif)
         watchdog_feed();
-    return flash_read(_partition, offset, buffer[0 .. size]);
+    return (cast(FlashRegion*)context).read(offset, buffer[0 .. size]);
 }
 
-extern(C) bool ow_littlefs_flash_program(uint offset, const(ubyte)* data, uint size)
+extern(C) bool ow_littlefs_flash_program(void* context, uint offset, const(ubyte)* data, uint size)
 {
     version (Espressif)
         watchdog_feed();
-    return flash_program(_partition, offset, data[0 .. size]);
+    return (cast(FlashRegion*)context).program(offset, data[0 .. size]);
 }
 
-extern(C) bool ow_littlefs_flash_erase(uint offset, uint size)
+extern(C) bool ow_littlefs_flash_erase(void* context, uint offset, uint size)
 {
     version (Espressif)
         watchdog_feed();
-    return flash_erase(_partition, offset, size);
+    return (cast(FlashRegion*)context).erase(offset, size);
 }
+
+extern(C) bool ow_littlefs_flash_sync(void* context)
+    => (cast(FlashRegion*)context).sync();
 
 extern(C)
 {
