@@ -1,12 +1,10 @@
-module protocol.tesla.vehicle_retry;
+module protocol.tesla.vehicle.retry;
+
+version (tesla_vehicle):
 
 import urt.string;
 import urt.time;
 import urt.util : min;
-
-import manager.features : has;
-
-static assert(has!"tesla_vehicle", "Tesla vehicle BLE requires an AES-GCM/ECDH P-256 crypto backend");
 
 nothrow @nogc:
 

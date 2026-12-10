@@ -117,8 +117,8 @@ $(mod_report)
 $(foreach m,$(mod_uncarried),$(warning module $m adapts to $(subst $(mod_space), or ,$(MOD_CARRIERS_$m)) and none is selected; it does nothing))
 MOD_EXPLAIN := $(foreach m,$(MOD_SET),$(subst $(mod_space),~,$(call mod_chain,$m)))
 
-# TODO: telnet is boxed by the shell split (step 9) and tesla by its twc/vehicle split; until then their sources build only when selected.
-FEATURE_EXCLUDES := $(if $(filter telnet,$(MOD_SET)),,protocol/telnet/%)     $(if $(filter tesla_twc tesla_vehicle,$(MOD_SET)),$(if $(filter tesla_vehicle,$(MOD_SET)),,protocol/tesla/vehicle_%),protocol/tesla/%)
+# TODO: telnet is boxed by the shell split (step 9); until then its sources build only when selected.
+FEATURE_EXCLUDES := $(if $(filter telnet,$(MOD_SET)),,protocol/telnet/%)
 
 FEATURE_DFLAGS += $(addprefix $(VERSION_FLAG),$(MOD_SET))
 

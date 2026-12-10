@@ -94,6 +94,12 @@
     <Filter Include="src\protocol\tesla">
       <UniqueIdentifier>{54587164-3374-4538-ad23-3865c5baffef}</UniqueIdentifier>
     </Filter>
+    <Filter Include="src\protocol\tesla\twc">
+      <UniqueIdentifier>{5ca6019e-3a09-493b-8e6b-3be3c46cdcae}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="src\protocol\tesla\vehicle">
+      <UniqueIdentifier>{35f37a93-5b8e-4a2d-849c-289dd99c4714}</UniqueIdentifier>
+    </Filter>
     <Filter Include="src\protocol\snmp">
       <UniqueIdentifier>{f9e366d8-35ce-4a70-9f0e-3ab303fb1bdb}</UniqueIdentifier>
     </Filter>
@@ -1035,35 +1041,41 @@
     <DCompile Include="src\protocol\telnet\stream.d">
       <Filter>src\protocol\telnet</Filter>
     </DCompile>
-    <DCompile Include="src\protocol\tesla\binding.d">
-      <Filter>src\protocol\tesla</Filter>
+    <DCompile Include="src\protocol\tesla\twc\binding.d">
+      <Filter>src\protocol\tesla\twc</Filter>
     </DCompile>
-    <DCompile Include="src\protocol\tesla\iface.d">
-      <Filter>src\protocol\tesla</Filter>
+    <DCompile Include="src\protocol\tesla\twc\iface.d">
+      <Filter>src\protocol\tesla\twc</Filter>
     </DCompile>
-    <DCompile Include="src\protocol\tesla\master.d">
-      <Filter>src\protocol\tesla</Filter>
+    <DCompile Include="src\protocol\tesla\twc\master.d">
+      <Filter>src\protocol\tesla\twc</Filter>
     </DCompile>
-    <DCompile Include="src\protocol\tesla\package.d">
-      <Filter>src\protocol\tesla</Filter>
+    <DCompile Include="src\protocol\tesla\twc\message.d">
+      <Filter>src\protocol\tesla\twc</Filter>
     </DCompile>
-    <DCompile Include="src\protocol\tesla\twc.d">
-      <Filter>src\protocol\tesla</Filter>
+    <DCompile Include="src\protocol\tesla\twc\package.d">
+      <Filter>src\protocol\tesla\twc</Filter>
     </DCompile>
-    <DCompile Include="src\protocol\tesla\vehicle_codec.d">
-      <Filter>src\protocol\tesla</Filter>
+    <DCompile Include="src\protocol\tesla\vehicle\codec.d">
+      <Filter>src\protocol\tesla\vehicle</Filter>
     </DCompile>
-    <DCompile Include="src\protocol\tesla\vehicle_crypto.d">
-      <Filter>src\protocol\tesla</Filter>
+    <DCompile Include="src\protocol\tesla\vehicle\crypto.d">
+      <Filter>src\protocol\tesla\vehicle</Filter>
     </DCompile>
-    <DCompile Include="src\protocol\tesla\vehicle_retry.d">
-      <Filter>src\protocol\tesla</Filter>
+    <DCompile Include="src\protocol\tesla\vehicle\device.d">
+      <Filter>src\protocol\tesla\vehicle</Filter>
     </DCompile>
-    <DCompile Include="src\protocol\tesla\vehicle_scanner.d">
-      <Filter>src\protocol\tesla</Filter>
+    <DCompile Include="src\protocol\tesla\vehicle\package.d">
+      <Filter>src\protocol\tesla\vehicle</Filter>
     </DCompile>
-    <DCompile Include="src\protocol\tesla\vehicle_session.d">
-      <Filter>src\protocol\tesla</Filter>
+    <DCompile Include="src\protocol\tesla\vehicle\retry.d">
+      <Filter>src\protocol\tesla\vehicle</Filter>
+    </DCompile>
+    <DCompile Include="src\protocol\tesla\vehicle\scanner.d">
+      <Filter>src\protocol\tesla\vehicle</Filter>
+    </DCompile>
+    <DCompile Include="src\protocol\tesla\vehicle\session.d">
+      <Filter>src\protocol\tesla\vehicle</Filter>
     </DCompile>
     <DCompile Include="src\protocol\tls\certificate.d">
       <Filter>src\protocol\tls</Filter>
@@ -2193,11 +2205,11 @@
     <None Include="src\protocol\esphome\api.proto">
       <Filter>src\protocol\esphome</Filter>
     </None>
-    <None Include="src\protocol\tesla\commands.proto">
-      <Filter>src\protocol\tesla</Filter>
+    <None Include="src\protocol\tesla\vehicle\commands.proto">
+      <Filter>src\protocol\tesla\vehicle</Filter>
     </None>
-    <None Include="src\protocol\tesla\messages.proto">
-      <Filter>src\protocol\tesla</Filter>
+    <None Include="src\protocol\tesla\vehicle\messages.proto">
+      <Filter>src\protocol\tesla\vehicle</Filter>
     </None>
     <None Include="third_party\urt\src\urt\driver\bk7231\start.S">
       <Filter>third_party\urt\src\urt\driver\bk7231</Filter>

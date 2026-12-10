@@ -1,5 +1,7 @@
 module tools.protobuf;
 
+version (protobuf):
+
 import urt.array;
 import urt.conv;
 import urt.string;

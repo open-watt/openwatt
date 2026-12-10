@@ -1,4 +1,6 @@
-module protocol.tesla.vehicle_codec;
+module protocol.tesla.vehicle.codec;
+
+version (tesla_vehicle):
 
 import urt.array;
 import urt.crypto.aes : aes_gcm_decrypt;
@@ -8,18 +10,14 @@ import urt.endian;
 import urt.result;
 import urt.uuid;
 
-import manager.features : has;
-
-import protocol.tesla.vehicle_crypto;
+import protocol.tesla.vehicle.crypto;
 
 import tools.protobuf;
 
-static assert(has!"tesla_vehicle", "Tesla vehicle BLE requires an AES-GCM/ECDH P-256 crypto backend");
-
 nothrow @nogc:
 
-mixin LoadProtobuf!"protocol/tesla/commands.proto";
-mixin LoadProtobuf!"protocol/tesla/messages.proto";
+mixin LoadProtobuf!"protocol/tesla/vehicle/commands.proto";
+mixin LoadProtobuf!"protocol/tesla/vehicle/messages.proto";
 
 // TODO: support borrowed protobuf byte fields (see TODO.md).
 
@@ -550,7 +548,6 @@ unittest
     tampered.message.signature_data.value.aes_gcm_response.value.tag.value[0] ^= 1;
     Array!ubyte rejected;
     assert(!decrypt_routable_response(tampered, K[], "5YJ30123456789ABC", request_tag[], rejected));
-
 
 }
 

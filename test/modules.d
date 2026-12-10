@@ -56,6 +56,9 @@ int main(string[] args)
     expect("tesla without http", ["MODULES=tesla_vehicle"], ["tesla_vehicle", "aes_gcm", "ecdsa"], ["http_client"]);
     expect("legacy http client", ["HTTP_CLIENT=0"], ["tesla_vehicle", "ble"], ["http_client"]);
     expect("ecdsa removed", ["BOARD_WITHOUT=ecdsa", "MODULES=tesla_vehicle tls"], [], [], "BOARD_WITHOUT=ecdsa: required by tesla_vehicle (MODULES)");
+    built("tesla vehicle alone", ["MODULES=tesla_vehicle"], ["tesla_vehicle"], ["tesla_twc"]);
+    built("tesla twc alone", ["MODULES=tesla_twc"], ["tesla_twc"], ["tesla_vehicle"]);
+    built("tesla vehicle removed", ["WITHOUT=tesla_vehicle"], ["tesla_twc"], ["tesla_vehicle"]);
 
     if (failures.length)
     {
@@ -80,6 +83,25 @@ Explain explain(string[] args...)
         if (line.length)
             e.modules[line.split[0]] = line;
     return e;
+}
+
+string[] versions(string[] args...)
+{
+    auto r = execute(make ~ args ~ "module-versions");
+    return r.status == 0 ? r.output.strip.split(";") : null;
+}
+
+void built(string step, string[] args, string[] has, string[] lacks)
+{
+    auto v = versions(args);
+    if (!v.length)
+        failures ~= step ~ ": make module-versions failed";
+    foreach (m; has)
+        if (!v.canFind(m))
+            failures ~= step ~ ": " ~ m ~ " not built";
+    foreach (m; lacks)
+        if (v.canFind(m))
+            failures ~= step ~ ": " ~ m ~ " built";
 }
 
 string tail(string s) => s.strip[s.strip.length > 300 ? $ - 300 : 0 .. $];

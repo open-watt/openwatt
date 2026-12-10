@@ -1,4 +1,6 @@
-module protocol.tesla.master;
+module protocol.tesla.twc.master;
+
+version (tesla_twc):
 
 import urt.array;
 import urt.endian;
@@ -13,9 +15,9 @@ import manager;
 import manager.base;
 import manager.collection;
 
-import protocol.tesla.binding;
-import protocol.tesla.iface;
-import protocol.tesla.twc;
+import protocol.tesla.twc.binding;
+import protocol.tesla.twc.iface;
+import protocol.tesla.twc.message;
 
 import router.iface;
 import router.iface.packet;

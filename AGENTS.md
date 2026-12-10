@@ -389,13 +389,14 @@ Protocol implementations. Several protocols carry their own packet interface (`i
 **Industrial bus / fieldbus:**
 - **Modbus** (`protocol/modbus/`): RTU, TCP and ASCII framing. `iface.d` is the packet interface (CRC, sequence correlation, address translation via [[modbus_server_map_is_arp]]); `package.d` issues requests and tracks them (`ModbusRequestState`); `binding.d` bridges to the data model with register batching and adaptive polling; `sunspec.d` decodes SunSpec models; `node.d` / `message.d` are the shared data types. Future direction: [[modbus_l2_l3_split_trajectory]].
 - **CAN** (`protocol/can/`): CAN bus packet interface plus event-driven binding.
-- **Tesla** (`protocol/tesla/`): TWC (Tesla Wall Connector) master/slave. `iface.d` framing, `master.d` heartbeat round-robin, `binding.d` direct value push, `twc.d` device model. (Tesla *vehicle* BLE lives under `protocol/ble/` — see [[tesla_ble_architecture]].)
+- **Tesla TWC** (`protocol/tesla/twc/`, module `tesla_twc`): Tesla Wall Connector master/slave over RS485. `iface.d` framing, `message.d` wire messages, `master.d` heartbeat round-robin, `binding.d` direct value push.
+- **Tesla vehicle** (`protocol/tesla/vehicle/`, module `tesla_vehicle`): BLE vehicle sessions over the `ble` interface. `scanner.d` spots known VINs in adverts and spawns a session per vehicle, `session.d` runs the signed command session, `codec.d` / `crypto.d` frame and sign it from `commands.proto` / `messages.proto`, `device.d` builds the device model (NHTSA lookup only with `http_client`), `retry.d` backs off. See [[tesla_ble_architecture]].
 - **GoodWe** (`protocol/goodwe/`): AA55 vendor protocol decoder + binding.
 
 **Wireless / radio:**
 - **Zigbee** (`protocol/zigbee/`): full stack — `iface.d` packet interface, `aps.d` APS layer, `coordinator.d` network formation / security / join handling, `router.d` ZDO base, `controller.d` async node-interview loop, `client.d` runtime Node/Endpoint objects, `zcl.d` / `zdo.d` cluster and discovery handling.
 - **EZSP** (`protocol/ezsp/`): EmberZNet Serial Protocol driver — `client.d` command queue, `ashv2.d` ASHv2 framing over serial (BaseInterface), `commands.d` command definitions. Consumed by Zigbee, not used standalone.
-- **BLE** (`protocol/ble/`): Bluetooth LE link layer as a packet interface, advert dispatch, client/device objects. Tesla vehicle session logic also lives here (see [[tesla_ble_architecture]]).
+- **BLE** (`protocol/ble/`): Bluetooth LE link layer as a packet interface, advert dispatch, client/device objects.
 
 **IP stack and transports:**
 - **IP** (`protocol/ip/`): in-tree IPv4/IPv6 stack — `stack.d`, `address.d`, `route.d`, `arp.d`, `neighbour.d`, `icmp.d`, `firewall.d`, `pool.d`, `socket.d`. `tcp.d` / `udp.d` are the transports; `tcp_stream.d` / `udp_stream.d` expose them as router Streams. `client.d` is the `IPClient` helper used by protocols that need a TCP (or, when TLS is built, TLS-over-TCP) outbound connection.
