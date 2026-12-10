@@ -2648,16 +2648,13 @@ Hanging improvements to the three RouterBOOT boards: the hEX S (RB760iGS, MT7621
   as base 36 would give each a collision-free ID by one rule, at the cost of every hEX S's ID.
 - **The hAP images link with GNU ld**, which has no identical-code folding. The hAP ac2 runtime
   was 224 KB smaller linked by LDC's lld with `--icf=all`.
-- **The hAP ac2 is still one conduit.** The hEX S and the hAP ax2 present their switch as uRT
-  front ports; the ac2 runs one conduit port plus `driver.switches` and the `SwitchService` in
-  `hap_ac2.d`. Move the QCA8K behind `eth_ports` and `eth_set_port_groups` in uRT, then delete
-  `driver.switches` and `urt.driver.qualcomm.ethernet`.
-- **The hAP ac2 switch never learns addresses.** It runs one domain with learning off, so every
-  jack-to-jack frame floods to all jacks and to the CPU's EDMA ring. Program the CPU port and
-  enable learning.
 - **The hAP boards poll for link.** No link interrupt is wired from the ac2's QCA8K or the ax2's
-  PHYs. The ac2 polls from a 100 ms timer; the ax2 samples its PHYs when the MAC is serviced, so a
-  link change can wait for the 1 s heartbeat. Find the interrupts.
+  PHYs. `urt.driver.qualcomm.ethernet` samples link when the MAC is serviced, at most every
+  100 ms, so a link change can wait for the 1 s heartbeat. Find the interrupts.
+- **The hAP boards bridge their jacks in software.** `default.conf` puts `ether1..5` in a bridge
+  with every port standalone; once `/interface/switch` lands, group them in hardware with
+  `eth_set_port_groups`. A group already forwards its floods in hardware while still showing them
+  to the CPU, so whatever bridges grouped ports in software must not flood them again.
 - **The NOR read and the soft_config CRC have no test.** uRT's former on-target test of them was not
   carried over to `driver.routerboot`.
 - **A crash record keeps no detail.** Each board keeps its reset record in DDR that RouterBOOT
@@ -2756,6 +2753,53 @@ telnet console and passes Ethernet loopback on hardware.
   the flash on every call. The whole copy (4 KB on the hEX S, 8 KB on the ac2) stays in BSS to
   serve two tags.
 - **No Wi-Fi.** Both radios are unsupported.
+- **The five front ports have not run on hardware.** The conduit bring-up did: PSGMII
+  calibration, the EDMA rings, transmit to all five ports through the descriptor's port bitmap
+  with one flooding domain, and link read from the ESS port status registers. New and unproven
+  on the board:
+  - receive attribution by the return descriptor's port id, RRD word 1 bits 12 to 14 (OpenWrt
+    `essedma/edma.c`, `ipqess.c`);
+  - transmit to one port by the descriptor's from-CPU bit 25 with one bit of the port bitmap
+    (OpenWrt `702-net-ipqess-Add-out-of-band-DSA-tagging-support.patch`, and the RSTP path of
+    `essedma/edma.c`, which runs with the port headers off as here);
+  - isolation by the port lookup members alone: a standalone port holds the CPU with learning
+    off, a group holds the CPU and its members with learning on (`qca8k_port_bridge_join`), and
+    the flood destinations in GLOBAL_FW_CTRL1 stay at every port as the conduit had them;
+  - the address flush of one port, ATU function 5 with a port (`qca8k_port_fast_age`);
+  - the jack order, `ether1` as ESS port 5 down to `ether5` as port 1 (OpenWrt
+    `qcom-ipq4018-hap-ac2.dts` with `707-arm-dts-ipq4019-add-switch-node.patch`);
+  - bring-up clocked by `eth_service` in place of the board's timer.
+  Check in order: the ports come up within a second or two of boot; each jack links alone and
+  reports its own speed; `ether1..5` are the jacks so labelled; DHCP completes on a lone jack; a
+  frame sent on one port leaves no other jack; two standalone jacks do not reach each other
+  without the software bridge; `eth_set_port_groups` returns success, grouped jacks forward with
+  the CPU idle, their broadcasts still arrive attributed to the source port, and a jack moved
+  out of a group stops receiving its unicast at once.
+- **The ESS address table is shared by every forwarding domain.** A frame arriving on one domain
+  for an address learned in another matches the table, finds its destination outside the ingress
+  port's members and is dropped, where the contract wants it at the CPU. It bites when software
+  bridges a hardware group to a port outside it, or a host moves from a group to a standalone
+  port before its entry ages. Standalone ports never learn, so the all-standalone default is
+  clear of it. `qca8k_port_fdb_add` files untagged addresses under the port's default VID, which
+  suggests a default VID per domain (PORT_VLAN_CTRL0) would split the table; what is missing is
+  proof that lookup keys on that VID with 802.1Q mode off, and what egress then does to the tag.
+- **A port group floods frames addressed to the CPU**, as on the ax2: the CPU port does not
+  learn, so OpenWatt's addresses are unknown unicast. Load a static entry per address toward
+  port 0 (ATU function 2, `qca8k_fdb_add`).
+- **The ESS port MACs follow in-band status.** They run with LINK_AUTO from switch start, open
+  or not, and the driver reads link, speed and duplex back from PORT_STATUS, as the conduit did.
+  OpenWrt does neither: `ar40xx.c` polls each PHY's status register over MDIO, forces the MAC
+  and works around stuck queues (its "qm error" check), and `qca8k-ipq4019.c` forces the MAC
+  from phylib. If a link sticks or flaps, read the PHYs as the IPQ6010 `port_link` does; the
+  MDIO controller is the same.
+- **Bring-up spins the main loop.** The PSGMII calibration takes about half a second of timed
+  steps, and `eth_service` reports work remaining until it ends so that it is called again at
+  once. uRT's timer should clock it. A calibration that times out waits a second, during which
+  `eth_open` and `eth_set_port_groups` are refused.
+- **uRT's ipq4018 driver holds hAP ac2 board facts**: the jack order, the PSGMII PHY's MDIO
+  address and the TCSR interface select. They belong to the board once a second IPQ4018 board
+  exists.
+- **Frames the return descriptor attributes to no port are dropped uncounted.**
 
 #### hAP ax2
 

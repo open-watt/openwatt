@@ -136,12 +136,6 @@ ModuleRegistration[] collect_modules()
         result ~= collect_module!(driver.boards.smartevse)();
     }
 
-    version (HapAc2)
-    {
-        import driver.boards.hap_ac2;
-        result ~= collect_module!(driver.boards.hap_ac2)();
-    }
-
     version (linux)
     {
         import driver.linux.fdwatch;
