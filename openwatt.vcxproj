@@ -75,6 +75,7 @@
     <DCompile Include="src\apps\ota\package.d" />
     <DCompile Include="src\devices\goodwe\scanner.d" />
     <DCompile Include="src\driver\baremetal\ble.d" />
+    <DCompile Include="src\driver\baremetal\eth_switch.d" />
     <DCompile Include="src\driver\baremetal\ethernet.d" />
     <DCompile Include="src\driver\baremetal\sfp.d" />
     <DCompile Include="src\driver\baremetal\system.d" />
