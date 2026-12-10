@@ -1,28 +1,54 @@
 // MikroTik RouterBOOT's factory data: the board's serial, MACs and model as tagged records in flash.
 module driver.routerboot;
 
-version (RouterBoot):
-
 import urt.endian : littleEndianToNative, nativeToLittleEndian;
 import urt.hash : fnv1a64;
 
-version (MT7621)
-    import urt.driver.mt7621.ethernet : set_base_address;
-else version (Qualcomm)
-    import urt.driver.qualcomm.ethernet : set_base_address = set_conduit_address;
-
 nothrow @nogc:
 
-void routerboot_init_ethernet()
+version (RouterBoot)
 {
-    ubyte[6] address;
-    if (board_base_mac(address))
-        set_base_address(address);
+    void routerboot_init_ethernet()
+    {
+        version (MT7621)
+            import urt.driver.mt7621.ethernet : set_base_address;
+        else version (Qualcomm)
+            import urt.driver.qualcomm.ethernet : set_base_address = set_conduit_address;
+
+        ubyte[6] address;
+        if (board_base_mac(address))
+            set_base_address(address);
+    }
+
+    ulong board_unique_id()
+    {
+        ubyte[6] mac = void;
+        return unique_id(hard_config_tag(Tag.serial), board_base_mac(mac) ? mac[] : null);
+    }
+
+    bool board_base_mac(ref ubyte[6] address) => base_mac(hard_config_tag(Tag.mac_address), address);
 }
 
-ulong board_unique_id()
+version (MT7621)
 {
-    auto serial = hard_config_tag(Tag.serial);
+    enum bool has_netboot = true;
+
+    // Arms RouterBOOT's "try Ethernet once, then NAND" for the next reset; RouterBOOT disarms it itself.
+    bool system_reset_to_netboot()
+    {
+        import urt.driver.reset : ResetMark, reset_record_mark, system_reset;
+
+        if (!netboot_once())
+            return false;
+        reset_record_mark(ResetMark.deliberate);
+        system_reset();
+    }
+}
+
+private:
+
+ulong unique_id(const(ubyte)[] serial, const(ubyte)[] mac)
+{
     foreach (i, c; serial)
     {
         if (c == 0)
@@ -61,40 +87,19 @@ ulong board_unique_id()
         }
     }
 
-    ubyte[6] mac = void;
-    if (!board_base_mac(mac))
-        return 0;
     ulong id;
     foreach (b; mac)
         id = id << 8 | b;
     return id;
 }
 
-bool board_base_mac(ref ubyte[6] address)
+bool base_mac(const(ubyte)[] mac, ref ubyte[6] address)
 {
-    const mac = hard_config_tag(Tag.mac_address);
     if (mac.length < address.length || (mac[0] & 1) || mac[0 .. address.length] == ubyte[6].init[])
         return false;
     address[] = mac[0 .. address.length];
     return true;
 }
-
-version (MT7621)
-{
-    enum bool has_netboot = true;
-
-    // Arms RouterBOOT's "try Ethernet once, then NAND" for the next reset; RouterBOOT disarms it itself.
-    bool system_reset_to_netboot()
-    {
-        import urt.driver.reset : system_reset;
-
-        if (!netboot_once())
-            return false;
-        system_reset();
-    }
-}
-
-private:
 
 enum Tag : ushort
 {
@@ -103,8 +108,6 @@ enum Tag : ushort
 }
 
 enum uint hard_config_magic = 0x6472_6148;
-
-const(ubyte)[] hard_config_tag(ushort tag) => find_tag(hard_config(), tag);
 
 const(ubyte)[] find_tag(const(ubyte)[] records, ushort tag)
 {
@@ -122,6 +125,9 @@ const(ubyte)[] find_tag(const(ubyte)[] records, ushort tag)
     }
     return null;
 }
+
+version (RouterBoot)
+    const(ubyte)[] hard_config_tag(ushort tag) => find_tag(hard_config(), tag);
 
 version (IPQ6010)
 {
@@ -141,7 +147,7 @@ version (IPQ6010)
         return data[4 .. $];
     }
 }
-else
+else version (RouterBoot)
 {
     version (MT7621)
         alias Copy = ubyte[sector_size];
@@ -298,4 +304,33 @@ else version (HapAc2)
         while (mtime_read() - start < mtime_freq_hz / 2_000_000)
         {}
     }
+}
+
+unittest
+{
+    static immutable ubyte[] records = [
+        0x04, 0x00, 0x06, 0x00, 0x48, 0xa9, 0x8a, 0x6e, 0x3d, 0x8d, 0xff, 0xff,
+        0x0b, 0x00, 0x0c, 0x00, 'H', 'C', 'Q', '0', '8', 'A', 'B', 'C', 'D', 'E', 0, 0,
+        0x00, 0x00, 0x00, 0x00];
+    assert(find_tag(records, Tag.mac_address) == records[4 .. 10]);
+    assert(find_tag(records, Tag.serial) == records[16 .. 28]);
+    assert(find_tag(records, 0x05) is null);
+    assert(find_tag(records[0 .. 8], Tag.mac_address) is null);
+    assert(find_tag(records[12 .. 20], Tag.serial) is null);
+    static immutable ubyte[] erased = [0xff, 0xff, 0xff, 0xff, 0x04, 0x00, 0x06, 0x00];
+    assert(find_tag(erased, Tag.mac_address) is null);
+
+    ubyte[6] mac;
+    assert(base_mac(records[4 .. 10], mac) && mac[] == records[4 .. 10]);
+    assert(!base_mac(records[4 .. 9], mac));
+    static immutable ubyte[6] multicast = [0x01, 0, 0, 0, 0, 1], zero = 0;
+    assert(!base_mac(multicast[], mac));
+    assert(!base_mac(zero[], mac));
+
+    assert(unique_id(cast(const(ubyte)[])"8C1A2B3D", null) == 0x8C1A2B3D);
+    assert(unique_id(cast(const(ubyte)[])"8c1a2b3d\0\0", null) == 0x8C1A2B3D);
+    assert(unique_id(records[16 .. 28], null) == fnv1a64(cast(const(ubyte)[])"HCQ08ABCDE"));
+    assert(unique_id(cast(const(ubyte)[])"0000", mac[]) == fnv1a64(cast(const(ubyte)[])"0000"));
+    assert(unique_id(cast(const(ubyte)[])"HC Q", records[4 .. 10]) == 0x48a98a6e3d8d);
+    assert(unique_id(null, null) == 0);
 }

@@ -4,7 +4,8 @@ import struct
 import sys
 from pathlib import Path
 
-MACHINES = {1: (40, "ARM"), 2: (183, "AArch64")}
+# The ARM startup never enables CP10 or CP11, so its image must be soft-float EABI5.
+MACHINES = {1: (40, "ARM", 0x05000200), 2: (183, "AArch64", 0)}
 
 
 def check(image, load_address):
@@ -12,11 +13,13 @@ def check(image, load_address):
     if ident[:4] != b"\x7fELF" or ident[4] not in MACHINES or ident[5:7] != b"\x01\x01":
         raise ValueError("expected a little-endian ARM or AArch64 ELF")
     wide = ident[4] == 2
-    machine, name = MACHINES[ident[4]]
+    machine, name, expected_flags = MACHINES[ident[4]]
     header = "<HHIQQQIHHHHHH" if wide else "<HHIIIIIHHHHHH"
-    kind, e_machine, version, entry, phoff, _, _, ehsize, phsize, phnum, *_ = struct.unpack_from(header, image, 16)
+    kind, e_machine, version, entry, phoff, _, e_flags, ehsize, phsize, phnum, *_ = struct.unpack_from(header, image, 16)
     if (kind, e_machine, version) != (2, machine, 1):
         raise ValueError(f"expected an {name} executable")
+    if e_flags != expected_flags:
+        raise ValueError(f"expected {name} ELF flags {expected_flags:#x}, found {e_flags:#x}")
     if (entry, phoff, ehsize, phsize, phnum) != ((load_address, 64, 64, 56, 1) if wide else (load_address, 52, 52, 32, 1)):
         raise ValueError("expected RouterBOOT entry address and one ELF program header")
 

@@ -34,13 +34,19 @@ SECTIONS
         BYTE(0)
         _image_end = .;
     } :image
+    .persist (runtime_load_address - 4K) (NOLOAD) : {
+        _persist_start = .;
+        *(.persist .persist.*)
+        _persist_end = .;
+    } :NONE
+    __reset_record = runtime_load_address - 16;
     /* IPQ6018 default DDR profile: bootloader, SBL, TZ, SMEM, Q6 and dump areas. */
     __firmware_start = 0x4a100000;
     __firmware_end = 0x50200000;
     __heap_start = __firmware_end;
     __heap_end = 0x40000000 + ddr_size;
     __low_ram_start = 0x41000000; /* NSS occupies the first 16 MiB of DDR. */
-    __low_ram_end = runtime_load_address + runtime_load_bias;
+    __low_ram_end = runtime_load_address + runtime_load_bias - 4K;
     __image_ram_start = ALIGN(_image_end + runtime_load_bias, 4096);
     __image_ram_end = runtime_readonly_block;
     __snapshot_ram_start = runtime_readonly_block + 2M;
@@ -50,6 +56,8 @@ SECTIONS
            "Invalid board DDR reservations")
     /DISCARD/ : { *(.note*) *(.eh_frame*) *(.comment) }
 }
+
+ASSERT(_persist_end <= __reset_record, "IPQ6010 @persist overflows the page below the runtime")
 
 ASSERT((runtime_load_address & 0xfff) == 0 && _text_start == runtime_load_address,
        "Runtime load address must match the page-aligned image start")
