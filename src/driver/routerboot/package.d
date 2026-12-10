@@ -18,11 +18,6 @@ void routerboot_init_ethernet()
     ubyte[6] address;
     if (board_base_mac(address))
         set_base_address(address);
-    version (IPQ4018)
-    {
-        import urt.driver.ipq4018.datapath : set_boot_frame_test;
-        set_boot_frame_test(&is_netboot_ack);
-    }
 }
 
 ulong board_unique_id()
@@ -100,18 +95,6 @@ version (MT7621)
 }
 
 private:
-
-version (IPQ4018)
-{
-    // RouterBOOT's last transmit before it runs the image is the TFTP ACK of the image's final block.
-    bool is_netboot_ack(scope const(ubyte)[] frame)
-    {
-        if (frame.length < 46 || frame.length > 64)
-            return false;
-        const udp = 14 + size_t(frame[14] & 15) * 4;
-        return frame[12] == 8 && frame[13] == 0 && (frame[14] >> 4) == 4 && frame[23] == 17 && udp >= 34 && udp + 12 <= frame.length && frame[udp + 4] == 0 && frame[udp + 5] == 12 && frame[udp + 8] == 0 && frame[udp + 9] == 4;
-    }
-}
 
 enum Tag : ushort
 {

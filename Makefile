@@ -108,7 +108,7 @@ ifeq ($(PLATFORM),ipq6010)
     IPQ6010_LD := platforms/ipq6010/runtime.ld
     IPQ6010_LAYOUT := -Wl,--defsym=runtime_load_address=$(ROUTERBOOT_LOAD_ADDRESS),--defsym=runtime_load_bias=$(ROUTERBOOT_LOAD_BIAS) \
         -Wl,--defsym=runtime_readonly_block=$(ROUTERBOOT_FLASH_SNAPSHOT_BASE),--defsym=routerboot_hard_config_offset=$(ROUTERBOOT_HARD_CONFIG_OFFSET) \
-        -Wl,--defsym=routerboot_hard_config_size=$(ROUTERBOOT_HARD_CONFIG_SIZE)
+        -Wl,--defsym=routerboot_hard_config_size=$(ROUTERBOOT_HARD_CONFIG_SIZE),--defsym=ddr_size=$(subst MB,M,$(BOARD_RAM_SIZE))
     D_OUTPUT := $(OBJDIR)/openwatt.o
 endif
 
@@ -480,7 +480,7 @@ $(OBJDIR)/netboot.o: $(IPQ4018_DIR)/netboot.S $(OBJDIR)/runtime.bin
 	$(BAREMETAL_GCC) $(BAREMETAL_CFLAGS) -DPAYLOAD='"$(OBJDIR)/runtime.bin"' -c -o $@ $<
 
 $(TARGETDIR)/kernel: $(OBJDIR)/netboot.o $(IPQ4018_DIR)/routerboot.ld $(ROUTERBOOT_ELF_CHECK)
-	$(BAREMETAL_GCC:-gcc=-ld) --build-id=none --no-warn-rwx-segments -s -z max-page-size=4096 --defsym=runtime_base=$(BOARD_RUNTIME_BASE) --defsym=runtime_scratch=$(BOARD_RUNTIME_BASE)+$(BOARD_RUNTIME_RAM_SIZE)-4096 -T $(IPQ4018_DIR)/routerboot.ld -o $@ $<
+	$(BAREMETAL_GCC:-gcc=-ld) --build-id=none --no-warn-rwx-segments -s -z max-page-size=4096 --defsym=runtime_base=$(BOARD_RUNTIME_BASE) --defsym=runtime_scratch='$(BOARD_RUNTIME_BASE)+$(BOARD_RUNTIME_RAM_SIZE)-4096' -T $(IPQ4018_DIR)/routerboot.ld -o $@ $<
 	python3 $(ROUTERBOOT_ELF_CHECK) $@ 0
 endif
 
@@ -603,7 +603,7 @@ ifneq ($(filter rp2350 stm32%,$(PLATFORM)),)
 endif
 ifeq ($(PLATFORM),ipq4018)
 	$(BAREMETAL_GCC) $(BAREMETAL_CFLAGS) --specs=picolibc.specs -nostartfiles -Wl,--gc-sections,--build-id=none,--no-warn-rwx-segments \
-	    -Wl,--defsym=runtime_base=$(BOARD_RUNTIME_BASE),--defsym=runtime_ram_size=$(BOARD_RUNTIME_RAM_SIZE),--defsym=ddr_size=$(subst MB,M,$(BOARD_RAM_SIZE)) -T $(IPQ4018_LD) \
+	    -Wl,--defsym=runtime_base=$(BOARD_RUNTIME_BASE),--defsym=runtime_ram_size='$(BOARD_RUNTIME_RAM_SIZE)',--defsym=ddr_size=$(subst MB,M,$(BOARD_RAM_SIZE)) -T $(IPQ4018_LD) \
 	    -o $@ $(BAREMETAL_OBJS) $(D_OUTPUT) $(VENDOR_OBJS) -lm
 else ifeq ($(PLATFORM),ipq6010)
 	$(BAREMETAL_GCC) -nostartfiles -specs=nosys.specs -Wl,--gc-sections,--build-id=none,--no-warn-rwx-segments \

@@ -25,10 +25,8 @@ SECTIONS
     .arena : {
         . = ALIGN(4096);
         _translation_tables = .;
-        . += 28672;
-        __heap_start = .;
-        . += 2M;
-        __heap_end = .;
+        /* L1, two L2s, two image boundaries at each alias, one firmware boundary. */
+        . += 8 * 4096;
         _stack_low = .;
         . += 64K;
         _stack_top = .;
@@ -36,6 +34,20 @@ SECTIONS
         BYTE(0)
         _image_end = .;
     } :image
+    /* IPQ6018 default DDR profile: bootloader, SBL, TZ, SMEM, Q6 and dump areas. */
+    __firmware_start = 0x4a100000;
+    __firmware_end = 0x50200000;
+    __heap_start = __firmware_end;
+    __heap_end = 0x40000000 + ddr_size;
+    __low_ram_start = 0x41000000; /* NSS occupies the first 16 MiB of DDR. */
+    __low_ram_end = runtime_load_address + runtime_load_bias;
+    __image_ram_start = ALIGN(_image_end + runtime_load_bias, 4096);
+    __image_ram_end = runtime_readonly_block;
+    __snapshot_ram_start = runtime_readonly_block + 2M;
+    __snapshot_ram_end = __firmware_start;
+    ASSERT(__low_ram_end >= __low_ram_start && __image_ram_end >= __image_ram_start &&
+           __snapshot_ram_end > __snapshot_ram_start && __heap_end > __heap_start,
+           "Invalid board DDR reservations")
     /DISCARD/ : { *(.note*) *(.eh_frame*) *(.comment) }
 }
 
