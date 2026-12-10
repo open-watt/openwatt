@@ -164,6 +164,11 @@ nothrow @nogc:
         }
     }
 
+    final void set_member_hw_domain(size_t i, ubyte domain)
+    {
+        _members[i].hw_domain = domain;
+    }
+
     final void attach_cpu_port(CpuPortSink sink)
     {
         _cpu.send = sink;
@@ -697,6 +702,7 @@ private:
             return packet_free(packet);
 
         bool is_eth = packet.type == PacketType.ethernet;
+        ubyte src_domain = src_port < _members.length ? _members[src_port].hw_domain : 0;
 
         ulong address = destination_address(packet);
         if (!address.is_multicast_address)
@@ -727,7 +733,7 @@ private:
                     if (_cpu.active && src_port != _cpu_port)
                         _cpu.send(packet);
                 }
-                else if (_members[dst_port].iface.running)
+                else if (_members[dst_port].iface.running && !(src_domain && _members[dst_port].hw_domain == src_domain))
                 {
                     if (_vlan_filtering && !prepare_egress(packet, _members[dst_port]))
                         return packet_free(packet);
@@ -742,7 +748,7 @@ private:
         // broadcast, or unknown destination: flood within the packet's switching domain
         foreach (i, ref member; _members)
         {
-            if (i == src_port || member.offloaded || !member.iface.running)
+            if (i == src_port || member.offloaded || !member.iface.running || (src_domain && member.hw_domain == src_domain))
                 continue;
             bool eth_member = (member.iface.caps & InterfaceCaps.ethernet) != 0;
             if (eth_member != is_eth)
@@ -1115,6 +1121,7 @@ private:
     ObjectRef!BaseInterface _iface;
     BridgePortConfig _config;
     bool offloaded;
+    ubyte hw_domain;
 
     BaseInterface iface()
         => _iface;
@@ -1157,6 +1164,7 @@ private:
         if (_iface && _iface._master.name[] == bridge)
             _iface.set_master(ObjectRef!BaseInterface.init, 0);
         offloaded = false;
+        hw_domain = 0;
     }
 
     void endpoint_created()
@@ -1258,6 +1266,7 @@ private:
                 if (auto b = port.bridge_object())
                     b.detach_port(port);
                 port.offloaded = false;
+                port.hw_domain = 0;
             }
         }
     }
@@ -1581,5 +1590,52 @@ unittest
             second.destroy();
         }
     }
+
+    master = Collection!BridgeInterface().create("bridge-test-domain");
+    port = Collection!BridgePort().alloc("bridge-test-domain-port");
+    assert(port.bridge(master.name[]) is null);
+    assert(port.interface_name(member.name[]) is null);
+    Collection!BridgePort().add(port);
+    member.start();
+    auto peer = Collection!TestPort().create("bridge-test-peer");
+    auto peer_port = Collection!BridgePort().alloc("bridge-test-peer-port");
+    assert(peer_port.bridge(master.name[]) is null);
+    assert(peer_port.interface_name(peer.name[]) is null);
+    Collection!BridgePort().add(peer_port);
+    peer.start();
+
+    StackPacket flood;
+    ref flood_frame = flood.init!Ethernet(null);
+    flood_frame.src = MACAddress(2, 0, 0, 0, 0, 1);
+    flood_frame.dst = MACAddress(0xff, 0xff, 0xff, 0xff, 0xff, 0xff);
+    StackPacket answer;
+    ref answer_frame = answer.init!Ethernet(null);
+    answer_frame.src = MACAddress(2, 0, 0, 0, 0, 2);
+    answer_frame.dst = flood_frame.dst;
+
+    uint peer_sends = peer.sends, member_sends = member.sends;
+    ulong delivered = master.rx_packets;
+    member.receive(&flood.packet);
+    assert(peer.sends == peer_sends + 1 && master.rx_packets == delivered + 1);
+    master.set_member_hw_domain(0, 1);
+    master.set_member_hw_domain(1, 1);
+    member.receive(&flood.packet);
+    peer.receive(&answer.packet);
+    assert(peer.sends == peer_sends + 1 && member.sends == member_sends && master.rx_packets == delivered + 3);
+    flood_frame.dst = answer_frame.src;
+    member.receive(&flood.packet);
+    assert(peer.sends == peer_sends + 1);
+    master.set_member_hw_domain(1, 2);
+    member.receive(&flood.packet);
+    assert(peer.sends == peer_sends + 2);
+    master.set_member_hw_domain(1, 1);
+    flood_frame.src = master.mac;
+    flood_frame.dst = answer_frame.dst;
+    assert(master.transmit(&flood.packet, null, null) == 0);
+    assert(peer.sends == peer_sends + 3 && member.sends == member_sends + 1);
+    peer_port.destroy();
+    peer.destroy();
+    port.destroy();
+    master.destroy();
     member.destroy();
 }
