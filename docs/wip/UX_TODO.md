@@ -10,6 +10,14 @@ serial parses, any other printable serial hashes, and the MAC stands in otherwis
 to parse only exactly 12 uppercase hex digits and fall back to the MAC, so a hEX S with any other
 serial, or a hAP ax2 with a hex one, gets a new ID and appears as a new node.
 
+## 2026-12-04: a Zigbee interface has one of two foundations
+
+- `/interface/zigbee` gains `wpan` (a wpan interface name) and `extended-pan-id` beside
+  `ezsp-client`. Exactly one of `ezsp-client` and `wpan` is set on an interface; setting one
+  clears the other. Offer both in an interface editor and show whichever is set.
+- A build may carry only one of them, so do not assume `ezsp-client` exists: take the property
+  list from the schema.
+
 ## 2026-12-01: charge-session estimates move from the vehicle to the energy device
 
 - `battery.session_delivered` and `battery.soc_floor` no longer appear on a `Vehicle` device.

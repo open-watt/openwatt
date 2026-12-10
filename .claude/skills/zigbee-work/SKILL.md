@@ -29,8 +29,10 @@ You are working on the Zigbee subsystem of OpenWatt. This skill provides deep ar
 ```
 ZigbeeInterface (protocol/zigbee/iface.d)
     ├── owns _backend: ZigbeeBackend, chosen by the property set last
-    │     └── EzspBackend (ezsp.d, module zigbee_ezsp): ezsp-client=, the NCP runs NWK + APS;
-    │           status_handler() ← EZSP_StackStatusHandler, counter polling (200ms idle, 2s max)
+    │     ├── EzspBackend (ezsp.d, module zigbee_ezsp): ezsp-client=, the NCP runs NWK + APS;
+    │     │     status_handler() ← EZSP_StackStatusHandler, counter polling (200ms idle, 2s max)
+    │     └── NwkBackend (nwk/, module zigbee_nwk): wpan=, native end device;
+    │           ApsLayer (nwk/aps.d) over NwkLayer (nwk/layer.d) over WpanInterface
     ├── _coordinator: ZigbeeCoordinator (network mgmt, zigbee_ezsp only)
     ├── _queue (PriorityPacketQueue), _pending (Map tag→PendingMessage)
     └── _network_up, set by the backend

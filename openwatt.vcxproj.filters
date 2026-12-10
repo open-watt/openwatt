@@ -109,6 +109,9 @@
     <Filter Include="src\protocol\zigbee">
       <UniqueIdentifier>{ba691bb2-9acf-4496-a2e1-134bf2130294}</UniqueIdentifier>
     </Filter>
+    <Filter Include="src\protocol\zigbee\nwk">
+      <UniqueIdentifier>{2311c1f4-f75f-4e35-bd5e-609da54b8ab7}</UniqueIdentifier>
+    </Filter>
     <Filter Include="src\protocol\dhcp">
       <UniqueIdentifier>{2a4b1e7e-1f0c-4a44-9c2b-37c3f0fb9b1d}</UniqueIdentifier>
     </Filter>
@@ -1091,6 +1094,24 @@
     </DCompile>
     <DCompile Include="src\protocol\zigbee\iface.d">
       <Filter>src\protocol\zigbee</Filter>
+    </DCompile>
+    <DCompile Include="src\protocol\zigbee\nwk\aps.d">
+      <Filter>src\protocol\zigbee\nwk</Filter>
+    </DCompile>
+    <DCompile Include="src\protocol\zigbee\nwk\frame.d">
+      <Filter>src\protocol\zigbee\nwk</Filter>
+    </DCompile>
+    <DCompile Include="src\protocol\zigbee\nwk\layer.d">
+      <Filter>src\protocol\zigbee\nwk</Filter>
+    </DCompile>
+    <DCompile Include="src\protocol\zigbee\nwk\mac.d">
+      <Filter>src\protocol\zigbee\nwk</Filter>
+    </DCompile>
+    <DCompile Include="src\protocol\zigbee\nwk\package.d">
+      <Filter>src\protocol\zigbee\nwk</Filter>
+    </DCompile>
+    <DCompile Include="src\protocol\zigbee\nwk\security.d">
+      <Filter>src\protocol\zigbee\nwk</Filter>
     </DCompile>
     <DCompile Include="src\protocol\zigbee\package.d">
       <Filter>src\protocol\zigbee</Filter>

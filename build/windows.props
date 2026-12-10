@@ -3,7 +3,7 @@
 <Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemDefinitionGroup>
     <DCompile>
-      <VersionIdentifiers>aes_gcm;api;automation;ble;bridge;can;cpc;dhcp_client;dhcp_server;dns;ecdsa;energy;esphome;ethernet;ezsp;fs;full;goodwe;gpio;http_binding;http_client;http_files;http_server;i2c;inet;inet6;ip_forward;ip_stack;ipv6_ra;modbus;mqtt;mqtt_broker;ntp;obd;ota;pcap;pcf85063;power_regulator;ppp;profile;rdp;serial;sfp;shell;snmp;spi;spinel;sunspec;sync;tcp;telnet;tesla_twc;tesla_vehicle;tls;udp;vlan;websocket;wifi_radio;wifi_sta;wpan;zigbee;zigbee_ezsp;%(VersionIdentifiers)</VersionIdentifiers>
+      <VersionIdentifiers>aes_gcm;api;automation;ble;bridge;can;cpc;dhcp_client;dhcp_server;dns;ecdsa;energy;esphome;ethernet;ezsp;fs;full;goodwe;gpio;http_binding;http_client;http_files;http_server;i2c;inet;inet6;ip_forward;ip_stack;ipv6_ra;modbus;mqtt;mqtt_broker;ntp;obd;ota;pcap;pcf85063;power_regulator;ppp;profile;rdp;serial;sfp;shell;snmp;spi;spinel;sunspec;sync;tcp;telnet;tesla_twc;tesla_vehicle;tls;udp;vlan;websocket;wifi_radio;wifi_sta;wpan;zigbee;zigbee_ezsp;zigbee_nwk;%(VersionIdentifiers)</VersionIdentifiers>
     </DCompile>
   </ItemDefinitionGroup>
 </Project>
