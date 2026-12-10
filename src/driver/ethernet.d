@@ -17,8 +17,20 @@ else version (linux)
 }
 else
 {
-    import urt.driver.ethernet : num_ethernet;
-    static if (num_ethernet > 0)
+    import manager.features : has;
+    import urt.driver.ethernet : eth_ports, num_ethernet;
+
+    // Only the switch module can use a switch's ports, so without it a board with no other MAC has no Ethernet.
+    enum bool has_builtin_ethernet = {
+        foreach (ubyte mac; 0 .. num_ethernet)
+        {
+            if (has!"eth_switch" || eth_ports(mac) == 1)
+                return true;
+        }
+        return false;
+    }();
+
+    static if (has_builtin_ethernet)
     {
         import driver.baremetal.ethernet;
         alias EthernetModule = BuiltinEthernetModule;

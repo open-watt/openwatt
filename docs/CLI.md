@@ -872,18 +872,44 @@ adds:
 /interface/ethernet/add name=eth1 phy=yt8531 phy-reset-gpio=7
 ```
 
-Most boards have one MAC wired to one PHY and need neither property below. On a part with more
-than one MAC, `device` picks the MAC. Where a MAC is wired to a switch chip, each of the switch's
-ports is its own interface, picked with `port`, and a port no interface uses stays off.
+Most boards have one Ethernet port and don't need `device`. On a board with several, `device` picks
+one. The ports of a built-in switch are set up by `/interface/switch`, below, instead.
 
 | Property | Default | Description |
 | --- | --- | --- |
-| `device` | unset | The MAC, by the vendor's name for it. Unset means the part's first MAC. |
-| `port` | `0` | The switch port behind `device`, in the chip's numbering. Only for a MAC wired to a switch. |
+| `device` | the first that isn't a switch | The port's hardware name, such as `ge2`, or `eth0` on boards that don't name theirs. Can't be changed on a switch port. |
+
+### `/interface/switch`
+
+Sets up the row of Ethernet ports on a router such as the MikroTik hEX S, hAP ac2 or hAP ax2. It
+creates one `/interface/ethernet` for each port, and those are what you configure. The router's
+built-in setup already does this, so you rarely need to add a switch yourself.
 
 ```text
-/interface/ethernet/add name=ether2 port=1
+/interface/switch/add name=switch1 device=switch0 port-names=ether1,ether2,ether3,ether4,ether5
 ```
+
+| Property | Default | Description |
+| --- | --- | --- |
+| `device` | the first one | The switch's hardware name, such as `switch0`. |
+| `port-names` | `<switch>-<n>` | What to call the ports, in order. Any you leave out are named after the switch, such as `switch1-5`. |
+
+The ports start out separate: nothing passes from one to another. To join some of them into one
+network, add them to the same bridge:
+
+```text
+/interface/bridge/add name=lan
+/interface/bridge/port/add bridge=lan interface=ether2
+/interface/bridge/port/add bridge=lan interface=ether3
+```
+
+- **If the switch doesn't start,** its status says why: for example, two ports have the same name, or
+  a name is already in use.
+- **Disabling the switch turns off all its ports,** including the one you may be connected through.
+  Their settings come back when you enable it.
+- **Renaming a port** in `port-names` creates a new port with default settings. Removing a port
+  resets it to its defaults, and removing the switch removes all of them.
+- **A disabled port comes back on after a reboot.** Its other saved settings are kept.
 
 ### `/interface/i2c`
 
