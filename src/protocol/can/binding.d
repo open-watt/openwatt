@@ -101,8 +101,9 @@ nothrow @nogc:
 
     override CompletionStatus startup()
     {
-        if (!materialise())
-            return CompletionStatus.error;
+        CompletionStatus materialised = materialise();
+        if (materialised != CompletionStatus.complete)
+            return materialised;
 
         CANInterface i = _iface.get;
         if (!i || !i.running)

@@ -162,7 +162,7 @@ holding action, not an answer. Options, cheapest first:
     `platforms.mk`). Without one these parts have no `startup.conf`, no saved revisions and no
     boot store, so the bring-up defaults are their only rung and the gesture counter never
     survives a power loss. Each needs a LittleFS block device over its own flash, a region
-    carved out of the linker `FLASH` region, and `USE_LITTLEFS` on by default. RP2350: the
+    carved out of the linker `FLASH` region, and `FS_BACKEND` defaulting to `littlefs`. RP2350: the
     bootrom's `flash_range_erase`/`flash_range_program`, called from RAM with XIP exited and
     interrupts off, then the QMI XIP configuration restored, as pico-sdk's `flash.c` does.
     The library itself is already in urt (`third_party/littlefs`, v2.11.3); only the block
@@ -497,6 +497,101 @@ in #482, #483 or #484 has run on hardware.
   `SdmmcCommand` / `SdmmcOperation` carry multi-line comments.
 - Out of scope so far: H7/F7 SDMMC2, alternate STM32 pads, Bouffalo SDH or a generic SDHCI core,
   UHS-I, SDIO.
+
+## Async filesystem (2026-12-09)
+
+Every OpenWatt file user goes through `manager.fs` except those listed below; the root is mounted
+from the build's backend in `FileSystemModule.init`.
+
+- **The move cost about 15 KB of flash on BK7231N** (+792 B RAM; about +23 KB on ESP32-C5 and
+  +26 KB on S3), against code that already worked. Consumers get raw requests and whole-file
+  transfers, so each re-implements one of four patterns: a persisted blob read at boot and saved
+  after a change with coalescing and a crash-safe commit (boot guard state, secret store, fleet
+  allegiance, saved config with its revisions, EC key file: about 6.3 KB), an append log (pcap,
+  console history, file stream: about 3.4 KB), a directory scan (profile load, revision listing,
+  `/system/fs ls`, WebDAV: about 2.4 KB) and a streamed read (fileserver GET, `/system/fs cat`,
+  file stream). Give `manager.fs` those four primitives and fold the revision layer into the
+  persisted blob. Branch `wip/fs-async-api` has a first step: every submission completes through
+  its callback, never inside the call, and completions are owner-bound delegates (-0.65 KB, and
+  it removes the complete-inside-submit re-entrancy). The worker runtime (preemptible worker,
+  fibre, timer) is another 3.3 KB on BK7231N; consider a smaller Tiny implementation.
+- **Peak heap at boot is unmeasured**: the boot guard and secret store each allocate an 872 B
+  revision job per operation, and both can be live at boot. Take a heap watermark on BK7231N.
+- **A failed SPIFFS replacement loses the destination**: SPIFFS cannot rename over an existing
+  file, so `driver.fs` removes the destination first, and a rename that then fails leaves neither
+  file; an upload then also deletes its temporary. Rename the destination aside and restore it on
+  failure, or refuse to replace and let the caller decide.
+
+- **Shutdown drops work still in flight after five seconds**: `shutdown_application` runs the loop
+  while fs is busy, then the deinit phase stops the mounts, leaking a transfer or log writer that
+  is still pending and losing its last write. Cancel in-flight work instead of abandoning it.
+- **Doorbells leak across Applications**: `shutdown_application` never releases the doorbells its
+  modules registered, so the 32 slots run out on the second or third Application in one process.
+  Reset the registry at shutdown, or have modules release their doorbells in `deinit`.
+- **A second Application in one Windows test process crashes** (unhandled exception, no assert);
+  Linux survives it. Unittests therefore pump `process_file_completions()` instead of creating an
+  Application. Find which Windows module init or deinit cannot run twice.
+- **HTTP upload has no backpressure**: PUT bodies queue in pool pages until written; a slow
+  executor can exhaust the pool. Needs a parser/server pause and resume hook. Uploads also need
+  rename, so a backend without it (UF) answers 500.
+- **Stream traffic log removed**: `Stream.set_log_file` had no caller, so the per-stream .tx/.rx
+  log is gone. pcap keeps its own bounded append writer (`LogFile` in `router/pcap.d`); it belongs
+  beside `FileTransfer` in `manager.fs`, and pcap's time-based flush still polls in `post_update`.
+  Console history appends through `FileTransfer` instead; one append writer could serve both once
+  `LogFile` moves.
+- **pcap writer**: the Section Header Block's section length counts the SHB itself, and `LogFile`
+  finds its origin with `get_size` then writes with `write_at` (three seeks a record on a descriptor
+  backend) where `WriteAppend` plus one `get_pos` would do.
+- **The BK7231N fs worker stack**: 2.5 KiB with no guard, sized from static prologue analysis of
+  the CI ELF and the host paint test (`stack_workload`); confirm the high-water on the bench by
+  painting the stack at creation and scanning it at retire.
+- **Factory reset races a save in flight**: the panel erases the saved configuration, the secret
+  store and the fleet id, then reboots; a config save, secret flush or allegiance write already
+  under way can land between the erase and the reboot and survive it.
+- **WebDAV tree operations hold a directory per level**: COPY and DELETE of a collection keep one
+  open directory per level, up to 16, and fail with 500 beyond. littlefs has two directory handles,
+  so a tree three levels deep already fails there, and a directory whose open is refused is
+  misread as a file. Close each listing before descending, as the profile walk does.
+- **Certificate reload can race a save** of the same files and read a partial file.
+- **Synchronous backends block the main loop per request**: driver.fs runs one littlefs, SPIFFS or
+  UF request per ring of its doorbell, on a `PreemptibleWorker` on BK7231N and bare-metal Cortex-M
+  with `CORTEX_M_PREEMPTIBLE_WORKER`, on the main stack elsewhere (ESP32, BL808). Move BL618 and
+  BL808 onto the E907 port once urt#480 lands; ESP32 could use its FreeRTOS worker task, whose
+  completion already runs off-thread safely.
+- **Flash erase holds off preemption on XIP targets**: the worker parks only where an interrupt can
+  land. BL808/BL618 (`bl_common/flash.d`) and RP2350 run each sector's program or erase from RAM
+  with interrupts masked; STM32 stalls every fetch from the bank being erased; BK7231 leaves
+  interrupts enabled but stalls flash-resident code, and its `flash_busy` flag fails any other
+  flash change (OTA) while the worker is parked inside one. A sector erase therefore blocks for its
+  full duration unless the driver splits it: erase suspend/resume where the part supports it, or a
+  RAM-resident status poll with interrupts enabled.
+- **urt's `read_at`/`write_at` move a Windows handle's position**: ReadFile/WriteFile at an
+  OVERLAPPED offset on a synchronous handle update the file pointer, unlike `pread`/`pwrite`. The
+  host backend restores it; fix it in urt and drop that.
+- **Not ported from urt.file**: `copy_file`, `get_temp_filename`, `get_path`, and SPIFFS's direct
+  IDF mount at a VFS path. Port them when a caller needs one.
+- **A host directory read error ends the listing**: urt's `read(ref Directory)` returns `bool`, so
+  the host backend cannot tell a failed read from the end; a config revision scan could come back
+  short. urt should return a `Result`.
+- **Unreadable revisions no longer fall back**: a listed revision that cannot be read stops the
+  load with an error instead of trying older revisions, so one bad sector blocks the boot rung.
+  Decide whether a read failure should retire the revision as a bad checksum does.
+- **A leftover `conf/boot.state` outlives a failed delete**: on a mount without atomic replace the
+  fixed-format record is migrated into `conf/boot.state.<n>` revisions and deleted after the first
+  revision lands; if that delete fails, a later boot reads the revisions and never looks at it again.
+- **Still on `urt.file`**: `node_id()` in `manager/system.d` (host builds only; it returns
+  the id synchronously at boot), and the series container in `manager/ows.d` and
+  `manager/record.d` (random-access read/write, pending the db redesign). On embedded builds
+  urt's own backends are no longer selected, so `urt.file` there returns `unsupported`.
+- **Console history grows between loads**: each entered line is appended; the file is
+  rewritten to the last 50 entries only when a session loads it with more.
+- **ESP littlefs bypasses flash encryption**: the backend reads and writes the `storage` partition
+  through raw `esp_flash`, so an encrypted partition is not honoured. Use `esp_partition_*` or
+  refuse an encrypted partition.
+- **ESP littlefs format may not need its task**: `lfs_format` erases only the superblock pair, so
+  the FreeRTOS task (and its watchdog subscription) may be dead weight; measure and drop it.
+- **BL808 littlefs format runs on the main loop** in one delivery (ESP formats on its own FreeRTOS
+  task, BK UF on the preemptible worker); it moves with the E907 port.
 
 ## Flow-control duplication (2026-10-08)
 
@@ -1666,6 +1761,12 @@ Step 5 boxed the clean modules and compiles all of `src/`; these are what it lef
 
 ## Infrastructure
 
+- **Struct copies through a pointer become byte stores on BK7231N** (ARM968, no unaligned access):
+  LDC lowers `*p = S(...)` and `p.field = struct_value` to a copy of alignment 1, while field
+  stores through the same pointer are word-sized. `manager.fs` stages commands and stores mount
+  backends field by field for this reason. Confirm in the IR, report it upstream if the alignment
+  is LDC's, and sweep hot paths for whole-struct assignment through a pointer or `ref`
+  (`StorageBackend.read_directory`'s `entry = DirEntry()` is one).
 - **Driver bring-up left in platform boot** (epic #919, step 13). `sys_init` keeps chip-core
   bring-up, every urt driver has its own init, and OpenWatt's `app_init_drivers()` calls the ones
   its modules select (open-watt/urt#462).
@@ -2845,9 +2946,9 @@ on a board silkscreened
   logs it again identically: nothing formats the partition, so a fresh board has nowhere to keep
   a `startup.conf` or a `node.id` while `/system/sysinfo` still reports `Config: saved`. The
   partition is subtype `spiffs`, as the C5 and C6 tables also declare, while the build mounts it
-  with `USE_LITTLEFS=1`. Not S31-specific: a first boot on an ESP32-P4 fails
+  with littlefs. Not S31-specific: a first boot on an ESP32-P4 fails
   identically, and it fails every filesystem unit test; formatting by hand first took the P4 run
-  from ~20 modules to 115. `ow_lfs_ready()` in `littlefs_port.c` latches `mount_state = -1` on
+  from ~20 modules to 115. `ow_lfs_ready()` in `driver/fs/littlefs_glue.c` latches `mount_state = -1` on
   any mount failure. Formatting on mount failure is not the fix, since that destroys a filesystem
   after a transient corruption, or a partition still holding SPIFFS. Test the medium instead:
   format only when the whole partition reads `0xFF`, log that it happened, and keep any other

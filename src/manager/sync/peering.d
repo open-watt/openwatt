@@ -22,6 +22,13 @@ import manager.sync.discovery;
 import manager.sync.encoder : encoder_for, SyncEncoderKind;
 import manager.sync.peer : SyncPeer;
 
+static if (has!"fs")
+{
+    import urt.result : InternalResult;
+
+    import manager.fs : FileRequest, FileTransfer, Result, delete_file, load_file, missing, save_file;
+}
+
 import router.iface;
 import router.iface.ethernet : EthernetStation;
 
@@ -206,7 +213,11 @@ nothrow @nogc:
 
         bool handover = !n.adopted;
         if (handover && !_secret.length)
+        {
+            if (_allegiance_unknown)
+                return;
             mint_fleet_key();
+        }
 
         if (issue_claim(p, node_id, now, handover ? _secret[] : null))
             log.info("claiming node ", hex_id(node_id)[], " ('", n.name, "') over its session", handover ? " (adoption)" : "");
@@ -359,6 +370,11 @@ nothrow @nogc:
             enc.encode_err(from, seq, "access_denied", "no identity");
             return;
         }
+        if (_allegiance_unknown)
+        {
+            enc.encode_err(from, seq, "busy", "fleet allegiance not yet read");
+            return;
+        }
         if (from._remote_role != PeerRole.authority)
         {
             log.warning("claim from '", from.name[], "' which did not announce as an authority; refused");
@@ -407,7 +423,7 @@ nothrow @nogc:
             // all, and holds that allegiance across reboots until factory reset
             _secret = key.make_string();
             _allegiance_cluster = cluster.make_string();
-            save_allegiance();
+            persist_allegiance();
             log.notice("adopted into fleet '", cluster, "' by node ", hex_id(from._remote_node_id)[], "; allegiance persisted (/sync/peering reset returns to factory)");
         }
         else if (!bound_cluster.length && !claimed)
@@ -434,13 +450,12 @@ nothrow @nogc:
     // reset before moving the hardware, or disable its old authority's claim filter.
     void peering_reset(Session session)
     {
-        import urt.file : delete_file;
-
-        delete_file(fleet_id_file);
+        _allegiance_unknown = false;
         _secret = String();
         _allegiance_cluster = String();
         _adopted_cluster = String();
         release_claimants();
+        persist_allegiance();
         apply_announce_state();
         log.notice("fleet allegiance cleared; node is back to factory");
         session.write_line("fleet allegiance cleared; node is back to factory (unbound)");
@@ -505,6 +520,7 @@ package:
     bool     _enabled;
     PeerRole _role;
     bool     _collect_logs;      // an authority taps its claimed members' logs by default
+    bool     _allegiance_unknown;
     Severity _log_severity;
     String   _cluster;
     uint     _priority;
@@ -520,6 +536,14 @@ package:
     Array!Claimant _claimants;
     String _adopted_cluster;      // session-adopted (bench, keyless); dies with the last claimant
     String _allegiance_cluster;   // persisted fleet allegiance; dies at factory reset
+
+    static if (has!"fs")
+    {
+        FileTransfer _allegiance_io;
+        FileRequest _allegiance_erase;
+        char[] _allegiance_text;
+        bool _allegiance_dirty;
+    }
 
 private:
     enum sweep_interval = 5.seconds;
@@ -634,44 +658,113 @@ private:
         char[64] hex = void;
         hex_encode(key[], hex[]);
         _secret = hex[].make_string();
-        save_allegiance();
+        persist_allegiance();
         log.notice("minted the fleet key for cluster '", _cluster, "'");
     }
 
     void load_allegiance()
     {
-        import urt.file : load_file;
-
-        char[] stored = cast(char[])load_file(fleet_id_file);
-        if (!stored)
-            return;
-        scope(exit) free(stored);
-
-        const(char)[] s = stored;
-        const(char)[] cluster = s.split!'\n';
-        const(char)[] key = s.split!'\n';
-        if (!key.length)
-            return;
-        _secret = key.make_string();
-        _allegiance_cluster = cluster.make_string();
-        apply_announce_state();
+        static if (has!"fs")
+        {
+            _allegiance_io.callback = &allegiance_loaded;
+            _allegiance_io.user_data = &this;
+            _allegiance_unknown = true;
+            Result submitted = load_file(_allegiance_io, fleet_id_file);
+            if (submitted != Result.success)
+                allegiance_read(submitted, null);
+        }
     }
 
-    void save_allegiance()
+    void persist_allegiance()
     {
-        import urt.file : save_file;
-
-        const(char)[] cluster = _allegiance_cluster.length ? _allegiance_cluster[] : _cluster[];
-        char[512] buf = void;
-        size_t len = cluster.length + _secret.length + 2;
-        if (len > buf.length)
-            return;
-        buf[0 .. cluster.length] = cluster[];
-        buf[cluster.length] = '\n';
-        buf[cluster.length + 1 .. len - 1] = _secret[];
-        buf[len - 1] = '\n';
-        if (save_file(fleet_id_file, buf[0 .. len]).failed)
+        static if (has!"fs")
+        {
+            if (_allegiance_io.pending || _allegiance_erase.pending)
+            {
+                _allegiance_dirty = true;
+                return;
+            }
+            _allegiance_dirty = false;
+            if (!_secret.length)
+            {
+                _allegiance_erase.callback = &allegiance_erased;
+                _allegiance_erase.user_data = &this;
+                delete_file(_allegiance_erase, fleet_id_file);
+                return;
+            }
+            const(char)[] cluster = _allegiance_cluster.length ? _allegiance_cluster[] : _cluster[];
+            _allegiance_text = cast(char[])alloc(cluster.length + _secret.length + 2);
+            if (_allegiance_text)
+            {
+                _allegiance_text[0 .. cluster.length] = cluster[];
+                _allegiance_text[cluster.length] = '\n';
+                _allegiance_text[cluster.length + 1 .. $ - 1] = _secret[];
+                _allegiance_text[$ - 1] = '\n';
+                _allegiance_io.callback = &allegiance_saved;
+                _allegiance_io.user_data = &this;
+                if (save_file(_allegiance_io, fleet_id_file, _allegiance_text) == Result.success)
+                    return;
+                free(_allegiance_text);
+                _allegiance_text = null;
+            }
             log.warning("couldn't persist fleet allegiance to ", fleet_id_file, "; adoption is ephemeral this boot");
+        }
+    }
+
+    static if (has!"fs")
+    {
+        static void allegiance_loaded(ref FileTransfer io)
+        {
+            auto m = cast(SyncPeeringModule*)io.user_data;
+            m.allegiance_read(io.result, cast(const(char)[])io.data);
+            free(io.data);
+            io.data = null;
+            if (m._allegiance_dirty)
+                m.persist_allegiance();
+        }
+
+        void allegiance_read(Result result, const(char)[] s)
+        {
+            if (!_allegiance_unknown)
+                return;
+            if (result)
+            {
+                String cluster, key;
+                if (parse_allegiance(s, cluster, key))
+                {
+                    _secret = key;
+                    _allegiance_cluster = cluster;
+                }
+                else
+                    result = InternalResult.data_error;
+            }
+            if (result || missing(result))
+            {
+                _allegiance_unknown = false;
+                if (_secret.length)
+                    apply_announce_state();
+            }
+            else
+                log.error("couldn't read fleet allegiance from ", fleet_id_file, "; claims are refused until /sync/peering reset");
+        }
+
+        static void allegiance_saved(ref FileTransfer io)
+        {
+            auto m = cast(SyncPeeringModule*)io.user_data;
+            free(m._allegiance_text);
+            m._allegiance_text = null;
+            if (!io.result)
+                log.warning("couldn't persist fleet allegiance to ", fleet_id_file, "; adoption is ephemeral this boot");
+            if (m._allegiance_dirty)
+                m.persist_allegiance();
+        }
+
+        static void allegiance_erased(ref FileRequest request)
+        {
+            auto m = cast(SyncPeeringModule*)request.user_data;
+            if (m._allegiance_dirty)
+                m.persist_allegiance();
+        }
     }
 
     void apply_peering_state()
@@ -824,9 +917,55 @@ private:
 }
 
 
+private bool parse_allegiance(const(char)[] s, out String cluster, out String key)
+{
+    size_t lf;
+    while (lf < s.length && s[lf] != '\n')
+        ++lf;
+    if (s.length < lf + 3 || s[$ - 1] != '\n')
+        return false;
+    const(char)[] c = s[0 .. lf];
+    const(char)[] k = s[lf + 1 .. $ - 1];
+    if (c.length > MaxStringLen || k.length > MaxStringLen)
+        return false;
+    foreach (ch; k)
+    {
+        if (ch == '\n')
+            return false;
+    }
+    key = k.make_string();
+    if (c.length)
+        cluster = c.make_string();
+    return key.length == k.length && cluster.length == c.length;
+}
+
+
 unittest
 {
     import urt.mem;
+
+    {
+        String cluster, key;
+        assert(parse_allegiance("home\nabc\n", cluster, key) && cluster[] == "home" && key[] == "abc");
+        assert(parse_allegiance("\nabc\n", cluster, key) && !cluster.length && key[] == "abc");
+        assert(!parse_allegiance("home\nabc", cluster, key));
+        assert(!parse_allegiance("home\n\n", cluster, key));
+        assert(!parse_allegiance("home\n", cluster, key));
+        assert(!parse_allegiance("home\nabc\nx\n", cluster, key));
+        assert(!parse_allegiance("", cluster, key));
+        assert(parse_allegiance(" home \n a\"b \n", cluster, key) && cluster[] == " home " && key[] == " a\"b ");
+        assert(parse_allegiance("home\r\nabc\r\n", cluster, key) && cluster[] == "home\r" && key[] == "abc\r");
+        assert(!parse_allegiance("\"a\nb\"\nabc\n", cluster, key));
+        assert(!parse_allegiance("home\nabc\n \n", cluster, key));
+        static char[MaxStringLen + 4] big;
+        big[] = 'k';
+        big[0] = '\n';
+        big[$ - 1] = '\n';
+        assert(!parse_allegiance(big[], cluster, key));
+        big[0] = 'c';
+        big[$ - 3] = '\n';
+        assert(!parse_allegiance(big[], cluster, key));
+    }
 
     {
         static class Peer : SyncPeer

@@ -62,8 +62,9 @@ nothrow @nogc:
 
     override CompletionStatus startup()
     {
-        if (!materialise())
-            return CompletionStatus.error;
+        CompletionStatus materialised = materialise();
+        if (materialised != CompletionStatus.complete)
+            return materialised;
 
         SmartEVSE hardware = _evse.get;
         if (!hardware)
@@ -100,10 +101,10 @@ nothrow @nogc:
 
 protected:
 
-    override bool materialise()
+    override CompletionStatus materialise()
     {
         if (_built)
-            return true;
+            return CompletionStatus.complete;
 
         DeviceBuilder builder = g_app.devices.open(_device[]);
         _device_instance = builder.device;
@@ -176,7 +177,7 @@ protected:
         g_app.request_rebind();
         builder.commit();
         _built = true;
-        return true;
+        return CompletionStatus.complete;
     }
 
 private:

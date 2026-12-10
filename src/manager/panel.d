@@ -1,21 +1,30 @@
 module manager.panel;
 
-import urt.file : delete_file;
 import urt.log;
 import urt.meta.nullable;
 import urt.string.format : FormatArg;
 import urt.time;
 
 import manager;
-import manager.config_revision : erase_config_revisions;
 import manager.component;
 import manager.console.session;
 import manager.device;
 import manager.element;
+import manager.features : has;
 import manager.plugin;
-import manager.saved_config : saved_config_file;
-import manager.secret : secret_store_file;
-import manager.sync.peering : fleet_id_file;
+
+static if (has!"fs")
+{
+    import urt.result : Result;
+
+    import urt.mem : alloc, free;
+
+    import manager.config_revision : ConfigRevisions, erase_config_revisions;
+    import manager.fs : FileRequest, delete_file, missing;
+    import manager.saved_config : saved_config_file;
+    import manager.secret : secret_store_file;
+    import manager.sync.peering : fleet_id_file;
+}
 
 import driver.system : system_reboot;
 
@@ -328,9 +337,11 @@ private:
     void factory_reset()
     {
         log_notice("panel", "reset button: factory reset");
-        erase_config_revisions(saved_config_file);
-        delete_file(secret_store_file);
-        delete_file(fleet_id_file);
+        static if (has!"fs")
+        {
+            if (FactoryErase* erase = alloc!FactoryErase())
+                return erase.next();
+        }
         system_reboot();
     }
 }
@@ -339,3 +350,55 @@ private:
 private:
 
 __gshared PanelModule* g_panel;
+
+static if (has!"fs")
+{
+    struct FactoryErase
+    {
+    nothrow @nogc:
+        @disable this(this);
+
+        ConfigRevisions revisions;
+        FileRequest request;
+        ubyte erased;
+        bool failed;
+
+        static immutable string[2] bases = [ saved_config_file, secret_store_file ];
+
+        void next()
+        {
+            revisions.callback = &revisions_erased;
+            revisions.user_data = &this;
+            while (erased < bases.length)
+            {
+                if (erase_config_revisions(revisions, bases[erased++]) == Result.success)
+                    return;
+                failed = true;
+            }
+            request.callback = &fleet_id_removed;
+            request.user_data = &this;
+            if (delete_file(request, fleet_id_file) != Result.success)
+                finish(false);
+        }
+
+        static void revisions_erased(ref ConfigRevisions io)
+        {
+            auto erase = cast(FactoryErase*)io.user_data;
+            erase.failed |= !io.result;
+            erase.next();
+        }
+
+        static void fleet_id_removed(ref FileRequest request)
+        {
+            (cast(FactoryErase*)request.user_data).finish(request.result || missing(request.result));
+        }
+
+        void finish(bool removed)
+        {
+            if (failed || !removed)
+                log_error("panel", "factory reset: the stored configuration could not be fully erased");
+            free(&this);
+            system_reboot();
+        }
+    }
+}

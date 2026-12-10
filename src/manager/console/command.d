@@ -5,6 +5,7 @@ import manager.collection;
 import manager.console;
 import manager.console.builtin_commands;
 import manager.console.session;
+import manager.features : has;
 import manager.expression : NamedArgument, ScriptCommand, Script, Expression, EvalContext, free_script_commands, parse_commands;
 
 import urt.array;
@@ -477,18 +478,27 @@ private void run_script(ref Console console, const(char)[] script_text, out Muta
 
     // Drive the command to completion, in case it's latent.
     CommandState cmd = console.execute(s, script_text, result);
-    for (int i = 0; cmd !is null && i < 1024; ++i)
+    bool finished()
     {
-        auto cs = cmd.update();
-        if (cs >= CommandCompletionState.finished)
+        if (cmd is null || cmd.update() < CommandCompletionState.finished)
+            return cmd is null;
+        result = cmd.result.move;
+        free(cmd);
+        cmd = null;
+        return true;
+    }
+    static if (has!"fs")
+    {
+        import manager.fs : process_file_completions;
+        process_file_completions(&finished);
+    }
+    else
+    {
+        for (int i = 0; i < 1024 && !finished(); ++i)
         {
-            result = cmd.result.move;
-            free(cmd);
-            cmd = null;
-            break;
         }
     }
-    assert(cmd is null, "command did not finish in 1024 iterations");
+    assert(cmd is null, "command did not finish");
 
     // Mirror the prompt loop's auto-echo of a non-null result Variant.
     if (!result.isNull)
@@ -618,21 +628,37 @@ unittest
         assert(memory_in_use() == in_use, "an executed script frees the commands it parsed");
     }
 
-    // Embedded targets have no temporary directory for get_temp_filename.
-    version (Embedded) {}
-    else
+    static if (has!"fs")
     {
-        import urt.file : get_temp_filename, save_file, delete_file;
-        import manager.base : append_config_value;
-        char[256] buffer = void;
-        char[] filename = buffer[];
-        assert(get_temp_filename(filename, "", "owt"));
-        scope(exit) filename.delete_file();
-        assert(save_file(filename, ":put from-file"));
-        MutableString!0 cmd = ":run file=";
-        append_config_value(cmd, Variant(filename));
-        run_script(*console, cmd[], out_, r);
+        import urt.file : create_directory, remove_directory;
+        import fs = manager.fs;
+        import driver.fs.host : host_backend;
+
+        enum root = "command_test.tmp";
+        assert(create_directory(root));
+        scope(exit) remove_directory(root);
+        assert(fs.mount_filesystem("", host_backend(root)));
+        scope(exit) fs.unmount_filesystem("");
+
+        enum filename = "command_run_file.tmp";
+        fs.FileTransfer save;
+        save.callback = (ref fs.FileTransfer) {};
+        assert(fs.save_file(save, filename, ":put from-file") == fs.Result.success);
+        while (save.pending())
+            fs.process_file_completions();
+        assert(save.result);
+
+        run_script(*console, ":run file=" ~ filename, out_, r);
         assert(out_[] == "from-file\n");
+        run_script(*console, ":run file=command_run_file.missing", out_, r);
+        assert(out_[].contains("cannot read"));
+
+        fs.FileRequest remove;
+        remove.callback = (ref fs.FileRequest) {};
+        assert(fs.delete_file(remove, filename) == fs.Result.success);
+        while (remove.pending())
+            fs.process_file_completions();
+        assert(remove.result);
     }
 
     // :help <name> prints meaningful text for known commands; unknown names produce an error.

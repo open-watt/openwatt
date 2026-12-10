@@ -1,7 +1,6 @@
 module manager.console.session;
 
 import urt.array;
-import urt.file;
 import urt.lifetime;
 import urt.log;
 import urt.map;
@@ -21,6 +20,8 @@ import manager.collection;
 import manager.console;
 import manager.features;
 import manager.plugin;
+
+version (fs) import fs = manager.fs;
 
 import router.stream;
 
@@ -308,7 +309,7 @@ nothrow @nogc:
             _current_command = null;
         }
 
-        close_history();
+        release_history();
         _buffer.clear();
         _position = 0;
         _suggestion_pending = false;
@@ -830,50 +831,11 @@ protected:
     public final void load_history(const char[] filename)
     {
         // TODO: probably should store a history file per user... (pending user login?)
-
-        Result result = open(_history_file, filename, FileOpenMode.ReadWrite);
-        if (result.failed)
+        version (fs)
         {
-            writeError("Error opening history:", result.file_result);
-            return;
+            release_history();
+            _history_log = HistoryLog.load(this, filename);
         }
-
-        ulong size = _history_file.get_size();
-
-        // TODO: maybe we should specify a "MAX_ALLOC" or something...
-        assert(size <= size_t.max, "File too large to read into memory");
-        size_t file_size = cast(size_t)size;
-
-        char[] mem = cast(char[])alloc(file_size);
-        if (mem == null)
-        {
-            writeError("Error allocating memory for history");
-            return;
-        }
-
-        scope(exit)
-            free(mem);
-
-        _history_file.read(mem, file_size);
-
-        char[] buff = mem.trim;
-        while (!buff.empty)
-        {
-            // take the next line
-            const(char)[] line = buff.split!('\n', false);
-            if (!line.empty)
-            {
-                _history ~= MutableString!0(line);
-                trim_history();
-            }
-        }
-        _history_cursor = cast(uint)_history.length;
-    }
-
-    final void close_history()
-    {
-        if (_history_file.is_open())
-            _history_file.close();
     }
 
     final void add_to_history(const(char)[] line)
@@ -882,42 +844,10 @@ protected:
         {
             _history.pushBack(MutableString!0(line));
             trim_history();
-
-            if (_history_file.is_open)
+            version (fs)
             {
-                static bool write_to_file(char[] text, ref File file)
-                {
-                    size_t bytes_written;
-                    Result result = file.write(text, bytes_written);
-                    if (result.succeeded && bytes_written == text.length)
-                        return true;
-
-                    writeError("Error writing session history.");
-                    return false;
-                }
-
-                _history_file.set_pos(0);
-                size_t total_size;
-                bool success = true;
-                foreach (entry; _history)
-                {
-                    success = write_to_file(entry[], _history_file);
-                    if (!success)
-                        break;
-
-                    total_size += entry.length;
-
-                    success = write_to_file(cast(char[])"\n", _history_file);
-                    if (!success)
-                        break;
-
-                    total_size += 1;
-                }
-
-                if (success)
-                    _history_file.set_size(total_size);
-                else
-                    _history_file.close();
+                if (_history_log)
+                    _history_log.append(line);
             }
         }
         _history_cursor = cast(uint)_history.length;
@@ -1085,7 +1015,8 @@ private:
     Array!(MutableString!0) _history;
     uint _history_cursor = 0;
     MutableString!0 _history_head;
-    File _history_file;
+    version (fs)
+        HistoryLog* _history_log;
 
     void stream_state_change(ActiveObject, StateSignal signal)
     {
@@ -1336,6 +1267,45 @@ private:
             if (_history_cursor > 0)
                 --_history_cursor;
         }
+    }
+
+    void release_history()
+    {
+        version (fs)
+        {
+            if (_history_log)
+                HistoryLog.release(_history_log);
+            _history_log = null;
+        }
+    }
+
+    version (fs)
+    void history_loaded(const(char)[] text)
+    {
+        text = text.trim;
+        size_t total;
+        const(char)[] scan = text;
+        while (!scan.empty)
+        {
+            if (!scan.split!('\n', false).empty)
+                ++total;
+        }
+        size_t skip = total > max_history_entries ? total - max_history_entries : 0;
+        size_t loaded;
+        while (!text.empty)
+        {
+            const(char)[] line = text.split!('\n', false);
+            if (line.empty)
+                continue;
+            if (skip)
+                --skip;
+            else
+                _history.insert(loaded++, MutableString!0(line));
+        }
+        _history_cursor += cast(uint)loaded;
+        trim_history();
+        if (total > max_history_entries)
+            _history_log.rewrite(_history[]);
     }
 
     void handle_tab_completion()
@@ -1633,6 +1603,99 @@ private:
             return ReclaimResult.exhausted;
         }
         return ReclaimResult.exhausted;
+    }
+}
+
+
+private:
+
+version (fs)
+struct HistoryLog
+{
+nothrow @nogc:
+    enum size_t queue_limit = 2048;
+
+    fs.FileTransfer transfer;
+    Session session;
+    String path;
+    Array!char queued;
+    Array!char sending;
+    bool truncate;
+
+    static HistoryLog* load(Session session, const(char)[] path)
+    {
+        HistoryLog* log = alloc!HistoryLog();
+        if (!log)
+            return null;
+        log.session = session;
+        log.path = path.make_string();
+        log.transfer.callback = &completed;
+        log.transfer.user_data = log;
+        if (fs.load_file(log.transfer, log.path[]) == fs.Result.success)
+            return log;
+        free(log);
+        return null;
+    }
+
+    // the session is gone; what is queued is still written, then the log frees itself
+    static void release(HistoryLog* log)
+    {
+        log.session = null;
+        pump(log);
+    }
+
+    void append(const(char)[] line)
+    {
+        if (queued.length + line.length + 1 > queue_limit)
+            return;
+        queued ~= line;
+        queued ~= '\n';
+        pump(&this);
+    }
+
+    void rewrite(const(MutableString!0)[] entries)
+    {
+        queued.clear();
+        foreach (ref entry; entries)
+        {
+            queued ~= entry[];
+            queued ~= '\n';
+        }
+        truncate = true;
+    }
+
+private:
+    static void completed(ref fs.FileTransfer transfer)
+    {
+        HistoryLog* log = cast(HistoryLog*)transfer.user_data;
+        if (transfer.data.ptr)
+        {
+            if (log.session)
+                log.session.history_loaded(cast(const(char)[])transfer.data);
+            free(transfer.data);
+            transfer.data = null;
+        }
+        pump(log);
+    }
+
+    static void pump(HistoryLog* log)
+    {
+        if (log.transfer.pending())
+            return;
+        if (!log.queued.empty)
+        {
+            log.queued.move(log.sending);
+            fs.Result submitted = fs.save_file(log.transfer, log.path[], log.sending[], null, log.truncate ? fs.FileOpenMode.WriteTruncate : fs.FileOpenMode.WriteAppend);
+            if (submitted == fs.Result.success)
+            {
+                log.truncate = false;
+                return;
+            }
+            if (submitted == fs.file_busy)
+                log.sending.move(log.queued);
+        }
+        if (!log.session)
+            free(log);
     }
 }
 

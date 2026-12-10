@@ -152,9 +152,30 @@ as the reference expands.
 Node-wide state and lifecycle.
 
 On BK7231N, pass `BK_TUYA_UF_LIB=/path/to/libtuya_iot.a` to build with Tuya UF.
-`/system/fs` provides `info`, `ls`, `read`, `write` and `rm` on a recognized
-factory UF volume. Config saves and boot checkpoints keep two numbered,
-CRC-checked revisions. UF builds omit `/system/fs/format`.
+`/system/fs` provides `info`, `ls`, `read`, `write`, `rm`, `format` and `mount`
+on builds with the `fs` module; on BK7231N the root is a recognized factory UF
+volume. Config saves and boot checkpoints keep two numbered, CRC-checked
+revisions. `info` prints the root mount's backend name, used, total and free
+bytes and its open handles, or `info: not mounted`, `info: filesystem busy`
+while a format runs, or `info: not supported` where the backend reports no
+capacity (the host). `format` erases the root filesystem and prints
+`format: complete` or `format: failed`; it cannot be cancelled, and a backend
+without one prints `format: not supported`.
+`mount backend=<name> [path=<host directory>] at=<prefix>` mounts the named
+backend the build carries (`host`, `littlefs`, `spiffs` or `uf`) at a path
+prefix; `path=` names the host directory a `host` mount serves and is refused
+for the others. The same backend, or the same host directory, cannot be
+mounted twice. `TINY` builds leave `mount` out.
+
+Every file path OpenWatt takes (`--config`, `--profile-path`, certificate and
+key files, pcap and `/stream/file` files, the file server's `root=`, `:run
+file=`) is relative to a mount: a leading `/` is dropped, and `:`, `\`, `.`
+and `..` components are refused. On the desktop the root mount is the working
+directory; any other host directory needs a mount of its own, such as
+`/system/fs/mount backend=host path=/ at=root` (or `path=C:/` on Windows),
+after which `/etc/openwatt/cert.pem` is `root/etc/openwatt/cert.pem`. A mount
+the configuration makes serves what it uses afterwards; `--config` is read
+before any mount, so it names a file under the working directory.
 
 `/system/hostname` prints the node's hostname; `/system/set-hostname <name>` sets it, and
 also stamps the log HOSTNAME field.

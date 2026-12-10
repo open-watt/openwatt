@@ -174,8 +174,9 @@ nothrow @nogc:
             }
         }
 
-        if (!materialise())
-            return CompletionStatus.error;
+        CompletionStatus materialised = materialise();
+        if (materialised != CompletionStatus.complete)
+            return materialised;
 
         ModbusNode c = _node.get;
         if (!c || !c.running)
@@ -342,27 +343,30 @@ protected:
         return _model_name_explicit[];
     }
 
-    override bool materialise()
+    override CompletionStatus materialise()
     {
         _current_pass = Pass.primary;
-        if (!super.materialise())
-            return false;
+        CompletionStatus materialised = super.materialise();
+        if (materialised != CompletionStatus.complete)
+            return materialised;
 
         if (!_serve_profile_data && _serve && _slave_server && _profile_name_explicit.length > 0 && _profile_name_explicit[] != _slave_server.profile[])
         {
             const(char)[] pname = _profile_name_explicit[];
-            _serve_profile_data = g_app.acquire_profile(pname);
-            if (!_serve_profile_data)
+            materialised = g_app.acquire_profile(pname, _serve_profile_data);
+            if (materialised == CompletionStatus.continue_)
+                return materialised;
+            if (materialised == CompletionStatus.error)
             {
                 log.warning(name[], ": failed to load serve profile '", pname, "'");
-                return false;
+                return materialised;
             }
             const(char)[] serve_model = _model_name_explicit[];
             _current_pass = Pass.serve;
             create_device_from_profile(*_serve_profile_data, serve_model, _device[], null, &attach_element);
         }
 
-        return true;
+        return CompletionStatus.complete;
     }
 
     final override FormatId add_handler(Device device, Element* e, ref const ElementDesc desc, ubyte)

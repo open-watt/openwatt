@@ -11,7 +11,7 @@ HEADLESS ?= 1
 TINY ?= 1
 IDF_LOG_LEVEL ?= warn
 PRESERVE_NVS ?= 1
-USE_SPIFFS := 1
+FS_BACKEND := spiffs
 BOARD_OTA_FILENAME := firmware.bin
 
 BOARD_WITHOUT := ecdsa

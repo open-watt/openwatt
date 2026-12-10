@@ -12,6 +12,7 @@ import urt.time;
 import urt.variant : Variant;
 
 import manager.bootguard : boot_guard_status;
+import manager.saved_config : config_unsaved;
 
 import driver.system : has_download_mode, has_netboot, reset_reason, system_reboot, system_reset_to_bootloader, system_reset_to_netboot;
 
@@ -19,6 +20,8 @@ import manager : get_module, g_app;
 import manager.console.session;
 import manager.console.function_command : TabComplete;
 import manager.log;
+
+version (fs) import fs = manager.fs;
 
 import router.iface.packet : has_framing_diagnostics;
 static if (has_framing_diagnostics)
@@ -215,7 +218,7 @@ void sysinfo(Session session, const(Variant)[] args)
             session.write_line("Stack:    ", info.stack_peak.format_bytes());
         session.write_line("Uptime:   ", seconds(getAppTime().as!"seconds"));
         session.write_line("Time:     ", getDateTime(), wall_time_set() ? "" : "  (unsynchronised)");
-        session.write_line("Config:   ", g_app.config_dirty ? "modified" : "saved");
+        session.write_line("Config:   ", config_unsaved() ? "modified" : "saved");
         session.write_line("Boot:     ", boot_guard_status());
         if (const(char)[] reason = reset_reason())
             session.write_line("Reset:    ", reason);
@@ -230,7 +233,7 @@ void sysinfo(Session session, const(Variant)[] args)
 
         const(char)[] prop = arg.asString;
         if (icmp(prop, "config-dirty") == 0)
-            session.write_line(g_app.config_dirty);
+            session.write_line(config_unsaved());
         else if (icmp(prop, "hostname") == 0)
             session.write_line(hostname[]);
         else if (icmp(prop, "node-id") == 0)
@@ -321,163 +324,40 @@ void reboot(Session session, Nullable!uint bootloader, Nullable!bool netboot, Nu
     system_reboot();
 }
 
-version (UseSpiffs)   version = HasFormatFilesystem;
-version (UseLittleFS) version = HasFormatFilesystem;
-version (HasFormatFilesystem) version = HasFilesystem;
-version (UseTuyaUF) version = HasFilesystem;
-
-version (HasFilesystem)
+version (fs)
 {
-    import urt.file : close, delete_file, File, FileOpenMode, get_size, open, save_file;
-    import urt.mem.temp : tconcat;
-    import urt.result : Result;
     import manager.console.command : CommandState, CommandCompletionState;
-    import router.stream.file : FileProducer;
 
-    // Whichever backend is built; littlefs wins when both are.
-    version (UseLittleFS)
-    {
-        import urt.fs.littlefs;
-        private alias Fs = LittleFsBackend;
-        private alias FsFormatState = LittleFsFormatState;
-    }
-    else version (UseSpiffs)
-    {
-        import urt.fs.spiffs;
-        private alias Fs = SpiffsBackend;
-        private alias FsFormatState = SpiffsFormatState;
-    }
-    else
-    {
-        import urt.fs.tuya_uf : TuyaUfBackend;
-        private alias Fs = TuyaUfBackend;
-    }
+    CommandState fs_info(Session session)
+        => launch(session, FsCommand.Kind.info);
 
-    void fs_info(Session session)
-    {
-        version (HasFormatFilesystem)
-        {
-            ulong total, used;
-            if (!Fs.info(total, used))
-            {
-                session.write_line(Fs.name, ": not mounted (last error ", Fs.last_error(), ")");
-                return;
-            }
-            session.write_line(Fs.name, ": ", used, " / ", total, " bytes used, ", total - used, " free");
-            version (UseLittleFS)
-                session.write_line("open handles: ", Fs.open_handles());
-        }
-        else
-            session.write_line(Fs.available() ? "Tuya UF: mounted" : "Tuya UF: not mounted");
-    }
-
-    void fs_write(Session session, const(char)[] name, const(char)[] text)
-    {
-        Result r = save_file(name, cast(const(void)[])text);
-        if (r)
-            session.write_line("wrote ", text.length, " bytes to '", name, "'");
-        else
-        {
-            version (HasFormatFilesystem)
-                session.write_line("write failed: ", r.system_code, " (backend error ", Fs.last_error(), ")");
-            else
-                session.write_line("write failed: ", r.system_code);
-        }
-    }
+    CommandState fs_write(Session session, const(char)[] name, const(char)[] text)
+        => launch(session, FsCommand.Kind.write, name, text);
 
     CommandState fs_read(Session session, const(char)[] name)
-    {
-        File file;
-        if (!file.open(name, FileOpenMode.ReadExisting))
-        {
-            version (HasFormatFilesystem)
-                session.write_line("read failed / not found: '", name, "' (backend error ", Fs.last_error(), ")");
-            else
-                session.write_line("read failed / not found: '", name, "'");
-            return null;
-        }
-        return alloc!FileRead(session, file);
-    }
+        => alloc!FileRead(session, name);
 
-    void fs_ls(Session session, Nullable!(const(char)[]) path)
-    {
-        import urt.file : Directory, DirEntry, open, read, close;
+    CommandState fs_ls(Session session, Nullable!(const(char)[]) path)
+        => launch(session, FsCommand.Kind.list, path ? path.value : null);
 
-        const(char)[] dir_path = path ? path.value : null;
-
-        Directory dir;
-        if (!dir.open(dir_path))
-        {
-            session.write_line("cannot list '", dir_path, "'");
-            return;
-        }
-
-        uint count;
-        ulong total;
-        DirEntry entry;
-        while (dir.read(entry))
-        {
-            session.write_line(entry.is_directory ? "d " : "  ", entry.size, "\t", entry.name);
-            total += entry.size;
-            ++count;
-        }
-        dir.close();
-        session.write_line(count, " entries, ", total, " bytes");
-    }
-
-    void fs_rm(Session session, const(char)[] name)
-    {
-        Result r = delete_file(name);
-        session.write_line(r ? "deleted" : "delete failed");
-    }
-
-    version (HasFormatFilesystem):
-
-    // The format runs on its own task, because on a multi-megabyte partition it
-    // blocks for long enough to starve the watchdog.
-    class FormatCommandState : CommandState
-    {
-    nothrow @nogc:
-
-        ~this() {}
-
-        this(Session session)
-        {
-            super(session, null);
-        }
-
-        override CommandCompletionState update()
-        {
-            final switch (format_state())
-            {
-                case FsFormatState.running:
-                    return CommandCompletionState.in_progress;
-                case FsFormatState.complete:
-                    session.write_line("format: complete");
-                    return CommandCompletionState.finished;
-                case FsFormatState.failed:
-                    session.write_line("format: failed");
-                    return CommandCompletionState.error;
-                case FsFormatState.idle:
-                    return CommandCompletionState.finished;
-            }
-        }
-
-        // A partition rewrite has no safe interruption point.
-        override void request_cancel()
-        {
-        }
-    }
+    CommandState fs_rm(Session session, const(char)[] name)
+        => launch(session, FsCommand.Kind.remove, name);
 
     CommandState fs_format(Session session)
     {
-        if (format_state() != FsFormatState.running && !format_begin())
-        {
-            session.write_line("format: could not start");
-            return null;
-        }
-        session.write_line("format: erasing filesystem...");
-        return alloc!FormatCommandState(session);
+        CommandState command = launch(session, FsCommand.Kind.format);
+        if (command)
+            session.write_line("format: erasing filesystem...");
+        return command;
+    }
+
+    version (Tiny) {} else
+    void fs_mount(Session session, const(char)[] backend, Nullable!(const(char)[]) path, const(char)[] at)
+    {
+        if (fs.mount_filesystem(at, backend, path ? path.value : null))
+            session.write_line("mounted ", backend, " at '", at, "'");
+        else
+            session.write_line("mount failed: ", backend, " at '", at, "'");
     }
 }
 
@@ -598,56 +478,6 @@ ulong generate_node_id()
 }
 
 
-version (HasFilesystem)
-final class FileRead : CommandState
-{
-nothrow @nogc:
-
-    ~this() {}
-
-    this(Session session, ref File file)
-    {
-        super(session, null);
-        session.write(tconcat(get_size(file), " bytes: "));
-        _file = FileProducer(file, FileProducer.to_eof);
-        session.feed_output(&_file.produce);
-    }
-
-    override CommandCompletionState update()
-    {
-        if (!_released && session.output_busy)
-            return CommandCompletionState.in_progress;
-        finish();
-        return CommandCompletionState.finished;
-    }
-
-    override void request_cancel()
-    {
-        finish();
-    }
-
-private:
-    FileProducer _file;
-    bool _released;
-
-    void finish()
-    {
-        if (_released)
-            return;
-        _released = true;
-        session.release_output(&_file.produce);
-        _file.file.close();
-        session.write_line();
-        if (!_file.failure)
-        {
-            version (HasFormatFilesystem)
-                session.write_line("read failed: ", _file.failure.system_code, " (backend error ", Fs.last_error(), ")");
-            else
-                session.write_line("read failed: ", _file.failure.system_code);
-        }
-    }
-}
-
 // Helper function to format bytes with appropriate unit
 auto format_bytes(ulong bytes) nothrow @nogc
 {
@@ -661,4 +491,260 @@ auto format_bytes(ulong bytes) nothrow @nogc
         return tconcat(bytes / (1024 * 1024), " MB");
     else
         return tconcat(bytes / (1024 * 1024 * 1024), " GB");
+}
+
+version (fs):
+
+const(char)[] refusal(fs.Result submitted)
+{
+    if (submitted == fs.file_busy)
+        return "filesystem busy";
+    if (submitted == fs.InternalResult.invalid_parameter)
+        return "invalid path";
+    if (submitted == fs.not_mounted)
+        return "not mounted";
+    return "not supported";
+}
+
+CommandState launch(Session session, FsCommand.Kind kind, const(char)[] path = null, const(char)[] text = null)
+{
+    FsCommand command = alloc!FsCommand(session, kind, path, text);
+    if (!command)
+        return null;
+    fs.Result submitted = command.start();
+    if (submitted == fs.Result.success)
+        return command;
+    command.session.write_line(FsCommand.names[command._kind], ": ", refusal(submitted));
+    free(command);
+    return null;
+}
+
+final class FsCommand : CommandState
+{
+nothrow @nogc:
+    enum Kind : ubyte { info, write, remove, format, list }
+    static immutable string[Kind.max + 1] names = [ "info", "write", "rm", "format", "ls" ];
+
+    ~this() {}
+
+    this(Session session, Kind kind, const(char)[] path, const(char)[] text)
+    {
+        super(session, null);
+        _kind = kind;
+        _path = path.make_string();
+        _text = text.make_string();
+    }
+
+    override CommandCompletionState update()
+        => _state;
+
+    override void request_cancel()
+    {
+        _cancelled = true;
+    }
+
+    fs.Result start()
+    {
+        _request.callback = &done;
+        _request.user_data = cast(void*)this;
+        final switch (_kind)
+        {
+            case Kind.info:
+                return fs.get_volume_info(_request, null, _info);
+            case Kind.write:
+                _transfer.callback = &written;
+                _transfer.user_data = cast(void*)this;
+                return fs.save_file(_transfer, _path[], _text[]);
+            case Kind.remove:
+                return fs.delete_file(_request, _path[]);
+            case Kind.format:
+                return fs.format_filesystem(_request, null);
+            case Kind.list:
+                return fs.open(_request, _directory, _path[]);
+        }
+    }
+
+private:
+    fs.FileRequest _request;
+    fs.FileTransfer _transfer;
+    fs.FileVolumeInfo _info;
+    fs.Directory _directory;
+    fs.DirEntry _entry;
+    String _path;
+    String _text;
+    ulong _total;
+    uint _count;
+    CommandCompletionState _state;
+    Kind _kind;
+    bool _cancelled;
+    bool _listing;
+    bool _closing;
+
+    void finish(bool success)
+    {
+        _state = success ? CommandCompletionState.finished : CommandCompletionState.error;
+    }
+
+    void next()
+    {
+        if (_cancelled || fs.read(_request, _directory, _entry) != fs.Result.success)
+            close();
+    }
+
+    void close()
+    {
+        _closing = true;
+        if (fs.close(_request, _directory) != fs.Result.success)
+            finish(false);
+    }
+
+    void listed(ref fs.FileRequest request)
+    {
+        if (_closing)
+        {
+            session.write_line(_count, " entries, ", _total, " bytes");
+            return finish(!_cancelled);
+        }
+        if (!_listing)
+        {
+            if (!request.result)
+            {
+                session.write_line("cannot list '", _path[], "'");
+                return finish(false);
+            }
+            _listing = true;
+            return next();
+        }
+        if (!request.result || request.at_end)
+            return close();
+        session.write_line(_entry.is_directory ? "d " : "  ", _entry.size, "\t", _entry.name);
+        _total += _entry.size;
+        ++_count;
+        next();
+    }
+
+    static void done(ref fs.FileRequest request)
+    {
+        auto c = cast(FsCommand)request.user_data;
+        final switch (c._kind)
+        {
+            case Kind.info:
+                if (request.result)
+                {
+                    c.session.write_line(c._info.name, ": ", c._info.used, " / ", c._info.total, " bytes used, ", c._info.total - c._info.used, " free");
+                    c.session.write_line("open handles: ", c._info.open_handles);
+                }
+                else
+                    c.session.write_line(c._info.name, ": info failed (backend error ", c._info.backend_error, ")");
+                break;
+            case Kind.remove:
+                c.session.write_line(request.result ? "deleted" : "delete failed");
+                break;
+            case Kind.format:
+                c.session.write_line(request.result ? "format: complete" : "format: failed");
+                break;
+            case Kind.list:
+                return c.listed(request);
+            case Kind.write:
+                assert(false);
+        }
+        c.finish(request.result.succeeded);
+    }
+
+    static void written(ref fs.FileTransfer transfer)
+    {
+        auto c = cast(FsCommand)transfer.user_data;
+        if (transfer.result)
+            c.session.write_line("wrote ", c._text.length, " bytes to '", c._path[], "'");
+        else
+            c.session.write_line("write failed: ", transfer.result.system_code);
+        c.finish(transfer.result.succeeded);
+    }
+}
+
+final class FileRead : CommandState
+{
+    import router.stream.file : FileProducer;
+nothrow @nogc:
+
+    ~this() {}
+
+    this(Session session, const(char)[] name)
+    {
+        super(session, null);
+        _path = name.make_string();
+        _file.woken = &woken;
+        if (fs.open(arm(&opened), _file.file, _path[], fs.FileOpenMode.ReadExisting) == fs.Result.success)
+            return;
+        session.write_line("read failed / not found: '", name, "'");
+        _stopping = true;
+    }
+
+    override CommandCompletionState update()
+    {
+        if (!_stopping && (_file.busy || session.output_busy))
+            return CommandCompletionState.in_progress;
+        stop();
+        if (_file.busy)
+            return CommandCompletionState.in_progress;
+        _file.release();
+        if (_file.file.is_open && fs.close(arm(null), _file.file) == fs.Result.success)
+            return CommandCompletionState.in_progress;
+        return CommandCompletionState.finished;
+    }
+
+    override void request_cancel()
+    {
+        stop();
+    }
+
+private:
+    FileProducer _file;
+    String _path;
+    bool _stopping;
+
+    ref fs.FileRequest arm(fs.FileCompletion callback) return
+    {
+        _file.request.callback = callback;
+        _file.request.user_data = cast(void*)this;
+        return _file.request;
+    }
+
+    void stop()
+    {
+        if (_stopping)
+            return;
+        _stopping = true;
+        session.release_output(&_file.produce);
+        session.write_line();
+        if (!_file.failure)
+            session.write_line("read failed: ", _file.failure.system_code);
+    }
+
+    void woken()
+    {
+        if (!_stopping)
+            session.feed_output(&_file.produce);
+    }
+
+    static void opened(ref fs.FileRequest request)
+    {
+        auto r = cast(FileRead)request.user_data;
+        if (r._stopping)
+            return;
+        if (request.result && fs.get_size(r.arm(&sized), r._file.file, r._file.remaining) == fs.Result.success)
+            return;
+        r.session.write_line("read failed / not found: '", r._path[], "'");
+        r._stopping = true;
+    }
+
+    static void sized(ref fs.FileRequest request)
+    {
+        auto r = cast(FileRead)request.user_data;
+        if (r._stopping)
+            return;
+        r.session.write(tconcat(r._file.remaining, " bytes: "));
+        r._file.remaining = request.result ? FileProducer.to_eof : 0;
+        r.session.feed_output(&r._file.produce);
+    }
 }

@@ -894,35 +894,6 @@ unittest
     }
 }
 
-Profile* load_profile(const(char)[] filename)
-{
-    import urt.file;
-
-    void[] file = load_file(filename);
-    scope (exit) { free(file); }
-    if (!file)
-        return null;
-
-    const(char)[] name = filename;
-    foreach_reverse (i, c; name)
-    {
-        if (c == '/' || c == '\\')
-        {
-            name = name[i+1 .. $];
-            break;
-        }
-    }
-    foreach_reverse (i, c; name)
-    {
-        if (c == '.')
-        {
-            name = name[0 .. i];
-            break;
-        }
-    }
-    return parse_profile(cast(const char[])file, name);
-}
-
 Profile* parse_profile(const(char)[] conf, const(char)[] profile_name = null)
 {
     ConfItem root = parse_config(conf);

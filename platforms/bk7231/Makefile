@@ -274,16 +274,15 @@ SRCS += $(S)/func/net_param_intf/net_param.c
 SRCS += $(S)/app/app_bk.c
 SRCS += $(S)/app/config/param_config.c
 
-ifneq ($(BK_TUYA_UF_LIB),)
-override CPPFLAGS += -DURT_BEKEN_TUYA_UF
-endif
-
 ifeq ($(PLATFORM),bk7231n)
 SHIM_SRCS += $(URT_BK)/rw_ap.c
 endif
 
 OBJS := $(patsubst $(S)/%.c,$(BUILDDIR)/%.o,$(SRCS))
 OBJS += $(patsubst $(URT_BK)/%.c,$(BUILDDIR)/urt/%.o,$(SHIM_SRCS))
+ifneq ($(BK_TUYA_UF_LIB),)
+OBJS += $(BUILDDIR)/ow/tuya_uf_glue.o
+endif
 
 sh_quote = '$(subst ','"'"',$(1))'
 
@@ -314,6 +313,10 @@ $(BUILDDIR)/%.o: $(S)/%.c $(BUILDDIR)/compile-flags Makefile
 	$(CC) $(CPPFLAGS) $(CFLAGS) -MMD -MP -MF $(@:.o=.d) -MT $@ -c $< -o $@
 
 $(BUILDDIR)/urt/%.o: $(URT_BK)/%.c $(BUILDDIR)/compile-flags Makefile
+	@mkdir -p $(dir $@)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -MMD -MP -MF $(@:.o=.d) -MT $@ -c $< -o $@
+
+$(BUILDDIR)/ow/%.o: ../../src/driver/fs/%.c $(BUILDDIR)/compile-flags Makefile
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -MMD -MP -MF $(@:.o=.d) -MT $@ -c $< -o $@
 

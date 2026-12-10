@@ -435,8 +435,9 @@ nothrow @nogc:
 
     override CompletionStatus startup()
     {
-        if (!materialise())
-            return CompletionStatus.error;
+        CompletionStatus materialised = materialise();
+        if (materialised != CompletionStatus.complete)
+            return materialised;
 
         HTTPClient c = _client.get;
         if (!c || !c.running)

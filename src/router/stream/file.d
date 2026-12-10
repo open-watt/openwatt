@@ -1,17 +1,18 @@
 module router.stream.file;
 
-import urt.file;
+version (fs):
+
 import urt.lifetime;
+import urt.mem : alloc, free;
 import urt.mem.pagepool : Page, page_free;
-import urt.mem.temp;
 import urt.result : Result;
 import urt.string;
-import urt.string.format;
 import urt.time;
 
 import manager.base;
 import manager.collection;
 import manager.console;
+import manager.fs;
 import manager.plugin;
 
 import router.stream;
@@ -19,47 +20,99 @@ import router.stream;
 nothrow @nogc:
 
 
-// reads a file into the pages a sink pulls, ending after length bytes or at EOF; a read that fails aborts and keeps the result
+// reads a file into the pages a sink pulls, ending after remaining bytes or at EOF; a failed read aborts and keeps the result
+// the pull goes idle while a read is in flight, and woken runs when it lands
 struct FileProducer
 {
 nothrow @nogc:
+    @disable this(this);
+
     enum ulong to_eof = ulong.max;
 
     File file;
+    FileRequest request;    // the owner's to open and close with while !busy
     ulong remaining;
     Result failure;
+    void delegate() nothrow @nogc woken;
 
-    this(ref File opened, ulong length)
-    {
-        file = opened.move;
-        remaining = length;
-    }
+    bool busy() const
+        => request.pending();
 
     Page* produce(ref const TxRequest req, out TxStatus status)
     {
+        if (request.pending())
+        {
+            status = TxStatus.idle;
+            return null;
+        }
+        if (!_page)
+        {
+            if (_after == TxStatus.more)
+                read(req, status);
+            else
+                status = _after;
+            return null;
+        }
+        Page* page = take_tx_page(_page, req, status, _after);
+        if (page && !_page && _after == TxStatus.more)
+            read(req, status);
+        return page;
+    }
+
+    // what was read and not taken is dropped
+    void release()
+    {
+        assert(!request.pending());
+        if (_page)
+            page_free(_page);
+        _page = null;
+    }
+
+private:
+    Page* _page;
+    TxStatus _after;
+
+    void read(ref const TxRequest req, out TxStatus status)
+    {
         if (remaining == 0)
         {
-            status = TxStatus.end;
-            return null;
+            status = _after = TxStatus.end;
+            return;
         }
         size_t take = remaining < req.bytes ? cast(size_t)remaining : req.bytes;
         if (take > max_tx_page)
             take = max_tx_page;
-        Page* page = alloc_tx_page(req, take, status);
-        if (!page)
-            return null;
-        size_t got;
-        failure = file.read(page.data, got);
-        if (!failure || got == 0 || (got != take && remaining != to_eof))
+        _page = alloc_tx_page(req, take, status);
+        if (!_page)
+            return;
+        request.callback = &landed;
+        request.user_data = &this;
+        if (manager.fs.read(request, file, _page.data) == Result.success)
         {
-            page_free(page);
-            status = failure && got == 0 && remaining == to_eof ? TxStatus.end : TxStatus.abort;
-            return null;
+            status = TxStatus.idle;
+            return;
         }
-        page.length = cast(ushort)got;
-        if (remaining != to_eof && (remaining -= got) == 0)
-            status = TxStatus.end;
-        return page;
+        release();
+        status = _after = TxStatus.abort;
+    }
+
+    static void landed(ref FileRequest request)
+    {
+        auto p = cast(FileProducer*)request.user_data;
+        size_t got = request.bytes;
+        if (!request.result || got == 0 || (got != p._page.length && p.remaining != to_eof))
+        {
+            p.failure = request.result;
+            p._after = request.result && got == 0 && p.remaining == to_eof ? TxStatus.end : TxStatus.abort;
+            p.release();
+        }
+        else
+        {
+            p._page.length = cast(ushort)got;
+            if (p.remaining != to_eof && (p.remaining -= got) == 0)
+                p._after = TxStatus.end;
+        }
+        p.woken();
     }
 }
 
@@ -88,7 +141,6 @@ nothrow @nogc:
 
     ~this()
     {
-        close_files();
     }
 
     // Properties
@@ -133,66 +185,125 @@ protected:
     {
         if (!_tx.is_open)
             return -1;
-        size_t n;
-        return _tx.write(data, n) ? n : -1;
+        if (_tx_request.pending())
+            return 0;
+        size_t n = data.length < _tx_buffer.length ? data.length : _tx_buffer.length;
+        _tx_buffer[0 .. n] = data[0 .. n];
+        _tx_request.callback = &written;
+        _tx_request.user_data = cast(void*)this;
+        return write(_tx_request, _tx, _tx_buffer[0 .. n]) == Result.success ? n : -1;
     }
+
+    override Duration tx_retry_interval() const
+        => Duration.zero;
 
     override bool validate() const pure
         => _tx_path.length != 0 || _rx_path.length != 0;
 
     override CompletionStatus startup()
     {
-        if (_tx_path.length)
+        if (!_opening)
         {
-            FileOpenMode mode = (_tx_mode == FileMode.append) ? FileOpenMode.WriteAppend : FileOpenMode.WriteTruncate;
-            Result r = _tx.open(_tx_path[], mode, FileOpenFlags.Sequential);
-            if (!r)
+            _opening = true;
+            FileOpenMode mode = _tx_mode == FileMode.append ? FileOpenMode.WriteAppend : FileOpenMode.WriteTruncate;
+            if (!open_file(_tx_request, _tx, _tx_path[], mode) || !open_file(_rx_request, _rx, _rx_path[], FileOpenMode.ReadExisting))
                 return CompletionStatus.error;
         }
-        if (_rx_path.length)
-        {
-            Result r = _rx.open(_rx_path[], FileOpenMode.ReadExisting, FileOpenFlags.Sequential);
-            if (!r)
-            {
-                _tx.close();
-                return CompletionStatus.error;
-            }
-        }
+        if (_tx_request.pending() || _rx_request.pending())
+            return CompletionStatus.continue_;
+        if ((_tx_path.length && !_tx.is_open) || (_rx_path.length && !_rx.is_open))
+            return CompletionStatus.error;
+        if ((_tx.is_open && !(_tx_buffer = alloc(buffer_size)).ptr) || (_rx.is_open && !(_rx_buffer = alloc(buffer_size)).ptr))
+            return CompletionStatus.error;
+        read_rx();
         return CompletionStatus.complete;
     }
 
     override CompletionStatus shutdown()
     {
-        close_files();
+        close_file(_tx_request, _tx);
+        close_file(_rx_request, _rx);
+        if (_tx_request.pending() || _rx_request.pending())
+            return CompletionStatus.continue_;
+        free(_tx_buffer);
+        free(_rx_buffer);
+        _tx_buffer = null;
+        _rx_buffer = null;
+        _opening = false;
         return CompletionStatus.complete;
     }
 
-    // the rx file replays a chunk per poll until its end, so a large file takes many turns
-    override Duration rx_poll_interval() const
-        => _rx.is_open ? msecs(10) : Duration.zero;
-
-    override void poll_rx(MonoTime now)
+    override void rx_handler_changed()
     {
-        ubyte[1024] buffer = void;
-        size_t n;
-        if (!_rx.read(buffer[], n) || n == 0)
-            return _rx.close();
-        incoming(buffer[0 .. n], now);
+        if (running)
+            read_rx();
     }
 
 private:
+    enum buffer_size = 1024;
+
     String _tx_path;
     String _rx_path;
-    FileMode _tx_mode;
     File _tx;
     File _rx;
+    FileRequest _tx_request;
+    FileRequest _rx_request;
+    void[] _tx_buffer;
+    void[] _rx_buffer;
+    FileMode _tx_mode;
+    bool _opening;
 
-    void close_files()
+    bool open_file(ref FileRequest request, ref File file, const(char)[] path, FileOpenMode mode)
     {
-        if (_tx.is_open)
-            _tx.close();
-        if (_rx.is_open)
-            _rx.close();
+        if (!path.length)
+            return true;
+        request.callback = null;
+        return open(request, file, path, mode, FileOpenFlags.Sequential) == Result.success;
+    }
+
+    void close_file(ref FileRequest request, ref File file)
+    {
+        if (!file.is_open || request.pending())
+            return;
+        request.callback = null;
+        close(request, file);
+    }
+
+    void read_rx()
+    {
+        if (!_incoming || !_rx.is_open || _rx_request.pending())
+            return;
+        _rx_request.callback = &received;
+        _rx_request.user_data = cast(void*)this;
+        if (read(_rx_request, _rx, _rx_buffer) != Result.success)
+            close_file(_rx_request, _rx);
+    }
+
+    static void received(ref FileRequest request)
+    {
+        auto s = cast(FileStream)request.user_data;
+        if (!s.running)
+            return;
+        if (!request.result || request.bytes == 0)
+            return s.close_file(request, s._rx);
+        s.incoming(s._rx_buffer[0 .. request.bytes], getTime());
+        if (s.running)
+            s.read_rx();
+    }
+
+    static void written(ref FileRequest request)
+    {
+        auto s = cast(FileStream)request.user_data;
+        if (!s.running)
+            return;
+        if (!request.result || request.bytes == 0)
+            return s.fail_line();
+        const(void)[] rest = request.command().data[request.bytes .. $];
+        if (rest.length && write(request, s._tx, rest) == Result.success)
+            return;
+        if (rest.length)
+            return s.fail_line();
+        s.drain_tx();
     }
 }
 
@@ -210,47 +321,82 @@ nothrow @nogc:
 }
 
 
-version (FreeStanding) {}
-else unittest
+version (FreeStanding) {} else
+unittest
 {
-    char[320] buffer = void;
-    char[] name = buffer[];
-    assert(get_temp_filename(name, "", "fileproducer"));
-    char[3000] text = 'x';
-    assert(save_file(name, text[]));
-    scope (exit) delete_file(name);
+    import urt.file : create_directory, remove_directory;
+    import driver.fs.host : host_backend;
 
-    static size_t drain(ref FileProducer producer, out TxStatus status)
+    enum root = "fileproducer_test.tmp";
+
+    static struct Sink
     {
+    nothrow @nogc:
+        FileProducer producer;
         size_t total;
-        do
+        TxStatus status;
+
+        void pull()
         {
-            Page* page = producer.produce(TxRequest(4096), status);
-            if (!page)
-                continue;
-            total += page.length;
-            page_free(page);
+            do
+            {
+                Page* page = producer.produce(TxRequest(4096), status);
+                if (!page)
+                    continue;
+                total += page.length;
+                page_free(page);
+            }
+            while (status == TxStatus.more);
         }
-        while (status == TxStatus.more);
-        return total;
+
+        bool done() const
+            => status == TxStatus.end || status == TxStatus.abort;
     }
 
+    static Sink* drain(const(char)[] name, ulong length)
+    {
+        Sink* sink = alloc!Sink();
+        sink.producer.remaining = length;
+        sink.producer.woken = &sink.pull;
+        sink.producer.request.callback = null;
+        assert(open(sink.producer.request, sink.producer.file, name, FileOpenMode.ReadExisting) == Result.success);
+        process_file_completions(() => !sink.producer.busy);
+        assert(sink.producer.file.is_open);
+        sink.pull();
+        assert(sink.status == TxStatus.idle && sink.producer.busy, "the pull waits on the read");
+        process_file_completions(() => sink.done);
+        sink.producer.release();
+        sink.producer.request.callback = null;
+        assert(close(sink.producer.request, sink.producer.file) == Result.success);
+        process_file_completions(() => !sink.producer.busy);
+        return sink;
+    }
+
+    assert(create_directory(root));
+    scope (exit) remove_directory(root);
+    assert(mount_filesystem("fp", host_backend(root)));
+
+    char[3000] text = 'x';
+    FileTransfer save;
+    assert(save_file(save, "fp/data", text[]) == Result.success);
+    process_file_completions(() => !save.pending);
+    assert(save.result);
+
     // a declared length bounds the read, and a file shorter than it aborts
-    TxStatus status;
-    File first, second, third;
-    assert(first.open(name, FileOpenMode.ReadExisting));
-    FileProducer bounded = FileProducer(first, 2000);
-    assert(drain(bounded, status) == 2000 && status == TxStatus.end);
-    bounded.file.close();
-    assert(second.open(name, FileOpenMode.ReadExisting));
-    FileProducer longer = FileProducer(second, 4000);
-    drain(longer, status);
-    assert(status == TxStatus.abort);
-    longer.file.close();
+    Sink* bounded = drain("fp/data", 2000);
+    assert(bounded.total == 2000 && bounded.status == TxStatus.end);
+    free(bounded);
+    Sink* longer = drain("fp/data", 4000);
+    assert(longer.status == TxStatus.abort);
+    free(longer);
 
     // read to EOF whatever the file claims
-    assert(third.open(name, FileOpenMode.ReadExisting));
-    FileProducer whole = FileProducer(third, FileProducer.to_eof);
-    assert(drain(whole, status) == 3000 && status == TxStatus.end && whole.failure);
-    whole.file.close();
+    Sink* whole = drain("fp/data", FileProducer.to_eof);
+    assert(whole.total == 3000 && whole.status == TxStatus.end && whole.producer.failure);
+    free(whole);
+
+    FileRequest erase;
+    assert(delete_file(erase, "fp/data") == Result.success);
+    process_file_completions(() => !erase.pending);
+    assert(unmount_filesystem("fp"));
 }

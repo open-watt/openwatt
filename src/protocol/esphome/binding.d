@@ -99,8 +99,9 @@ nothrow @nogc:
 
     override CompletionStatus startup()
     {
-        if (!materialise())
-            return CompletionStatus.error;
+        CompletionStatus materialised = materialise();
+        if (materialised != CompletionStatus.complete)
+            return materialised;
 
         ESPHomeClient c = _client.get;
         if (!c || !c.running)
@@ -135,19 +136,20 @@ protected:
     final override const(char)[] model_name() const pure
         => _model_name[];
 
-    final override bool materialise()
+    final override CompletionStatus materialise()
     {
-        if (!super.materialise())
-            return false;
+        CompletionStatus materialised = super.materialise();
+        if (materialised != CompletionStatus.complete)
+            return materialised;
         if (!_dev)
         {
             Device* p = _device[] in g_app.devices;
             if (!p)
-                return false;
+                return CompletionStatus.error;
             _dev = *p;
         }
         _bound_device = _dev;
-        return true;
+        return CompletionStatus.complete;
     }
 
     final override FormatId add_handler(Device, Element* e, ref const ElementDesc, ubyte)

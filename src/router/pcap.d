@@ -2,7 +2,6 @@ module router.pcap;
 
 import urt.array;
 import urt.endian;
-import urt.file;
 import urt.lifetime;
 import urt.log;
 import urt.map;
@@ -20,6 +19,8 @@ import manager.plugin;
 import manager.console;
 
 import router.iface;
+
+version (fs) import fs = manager.fs;
 
 static if (has!"tcp")
     import router.pcap_server;
@@ -51,32 +52,31 @@ nothrow @nogc:
 
     bool open_file(const char[] filename, bool overwrite = false)
     {
-        if (pcap_file.is_open)
+        static if (has!"fs")
+        {
+            if (pcap_file)
+                return false;
+            pcap_file = LogFile.open(filename, overwrite, queue_limit);
+            if (!pcap_file)
+                return false;
+
+            auto buffer = Array!ubyte(Reserve, 256);
+
+            SectionHeaderBlock shb;
+            buffer ~= shb.as_bytes;
+
+            SystemInfo sysInfo = get_sysinfo();
+            buffer.write_option(2, sysInfo.processor); // shb_hardware
+            buffer.write_option(3, sysInfo.os_name); // shb_os
+            buffer.write_option(4, "OpenWatt"); // shb_userappl
+            buffer.write_option(0, null);
+
+            buffer.write_block_len();
+            write(buffer[], true);
+            return true;
+        }
+        else
             return false;
-
-        // open file
-        Result r = pcap_file.open(filename, overwrite ? FileOpenMode.WriteTruncate : FileOpenMode.WriteAppend, FileOpenFlags.Sequential);
-        if (r != Result.success)
-            return false;
-
-        start_offset = pcap_file.get_pos();
-
-        // write section header...
-        auto buffer = Array!ubyte(Reserve, 256);
-
-        SectionHeaderBlock shb;
-        buffer ~= shb.as_bytes;
-
-        SystemInfo sysInfo = get_sysinfo();
-        buffer.write_option(2, sysInfo.processor); // shb_hardware
-        buffer.write_option(3, sysInfo.os_name); // shb_os
-        buffer.write_option(4, "OpenWatt"); // shb_userappl
-        buffer.write_option(0, null);
-
-        buffer.write_block_len();
-        write(buffer[]);
-
-        return true;
     }
 
     bool open_remote(const char[] remotehost)
@@ -86,15 +86,14 @@ nothrow @nogc:
 
     void close()
     {
-        // update section header length
-        ulong endOffset = pcap_file.get_pos();
-        pcap_file.set_pos(start_offset + SectionHeaderBlock.sectionLength.offsetof);
-        size_t written;
-        pcap_file.write((endOffset - start_offset).as_bytes, written);
-        assert(written == 8);
-
-        // close file
-        pcap_file.close();
+        static if (has!"fs")
+        {
+            if (!pcap_file)
+                return;
+            flush();
+            pcap_file.close(SectionHeaderBlock.sectionLength.offsetof);
+            pcap_file = null;
+        }
     }
 
     bool enable(bool enable)
@@ -133,16 +132,13 @@ nothrow @nogc:
         }
     }
 
-    void write(const void[] data)
+    void write(const void[] data, bool keep = false)
     {
-        // TODO: should we actually just bail? maybe something more particular?
-        if (!pcap_file.is_open)
-            return;
-
-        size_t written;
-        pcap_file.write(data, written);
-        assert(written == data.length, "Write length wrong! ... what to do?");
-        // TODO: what to do? try again?
+        static if (has!"fs")
+        {
+            if (pcap_file)
+                pcap_file.append(data, keep);
+        }
     }
 
     void update()
@@ -157,10 +153,12 @@ private:
     String name;
     Map!(BaseInterface, InterfacePacketBuffer) packet_buffers;
 
-    ulong start_offset;
+    enum size_t queue_limit = 256 * 1024;
+
     MonoTime last_update;
 
-    File pcap_file;
+    static if (has!"fs")
+        LogFile* pcap_file;
 
     uint next_interface_index = 0;
     bool enabled = true;
@@ -208,7 +206,7 @@ private:
             buffer.write_option(0, null);
             buffer.write_block_len();
 
-            write(buffer[]);
+            write(buffer[], true);
             buffer.clear();
         }
 
@@ -392,4 +390,184 @@ void align_block(ref Array!ubyte buffer)
     buffer.resize(buffer.length.align_up!4);
 }
 
+version (fs)
+{
+    // Appends with one write in flight; once closed it drains its queue, closes the file and frees itself.
+    struct LogFile
+    {
+    nothrow @nogc:
+        @disable this(this);
 
+        static LogFile* open(const(char)[] path, bool truncate, size_t queue_limit)
+        {
+            LogFile* log = alloc!LogFile();
+            if (!log)
+                return null;
+            log._path = path.make_string();
+            log._limit = queue_limit;
+            log._request.callback = &advance;
+            log._request.user_data = log;
+            if (fs.open(log._request, log._file, log._path[], truncate ? fs.FileOpenMode.WriteTruncate : fs.FileOpenMode.Write, fs.FileOpenFlags.Sequential) != fs.Result.success)
+            {
+                log_warning("log", "couldn't open '", path, "'");
+                free(log);
+                return null;
+            }
+            return log;
+        }
+
+        // A record is kept or dropped whole; keep is for one that later records depend on.
+        bool append(const(void)[] data, bool keep = false)
+        {
+            if (_step >= Step.close || (!keep && _queued.length + data.length > _limit))
+            {
+                _dropped += data.length;
+                return false;
+            }
+            _queued ~= cast(const(ubyte)[])data;
+            if (_step == Step.idle)
+                pump();
+            return true;
+        }
+
+        // length_at receives the bytes logged, as a ulong, at that offset from where the log began.
+        void close(uint length_at = uint.max)
+        {
+            _length_at = length_at;
+            _closing = true;
+            if (_step == Step.idle)
+                pump();
+            else if (_step == Step.dead)
+                release();
+        }
+
+    private:
+        enum Step : ubyte { open, size, write, patch, idle, close, dead }
+
+        fs.FileRequest _request;
+        fs.File _file;
+        Array!ubyte _queued;
+        Array!ubyte _writing;
+        String _path;
+        ulong _origin;
+        ulong _written;
+        ulong _dropped;
+        size_t _limit;
+        uint _length_at;
+        Step _step;
+        bool _closing;
+
+        void pump()
+        {
+            if (_queued.length)
+            {
+                swap(_queued, _writing);
+                return submit(Step.write);
+            }
+            if (!_closing)
+                _step = Step.idle;
+            else
+                submit(_length_at == uint.max ? Step.close : Step.patch);
+        }
+
+        void submit(Step next)
+        {
+            _step = next;
+            fs.Result submitted;
+            switch (next)
+            {
+                case Step.size:
+                    submitted = fs.get_size(_request, _file, _origin);
+                    break;
+                case Step.write:
+                    submitted = fs.write_at(_request, _file, _writing[], _origin + _written);
+                    break;
+                case Step.patch:
+                    submitted = fs.write_at(_request, _file, (&_written)[0 .. 1], _origin + _length_at);
+                    break;
+                default:
+                    submitted = fs.close(_request, _file);
+                    break;
+            }
+            assert(submitted == fs.Result.success);
+        }
+
+        void fail()
+        {
+            log_warning("log", "'", _path, "' failed: ", _request.result);
+            _dropped += _queued.length + _writing.length;
+            _queued.clear();
+            _writing.clear();
+            if (_file.is_open())
+                return submit(Step.close);
+            _step = Step.dead;
+            if (_closing)
+                release();
+        }
+
+        void release()
+        {
+            if (_dropped)
+                log_warning("log", "'", _path, "' dropped ", _dropped, " bytes");
+            free(&this);
+        }
+
+        static void advance(ref fs.FileRequest request)
+        {
+            LogFile* log = cast(LogFile*)request.user_data;
+            if (log._step != Step.close && (!request.result || (log._step == Step.write && !request.bytes)))
+                return log.fail();
+            final switch (log._step)
+            {
+                case Step.open:
+                    return log.submit(Step.size);
+                case Step.size:
+                    return log.pump();
+                case Step.write:
+                    log._written += request.bytes;
+                    log._writing.remove(0, request.bytes);
+                    if (log._writing.length)
+                        return log.submit(Step.write);
+                    return log.pump();
+                case Step.patch:
+                    return log.submit(Step.close);
+                case Step.close:
+                    log._step = Step.dead;
+                    if (log._closing)
+                        log.release();
+                    return;
+                case Step.idle:
+                case Step.dead:
+                    assert(false);
+            }
+        }
+    }
+}
+
+unittest
+{
+    version (fs)
+    {
+        import urt.file : create_directory, delete_file, load_file, remove_directory;
+        import manager.fs : FileSystemModule, mount_filesystem, process_file_completions, unmount_filesystem;
+        import driver.fs.host : host_backend;
+
+        enum root = "stream_log_test.tmp";
+        assert(create_directory(root));
+        scope(exit) remove_directory(root);
+        assert(mount_filesystem("log", host_backend(root)));
+        scope(exit) unmount_filesystem("log");
+
+        enum path = "log/data";
+        LogFile* log = LogFile.open(path, true, 16);
+        assert(log);
+        assert(log.append("length..", true) && log.append("abcdefgh") && !log.append("x"));
+        log.close(0);
+        process_file_completions(() => !FileSystemModule.busy());
+
+        void[] data = load_file("stream_log_test.tmp/data");
+        assert(data.length == 16 && *cast(ulong*)data.ptr == 16 && (cast(const(char)[])data)[8 .. 16] == "abcdefgh");
+        free(data);
+        assert(delete_file("stream_log_test.tmp/data"));
+    }
+}

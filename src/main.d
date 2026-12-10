@@ -3,7 +3,7 @@ module main;
 import urt.array;
 import urt.build : build_id;
 import urt.driver.debugger : DebugFreeze, debug_freeze;
-import urt.file : load_file, file_exists;
+import urt.lifetime : move;
 import urt.log;
 import urt.mem;
 import urt.string.format : tconcat;
@@ -20,7 +20,15 @@ import manager.plugin : has_application_shutdown;
 import manager.log : default_log_sink_name, format_log_text,
                      retire_bootstrap_log_sink, set_bootstrap_log_sink;
 import manager.saved_config : saved_config_file, valid_saved_config;
-import manager.config_revision : load_config_revision, newest_config_revision;
+
+static if (has!"fs")
+{
+    import urt.result : Result;
+
+    import manager.config_revision : ConfigRevisions, load_config_revision, newest_config_revision;
+    import manager.fs : FileTransfer, load_file;
+    import manager.secret : load_secret_store;
+}
 
 import driver.watchdog;
 
@@ -181,166 +189,15 @@ int main(string[] args)
     debug_freeze(DebugFreeze.all);
     watchdog_init(5.seconds);
 
+    BootConfiguration boot;
+    boot.config_path = config_path;
+    boot.config_path_explicit = config_path_explicit;
+    boot.interactive_mode = interactive_mode;
+    boot.stderr_redirected = stderr_redirected;
+    boot.start();
+
     Session startup_session = g_app.console.createSession!Session();
-
-    // Config layering:
-    //   1. process defaults - generated CLI commands
-    //   2. system.conf      - the platform itself; always applies
-    //   3. default.conf     - filesystem or built-in fallback when there is no startup.conf
-    //      or startup.conf  - regular configuration (--config overrides path)
-    //   4. user.conf        - personal overrides
-    //   5. process session  - generated CLI commands
-
-    version (ImportSystemConf)
-        static immutable system_conf = import("system.conf");
-    else
-        enum system_conf = "";
-
-    version (BK7231N) enum bringup_available = has!"wifi_ap" && has!"inet" && has!"dhcp_server";
-    else enum bringup_available = true;
-    static if (bringup_available && __traits(compiles, import("default.conf")))
-        static immutable default_conf = import("default.conf");
-    else
-        enum default_conf = "";
-
-    // combine all layers
-    Array!char combined_config;
-    bool loaded_configuration;
-
-    version (Embedded) {}
-    else
-    {
-        append_process_defaults(combined_config, !interactive_mode || stderr_redirected);
-        if (interactive_mode)
-            append_interactive_session_defaults(combined_config);
-    }
-
-    // An explicit --config bypasses the boot guard.
-    BootDecision decision;
-    int newest_revision = config_path_explicit ? 0 : newest_config_revision(saved_config_file);
-    bool has_startup = file_exists(config_path) || file_exists("startup.conf");
-    if (!config_path_explicit)
-        decision = boot_guard_begin(newest_revision, has_startup);
-    char[] conf = null;
-    bool using_saved_config = false;
-    int revision = 0;
-    Rung rung = Rung.startup;
-    if (!config_path_explicit && decision.rung == Rung.saved)
-    {
-        conf = load_config_revision(saved_config_file, &valid_saved_config, decision.retire_revision, &revision);
-        using_saved_config = conf !is null;
-        if (using_saved_config)
-            rung = Rung.saved;
-    }
-    if (conf is null && (config_path_explicit || decision.rung <= Rung.startup))
-    {
-        conf = cast(char[])load_file(config_path);
-        if (conf is null && !config_path_explicit)
-            conf = cast(char[])load_file("startup.conf");
-    }
-    if (conf is null)
-        rung = Rung.defaults;
-    if (!config_path_explicit)
-        boot_guard_loaded(rung, revision);
-
-    version (CoreDump)
-    {
-        import driver.esp32.crash : export_pending_crash_dump;
-        export_pending_crash_dump();
-    }
-
-    if (conf is null && config_path_explicit)
-        log_error("system", "config '", config_path, "' could not be loaded");
-
-    static if (system_conf.length > 0)
-    {
-        combined_config ~= system_conf;
-        combined_config ~= '\n';
-        loaded_configuration = true;
-    }
-    else
-    {
-        char[] sys_conf = cast(char[])load_file("conf/system.conf");
-        if (sys_conf !is null)
-        {
-            combined_config ~= sys_conf;
-            combined_config ~= '\n';
-            free(sys_conf);
-            loaded_configuration = true;
-        }
-    }
-
-    if (conf !is null)
-    {
-        if (using_saved_config)
-            log_info("system", "using saved configuration '", saved_config_file, "'; startup script skipped");
-        else if (newest_revision > 0 && decision.rung != Rung.saved)
-            log_warning("system", "using startup.conf; the saved configuration is skipped by the boot guard");
-        else static if (default_conf.length > 0)
-            log_info("system", "using startup.conf from the filesystem; bring-up defaults skipped");
-        combined_config ~= conf;
-        combined_config ~= '\n';
-        free(conf);
-        loaded_configuration = true;
-    }
-    else if (!config_path_explicit)
-    {
-        if (decision.one_shot || (decision.rung == Rung.defaults && (newest_revision || has_startup)))
-            log_warning("system", "boot guard: running bring-up defaults");
-        char[] fallback_conf = cast(char[])load_file("conf/default.conf");
-        if (fallback_conf is null)
-            fallback_conf = cast(char[])load_file("default.conf");
-        if (fallback_conf !is null)
-        {
-            log_info("system", "using default.conf from the filesystem");
-            combined_config ~= fallback_conf;
-            combined_config ~= '\n';
-            free(fallback_conf);
-            loaded_configuration = true;
-        }
-        else static if (default_conf.length > 0)
-        {
-            log_info("system", "using built-in default.conf");
-            combined_config ~= default_conf;
-            combined_config ~= '\n';
-            loaded_configuration = true;
-        }
-    }
-
-    char[] user_conf = decision.one_shot ? null : cast(char[])load_file("conf/user.conf");
-    if (user_conf is null && !decision.one_shot)
-        user_conf = cast(char[])load_file("user.conf");
-    if (user_conf !is null)
-    {
-        combined_config ~= user_conf;
-        combined_config ~= '\n';
-        free(user_conf);
-        loaded_configuration = true;
-    }
-
-    version (Embedded) {}
-    else if (interactive_mode)
-        activate_interactive_session(combined_config);
-
-    if (!loaded_configuration)
-    {
-        log_error("system", "No configuration loaded (tried system.conf, ", config_path,
-                  ", startup.conf, conf/default.conf, default.conf, user.conf)");
-        if (!interactive_mode)
-            return -1;
-    }
-
     Indication booting = indicate(Gesture.booting);
-    bool startup_pending = false;
-    if (combined_config.length > 0)
-    {
-        import urt.lifetime : move;
-        if (!g_app.console.execute_script(startup_session, combined_config.move))
-        {
-            return -1;
-        }
-        startup_pending = !startup_session.is_idle();
-    }
 
     // stop the computer from sleeping while this application is running...
     set_system_idle_params(IdleParams.system_required);
@@ -349,27 +206,24 @@ int main(string[] args)
         log_info("system", "Entering main loop");
 
     ObjectRef!Session interactive_session;
-    bool keep_running = true;
+    bool applied;
+    bool startup_pending;
     int exit_code;
 
-    if (!startup_pending)
+    for (;;)
     {
-        finish_startup(startup_session, booting, interactive_mode, interactive_session);
-        if (interactive_mode && !interactive_session)
+        if (boot.done && !applied)
         {
-            log_error("system", "Interactive console session failed to start");
-            keep_running = false;
-            exit_code = -1;
+            if (reboot_pending())
+                break;
+            applied = true;
+            if (!boot.ok || (boot.combined_config.length && !g_app.console.execute_script(startup_session, boot.combined_config.move)))
+            {
+                exit_code = -1;
+                break;
+            }
+            startup_pending = true;
         }
-    }
-
-    while (keep_running)
-    {
-        // handle any expired timers (heartbeat-driven update() lives in here).
-        MonoTime next_deadline = g_app.process_due();
-
-        if (reboot_pending())
-            break;
 
         if (startup_pending && startup_session.is_idle())
         {
@@ -382,8 +236,14 @@ int main(string[] args)
                 break;
             }
         }
-        else if (!startup_pending && interactive_mode &&
-                 (!interactive_session || !interactive_session.attached()))
+
+        // handle any expired timers (heartbeat-driven update() lives in here).
+        MonoTime next_deadline = g_app.process_due();
+
+        if (boot.done && reboot_pending())
+            break;
+
+        if (applied && !startup_pending && interactive_mode && (!interactive_session || !interactive_session.attached()))
             break;
 
         // sleep until either the next timer deadline or an event fires.
@@ -410,6 +270,305 @@ int main(string[] args)
 
 
 private:
+
+// Config layering:
+//   1. process defaults - generated CLI commands
+//   2. system.conf      - the platform itself; always applies
+//   3. default.conf     - filesystem or built-in fallback when there is no startup.conf
+//      or startup.conf  - regular configuration (--config overrides path)
+//   4. user.conf        - personal overrides
+//   5. process session  - generated CLI commands
+struct BootConfiguration
+{
+nothrow @nogc:
+    @disable this(this);
+
+    Array!char combined_config;
+    const(char)[] config_path;
+    bool config_path_explicit;
+    bool interactive_mode;
+    bool stderr_redirected;
+    bool ok;
+    bool done;
+
+    void start()
+    {
+        version (Embedded) {}
+        else
+        {
+            append_process_defaults(combined_config, !interactive_mode || stderr_redirected);
+            if (interactive_mode)
+                append_interactive_session_defaults(combined_config);
+        }
+        resume();
+    }
+
+private:
+    version (ImportSystemConf)
+        static immutable system_conf = import("system.conf");
+    else
+        enum system_conf = "";
+
+    version (BK7231N) enum bringup_available = has!"wifi_ap" && has!"inet" && has!"dhcp_server";
+    else enum bringup_available = true;
+    static if (bringup_available && __traits(compiles, import("default.conf")))
+        static immutable default_conf = import("default.conf");
+    else
+        enum default_conf = "";
+
+    enum Stage : ubyte { newest, startup, guard, saved, secrets, system, configuration, defaults, user, finish }
+
+    static if (has!"fs")
+    {
+        ConfigRevisions revisions;
+        FileTransfer file;
+        const(char)[] fallback;
+    }
+    char[] text;
+    char[] conf;
+    BootDecision decision;
+    int newest_revision;
+    int revision;
+    Stage stage;
+    bool has_startup;
+    bool using_saved_config;
+    bool using_defaults;
+    bool loaded_configuration;
+
+    // Each stage takes what the previous one read; one that starts a read returns, and its completion resumes.
+    void resume()
+    {
+        for (;;)
+        {
+            Stage current = stage;
+            stage = cast(Stage)(current + 1);
+            final switch (current)
+            {
+                case Stage.newest:
+                    static if (has!"fs")
+                    {
+                        if (config_path_explicit)
+                            break;
+                        revisions.callback = &revisions_done;
+                        revisions.user_data = &this;
+                        if (newest_config_revision(revisions, saved_config_file) == Result.success)
+                            return;
+                        log_warning("system", "cannot list the saved configuration revisions");
+                    }
+                    break;
+
+                case Stage.startup:
+                    if (read(config_path, config_path_explicit ? null : "startup.conf"))
+                        return;
+                    break;
+
+                case Stage.guard:
+                    // An explicit --config bypasses the boot guard; it starts before any script is read.
+                    has_startup = text !is null;
+                    conf = take();
+                    if (config_path_explicit)
+                        break;
+                    boot_guard_read(&guard_ready, &this);
+                    return;
+
+                case Stage.saved:
+                    if (config_path_explicit)
+                        break;
+                    decision = boot_guard_begin(newest_revision, has_startup);
+                    if (decision.rung > Rung.startup)
+                    {
+                        free(conf);
+                        conf = null;
+                    }
+                    static if (has!"fs")
+                    {
+                        if (decision.rung == Rung.saved)
+                        {
+                            revisions.callback = &revisions_done;
+                            if (load_config_revision(revisions, saved_config_file, &valid_saved_config, decision.retire_revision) == Result.success)
+                                return;
+                            log_error("system", "cannot read the saved configuration '", saved_config_file, "'");
+                        }
+                    }
+                    break;
+
+                case Stage.secrets:
+                    if (!config_path_explicit)
+                        boot_guard_loaded(using_saved_config ? Rung.saved : conf ? Rung.startup : Rung.defaults, revision);
+                    if (conf is null && config_path_explicit)
+                        log_error("system", "config '", config_path, "' could not be loaded");
+                    static if (has!"fs")
+                    {
+                        version (CoreDump)
+                        {
+                            import driver.esp32.crash : export_pending_crash_dump;
+                            export_pending_crash_dump();
+                        }
+                        if (load_secret_store(&secrets_ready, &this) == Result.success)
+                            return;
+                    }
+                    break;
+
+                case Stage.system:
+                    static if (system_conf.length == 0)
+                    {
+                        if (read("conf/system.conf"))
+                            return;
+                    }
+                    break;
+
+                case Stage.configuration:
+                    static if (system_conf.length > 0)
+                        append(system_conf);
+                    else
+                        append(take());
+                    if (conf !is null)
+                    {
+                        if (using_saved_config)
+                            log_info("system", "using saved configuration '", saved_config_file, "'; startup script skipped");
+                        else if (newest_revision > 0 && decision.rung != Rung.saved)
+                            log_warning("system", "using startup.conf; the saved configuration is skipped by the boot guard");
+                        else static if (default_conf.length > 0)
+                            log_info("system", "using startup.conf from the filesystem; bring-up defaults skipped");
+                        append(conf);
+                        conf = null;
+                        break;
+                    }
+                    if (config_path_explicit)
+                        break;
+                    using_defaults = true;
+                    if (decision.one_shot || (decision.rung == Rung.defaults && (newest_revision || has_startup)))
+                        log_warning("system", "boot guard: running bring-up defaults");
+                    if (read("conf/default.conf", "default.conf"))
+                        return;
+                    break;
+
+                case Stage.defaults:
+                    if (!using_defaults)
+                        break;
+                    if (text !is null)
+                    {
+                        log_info("system", "using default.conf from the filesystem");
+                        append(take());
+                    }
+                    else static if (default_conf.length > 0)
+                    {
+                        log_info("system", "using built-in default.conf");
+                        append(default_conf);
+                    }
+                    break;
+
+                case Stage.user:
+                    if (!decision.one_shot && read("conf/user.conf", "user.conf"))
+                        return;
+                    break;
+
+                case Stage.finish:
+                    append(take());
+                    version (Embedded) {}
+                    else if (interactive_mode)
+                        activate_interactive_session(combined_config);
+                    ok = loaded_configuration || interactive_mode;
+                    if (!loaded_configuration)
+                        log_error("system", "No configuration loaded (tried system.conf, ", config_path, ", startup.conf, conf/default.conf, default.conf, user.conf)");
+                    done = true;
+                    return;
+            }
+        }
+    }
+
+    bool read(const(char)[] path, const(char)[] alternative = null)
+    {
+        static if (has!"fs")
+        {
+            file.callback = &file_done;
+            file.user_data = &this;
+            fallback = alternative;
+            if (load_file(file, path) == Result.success)
+                return true;
+            fallback = null;
+            return alternative && load_file(file, alternative) == Result.success;
+        }
+        else
+            return false;
+    }
+
+    char[] take()
+    {
+        char[] taken = text;
+        text = null;
+        return taken;
+    }
+
+    void append(const(char)[] config)
+    {
+        if (config is null)
+            return;
+        combined_config ~= config;
+        combined_config ~= '\n';
+        loaded_configuration = true;
+    }
+
+    void append(char[] config)
+    {
+        append(cast(const(char)[])config);
+        free(config);
+    }
+
+    static void guard_ready(void* context)
+    {
+        (cast(BootConfiguration*)context).resume();
+    }
+
+    static if (has!"fs")
+    {
+        static void file_done(ref FileTransfer io)
+        {
+            auto boot = cast(BootConfiguration*)io.user_data;
+            if (io.result)
+            {
+                boot.text = cast(char[])io.data;
+                io.data = null;
+            }
+            else if (boot.fallback)
+            {
+                const(char)[] path = boot.fallback;
+                boot.fallback = null;
+                if (load_file(io, path) == Result.success)
+                    return;
+            }
+            boot.resume();
+        }
+
+        static void revisions_done(ref ConfigRevisions io)
+        {
+            auto boot = cast(BootConfiguration*)io.user_data;
+            if (boot.stage == Stage.startup)
+            {
+                if (io.result)
+                    boot.newest_revision = io.revision;
+                else
+                    log_warning("system", "cannot list the saved configuration revisions");
+            }
+            else if (!io.result)
+                log_error("system", "cannot read the saved configuration '", saved_config_file, "'");
+            else if (io.data)
+            {
+                free(boot.conf);
+                boot.conf = io.data;
+                io.data = null;
+                boot.revision = io.revision;
+                boot.using_saved_config = true;
+            }
+            boot.resume();
+        }
+
+        static void secrets_ready(void* context, Result)
+        {
+            (cast(BootConfiguration*)context).resume();
+        }
+    }
+}
 
 void append_process_defaults(ref Array!char config, bool log_enabled)
 {

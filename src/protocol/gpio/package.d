@@ -273,7 +273,7 @@ nothrow @nogc:
         return _kind != GpioKind.button || debounce > Duration.zero;
     }
 
-    override bool materialise()
+    override CompletionStatus materialise()
     {
         DeviceBuilder builder = g_app.devices.open(_device[]);
         _bound_device = builder.device;
@@ -316,7 +316,7 @@ nothrow @nogc:
                 _element = report(bind_element(builder, c, "switch", register_value_format!bool(), Access.read_write));
                 break;
         }
-        return true;
+        return CompletionStatus.complete;
     }
 
     override CompletionStatus startup()
@@ -342,8 +342,9 @@ nothrow @nogc:
                     break;
             }
         }
-        if (!materialise())
-            return CompletionStatus.error;
+        CompletionStatus materialised = materialise();
+        if (materialised != CompletionStatus.complete)
+            return materialised;
         final switch (_kind)
         {
             case GpioKind.capture:

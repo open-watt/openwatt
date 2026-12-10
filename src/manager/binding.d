@@ -75,9 +75,9 @@ protected:
     ubyte _poll_failures;
     bool _quiet_armed;
 
-    bool materialise()
+    CompletionStatus materialise()
     {
-        return true;
+        return CompletionStatus.complete;
     }
 
     // an element this binding samples or writes: shaped in the builder's scope, owned by this binding
@@ -216,25 +216,28 @@ protected:
         return StringResult.success;
     }
 
-    override bool materialise()
+    override CompletionStatus materialise()
     {
         // set only on full success; startup() may poll materialise() while
         // waiting on dependencies, and must not repeat the work
         if (_profile_data)
-            return true;
+            return CompletionStatus.complete;
 
         const(char)[] pname = profile_name();
         if (!pname)
         {
             writeWarning(name, ": no profile specified");
-            return false;
+            return CompletionStatus.error;
         }
 
-        Profile* profile = g_app.acquire_profile(pname);
-        if (!profile)
+        Profile* profile;
+        CompletionStatus status = g_app.acquire_profile(pname, profile);
+        if (status == CompletionStatus.continue_)
+            return status;
+        if (status == CompletionStatus.error)
         {
             writeWarning(name, ": failed to load profile '", pname, "'");
-            return false;
+            return status;
         }
 
         bool bad = false;
@@ -258,7 +261,7 @@ protected:
         if (bad)
         {
             g_app.release_profile(profile);
-            return false;
+            return CompletionStatus.error;
         }
 
         // add_handler reads _profile_data during device creation
@@ -270,10 +273,10 @@ protected:
             detach_device();
             g_app.release_profile(_profile_data);
             _profile_data = null;
-            return false;
+            return CompletionStatus.error;
         }
 
-        return true;
+        return CompletionStatus.complete;
     }
 
     override CompletionStatus shutdown()

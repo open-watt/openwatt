@@ -116,10 +116,7 @@ ifneq ($(BK_TUYA_UF_LIB),)
   ifneq ($(PLATFORM),bk7231n)
     $(error BK_TUYA_UF_LIB requires PLATFORM=bk7231n)
   endif
-  BK_UF_ARCHIVE := $(if $(filter fs,$(MOD_SET)),$(abspath $(BK_TUYA_UF_LIB)))
-  ifneq ($(and $(BK_UF_ARCHIVE),$(filter 1,$(USE_LITTLEFS) $(USE_SPIFFS))),)
-    $(error Tuya UF cannot be combined with LittleFS or SPIFFS on BK7231N)
-  endif
+  BK_UF_ARCHIVE := $(if $(filter fs_tuya_uf,$(MOD_SET)),$(abspath $(BK_TUYA_UF_LIB)))
 endif
 
 ifneq ($(filter esp32%,$(PLATFORM)),)
@@ -178,6 +175,20 @@ else
 endif
 
 DFLAGS := $(DFLAGS) $(FEATURE_DFLAGS)
+
+OW_LFS_DIR := third_party/littlefs
+ifneq ($(filter fs_littlefs,$(MOD_SET)),)
+  OW_FS_OBJS := $(addprefix $(OBJDIR)/driver_fs/,littlefs_glue.o lfs.o lfs_util.o)
+  ifeq ($(CONFIG)/$(OS),unittest/linux)
+    OW_FS_CC := cc $(if $(filter x86,$(ARCH)),-m32) -O1 -I$(OW_LFS_DIR) -DLFS_NO_DEBUG -DLFS_NO_WARN -DLFS_NO_ERROR
+    SOURCES += $(OW_FS_OBJS)
+  else ifeq ($(OS),baremetal)
+    OW_FS_CC = $(BAREMETAL_GCC) $(BAREMETAL_CFLAGS) $(BAREMETAL_SPECS) -ffreestanding -Os -ffunction-sections -fdata-sections -I$(OW_LFS_DIR) -DLFS_NO_DEBUG -DLFS_NO_WARN
+    VENDOR_OBJS += $(OW_FS_OBJS)
+  else
+    OW_FS_OBJS :=
+  endif
+endif
 
 # Allocation lifetime profiler (urt.mem.profile): logs an event per
 # allocation for host-side analysis; ~50 bytes of target state.
@@ -370,7 +381,7 @@ ifdef BAREMETAL_DIR
     endif
     DFLAGS := $(DFLAGS) -L$(BK_BEKEN_LIB) -L$(BK_BLOB_DIR)/librwnx.a -L$(BK_BLOB_DIR)/libble.a
     ifneq ($(BK_UF_ARCHIVE),)
-      DFLAGS += $(VERSION_FLAG)UseTuyaUF -L$(BK_UF_ARCHIVE) -L--wrap=strcmp -L--wrap=strncpy
+      DFLAGS += -L$(BK_UF_ARCHIVE) -L--wrap=strcmp -L--wrap=strncpy
     endif
   endif
 endif
@@ -411,6 +422,16 @@ $(OBJDIR)/%.o: $(BAREMETAL_DIR)/%.c
 $(OBJDIR)/%.o: $(BAREMETAL_DIR)/%.s
 	@mkdir -p $(OBJDIR)
 	$(BAREMETAL_GCC) $(BAREMETAL_CFLAGS) -c -o $@ $<
+endif
+
+ifdef OW_FS_OBJS
+$(OBJDIR)/driver_fs/%.o: $(SRCDIR)/driver/fs/%.c
+	@mkdir -p $(@D)
+	$(OW_FS_CC) -c -o $@ $<
+
+$(OBJDIR)/driver_fs/%.o: $(OW_LFS_DIR)/%.c
+	@mkdir -p $(@D)
+	$(OW_FS_CC) -c -o $@ $<
 endif
 
 # -- Main target -------------------------------------------------------
@@ -887,7 +908,7 @@ endif
 			-DOPENWATT_COREDUMP=$(COREDUMP) \
 			-DPRESERVE_NVS=$(if $(filter 1,$(PRESERVE_NVS)),1,0) \
 			-DUSE_LWIP=$(if $(filter 1,$(USE_INTERNAL_IP_STACK)),0,1) \
-			-DUSE_SPIFFS=$(USE_SPIFFS) -DUSE_LITTLEFS=$(USE_LITTLEFS) -DUSE_ETHERNET=$(USE_ETHERNET) build'
+			-DUSE_ETHERNET=$(USE_ETHERNET) -DOW_FS_BACKEND=$(or $(patsubst fs_%,%,$(filter fs_littlefs fs_spiffs,$(MOD_SET))),none) build'
 	cp "$(ESP_BUILD_DIR)/openwatt.bin" "$(TARGETDIR)/openwatt.bin"
 	$(if $(BOARD_OTA_FILENAME),cp "$(ESP_BUILD_DIR)/openwatt.bin" "$(TARGETDIR)/$(BOARD_OTA_FILENAME)")
 	cp "$(ESP_BUILD_DIR)/bootloader/bootloader.bin" "$(TARGETDIR)/bootloader.bin"

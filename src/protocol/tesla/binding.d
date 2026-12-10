@@ -84,8 +84,9 @@ nothrow @nogc:
         if (!m || !m.running)
             return CompletionStatus.continue_;
 
-        if (!materialise())
-            return CompletionStatus.error;
+        CompletionStatus materialised = materialise();
+        if (materialised != CompletionStatus.complete)
+            return materialised;
 
         TeslaTWCMaster.Charger* charger = m.adopt(_slave_id, this);
         if (!charger)
@@ -199,10 +200,10 @@ package:
     }
 
 protected:
-    override bool materialise()
+    override CompletionStatus materialise()
     {
         if (_built)
-            return true;
+            return CompletionStatus.complete;
 
         DeviceBuilder builder = g_app.devices.open(_device[]);
         Device device = builder.device;
@@ -260,7 +261,7 @@ protected:
         refresh_access(_master && _master.has_agency);
         builder.commit();
         device.notify(ComponentEvent.materialised);
-        return true;
+        return CompletionStatus.complete;
     }
 
 private:
@@ -448,7 +449,7 @@ unittest
         this(CID id, ObjectFlags flags = ObjectFlags.none) { super(id, flags); }
         void attach_device(Device device) { _bound_device = device; }
         void step() { set_state(State.starting); }
-        override bool materialise()
+        override CompletionStatus materialise()
         {
             DeviceBuilder builder = fixtures.open(_device[]);
             _bound_device = builder.device;
@@ -457,7 +458,7 @@ unittest
             add_sample(builder, builder.device, "max", SampleKind.max, centiamps_format());
             add_sample(builder, builder.device, "accepted", SampleKind.accepted, centiamps_format());
             _built = true;
-            return true;
+            return CompletionStatus.complete;
         }
     }
     TestBinding binding = alloc!TestBinding(CID(1));
