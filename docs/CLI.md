@@ -1034,7 +1034,7 @@ A Zigbee network membership, delivering and accepting APS frames as `zigbee_aps`
 over one of two foundations, and setting either replaces the other:
 
 - `ezsp-client` (module `zigbee_ezsp`): an EmberZNet NCP runs the network and APS layers. This is
-  the only foundation `/protocol/zigbee/coordinator` and `/protocol/zigbee/scan` work with.
+  the only foundation `/protocol/zigbee/scan` works with.
 - `wpan` (module `zigbee_nwk`): the network and APS layers run in OpenWatt over a raw 802.15.4
   radio. The interface joins an existing network as an end device that keeps its receiver on: it
   asks for beacons on the radio's configured `channel`, associates with the best parent that
@@ -1045,7 +1045,12 @@ over one of two foundations, and setting either replaces the other:
   coordinator's interview of the device fails. With a `/protocol/zigbee/router` on the interface
   in its place, the interface joins as a router: it keeps neighbour and routing tables, discovers
   routes, and relays other devices' unicasts and broadcasts. It takes no children. Adding or
-  removing the router restarts the interface, which rejoins in the other role.
+  removing the router restarts the interface, which rejoins in the other role. With a
+  `/protocol/zigbee/coordinator` on the interface it joins nothing: it forms a network on the
+  coordinator's `channel` (the radio's when unset) with the coordinator's `pan-eui` and `pan-id`
+  (random when unset), takes address `0000`, and acts as trust center. It answers beacon
+  requests, always permits joining, assigns addresses to the end devices and routers that
+  associate with it, and sends each the network key. The network key is made anew at every start.
 
 | Property | Access | Values | Default | Description |
 | --- | --- | --- | --- | --- |
