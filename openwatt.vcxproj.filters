@@ -37,6 +37,7 @@
     <Filter Include="src\driver\esp32">
       <UniqueIdentifier>{2bf6c5e3-4b61-4d2c-9a5f-1e7d6c0ab9a8}</UniqueIdentifier>
     </Filter>
+    <Filter Include="src\driver\flash" />
     <Filter Include="src\driver\fs">
       <UniqueIdentifier>{3b6e1f42-8c1d-4a7e-9f25-6d0c2a4e8b71}</UniqueIdentifier>
     </Filter>
@@ -456,6 +457,12 @@
     <DCompile Include="src\driver\font\small.d">
       <Filter>src\driver\font</Filter>
     </DCompile>
+    <DCompile Include="src\driver\flash\nor.d">
+      <Filter>src\driver\flash</Filter>
+    </DCompile>
+    <DCompile Include="src\driver\flash\package.d">
+      <Filter>src\driver\flash</Filter>
+    </DCompile>
     <DCompile Include="src\driver\fs\flat_directory.d">
       <Filter>src\driver\fs</Filter>
     </DCompile>
@@ -536,6 +543,9 @@
     </DCompile>
     <DCompile Include="src\driver\linux\wpa_supplicant.d">
       <Filter>src\driver\linux</Filter>
+    </DCompile>
+    <DCompile Include="src\driver\routerboot\package.d">
+      <Filter>src\driver</Filter>
     </DCompile>
     <DCompile Include="src\driver\power\hardware.d">
       <Filter>src\driver\power</Filter>
@@ -1539,6 +1549,9 @@
     <DCompile Include="third_party\urt\src\urt\driver\freertos\fibre.d">
       <Filter>third_party\urt\src\urt\driver\freertos</Filter>
     </DCompile>
+    <DCompile Include="third_party\urt\src\urt\driver\flash.d">
+      <Filter>third_party\urt\src\urt\driver</Filter>
+    </DCompile>
     <DCompile Include="third_party\urt\src\urt\driver\gpio.d">
       <Filter>third_party\urt\src\urt\driver</Filter>
     </DCompile>
@@ -1576,9 +1589,6 @@
       <Filter>third_party\urt\src\urt\driver\mt7621</Filter>
     </DCompile>
     <DCompile Include="third_party\urt\src\urt\driver\mt7621\package.d">
-      <Filter>third_party\urt\src\urt\driver\mt7621</Filter>
-    </DCompile>
-    <DCompile Include="third_party\urt\src\urt\driver\mt7621\spi_nor.d">
       <Filter>third_party\urt\src\urt\driver\mt7621</Filter>
     </DCompile>
     <DCompile Include="third_party\urt\src\urt\driver\mt7621\syscalls.d">
@@ -1628,9 +1638,6 @@
     </DCompile>
     <DCompile Include="third_party\urt\src\urt\driver\riscv\csr.d">
       <Filter>third_party\urt\src\urt\driver\riscv</Filter>
-    </DCompile>
-    <DCompile Include="third_party\urt\src\urt\driver\routerboot.d">
-      <Filter>third_party\urt\src\urt\driver</Filter>
     </DCompile>
     <DCompile Include="third_party\urt\src\urt\driver\rp2350\bootrom.d">
       <Filter>third_party\urt\src\urt\driver\rp2350</Filter>
@@ -1793,15 +1800,6 @@
     </DCompile>
     <DCompile Include="third_party\urt\src\urt\format\xml.d">
       <Filter>third_party\urt\src\urt\format</Filter>
-    </DCompile>
-    <DCompile Include="third_party\urt\src\urt\fs\flat_directory.d">
-      <Filter>third_party\urt\src\urt\fs</Filter>
-    </DCompile>
-    <DCompile Include="third_party\urt\src\urt\fs\littlefs.d">
-      <Filter>third_party\urt\src\urt\fs</Filter>
-    </DCompile>
-    <DCompile Include="third_party\urt\src\urt\fs\spiffs.d">
-      <Filter>third_party\urt\src\urt\fs</Filter>
     </DCompile>
     <DCompile Include="third_party\urt\src\urt\hash.d">
       <Filter>third_party\urt\src\urt</Filter>

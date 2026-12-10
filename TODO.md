@@ -452,9 +452,8 @@ in #482, #483 or #484 has run on hardware.
 - Yielded fibres resume once per `Application.update`, and MT7621 yields per 36-byte shift (a 4K
   NOR read is about 114 ticks). Resume them as a regular-priority event per flush before any fibre,
   such as the filesystem worker, does SPI on MT7621.
-- MT7621 NOR: a failed status read or an overlong program clears `_busy` while the part may still
-  be in WIP; keep it raised until a status read succeeds. `netboot_once` failing to program after
-  its erase leaves soft_config blank while `_found[1]` still points at it.
+- The hEX S RouterBOOT soft_config update erases its sector before programming it.
+  A failed program or power loss can leave the settings sector blank.
 - `nor_program`'s 260-byte frame and `netboot_once`'s 4K `Sector` sit on the stack, a fibre stack
   when called from one.
 - MT7621 and IPQ6010 claim controllers with a ubyte `atomicExchange`, a masked LL/SC loop on
@@ -593,8 +592,8 @@ from the build's backend in `FileSystemModule.init`.
 - **BL808 littlefs format runs on the main loop** in one delivery (ESP formats on its own FreeRTOS
   task, BK UF on the preemptible worker); it moves with the E907 port.
 
-- **Additional flash providers and consumers**: add an external SPI NOR provider over
-  `urt.driver.spi` and pass a region per LittleFS mount when exposing multiple devices.
+- **Additional flash providers and consumers**: bind `driver.flash.nor` to a board
+  with a dedicated LittleFS region, and pass a region per mount when exposing multiple devices.
   Move flash-backed UF to `driver.flash` and evaluate the ESP-IDF SPIFFS integration
   separately. A flash translation layer can expose rewritable sectors to FatFs over a
   raw flash region.
@@ -2630,14 +2629,18 @@ Hanging improvements to the three RouterBOOT boards: the hEX S (RB760iGS, MT7621
   hand or, on the hEX S, by `/system/reboot netboot=true`. Writing the image into RouterBOOT's
   boot filesystem would let a board boot it from flash, and update without a netboot.
 - **`netboot=` works only on the hEX S.** The hAP boards' soft_config is not written: the ac2
-  reads its NOR by bit-banging the BLSP pins, and the ax2 reads the copy RouterBOOT leaves in RAM.
-- **The SPI NOR driver lives in uRT as an MT7621 module.** `urt.driver.mt7621.spi_nor` is the
-  common 25-series command set (read, status, write enable, 4K erase, page program) over
-  `urt.driver.spi`; only its port, chip select and memory-mapped window are the hEX S's. Make it a
-  chip driver in OpenWatt (`driver/flash/spi_nor`) that a board opens on its bus and chip select,
-  leaving uRT the controllers and the execute-in-place `urt.driver.flash`. Then share uRT's IPQ6010
-  QUP SPI backend with IPQ4018 (the same BLSP QUP) and drop the ac2's bit-bang, open the ax2's NOR
-  through it, and have `driver.routerboot` read and write every board's configs through the driver.
+  reads hard_config through QUP SPI, and the ax2 reads the copy RouterBOOT leaves in RAM.
+- **Exercise hAP ac2 RouterBOOT reads on the board.** Check that the QUP SPI transport
+  reads hard_config through the read-only NOR region and recovers the board MAC and serial.
+  The ax2 boot NOR still needs a verified QUP transport. Confirm each board's boot flash
+  geometry and partition layout before adding writes.
+- **Bring up the hAP ax2 NAND through uRT.** The main storage is 128 MB NAND. The
+  IPQ6018 device tree describes QPIC and BAM DMA. A RAM image booted and answered
+  over Ethernet, then a read-only probe of the TLMM mux, GCC clocks, and QPIC
+  registers stalled before returning any values. Isolate one register group per
+  trial and capture a serial trace or exception registers to locate the failing
+  access. Confirm the chip ID, geometry, ECC and spare layout before adding page
+  reads, and check the partition layout before exposing storage in OpenWatt.
 - **Node IDs come from the serial: a hex serial parses, any other hashes.** MikroTik serials are
   11-12 characters of digits and capitals (older ones hex, newer ones not), so reading every serial
   as base 36 would give each a collision-free ID by one rule, at the cost of every hEX S's ID.
@@ -2713,8 +2716,8 @@ also broadcasts console output as UDP.
 - **Flash and persistence.** 16MB SPI NOR: RouterBOOT occupies `0x0-0x40000` (hard_config
   holds the base MAC, soft_config the boot settings), and `0x40000-0x1000000` is a YAFFS2-like
   "minor" filesystem holding `kernel`. Flash boot needs that written; config persistence needs
-  somewhere that is not RouterBOOT's. The NOR has a PIO driver private to the platform
-  (`urt.driver.mt7621.spi_nor`), used only to arm netboot; it is not a `urt.driver.spi` backend.
+  somewhere that is not RouterBOOT's. Verify `/system/reboot netboot=true` over
+  `driver.flash.nor` on a bench RB760iGS.
 - **Check the model against the build.** hard_config carries the board code (`RB760iGS`) and the
   RAM size (tag 0x0D); warn when an image runs on a board it was not built for, and take the RAM
   size from there instead of `board.mk`.

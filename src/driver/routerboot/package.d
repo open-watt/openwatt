@@ -4,6 +4,15 @@ module driver.routerboot;
 import urt.endian : littleEndianToNative, nativeToLittleEndian;
 import urt.hash : fnv1a64;
 
+version (MT7621) version = RouterBootSpiNor;
+else version (HapAc2) version = RouterBootSpiNor;
+
+version (RouterBootSpiNor)
+{
+    import urt.driver.spi : SpiBus, SpiBusConfig, SpiOperation, SpiOperationState, SpiTransfer, spi_open, spi_submit;
+    import driver.flash.nor : SpiNor, spi_nor_erase_size;
+}
+
 nothrow @nogc:
 
 version (RouterBoot)
@@ -168,13 +177,32 @@ else version (RouterBoot)
 version (MT7621)
 {
     import urt.driver.mt7621 : mmio_read;
-    import urt.driver.mt7621.spi_nor : nor_busy, nor_erase_sector, nor_program;
+    import urt.driver.spi : is_open;
+    import driver.flash : FlashRegion;
 
     enum uint nor_window = 0xBFC0_0000;
     enum uint soft_config_magic = 0x7466_6F53;
     enum ushort boot_device_tag = 0x03;
     enum uint boot_device_eth_once = 3;
-    enum uint sector_size = 0x1000;
+    enum uint sector_size = spi_nor_erase_size;
+    enum uint routerboot_size = 0x4_0000;
+
+    __gshared SpiBus _nor_bus;
+    __gshared SpiNor _nor;
+
+    FlashRegion routerboot_flash()
+    {
+        if (!_nor_bus.is_open)
+        {
+            SpiBusConfig config;
+            config.frequency = 20_000_000;
+            config.cs_line = 0;
+            if (!spi_open(_nor_bus, 0, config))
+                return FlashRegion();
+            _nor = SpiNor(&_nor_bus, &nor_transfer, 0, routerboot_size);
+        }
+        return _nor.region();
+    }
 
     alias Sector = ubyte[sector_size];
 
@@ -198,7 +226,8 @@ version (MT7621)
         s[4 .. 8] = nativeToLittleEndian(soft_config_crc(s));
 
         immutable flash = sector - nor_window;
-        if (!nor_erase_sector(flash) || !nor_program(flash, s[]))
+        FlashRegion region = routerboot_flash();
+        if (!region.erase(flash, sector_size) || !region.program(flash, s[]))
             return false;
         foreach (i; 0 .. sector_size / 4)
             if (mmio_read(sector + i * 4) != littleEndianToNative!uint(s[i * 4 .. i * 4 + 4][0 .. 4]))
@@ -209,9 +238,9 @@ version (MT7621)
     // RouterBOOT's own partition is the first 256K of the NOR; both configs sit on 4K sectors inside it.
     uint load(uint magic, ref Sector s)
     {
-        if (nor_busy())
+        if (!_nor.sync())
             return 0;
-        for (uint sector = nor_window; sector < nor_window + 0x4_0000; sector += sector_size)
+        for (uint sector = nor_window; sector < nor_window + routerboot_size; sector += sector_size)
         {
             if (mmio_read(sector) != magic)
                 continue;
@@ -235,74 +264,44 @@ version (MT7621)
 }
 else version (HapAc2)
 {
-    import urt.driver.gpio : gpio_input_init, gpio_input_read, gpio_output_init, gpio_output_set;
-    import urt.driver.qualcomm.tlmm : gpio_restore, gpio_save;
-    import urt.driver.timer : mtime_freq_hz, mtime_read;
+    import urt.driver.spi : spi_close;
 
-    // The hAP ac2 wires its NOR to the BLSP SPI0 pins; the hard_config sits on a 4K boundary above the SoC loaders.
-    enum uint cs = 54, mosi = 55, clock = 56, miso = 57;
-    static immutable uint[4] nor_pins = [cs, mosi, clock, miso];
+    // Only the known hard_config search range is needed. Its absolute position can vary.
     enum uint search_start = 0x8_0000, search_end = 0x10_0000;
 
     bool load_hard_config(ref Copy copy)
     {
-        uint[nor_pins.length] saved = void;
-        foreach (i, pin; nor_pins)
-            saved[i] = gpio_save(pin);
-        scope (exit)
-            foreach (i, pin; nor_pins)
-                gpio_restore(pin, saved[i]);
+        SpiBus bus;
+        SpiBusConfig config;
+        config.frequency = 12_000_000;
+        config.cs_gpio = 54;
+        if (!spi_open(bus, 0, config))
+            return false;
+        scope (exit) spi_close(bus);
 
-        for (uint offset = search_start; offset + copy.length <= search_end; offset += 0x1000)
+        SpiNor nor = SpiNor(&bus, &nor_transfer, search_start, search_end - search_start);
+        auto region = nor.region!false();
+        for (uint offset = 0; offset + copy.length <= region.size; offset += spi_nor_erase_size)
         {
-            nor_read(offset, copy[0 .. 4]);
-            if (littleEndianToNative!uint(copy[0 .. 4]) != hard_config_magic)
-                continue;
-            nor_read(offset, copy[]);
-            return true;
+            if (!region.read(offset, copy[0 .. 4]))
+                return false;
+            if (littleEndianToNative!uint(copy[0 .. 4]) == hard_config_magic)
+                return region.read(offset, copy[]);
         }
         return false;
     }
+}
 
-    void nor_read(uint offset, ubyte[] data)
+version (RouterBootSpiNor)
+{
+    bool nor_transfer(void* context, const(ubyte)[] command, ubyte[] response)
     {
-        gpio_output_init(cs, true);
-        gpio_output_init(clock, false);
-        gpio_output_init(mosi, false);
-        gpio_input_init(miso);
-        pause();
-        gpio_output_set(cs, false);
-        pause();
-        transfer(0x03);
-        transfer(cast(ubyte)(offset >> 16));
-        transfer(cast(ubyte)(offset >> 8));
-        transfer(cast(ubyte)offset);
-        foreach (ref b; data)
-            b = transfer(0);
-        gpio_output_set(cs, true);
-        pause();
-    }
-
-    ubyte transfer(ubyte value)
-    {
-        ubyte received;
-        for (uint mask = 0x80; mask; mask >>= 1)
-        {
-            gpio_output_set(mosi, (value & mask) != 0);
-            pause();
-            gpio_output_set(clock, true);
-            pause();
-            received = cast(ubyte)(received << 1 | gpio_input_read(miso));
-            gpio_output_set(clock, false);
-        }
-        return received;
-    }
-
-    void pause()
-    {
-        immutable start = mtime_read();
-        while (mtime_read() - start < mtime_freq_hz / 2_000_000)
-        {}
+        auto bus = cast(SpiBus*)context;
+        SpiTransfer transfer;
+        transfer.write_data = command;
+        transfer.read_data = response;
+        SpiOperation operation;
+        return spi_submit(*bus, operation, transfer) && operation.state == SpiOperationState.complete;
     }
 }
 
