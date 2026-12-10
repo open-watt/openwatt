@@ -860,7 +860,12 @@ address and bridge.
   switch or is held by another switch, when two of its ports would share a name, or when a port's
   name belongs to an interface the switch did not create. It never takes over an existing
   interface.
-- A port forwards only to and from the CPU.
+- A port forwards only to and from the CPU, until it is bridged. Ports of one switch that are
+  members of the same running bridge are switched by the chip, which learns their addresses; the
+  bridge still sees their broadcasts, floods and frames for stations it knows on other members,
+  and never forwards between them itself. Ports in different bridges stay apart in the chip. A
+  bridge with `vlan-filtering=true` is not offloaded and forwards every frame in software, as
+  does any bridge on a chip whose driver has no port groups.
 - The properties set on a port are saved under its name and applied again after a reboot, except
   `disabled`: the board creates its ports enabled.
 - A port keeps its interface and its settings while its switch is disabled or is given another

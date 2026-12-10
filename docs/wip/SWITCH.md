@@ -34,6 +34,17 @@ work has run on hardware; what remains open is in TODO.md.
   override, comment) under their names; its create line is refused because the port exists, and
   its set lines apply. `disabled` is the exception: a port comes up enabled after a reboot.
 - **A naked port is isolated**: it forwards only to and from the CPU.
+- **Bridge offload.** The switch maps bridges onto port groups: the ports of one running bridge
+  without VLAN filtering share a group, numbered after the lowest port, and a port in no bridge or
+  alone in one is group 0. It hands the whole map to `eth_set_port_groups` and recomputes it when
+  bridge membership or `vlan-filtering` changes, when a bridge starts or stops, and when the
+  switch does. A port that closes drops out of its group's forwarding inside the driver.
+- **Hardware domains.** Each bridge member carries a hardware domain, 0 for none. The switch sets
+  its grouped ports to its own domain once the chip has accepted the groups. The bridge neither
+  forwards nor floods a frame received on a member of a domain to another member of that domain;
+  frames from the local stack and from other members still go to each grouped port. A chip that
+  refuses the groups is set back to standalone ports and the bridge forwards in software; if it
+  refuses that too, the switch restarts.
 
 ## urt
 
@@ -41,3 +52,23 @@ work has run on hardware; what remains open is in TODO.md.
 and reports link, and the tag format and register map never leave the platform driver.
 `eth_name(mac)` is the device name of a MAC: `switch<k>` for the k-th MAC with front ports, the
 backend's name for a single-port MAC that has one, `eth<mac>` otherwise.
+`eth_set_port_groups(mac, groups)` takes the complete forwarding state, one group per front port,
+and answers `unsupported` where the backend has none.
+
+The MT7530 follows what Linux's mt7530 driver does for a VLAN-unaware bridge. A grouped port runs
+in fallback mode with learning on and a port matrix of the CPU and its open peers; a standalone
+port runs in port-matrix mode with learning off and a matrix of the CPU alone. Every port has
+PVID 0 and is transparent to tags, and one VLAN 0 entry (independent learning, FID 1, every port
+a member) serves all groups, so they share an address table and only the matrix separates them.
+The CPU port never learns. A group change flushes every learned address in the chip. Frames to
+the reserved addresses the chip can trap (01-80-C2-00-00-00 to -03, -0E) and 802.1X PAE frames go
+to the CPU alone, so a group does not forward what a software bridge would not.
+
+On a hEX S a standalone port and a group of two have exchanged traffic with another switch, each
+frame attributed to its own port; two bridges have stayed apart: a DHCP client on one leased from
+the server on the other only while a cable joined them; and a group of two carried a lease and
+unicast between two other switches while its ports counted only the broadcasts. Still to check: a
+port in no bridge sees none of a group's traffic; the bridge's own address answers from every member; a port leaving a bridge is isolated
+again; VLAN-tagged frames cross a group unchanged; an LLDP or STP frame sent into one grouped
+port reaches the CPU and no other port; the five ports come up once each at boot with no failed
+open in the log, and survive the switch being disabled and enabled.
