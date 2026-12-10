@@ -13,7 +13,6 @@ enum predefined_versions = ["all", "assert", "linux", "none", "unittest"];
 struct Registry
 {
     string[][string] requires;
-    bool[string] umbrella;
     string[][string] owns;
 }
 
@@ -28,6 +27,7 @@ struct Source
 
 Registry registry;
 Source[string] sources;
+bool[string] tested;
 string[] errors;
 string[] box_reports;
 string[] crossings;
@@ -41,6 +41,17 @@ int main(string[] args)
     string[] paths = dirEntries("src", "*.d", SpanMode.depth).map!(e => e.name.replace("\\", "/")).array.sort.array;
     foreach (path; paths)
         sources[path] = read_source(path);
+    foreach (ref s; sources)
+        foreach (k, ref tok; s.tokens)
+        {
+            bool at(size_t i, char kind, string text = null) => i < s.tokens.length && s.tokens[i].kind == kind && (text is null || s.tokens[i].text == text);
+            if (at(k, 'i', "version") && at(k + 1, 'p', "(") && at(k + 2, 'i') && at(k + 3, 'p', ")"))
+                tested[s.tokens[k + 2].text] = true;
+            else if (at(k, 'i', "has") && at(k + 1, 'p', "!"))
+                tested[at(k + 2, 's') ? s.tokens[k + 2].text : at(k + 3, 's') ? s.tokens[k + 3].text : null] = true;
+        }
+    foreach (path; paths)
+        sources[path].placed = place(path);
     if (args.canFind("--owners"))
     {
         foreach (path; paths)
@@ -65,7 +76,7 @@ int main(string[] args)
 
 void read_registry(string path)
 {
-    auto calls = ctRegex!(`^[ \t]*\$\(call (module|umbrella|owns),([^\n]*)\)\s*$`, "m");
+    auto calls = ctRegex!(`^[ \t]*\$\(call (module|owns),([^\n]*)\)\s*$`, "m");
     foreach (m; readText(path).matchAll(calls))
     {
         string[] fields = top_level_split(m[2]);
@@ -73,14 +84,9 @@ void read_registry(string path)
         string second = fields.length > 1 ? fields[1].strip : null;
         if (m[1] == "owns")
             registry.owns[key] = second.split;
-        else if (m[1] == "umbrella")
-        {
-            registry.umbrella[key] = true;
-            registry.requires[key] = second.startsWith("$") ? null : second.split.map!(r => r.endsWith("?") ? r[0 .. $ - 1] : r).array;
-        }
         else
         {
-            registry.requires[key] = second.split.map!(r => r.endsWith("?") ? r[0 .. $ - 1] : r).array;
+            registry.requires[key] = second.split.map!(r => r.endsWith("?") || r.endsWith("!") ? r[0 .. $ - 1] : r).array;
             if (fields.length > 2)
                 registry.requires[key] ~= fields[2].split;
         }
@@ -110,15 +116,17 @@ string[] top_level_split(string s)
     return parts ~ s[start .. $];
 }
 
-bool is_module(string key) => key in registry.requires && key !in registry.umbrella;
+bool is_module(string key) => (key in registry.requires) !is null;
+
+bool owns_code(string key) => is_module(key) && (registry.requires[key].length == 0 || key in tested);
 
 string longest_key(string name, size_t past)
 {
-    if (is_module(name))
+    if (owns_code(name))
         return name;
     string best;
     foreach (k, r; registry.requires)
-        if (is_module(k) && k.length > past && name.startsWith(k ~ "_") && k.length > best.length)
+        if (owns_code(k) && k.length > past && name.startsWith(k ~ "_") && k.length > best.length)
             best = k;
     return best;
 }
@@ -143,7 +151,7 @@ string place(string path, bool[string] skipped = null)
         return table_key;
     foreach_reverse (j; 1 .. dirs.length + 1)
         foreach (i; 0 .. j)
-            if (is_module(dirs[i .. j].join("_")))
+            if (owns_code(dirs[i .. j].join("_")))
                 return dirs[i .. j].join("_");
     return null;
 }
@@ -203,8 +211,6 @@ void check_key(string path, size_t line, string key, string how)
 {
     if (key !in registry.requires)
         errors ~= format_at(path, line, how ~ " names '" ~ key ~ "', which is not in modules.mk");
-    else if (key in registry.umbrella)
-        errors ~= format_at(path, line, how ~ " names the umbrella '" ~ key ~ "'; test the module the code uses");
 }
 
 string format_at(string path, size_t line, string message)
@@ -390,7 +396,6 @@ Source read_source(string path)
 {
     Source src;
     src.tokens = lex(readText(path));
-    src.placed = place(path);
     Token[] t = src.tokens;
     bool at(size_t k, char kind, string text = null) => k < t.length && t[k].kind == kind && (text is null || t[k].text == text);
     if (!at(0, 'i', "module"))

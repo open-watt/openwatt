@@ -548,7 +548,7 @@ unittest
     {
         import urt.file : create_directory, delete_file, load_file, remove_directory;
         import manager.fs : FileSystemModule, mount_filesystem, process_file_completions, unmount_filesystem;
-        import driver.fs.host : host_backend;
+        import driver.fs.hostfs : host_backend;
 
         enum root = "stream_log_test.tmp";
         assert(create_directory(root));

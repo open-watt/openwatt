@@ -2,7 +2,7 @@
 // The panel retains its own frame, so scan-out sends only spans that differ from front.
 module driver.boards.smartevse.display;
 
-version (SmartEVSE):
+version (smartevse):
 
 import urt.driver.gpio;
 import urt.driver.spi;

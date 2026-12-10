@@ -1,14 +1,13 @@
 PLATFORM  ?= bk7231n
+ifneq ($(PLATFORM),bk7231n)
+    $(error PLATFORM=$(PLATFORM) is not a target: BK7231N is the only Beken target, and BK7231T was removed (TODO.md, "BK7231T target removed", records what reinstating it needs))
+endif
 BUILDDIR ?= build/$(PLATFORM)
 OUTPUT   ?= $(BUILDDIR)/libbeken.a
 
 BK_SDK_ROOT ?= ../../../OpenBK7231T_App
 
-ifeq ($(PLATFORM),bk7231n)
-    BK_SDK := $(BK_SDK_ROOT)/sdk/OpenBK7231N/platforms/bk7231n/bk7231n_os/beken378
-else ifeq ($(PLATFORM),bk7231t)
-    BK_SDK := $(BK_SDK_ROOT)/sdk/OpenBK7231T/platforms/bk7231t/bk7231t_os/beken378
-endif
+BK_SDK := $(BK_SDK_ROOT)/sdk/OpenBK7231N/platforms/bk7231n/bk7231n_os/beken378
 
 CC      := arm-none-eabi-gcc
 AR      := arm-none-eabi-ar
@@ -25,11 +24,7 @@ CFLAGS  += -std=gnu99
 
 SOC_COMMON := -DSOC_BK7231=1 -DSOC_BK7231U=2 -DSOC_BK7221U=3
 
-ifeq ($(PLATFORM),bk7231n)
-    SOC_DEF := $(SOC_COMMON) -DSOC_BK7231N=5 -DCFG_SOC_NAME=SOC_BK7231N
-else ifeq ($(PLATFORM),bk7231t)
-    SOC_DEF := $(SOC_COMMON) -DCFG_SOC_NAME=SOC_BK7231U
-endif
+SOC_DEF := $(SOC_COMMON) -DSOC_BK7231N=5 -DCFG_SOC_NAME=SOC_BK7231N
 
 CFLAGS += $(SOC_DEF)
 CFLAGS += -DCFG_SUPPORT_ALIOS=0 -DCFG_SUPPORT_RTT=0 -DCFG_OS_FREERTOS=1
@@ -74,11 +69,7 @@ CFLAGS += -I$(S)/os/include
 CFLAGS += -I$(S)/os/FreeRTOSv9.0.0/FreeRTOS/Source/include
 CFLAGS += -I$(S)/os/FreeRTOSv9.0.0/FreeRTOS/Source/portable/Keil/ARM968es
 CFLAGS += -I$(S)/os/FreeRTOSv9.0.0
-ifeq ($(PLATFORM),bk7231n)
 CFLAGS += $(shell find $(S)/driver/ble_5_x_rw -type d 2>/dev/null | sed 's|^|-I|')
-else
-CFLAGS += $(shell find $(S)/driver/ble -type d 2>/dev/null | sed 's|^|-I|')
-endif
 
 SRCS += $(S)/os/FreeRTOSv9.0.0/FreeRTOS/Source/tasks.c
 SRCS += $(S)/os/FreeRTOSv9.0.0/FreeRTOS/Source/queue.c
@@ -123,10 +114,6 @@ SRCS += $(S)/driver/dma/dma.c
 SRCS += $(S)/driver/driver.c
 SRCS += $(S)/driver/entry/arch_main.c
 SRCS += $(S)/driver/flash/flash.c
-ifeq ($(PLATFORM),bk7231t)
-SRCS += $(S)/driver/fft/fft.c
-SRCS += $(S)/driver/i2s/i2s.c
-endif
 SRCS += $(S)/driver/general_dma/general_dma.c
 SRCS += $(S)/driver/gpio/gpio.c
 SRCS += $(S)/driver/icu/icu.c
@@ -135,45 +122,17 @@ SRCS += $(S)/driver/irda/irda.c
 SRCS += $(S)/driver/macphy_bypass/mac_phy_bypass.c
 SRCS += $(S)/driver/phy/phy_trident.c
 SRCS += $(S)/driver/pwm/pwm.c
-ifeq ($(PLATFORM),bk7231n)
 SRCS += $(S)/driver/pwm/pwm_new.c
-endif
 SRCS += $(S)/driver/pwm/mcu_ps_timer.c
 SRCS += $(S)/driver/pwm/bk_timer.c
 SRCS += $(S)/driver/rw_pub/rw_platf_pub.c
 SRCS += $(S)/driver/saradc/saradc.c
-ifeq ($(PLATFORM),bk7231t)
-SRCS += $(S)/driver/spi/spi.c
-SRCS += $(S)/driver/ble/ble.c
-SRCS += $(S)/driver/ble/ble_pub/ip/ble/hl/src/prf/prf.c
-SRCS += $(S)/driver/ble/ble_pub/ip/ble/profiles/sdp/src/sdp_service.c
-SRCS += $(S)/driver/ble/ble_pub/ip/ble/profiles/sdp/src/sdp_service_task.c
-SRCS += $(S)/driver/ble/ble_pub/ip/ble/profiles/comm/src/comm.c
-SRCS += $(S)/driver/ble/ble_pub/ip/ble/profiles/comm/src/comm_task.c
-SRCS += $(S)/driver/ble/ble_pub/modules/app/src/app_ble.c
-SRCS += $(S)/driver/ble/ble_pub/modules/app/src/app_task.c
-SRCS += $(S)/driver/ble/ble_pub/modules/app/src/app_sdp.c
-SRCS += $(S)/driver/ble/ble_pub/modules/app/src/app_sec.c
-SRCS += $(S)/driver/ble/ble_pub/modules/app/src/app_comm.c
-SRCS += $(S)/driver/ble/ble_pub/modules/common/src/common_list.c
-SRCS += $(S)/driver/ble/ble_pub/modules/common/src/common_utils.c
-SRCS += $(S)/driver/ble/ble_pub/modules/common/src/RomCallFlash.c
-SRCS += $(S)/driver/ble/ble_pub/modules/dbg/src/dbg.c
-SRCS += $(S)/driver/ble/ble_pub/modules/dbg/src/dbg_mwsgen.c
-SRCS += $(S)/driver/ble/ble_pub/modules/dbg/src/dbg_swdiag.c
-SRCS += $(S)/driver/ble/ble_pub/modules/dbg/src/dbg_task.c
-SRCS += $(S)/driver/ble/ble_pub/modules/rwip/src/rwip.c
-SRCS += $(S)/driver/ble/ble_pub/modules/rf/src/ble_rf_xvr.c
-SRCS += $(S)/driver/ble/ble_pub/modules/ecc_p256/src/ecc_p256.c
-SRCS += $(S)/driver/ble/ble_pub/plf/refip/src/driver/uart/uart.c
-endif
 SRCS += $(S)/driver/spidma/spidma.c
 SRCS += $(S)/driver/sys_ctrl/sys_ctrl.c
 SRCS += $(S)/driver/uart/Retarget.c
 SRCS += $(S)/driver/uart/uart_bk.c
 SRCS += $(S)/driver/wdt/wdt.c
 
-ifeq ($(PLATFORM),bk7231n)
 SRCS += $(S)/driver/ble_5_x_rw/platform/7231n/entry/ble_main.c
 SRCS += $(S)/driver/ble_5_x_rw/platform/7231n/rwip/src/rwip.c
 SRCS += $(S)/driver/ble_5_x_rw/platform/7231n/rwip/src/rwble.c
@@ -189,7 +148,6 @@ SRCS += $(S)/driver/ble_5_x_rw/ble_pub/app/src/app_ble_task.c
 SRCS += $(S)/driver/ble_5_x_rw/ble_pub/app/src/app_comm.c
 SRCS += $(S)/driver/ble_5_x_rw/ble_pub/app/src/app_task.c
 SRCS += $(S)/driver/ble_5_x_rw/ble_pub/ui/ble_ui.c
-endif
 
 SRCS += $(S)/func/func.c
 SRCS += $(S)/func/rwnx_intf/rw_ieee80211.c
@@ -254,11 +212,7 @@ SRCS += $(S)/func/hostapd-2.5/wpa_supplicant/bss.c
 SRCS += $(S)/func/hostapd-2.5/wpa_supplicant/notify.c
 SRCS += $(S)/func/hostapd-2.5/wpa_supplicant/wmm_ac.c
 
-ifeq ($(PLATFORM),bk7231n)
 SRCS += $(S)/func/bk7011_cal/bk7231N_cal.c
-else
-SRCS += $(S)/func/bk7011_cal/bk7231U_cal.c
-endif
 SRCS += $(S)/func/bk7011_cal/manual_cal_bk7231U.c
 
 SRCS += $(S)/func/power_save/power_save.c
@@ -274,9 +228,7 @@ SRCS += $(S)/func/net_param_intf/net_param.c
 SRCS += $(S)/app/app_bk.c
 SRCS += $(S)/app/config/param_config.c
 
-ifeq ($(PLATFORM),bk7231n)
 SHIM_SRCS += $(URT_BK)/rw_ap.c
-endif
 
 OBJS := $(patsubst $(S)/%.c,$(BUILDDIR)/%.o,$(SRCS))
 OBJS += $(patsubst $(URT_BK)/%.c,$(BUILDDIR)/urt/%.o,$(SHIM_SRCS))

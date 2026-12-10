@@ -632,7 +632,7 @@ unittest
     {
         import urt.file : create_directory, remove_directory;
         import fs = manager.fs;
-        import driver.fs.host : host_backend;
+        import driver.fs.hostfs : host_backend;
 
         enum root = "command_test.tmp";
         assert(create_directory(root));

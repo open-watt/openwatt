@@ -3,7 +3,7 @@
 // synthesized handler; runtime config cannot reach them).
 module driver.boards.smartevse.pins;
 
-version (SmartEVSE):
+version (smartevse):
 
 nothrow @nogc:
 

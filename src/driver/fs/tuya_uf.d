@@ -1,6 +1,6 @@
 module driver.fs.tuya_uf;
 
-version (fs_tuya_uf):
+version (tuya_uf):
 
 import urt.driver.bk7231.alloc : sdk_free = free, sdk_malloc = malloc;
 import urt.driver.flash : FlashPartition;

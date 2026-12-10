@@ -25,6 +25,10 @@
 URT_DIR    := third_party/urt
 URT_SRCDIR := $(URT_DIR)/src
 
+$(if $(filter environment%,$(origin MODULES)),$(error MODULES is read from the command line only))
+$(foreach v,PLATFORM_MODULES APP_MODULES,$(if $(filter command line environment%,$(origin $v)),$(error $v is set by platform.mk and board.mk; use MODULES, WITH or WITHOUT)))
+include modules.mk
+
 # Discover a board's standard board.mk before platform resolution. BOARD
 # describes fitted hardware; PLATFORM describes the SoC/toolchain. An explicit
 # PLATFORM wins over the board's default.
@@ -37,10 +41,8 @@ ifdef BOARD
         $(error Ambiguous BOARD='$(BOARD)': $(BOARD_MAKEFILES))
     endif
     BOARD_CONFIG_DIR := $(patsubst %/board.mk,%,$(BOARD_MAKEFILES))
+    include $(patsubst %/boards/$(BOARD),%,$(BOARD_CONFIG_DIR))/platform.mk
     include $(BOARD_MAKEFILES)
-    ifeq ($(BOARD_PLATFORM),)
-        $(error BOARD='$(BOARD)' must declare BOARD_PLATFORM in $(BOARD_MAKEFILES))
-    endif
     ifeq ($(BOARD_FLASH_SIZE),)
         $(error BOARD='$(BOARD)' must declare BOARD_FLASH_SIZE in $(BOARD_MAKEFILES))
     endif
@@ -48,6 +50,9 @@ ifdef BOARD
         $(error BOARD='$(BOARD)' must declare BOARD_PSRAM_SIZE in $(BOARD_MAKEFILES))
     endif
     PLATFORM ?= $(BOARD_PLATFORM)
+    ifeq ($(PLATFORM),)
+        $(error BOARD='$(BOARD)' must declare BOARD_PLATFORM in $(BOARD_MAKEFILES): its platform folder holds several chips)
+    endif
     CPU_HZ ?= $(BOARD_CPU_HZ)
 endif
 
@@ -73,7 +78,7 @@ ifeq ($(PLATFORM),esp32-s2)
     TINY ?= 0
 endif
 
-ifneq ($(filter bk7231n bk7231t,$(PLATFORM)),)
+ifeq ($(PLATFORM),bk7231n)
     RAM_IMAGE ?= deflate
 endif
 
@@ -82,6 +87,10 @@ endif
 # Defer git until uRT collects build facts, so metadata-only goals stay cheap.
 ifeq ($(origin BUILD_ID),undefined)
     BUILD_ID = $(shell $(if $(filter release,$(CONFIG)),git describe --exact-match --tags --dirty 2>/dev/null | grep -E '^[A-Za-z0-9._/-]+$$' ||) git describe --always --dirty --abbrev=12 --match='' 2>/dev/null || echo unknown)
+endif
+
+ifneq ($(filter-out bk7231n,$(filter bk7231%,$(PLATFORM))),)
+    $(error PLATFORM=$(PLATFORM) is not a target: BK7231N is the only Beken target, and BK7231T was removed (TODO.md, "BK7231T target removed", records what reinstating it needs))
 endif
 
 URT_NOBUILD_GOALS := explain-modules module-versions windows-props modlint release unittest routeros-clean bk7231-clean esp-monitor esp-check-isr
@@ -116,7 +125,14 @@ ifneq ($(BK_TUYA_UF_LIB),)
   ifneq ($(PLATFORM),bk7231n)
     $(error BK_TUYA_UF_LIB requires PLATFORM=bk7231n)
   endif
-  BK_UF_ARCHIVE := $(if $(filter fs_tuya_uf,$(MOD_SET)),$(abspath $(BK_TUYA_UF_LIB)))
+  BK_UF_ARCHIVE := $(if $(filter tuya_uf,$(MOD_SET)),$(abspath $(BK_TUYA_UF_LIB)))
+else ifneq ($(filter tuya_uf,$(MOD_SET)),)
+  $(error tuya_uf links Tuya's UF library; give its archive with BK_TUYA_UF_LIB=<path to libtuya_iot.a>)
+endif
+
+ESP_FS_BACKEND := $(filter littlefs spiffs,$(MOD_SET))
+ifneq ($(and $(filter esp%,$(PLATFORM)),$(word 2,$(ESP_FS_BACKEND))),)
+  $(error $(ESP_FS_BACKEND): ESP-IDF links one filesystem backend; leave out the platform's with WITHOUT=$(or $(filter $(ESP_FS_BACKEND),$(PLATFORM_MODULES)),$(firstword $(ESP_FS_BACKEND))))
 endif
 
 ifneq ($(filter esp32%,$(PLATFORM)),)
@@ -177,7 +193,7 @@ endif
 DFLAGS := $(DFLAGS) $(FEATURE_DFLAGS)
 
 OW_LFS_DIR := third_party/littlefs
-ifneq ($(filter fs_littlefs,$(MOD_SET)),)
+ifneq ($(filter littlefs,$(MOD_SET)),)
   OW_FS_OBJS := $(addprefix $(OBJDIR)/driver_fs/,littlefs_glue.o lfs.o lfs_util.o)
   ifeq ($(CONFIG)/$(OS),unittest/linux)
     OW_FS_CC := cc $(if $(filter x86,$(ARCH)),-m32) -O1 -I$(OW_LFS_DIR) -DLFS_NO_DEBUG -DLFS_NO_WARN -DLFS_NO_ERROR
@@ -312,7 +328,7 @@ endif
 ifeq ($(PLATFORM),rp2350)
     CONF_DIR := platforms/rp2350
 endif
-ifneq ($(filter bk7231n bk7231t,$(PLATFORM)),)
+ifeq ($(PLATFORM),bk7231n)
     BK_PLATFORM_DIR := platforms/bk7231
     CONF_DIR := $(BK_PLATFORM_DIR)/$(PLATFORM)
 endif
@@ -350,7 +366,7 @@ ifdef BAREMETAL_DIR
     BAREMETAL_LD := $(URT_PLATFORMS)/bl808_d0/bl808_d0.ld
   else ifeq ($(PLATFORM),bl618)
     BAREMETAL_LD := $(URT_PLATFORMS)/bl618/bl618.ld
-  else ifneq ($(filter bk7231n bk7231t,$(PLATFORM)),)
+  else ifeq ($(PLATFORM),bk7231n)
     BAREMETAL_LD := $(URT_PLATFORMS)/bk7231/$(PLATFORM).ld
   else ifeq ($(PLATFORM),rp2350)
     BAREMETAL_LD := $(URT_PLATFORMS)/rp2350/rp2350.ld
@@ -371,14 +387,10 @@ ifdef BAREMETAL_DIR
   endif
 
   # BK7231: link vendor runtime, drivers and WiFi/BLE blobs
-  ifneq ($(filter bk7231n bk7231t,$(PLATFORM)),)
+  ifeq ($(PLATFORM),bk7231n)
     BK_SDK_ROOT  ?= ../OpenBK7231T_App
     BK_BEKEN_LIB := $(BK_PLATFORM_DIR)/build/$(PLATFORM)/libbeken.a
-    ifeq ($(PLATFORM),bk7231n)
-      BK_BLOB_DIR := $(BK_SDK_ROOT)/sdk/OpenBK7231N/platforms/bk7231n/bk7231n_os/beken378/lib
-    else
-      BK_BLOB_DIR := $(BK_SDK_ROOT)/sdk/OpenBK7231T/platforms/bk7231t/bk7231t_os/beken378/lib
-    endif
+    BK_BLOB_DIR := $(BK_SDK_ROOT)/sdk/OpenBK7231N/platforms/bk7231n/bk7231n_os/beken378/lib
     DFLAGS := $(DFLAGS) -L$(BK_BEKEN_LIB) -L$(BK_BLOB_DIR)/librwnx.a -L$(BK_BLOB_DIR)/libble.a
     ifneq ($(BK_UF_ARCHIVE),)
       DFLAGS += -L$(BK_UF_ARCHIVE) -L--wrap=strcmp -L--wrap=strncpy
@@ -453,7 +465,7 @@ else
 endif
 MODLINT_RUN ?= dmd -run
 BINSTATS_LEDGER = $(if $(filter release,$(CONFIG)),--ledger "$$("$(DC)" --version 2>/dev/null | head -1)" --commit "$$(git rev-parse --short HEAD 2>/dev/null || echo -)" --date "$$(date +%F)")
-BINSTATS_IMAGE := $(if $(filter bl808_d0,$(PLATFORM)),d0fw.bin,$(if $(filter bl618 bk7231n bk7231t rp2350 stm32%,$(PLATFORM)),fw.bin))
+BINSTATS_IMAGE := $(if $(filter bl808_d0,$(PLATFORM)),d0fw.bin,$(if $(filter bl618 bk7231n rp2350 stm32%,$(PLATFORM)),fw.bin))
 ifneq ($(filter mt7621 ipq4018 ipq6010,$(PLATFORM)),)
     BINSTATS_IMAGE := kernel
 endif
@@ -521,7 +533,7 @@ module-versions:
 	@echo '$(subst $(mod_space),;,$(strip $(MOD_SET)))'
 
 windows-props:
-	@v="$$(unset $(MOD_SELECTORS); MAKEFLAGS= MAKEOVERRIDES= "$(MAKE)" --no-print-directory -s PLATFORM=windows OS=windows ARCH=x86_64 COMPILER=dmd MODULES=full module-versions)" && \
+	@v="$$(unset $(MOD_SELECTORS); MAKEFLAGS= MAKEOVERRIDES= "$(MAKE)" --no-print-directory -s PLATFORM=windows OS=windows ARCH=x86_64 COMPILER=dmd CONFIG=unittest module-versions)" && \
 	printf '%s\n' '<?xml version="1.0" encoding="utf-8"?>' '<!-- Generated by `make windows-props` from modules.mk; do not edit. -->' \
 		'<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">' '  <ItemDefinitionGroup>' '    <DCompile>' \
 		"      <VersionIdentifiers>$$v;%(VersionIdentifiers)</VersionIdentifiers>" '    </DCompile>' '  </ItemDefinitionGroup>' '</Project>' > build/windows.props
@@ -570,7 +582,7 @@ endif
 
 # -- BK7231 SDK build (must come after $(TARGET) so it doesn't become default goal)
 
-ifneq ($(filter bk7231n bk7231t,$(PLATFORM)),)
+ifeq ($(PLATFORM),bk7231n)
 .PHONY: bk7231-sdk bk7231-clean
 
 bk7231-sdk:
@@ -614,10 +626,6 @@ ifeq ($(PLATFORM),bl808_d0)
 endif
 ifeq ($(PLATFORM),bl618)
 	riscv64-unknown-elf-objcopy -O binary $(TARGET) $(TARGETDIR)/fw.bin
-endif
-ifeq ($(PLATFORM),bk7231t)
-	arm-none-eabi-objcopy -O binary -R .bss -R .tbss -R '.tbss.*' -R .ARM.attributes -R '.debug*' $(TARGET) $(TARGETDIR)/fw.bin
-	python3 $(RAM_IMAGE_PACKER) --nm $(BAREMETAL_NM) --format $(RAM_IMAGE) $(TARGET) $(TARGETDIR)/fw.bin
 endif
 ifneq ($(filter rp2350 stm32%,$(PLATFORM)),)
 	arm-none-eabi-objcopy -O binary -R .bss -R .tbss -R '.tbss.*' -R .ARM.attributes -R '.debug*' $(TARGET) $(TARGETDIR)/fw.bin
@@ -908,7 +916,7 @@ endif
 			-DOPENWATT_COREDUMP=$(COREDUMP) \
 			-DPRESERVE_NVS=$(if $(filter 1,$(PRESERVE_NVS)),1,0) \
 			-DUSE_LWIP=$(if $(filter 1,$(USE_INTERNAL_IP_STACK)),0,1) \
-			-DUSE_ETHERNET=$(USE_ETHERNET) -DOW_FS_BACKEND=$(or $(patsubst fs_%,%,$(filter fs_littlefs fs_spiffs,$(MOD_SET))),none) build'
+			-DUSE_ETHERNET=$(USE_ETHERNET) -DOW_FS_BACKEND=$(or $(ESP_FS_BACKEND),none) build'
 	cp "$(ESP_BUILD_DIR)/openwatt.bin" "$(TARGETDIR)/openwatt.bin"
 	$(if $(BOARD_OTA_FILENAME),cp "$(ESP_BUILD_DIR)/openwatt.bin" "$(TARGETDIR)/$(BOARD_OTA_FILENAME)")
 	cp "$(ESP_BUILD_DIR)/bootloader/bootloader.bin" "$(TARGETDIR)/bootloader.bin"

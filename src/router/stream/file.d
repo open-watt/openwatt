@@ -309,7 +309,7 @@ version (FreeStanding) {} else
 unittest
 {
     import urt.file : create_directory, remove_directory;
-    import driver.fs.host : host_backend;
+    import driver.fs.hostfs : host_backend;
 
     enum root = "fileproducer_test.tmp";
 

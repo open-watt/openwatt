@@ -136,7 +136,7 @@
  */
 module driver.boards.smartevse;
 
-version (SmartEVSE):
+version (smartevse):
 
 import urt.array : Array;
 import urt.meta : AliasSeq;

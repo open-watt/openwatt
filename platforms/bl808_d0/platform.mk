@@ -1,0 +1,2 @@
+PLATFORM ?= bl808_d0
+PLATFORM_MODULES := serial gpio
