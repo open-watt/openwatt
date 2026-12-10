@@ -903,6 +903,9 @@ network, add them to the same bridge:
 /interface/bridge/port/add bridge=lan interface=ether3
 ```
 
+The switch then passes traffic between them by itself, without loading the processor. With
+`vlan-filtering=true` on the bridge, the processor does that work instead.
+
 - **If the switch doesn't start,** its status says why: for example, two ports have the same name, or
   a name is already in use.
 - **Disabling the switch turns off all its ports,** including the one you may be connected through.

@@ -16,9 +16,12 @@ import manager;
 import manager.base;
 import manager.collection;
 import manager.console;
+import manager.features : has;
 import manager.plugin;
 
 import router.iface;
+static if (has!"bridge")
+    import router.iface.bridge;
 
 import driver.baremetal.ethernet;
 
@@ -138,6 +141,8 @@ protected:
             if (create)
                 Collection!BuiltinEthernet().add(port);
         }
+        if (!program_groups(true))
+            return fail("switch refused its port groups");
         return CompletionStatus.complete;
     }
 
@@ -145,6 +150,7 @@ protected:
     {
         if (_bound)
         {
+            program_groups(false);
             foreach (port; _ports)
             {
                 if (port)
@@ -216,22 +222,94 @@ private:
         _fail_reason = reason;
         return CompletionStatus.error;
     }
+
+    bool program_groups(bool offload)
+    {
+        ubyte[max_ports] buffer;
+        ubyte[] groups = buffer[0 .. eth_ports(_mac)];
+        static if (has!"bridge")
+        {
+            BridgePort[max_ports] members;
+            foreach (bridge; Collection!BridgeInterface().values)
+            {
+                immutable offloadable = offload && bridge.running && !bridge.vlan_filtering;
+                ubyte group;
+                foreach (i; 0 .. bridge.member_count)
+                {
+                    immutable index = port_index(_ports, bridge.member_iface(i));
+                    if (index == max_ports)
+                        continue;
+                    members[index] = bridge.member_port(i);
+                    if (!offloadable)
+                        continue;
+                    if (!group)
+                        group = cast(ubyte)(index + 1);
+                    groups[index] = group;
+                }
+            }
+        }
+
+        bool known = eth_set_port_groups(_mac, groups).succeeded;
+        if (!known)
+        {
+            log.warning("switch refused the port groups; bridges forward in software");
+            groups[] = 0;
+            known = eth_set_port_groups(_mac, groups).succeeded;
+        }
+
+        static if (has!"bridge")
+        {
+            foreach (i, group; groups)
+            {
+                if (members[i])
+                    members[i].hw_domain = group ? cast(ubyte)(_mac + 1) : 0;
+            }
+        }
+        return known;
+    }
 }
 
 
 struct EthSwitchModule
 {
     mixin DeclareStaticModule!"interface.switch";
+    static __gshared EthSwitchModule module_state;
 nothrow @nogc:
 
-    static void init()
+    void init()
     {
         g_app.console.register_collection!EthSwitch();
+        static if (has!"bridge")
+        {
+            g_bridge_ports_changed = &regroup;
+            register_object_state_handler(&on_object_state);
+        }
     }
 
-    static void update()
+    void update()
     {
         Collection!EthSwitch().update_all();
+    }
+
+private:
+
+    static if (has!"bridge")
+    {
+        void regroup(BridgeInterface)
+        {
+            foreach (s; Collection!EthSwitch().values)
+            {
+                if (s.running && !s.program_groups(true))
+                    s.restart_deferred();
+            }
+        }
+
+        void on_object_state(ActiveObject object, StateSignal signal)
+        {
+            auto bridge = dyn_cast!BridgeInterface(object);
+            if (bridge && lifecycle_signal(signal))
+                regroup(bridge);
+        }
     }
 }
 
