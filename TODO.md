@@ -2648,15 +2648,16 @@ Hanging improvements to the three RouterBOOT boards: the hEX S (RB760iGS, MT7621
   as base 36 would give each a collision-free ID by one rule, at the cost of every hEX S's ID.
 - **The hAP images link with GNU ld**, which has no identical-code folding. The hAP ac2 runtime
   was 224 KB smaller linked by LDC's lld with `--icf=all`.
-- **The hEX S switch is five interfaces.** `ether1-5` each own an MT7530 port, where the hAP boards
-  run one conduit plus a `driver.switches` driver; converge the hEX S on that model.
-- **The hAP switches never learn addresses.** The ac2 and ax2 run one domain with learning off, so
-  every jack-to-jack frame floods to all jacks and to the CPU's EDMA ring. Program the CPU port and
+- **The hAP ac2 is still one conduit.** The hEX S and the hAP ax2 present their switch as uRT
+  front ports; the ac2 runs one conduit port plus `driver.switches` and the `SwitchService` in
+  `hap_ac2.d`. Move the QCA8K behind `eth_ports` and `eth_set_port_groups` in uRT, then delete
+  `driver.switches` and `urt.driver.qualcomm.ethernet`.
+- **The hAP ac2 switch never learns addresses.** It runs one domain with learning off, so every
+  jack-to-jack frame floods to all jacks and to the CPU's EDMA ring. Program the CPU port and
   enable learning.
-- **The hAP boards poll their switch's link every 100 ms.** No link interrupt is wired from the
-  ac2's QCA8K or the ax2's PHYs; find one and drop the timer.
-- **The hAP boards duplicate their switch service.** `SwitchService` in `hap_ac2.d` and
-  `hap_ax2.d` differ only in how the switch is brought up; share it in `driver.switches`.
+- **The hAP boards poll for link.** No link interrupt is wired from the ac2's QCA8K or the ax2's
+  PHYs. The ac2 polls from a 100 ms timer; the ax2 samples its PHYs when the MAC is serviced, so a
+  link change can wait for the 1 s heartbeat. Find the interrupts.
 - **The NOR read and the soft_config CRC have no test.** uRT's former on-target test of them was not
   carried over to `driver.routerboot`.
 - **A crash record keeps no detail.** Each board keeps its reset record in DDR that RouterBOOT
@@ -2764,6 +2765,36 @@ completes DHCP and serves the telnet console on hardware.
 - **No Wi-Fi.** Both radios are unsupported.
 - **IPQ6010 RX interrupts rest on RouterBOOT's settings.** The datapath keeps RX_INT_CTRL as
   RouterBOOT left it (0 on the ax2) and never clears RXDESC_INT_STAT; set both explicitly.
+- **The five front ports have not run on hardware.** The conduit bring-up did: receive
+  attribution by the preheader's source port and VSI flooding to the CPU with learning off. New
+  and unproven on the board, each taken from the QSDK U-Boot `ipq6018_edma.c`/`ipq6018_ppe.c`,
+  nss-dp `edma_v1` or qca-ssdk `hppe`:
+  - transmit to one port through the preheader's destination (`0x2000 | port`). It uses the
+    port's unicast queue, where the conduit's flood used the multicast queues, and RouterBOOT's
+    queue and scheduler tables are trusted as they are;
+  - one VSI per standalone port (6 to 10), with PORT_BRIDGE_CTRL isolation to the CPU alone;
+  - a group as one VSI with learning on, and the FDB flush (FDB_TBL_OP type 4) when groups change.
+  Check in order: each jack links alone and reports its own speed; `ether1..5` are the jacks so
+  labelled; DHCP completes on a lone jack (transmit and receive on that port); a frame sent on
+  one port leaves no other jack; two standalone jacks do not reach each other without the
+  software bridge; `eth_set_port_groups` returns success, grouped jacks forward with the CPU
+  idle, their broadcasts still arrive attributed to the source port, and a jack moved out of a
+  group stops receiving its unicast at once.
+- **A port group floods frames addressed to the CPU.** The CPU's addresses are never in the FDB:
+  frames from the CPU bypass lookup, so a unicast to an OpenWatt address is unknown and goes to
+  every member as well as to the CPU. Add a static entry per group VSI (qca-ssdk FDB_TBL_OP add).
+- **Changing a port group flushes every learned address**, the other groups' too, and addresses
+  learned by a previous run are not flushed at init. qca-ssdk deletes by port by walking the
+  2048 entries.
+- **The port MACs are programmed for speed and duplex only.** U-Boot also sets the GCC NSS port
+  clock dividers per speed (`ipq6018_speed_clock_set`) and resets the port MAC; RouterBOOT's
+  clocks are kept, so a 10M or 100M link is unproven.
+- **PPE state outside the forwarding tables is RouterBOOT's**: the CPU port's VSI, PROMISC_EN,
+  the L3_VP_PORT_TBL bits beside the VSI, VLAN egress modes, queues and schedulers.
+- **One frame is in flight at a time, through one RX and one TX buffer.** A transmit waits up
+  to 1 ms for the frame before it, so a flood sent as one copy per port drops copies when
+  completions are slower. Give each ring slot its own buffer.
+- **Frames the preheader attributes to no port are dropped uncounted.**
 
 ### Template instantiation is 32% of the BK7231N image (2026-09-12)
 

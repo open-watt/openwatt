@@ -101,7 +101,7 @@ from the [README](../README.md); outstanding work is in [TODO.md](../TODO.md).
 | RP2350, esp8266 | Alpha | Build targets present; bring-up in progress. |
 | MediaTek MT7621A (MikroTik hEX S) | Alpha | Bare-metal, netbooted through RouterBOOT; unit tests pass on hardware, ether1..5 as switch ports. |
 | Qualcomm IPQ4018 (MikroTik hAP ac2) | Alpha | Bare-metal RAM image netbooted through RouterBOOT; DHCP and the telnet console on the CPU conduit, the five jacks as one switch domain. No Wi-Fi. |
-| Qualcomm IPQ6010 (MikroTik hAP ax2) | Alpha | Bare-metal RAM image netbooted through RouterBOOT; DHCP and the telnet console on the CPU conduit, the jacks as one switch domain. No Wi-Fi. |
+| Qualcomm IPQ6010 (MikroTik hAP ax2) | Alpha | Bare-metal RAM image netbooted through RouterBOOT; ether1..5 as switch ports, bridged for DHCP and the telnet console. No Wi-Fi. |
 
 ## Device support
 

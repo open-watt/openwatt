@@ -21,7 +21,9 @@ version (RouterBoot)
     {
         version (MT7621)
             import urt.driver.mt7621.ethernet : set_base_address;
-        else version (Qualcomm)
+        else version (IPQ6010)
+            import urt.driver.ipq6010.ethernet : set_base_address;
+        else version (IPQ4018)
             import urt.driver.qualcomm.ethernet : set_base_address = set_conduit_address;
 
         ubyte[6] address;
