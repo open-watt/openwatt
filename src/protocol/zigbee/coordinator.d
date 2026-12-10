@@ -1,8 +1,7 @@
 module protocol.zigbee.coordinator;
 
-version (zigbee_ezsp):
+version (zigbee):
 
-import urt.async;
 import urt.endian;
 import urt.lifetime;
 import urt.log;
@@ -17,9 +16,6 @@ import router.iface;
 import router.iface.packet;
 import protocol.zigbee.iface;
 
-import protocol.ezsp;
-import protocol.ezsp.client;
-import protocol.ezsp.commands;
 import protocol.zigbee;
 import protocol.zigbee.aps;
 import protocol.zigbee.client;
@@ -54,26 +50,7 @@ nothrow @nogc:
         ZigbeeInterface zi = dyn_cast!ZigbeeInterface(value);
         if (!zi)
             return StringResult("must be a zigbee interface");
-        if (_interface)
-        {
-            if (_interface is value)
-                return StringResult.success;
-            _interface.unsubscribe(&state_change);
-            _interface.unsubscribe(&incoming_packet);
-            zigbee_iface.attach_coordiantor(null);
-            if (auto ezsp = get_ezsp())
-                subscribe_client(ezsp, false);
-        }
-        if (zi.is_coordinator)
-            return StringResult("interface is already a coordinator");
-        _interface = zi;
-        _interface.subscribe(&state_change);
-        _interface.subscribe(&incoming_packet, PacketFilter(type: PacketType.zigbee_aps));
-        zigbee_iface.attach_coordiantor(this);
-        if (auto ezsp = get_ezsp())
-            subscribe_client(ezsp, true);
-        mark_set!(typeof(this), "interface")();
-        return StringResult.success;
+        return super.iface(value);
     }
 
     final ubyte channel() inout pure
@@ -103,151 +80,154 @@ nothrow @nogc:
     final override bool is_coordinator() const pure
         => true;
 
-    final bool ready() const pure
-        => _ready;
+    final ubyte configured_channel() const pure
+        => _channel;
 
     // API...
 
     void reboot()
     {
-        // reboot the NCP
-        if (auto ezsp = get_ezsp())
-        {
-            ezsp.reboot_ncp();
-            _interface.restart(); // TODO: is rebooting another component good policy?
-        }
+        if (ZigbeeInterface i = zigbee_iface())
+            i.reboot_network();
         restart();
     }
 
     void destroy_network()
     {
-        if (_destroying)
-            return;
-
-        if (_init_promise)
-        {
-            _init_promise.abort();
-            free_promise(_init_promise);
-        }
-        _destroying = true;
-        _init_promise = async(&do_destroy_network);
+        if (ZigbeeInterface i = zigbee_iface())
+            i.destroy_network();
     }
 
-    override bool validate() const
-        => super.validate() && get_ezsp() !is null;
-
-    override CompletionStatus startup()
+    final ZigbeeEndpoint endpoint_at(size_t index, out ubyte id)
     {
-        auto zb = zigbee_iface();
-        if (!zb || !zb.is_coordinator)
+        if (index >= _endpoints.length)
+            return null;
+        id = _endpoints[index].id;
+        return _endpoints[index].endpoint;
+    }
+
+    bool network_formed(EUI64 eui, ushort node_id, EUI64 extended_pan_id, ushort pan_id, ubyte channel, ubyte tx_power)
+    {
+        set_eui(eui);
+        _network_params.extended_pan_id = extended_pan_id;
+        _network_params.pan_id = pan_id;
+        _network_params.radio_channel = channel;
+        _network_params.radio_tx_power = tx_power;
+
+        set_node_id(node_id);
+        mark_set!(typeof(this), [ "pan-eui", "pan-id", "node-id", "channel" ])();
+        zigbee_iface().network_state_changed();
+
+        log.noticef("NETWORK UP: node-id={0} pan-id={1} ({2, 04x}) channel={3}", _node_id, _network_params.extended_pan_id, _network_params.pan_id, _network_params.radio_channel);
+
+        ZigbeeProtocolModule* mod_zb = get_module!ZigbeeProtocolModule;
+
+        // if the network identity changed, purge old node data
+        if (_previous_extended_pan_id != EUI64() && _previous_extended_pan_id != _network_params.extended_pan_id)
         {
-            CompletionStatus s = super.startup();
-            if (s != CompletionStatus.complete)
-                return s;
+            log.notice("network identity changed, clearing old node data");
+            mod_zb.remove_all_nodes(_interface);
+        }
+
+        // create or reuse the node for this coordinator...
+        NodeMap* nm = mod_zb.find_node(this.pan_id, _node_id);
+        if (nm && nm.eui != _eui)
+        {
+            log.errorf("node id {0, 04x} already exists with different EUI - something went wrong?", _node_id);
+            return false;
+        }
+        if (!nm)
+            nm = mod_zb.attach_node(_eui, this.pan_id, _node_id);
+        nm.name = name;
+        nm.desc.type = NodeType.coordinator;
+        nm.node = this;
+//        nm.via = _interface; // TODO: should we set `via` for a local node?
+
+        // populate the node
+        foreach (ref e; _endpoints)
+        {
+            ref ep = nm.get_endpoint(e.id);
+            ep.dynamic = false;
+            ep.profile_id = e.endpoint.profile_id;
+            ep.device_id = e.endpoint.device;
+            ep.device_version = 0; // TODO: add version property to endpoint?
+            foreach (c; e.endpoint.in_clusters)
+            {
+                ref cluster = ep.get_cluster(c);
+                cluster.dynamic = false;
+                // ...attributes?
+            }
+        }
+
+        // mark all non-coordinator nodes as offline; short addresses may be stale after a restart
+        // the backend re-attaches the nodes it can confirm; the rest recover when they next communicate
+        foreach (ref n; mod_zb.nodes_by_eui)
+        {
+            if (n.value.pan_id == this.pan_id && n.value.id != _node_id)
+            {
+                mod_zb.detach_node(n.value.pan_id, n.value.id);
+                n.value.scan_in_progress = false;
+            }
+        }
+        return true;
+    }
+
+    NodeMap* device_joined(ushort id, EUI64 eui, ushort parent)
+    {
+        NodeMap* n = get_module!ZigbeeProtocolModule.attach_node(eui, pan_id, id);
+        n.parent_id = parent; // TODO: should we be concerned if we don't know who the parent is?
+        n.seen();
+//        n.via = _interface; // TODO: should we set `via` for a local node?
+        return n;
+    }
+
+    void device_left(ushort id, EUI64 eui)
+    {
+        ZigbeeProtocolModule* mod_zb = get_module!ZigbeeProtocolModule;
+        if (NodeMap* left = mod_zb.find_node(eui))
+            if (left.device)
+                left.device.set_online(cast(void*)mod_zb, false);
+        mod_zb.detach_node(pan_id, id);
+    }
+
+    void child_changed(ushort id, EUI64 eui, NodeType type, bool joined)
+    {
+        NodeMap* n = get_module!ZigbeeProtocolModule.attach_node(eui, pan_id, id);
+        n.desc.type = type;
+        n.seen();
+//        n.via = _interface; // TODO: should we set `via` for a local node?
+        if (joined)
+        {
+            n.parent_id = _node_id;
+            arm_extended_timeout(*n);
         }
         else
-        {
-            auto ezsp = get_ezsp();
-            assert(ezsp, "What happened here? I'm not sure what flow could lead to this case...");
+            n.parent_id = 0xFFFE; // TODO: who is its parent now?
+    }
 
-            if (!ezsp.running)
-            {
-                if (_init_promise)
-                {
-                    // the client went down during initialisation...
-                    return CompletionStatus.error;
-                }
-                return CompletionStatus.continue_;
-            }
-            else if (ezsp.protocol_version < 13)
-            {
-                // TODO: should we even attempt to support old firmware?
-                //       major difference: only single pending message slot; must use `SendReply` when replying to a ZCL message.
-                return CompletionStatus.error;
-            }
-
-            if (_destroying)
-            {
-                if (_init_promise.state != PromiseState.pending)
-                {
-                    free_promise(_init_promise);
-                    return CompletionStatus.error;
-                }
-                return CompletionStatus.continue_;
-            }
-
-            if (!_ready)
-            {
-                if (!_init_promise)
-                {
-                    if (ezsp.stack_type != EZSPStackType.coordinator && !_already_complained)
-                    {
-                        log.error("EZSP client device is not running cordinator firmware. To use this device, flash with the proper coordinator firmware.");
-                        _already_complained = true;
-                        // TODO: maybe we should have a sort of non-recoverable error, where it won't automatically try and restart?
-                        return CompletionStatus.error;
-                    }
-
-                    _init_promise = async(&init);
-                }
-                else if (_init_promise.state != PromiseState.pending)
-                {
-                    bool failed = _init_promise.state == PromiseState.failed ? true : !_init_promise.result;
-                    free_promise(_init_promise);
-                    if (failed)
-                        return CompletionStatus.error;
-                    _ready = true;
-                }
-            }
-
-            if (_ready)
-            {
-                CompletionStatus s = super.startup();
-                if (s != CompletionStatus.complete)
-                    return s;
-                return CompletionStatus.complete;
-            }
-        }
-
-        return CompletionStatus.continue_;
+    // TODO: consider; maybe we shouldn't fetch this eagerly?
+    void request_node_desc(ref NodeMap n)
+    {
+        if (n.initialised & 0x01)
+            return;
+        ubyte[3] req_buffer = void;
+        req_buffer[0] = 0;
+        req_buffer[1..3] = n.id.nativeToLittleEndian;
+        send_zdo_message(n.id, ZDOCluster.node_desc_req, req_buffer[], PCP.ee, &get_node_desc, cast(void*)size_t(n.id));
     }
 
     override CompletionStatus shutdown()
     {
-        if (_init_promise)
-        {
-            if (!_init_promise.finished)
-            {
-                if (_destroying)
-                    return CompletionStatus.continue_;
-                _init_promise.abort();
-            }
-            free_promise(_init_promise);
-            _init_promise = null;
-        }
-
-        _previous_extended_pan_id = _network_params.extended_pan_id;
+        if (_network_params.extended_pan_id != EUI64())
+            _previous_extended_pan_id = _network_params.extended_pan_id;
         _network_params = NetworkParams();
         set_node_id(0xFFFE);
-        _already_complained = false;
-        _ready = false;
-
         return super.shutdown();
     }
 
     override void update()
     {
         super.update();
-
-        if (_destroying)
-        {
-            if (_init_promise.state != PromiseState.pending)
-            {
-                free_promise(_init_promise);
-                restart();
-            }
-            return;
-        }
 
         // TODO: any administrative activities for the coordinator?
         if (_pan_eui != EUI64.broadcast && _pan_eui != _network_params.extended_pan_id)
@@ -274,510 +254,10 @@ nothrow @nogc:
         }
     }
 
-    override final void subscribe_client(EZSPClient client, bool subscribe)
-    {
-        super.subscribe_client(client, subscribe);
-
-        client.set_callback_handler!EZSP_TrustCenterJoinHandler(subscribe ? &join_handler : null);
-        client.set_callback_handler!EZSP_ChildJoinHandler(subscribe ? &child_join : null);
-        client.set_callback_handler!EZSP_ZigbeeKeyEstablishmentHandler(subscribe ? &key_establishment : null);
-        client.set_callback_handler!EZSP_RemoteSetBindingHandler(subscribe ? &remote_set_binding : null);
-        client.set_callback_handler!EZSP_RemoteDeleteBindingHandler(subscribe ? &remote_delete_binding : null);
-    }
-
 private:
-    enum ubyte[16] _tc_link_key = cast(ubyte[16])"ZigBeeAlliance09";
-
-    ubyte[16] _network_key;
-    ubyte _channel = 0xFF;
 
     EUI64 _previous_extended_pan_id;
-    MonoTime _last_action;
-    bool _already_complained; // suppress repeat complaining about the same errors
-    bool _ready;
-    bool _destroying;
-
-    Promise!bool* _init_promise;
-
-    bool init()
-    {
-        auto ezsp = get_ezsp();
-
-        bool done = false;
-        while (!done)
-        {
-            auto state = ezsp.request!EZSP_NetworkState();
-            if (!state.ok)
-                return false;
-
-            EmberNetworkStatus network_status = state.value;
-            switch (network_status) with(EmberNetworkStatus)
-            {
-                case JOINED_NETWORK:
-                    // ASH RST resets the NCP, so this shouldn't happen.
-                    // if it does, the stack is already running - just sync bookkeeping!
-                    log.warning("unexpected JOINED_NETWORK at init - syncing state");
-                    return sync_network_state(ezsp);
-
-                case NO_NETWORK:
-                    return init_network(ezsp);
-
-                case JOINED_NETWORK_NO_PARENT:
-                    log.error("Zigbee NCP is joined without a parent; restarting coordinator initialisation");
-                    return false;
-
-                case JOINING_NETWORK:
-                case LEAVING_NETWORK:
-                    log.debug_("JOINING/LEAVING NETWORK");
-                    if (sleep(1.seconds) == YieldResult.aborted)
-                        return false;
-                    break;
-
-                default:
-                    log.error("invalid network state: ", cast(ubyte)network_status);
-                    ezsp.restart();
-                    return false;
-            }
-        }
-
-        return true;
-    }
-
-    bool init_network(EZSPClient ezsp)
-    {
-        // TODO: do we want to know how many physical interfaces there are?
-        //       we should probably have one interface for each one... and are they all coordinators, or some routers? what's the deal?
-        //       what hardware even is this? we should get one to test...
-//        EZSP_GetPhyInterfaceCount
-
-//        ezsp.request!EZSP_SetManufacturerCode(0xFFFF); // "not specified"
-
-        bool configured = set_configuration(ezsp, EzspConfigId.SUPPORTED_NETWORKS, 1)
-                       && set_configuration(ezsp, EzspConfigId.STACK_PROFILE, 2)
-                       && set_configuration(ezsp, EzspConfigId.SECURITY_LEVEL, 5)
-                       && set_configuration(ezsp, EzspConfigId.TRUST_CENTER_ADDRESS_CACHE_SIZE, 2)
-
-        // Enable MAC passthrough for beacons and join requests
-        // TODO: do we want to handle APP_HANDLES_ZDO_ENDPOINT_REQUESTS and APP_HANDLES_ZDO_BINDING_REQUESTS ourself? add them here...
-                       && set_configuration(ezsp, EzspConfigId.APPLICATION_ZDO_FLAGS, cast(EmberZdoConfigurationFlags)(EmberZdoConfigurationFlags.APP_HANDLES_UNSUPPORTED_ZDO_REQUESTS | EmberZdoConfigurationFlags.APP_RECEIVES_SUPPORTED_ZDO_REQUESTS))
-
-        // TODO: do we need/want any of these?
-        // Hold indirect messages long enough for a sleepy child's next poll.
-                       && set_configuration(ezsp, EzspConfigId.INDIRECT_TRANSMISSION_TIMEOUT, 7680)
-                       && set_configuration(ezsp, EzspConfigId.MAX_END_DEVICE_CHILDREN, 32) // >= 16
-                       && set_configuration(ezsp, EzspConfigId.KEY_TABLE_SIZE, 8)
-                       && set_configuration(ezsp, EzspConfigId.ADDRESS_TABLE_SIZE, 16)
-                       && set_configuration(ezsp, EzspConfigId.SOURCE_ROUTE_TABLE_SIZE, 32)
-//                     && set_configuration(ezsp, EzspConfigId.APS_ACK_TIMEOUT, 0x2000)
-
-                       && set_policy(ezsp, EzspPolicyId.TRUST_CENTER, cast(EzspDecisionId)(EzspDecisionBitmask.ALLOW_JOINS | EzspDecisionBitmask.ALLOW_UNSECURED_REJOINS))
-//                     && set_policy(ezsp, EzspPolicyId.TC_KEY_REQUEST, EzspDecisionId.DENY_TC_KEY_REQUESTS)
-                       && set_policy(ezsp, EzspPolicyId.TC_KEY_REQUEST, EzspDecisionId.ALLOW_TC_KEY_REQUESTS_AND_SEND_CURRENT_KEY)
-                       && set_policy(ezsp, EzspPolicyId.APP_KEY_REQUEST, EzspDecisionId.DENY_APP_KEY_REQUESTS)
-//                     && set_policy(ezsp, EzspPolicyId.APP_KEY_REQUEST, EzspDecisionId.ALLOW_APP_KEY_REQUESTS)
-                       && set_policy(ezsp, EzspPolicyId.BINDING_MODIFICATION, EzspDecisionId.ALLOW_BINDING_MODIFICATION)
-                       && set_policy(ezsp, EzspPolicyId.MESSAGE_CONTENTS_IN_CALLBACK, EzspDecisionId.MESSAGE_TAG_AND_CONTENTS_IN_CALLBACK)
-                       && set_policy(ezsp, EzspPolicyId.POLL_HANDLER, EzspDecisionId.POLL_HANDLER_CALLBACK)
-//                     && set_policy(ezsp, EzspPolicyId.UNICAST_REPLIES, EzspDecisionId.HOST_WILL_SUPPLY_REPLY)
-                       && set_policy(ezsp, EzspPolicyId.UNICAST_REPLIES, EzspDecisionId.HOST_WILL_NOT_SUPPLY_REPLY);
-        if (!configured)
-            return false;
-
-        // Set MAC passthrough flags for beacon requests
-        ubyte flags = 0xF;
-        auto passthrough = ezsp.request!EZSP_SetValue(EzspValueId.MAC_PASSTHROUGH_FLAGS, (&flags)[0..1]);//EzspValueId.MAC_PASSTHROUGH_FLAGS, EmberMacPassthroughType.EMBER_MAC_PASSTHROUGH_BEACON | EmberMacPassthroughType.EMBERMGMT | EmberMacPassthroughType.EMBER_MAC_PASSTHROUGH_MAC_COMMAND);
-        if (!passthrough.ok)
-            return false;
-        if (passthrough.value != EzspStatus.SUCCESS)
-            log.warning("MAC_PASSTHROUGH_FLAGS failed: ", passthrough.value);
-
-        // update the EUI for this interface; since it's determined by the NCP...
-        auto eui = ezsp.request!EZSP_GetEui64();
-        if (!eui.ok)
-            return false;
-        _eui.b = eui.value;
-
-        auto security_state = ezsp.request!EZSP_GetCurrentSecurityState();
-        if (!security_state.ok)
-            return false;
-        if (security_state.value.status != EmberStatus.SUCCESS)
-            log.warning("GetCurrentSecurityState failed: ", security_state.value.status);
-        else
-            log.debugf("GetCurrentSecurityState bitmask = {0,04x}", security_state.value.state.bitmask);
-
-        // register local endpoints
-        foreach (ref e; _endpoints)
-        {
-            auto ep = ezsp.request!EZSP_AddEndpoint(e.id, e.endpoint.profile_id, e.endpoint.device, ubyte(0), e.endpoint.in_clusters[], e.endpoint.out_clusters[]);
-            if (!ep.ok)
-                return false;
-            if (ep.value != EzspStatus.SUCCESS)
-                log.warning("AddEndpoint failed: ", ep.value);
-        }
-
-        // try and raise the network...
-        auto init_result = ezsp.request!EZSP_NetworkInit(EmberNetworkInitStruct(bitmask: EmberNetworkInitBitmask.NO_OPTIONS));
-        if (!init_result.ok)
-            return false;
-
-        EmberStatus status = init_result.value;
-        if (status == EmberStatus.NOT_JOINED)
-        {
-            log.info("network init failed: ", status);
-
-            // TODO: better keygen?
-            // TODO: also, allow user to supply one
-            import urt.rand;
-            debug
-            {
-                _network_key = [ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 ];
-            }
-            else
-            {
-                (cast(uint[])_network_key)[0] = rand();
-                (cast(uint[])_network_key)[1] = rand();
-                (cast(uint[])_network_key)[2] = rand();
-                (cast(uint[])_network_key)[3] = rand();
-            }
-
-            // configure the security state...
-            EmberInitialSecurityState sec;
-            sec.bitmask = cast(EmberInitialSecurityBitmask)(EmberInitialSecurityBitmask.HAVE_PRECONFIGURED_KEY |
-                                                            EmberInitialSecurityBitmask.HAVE_NETWORK_KEY |
-                                                            EmberInitialSecurityBitmask.TRUST_CENTER_GLOBAL_LINK_KEY
-//                                                            EmberInitialSecurityBitmask.TRUST_CENTER_USES_HASHED_LINK_KEY
-                                                            // Depending on your stack/version you may also need flags such as:
-                                                            // - REQUIRE_ENCRYPTED_KEY
-                                                            // Add only if your headers define them and you know you need them.
-                                                            );
-            sec.preconfiguredKey.contents = _tc_link_key; // == "ZigBeeAlliance09"
-            sec.networkKey.contents = _network_key;
-            sec.networkKeySequenceNumber = 0;
-
-            // If your SDK expects you to explicitly set the NWK key here, do it like this
-            // (ONLY if you have the correct bitmask flag, e.g. HAVE_NETWORK_KEY):
-            //
-            // sec.networkKey.contents[] = _network_key[];
-            // sec.bitmask |= EmberInitialSecurityBitmask.HAVE_NETWORK_KEY;
-
-            auto sec_status = ezsp.request!EZSP_SetInitialSecurityState(sec);
-            if (!sec_status.ok)
-                return false;
-            if (sec_status.value != EmberStatus.SUCCESS)
-                log.warning("SetInitialSecurityState failed: ", sec_status.value);
-
-            // we should form a network here...
-            uint[2] id = [ rand(), rand() ];
-            while (id[1] == 0xFFFFFFFF)
-                id[1] = rand();
-            ref ubyte[8] id_b = *cast(ubyte[8]*)&id;
-
-            EmberNetworkParameters params;
-            params.extendedPanId = id_b;
-            params.panId = id_b[6..8].bigEndianToNative!ushort;
-            params.radioTxPower = 20;
-            params.radioChannel = 15; //_channel; TODO: if _channel == 0xFF, do an energy scan...
-            params.joinMethod = EmberJoinMethod.USE_MAC_ASSOCIATION;
-            params.nwkManagerId = 0x0000;
-            params.nwkUpdateId = 0x00;
-            params.channels = 1 << params.radioChannel;
-
-            log.infof("form network - pan-id={0} ({1, 04x}) channel={2}...", EUI64(params.extendedPanId), params.panId, params.radioChannel);
-            auto formed = ezsp.request!EZSP_FormNetwork(params);
-            if (!formed.ok)
-                return false;
-            if (formed.value != EmberStatus.SUCCESS)
-            {
-                log.error("form network FAILED: ", formed.value);
-                return false;
-            }
-        }
-
-        while (!zigbee_iface.network_up)
-        {
-            if (sleep(100.msecs) == YieldResult.aborted)
-                return false;
-        }
-
-        return sync_network_state(ezsp);
-    }
-
-    bool sync_network_state(EZSPClient ezsp)
-    {
-        auto reply = ezsp.request!EZSP_GetNetworkParameters();
-        if (!reply.ok)
-            return false;
-        if (reply.value.status != EmberStatus.SUCCESS)
-        {
-            log.error("GetNetworkParameters failed: ", reply.value.status);
-            return false;
-        }
-        ref nwk_params = reply.value;
-
-        auto node_id = ezsp.request!EZSP_GetNodeId();
-        if (!node_id.ok)
-            return false;
-
-        _network_params.extended_pan_id.b = nwk_params.parameters.extendedPanId;
-        _network_params.pan_id = nwk_params.parameters.panId;
-        _network_params.radio_channel = nwk_params.parameters.radioChannel;
-        _network_params.radio_tx_power = nwk_params.parameters.radioTxPower;
-
-        set_node_id(node_id.value);
-        mark_set!(typeof(this), [ "pan-eui", "pan-id", "node-id", "channel" ])();
-        zigbee_iface().network_state_changed();
-        if (_node_id != nwk_params.parameters.nwkManagerId || _node_id != 0x0000)
-        {
-            log.errorf("Zigbee NCP reported invalid coordinator node IDs: local={0,04x}, manager={1,04x}", _node_id, nwk_params.parameters.nwkManagerId);
-            return false;
-        }
-
-        log.noticef("NETWORK UP: node-id={0} type={1} pan-id={2} ({3, 04x}) channel={4}", _node_id, nwk_params.nodeType, _network_params.extended_pan_id, _network_params.pan_id, _network_params.radio_channel);
-
-        ZigbeeProtocolModule* mod_zb = get_module!ZigbeeProtocolModule;
-
-        // if the network identity changed, purge old node data
-        if (_previous_extended_pan_id != EUI64() && _previous_extended_pan_id != _network_params.extended_pan_id)
-        {
-            log.notice("network identity changed, clearing old node data");
-            mod_zb.remove_all_nodes(_interface);
-        }
-
-        // create or reuse the node for this coordinator...
-        NodeMap* nm = mod_zb.find_node(pan_id, _node_id);
-        if (nm && nm.eui != _eui)
-        {
-            log.errorf("node id {0, 04x} already exists with different EUI - something went wrong?", _node_id);
-            return false;
-        }
-        if (!nm)
-            nm = mod_zb.attach_node(_eui, pan_id, _node_id);
-        nm.name = name;
-        nm.desc.type = NodeType.coordinator;
-        nm.node = this;
-//        nm.via = _interface; // TODO: should we set `via` for a local node?
-
-        // populate the node
-        foreach (ref e; _endpoints)
-        {
-            ref ep = nm.get_endpoint(e.id);
-            ep.dynamic = false;
-            ep.profile_id = e.endpoint.profile_id;
-            ep.device_id = e.endpoint.device;
-            ep.device_version = 0; // TODO: add version property to endpoint?
-            foreach (c; e.endpoint.in_clusters)
-            {
-                ref cluster = ep.get_cluster(c);
-                cluster.dynamic = false;
-                // ...attributes?
-            }
-        }
-
-        // mark all non-coordinator nodes as offline; short addresses may be stale after NCP restart
-        // pre-population below will re-attach nodes the NCP confirms; remaining nodes recover when they next communicate
-        foreach (ref n; mod_zb.nodes_by_eui)
-        {
-            if (n.value.pan_id == pan_id && n.value.id != _node_id)
-            {
-                mod_zb.detach_node(n.value.pan_id, n.value.id);
-                n.value.scan_in_progress = false;
-            }
-        }
-
-        // TODO: are we supposed to permit joining for a little while after network-up?
-        //       is this for all the clients to re-sync, or will they all join anyway?
-        //       if this is for new clients to join, then we don't need to do this here...
-        auto permit = ezsp.request!EZSP_PermitJoining(0xFF);
-        if (!permit.ok)
-            return false;
-        if (permit.value != EmberStatus.SUCCESS)
-            log.warning("PermitJoining failed - ", permit.value);
-
-        // pre-populate the node table as best we can...
-        auto conf = ezsp.request!EZSP_GetConfigurationValue(EzspConfigId.MAX_END_DEVICE_CHILDREN);
-        if (!conf.ok)
-            return false;
-        if (conf.value.status != EzspStatus.SUCCESS)
-            log.warning("GetConfigurationValue failed - ", conf.value.status);
-        else
-        {
-            foreach (ubyte i; 0 .. cast(ubyte)conf.value.value)
-            {
-                auto child = ezsp.request!EZSP_GetChildData(i);
-                if (!child.ok)
-                    return false;
-                if (child.value.status == EmberStatus.SUCCESS)
-                {
-                    if (child.value.childData.id == 0xFFFF)
-                        continue;
-                    nm = mod_zb.attach_node(EUI64(child.value.childData.eui64), pan_id, child.value.childData.id);
-//                    nm.parent_id = _node_id; // TODO: is the coordinator the parent, or it's preferred router?
-                    nm.desc.type = cast(NodeType)child.value.childData.type;
-                    nm.via = _interface;
-                }
-            }
-        }
-
-        conf = ezsp.request!EZSP_GetConfigurationValue(EzspConfigId.ADDRESS_TABLE_SIZE);
-        if (!conf.ok)
-            return false;
-        if (conf.value.status != EzspStatus.SUCCESS)
-            log.warning("GetConfigurationValue failed - ", conf.value.status);
-        else
-        {
-            foreach (ubyte i; 0 .. cast(ubyte)conf.value.value)
-            {
-                auto node = ezsp.request!EZSP_GetAddressTableRemoteNodeId(i);
-                if (!node.ok)
-                    return false;
-                if (node.value == 0xFFFF)
-                    continue;
-                auto eui = ezsp.request!EZSP_GetAddressTableRemoteEui64(i);
-                if (!eui.ok)
-                    return false;
-                nm = mod_zb.attach_node(EUI64(eui.value), pan_id, node.value);
-//                nm.parent_id = _node_id; // TODO: is the coordinator the parent, or it's preferred router?
-            }
-        }
-
-        // This NCP-local state must be restored synchronously after reset.
-        foreach (ref n; mod_zb.nodes_by_eui)
-        {
-            if (!n.value.available || n.value.pan_id != pan_id || n.value.desc.type != NodeType.sleepy_end_device)
-                continue;
-            if (!ezsp.request!EZSP_SetExtendedTimeout(n.value.eui.b, true).ok)
-                return false;
-        }
-
-        return true;
-    }
-
-    bool set_configuration(EZSPClient ezsp, EzspConfigId id, ushort value)
-    {
-        auto r = ezsp.request!EZSP_SetConfigurationValue(id, value);
-        if (!r.ok)
-            return false;
-        if (r.value != EzspStatus.SUCCESS)
-            log.warning("SetConfigurationValue(", id, ", ", value, ") failed: ", r.value);
-        return true;
-    }
-
-    bool set_policy(EZSPClient ezsp, EzspPolicyId id, EzspDecisionId decision)
-    {
-        auto r = ezsp.request!EZSP_SetPolicy(id, decision);
-        if (!r.ok)
-            return false;
-        if (r.value != EzspStatus.SUCCESS)
-            log.warning("SetPolicy(", id, ", ", decision, ") failed: ", r.value);
-        return true;
-    }
-
-    bool do_destroy_network()
-    {
-        auto ezsp = get_ezsp();
-
-        auto left = ezsp.request!EZSP_LeaveNetwork();
-        if (!left.ok)
-            return false;
-        log.debug_("leave network - status: ", left.value);
-
-        auto cleared = ezsp.request!EZSP_ClearKeyTable();
-        if (!cleared.ok)
-            return false;
-        log.debug_("clear key table - status: ", cleared.value);
-
-        if (!ezsp.request!EZSP_ClearTransientLinkKeys().ok)
-            return false;
-        if (!ezsp.request!EZSP_TokenFactoryReset(false, true).ok)
-            return false;
-
-        // the NCP reboots on reset, so this one never answers
-        ezsp.request!EZSP_ResetNode();
-
-        return true;
-    }
-
-    void join_handler(EmberNodeId new_node_id, EmberEUI64 new_node_eui64, EmberDeviceUpdate status, EmberJoinDecision policy_decision, EmberNodeId parent_of_new_node_id)
-    {
-        if (!running)
-            return; // we are not handling events yet
-
-        ZigbeeProtocolModule* mod_zb = get_module!ZigbeeProtocolModule;
-        auto eui = EUI64(new_node_eui64);
-
-        if (policy_decision == EmberJoinDecision.DENY_JOIN)
-        {
-            log.noticef("join denied - {0, 04x} {1}", new_node_id, eui);
-            return;
-        }
-        if (status == EmberDeviceUpdate.DEVICE_LEFT)
-        {
-            log.debugf("TC left - {0, 04x} {1}", new_node_id, eui);
-            if (NodeMap* left = mod_zb.find_node(eui))
-                if (left.device)
-                    left.device.set_online(cast(void*)mod_zb, false);
-            mod_zb.detach_node(pan_id, new_node_id);
-            return;
-        }
-
-        auto n = mod_zb.attach_node(eui, pan_id, new_node_id);
-        n.parent_id = parent_of_new_node_id; // TODO: should we be concerned if we don't know who the parent is?
-        n.seen();
-//        n.via = _interface; // TODO: should we set `via` for a local node?
-
-        log.debugf("TC join - {0,04x} [{1}] (parent: {2,04x}) {3}", new_node_id, eui, parent_of_new_node_id, status);
-
-        if (status == EmberDeviceUpdate.STANDARD_SECURITY_UNSECURED_JOIN)
-        {
-            get_ezsp.send_command!EZSP_UnicastCurrentNetworkKey(&unicast_network_key_result, new_node_id, new_node_eui64, parent_of_new_node_id);
-        }
-
-        if (n.desc.type == NodeType.unknown)
-        {
-            // TODO: should probably only do this if `parent_of_new_node_id == _node_id`, because if we're not the parent; not our child?
-            get_ezsp.send_command!EZSP_Id(&get_child_index, new_node_id);
-        }
-
-        // TODO: consider; maybe we shouldn't fetch this eagerly?
-        //       maybe only if the type can't be fetched from EZSP?
-        if (!(n.initialised & 0x01))
-        {
-            ubyte[3] req_buffer = void;
-            req_buffer[0] = 0;
-            req_buffer[1..3] = new_node_id.nativeToLittleEndian;
-            send_zdo_message(new_node_id, ZDOCluster.node_desc_req, req_buffer[], PCP.ee, &get_node_desc, cast(void*)size_t(new_node_id));
-        }
-    }
-
-    void unicast_network_key_result(EmberStatus status)
-    {
-        if (status != EmberStatus.SUCCESS)
-            log.warning("UnicastCurrentNetworkKey FAILED");
-    }
-
-    void get_child_index(ubyte childIndex)
-    {
-        if (childIndex == 0xFF)
-        {
-            log.debugf("not my child...");
-            return;
-        }
-        get_ezsp.send_command!EZSP_GetChildData(&get_child_date, childIndex);
-    }
-
-    void get_child_date(EmberStatus status, EmberChildData childData)
-    {
-        if (status == EmberStatus.SUCCESS)
-            log.debugf("child {0, 04x} [{1}] {2}", childData.id, EUI64(childData.eui64), childData.type);
-
-        auto n = get_module!ZigbeeProtocolModule.attach_node(EUI64(childData.eui64), pan_id, childData.id);
-        n.parent_id = _node_id;
-        n.desc.type = cast(NodeType)childData.type;
-        arm_extended_timeout(*n);
-//        n.via = _interface; // TODO: should we set `via` for a local node?
-
-        // TODO: do we want to record phy/power/timeout/remaining?
-    }
+    ubyte _channel = 0xFF;
 
     void get_node_desc(ZigbeeResult result, ZDOStatus status, const(ubyte)[] message, void* user_data)
     {
@@ -788,57 +268,6 @@ private:
         auto n = get_module!ZigbeeProtocolModule.find_node(pan_id, node_id);
         if (n)
             message.parse_node_desc(n);
-    }
-
-    void child_join(ubyte index, bool joining, EmberNodeId child_id, EmberEUI64 child_eui64, EmberNodeType child_type)
-    {
-        if (!running)
-            return; // we are not handling events yet
-
-        ZigbeeProtocolModule* mod_zb = get_module!ZigbeeProtocolModule;
-        auto eui = EUI64(child_eui64);
-
-        auto n = mod_zb.attach_node(eui, pan_id, child_id);
-        n.desc.type = cast(NodeType)child_type;
-        n.seen();
-//        n.via = _interface; // TODO: should we set `via` for a local node?
-
-        if (joining)
-        {
-            n.parent_id = _node_id;
-            arm_extended_timeout(*n);
-            log.debugf("child join - {0, 04x} [{1}] {2}", child_id, eui, child_type);
-        }
-        else
-        {
-            n.parent_id = 0xFFFE; // TODO: who is its parent now?
-            log.debugf("child left - {0, 04x} [{1}]", child_id, eui);
-
-            // TODO: is there a way to know if the child left the network completely?
-        }
-    }
-
-    void key_establishment(EmberEUI64 partner, EmberKeyStatus status)
-    {
-        const eui = EUI64(partner[]);
-        log.debugf("key establishment - partner: {0}, status: {1}", eui, status);
-    }
-
-    void remote_set_binding(EmberBindingTableEntry entry, ubyte index, EmberStatus policy_decision)
-    {
-        log.warningf("TODO: Zigbee remote binding change was not applied: index={0}, policy={1}", index, policy_decision);
-    }
-
-    void remote_delete_binding(ubyte index, EmberStatus policy_decision)
-    {
-        log.warningf("TODO: Zigbee remote binding deletion was not applied: index={0}, policy={1}", index, policy_decision);
-    }
-
-    void state_change(ActiveObject object, StateSignal signal)
-    {
-        // if the interface goes offline, we should restart the coordinator...
-        if (object is _interface && signal == StateSignal.offline)
-            restart();
     }
 
 protected:

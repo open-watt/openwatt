@@ -18,11 +18,6 @@ import urt.util : InPlace, Default;
 import manager;
 import manager.collection;
 
-version (zigbee_ezsp)
-{
-    import protocol.ezsp.client;
-    import protocol.ezsp.commands;
-}
 import protocol.zigbee;
 import protocol.zigbee.aps;
 import protocol.zigbee.zcl;
@@ -92,22 +87,15 @@ nothrow @nogc:
     // Properties...
 
     final inout(BaseInterface) iface() inout pure // TODO: should return zigbee interface?
-        => _interface;
+        => _interface.get;
     StringResult iface(BaseInterface value)
     {
         if (!value)
             return StringResult("interface cannot be null");
-        if (_interface is value)
+        if (_interface.get is value)
             return StringResult.success;
-        if (_interface)
-            _interface.unsubscribe(&incoming_packet);
-        if (_subscribed)
-        {
-            _interface.unsubscribe(&interface_state_change);
-            _subscribed = false;
-        }
+        release_interface();
         _interface = value;
-        _interface.subscribe(&incoming_packet, PacketFilter(type: PacketType.zigbee_aps));
         mark_set!(typeof(this), "interface")();
         restart();
         return StringResult.success;
@@ -566,15 +554,10 @@ nothrow @nogc:
 
     final void arm_extended_timeout(ref NodeMap node)
     {
-        version (zigbee_ezsp)
-        {
-            if (node.desc.type != NodeType.sleepy_end_device)
-                return;
-            ZigbeeInterface i = zigbee_iface();
-            if (!i || !i.ezsp_client)
-                return;
-            i.ezsp_client.send_command!EZSP_SetExtendedTimeout(null, node.eui.b, true);
-        }
+        if (node.desc.type != NodeType.sleepy_end_device)
+            return;
+        if (ZigbeeInterface i = zigbee_iface())
+            i.extend_timeout(node.eui);
     }
 
 protected:
@@ -603,7 +586,7 @@ protected:
         ObjectRef!ZigbeeEndpoint endpoint;
     }
 
-    BaseInterface _interface;
+    ObjectRef!BaseInterface _interface;
     Array!Endpoint _endpoints;
 
     EUI64 _eui = EUI64.broadcast;
@@ -617,14 +600,15 @@ protected:
     }
 
     final inout(ZigbeeInterface) zigbee_iface() inout pure
-        => dyn_cast!ZigbeeInterface(_interface);
+        => dyn_cast!ZigbeeInterface(_interface.get);
 
     override bool validate() const pure
-        => _interface !is null;
+        => _interface.get !is null;
 
     override CompletionStatus startup()
     {
-        if (!_interface.running)
+        BaseInterface i = _interface;
+        if (!i || !i.running)
             return CompletionStatus.continue_;
 
         if (!is_coordinator)
@@ -634,19 +618,16 @@ protected:
                 set_eui(zi.eui);
                 set_node_id(zi.node_id);
             }
-            _interface.subscribe(&interface_state_change);
-            _subscribed = true;
         }
+        i.subscribe(&incoming_packet, PacketFilter(type: PacketType.zigbee_aps));
+        i.subscribe(&interface_state_change);
+        _subscribed = true;
         return CompletionStatus.complete;
     }
 
     override CompletionStatus shutdown()
     {
-        if (_subscribed)
-        {
-            _interface.unsubscribe(&interface_state_change);
-            _subscribed = false;
-        }
+        release_interface();
 
         while (!_zdo_requests.empty)
             abort_zdo_request_at(_zdo_requests.length - 1, ZigbeeResult.aborted);
@@ -912,6 +893,19 @@ protected:
 
 
 private:
+
+    void release_interface()
+    {
+        if (!_subscribed)
+            return;
+        // a destroyed interface has already dropped its subscribers
+        if (BaseInterface i = _interface)
+        {
+            i.unsubscribe(&interface_state_change);
+            i.unsubscribe(&incoming_packet);
+        }
+        _subscribed = false;
+    }
 
     ubyte allocate_sequence()
     {

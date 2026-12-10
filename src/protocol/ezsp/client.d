@@ -164,8 +164,11 @@ nothrow @nogc:
 
     final void reboot_ncp()
     {
-        send_command!EZSP_ResetNode(null);
-        restart();
+        // the RST that reconnects ASH resets the NCP; a queued ResetNode would die with our own restart
+        if (_ash)
+            _ash.restart();
+        else
+            restart();
     }
 
     EZSPReply!R request(R)(auto ref EZSPArgs!R args)
@@ -208,16 +211,16 @@ nothrow @nogc:
             r.e.finished = true;
         }
 
+        EZSPReply!R reply;
         if (!aborting())
         {
             if (!send_command!R(&response, forward!args, cast(void*)&r, 1, false, &on_fail))
-                return EZSPReply!R();
-            if (yield(ev) == YieldResult.aborted && !ev.finished)
+                return reply;
+            bool aborted = yield(ev) == YieldResult.aborted;
+            if (aborted && !ev.finished)
                 cancel_request(cast(void*)&r);
+            reply.ok = !aborted && ev.finished && !r.failed;
         }
-
-        EZSPReply!R reply;
-        reply.ok = ev.finished && !r.failed;
         static if (!is(EZSPResult!R == void))
         {
             if (reply.ok)
