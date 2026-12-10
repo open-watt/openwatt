@@ -16,9 +16,12 @@ import manager;
 import manager.base;
 import manager.collection;
 import manager.console;
+import manager.features : has;
 import manager.plugin;
 
 import router.iface;
+static if (has!"bridge")
+    import router.iface.bridge;
 
 import driver.baremetal.ethernet;
 
@@ -103,7 +106,7 @@ protected:
                     return fail("port name repeated");
             }
             BaseInterface existing = Collection!BaseInterface().get(n);
-            if (existing && !owned(existing))
+            if (existing && !owned_port(existing))
                 return fail("port name in use");
         }
         foreach (port; Collection!BuiltinEthernet().values)
@@ -141,11 +144,16 @@ protected:
             }
         }
         _subscribed = true;
+        _mac = mac;
+        if (!program_groups(true))
+            return fail("switch refused its port groups");
         return CompletionStatus.complete;
     }
 
     override CompletionStatus shutdown()
     {
+        if (_subscribed)
+            program_groups(false);
         foreach (port; Collection!BuiltinEthernet().values)
         {
             if (port.switch_slot != id.slot)
@@ -162,15 +170,16 @@ protected:
 private:
     Array!String _port_names;
     String _device;
+    ubyte _mac;
     bool _subscribed;
 
     const(char)[] port_name(size_t i) const
         => i < _port_names.length ? _port_names[i][] : tconcat(name[], '-', i + 1);
 
-    bool owned(BaseInterface iface) const
+    BuiltinEthernet owned_port(BaseInterface iface) const
     {
         auto port = dyn_cast!BuiltinEthernet(iface);
-        return port && port.switch_slot == id.slot;
+        return port && port.switch_slot == id.slot ? port : null;
     }
 
     // A switch that is stopped or backing off is destroyed without a shutdown.
@@ -202,22 +211,94 @@ private:
         _fail_reason = reason;
         return CompletionStatus.error;
     }
+
+    bool program_groups(bool offload)
+    {
+        ubyte[32] buffer;
+        ubyte[] groups = buffer[0 .. eth_ports(_mac)];
+        static if (has!"bridge")
+        {
+            foreach (bridge; Collection!BridgeInterface().values)
+            {
+                if (!offload || !bridge.running || bridge.vlan_filtering)
+                    continue;
+                ubyte group;
+                foreach (i; 0 .. bridge.member_count)
+                {
+                    BuiltinEthernet port = owned_port(bridge.member_iface(i));
+                    if (!port)
+                        continue;
+                    if (!group)
+                        group = cast(ubyte)(port.port_index + 1);
+                    groups[port.port_index] = group;
+                }
+            }
+        }
+
+        bool known = eth_set_port_groups(_mac, groups).succeeded;
+        if (!known)
+        {
+            log.warning("switch refused the port groups; bridges forward in software");
+            groups[] = 0;
+            known = eth_set_port_groups(_mac, groups).succeeded;
+        }
+
+        static if (has!"bridge")
+        {
+            foreach (bridge; Collection!BridgeInterface().values)
+            {
+                foreach (i; 0 .. bridge.member_count)
+                {
+                    if (BuiltinEthernet port = owned_port(bridge.member_iface(i)))
+                        bridge.set_member_hw_domain(i, groups[port.port_index] ? cast(ubyte)id.slot : 0);
+                }
+            }
+        }
+        return known;
+    }
 }
 
 
 struct EthSwitchModule
 {
     mixin DeclareStaticModule!"interface.switch";
+    static __gshared EthSwitchModule module_state;
 nothrow @nogc:
 
-    static void init()
+    void init()
     {
         g_app.console.register_collection!EthSwitch();
+        static if (has!"bridge")
+        {
+            g_bridge_ports_changed = &regroup;
+            register_object_state_handler(&on_object_state);
+        }
     }
 
-    static void update()
+    void update()
     {
         Collection!EthSwitch().update_all();
+    }
+
+private:
+
+    static if (has!"bridge")
+    {
+        void regroup(BridgeInterface)
+        {
+            foreach (s; Collection!EthSwitch().values)
+            {
+                if (s.running && !s.program_groups(true))
+                    s.restart_deferred();
+            }
+        }
+
+        void on_object_state(ActiveObject object, StateSignal signal)
+        {
+            auto bridge = dyn_cast!BridgeInterface(object);
+            if (bridge && lifecycle_signal(signal))
+                regroup(bridge);
+        }
     }
 }
 
