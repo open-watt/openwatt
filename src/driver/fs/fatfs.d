@@ -2,32 +2,44 @@ module driver.fs.fatfs;
 
 version (fs_fatfs):
 
-import urt.mem.temp : tconcat;
 import urt.result : InternalResult, Result;
-import urt.string : String, make_string;
 
 import manager.fs : FileRequest;
 import driver.fs : FileBackend, FileBackendOps, StorageBackend;
-import driver.fs.host : acquire_host_file_worker, release_host_file_worker, submit_host_file_job;
+import driver.fs.file_worker : acquire_file_worker, release_file_worker, submit_file_job;
+
+version (fs_fatfs_sdmmc) {} else
+{
+    import urt.mem.temp : tconcat;
+    import urt.string : String, make_string;
+}
 
 nothrow @nogc:
 
 
-FileBackend fatfs_backend(const(char)[] path)
+version (fs_fatfs_sdmmc)
 {
-    if (_mounted || !path.length)
-        return FileBackend();
-    foreach (char ch; path)
-        if (ch == '\0')
-            return FileBackend();
-    _image = path.make_string();
-    return FileBackend(null, &ops);
+    FileBackend fatfs_backend()
+        => _mounted ? FileBackend() : FileBackend(null, &ops);
 }
-
+else
+{
+    FileBackend fatfs_backend(const(char)[] path)
+    {
+        if (_mounted || !path.length)
+            return FileBackend();
+        foreach (char ch; path)
+            if (ch == '\0')
+                return FileBackend();
+        _image = path.make_string();
+        return FileBackend(null, &ops);
+    }
+}
 
 private:
 
-__gshared String _image;
+version (fs_fatfs_sdmmc) {} else
+    __gshared String _image;
 __gshared bool _mounted;
 
 alias Backend = StorageBackend!FatFs;
@@ -41,14 +53,17 @@ immutable FileBackendOps ops = {
 
 bool start(void*)
 {
-    bool opened = ow_fatfs_open_image(tconcat(_image[], "\0").ptr);
-    _image = String();
-    if (!opened)
+    if (!acquire_file_worker())
         return false;
-    if (!acquire_host_file_worker())
+    version (fs_fatfs_sdmmc) {} else
     {
-        ow_fatfs_close_image();
-        return false;
+        bool opened = ow_fatfs_open_image(tconcat(_image[], "\0").ptr);
+        _image = String();
+        if (!opened)
+        {
+            release_file_worker();
+            return false;
+        }
     }
     ow_fatfs_mount();
     _mounted = true;
@@ -58,13 +73,16 @@ bool start(void*)
 void stop(void*)
 {
     ow_fatfs_unmount();
-    ow_fatfs_close_image();
+    version (fs_fatfs_sdmmc)
+        ow_fatfs_close_sdmmc();
+    else
+        ow_fatfs_close_image();
     _mounted = false;
-    release_host_file_worker();
+    release_file_worker();
 }
 
 void execute(void* context, ref FileRequest request)
-    => submit_host_file_job(&Backend.run, context, request);
+    => submit_file_job(&Backend.run, context, request);
 
 struct FatFs
 {
@@ -117,14 +135,20 @@ static nothrow @nogc:
 
     void dir_close(int fd) => ow_fatfs_dir_close(fd);
 
-    void format(ref FileRequest request)
-        => request.complete(ow_fatfs_format() ? Result.success : InternalResult.failed);
+    version (fs_fatfs_sdmmc) {} else
+        void format(ref FileRequest request)
+            => request.complete(ow_fatfs_format() ? Result.success : InternalResult.failed);
 }
 
 extern(C)
 {
-    bool ow_fatfs_open_image(const(char)* path);
-    void ow_fatfs_close_image();
+    version (fs_fatfs_sdmmc)
+        void ow_fatfs_close_sdmmc();
+    else
+    {
+        bool ow_fatfs_open_image(const(char)* path);
+        void ow_fatfs_close_image();
+    }
     void ow_fatfs_mount();
     void ow_fatfs_unmount();
     bool ow_fatfs_missing();
@@ -147,7 +171,7 @@ extern(C)
     void ow_fatfs_dir_close(int handle);
 }
 
-version (unittest)
+version (fs_fatfs_sdmmc) {} else version (unittest)
 {
     import core.stdc.config : c_long;
 
@@ -157,6 +181,7 @@ version (unittest)
     extern(C) int unlink(const(char)*);
 }
 
+version (fs_fatfs_sdmmc) {} else
 unittest
 {
     import manager.fs;
@@ -172,6 +197,18 @@ unittest
     FileRequest request;
     bool run(scope Result delegate(ref FileRequest) nothrow @nogc submit)
         => !!run_file_request(request, submit);
+
+    import urt.driver.flash : set_ram_flash;
+
+    ubyte[8192] flash;
+    set_ram_flash(flash[], 4096);
+    scope (exit) set_ram_flash(null, 0);
+
+    bool incompatible_region;
+    assert(!mount_filesystem("fat-test", "fatfs", "ram", null, &incompatible_region));
+    assert(incompatible_region);
+    assert(!mount_filesystem("fat-test", "fatfs", "nonexistent", null, &incompatible_region));
+    assert(!incompatible_region);
 
     const(char)[] mount = "fat-test";
     assert(mount_filesystem(mount, "fatfs", null, image[0 .. $ - 1]));

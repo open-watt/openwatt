@@ -23,6 +23,9 @@ version (fs_spiffs)
 version (fs_tuya_uf)
     import driver.fs.tuya_uf : tuya_uf_backend;
 
+version (fs_littlefs) version = NamedFileRegion;
+else version (fs_fatfs) version = NamedFileRegion;
+
 version (FreeRTOS) {}
 else version (Beken)
 {
@@ -69,9 +72,40 @@ nothrow @nogc:
         => ops !is null;
 }
 
-version (Tiny) {} else
-FileBackend find_file_backend(const(char)[] name, const(char)[] region, const(char)[] path)
+version (NamedFileRegion)
 {
+    private enum StorageRegionKind : ubyte
+    {
+        unknown,
+        raw_flash,
+        sectors,
+    }
+
+    private StorageRegionKind storage_region_kind(const(char)[] name)
+    {
+        import urt.driver.flash : has_flash;
+
+        version (fs_fatfs_sdmmc)
+            if (name == "sd0")
+                return StorageRegionKind.sectors;
+        static if (has_flash)
+        {
+            import urt.driver.flash : FlashPartition, find_flash_partition;
+
+            FlashPartition partition;
+            if (find_flash_partition(name, partition))
+                return StorageRegionKind.raw_flash;
+        }
+        return StorageRegionKind.unknown;
+    }
+}
+
+version (Tiny) {} else
+FileBackend find_file_backend(const(char)[] name, const(char)[] region, const(char)[] path,
+    bool* incompatible_region = null)
+{
+    if (incompatible_region)
+        *incompatible_region = false;
     if (path.length)
     {
         if (region.length)
@@ -79,16 +113,31 @@ FileBackend find_file_backend(const(char)[] name, const(char)[] region, const(ch
         version (fs_host)
             if (name == "host")
                 return host_backend(path);
-        version (fs_fatfs)
+        version (fs_fatfs_sdmmc) {} else version (fs_fatfs)
             if (name == "fatfs")
                 return fatfs_backend(path);
         return FileBackend();
     }
     if (!region.length)
         return FileBackend();
+    version (NamedFileRegion)
+        if (name == "littlefs" || name == "fatfs")
+        {
+            StorageRegionKind kind = storage_region_kind(region);
+            StorageRegionKind expected = name == "littlefs" ? StorageRegionKind.raw_flash : StorageRegionKind.sectors;
+            if (kind != expected)
+            {
+                if (incompatible_region)
+                    *incompatible_region = kind != StorageRegionKind.unknown;
+                return FileBackend();
+            }
+        }
     version (fs_littlefs)
         if (name == "littlefs")
             return littlefs_backend(region);
+    version (fs_fatfs_sdmmc)
+        if (name == "fatfs")
+            return fatfs_backend();
     version (fs_spiffs)
         if (name == "spiffs")
             return spiffs_backend(region);

@@ -191,11 +191,13 @@ ifneq ($(filter fs_littlefs,$(MOD_SET)),)
 endif
 
 ifneq ($(filter fs_fatfs,$(MOD_SET)),)
+ifeq ($(filter fs_fatfs_sdmmc,$(MOD_SET)),)
   OW_FATFS_DIR := third_party/fatfs
   OW_FATFS_OBJS := $(addprefix $(OBJDIR)/fatfs/,ff.o ffunicode.o fatfs_glue.o fatfs_image.o)
   OW_FATFS_HEADERS := $(addprefix $(OW_FATFS_DIR)/,ff.h ffconf.h diskio.h)
   OW_FATFS_CC := $(CC) $(if $(filter x86,$(ARCH)),-m32) $(CPPFLAGS) $(CFLAGS) -Os -I$(OW_FATFS_DIR)
   SOURCES += $(OW_FATFS_OBJS)
+endif
 endif
 
 # Allocation lifetime profiler (urt.mem.profile): logs an event per
@@ -926,6 +928,7 @@ endif
 			-DOPENWATT_COREDUMP=$(COREDUMP) \
 			-DPRESERVE_NVS=$(if $(filter 1,$(PRESERVE_NVS)),1,0) \
 			-DUSE_LWIP=$(if $(filter 1,$(USE_INTERNAL_IP_STACK)),0,1) \
+			-DOW_FATFS_SDMMC=$(if $(filter fs_fatfs_sdmmc,$(MOD_SET)),1,0) \
 			-DUSE_ETHERNET=$(USE_ETHERNET) -DOW_FS_BACKEND=$(or $(patsubst fs_%,%,$(filter fs_littlefs fs_spiffs,$(MOD_SET))),none) build'
 	cp "$(ESP_BUILD_DIR)/openwatt.bin" "$(TARGETDIR)/openwatt.bin"
 	$(if $(BOARD_OTA_FILENAME),cp "$(ESP_BUILD_DIR)/openwatt.bin" "$(TARGETDIR)/$(BOARD_OTA_FILENAME)")

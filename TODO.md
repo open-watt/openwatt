@@ -596,10 +596,9 @@ from the build's backend in `FileSystemModule.init`.
   with a dedicated LittleFS region, and pass a region per mount when exposing multiple devices.
   A flash translation layer can expose rewritable sectors to FatFs over a raw
   flash region.
-- **FatFs on removable media**: add an SD sector provider for the WT99P4C5-S1. uRT supplies
-  SD/MMC host commands; settle the sector provider and worker before enabling a board. Check
-  ESP-IDF FatFs symbol ownership and drain pending I/O before invalidating handles on removal.
-  Measure linked flash, RAM and worker stack on the target. Define replacement semantics
+- **FatFs on removable media**: bench-test WT99P4C5-S1 SD reads and writes with a disposable card,
+  measure worker stack under file and directory workloads, and add explicit partition selection
+  and a safe eject/remount workflow before supporting hot swap. Define replacement semantics
   before adding the rename capability; FatFs refuses to overwrite an existing destination.
   A data I/O failure during close can hold the FatFs file slot until the volume is unmounted.
 

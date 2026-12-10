@@ -180,6 +180,14 @@ formats an image when mounting it. Prepare a blank image with an external
 tool such as `mkfs.fat`. The FAT mount supports file and directory I/O
 and UTF-8 long filenames. Rename and exFAT are unavailable.
 
+On a WT99P4C5-S1 build with `WITH=fs_fatfs`, mount the microSD card with
+`/system/fs/mount fs=fatfs region=sd0 mountpoint=data/`. FatFs recognises a
+FAT12/16/32 volume on the whole card or in the first usable primary MBR
+partition when first accessed. Prepare the card beforehand and shut down
+before removing or replacing it. Explicit partition selection and hot swap
+are unavailable. LittleFS requires a raw flash region and FatFs requires a
+sector region when mounted by name.
+
 Every file path OpenWatt takes (`--config`, `--profile-path`, certificate and
 key files, pcap and `/stream/file` files, the file server's `root=`, `:run
 file=`) is relative to a mount: a leading `/` is dropped, and `:`, `\`, `.`
