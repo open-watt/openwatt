@@ -33,7 +33,7 @@ if(OW_EXTRA_REQUIRES)
     list(APPEND MAIN_PRIV_REQUIRES ${OW_EXTRA_REQUIRES})
 endif()
 
-set(LITTLEFS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../third_party/urt/third_party/littlefs")
+set(LITTLEFS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../third_party/littlefs")
 
 set(ESP32_SYS_SOURCES "${ESP32_SYS_DIR}/main.c"
                       "${ESP32_SYS_DIR}/idf_shim.c"
@@ -44,6 +44,12 @@ set(ESP32_SYS_SOURCES "${ESP32_SYS_DIR}/main.c"
                       "${URT_INTERNAL_DIR}/mbedtls.c")
 if(IDF_LOG_ENABLED)
     list(APPEND ESP32_SYS_SOURCES "${ESP32_SYS_DIR}/idf_log.c")
+endif()
+set(OW_FS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../src/driver/fs")
+if(OW_FS_BACKEND STREQUAL "littlefs")
+    list(APPEND ESP32_SYS_SOURCES "${OW_FS_DIR}/littlefs_glue.c")
+elseif(OW_FS_BACKEND STREQUAL "spiffs")
+    list(APPEND ESP32_SYS_SOURCES "${OW_FS_DIR}/spiffs_glue.c")
 endif()
 
 idf_component_register(SRCS ${ESP32_SYS_SOURCES}

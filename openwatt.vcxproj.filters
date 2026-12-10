@@ -456,10 +456,22 @@
     <DCompile Include="src\driver\font\small.d">
       <Filter>src\driver\font</Filter>
     </DCompile>
+    <DCompile Include="src\driver\fs\flat_directory.d">
+      <Filter>src\driver\fs</Filter>
+    </DCompile>
     <DCompile Include="src\driver\fs\host.d">
       <Filter>src\driver\fs</Filter>
     </DCompile>
+    <DCompile Include="src\driver\fs\littlefs.d">
+      <Filter>src\driver\fs</Filter>
+    </DCompile>
     <DCompile Include="src\driver\fs\package.d">
+      <Filter>src\driver\fs</Filter>
+    </DCompile>
+    <DCompile Include="src\driver\fs\spiffs.d">
+      <Filter>src\driver\fs</Filter>
+    </DCompile>
+    <DCompile Include="src\driver\fs\tuya_uf.d">
       <Filter>src\driver\fs</Filter>
     </DCompile>
     <DCompile Include="src\driver\linux\ble.d">

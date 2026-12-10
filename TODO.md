@@ -511,6 +511,11 @@ callers still go through `urt.file`.
   the SPIFFS section of `idf_shim.c` and the Tuya UF wrappers go. The vendored littlefs, the Beken
   `--wrap` of UF's `Malloc`/`Free`/`PrintErrLog` and `urt_beken_uf_log` stay in urt until then;
   move them to OpenWatt with the last caller.
+- **Synchronous backends block the main loop per request**: driver.fs runs one littlefs, SPIFFS or
+  UF request per ring of its doorbell, on a `PreemptibleWorker` on BK7231N and bare-metal Cortex-M
+  with `CORTEX_M_PREEMPTIBLE_WORKER`, on the main stack elsewhere (ESP32, BL808). Move BL618 and
+  BL808 onto the E907 port once urt#480 lands; ESP32 could use its FreeRTOS worker task, whose
+  completion already runs off-thread safely.
 - **Flash erase holds off preemption on XIP targets**: the worker parks only where an interrupt can
   land. BL808/BL618 (`bl_common/flash.d`) and RP2350 run each sector's program or erase from RAM
   with interrupts masked; STM32 stalls every fetch from the bank being erased; BK7231 leaves
