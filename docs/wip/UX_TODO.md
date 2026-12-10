@@ -11,6 +11,16 @@ through them and remove sections as they are absorbed.
 - IPv4 address rows expose the running flag and status of the address on its
   interface.
 
+## 2026-12-11: switch ports
+
+- The hEX S port interfaces `ether1..ether5` are created by `/interface/switch` `switch1` rather
+  than declared one by one, and `/interface/ethernet` has no `port` property any more. A switch
+  appears as a `switch` object with `device` (the switch device, `switch0`) and `port-names`; the
+  CPU port has no interface.
+- A configuration saved on a hEX S before this change sets `port=N` on `ether1..ether5`; those
+  lines are now refused and nothing migrates them. A client that keeps or replays such a
+  configuration drops the property.
+
 ## 2026-12-11: file uploads over an existing file
 
 - On a node whose filesystem cannot replace a file atomically (SPIFFS: smartevse-v30), a file
