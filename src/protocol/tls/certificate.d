@@ -329,7 +329,6 @@ private:
     KeyPair _keypair;       // live cert's private key (only set when cert is issued)
     CertRef _certref;       // live cert context (only set when cert is issued)
 
-    // certificate: cert_file, key_file; acme: cached cert, cached key, account key, account url
     void[][4] _loaded;
 
     version (fs)
@@ -553,19 +552,16 @@ private:
                 if (_file_path.empty)
                     continue;
                 _file.callback = &file_loaded;
-                _file.user_data = cast(void*)this;
-                if (fs.load_file(_file, _file_path[]) == fs.Result.success)
-                    return;
+                return fs.load_file(_file, _file_path[]);
             }
             _load = FileLoad.ready;
         }
 
-        static void file_loaded(ref fs.FileTransfer io)
+        void file_loaded(ref fs.FileTransfer io)
         {
-            Certificate c = cast(Certificate)io.user_data;
-            c._loaded[c._file_index - 1] = io.data;
+            _loaded[_file_index - 1] = io.data;
             io.data = null;
-            c.load_next();
+            load_next();
         }
     }
 
@@ -1645,9 +1641,9 @@ version (ACME)
             fs.FileTransfer file;
             ubyte saved;
 
-            static void directory_made(ref fs.FileRequest request)
+            void directory_made(ref fs.FileRequest)
             {
-                (cast(CertificateSave*)request.user_data).next();
+                next();
             }
 
             void next()
@@ -1655,18 +1651,15 @@ version (ACME)
                 if (saved == paths.length)
                     return finish();
                 file.callback = &file_saved;
-                file.user_data = &this;
-                if (fs.save_file(file, paths[saved][], data[saved][]) != fs.Result.success)
-                    finish();
+                fs.save_file(file, paths[saved][], data[saved][]);
             }
 
-            static void file_saved(ref fs.FileTransfer io)
+            void file_saved(ref fs.FileTransfer io)
             {
-                auto job = cast(CertificateSave*)io.user_data;
                 if (!io.result)
-                    return job.finish();
-                ++job.saved;
-                job.next();
+                    return finish();
+                ++saved;
+                next();
             }
 
             void finish()
@@ -1692,10 +1685,8 @@ version (ACME)
             job.paths[1].concat("conf/cert/", name, second_suffix);
             job.data[0] = first;
             job.data[1] = second;
-            job.request.callback = &CertificateSave.directory_made;
-            job.request.user_data = job;
-            if (fs.create_directory(job.request, "conf/cert") != fs.Result.success)
-                job.next();
+            job.request.callback = &job.directory_made;
+            fs.create_directory(job.request, "conf/cert");
         }
     }
     else

@@ -440,8 +440,6 @@ private:
             {
                 job.owner = this;
                 job.path = _key_file[].make_string();
-                job.io.callback = &KeyFileJob.loaded;
-                job.io.user_data = job;
                 _key_job = job;
                 KeyFileJob.queue(job);
                 return;
@@ -579,26 +577,19 @@ void store_secret_material(const(ubyte)[] hash, const(ubyte)[] plain)
 
 static if (has!"fs")
 {
-    alias SecretStoreCompletion = void function(void* context, Result result) nothrow @nogc;
+    alias SecretStoreCompletion = void delegate(Result result) nothrow @nogc;
 
-    // At boot, before any configuration runs; done follows the read.
-    Result load_secret_store(SecretStoreCompletion done, void* context)
+    // At boot, before any configuration runs; done follows the read, at once when out of memory.
+    void load_secret_store(SecretStoreCompletion done)
     {
-        Result submitted = start_secret_io(&secret_store_loaded);
-        if (submitted == Result.success)
-            submitted = load_config_revision(*g_secret_io, secret_store_file);
-        if (submitted != Result.success)
-        {
-            release_secret_io();
-            log_error("secret", "cannot read '", secret_store_file, "'; secrets will not be saved this boot");
-        }
-        else
-            wait_secret_store(done, context);
-        return submitted;
+        wait_secret_store(done);
+        if (start_secret_io(&g_secret_events.loaded))
+            return load_config_revision(*g_secret_io, secret_store_file);
+        log_error("secret", "cannot read '", secret_store_file, "'; secrets will not be saved this boot");
+        settle_secret_store(InternalResult.no_memory);
     }
 
-    // True when done follows once every change so far is written or the write fails; one waiter at a time.
-    bool flush_secret_store(SecretStoreCompletion done, void* context, out Result result)
+    bool flush_secret_store(SecretStoreCompletion done, out Result result)
     {
         if (!g_secret_io && !g_secret_store_dirty)
             return false;
@@ -608,7 +599,7 @@ static if (has!"fs")
         write_secret_store();
         if (!g_secret_io)
             return false;
-        wait_secret_store(done, context);
+        wait_secret_store(done);
         return true;
     }
 }
@@ -624,7 +615,6 @@ static if (has!"fs")
     __gshared ConfigRevisions* g_secret_io;
     __gshared MutableString!0 g_secret_text;
     __gshared SecretStoreCompletion g_secret_waiter;
-    __gshared void* g_secret_waiter_context;
 }
 
 const(char)[] tconcat_hex(const(ubyte)[] bytes)
@@ -643,11 +633,10 @@ const(char)[] tconcat_hex(const(ubyte)[] bytes)
 
 static if (has!"fs")
 {
-    void wait_secret_store(SecretStoreCompletion done, void* context)
+    void wait_secret_store(SecretStoreCompletion done)
     {
         assert(!g_secret_waiter);
         g_secret_waiter = done;
-        g_secret_waiter_context = context;
     }
 
     void settle_secret_store(Result result)
@@ -655,16 +644,16 @@ static if (has!"fs")
         SecretStoreCompletion done = g_secret_waiter;
         g_secret_waiter = null;
         if (done)
-            done(g_secret_waiter_context, result);
+            done(result);
     }
 
-    Result start_secret_io(RevisionCompletion done)
+    bool start_secret_io(RevisionCompletion done)
     {
         g_secret_io = alloc!ConfigRevisions();
         if (!g_secret_io)
-            return InternalResult.no_memory;
+            return false;
         g_secret_io.callback = done;
-        return Result.success;
+        return true;
     }
 
     void release_secret_io()
@@ -673,36 +662,54 @@ static if (has!"fs")
         g_secret_io = null;
     }
 
-    void secret_store_loaded(ref ConfigRevisions io)
+    struct SecretEvents
     {
-        Result result = io.result;
-        if (!result)
-            log_error("secret", "cannot read '", secret_store_file, "'; secrets will not be saved this boot");
-        else
+    nothrow @nogc:
+        void loaded(ref ConfigRevisions io)
         {
-            g_secret_store_loaded = true;
-            const(char)[] text = io.data;
-            while (!text.empty)
+            Result result = io.result;
+            if (!result)
+                log_error("secret", "cannot read '", secret_store_file, "'; secrets will not be saved this boot");
+            else
             {
-                const(char)[] line = text.split!'\n';
-                if (line.empty)
-                    continue;
-                const(char)[] key = line.split!':';
-                if (key.empty || line.empty || (line.length & 1))
-                    continue;
-                Array!ubyte plain;
-                plain.resize(line.length / 2);
-                if (hex_decode(line, plain[]) != plain.length)
-                    continue;
-                g_secret_store.insert(key.make_string(), plain.move);
+                g_secret_store_loaded = true;
+                const(char)[] text = io.data;
+                while (!text.empty)
+                {
+                    const(char)[] line = text.split!'\n';
+                    if (line.empty)
+                        continue;
+                    const(char)[] key = line.split!':';
+                    if (key.empty || line.empty || (line.length & 1))
+                        continue;
+                    Array!ubyte plain;
+                    plain.resize(line.length / 2);
+                    if (hex_decode(line, plain[]) != plain.length)
+                        continue;
+                    g_secret_store.insert(key.make_string(), plain.move);
+                }
+                free(io.data);
+                io.data = null;
             }
-            free(io.data);
-            io.data = null;
+            release_secret_io();
+            settle_secret_store(result);
+            write_secret_store();
         }
-        release_secret_io();
-        settle_secret_store(result);
-        write_secret_store();
+
+        void written(ref ConfigRevisions io)
+        {
+            Result result = io.result;
+            release_secret_io();
+            if (!result)
+                return secret_store_failed(result);
+            secure_zero(cast(ubyte[])g_secret_text[]);
+            g_secret_text.clear();
+            if (g_secret_store_dirty)
+                return write_secret_store();
+            settle_secret_store(Result.success);
+        }
     }
+    __gshared SecretEvents g_secret_events;
 
     void write_secret_store()
     {
@@ -718,27 +725,9 @@ static if (has!"fs")
                 g_secret_text.append(hex_digits[b >> 4], hex_digits[b & 0xF]);
             g_secret_text.append('\n');
         }
-        Result submitted = start_secret_io(&secret_store_written);
-        if (submitted == Result.success)
-            submitted = save_config_revision(*g_secret_io, secret_store_file, g_secret_text[]);
-        if (submitted != Result.success)
-        {
-            release_secret_io();
-            secret_store_failed(submitted);
-        }
-    }
-
-    void secret_store_written(ref ConfigRevisions io)
-    {
-        Result result = io.result;
-        release_secret_io();
-        if (!result)
-            return secret_store_failed(result);
-        secure_zero(cast(ubyte[])g_secret_text[]);
-        g_secret_text.clear();
-        if (g_secret_store_dirty)
-            return write_secret_store();
-        settle_secret_store(Result.success);
+        if (!start_secret_io(&g_secret_events.written))
+            return secret_store_failed(InternalResult.no_memory);
+        save_config_revision(*g_secret_io, secret_store_file, g_secret_text[]);
     }
 
     void secret_store_failed(Result result)
@@ -772,54 +761,39 @@ version (ecdsa) version (fs)
                 link = &(*link).next;
             *link = job;
             if (g_key_jobs is job)
-                advance();
+                job.start();
         }
 
-        static void advance()
+        void start()
         {
-            while (g_key_jobs)
-            {
-                Result submitted = load_file(g_key_jobs.io, g_key_jobs.path[]);
-                if (submitted == Result.success || received(g_key_jobs, submitted))
-                    return;
-            }
+            io.callback = &loaded;
+            load_file(io, path[]);
         }
 
-        static void loaded(ref FileTransfer io)
+        void loaded(ref FileTransfer io)
         {
-            if (!received(cast(KeyFileJob*)io.user_data, io.result))
-                advance();
-        }
-
-        static bool received(KeyFileJob* job, Result result)
-        {
-            Secret owner = job.owner;
+            Result result = io.result;
             if (owner)
             {
                 owner._key_job = null;
                 // a key file that exists but can't be read must not be overwritten; that would discard an enrolled identity
                 if (!result && !missing(result))
-                    owner.log.error("failed to read EC key file '", job.path[], "'");
-                else if (owner.install_key(cast(const(ubyte)[])job.io.data, !result, job.key) && job.key.length)
+                    owner.log.error("failed to read EC key file '", path[], "'");
+                else if (owner.install_key(cast(const(ubyte)[])io.data, !result, key) && key.length)
                 {
-                    wipe(job.io);
-                    job.io.callback = &saved;
-                    if (save_file(job.io, job.path[], job.key[]) == Result.success)
-                        return true;
-                    owner.log.warning("failed to save EC key to '", job.path[], "'; next restart will re-generate");
+                    wipe(io);
+                    io.callback = &saved;
+                    return save_file(io, path[], key[]);
                 }
             }
-            release(job);
-            return false;
+            release(&this);
         }
 
-        static void saved(ref FileTransfer io)
+        void saved(ref FileTransfer io)
         {
-            auto job = cast(KeyFileJob*)io.user_data;
             if (!io.result)
-                log_warning("secret", "failed to save EC key to '", job.path[], "': ", io.result.system_code, "; next restart will re-generate");
-            release(job);
-            advance();
+                log_warning("secret", "failed to save EC key to '", path[], "': ", io.result.system_code, "; next restart will re-generate");
+            release(&this);
         }
 
         static void wipe(ref FileTransfer io)
@@ -835,6 +809,8 @@ version (ecdsa) version (fs)
             wipe(job.io);
             secure_zero(job.key[]);
             free(job);
+            if (g_key_jobs)
+                g_key_jobs.start();
         }
     }
 

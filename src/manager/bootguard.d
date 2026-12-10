@@ -14,7 +14,6 @@ import manager.features : has;
 static if (has!"fs")
 {
     import urt.mem : alloc, free, memcpy;
-    import urt.result : InternalResult, Result;
 
     import manager.config_revision : ConfigRevisions, RevisionCompletion, checksum_commit, load_config_revision, save_config_revision;
     import manager.fs : FileRequest, FileTransfer, delete_file, load_file, missing, mounted, rename_file, save_file;
@@ -45,10 +44,9 @@ enum Duration gesture_window = 5.seconds;
 enum Duration healthy_uptime = 60.seconds;
 
 
-alias BootGuardReady = void function(void* context) nothrow @nogc;
+alias BootGuardReady = void delegate() nothrow @nogc;
 
-// Reads the stored recovery state for boot_guard_begin; ready follows, at once when there is no file to read.
-void boot_guard_read(BootGuardReady ready, void* context)
+void boot_guard_read(BootGuardReady ready)
 {
     static if (file_state)
     {
@@ -56,26 +54,16 @@ void boot_guard_read(BootGuardReady ready, void* context)
         if (_storage)
         {
             _ready = ready;
-            _ready_context = context;
-            _file_io.callback = &state_file_loaded;
-            Result submitted;
-            if (checksum_commit(boot_state_path, true))
-            {
-                submitted = start_revision_io(&state_revision_loaded);
-                if (submitted == Result.success)
-                    submitted = load_config_revision(*_revision_io, boot_state_path, &valid_boot_state_revision);
-                if (submitted != Result.success)
-                    release_revision_io();
-            }
-            else
-                submitted = load_file(_file_io, boot_state_path);
-            if (submitted == Result.success)
-                return;
+            _file_io.callback = &_state_io.file_loaded;
+            if (!checksum_commit(boot_state_path, true))
+                return load_file(_file_io, boot_state_path);
+            if (start_revision_io(&_state_io.revision_loaded))
+                return load_config_revision(*_revision_io, boot_state_path, &valid_boot_state_revision);
             _ready = null;
             unreadable_state();
         }
     }
-    ready(context);
+    ready();
 }
 
 BootDecision boot_guard_begin(int newest_revision, bool has_startup)
@@ -218,7 +206,6 @@ static if (file_state)
     __gshared BootRecord _record;
     __gshared size_t _record_size;
     __gshared BootGuardReady _ready;
-    __gshared void* _ready_context;
     __gshared bool _storage;
     __gshared bool _persisted;
     __gshared bool _rewrite;
@@ -379,68 +366,29 @@ static if (file_state)
         _record = BootRecord(_state);
         if (_have_stored && _state == _stored)
             return state_written(true);
-        Result submitted;
-        if (checksum_commit(boot_state_path, true))
+        if (!checksum_commit(boot_state_path, true))
         {
-            submitted = start_revision_io(&state_revision_saved);
-            if (submitted == Result.success)
-                submitted = save_config_revision(*_revision_io, boot_state_path, cast(const(char)[])_record.bytes);
-            if (submitted != Result.success)
-                release_revision_io();
+            _file_io.callback = &_state_io.file_saved;
+            return save_file(_file_io, boot_state_temporary, _record.bytes);
         }
-        else
-        {
-            _file_io.callback = &state_file_saved;
-            submitted = save_file(_file_io, boot_state_temporary, _record.bytes);
-        }
-        if (submitted != Result.success)
-            state_written(false);
+        if (!start_revision_io(&_state_io.revision_saved))
+            return state_written(false);
+        save_config_revision(*_revision_io, boot_state_path, cast(const(char)[])_record.bytes);
     }
 
-    Result start_revision_io(RevisionCompletion done)
+    bool start_revision_io(RevisionCompletion done)
     {
         _revision_io = alloc!ConfigRevisions();
         if (!_revision_io)
-            return InternalResult.no_memory;
+            return false;
         _revision_io.callback = done;
-        return Result.success;
+        return true;
     }
 
     void release_revision_io()
     {
         free(_revision_io);
         _revision_io = null;
-    }
-
-    void state_revision_saved(ref ConfigRevisions io)
-    {
-        bool saved = !!io.result;
-        release_revision_io();
-        if (!saved || !_legacy_state)
-            return state_written(saved);
-        _state_request.callback = &legacy_state_removed;
-        if (delete_file(_state_request, boot_state_path) != Result.success)
-            state_written(true);
-    }
-
-    void legacy_state_removed(ref FileRequest request)
-    {
-        _legacy_state = !request.result && !missing(request.result);
-        state_written(true);
-    }
-
-    void state_file_saved(ref FileTransfer io)
-    {
-        if (!io.result)
-            return state_written(false);
-        _state_request.callback = &state_file_committed;
-        if (rename_file(_state_request, boot_state_temporary, boot_state_path) != Result.success)
-            state_written(false);
-    }
-
-    void state_file_committed(ref FileRequest request)
-    {
-        state_written(!!request.result);
     }
 
     void state_written(bool written)
@@ -459,51 +407,83 @@ static if (file_state)
     bool persisted()
         => _persisted;
 
-    void state_revision_loaded(ref ConfigRevisions io)
+    struct StateIO
     {
-        Result result = io.result;
-        char[] data = io.data;
-        io.data = null;
-        release_revision_io();
-        if (!result)
-            unreadable_state();
-        else if (data)
+    nothrow @nogc:
+        void revision_saved(ref ConfigRevisions io)
         {
-            memcpy(&_record, data.ptr, BootRecord.sizeof);
-            _record_size = BootRecord.sizeof;
-            free(data);
+            bool saved = !!io.result;
+            release_revision_io();
+            if (!saved || !_legacy_state)
+                return state_written(saved);
+            _state_request.callback = &legacy_state_removed;
+            delete_file(_state_request, boot_state_path);
         }
-        else if (load_file(_file_io, boot_state_path) == Result.success)
-            return;
-        else
-            unreadable_state();
-        state_read();
-    }
 
-    void state_file_loaded(ref FileTransfer io)
-    {
-        if (!io.result)
+        void legacy_state_removed(ref FileRequest request)
         {
-            if (!missing(io.result))
-                unreadable_state();
+            _legacy_state = !request.result && !missing(request.result);
+            state_written(true);
         }
-        else
+
+        void file_saved(ref FileTransfer io)
         {
-            _record_size = io.data.length;
-            if (_record_size == BootRecord.sizeof)
-                memcpy(&_record, io.data.ptr, _record_size);
-            free(io.data);
+            if (!io.result)
+                return state_written(false);
+            _state_request.callback = &file_committed;
+            rename_file(_state_request, boot_state_temporary, boot_state_path);
+        }
+
+        void file_committed(ref FileRequest request)
+        {
+            state_written(!!request.result);
+        }
+
+        void revision_loaded(ref ConfigRevisions io)
+        {
+            bool loaded = !!io.result;
+            char[] data = io.data;
             io.data = null;
-            _legacy_state = checksum_commit(boot_state_path, true) && _record.valid(_record_size);
+            release_revision_io();
+            if (!loaded)
+                unreadable_state();
+            else if (!data)
+                return load_file(_file_io, boot_state_path);
+            else
+            {
+                memcpy(&_record, data.ptr, BootRecord.sizeof);
+                _record_size = BootRecord.sizeof;
+                free(data);
+            }
+            state_read();
         }
-        state_read();
+
+        void file_loaded(ref FileTransfer io)
+        {
+            if (!io.result)
+            {
+                if (!missing(io.result))
+                    unreadable_state();
+            }
+            else
+            {
+                _record_size = io.data.length;
+                if (_record_size == BootRecord.sizeof)
+                    memcpy(&_record, io.data.ptr, _record_size);
+                free(io.data);
+                io.data = null;
+                _legacy_state = checksum_commit(boot_state_path, true) && _record.valid(_record_size);
+            }
+            state_read();
+        }
     }
+    __gshared StateIO _state_io;
 
     void state_read()
     {
         BootGuardReady ready = _ready;
         _ready = null;
-        ready(_ready_context);
+        ready();
     }
 }
 
@@ -725,33 +705,42 @@ unittest
         assert(mount_filesystem("conf", host_backend(root)));
         scope(exit) _storage = false;
 
-        bool ready;
+        static struct Ready
+        {
+            bool set;
+        nothrow @nogc:
+            void raise()
+            {
+                set = true;
+            }
+        }
+        Ready ready;
         FileTransfer file;
         FileRequest request;
         void read()
         {
-            ready = false;
+            ready.set = false;
             _record_size = 0;
-            boot_guard_read(function(void* r) nothrow @nogc { *cast(bool*)r = true; }, &ready);
-            process_file_completions(() => ready);
+            boot_guard_read(&ready.raise);
+            process_file_completions(() => ready.set);
         }
 
         read();
         assert(_storage && !_record_size);
         _state.trusted_revision = 8;
         BootRecord record = BootRecord(_state);
-        assert(save_file(file, boot_state_path, record.bytes) == Result.success);
+        save_file(file, boot_state_path, record.bytes);
         process_file_completions(() => !file.pending);
         assert(file.result);
         read();
         assert(_storage && _record_size == BootRecord.sizeof && _record.valid && _record.state.trusted_revision == 8);
-        assert(delete_file(request, boot_state_path) == Result.success);
+        delete_file(request, boot_state_path);
         process_file_completions(() => !request.pending);
-        assert(create_directory(request, boot_state_path) == Result.success);
+        create_directory(request, boot_state_path);
         process_file_completions(() => !request.pending);
         read();
         assert(!_storage);
-        assert(remove_directory(request, boot_state_path) == Result.success);
+        remove_directory(request, boot_state_path);
         process_file_completions(() => !request.pending);
 
         assert(unmount_filesystem("conf"));

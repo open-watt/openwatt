@@ -537,6 +537,13 @@ from the build's backend in `FileSystemModule.init`.
 - **pcap writer**: the Section Header Block's section length counts the SHB itself, and `LogFile`
   finds its origin with `get_size` then writes with `write_at` (three seeks a record on a descriptor
   backend) where `WriteAppend` plus one `get_pos` would do.
+- **Completions still inside the call**: `boot_guard_read` calls `ready` at once when there is no
+  file to read (NVS, unmounted) or its `ConfigRevisions` cannot be allocated, and
+  `load_secret_store` calls `done` at once when out of memory. Boot tolerates it; nothing else
+  in the async contract does.
+- **Console history on an unusable path**: a refused load used to drop the `HistoryLog`; it now
+  stays and every append submits a save that fails. Stop appending after a load that fails other
+  than not-found.
 - **The BK7231N fs worker stack**: 2.5 KiB with no guard, sized from static prologue analysis of
   the CI ELF and the host paint test (`stack_workload`); confirm the high-water on the bench by
   painting the stack at creation and scanning it at retire.

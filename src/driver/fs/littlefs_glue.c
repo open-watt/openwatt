@@ -1,4 +1,3 @@
-// littlefs has no file descriptors, so a handle table maps small integers onto lfs_file_t.
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -16,7 +15,6 @@
 #define OW_LFS_NAME_MAX      127
 #define OW_LFS_MAX_DIRS        2
 
-// Distinct from every LFS_ERR_*, so an exhausted handle table is not misread as a filesystem fault.
 #define OW_LFS_ERR_NO_HANDLES (-1000)
 
 extern bool ow_littlefs_flash_region(uint32_t *size, uint32_t *erase_size);
@@ -140,7 +138,6 @@ static void ow_lfs_make_parents(char *path)
     }
 }
 
-// Every failure below records its cause, so a missing path is told apart from a fault.
 static int ow_lfs_fail(int err)
 {
     ow_lfs_last_error = err;
@@ -324,7 +321,6 @@ int ow_littlefs_dir_open(const char *path, size_t path_len)
     return h;
 }
 
-// The name length, 0 at the end of the directory, negative on error.
 ptrdiff_t ow_littlefs_dir_read(int h, char *name, size_t name_len, uint64_t *size, int *is_dir)
 {
     if (h < 0 || h >= OW_LFS_MAX_DIRS || !ow_lfs_dirs[h].used)

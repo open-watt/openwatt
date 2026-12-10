@@ -18,23 +18,19 @@ nothrow @nogc:
 
 
 alias RevisionValidator = bool function(const(char)[]) nothrow @nogc;
-alias RevisionCompletion = void function(ref ConfigRevisions job) nothrow @nogc;
+alias RevisionCompletion = void delegate(ref ConfigRevisions job) nothrow @nogc;
 
 bool checksum_commit(const(char)[] path, bool replace_existing = false)
     => (file_caps(path) & (replace_existing ? FileCaps.atomic_replace : FileCaps.rename)) == 0;
 
-// One operation on the numbered revisions of one base path at a time.
 struct ConfigRevisions
 {
 nothrow @nogc:
     @disable this(this);
 
     RevisionCompletion callback;
-    void* user_data;
 
-    // A load's text, the caller's to free; null when no revision is usable.
     char[] data;
-    // The revision loaded, saved or newest; 0 when there is none.
     int revision;
 
     bool pending() const
@@ -65,20 +61,32 @@ private:
     Step _step;
     bool _rollback;
     bool _listed;
+
+    void advance(ref FileRequest request)
+    {
+        step(this, request.result);
+    }
+
+    void transferred(ref FileTransfer transfer)
+    {
+        transfer_step(this, transfer.result);
+    }
 }
 
-// The base is borrowed until the callback. Success without data means no usable revision; an error leaves every revision in place.
-Result load_config_revision(ref ConfigRevisions job, const(char)[] base, RevisionValidator validate = null, bool rollback = false)
+enum max_revision_base = path_capacity - ".2147483647.tmp".length;
+
+// The base, at most max_revision_base long, is borrowed until the callback. Success without data means no usable revision; an error leaves every revision in place.
+void load_config_revision(ref ConfigRevisions job, const(char)[] base, RevisionValidator validate = null, bool rollback = false)
     => begin(job, ConfigRevisions.Op.load, base, null, validate, rollback);
 
 // The base and data are borrowed until the callback.
-Result save_config_revision(ref ConfigRevisions job, const(char)[] base, const(char)[] data)
+void save_config_revision(ref ConfigRevisions job, const(char)[] base, const(char)[] data)
     => begin(job, ConfigRevisions.Op.save, base, data);
 
-Result newest_config_revision(ref ConfigRevisions job, const(char)[] base)
+void newest_config_revision(ref ConfigRevisions job, const(char)[] base)
     => begin(job, ConfigRevisions.Op.newest, base);
 
-Result erase_config_revisions(ref ConfigRevisions job, const(char)[] base)
+void erase_config_revisions(ref ConfigRevisions job, const(char)[] base)
     => begin(job, ConfigRevisions.Op.erase, base);
 
 
@@ -91,14 +99,12 @@ enum revision_footer_size = 18;
 enum retained_config_revisions = 5;
 enum retained_checksum_revisions = 2;
 enum path_capacity = 256;
-enum max_base_length = path_capacity - ".2147483647.tmp".length;
 
 static immutable string[3] erase_suffixes = [ "", ".tmp", ".bad" ];
 
-Result begin(ref ConfigRevisions job, Op op, const(char)[] base, const(char)[] data = null, RevisionValidator validate = null, bool rollback = false)
+void begin(ref ConfigRevisions job, Op op, const(char)[] base, const(char)[] data = null, RevisionValidator validate = null, bool rollback = false)
 {
-    if (job.pending() || base.length > max_base_length)
-        return InternalResult.invalid_parameter;
+    assert(!job.pending() && base.length <= max_revision_base);
     job._source = data;
     job._validate = validate;
     job._rollback = rollback;
@@ -108,34 +114,19 @@ Result begin(ref ConfigRevisions job, Op op, const(char)[] base, const(char)[] d
     job._listed = false;
     job.data = null;
     job.revision = 0;
-    job._request.callback = &advance;
-    job._request.user_data = &job;
-    job._transfer.callback = &transferred;
-    job._transfer.user_data = &job;
-    Result listed = list(job);
-    if (listed != Result.success)
-        job._op = Op.idle;
-    return listed;
+    job._request.callback = &job.advance;
+    job._transfer.callback = &job.transferred;
+    list(job);
 }
 
 bool checksum(ref const ConfigRevisions job)
     => checksum_commit(job._base);
 
-Result list(ref ConfigRevisions job)
+void list(ref ConfigRevisions job)
 {
     job._revisions.clear();
     job._step = Step.open;
-    return open(job._request, job._directory, parent_path(job._base), checksum(job));
-}
-
-void advance(ref FileRequest request)
-{
-    step(*cast(ConfigRevisions*)request.user_data, request.result);
-}
-
-void transferred(ref FileTransfer transfer)
-{
-    transfer_step(*cast(ConfigRevisions*)transfer.user_data, transfer.result);
+    open(job._request, job._directory, parent_path(job._base), checksum(job));
 }
 
 void step(ref ConfigRevisions job, Result result)
@@ -145,15 +136,17 @@ void step(ref ConfigRevisions job, Result result)
         case Step.open:
             if (!result)
                 return missing(result) ? listed(job) : list_failed(job, result);
-            return submit(job, Step.read, read(job._request, job._directory, job._entry));
+            job._step = Step.read;
+            return read(job._request, job._directory, job._entry);
         case Step.read:
             if (!result || job._request.at_end)
             {
                 job._result = result;
-                return submit(job, Step.close, close(job._request, job._directory));
+                job._step = Step.close;
+                return close(job._request, job._directory);
             }
             collect(job);
-            return submit(job, Step.read, read(job._request, job._directory, job._entry));
+            return read(job._request, job._directory, job._entry);
         case Step.close:
             if (job._result)
                 job._result = result;
@@ -174,10 +167,10 @@ void step(ref ConfigRevisions job, Result result)
             if (!result)
             {
                 job._result = result;
-                return submit(job, Step.discard, delete_file(job._request, job._path));
+                return discard(job);
             }
             job._listed = true;
-            return submit(job, Step.open, list(job));
+            return list(job);
         case Step.discard:
             return finish(job, job._result);
         case Step.prune:
@@ -203,12 +196,12 @@ void transfer_step(ref ConfigRevisions job, Result result)
         if (!result)
         {
             job._result = result;
-            return submit(job, Step.discard, delete_file(job._request, job._path));
+            return discard(job);
         }
         if (checksum(job))
             return start_prune(job, retained_checksum_revisions - 1);
-        const(char)[] committed = concat(job._destination[], job._path[0 .. $ - 4]);
-        return submit(job, Step.commit, rename_file(job._request, job._path, committed));
+        job._step = Step.commit;
+        return rename_file(job._request, job._path, concat(job._destination[], job._path[0 .. $ - 4]));
     }
     if (!result)
     {
@@ -226,9 +219,10 @@ void transfer_step(ref ConfigRevisions job, Result result)
     {
         free(text);
         job._rollback = false;
+        job._step = Step.retire;
         if (checksum(job))
-            return submit(job, Step.retire, delete_file(job._request, job._path));
-        return submit(job, Step.retire, rename_file(job._request, job._path, concat(job._destination[], job._path, ".bad")));
+            return delete_file(job._request, job._path);
+        return rename_file(job._request, job._path, concat(job._destination[], job._path, ".bad"));
     }
     log_info("config", "loaded revision '", job._path, "'");
     job.data = text;
@@ -263,7 +257,8 @@ void listed(ref ConfigRevisions job)
             job.revision = job._revisions.empty ? 1 : job._revisions[0] + 1;
             job._path = concat(job._buffer[], job._base, '.', job.revision, checksum(job) ? "" : ".tmp");
             revision_footer(job._source, job._footer);
-            return submit(job, Step.write, save_file(job._transfer, job._path, job._source, job._footer[]));
+            job._step = Step.write;
+            return save_file(job._transfer, job._path, job._source, job._footer[]);
     }
 }
 
@@ -272,7 +267,8 @@ void next_load(ref ConfigRevisions job)
     if (job._index == job._revisions.length)
         return finish(job, Result.success);
     job._path = concat(job._buffer[], job._base, '.', job._revisions[job._index]);
-    submit(job, Step.load, load_file(job._transfer, job._path));
+    job._step = Step.load;
+    load_file(job._transfer, job._path);
 }
 
 void start_prune(ref ConfigRevisions job, size_t keep)
@@ -286,7 +282,8 @@ void next_prune(ref ConfigRevisions job)
     if (job._index >= job._revisions.length)
         return finish(job, Result.success);
     job._path = concat(job._buffer[], job._base, '.', job._revisions[job._index]);
-    submit(job, Step.prune, delete_file(job._request, job._path));
+    job._step = Step.prune;
+    delete_file(job._request, job._path);
 }
 
 void next_remove(ref ConfigRevisions job)
@@ -295,18 +292,14 @@ void next_remove(ref ConfigRevisions job)
         return finish(job, job._result);
     size_t i = job._index;
     job._path = concat(job._buffer[], job._base, '.', job._revisions[i / erase_suffixes.length], erase_suffixes[i % erase_suffixes.length]);
-    submit(job, Step.remove, delete_file(job._request, job._path));
+    job._step = Step.remove;
+    delete_file(job._request, job._path);
 }
 
-void submit(ref ConfigRevisions job, Step next, Result submitted)
+void discard(ref ConfigRevisions job)
 {
-    job._step = next;
-    if (submitted == Result.success)
-        return;
-    if (next == Step.load || next == Step.write)
-        transfer_step(job, submitted);
-    else
-        step(job, submitted);
+    job._step = Step.discard;
+    delete_file(job._request, job._path);
 }
 
 void list_failed(ref ConfigRevisions job, Result result)
@@ -424,52 +417,51 @@ unittest
         }
         bool exists(const(char)[] path)
         {
-            assert(get_file_attributes(request, path, attributes) == Result.success);
+            get_file_attributes(request, path, attributes);
             wait();
             return !!request.result;
         }
         void save(const(char)[] data, int expect)
         {
-            assert(save_config_revision(job, base, data) == Result.success);
+            save_config_revision(job, base, data);
             wait();
             assert(job.result && job.revision == expect);
         }
         const(char)[] load(bool rollback = false)
         {
-            assert(load_config_revision(job, base, null, rollback) == Result.success);
+            load_config_revision(job, base, null, rollback);
             wait();
             assert(job.result);
             return job.data;
         }
 
-        assert(save_file(file, base, "unnumbered") == Result.success);
+        save_file(file, base, "unnumbered");
         wait();
         assert(load() is null);
-        assert(delete_file(request, base) == Result.success);
+        delete_file(request, base);
         wait();
         save("first", 1);
         save("second", 2);
-        assert(newest_config_revision(job, base) == Result.success);
+        newest_config_revision(job, base);
         wait();
         assert(job.revision == 2);
         assert(load(true).startsWith("first\n") && job.revision == 1);
         free(job.data);
         assert(exists("owr/state.2.bad"));
         save("third", 3);
-        assert(save_file(file, "owr/state.3", "partial") == Result.success);
+        save_file(file, "owr/state.3", "partial");
         wait();
         assert(load().startsWith("first\n"));
         free(job.data);
         assert(exists("owr/state.3.bad"));
         assert(load(true) is null);
         assert(exists("owr/state.1.bad"));
-        assert(save_config_revision(job, base, "kept") == Result.success);
-        assert(save_config_revision(job, base, "rejected") == InternalResult.invalid_parameter);
+        save_config_revision(job, base, "kept");
         wait();
         assert(job.result);
         assert(load().startsWith("kept\n"));
         free(job.data);
-        assert(erase_config_revisions(job, base) == Result.success);
+        erase_config_revisions(job, base);
         wait();
         assert(job.result && !exists("owr/state.1.bad") && !exists("owr/state.3.bad"));
 

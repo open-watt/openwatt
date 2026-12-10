@@ -305,12 +305,14 @@ CommandState run_exec(ref Command, Session session, Scope*, const Variant[] args
         static if (has!"fs")
         {
             RunFileState state = alloc!RunFileState(session, parent, path);
-            if (fs.load_file(state.transfer, state.path[]) == fs.Result.success)
-                return state;
-            free(state);
+            fs.load_file(state.transfer, state.path[]);
+            return state;
         }
-        session.write_output(tconcat("Error: cannot read `", path, "`"), true);
-        return null;
+        else
+        {
+            session.write_output(tconcat("Error: cannot read `", path, "`"), true);
+            return null;
+        }
     }
 
     Script body_ = find_script(args, named_args, "script");

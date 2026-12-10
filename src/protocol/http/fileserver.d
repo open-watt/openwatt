@@ -203,8 +203,6 @@ protected:
     }
 
 private:
-    // what a response sent after its handler returns needs of the request; one in flight when the mount stops loses
-    // its connection and finishes its file work alone
     static struct Reply
     {
     nothrow @nogc:
@@ -278,7 +276,6 @@ private:
         }
     }
 
-    // GET and HEAD of a file, an index or a listing, and a plain DELETE; frees itself once its response is over
     static struct Fetch
     {
     nothrow @nogc:
@@ -293,8 +290,7 @@ private:
 
         void open_file()
         {
-            if (open(arm(Step.open), file.file, path[], FileOpenMode.ReadExisting, FileOpenFlags.Sequential) != Result.success)
-                open_failed();
+            open(arm(Step.open), file.file, path[], FileOpenMode.ReadExisting, FileOpenFlags.Sequential);
         }
 
         void next_index()
@@ -315,14 +311,12 @@ private:
 
         void list()
         {
-            if (open(arm(Step.list), dir, path.length ? path[] : ".") != Result.success)
-                finish(404);
+            open(arm(Step.list), dir, path.length ? path[] : ".");
         }
 
         void remove()
         {
-            if (get_file_attributes(arm(Step.check), path[], attr) != Result.success)
-                finish(404);
+            get_file_attributes(arm(Step.check), path[], attr);
         }
 
         Reply reply;
@@ -350,55 +344,49 @@ private:
         {
             step = next;
             file.request.callback = &advance;
-            file.request.user_data = &this;
             return file.request;
         }
 
-        static void advance(ref FileRequest request)
+        void advance(ref FileRequest request)
         {
-            auto f = cast(Fetch*)request.user_data;
-            if (f.step == Step.close || f.done || !f.reply.stream)
-                return f.wind_down();
+            if (step == Step.close || done || !reply.stream)
+                return wind_down();
             bool ok = request.result.succeeded;
-            final switch (f.step)
+            final switch (step)
             {
                 case Step.open:
                     if (!ok)
-                        return f.open_failed();
-                    if (get_size(f.arm(Step.size), f.file.file, f.file.remaining) != Result.success)
-                        return f.finish(500);
-                    return;
+                        return open_failed();
+                    return get_size(arm(Step.size), file.file, file.remaining);
                 case Step.size:
-                    return ok ? f.send_file() : f.finish(500);
+                    return ok ? send_file() : finish(500);
                 case Step.probe:
                     if (!ok)
-                        return f.finish(404);
-                    f.reply.owner.send_redirect(f.reply);
-                    return f.wind_down();
+                        return finish(404);
+                    reply.owner.send_redirect(reply);
+                    return wind_down();
                 case Step.list:
-                    return ok ? f.send_listing() : f.finish(404);
+                    return ok ? send_listing() : finish(404);
                 case Step.entry:
-                    return ok && !request.at_end ? f.stat_entry() : f.close_listing();
+                    return ok && !request.at_end ? stat_entry() : close_listing();
                 case Step.stat:
-                    if (ok && f.attr.writeTime != SysTime())
-                        f.text.append(`,"mtime":`, f.attr.writeTime.unixTimeNs / 1_000_000_000);
-                    f.text ~= '}';
-                    f.wake();
-                    return f.next_entry();
+                    if (ok && attr.writeTime != SysTime())
+                        text.append(`,"mtime":`, attr.writeTime.unixTimeNs / 1_000_000_000);
+                    text ~= '}';
+                    wake();
+                    return next_entry();
                 case Step.check:
                     if (!ok)
-                        return f.finish(404);
-                    if (delete_file(f.arm(Step.erase), f.path[]) != Result.success)
-                        return f.finish(500);
-                    return;
+                        return finish(404);
+                    return delete_file(arm(Step.erase), path[]);
                 case Step.erase:
                     if (!ok)
                     {
-                        writeWarning("fileserver: delete '", f.path[], "' failed: ", request.result.system_code);
-                        return f.finish(500);
+                        writeWarning("fileserver: delete '", path[], "' failed: ", request.result.system_code);
+                        return finish(500);
                     }
-                    writeInfo("fileserver: deleted '", f.path[], "'");
-                    return f.finish(200);
+                    writeInfo("fileserver: deleted '", path[], "'");
+                    return finish(200);
                 case Step.close:
                     assert(false);
             }
@@ -408,8 +396,7 @@ private:
         {
             if (index)
                 return next_index();
-            if (open(arm(Step.probe), dir, path[]) != Result.success)
-                finish(404);
+            open(arm(Step.probe), dir, path[]);
         }
 
         void send_file()
@@ -478,8 +465,7 @@ private:
         {
             if (done || closed || file.busy || text.length - sent >= listing_batch)
                 return;
-            if (read(arm(Step.entry), dir, entry) != Result.success)
-                close_listing();
+            read(arm(Step.entry), dir, entry);
         }
 
         void stat_entry()
@@ -493,11 +479,7 @@ private:
             path.resize(base);
             path ~= entry.name;
             attr = FileAttributes();
-            if (get_file_attributes(arm(Step.stat), path[], attr) == Result.success)
-                return;
-            text ~= '}';
-            wake();
-            next_entry();
+            get_file_attributes(arm(Step.stat), path[], attr);
         }
 
         void close_listing()
@@ -551,8 +533,6 @@ private:
         }
     }
 
-    // PUT writes a temporary and swaps it into place, so a write that fails partway, or a connection that dies
-    // mid-body, leaves the existing file untouched; a refused request still drains its body and answers at its end
     static struct Upload
     {
     nothrow @nogc:
@@ -607,78 +587,66 @@ private:
             target = path.move;
             tmp.append(target[], ".tmp");
             reply.claim = target[];
-            if (get_file_attributes(arm(Step.stat), target[], attr) != Result.success)
-                open_tmp();
+            get_file_attributes(arm(Step.stat), target[], attr);
         }
 
         ref FileRequest arm(Step next) return
         {
             step = next;
             request.callback = &advance;
-            request.user_data = &this;
             return request;
         }
 
-        void open_tmp()
+        void advance(ref FileRequest request)
         {
-            Result submitted = open(arm(Step.open), file, tmp[], FileOpenMode.WriteTruncate);
-            if (submitted == Result.success)
-                return;
-            writeWarning("fileserver: open '", tmp[], "' for write refused: ", submitted);
-            fail(500);
-        }
-
-        static void advance(ref FileRequest request)
-        {
-            auto u = cast(Upload*)request.user_data;
-            final switch (u.step)
+            final switch (step)
             {
                 case Step.stat:
-                    u.replaced = request.result.succeeded;
-                    u.open_tmp();
+                    replaced = request.result.succeeded;
+                    open(arm(Step.open), file, tmp[], FileOpenMode.WriteTruncate);
                     break;
                 case Step.open:
                     if (request.result)
                         break;
-                    writeWarning("fileserver: open '", u.tmp[], "' for write failed: ", request.result.system_code);
-                    u.fail(500);
+                    writeWarning("fileserver: open '", tmp[], "' for write failed: ", request.result.system_code);
+                    fail(500);
                     break;
                 case Step.write:
                     if (request.result && request.bytes)
                     {
-                        u.queue.offset += cast(ushort)request.bytes;
-                        u.queue.length -= cast(ushort)request.bytes;
-                        if (!u.queue.length)
+                        queue.offset += cast(ushort)request.bytes;
+                        queue.length -= cast(ushort)request.bytes;
+                        if (!queue.length)
                         {
-                            Page* next = u.queue.next;
-                            page_free(u.queue);
-                            u.queue = next;
+                            Page* next = queue.next;
+                            page_free(queue);
+                            queue = next;
                         }
                         break;
                     }
-                    writeWarning("fileserver: write '", u.tmp[], "' failed: ", request.result.system_code);
-                    u.fail(500);
+                    writeWarning("fileserver: write '", tmp[], "' failed: ", request.result.system_code);
+                    fail(500);
                     break;
                 case Step.commit:
                     if (!request.result)
                     {
-                        writeWarning("fileserver: close '", u.tmp[], "' failed: ", request.result.system_code);
-                        u.fail(500);
-                        delete_file(u.arm(Step.erase), u.tmp[]);
+                        writeWarning("fileserver: close '", tmp[], "' failed: ", request.result.system_code);
+                        fail(500);
+                        delete_file(arm(Step.erase), tmp[]);
                     }
-                    else if (rename_file(u.arm(Step.rename), u.tmp[], u.target[]) != Result.success)
-                        u.stored(InternalResult.unsupported);
+                    else
+                        rename_file(arm(Step.rename), tmp[], target[]);
                     break;
                 case Step.rename:
-                    u.stored(request.result);
+                    stored(request.result);
                     break;
                 case Step.discard:
-                    delete_file(u.arm(Step.erase), u.tmp[]);
+                    delete_file(arm(Step.erase), tmp[]);
                     break;
                 case Step.erase:
                     break;
             }
-            u.pump();
+            pump();
         }
 
         void pump()
@@ -695,13 +663,7 @@ private:
                 if (error || (!complete && !reply.stream))
                     close(arm(Step.discard), file);
                 else if (queue)
-                {
-                    if (write(arm(Step.write), file, queue.data) != Result.success)
-                    {
-                        fail(500);
-                        pump();
-                    }
-                }
+                    write(arm(Step.write), file, queue.data);
                 else if (complete)
                     close(arm(Step.commit), file);
                 return;
@@ -737,7 +699,6 @@ private:
 
     version (WebDAV)
     {
-        // PROPFIND, MKCOL, COPY, MOVE and a WebDAV DELETE run as a sequence of file requests, whose end answers and frees
         static struct DavJob
         {
         nothrow @nogc:
@@ -753,14 +714,13 @@ private:
             void start()
             {
                 io.callback = &advance;
-                io.user_data = &this;
                 switch (method)
                 {
                     case HTTPMethod.PROPFIND:
                         // a collection is whatever opens as a directory: a flat store's stat cannot tell
-                        return submit(Phase.propfind_open, open(io, directory, propfind_path));
+                        return open(arm(Phase.propfind_open), directory, propfind_path);
                     case HTTPMethod.MKCOL:
-                        return submit(Phase.mkcol_stat, get_file_attributes(io, path[], attr));
+                        return get_file_attributes(arm(Phase.mkcol_stat), path[], attr);
                     case HTTPMethod.COPY:
                     case HTTPMethod.MOVE:
                         return probe(path[], Phase.source_probed);
@@ -831,17 +791,15 @@ private:
             ref Frame top()
                 => frames[depth - 1];
 
-            static void advance(ref FileRequest request)
+            void advance(ref FileRequest request)
             {
-                auto j = cast(DavJob*)request.user_data;
-                j.run(request.result);
+                run(request.result);
             }
 
-            void submit(Phase next, Result submitted)
+            ref FileRequest arm(Phase next) return
             {
                 phase = next;
-                if (submitted != Result.success)
-                    run(submitted);
+                return io;
             }
 
             void resume(Phase next, Result result)
@@ -856,7 +814,7 @@ private:
                 is_dir = have_attr = false;
                 child.clear();
                 child ~= target;
-                submit(Phase.probe_open, open(io, directory, child[]));
+                open(arm(Phase.probe_open), directory, child[]);
             }
 
             void run(Result result)
@@ -865,7 +823,7 @@ private:
                 {
                     case Phase.propfind_open:
                         is_dir = !!result;
-                        return submit(Phase.propfind_stat, get_file_attributes(io, propfind_path, attr));
+                        return get_file_attributes(arm(Phase.propfind_stat), propfind_path, attr);
                     case Phase.propfind_stat:
                         have_attr = !!result;
                         if (!is_dir && !have_attr)
@@ -882,11 +840,11 @@ private:
                         if (!is_dir)
                             return resume(Phase.propfind_close, Result.success);
                         if (!list_children)
-                            return submit(Phase.propfind_close, close(io, directory));
-                        return submit(Phase.propfind_read, read(io, directory, entry));
+                            return close(arm(Phase.propfind_close), directory);
+                        return read(arm(Phase.propfind_read), directory, entry);
                     case Phase.propfind_read:
                         if (!result || io.at_end)
-                            return submit(Phase.propfind_close, close(io, directory));
+                            return close(arm(Phase.propfind_close), directory);
                         href.resize(href_base);
                         append_href_segment(href, entry.name);
                         if (entry.is_directory)
@@ -895,10 +853,10 @@ private:
                         if (path.length)
                             child.append(path[], path[$-1] == '/' ? "" : "/");
                         child ~= entry.name;
-                        return submit(Phase.propfind_child, get_file_attributes(io, child[], attr));
+                        return get_file_attributes(arm(Phase.propfind_child), child[], attr);
                     case Phase.propfind_child:
                         append_response(xml, href[], entry.is_directory, entry.size, result ? &attr.writeTime : null, entry.is_directory ? String() : mime_type(entry.name));
-                        return submit(Phase.propfind_read, read(io, directory, entry));
+                        return read(arm(Phase.propfind_read), directory, entry);
                     case Phase.propfind_close:
                         xml ~= "</D:multistatus>";
                         status = 207;
@@ -910,7 +868,7 @@ private:
                             status = 405;
                             return finish();
                         }
-                        return submit(Phase.mkcol_create, create_directory(io, path[]));
+                        return create_directory(arm(Phase.mkcol_create), path[]);
                     case Phase.mkcol_create:
                         if (result)
                         {
@@ -939,9 +897,9 @@ private:
 
                     case Phase.probe_open:
                         if (!result)
-                            return submit(Phase.probe_stat, get_file_attributes(io, child[], attr));
+                            return get_file_attributes(arm(Phase.probe_stat), child[], attr);
                         is_dir = true;
-                        return submit(Phase.probe_close, close(io, directory));
+                        return close(arm(Phase.probe_close), directory);
                     case Phase.probe_close:
                         return resume(after, Result.success);
                     case Phase.probe_stat:
@@ -979,7 +937,7 @@ private:
                             return finish();
                         }
                         if (method == HTTPMethod.MOVE)
-                            return submit(Phase.transferred, rename_file(io, path[], dest[]));
+                            return rename_file(arm(Phase.transferred), path[], dest[]);
                         child.clear();
                         child ~= path[];
                         child_destination.clear();
@@ -987,7 +945,7 @@ private:
                         after = Phase.transferred;
                         depth = 0;
                         if (source_is_dir)
-                            return submit(Phase.copy_create, create_directory(io, child_destination[]));
+                            return create_directory(arm(Phase.copy_create), child_destination[]);
                         return copy_file(Phase.transferred);
                     case Phase.transferred:
                     {
@@ -1028,36 +986,36 @@ private:
                         if (!result)
                         {
                             --depth;
-                            return submit(Phase.remove_entry, delete_file(io, frames[depth].source[]));
+                            return delete_file(arm(Phase.remove_entry), frames[depth].source[]);
                         }
-                        return submit(Phase.remove_read, read(io, top.directory, entry));
+                        return read(arm(Phase.remove_read), top.directory, entry);
                     case Phase.remove_read:
                         if (!result || io.at_end)
-                            return submit(Phase.remove_close, close(io, top.directory));
+                            return close(arm(Phase.remove_close), top.directory);
                         child.clear();
                         child.append(top.source[], '/', entry.name);
                         if (!entry.is_directory)
-                            return submit(Phase.remove_entry, delete_file(io, child[]));
+                            return delete_file(arm(Phase.remove_entry), child[]);
                         if (depth == max_tree_depth)
                             return unwind(InternalResult.failed);
                         frames[depth].source.clear();
                         frames[depth].source ~= child[];
                         ++depth;
-                        return submit(Phase.remove_open, open(io, top.directory, top.source[]));
+                        return open(arm(Phase.remove_open), top.directory, top.source[]);
                     case Phase.remove_entry:
                         if (!depth)
                             return resume(after, result);
                         if (!result)
                             return unwind(result);
-                        return submit(Phase.remove_read, read(io, top.directory, entry));
+                        return read(arm(Phase.remove_read), top.directory, entry);
                     case Phase.remove_close:
-                        return submit(Phase.remove_directory, .remove_directory(io, top.source[]));
+                        return .remove_directory(arm(Phase.remove_directory), top.source[]);
                     case Phase.remove_directory:
                         --depth;
                         return resume(Phase.remove_entry, result);
                     case Phase.unwind:
                         if (--depth)
-                            return submit(Phase.unwind, close(io, top.directory));
+                            return close(arm(Phase.unwind), top.directory);
                         return resume(after, carried);
 
                     case Phase.copy_create:
@@ -1068,17 +1026,17 @@ private:
                         frames[depth].destination.clear();
                         frames[depth].destination ~= child_destination[];
                         ++depth;
-                        return submit(Phase.copy_open, open(io, top.directory, top.source[]));
+                        return open(arm(Phase.copy_open), top.directory, top.source[]);
                     case Phase.copy_open:
                         if (!result)
                         {
                             --depth;
                             return depth ? unwind(result) : resume(after, result);
                         }
-                        return submit(Phase.copy_read, read(io, top.directory, entry));
+                        return read(arm(Phase.copy_read), top.directory, entry);
                     case Phase.copy_read:
                         if (!result || io.at_end)
-                            return submit(Phase.copy_close, close(io, top.directory));
+                            return close(arm(Phase.copy_close), top.directory);
                         child.clear();
                         child.append(top.source[], '/', entry.name);
                         child_destination.clear();
@@ -1087,45 +1045,45 @@ private:
                             return copy_file(Phase.copy_entry);
                         if (depth == max_tree_depth)
                             return unwind(InternalResult.failed);
-                        return submit(Phase.copy_create, create_directory(io, child_destination[]));
+                        return create_directory(arm(Phase.copy_create), child_destination[]);
                     case Phase.copy_entry:
                         if (!result)
                             return unwind(result);
-                        return submit(Phase.copy_read, read(io, top.directory, entry));
+                        return read(arm(Phase.copy_read), top.directory, entry);
                     case Phase.copy_close:
                         if (--depth)
-                            return submit(Phase.copy_read, read(io, top.directory, entry));
+                            return read(arm(Phase.copy_read), top.directory, entry);
                         return resume(after, Result.success);
 
                     case Phase.file_open_source:
                         if (!result)
                             return resume(file_after, result);
-                        return submit(Phase.file_open_destination, open(io, to, child_destination[], FileOpenMode.WriteTruncate, FileOpenFlags.Sequential));
+                        return open(arm(Phase.file_open_destination), to, child_destination[], FileOpenMode.WriteTruncate, FileOpenFlags.Sequential);
                     case Phase.file_open_destination:
                         carried = result;
                         if (!result)
-                            return submit(Phase.file_close_source, close(io, from));
-                        return submit(Phase.file_read, read(io, from, buffer[]));
+                            return close(arm(Phase.file_close_source), from);
+                        return read(arm(Phase.file_read), from, buffer[]);
                     case Phase.file_read:
                         carried = result;
                         chunk = result ? io.bytes : 0;
                         if (!chunk)
-                            return submit(Phase.file_close_destination, close(io, to));
-                        return submit(Phase.file_write, write(io, to, buffer[0 .. chunk]));
+                            return close(arm(Phase.file_close_destination), to);
+                        return write(arm(Phase.file_write), to, buffer[0 .. chunk]);
                     case Phase.file_write:
                         carried = result;
                         if (carried && io.bytes != chunk)
                             carried = InternalResult.failed;
                         if (!carried)
-                            return submit(Phase.file_close_destination, close(io, to));
-                        return submit(Phase.file_read, read(io, from, buffer[]));
+                            return close(arm(Phase.file_close_destination), to);
+                        return read(arm(Phase.file_read), from, buffer[]);
                     case Phase.file_close_destination:
                         if (carried)
                             carried = result;
-                        return submit(Phase.file_close_written, close(io, from));
+                        return close(arm(Phase.file_close_written), from);
                     case Phase.file_close_written:
                         if (!carried)
-                            return submit(Phase.file_discard, delete_file(io, child_destination[]));
+                            return delete_file(arm(Phase.file_discard), child_destination[]);
                         return resume(file_after, carried);
                     case Phase.file_discard:
                     case Phase.file_close_source:
@@ -1138,23 +1096,23 @@ private:
                 after = then;
                 depth = 0;
                 if (!directory_target)
-                    return submit(Phase.remove_file, delete_file(io, target));
+                    return delete_file(arm(Phase.remove_file), target);
                 frames[0].source.clear();
                 frames[0].source ~= target;
                 depth = 1;
-                submit(Phase.remove_open, open(io, top.directory, top.source[]));
+                open(arm(Phase.remove_open), top.directory, top.source[]);
             }
 
             void copy_file(Phase then)
             {
                 file_after = then;
-                submit(Phase.file_open_source, open(io, from, child[], FileOpenMode.ReadExisting, FileOpenFlags.Sequential));
+                open(arm(Phase.file_open_source), from, child[], FileOpenMode.ReadExisting, FileOpenFlags.Sequential);
             }
 
             void unwind(Result result)
             {
                 carried = result;
-                submit(Phase.unwind, close(io, top.directory));
+                close(arm(Phase.unwind), top.directory);
             }
 
             void finish()
@@ -1346,8 +1304,6 @@ private:
         return 0;
     }
 
-    // PUT is registered apart from the other methods: it streams its body to disk as it arrives, so an upload is
-    // never subject to the server's max_buffered_body
     StreamingChunkHandler begin_upload(ref const HTTPMessage request, ref Stream stream)
     {
         Array!char fs_path;

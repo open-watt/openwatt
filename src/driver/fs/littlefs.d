@@ -178,7 +178,7 @@ unittest
         import manager.fs;
 
         FileRequest request;
-        bool run(scope Result delegate(ref FileRequest) nothrow @nogc submit)
+        bool run(scope void delegate(ref FileRequest) nothrow @nogc submit)
             => !!run_file_request(request, submit);
 
         File file;
@@ -195,7 +195,7 @@ unittest
         assert(run((ref r) => open(r, file, "dir/a.txt", FileOpenMode.WriteTruncate)));
         assert(run((ref r) => write(r, file, "hello")) && request.bytes == 5);
         FileRequest probe;
-        assert(format_filesystem(probe, "") == file_busy);
+        assert(run_file_request(probe, (ref r) => format_filesystem(r, "")) == file_busy);
         assert(run((ref r) => close(r, file)));
         assert(run((ref r) => get_file_attributes(r, "/dir/a.txt", attributes)) && attributes.size == 5);
 

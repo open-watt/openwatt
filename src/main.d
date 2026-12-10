@@ -335,7 +335,6 @@ private:
     bool using_defaults;
     bool loaded_configuration;
 
-    // Each stage takes what the previous one read; one that starts a read returns, and its completion resumes.
     void resume()
     {
         for (;;)
@@ -350,12 +349,10 @@ private:
                         if (config_path_explicit)
                             break;
                         revisions.callback = &revisions_done;
-                        revisions.user_data = &this;
-                        if (newest_config_revision(revisions, saved_config_file) == Result.success)
-                            return;
-                        log_warning("system", "cannot list the saved configuration revisions");
+                        return newest_config_revision(revisions, saved_config_file);
                     }
-                    break;
+                    else
+                        break;
 
                 case Stage.startup:
                     if (read(config_path, config_path_explicit ? null : "startup.conf"))
@@ -368,8 +365,7 @@ private:
                     conf = take();
                     if (config_path_explicit)
                         break;
-                    boot_guard_read(&guard_ready, &this);
-                    return;
+                    return boot_guard_read(&resume);
 
                 case Stage.saved:
                     if (config_path_explicit)
@@ -383,12 +379,7 @@ private:
                     static if (has!"fs")
                     {
                         if (decision.rung == Rung.saved)
-                        {
-                            revisions.callback = &revisions_done;
-                            if (load_config_revision(revisions, saved_config_file, &valid_saved_config, decision.retire_revision) == Result.success)
-                                return;
-                            log_error("system", "cannot read the saved configuration '", saved_config_file, "'");
-                        }
+                            return load_config_revision(revisions, saved_config_file, &valid_saved_config, decision.retire_revision);
                     }
                     break;
 
@@ -404,10 +395,10 @@ private:
                             import driver.esp32.crash : export_pending_crash_dump;
                             export_pending_crash_dump();
                         }
-                        if (load_secret_store(&secrets_ready, &this) == Result.success)
-                            return;
+                        return load_secret_store(&secrets_ready);
                     }
-                    break;
+                    else
+                        break;
 
                 case Stage.system:
                     static if (system_conf.length == 0)
@@ -482,12 +473,9 @@ private:
         static if (has!"fs")
         {
             file.callback = &file_done;
-            file.user_data = &this;
             fallback = alternative;
-            if (load_file(file, path) == Result.success)
-                return true;
-            fallback = null;
-            return alternative && load_file(file, alternative) == Result.success;
+            load_file(file, path);
+            return true;
         }
         else
             return false;
@@ -515,38 +503,30 @@ private:
         free(config);
     }
 
-    static void guard_ready(void* context)
-    {
-        (cast(BootConfiguration*)context).resume();
-    }
-
     static if (has!"fs")
     {
-        static void file_done(ref FileTransfer io)
+        void file_done(ref FileTransfer io)
         {
-            auto boot = cast(BootConfiguration*)io.user_data;
             if (io.result)
             {
-                boot.text = cast(char[])io.data;
+                text = cast(char[])io.data;
                 io.data = null;
             }
-            else if (boot.fallback)
+            else if (fallback)
             {
-                const(char)[] path = boot.fallback;
-                boot.fallback = null;
-                if (load_file(io, path) == Result.success)
-                    return;
+                const(char)[] path = fallback;
+                fallback = null;
+                return load_file(io, path);
             }
-            boot.resume();
+            resume();
         }
 
-        static void revisions_done(ref ConfigRevisions io)
+        void revisions_done(ref ConfigRevisions io)
         {
-            auto boot = cast(BootConfiguration*)io.user_data;
-            if (boot.stage == Stage.startup)
+            if (stage == Stage.startup)
             {
                 if (io.result)
-                    boot.newest_revision = io.revision;
+                    newest_revision = io.revision;
                 else
                     log_warning("system", "cannot list the saved configuration revisions");
             }
@@ -554,18 +534,18 @@ private:
                 log_error("system", "cannot read the saved configuration '", saved_config_file, "'");
             else if (io.data)
             {
-                free(boot.conf);
-                boot.conf = io.data;
+                free(conf);
+                conf = io.data;
                 io.data = null;
-                boot.revision = io.revision;
-                boot.using_saved_config = true;
+                revision = io.revision;
+                using_saved_config = true;
             }
-            boot.resume();
+            resume();
         }
 
-        static void secrets_ready(void* context, Result)
+        void secrets_ready(Result)
         {
-            (cast(BootConfiguration*)context).resume();
+            resume();
         }
     }
 }

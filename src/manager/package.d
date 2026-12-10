@@ -313,7 +313,6 @@ void ring(ubyte doorbell)
         g_app._wake_event.set();
 }
 
-// Answers every rung doorbell, for unittests that stand in for the main loop.
 version (unittest)
 void flush_doorbells()
 {
@@ -2172,8 +2171,8 @@ nothrow @nogc:
             _children.clear();
             _child_ends.clear();
             _request.callback = &directory_step;
-            _request.user_data = &this;
-            submit(Step.open, fs.open(_request, _directory, _path[0 .. _length]));
+            _step = Step.open;
+            fs.open(_request, _directory, _path[0 .. _length]);
         }
 
     private:
@@ -2200,40 +2199,32 @@ nothrow @nogc:
             _depths ~= depth;
         }
 
-        void submit(Step step, fs.Result submitted)
+        void directory_step(ref fs.FileRequest request)
         {
-            _step = step;
-            if (submitted == fs.Result.success)
-                return;
-            search.incomplete = true;
-            if (step == Step.close || !_directory.is_open)
-                return next_directory();
-            submit(Step.close, fs.close(_request, _directory));
-        }
-
-        static void directory_step(ref fs.FileRequest request)
-        {
-            auto load = cast(ProfileLoad*)request.user_data;
             fs.Result result = request.result;
-            final switch (load._step)
+            final switch (_step)
             {
                 case Step.open:
                     if (!result)
                     {
-                        load.search.incomplete = true;
-                        return load.next_directory();
+                        search.incomplete = true;
+                        return next_directory();
                     }
-                    return load.submit(Step.read, fs.read(request, load._directory, load._entry));
+                    _step = Step.read;
+                    return fs.read(request, _directory, _entry);
                 case Step.read:
                     if (!result)
-                        load.search.incomplete = true;
-                    if (!result || request.at_end || !load.search.second.empty)
-                        return load.submit(Step.close, fs.close(request, load._directory));
-                    load.consider(load._entry);
-                    return load.submit(Step.read, fs.read(request, load._directory, load._entry));
+                        search.incomplete = true;
+                    if (!result || request.at_end || !search.second.empty)
+                    {
+                        _step = Step.close;
+                        return fs.close(request, _directory);
+                    }
+                    consider(_entry);
+                    return fs.read(request, _directory, _entry);
                 case Step.close:
-                    load.descend();
-                    return load.next_directory();
+                    descend();
+                    return next_directory();
             }
         }
 
@@ -2283,19 +2274,16 @@ nothrow @nogc:
             if (!search.overflow && !search.incomplete && search.second.empty && !search.first.empty)
             {
                 _transfer.callback = &profile_loaded;
-                _transfer.user_data = &this;
-                if (fs.load_file(_transfer, search.first[]) == fs.Result.success)
-                    return;
+                return fs.load_file(_transfer, search.first[]);
             }
             finish();
         }
 
-        static void profile_loaded(ref fs.FileTransfer transfer)
+        void profile_loaded(ref fs.FileTransfer transfer)
         {
-            auto load = cast(ProfileLoad*)transfer.user_data;
-            load.data = transfer.data;
+            data = transfer.data;
             transfer.data = null;
-            load.finish();
+            finish();
         }
 
         void finish()

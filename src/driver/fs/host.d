@@ -19,7 +19,6 @@ import driver.fs : FileBackend, FileBackendOps, FileCaps;
 nothrow @nogc:
 
 
-// An empty root is the working directory.
 FileBackend host_backend(const(char)[] root = null)
 {
     if (!root.length)
@@ -320,7 +319,7 @@ unittest
         alias FileRequest = fs.FileRequest;
 
         FileRequest request;
-        bool run(scope Result delegate(ref FileRequest) nothrow @nogc submit)
+        bool run(scope void delegate(ref FileRequest) nothrow @nogc submit)
             => !!fs.run_file_request(request, submit);
 
         fs.File file;
