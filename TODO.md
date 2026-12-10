@@ -593,8 +593,8 @@ from the build's backend in `FileSystemModule.init`.
 - **BL808 littlefs format runs on the main loop** in one delivery (ESP formats on its own FreeRTOS
   task, BK UF on the preemptible worker); it moves with the E907 port.
 
-- **Additional flash providers and consumers**: add an external SPI NOR provider over
-  `urt.driver.spi` and pass a region per LittleFS mount when exposing multiple devices.
+- **Additional flash providers and consumers**: bind `driver.flash.nor` to a board
+  with a dedicated LittleFS region, and pass a region per mount when exposing multiple devices.
   Move flash-backed UF to `driver.flash` and evaluate the ESP-IDF SPIFFS integration
   separately. A flash translation layer can expose rewritable sectors to FatFs over a
   raw flash region.
@@ -2631,13 +2631,9 @@ Hanging improvements to the three RouterBOOT boards: the hEX S (RB760iGS, MT7621
   boot filesystem would let a board boot it from flash, and update without a netboot.
 - **`netboot=` works only on the hEX S.** The hAP boards' soft_config is not written: the ac2
   reads its NOR by bit-banging the BLSP pins, and the ax2 reads the copy RouterBOOT leaves in RAM.
-- **The SPI NOR driver lives in uRT as an MT7621 module.** `urt.driver.mt7621.spi_nor` is the
-  common 25-series command set (read, status, write enable, 4K erase, page program) over
-  `urt.driver.spi`; only its port, chip select and memory-mapped window are the hEX S's. Make it a
-  chip driver in OpenWatt (`driver/flash/spi_nor`) that a board opens on its bus and chip select,
-  leaving uRT the controllers and the execute-in-place `urt.driver.flash`. Then share uRT's IPQ6010
-  QUP SPI backend with IPQ4018 (the same BLSP QUP) and drop the ac2's bit-bang, open the ax2's NOR
-  through it, and have `driver.routerboot` read and write every board's configs through the driver.
+- **Use SPI NOR on the hAP boards.** Share uRT's IPQ6010 QUP SPI backend with IPQ4018 and
+  replace the ac2's bit-bang. Supply a synchronous transport for QUP before using
+  `driver.flash.nor` for RouterBOOT reads or writes on those boards.
 - **Node IDs come from the serial: a hex serial parses, any other hashes.** MikroTik serials are
   11-12 characters of digits and capitals (older ones hex, newer ones not), so reading every serial
   as base 36 would give each a collision-free ID by one rule, at the cost of every hEX S's ID.
@@ -2710,8 +2706,8 @@ also broadcasts console output as UDP.
 - **Flash and persistence.** 16MB SPI NOR: RouterBOOT occupies `0x0-0x40000` (hard_config
   holds the base MAC, soft_config the boot settings), and `0x40000-0x1000000` is a YAFFS2-like
   "minor" filesystem holding `kernel`. Flash boot needs that written; config persistence needs
-  somewhere that is not RouterBOOT's. The NOR has a PIO driver private to the platform
-  (`urt.driver.mt7621.spi_nor`), used only to arm netboot; it is not a `urt.driver.spi` backend.
+  somewhere that is not RouterBOOT's. Verify `/system/reboot netboot=true` over
+  `driver.flash.nor` on a bench RB760iGS.
 - **Check the model against the build.** hard_config carries the board code (`RB760iGS`) and the
   RAM size (tag 0x0D); warn when an image runs on a board it was not built for, and take the RAM
   size from there instead of `board.mk`.

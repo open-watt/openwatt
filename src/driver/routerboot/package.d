@@ -162,13 +162,43 @@ else
 version (MT7621)
 {
     import urt.driver.mt7621 : mmio_read;
-    import urt.driver.mt7621.spi_nor : nor_busy, nor_erase_sector, nor_program;
+    import urt.driver.spi : is_open, SpiBus, SpiBusConfig, SpiOperation, SpiOperationState, SpiTransfer, spi_open, spi_submit;
+    import driver.flash : FlashRegion;
+    import driver.flash.nor : SpiNor, spi_nor_erase_size;
 
     enum uint nor_window = 0xBFC0_0000;
     enum uint soft_config_magic = 0x7466_6F53;
     enum ushort boot_device_tag = 0x03;
     enum uint boot_device_eth_once = 3;
-    enum uint sector_size = 0x1000;
+    enum uint sector_size = spi_nor_erase_size;
+    enum uint routerboot_size = 0x4_0000;
+
+    __gshared SpiBus _nor_bus;
+    __gshared SpiNor _nor;
+
+    FlashRegion routerboot_flash()
+    {
+        if (!_nor_bus.is_open)
+        {
+            SpiBusConfig config;
+            config.frequency = 20_000_000;
+            config.cs_line = 0;
+            if (!spi_open(_nor_bus, 0, config))
+                return FlashRegion();
+            _nor = SpiNor(&_nor_bus, &nor_transfer, 0, routerboot_size);
+        }
+        return _nor.region();
+    }
+
+    bool nor_transfer(void* context, const(ubyte)[] command, ubyte[] response)
+    {
+        auto bus = cast(SpiBus*)context;
+        SpiTransfer transfer;
+        transfer.write_data = command;
+        transfer.read_data = response;
+        SpiOperation operation;
+        return spi_submit(*bus, operation, transfer) && operation.state == SpiOperationState.complete;
+    }
 
     alias Sector = ubyte[sector_size];
 
@@ -192,7 +222,8 @@ version (MT7621)
         s[4 .. 8] = nativeToLittleEndian(soft_config_crc(s));
 
         immutable flash = sector - nor_window;
-        if (!nor_erase_sector(flash) || !nor_program(flash, s[]))
+        FlashRegion region = routerboot_flash();
+        if (!region.erase(flash, sector_size) || !region.program(flash, s[]))
             return false;
         foreach (i; 0 .. sector_size / 4)
             if (mmio_read(sector + i * 4) != littleEndianToNative!uint(s[i * 4 .. i * 4 + 4][0 .. 4]))
@@ -203,9 +234,9 @@ version (MT7621)
     // RouterBOOT's own partition is the first 256K of the NOR; both configs sit on 4K sectors inside it.
     uint load(uint magic, ref Sector s)
     {
-        if (nor_busy())
+        if (_nor.busy())
             return 0;
-        for (uint sector = nor_window; sector < nor_window + 0x4_0000; sector += sector_size)
+        for (uint sector = nor_window; sector < nor_window + routerboot_size; sector += sector_size)
         {
             if (mmio_read(sector) != magic)
                 continue;
