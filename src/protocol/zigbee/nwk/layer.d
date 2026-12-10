@@ -10,6 +10,7 @@ import manager;
 
 import protocol.zigbee.nwk.frame;
 import protocol.zigbee.nwk.mac;
+import protocol.zigbee.nwk.routing;
 import protocol.zigbee.nwk.security;
 
 import router.iface;
@@ -32,7 +33,8 @@ enum NwkState : ubyte
     failed,
 }
 
-// Zigbee NWK for a receiver-on-when-idle end device: it joins by MAC association and sends everything to its parent.
+// Zigbee NWK for a device that joins by MAC association: an end device sends everything to its parent, a router finds
+// its own routes and carries other devices' frames, but takes no children.
 struct NwkLayer
 {
 nothrow @nogc:
@@ -41,9 +43,8 @@ nothrow @nogc:
     alias SentHandler = void delegate(ubyte cookie, bool delivered) nothrow @nogc;
     alias StateHandler = void delegate(NwkState state) nothrow @nogc;
 
-    enum ubyte capabilities = MacCapability.mains_power | MacCapability.rx_on_when_idle | MacCapability.allocate_address;
-
     enum size_t data_overhead = 8 + 14 + mic_length;
+    enum size_t max_payload = mac_max_frame - mac_data_header - data_overhead;
 
     @disable this(this);
 
@@ -61,13 +62,16 @@ nothrow @nogc:
         => _extended_pan_id;
     ubyte channel() const pure
         => _wpan ? _wpan.channel : 0;
+    ubyte capabilities() const pure
+        => MacCapability.mains_power | MacCapability.rx_on_when_idle | MacCapability.allocate_address | (_router ? MacCapability.full_function : 0);
 
-    void start(WpanInterface wpan, EUI64 join_pan, DataHandler on_data, SentHandler on_sent, StateHandler on_state)
+    void start(WpanInterface wpan, EUI64 join_pan, bool router, DataHandler on_data, SentHandler on_sent, StateHandler on_state)
     {
         assert(_state == NwkState.idle);
 
         _wpan = wpan;
         _join_pan = join_pan;
+        _router = router;
         _on_data = on_data;
         _on_sent = on_sent;
         _on_state = on_state;
@@ -100,7 +104,8 @@ nothrow @nogc:
                 // a leave of our own doing: no request, no rejoin, no children to remove
                 static immutable ubyte[2] command = [NwkCommand.leave, 0x00];
                 ubyte[mac_max_frame] frame = void;
-                size_t length = build_frame(frame[], nwk_broadcast_rx_on, NwkFrameType.command, command[], 1);
+                NwkHeader hdr = originate(nwk_broadcast_rx_on, NwkFrameType.command, 1);
+                size_t length = build_frame(frame[], _router ? wpan_broadcast_short : _parent, hdr, command[]);
                 if (length)
                     submit(frame[0 .. length], null);
             }
@@ -119,8 +124,10 @@ nothrow @nogc:
         _tx_head = _tx_count = 0;
 
         _keys[] = NetworkKey();
-        _parent_counter = FrameCounter();
+        _counters[] = FrameCounter();
         _btt[] = Broadcast();
+        _held[] = Held();
+        _routes.clear();
         _candidate = Candidate();
         _parent_failures = 0;
         _keepalive_by_request = false;
@@ -131,14 +138,10 @@ nothrow @nogc:
 
     bool send(ushort dst, NwkFrameType type, const(ubyte)[] payload, ubyte cookie, ubyte radius = nwk_max_radius)
     {
-        if (_state != NwkState.up || _tx_count == tx_jobs)
+        if (_state != NwkState.up)
             return false;
-        TxJob* job = next_job();
-        size_t length = build_frame(job.frame[], dst, type, payload, radius);
-        if (length == 0)
-            return false;
-        commit(job, length, TxKind.frame, cookie);
-        return true;
+        NwkHeader hdr = originate(dst, type, radius);
+        return route(hdr, payload, TxKind.frame, cookie);
     }
 
     void set_network_key(ref const ubyte[16] key, ubyte sequence)
@@ -158,8 +161,17 @@ nothrow @nogc:
         _state = NwkState.up;
         log_noticef("zigbee.nwk", "joined PAN {0,04x} as {1,04x} under parent {2,04x}", _pan_id, _address, _parent);
 
-        send_timeout_request();
-        _poll_at = getTime() + keepalive_interval;
+        if (_router)
+        {
+            _routes.heard(_parent, _candidate.lqi, 0);
+            send_link_status();
+            _poll_at = getTime() + link_status_period;
+        }
+        else
+        {
+            send_timeout_request();
+            _poll_at = getTime() + keepalive_interval;
+        }
         arm();
         _on_state(_state);
     }
@@ -178,6 +190,7 @@ private:
     enum TxKind : ubyte
     {
         frame,
+        relay,
         beacon_request,
         association,
         poll,
@@ -196,6 +209,8 @@ private:
     enum Duration step_timeout = 2.seconds;
     enum Duration key_timeout = 10.seconds;
     enum Duration broadcast_delivery_time = 9.seconds;
+    // nwkcMaxBroadcastJitter, in milliseconds
+    enum broadcast_jitter = 64;
     enum Duration keepalive_interval = dur!"minutes"(5);
     // 32 minutes, as the end device timeout request enumerates it
     enum ubyte requested_timeout = 5;
@@ -236,6 +251,18 @@ private:
         ubyte sequence;
     }
 
+    // a frame waiting for a route, or for the jitter ahead of a broadcast's retransmission
+    struct Held
+    {
+        MonoTime at;        // unset marks a free slot
+        NwkHeader hdr;
+        ubyte length;
+        ubyte cookie;
+        TxKind kind;
+        bool await_route;
+        ubyte[max_payload] payload;
+    }
+
     struct Candidate
     {
         EUI64 extended_pan_id;
@@ -271,14 +298,18 @@ private:
     ubyte _parent_failures;
     ubyte _tx_head;
     ubyte _tx_count;
+    ubyte _route_request_id;
     bool _tx_waiting;
     bool _timer_armed;
     bool _keepalive_by_request;
+    bool _router;
 
     Candidate _candidate;
     NetworkKey[2] _keys;
-    FrameCounter _parent_counter;
+    FrameCounter[16] _counters;
     Broadcast[16] _btt;
+    RoutingTables _routes;
+    Held[4] _held;
     TxJob[tx_jobs] _tx;
 
     void reset_radio()
@@ -303,7 +334,7 @@ private:
         version (unittest)
             if (!g_app)
                 return;
-        MonoTime[3] times = [_deadline, _retry_at, _poll_at];
+        MonoTime[3 + _held.length] times = [_deadline, _retry_at, _poll_at, _held[0].at, _held[1].at, _held[2].at, _held[3].at];
         MonoTime next;
         foreach (t; times)
         {
@@ -335,7 +366,8 @@ private:
             transmit_head();
         }
         if (_poll_at != MonoTime() && now >= _poll_at)
-            keepalive(now);
+            periodic(now);
+        release_held(now);
         if (_deadline != MonoTime() && now >= _deadline)
         {
             _deadline = MonoTime();
@@ -413,7 +445,7 @@ private:
             return;
         if (beacon.stack_profile != zigbee_stack_profile_pro || beacon.protocol_version < nwk_protocol_version)
             return;
-        if (!beacon.permit_join || !beacon.end_device_capacity)
+        if (!beacon.permit_join || !(_router ? beacon.router_capacity : beacon.end_device_capacity))
             return;
         if (_join_pan != EUI64() && beacon.extended_pan_id != _join_pan)
             return;
@@ -489,6 +521,8 @@ private:
 
         TxJob* job = &_tx[_tx_head];
         bool delivered = result == MessageState.complete;
+        ushort lost_hop = RoutingTables.none;
+        NwkHeader lost;
         if (!delivered)
         {
             bool no_ack = result == MessageState.delivery_failed;
@@ -498,8 +532,14 @@ private:
                 arm();
                 return;
             }
-            if (no_ack)
+            if (no_ack && !_router)
                 ++_parent_failures;
+            else if (no_ack && job.kind <= TxKind.relay)
+            {
+                lost_hop = cast(ushort)(job.frame[5] | (job.frame[6] << 8));
+                if (job.kind == TxKind.relay)
+                    lost.parse(job.frame[mac_data_header .. job.length]);
+            }
         }
         else
             _parent_failures = 0;
@@ -510,9 +550,16 @@ private:
         --_tx_count;
         transmit_head();
 
+        if (lost_hop != RoutingTables.none)
+        {
+            _routes.link_failed(lost_hop);
+            if (kind == TxKind.relay && lost.type == NwkFrameType.data)
+                send_status(lost.src, NwkStatus.non_tree_link_failure, lost.dst);
+        }
+
         final switch (kind)
         {
-            case TxKind.beacon_request, TxKind.keepalive:
+            case TxKind.beacon_request, TxKind.keepalive, TxKind.relay:
                 break;
             case TxKind.association:
                 if (_state != NwkState.associating)
@@ -538,23 +585,28 @@ private:
     }
 
 
-    size_t build_frame(ubyte[] frame, ushort dst, NwkFrameType type, const(ubyte)[] payload, ubyte radius)
+    NwkHeader originate(ushort dst, NwkFrameType type, ubyte radius)
     {
-        const(NetworkKey)* key = &_keys[_active_key];
-        if (!key.valid)
-            return 0;
-
         NwkHeader hdr;
         hdr.type = type;
         hdr.security = true;
         hdr.dst = dst;
         hdr.src = _address;
         hdr.radius = radius;
-        hdr.sequence = _sequence;
+        hdr.sequence = _sequence++;
         if (type == NwkFrameType.command)
             hdr.set_src_eui(_eui);
         else if (!is_nwk_broadcast(dst))
             hdr.discover_route = NwkDiscoverRoute.enable;
+        return hdr;
+    }
+
+    // network security is hop by hop: every frame leaves under our own counter, whoever originated it
+    size_t build_frame(ubyte[] frame, ushort hop, ref const NwkHeader hdr, const(ubyte)[] payload)
+    {
+        const(NetworkKey)* key = &_keys[_active_key];
+        if (!key.valid)
+            return 0;
 
         AuxHeader aux;
         aux.control = 0x20 | (SecurityKeyId.network << 3);
@@ -566,10 +618,9 @@ private:
         size_t total = mac_data_header + header + security + payload.length + mic_length;
         if (total > frame.length || total > mac_max_frame || _frame_counter == uint.max)
             return 0;
-        ++_sequence;
         ++_frame_counter;
 
-        format_mac_data_header(frame, _mac_sequence++, _pan_id, _parent, _address, true);
+        format_mac_data_header(frame, _mac_sequence++, _pan_id, hop, _address, hop != wpan_broadcast_short);
         ubyte[] nwk = frame[mac_data_header .. total];
         hdr.format(nwk);
         aux.format(nwk[header .. $]);
@@ -582,11 +633,175 @@ private:
     {
         NwkLayer layer;
         layer._keys[0].valid = true;
+        NwkHeader hdr;
+        hdr.security = true;
         ubyte[mac_max_frame] frame = void;
         layer._frame_counter = uint.max - 1;
-        assert(layer.build_frame(frame[], 0x0000, NwkFrameType.data, null, 1) != 0);
+        assert(layer.build_frame(frame[], 0x0000, hdr, null) != 0);
         assert(layer._frame_counter == uint.max);
-        assert(layer.build_frame(frame[], 0x0000, NwkFrameType.data, null, 1) == 0);
+        assert(layer.build_frame(frame[], 0x0000, hdr, null) == 0);
+    }
+
+    bool enqueue(ushort hop, ref const NwkHeader hdr, const(ubyte)[] payload, TxKind kind, ubyte cookie)
+    {
+        if (_tx_count == tx_jobs)
+            return false;
+        TxJob* job = next_job();
+        size_t length = build_frame(job.frame[], hop, hdr, payload);
+        if (length == 0)
+            return false;
+        commit(job, length, kind, cookie);
+        return true;
+    }
+
+    bool route(ref const NwkHeader hdr, const(ubyte)[] payload, TxKind kind, ubyte cookie)
+    {
+        if (!_router)
+            return enqueue(_parent, hdr, payload, kind, cookie);
+        if (is_nwk_broadcast(hdr.dst))
+            return enqueue(wpan_broadcast_short, hdr, payload, kind, cookie);
+
+        ushort hop = _routes.next_hop(hdr.dst);
+        if (hop == RoutingTables.none)
+        {
+            bool underway = awaiting_route(hdr.dst);
+            if (!hold(hdr, payload, kind, cookie, getTime() + route_discovery_time, true))
+                return false;
+            if (!underway)
+                discover(hdr.dst);
+            return true;
+        }
+
+        // a concentrator cannot answer until it has been told the way back
+        const(RoutingTables.Route)* r = kind == TxKind.frame ? _routes.route(hdr.dst) : null;
+        if (r && (r.flags & RouteFlags.record_required))
+        {
+            static immutable ubyte[2] record = [NwkCommand.route_record, 0];
+            NwkHeader command = originate(hdr.dst, NwkFrameType.command, nwk_max_radius);
+            enqueue(hop, command, record[], TxKind.frame, 0);
+        }
+        return enqueue(hop, hdr, payload, kind, cookie);
+    }
+
+    void discover(ushort dst)
+    {
+        ubyte id = _route_request_id++;
+        _routes.add_discovery(_address, id, dst, _address, 0, getTime());
+        ubyte[6] request = [NwkCommand.route_request, 0, id, cast(ubyte)dst, cast(ubyte)(dst >> 8), 0];
+        send(nwk_broadcast_routers, NwkFrameType.command, request[], 0);
+    }
+
+    bool hold(ref const NwkHeader hdr, const(ubyte)[] payload, TxKind kind, ubyte cookie, MonoTime at, bool await_route)
+    {
+        if (payload.length > max_payload || hdr.source_route)
+            return false;
+        foreach (ref h; _held)
+        {
+            if (h.at != MonoTime())
+                continue;
+            h.at = at;
+            h.hdr = hdr;
+            h.length = cast(ubyte)payload.length;
+            h.cookie = cookie;
+            h.kind = kind;
+            h.await_route = await_route;
+            h.payload[0 .. payload.length] = payload[];
+            arm();
+            return true;
+        }
+        return false;
+    }
+
+    bool awaiting_route(ushort dst) const pure
+    {
+        foreach (ref h; _held)
+        {
+            if (h.at != MonoTime() && h.await_route && h.hdr.dst == dst)
+                return true;
+        }
+        return false;
+    }
+
+    // sends what has come due, and whatever was waiting on a route to routed
+    void release_held(MonoTime now, ushort routed = RoutingTables.none)
+    {
+        foreach (ref h; _held)
+        {
+            if (h.at == MonoTime())
+                continue;
+            bool found = h.await_route && h.hdr.dst == routed;
+            if (!found && now < h.at)
+                continue;
+            Held frame = h;
+            h.at = MonoTime();
+            if ((!found && frame.await_route) || !route(frame.hdr, frame.payload[0 .. frame.length], frame.kind, frame.cookie))
+                undeliverable(frame.hdr, frame.kind, frame.cookie);
+        }
+    }
+
+    void undeliverable(ref const NwkHeader hdr, TxKind kind, ubyte cookie)
+    {
+        if (kind == TxKind.relay)
+        {
+            if (hdr.type == NwkFrameType.data && !is_nwk_broadcast(hdr.dst))
+                send_status(hdr.src, NwkStatus.no_route_available, hdr.dst);
+        }
+        else if (cookie != 0)
+            _on_sent(cookie, false);
+    }
+
+    void send_status(ushort to, NwkStatus status, ushort subject)
+    {
+        ubyte[4] command = [NwkCommand.network_status, status, cast(ubyte)subject, cast(ubyte)(subject >> 8)];
+        send(to, NwkFrameType.command, command[], 0);
+    }
+
+    void send_link_status()
+    {
+        ubyte[2 + 16 * 3] command = void;
+        size_t length = _routes.format_link_status(command[]);
+        send(nwk_broadcast_routers, NwkFrameType.command, command[0 .. length], 0, 1);
+    }
+
+    void relay(ref const NwkHeader hdr, const(ubyte)[] content)
+    {
+        if (hdr.radius <= 1)
+            return;
+        NwkHeader onward = hdr;
+        --onward.radius;
+
+        // each relay of a route record signs the path
+        ubyte[max_payload] record = void;
+        if (hdr.type == NwkFrameType.command && content.length >= 2 && content[0] == NwkCommand.route_record)
+        {
+            if (content.length + 2 > record.length)
+                return;
+            record[0 .. content.length] = content[];
+            ++record[1];
+            record[content.length] = cast(ubyte)_address;
+            record[content.length + 1] = cast(ubyte)(_address >> 8);
+            content = record[0 .. content.length + 2];
+        }
+
+        if (!hdr.source_route)
+        {
+            if (!route(onward, content, TxKind.relay, 0))
+                undeliverable(onward, TxKind.relay, 0);
+            return;
+        }
+
+        size_t at = hdr.relay_index * 2;
+        if (at + 2 > hdr.relays.length || (hdr.relays[at] | (hdr.relays[at + 1] << 8)) != _address)
+            return;
+        ushort hop = hdr.dst;
+        if (hdr.relay_index != 0)
+        {
+            --onward.relay_index;
+            hop = cast(ushort)(hdr.relays[onward.relay_index * 2] | (hdr.relays[onward.relay_index * 2 + 1] << 8));
+        }
+        if (is_nwk_broadcast(hop) || hop == _address)
+            return;
+        enqueue(hop, onward, content, TxKind.relay, 0);
     }
 
     void send_timeout_request()
@@ -595,12 +810,17 @@ private:
         send(_parent, NwkFrameType.command, command[], 0, 1);
     }
 
-    void keepalive(MonoTime now)
+    void periodic(MonoTime now)
     {
-        _poll_at = now + keepalive_interval;
+        _poll_at = now + (_router ? link_status_period + msecs(rand() % 1000) : keepalive_interval);
         if (_state != NwkState.up)
             return;
-        if (_keepalive_by_request)
+        if (_router)
+        {
+            _routes.age();
+            send_link_status();
+        }
+        else if (_keepalive_by_request)
             send_timeout_request();
         else if (_tx_count < tx_jobs)
         {
@@ -649,14 +869,15 @@ private:
             return;
         if (mhr.dst.ul != _address && mhr.dst.ul != wpan_broadcast_short)
             return;
-        if (mhr.src.ul != _parent)
+        if (is_nwk_broadcast(cast(ushort)mhr.src.ul) || (!_router && mhr.src.ul != _parent))
             return;
 
         NwkHeader hdr;
         size_t header = hdr.parse(payload);
         if (header == 0 || hdr.protocol_version != nwk_protocol_version || hdr.type > NwkFrameType.command || hdr.src == _address || is_nwk_broadcast(hdr.src))
             return;
-        if (hdr.dst != _address && hdr.dst != nwk_broadcast_all && hdr.dst != nwk_broadcast_rx_on)
+        bool broadcast = hdr.dst == nwk_broadcast_all || hdr.dst == nwk_broadcast_rx_on || (_router && hdr.dst == nwk_broadcast_routers);
+        if (!broadcast && (is_nwk_broadcast(hdr.dst) || (hdr.dst != _address && !_router)))
             return;
 
         ubyte[mac_max_frame] plain = void;
@@ -668,9 +889,8 @@ private:
             if (security == 0 || aux.key_id != SecurityKeyId.network || !aux.extended_nonce)
                 return;
             NetworkKey* key = find_key(aux.key_seq);
-            // only the parent is heard, and it secures every frame it relays under its own counter
-            ref FrameCounter counter = _parent_counter;
-            if (!key || (counter.valid && aux.source != counter.source) || !counter.accepts(aux))
+            FrameCounter* counter = find_counter(aux.source);
+            if (!key || !counter || !counter.accepts(aux))
                 return;
 
             plain[0 .. payload.length] = payload[];
@@ -679,26 +899,51 @@ private:
                 return;
             content = plain[header + security .. header + security + length];
 
-            counter = FrameCounter(aux.source, aux.frame_counter, aux.key_seq, true);
+            *counter = FrameCounter(aux.source, aux.frame_counter, aux.key_seq, true);
             if (cast(byte)(key.sequence - _keys[_active_key].sequence) > 0)
                 _active_key = cast(ubyte)(key - _keys.ptr);
         }
         else if (_state == NwkState.up)
             return; // only the network key itself travels without network security
 
-        if (is_nwk_broadcast(hdr.dst) && !note_broadcast(hdr.src, hdr.sequence))
+        if (!broadcast && hdr.dst != _address)
+        {
+            if (hdr.security && mhr.dst.ul == _address)
+                relay(hdr, content);
             return;
+        }
+
+        // a route request is told apart by its discovery, not by the broadcast it rode in on
+        bool request = hdr.type == NwkFrameType.command && hdr.security && content.length != 0 && content[0] == NwkCommand.route_request;
+        if (broadcast && !request)
+        {
+            if (!note_broadcast(hdr.src, hdr.sequence))
+                return;
+            if (_router && hdr.security && hdr.radius > 1)
+            {
+                NwkHeader onward = hdr;
+                --onward.radius;
+                hold(onward, content, TxKind.relay, 0, getTime() + msecs(rand() % broadcast_jitter), false);
+            }
+        }
+
+        if (hdr.source_route)
+        {
+            RoutingTables.Route* r = _routes.route(hdr.src);
+            if (r && !(r.flags & RouteFlags.no_record_table))
+                r.flags &= ~RouteFlags.record_required;
+        }
 
         if (hdr.type == NwkFrameType.command)
         {
             if (hdr.security)
-                on_command(hdr, content);
+                on_command(hdr, content, cast(ushort)mhr.src.ul, lqi);
         }
         else
             _on_data(hdr, content, hdr.security, lqi, rssi);
     }
 
-    void on_command(ref const NwkHeader hdr, const(ubyte)[] payload)
+    void on_command(ref const NwkHeader hdr, const(ubyte)[] payload, ushort sender, ubyte lqi)
     {
         if (payload.length < 1)
             return;
@@ -713,18 +958,69 @@ private:
                     if (hdr.dst == _address && (hdr.src == _parent || hdr.src == 0x0000))
                         fail("told to leave the network");
                 }
-                else if (hdr.src == _parent)
+                else if (!_router && hdr.src == _parent)
                     fail("the parent left the network");
+                break;
+
+            case NwkCommand.route_request:
+            {
+                if (!_router)
+                    break;
+                ubyte cost;
+                RequestAction action = _routes.on_route_request(_address, hdr.src, sender, lqi, payload, getTime(), cost);
+                if (action == RequestAction.reply)
+                {
+                    ubyte[8] reply = [NwkCommand.route_reply, 0, payload[2], cast(ubyte)hdr.src, cast(ubyte)(hdr.src >> 8),
+                                      cast(ubyte)_address, cast(ubyte)(_address >> 8), _routes.cost(sender, lqi)];
+                    NwkHeader command = originate(sender, NwkFrameType.command, nwk_max_radius);
+                    enqueue(sender, command, reply[], TxKind.frame, 0);
+                }
+                else if (action == RequestAction.relay && hdr.radius > 1 && payload.length <= max_payload)
+                {
+                    ubyte[max_payload] request = void;
+                    request[0 .. payload.length] = payload[];
+                    request[5] = cost;
+                    NwkHeader onward = hdr;
+                    --onward.radius;
+                    hold(onward, request[0 .. payload.length], TxKind.relay, 0, getTime() + msecs(rand() % broadcast_jitter), false);
+                }
+                break;
+            }
+
+            case NwkCommand.route_reply:
+            {
+                if (!_router || hdr.dst != _address || payload.length > max_payload)
+                    break;
+                ushort forward_to;
+                ubyte cost;
+                if (!_routes.on_route_reply(_address, sender, lqi, payload, getTime(), forward_to, cost))
+                    break;
+                if (forward_to != RoutingTables.none)
+                {
+                    ubyte[max_payload] reply = void;
+                    reply[0 .. payload.length] = payload[];
+                    reply[7] = cost;
+                    NwkHeader command = originate(forward_to, NwkFrameType.command, cast(ubyte)(hdr.radius > 1 ? hdr.radius - 1 : 1));
+                    enqueue(forward_to, command, reply[0 .. payload.length], TxKind.frame, 0);
+                }
+                release_held(getTime(), cast(ushort)(payload[5] | (payload[6] << 8)));
+                break;
+            }
+
+            case NwkCommand.link_status:
+                if (_router && sender == hdr.src)
+                    _routes.on_link_status(_address, sender, lqi, payload);
                 break;
 
             case NwkCommand.network_status:
             {
                 if (payload.length < 4)
                     break;
-                enum ubyte address_conflict = 0x0D;
                 ushort subject = cast(ushort)(payload[2] | (payload[3] << 8));
-                if (payload[1] == address_conflict && subject == _address)
+                if (payload[1] == NwkStatus.address_conflict && subject == _address)
                     fail("our network address is in conflict");
+                else if (_router && hdr.dst == _address && payload[1] != NwkStatus.address_conflict)
+                    _routes.drop_route(subject);
                 else
                     log_debugf("zigbee.nwk", "network status {0,02x} for {1,04x} from {2,04x}", payload[1], subject, hdr.src);
                 break;
@@ -756,6 +1052,20 @@ private:
                 return &k;
         }
         return null;
+    }
+
+    FrameCounter* find_counter(ref const ubyte[8] source)
+    {
+        FrameCounter* empty;
+        foreach (ref c; _counters)
+        {
+            if (c.valid && c.source == source)
+                return &c;
+            if (!c.valid && !empty)
+                empty = &c;
+        }
+        // a full table refuses a new source; forgetting one it holds would reopen that source to replay
+        return empty;
     }
 
     bool note_broadcast(ushort src, ubyte sequence)
@@ -869,9 +1179,9 @@ unittest
     static immutable EUI64 parent_eui = EUI64(0x18, 0x17, 0x16, 0x15, 0x14, 0x13, 0x12, 0x11);
 
     // a frame as the parent, which is also the trust center, would put it on the air
-    static size_t parent_frame(ubyte[] buffer, ushort mac_dst, ref const NwkHeader hdr, const(ubyte)[] payload, uint counter)
+    static size_t parent_frame(ubyte[] buffer, ushort mac_dst, ref const NwkHeader hdr, const(ubyte)[] payload, uint counter, ushort mac_src = 0x0000)
     {
-        size_t mac = format_mac_data_header(buffer, cast(ubyte)counter, pan, mac_dst, 0x0000, false);
+        size_t mac = format_mac_data_header(buffer, cast(ubyte)counter, pan, mac_dst, mac_src, false);
         ubyte[] nwk = buffer[mac .. $];
         size_t header = hdr.format(nwk);
         if (!hdr.security)
@@ -903,13 +1213,33 @@ unittest
         return nwk[header + security .. header + security + length];
     }
 
+    // the network key as the trust center sends it: without network security, under the key-transport key of the well-known link key
+    static size_t transport_key(ubyte[] command, EUI64 self)
+    {
+        command[0] = 0x21;
+        command[1] = 0x10;
+        AuxHeader transport;
+        transport.control = 0x20 | (SecurityKeyId.key_transport << 3);
+        transport.frame_counter = 1;
+        transport.source = parent_eui.b;
+        assert(transport.format(command[2 .. $]) == 13);
+        command[15] = 0x05;
+        command[16] = 0x01;
+        command[17 .. 33] = network_key;
+        command[33] = key_sequence;
+        command[34 .. 42] = self.b;
+        command[42 .. 50] = parent_eui.b;
+        ubyte[16] key = derive_key(default_link_key, SecurityKeyId.key_transport);
+        return secure_frame(key, command[0 .. 54], 2, 15, 35, transport);
+    }
+
     TestRadio radio = Collection!TestRadio().alloc("zigbee-nwk-test-radio");
     Collection!TestRadio().add(radio);
     radio.start(EUI64(0x00, 0x12, 0x4B, 0x00, 0x01, 0x02, 0x03, 0x04));
 
     Harness h;
     ApsLayer aps;
-    aps.start(radio, EUI64(), &h.receive, &h.sent, &h.state_changed);
+    aps.start(radio, EUI64(), false, &h.receive, &h.sent, &h.state_changed);
     EUI64 self = aps.nwk.eui;
     assert(self == EUI64(0x04, 0x03, 0x02, 0x01, 0x00, 0x4B, 0x12, 0x00));
 
@@ -948,23 +1278,8 @@ unittest
     assert(aps.nwk.state == NwkState.awaiting_key && h.state == NwkState.awaiting_key);
     assert(aps.nwk.address == assigned && radio.short_address == assigned);
 
-    // the network key arrives without network security, under the key-transport key of the well-known link key
     ubyte[80] command = void;
-    command[0] = 0x21;
-    command[1] = 0x10;
-    AuxHeader transport;
-    transport.control = 0x20 | (SecurityKeyId.key_transport << 3);
-    transport.frame_counter = 1;
-    transport.source = parent_eui.b;
-    assert(transport.format(command[2 .. $]) == 13);
-    command[15] = 0x05;
-    command[16] = 0x01;
-    command[17 .. 33] = network_key;
-    command[33] = key_sequence;
-    command[34 .. 42] = self.b;
-    command[42 .. 50] = parent_eui.b;
-    ubyte[16] transport_key = derive_key(default_link_key, SecurityKeyId.key_transport);
-    assert(secure_frame(transport_key, command[0 .. 54], 2, 15, 35, transport) == 54);
+    assert(transport_key(command[], self) == 54);
 
     NwkHeader hdr;
     hdr.dst = assigned;
@@ -991,7 +1306,7 @@ unittest
     assert(parse_aps_frame(content, parsed) == 8);
     assert(parsed.delivery_mode == APSDeliveryMode.broadcast && parsed.cluster_id == 0x0013 && parsed.profile_id == 0);
     assert(content.length == 20 && content[9 .. 11] == assigned.nativeToLittleEndian && content[11 .. 19] == self.b);
-    assert(content[19] == NwkLayer.capabilities);
+    assert(content[19] == 0x8C && aps.nwk.capabilities == 0x8C);
 
     // a unicast is acknowledged end to end: in flight once the parent has it, complete on the APS ack
     APSFrame data;
@@ -1091,4 +1406,179 @@ unittest
 
     aps.stop(false);
     assert(aps.nwk.state == NwkState.idle && radio.pan_id == wpan_broadcast_pan && radio.short_address == wpan_no_short_address);
+
+    // a router asks for router capacity, and comes up reporting its links instead of asking its parent for a timeout
+    Harness r;
+    aps.start(radio, EUI64(), true, &r.receive, &r.sent, &r.state_changed);
+    frame[0 .. 7] = beacon_header;
+    frame[3 .. 5] = pan.nativeToLittleEndian;
+    frame[7 .. 26] = beacon;
+    radio.receive(frame[0 .. 26], 210);
+    aps.nwk.on_deadline();
+    assert(radio.last.length == 19 && radio.last[18] == 0x8E);
+    aps.nwk.on_deadline();
+    frame[0 .. 3] = response_header;
+    frame[3 .. 5] = pan.nativeToLittleEndian;
+    frame[5 .. 13] = self.b;
+    frame[13 .. 21] = parent_eui.b;
+    frame[21] = MacCommand.association_response;
+    frame[22 .. 24] = assigned.nativeToLittleEndian;
+    frame[24] = 0x00;
+    radio.receive(frame[0 .. 25]);
+    assert(transport_key(command[], self) == 54);
+    hdr = NwkHeader();
+    hdr.dst = assigned;
+    hdr.radius = 30;
+    hdr.sequence = 1;
+    length = parent_frame(frame[], assigned, hdr, command[0 .. 54], 20);
+    before = radio.sent_count;
+    radio.receive(frame[0 .. length]);
+    assert(aps.nwk.state == NwkState.up && aps.nwk.capabilities == 0x8E && radio.sent_count == before + 2);
+
+    static immutable ubyte[2] everyone = [0xFF, 0xFF];
+    static immutable ubyte[5] links = [NwkCommand.link_status, 0x61, 0x00, 0x00, 0x01];
+    assert(radio.last(1)[0] == 0x41 && radio.last(1)[5 .. 7] == everyone);
+    content = open_frame(radio.last(1), sent);
+    assert(sent.type == NwkFrameType.command && sent.dst == nwk_broadcast_routers && sent.radius == 1 && content == links);
+    assert(radio.last[0] == 0x41 && radio.last[5 .. 7] == everyone);
+    content = open_frame(radio.last, sent);
+    assert(sent.dst == nwk_broadcast_rx_on && content[19] == 0x8E);
+
+    // a neighbour is reached directly
+    APSFrame routed;
+    routed.type = APSFrameType.data;
+    routed.dst = 0x0000;
+    routed.dst_endpoint = 1;
+    routed.src_endpoint = 2;
+    routed.cluster_id = 0x0006;
+    routed.profile_id = 0x0104;
+    assert(aps.send(9, routed, body[]) == ZigbeeResult.success);
+    assert(radio.last[0] == 0x61 && radio.last[5 .. 7] == ushort(0x0000).nativeToLittleEndian);
+
+    // anything else waits while a route is discovered, and leaves by the hop the reply came from
+    routed.dst = 0x5000;
+    before = radio.sent_count;
+    assert(aps.send(10, routed, body[]) == ZigbeeResult.success);
+    assert(radio.sent_count == before + 1 && radio.last[5 .. 7] == everyone);
+    content = open_frame(radio.last, sent);
+    assert(sent.type == NwkFrameType.command && sent.dst == nwk_broadcast_routers && content.length == 6);
+    assert(content[0] == NwkCommand.route_request && content[3 .. 5] == ushort(0x5000).nativeToLittleEndian && content[5] == 0);
+    ubyte request_id = content[2];
+
+    NwkHeader link;
+    link.type = NwkFrameType.command;
+    link.security = true;
+    link.dst = nwk_broadcast_routers;
+    link.src = 0x2222;
+    link.radius = 1;
+    link.sequence = 40;
+    static immutable ubyte[5] hears_us = [NwkCommand.link_status, 0x61, 0x21, 0x4E, 0x12];
+    length = parent_frame(frame[], wpan_broadcast_short, link, hears_us[], 21, 0x2222);
+    before = radio.sent_count;
+    radio.receive(frame[0 .. length], 150);
+    assert(radio.sent_count == before);
+
+    ubyte[8] reply = [NwkCommand.route_reply, 0, request_id, 0x21, 0x4E, 0x00, 0x50, 0x01];
+    NwkHeader answer;
+    answer.type = NwkFrameType.command;
+    answer.security = true;
+    answer.dst = assigned;
+    answer.src = 0x2222;
+    answer.radius = 30;
+    answer.sequence = 41;
+    length = parent_frame(frame[], assigned, answer, reply[], 22, 0x2222);
+    radio.receive(frame[0 .. length], 150);
+    assert(radio.sent_count == before + 1 && radio.last[0] == 0x61 && radio.last[5 .. 7] == ushort(0x2222).nativeToLittleEndian);
+    content = open_frame(radio.last, sent);
+    assert(sent.type == NwkFrameType.data && sent.dst == 0x5000 && sent.src == assigned && content[8 .. $] == body);
+    assert(r.tx_tag == 10 && r.tx_states[(r.tx_events - 1) % $] == MessageState.in_flight);
+
+    // another device's frame is carried a hop onward under our own security, until its radius runs out
+    NwkHeader passing;
+    passing.security = true;
+    passing.discover_route = NwkDiscoverRoute.enable;
+    passing.dst = 0x5000;
+    passing.src = 0x0000;
+    passing.radius = 5;
+    passing.sequence = 50;
+    length = parent_frame(frame[], assigned, passing, body[], 23);
+    before = radio.sent_count;
+    size_t delivered = r.received;
+    radio.receive(frame[0 .. length]);
+    assert(radio.sent_count == before + 1 && r.received == delivered);
+    assert(radio.last[0] == 0x61 && radio.last[5 .. 7] == ushort(0x2222).nativeToLittleEndian);
+    content = open_frame(radio.last, sent);
+    assert(sent.dst == 0x5000 && sent.src == 0x0000 && sent.radius == 4 && sent.sequence == 50 && content == body);
+    passing.radius = 1;
+    passing.sequence = 51;
+    length = parent_frame(frame[], assigned, passing, body[], 24);
+    radio.receive(frame[0 .. length]);
+    assert(radio.sent_count == before + 1);
+
+    // a source route names the next relay itself
+    static immutable ubyte[4] path = [0x00, 0x60, 0x21, 0x4E];
+    passing.frame_control |= 0x0400;
+    passing.relays = path[];
+    passing.relay_index = 1;
+    passing.dst = 0x7000;
+    passing.radius = 5;
+    passing.sequence = 52;
+    length = parent_frame(frame[], assigned, passing, body[], 25);
+    radio.receive(frame[0 .. length]);
+    assert(radio.sent_count == before + 2 && radio.last[5 .. 7] == ushort(0x6000).nativeToLittleEndian);
+    content = open_frame(radio.last, sent);
+    assert(sent.dst == 0x7000 && sent.source_route && sent.relay_index == 0 && sent.relays == path && content == body);
+
+    // a broadcast is delivered and, after its jitter, passed on once
+    NwkHeader shout;
+    shout.security = true;
+    shout.dst = nwk_broadcast_rx_on;
+    shout.src = 0x2222;
+    shout.radius = 3;
+    shout.sequence = 60;
+    assert(zdo.format_aps_frame(aps_frame[]) == 8);
+    length = parent_frame(frame[], wpan_broadcast_short, shout, aps_frame[0 .. 11], 26, 0x2222);
+    before = radio.sent_count;
+    radio.receive(frame[0 .. length]);
+    assert(r.received == delivered + 1 && radio.sent_count == before);
+    aps.nwk.release_held(getTime() + 1.seconds);
+    assert(radio.sent_count == before + 1 && radio.last[0] == 0x41 && radio.last[5 .. 7] == everyone);
+    content = open_frame(radio.last, sent);
+    assert(sent.dst == nwk_broadcast_rx_on && sent.src == 0x2222 && sent.radius == 2 && sent.sequence == 60);
+    aps.nwk.release_held(getTime() + 1.seconds);
+    assert(radio.sent_count == before + 1);
+
+    // a route request for us is answered to the hop it came from; one for another device is passed on with the cost so far
+    NwkHeader seek;
+    seek.type = NwkFrameType.command;
+    seek.security = true;
+    seek.dst = nwk_broadcast_routers;
+    seek.src = 0x3333;
+    seek.radius = 10;
+    seek.sequence = 70;
+    static immutable ubyte[6] for_us = [NwkCommand.route_request, 0, 5, 0x21, 0x4E, 0x02];
+    length = parent_frame(frame[], wpan_broadcast_short, seek, for_us[], 27, 0x2222);
+    before = radio.sent_count;
+    radio.receive(frame[0 .. length], 150);
+    assert(radio.sent_count == before + 1 && radio.last[5 .. 7] == ushort(0x2222).nativeToLittleEndian);
+    content = open_frame(radio.last, sent);
+    assert(sent.type == NwkFrameType.command && sent.dst == 0x2222 && content.length == 8 && content[0] == NwkCommand.route_reply);
+    assert(content[2] == 5 && content[3 .. 5] == ushort(0x3333).nativeToLittleEndian && content[5 .. 7] == assigned.nativeToLittleEndian && content[7] == 3);
+
+    static immutable ubyte[6] for_another = [NwkCommand.route_request, 0, 6, 0x00, 0x90, 0x02];
+    seek.sequence = 71;
+    length = parent_frame(frame[], wpan_broadcast_short, seek, for_another[], 28, 0x2222);
+    radio.receive(frame[0 .. length], 150);
+    assert(radio.sent_count == before + 1);
+    aps.nwk.release_held(getTime() + 1.seconds);
+    assert(radio.sent_count == before + 2 && radio.last[5 .. 7] == everyone);
+    content = open_frame(radio.last, sent);
+    assert(sent.src == 0x3333 && sent.radius == 9 && sent.sequence == 71 && content[0] == NwkCommand.route_request && content[5] == 5);
+
+    // leaving is announced to every neighbour
+    aps.stop(true);
+    assert(radio.last[0] == 0x41 && radio.last[5 .. 7] == everyone);
+    content = open_frame(radio.last, sent);
+    assert(content.length == 2 && content[0] == NwkCommand.leave);
+    assert(aps.nwk.state == NwkState.idle);
 }

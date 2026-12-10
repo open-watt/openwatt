@@ -59,14 +59,14 @@ nothrow @nogc:
 
     NwkLayer nwk;
 
-    void start(WpanInterface wpan, EUI64 join_pan, ReceiveHandler on_receive, SentHandler on_sent, StateHandler on_state)
+    void start(WpanInterface wpan, EUI64 join_pan, bool router, ReceiveHandler on_receive, SentHandler on_sent, StateHandler on_state)
     {
         _on_receive = on_receive;
         _on_sent = on_sent;
         _on_state = on_state;
         _counter = cast(ubyte)rand();
         _link_key = default_link_key;
-        nwk.start(wpan, join_pan, &on_nwk_data, &on_nwk_sent, &on_nwk_state);
+        nwk.start(wpan, join_pan, router, &on_nwk_data, &on_nwk_sent, &on_nwk_state);
     }
 
     void stop(bool leave, bool radio = true)
@@ -251,7 +251,7 @@ private:
         frame[header] = cast(ubyte)rand();
         frame[header + 1 .. header + 3] = nwk.address.nativeToLittleEndian;
         frame[header + 3 .. header + 11] = nwk.eui.b;
-        frame[header + 11] = NwkLayer.capabilities;
+        frame[header + 11] = nwk.capabilities;
         nwk.send(nwk_broadcast_rx_on, NwkFrameType.data, frame[0 .. header + 12], 0);
     }
 
