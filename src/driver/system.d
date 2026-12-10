@@ -12,9 +12,10 @@ enum ResetClass : ubyte
 
 public import urt.driver.reset : has_download_mode, system_reset_to_bootloader;
 
-version (MT7621) version (RouterBoot) version = RouterBootNetboot;
+version (MT7621) version (routerboot) version = RouterBootNetboot;
+version (HapAc2) version (routerboot) version = RouterBootNetboot;
 
-version (RouterBootNetboot) public import driver.routerboot : has_netboot, system_reset_to_netboot;
+version (RouterBootNetboot) public import driver.boards.routerboot : has_netboot, system_reset_to_netboot;
 else
 {
     enum bool has_netboot = false;

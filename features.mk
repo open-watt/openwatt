@@ -79,7 +79,7 @@ FS_BACKEND ?= $(if $(filter windows linux ubuntu freebsd,$(OS)),host,$(if $(filt
 FS_MODULES := fs_$(FS_BACKEND) $(if $(filter unittest/linux,$(CONFIG)/$(OS)),fs_littlefs)
 
 # What urt lacks on this platform cannot be selected; a board.mk drops more from its default set with BOARD_WITHOUT.
-override PLATFORM_WITHOUT += $(if $(filter 1,$(USE_MBEDTLS))$(filter windows,$(OS)),,aes_gcm) \
+override PLATFORM_WITHOUT += $(filter-out $(BOARD_MODULES),routerboot) $(if $(filter 1,$(USE_MBEDTLS))$(filter windows,$(OS)),,aes_gcm) \
     $(if $(FS_BACKEND),,fs) $(filter-out $(FS_MODULES),fs_host fs_littlefs fs_spiffs fs_tuya_uf) \
     $(if $(filter windows linux ubuntu,$(OS))$(filter bk7231n bk7231t bl808 esp32 esp32-s2 esp32-s3 esp32-s31 esp32-c2 esp32-c3 esp32-c5 esp32-c6,$(PLATFORM)),,wifi_radio) \
     $(if $(filter windows,$(OS))$(filter bk7231t,$(PLATFORM)),wifi_ap)
@@ -97,7 +97,7 @@ LEGACY_BARRED = $(if $(filter 0,$(MODBUS)),modbus) $(if $(filter 0,$(HTTP_CLIENT
     $(if $(filter 0,$(SFP)),sfp) $(if $(filter 1,$(HEADLESS)),shell)
 
 mod_comma := ,
-MOD_SELECTORS := MODULES WITH WITHOUT BOARD BOARD_WITHOUT PLATFORM_WITHOUT TINY FEATURES HEADLESS MODBUS HTTP_CLIENT HTTP_FILESERVER IPV6 GATEWAY RDP SFP
+MOD_SELECTORS := MODULES WITH WITHOUT BOARD BOARD_MODULES BOARD_WITHOUT PLATFORM_WITHOUT TINY FEATURES HEADLESS MODBUS HTTP_CLIENT HTTP_FILESERVER IPV6 GATEWAY RDP SFP
 LEGACY_CLI := $(foreach v,FEATURES HEADLESS MODBUS HTTP_CLIENT HTTP_FILESERVER IPV6 GATEWAY RDP SFP,$(if $(filter command line,$(origin $v)),$v))
 $(foreach v,$(LEGACY_CLI),$(warning $v= is deprecated; select modules with MODULES$(mod_comma) WITH and WITHOUT))
 $(foreach v,MODULES WITH WITHOUT PLATFORM_WITHOUT BOARD_WITHOUT,$(foreach t,$($v),$(if $(findstring %,$t)$(findstring ?,$t),$(error $v: '$t' is not a module name))))
@@ -105,7 +105,8 @@ $(foreach t,$(filter $(PLATFORM_WITHOUT),$(MODULES) $(WITH)),$(error $t is not a
 
 ifneq ($(origin MODULES),command line)
     $(call mod_root,default,default FEATURES=$(FEATURES),$(if $(filter full,$(FEATURES)),full,$(addsuffix ?,$(filter-out $(PLATFORM_DEFAULT_WITHOUT),$(LEGACY_MODS_$(FEATURES))) $(PLATFORM_WITH))))
-    MOD_ROOTS := default
+    $(call mod_root,board,BOARD=$(BOARD),$(filter-out $(WITHOUT),$(BOARD_MODULES)))
+    MOD_ROOTS := default board
     MOD_LEGACY_BARRED := $(LEGACY_BARRED)
 else ifneq ($(filter FEATURES,$(LEGACY_CLI)),)
     $(error MODULES replaces FEATURES; give one of them)

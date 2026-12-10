@@ -238,8 +238,10 @@ both, `bootloader=` wins.
 
 **Platform notes**
 
-- hEX S: `netboot=` arms RouterBOOT's "try Ethernet once" in its soft_config. The other
-  RouterBOOT boards read their factory data without writing flash, and have no netboot.
+- On hEX S and hAP ac², `/system/boot-mode` prints the current RouterBOOT setting.
+  Use `mode=ethernet`, `flash-then-ethernet`, `ethernet-once`, or `flash` to change it.
+  `/system/reboot netboot=1` requests one Ethernet boot and preserves persistent Ethernet mode.
+  The hAP ax² currently provides read-only factory identity.
 - BL808: `bootloader=` enters the boot ROM's UART/USB download mode, which the vendor flash tools
   speak.
 
