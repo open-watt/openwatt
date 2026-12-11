@@ -579,13 +579,9 @@ void store_secret_material(const(ubyte)[] hash, const(ubyte)[] plain)
 
 static if (has!"fs")
 {
-    alias SecretStoreCompletion = void delegate(Result result) nothrow @nogc;
-
-    // At boot, before any configuration runs.
-    void load_secret_store(SecretStoreCompletion done)
+    // At boot, settled before any configuration runs.
+    void load_secret_store()
     {
-        assert(!g_secret_loaded);
-        g_secret_loaded = done;
         g_secret_file.path = secret_store_file;
         g_secret_file.produce = &g_secret_events.produce;
         g_secret_file.saved = &g_secret_events.saved;
@@ -612,7 +608,6 @@ __gshared Map!(String, Array!ubyte) g_secret_store;
 static if (has!"fs")
 {
     __gshared Persisted g_secret_file;
-    __gshared SecretStoreCompletion g_secret_loaded;
 }
 
 const(char)[] tconcat_hex(const(ubyte)[] bytes)
@@ -650,9 +645,6 @@ static if (has!"fs")
                     continue;
                 g_secret_store.insert(key.make_string(), plain.move);
             }
-            SecretStoreCompletion done = g_secret_loaded;
-            g_secret_loaded = null;
-            done(result);
         }
 
         bool produce(ref MutableString!0 text)

@@ -479,18 +479,8 @@ version (unittest)
         {
             static immutable ubyte[4] hash = [1, 2, 3, 4];
             ubyte[8] plain = [9, 8, 7, 6, 5, 4, 3, cast(ubyte)backend.length];
-            static struct Done
-            {
-                bool set;
-            nothrow @nogc:
-                void settled(Result)
-                {
-                    set = true;
-                }
-            }
-            Done done;
-            load_secret_store(&done.settled);
-            process_file_completions(() => done.set);
+            load_secret_store();
+            wait_for_files();
             store_secret_material(hash[], plain[]);
             process_file_completions(() => secret_store_saved());
             erase_config_revisions(revisions, secret_store_file);
