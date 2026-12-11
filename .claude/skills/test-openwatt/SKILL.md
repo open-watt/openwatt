@@ -7,7 +7,9 @@ description: Testing and debugging OpenWatt — unit tests, runtime test harness
 
 You are helping test and debug the OpenWatt application (the IoT/industrial communications router).
 
-**CRITICAL**: When testing OpenWatt, you MUST use the test tools in the `test/` directory. DO NOT write raw Python code to test - the tools already exist and are more reliable.
+For local runtime tests, use the existing harness in `test/`.
+For testing on physical MikroTik hardware, use the [RouterBOARD skill](../routerboard/SKILL.md)
+for netboot, console verification, and recovery.
 
 ## Two Types of Testing
 
