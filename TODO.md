@@ -452,10 +452,7 @@ in #482, #483 or #484 has run on hardware.
 - Yielded fibres resume once per `Application.update`, and MT7621 yields per 36-byte shift (a 4K
   NOR read is about 114 ticks). Resume them as a regular-priority event per flush before any fibre,
   such as the filesystem worker, does SPI on MT7621.
-- The hEX S RouterBOOT soft_config update erases its sector before programming it.
-  A failed program or power loss can leave the settings sector blank.
-- `nor_program`'s 260-byte frame and `netboot_once`'s 4K `Sector` sit on the stack, a fibre stack
-  when called from one.
+- RouterBOOT soft_config uses a single sector. Losing power during an erase or program can destroy the settings.
 - MT7621 and IPQ6010 claim controllers with a ubyte `atomicExchange`, a masked LL/SC loop on
   MIPS32; use a uint.
 - MT7621 completes inside `spi_submit`, so a callback that resubmits recurses unbounded; `spi_hw_open`
@@ -2627,15 +2624,15 @@ Hanging improvements to the three RouterBOOT boards: the hEX S (RB760iGS, MT7621
 
 #### Every board
 
-- **No board installs itself.** Each runs only as a RAM image that RouterBOOT netboots, armed by
-  hand or, on the hEX S, by `/system/reboot netboot=true`. Writing the image into RouterBOOT's
-  boot filesystem would let a board boot it from flash, and update without a netboot.
-- **`netboot=` works only on the hEX S.** The hAP boards' soft_config is not written: the ac2
-  reads hard_config through QUP SPI, and the ax2 reads the copy RouterBOOT leaves in RAM.
-- **Exercise hAP ac2 RouterBOOT reads on the board.** Check that the QUP SPI transport
-  reads hard_config through the read-only NOR region and recovers the board MAC and serial.
-  The ax2 boot NOR still needs a verified QUP transport. Confirm each board's boot flash
-  geometry and partition layout before adding writes.
+- **Flash installation.** The bench hEX S boots an installed OpenWatt image. Qualify an
+  OpenWatt installer and update path. Cold boot from an installed hAP ac² or ax² image
+  remains unverified.
+- **hAP ac² boot-mode writes.** The shell read `ethernet` and returned from
+  `/system/reboot netboot=1` with that setting intact. Verify a changed setting on
+  hardware and read it back after reset.
+- **hAP ax² boot-mode support.** Identify the boot NOR, verify its erase geometry and
+  match physical `hard_config` against the RAM snapshot before enabling `soft_config` writes.
+
 - **Bring up the hAP ax2 NAND through uRT.** The main storage is 128 MB NAND. The
   IPQ6018 device tree describes QPIC and BAM DMA. A RAM image booted and answered
   over Ethernet, then a read-only probe of the TLMM mux, GCC clocks, and QPIC
@@ -2657,8 +2654,10 @@ Hanging improvements to the three RouterBOOT boards: the hEX S (RB760iGS, MT7621
   ac2's QCA8K or the ax2's PHYs; find one and drop the timer.
 - **The hAP boards duplicate their switch service.** `SwitchService` in `hap_ac2.d` and
   `hap_ax2.d` differ only in how the switch is brought up; share it in `driver.switches`.
-- **The NOR read and the soft_config CRC have no test.** uRT's former on-target test of them was not
-  carried over to `driver.routerboot`.
+- **Restore the on-target settings regression test.** Host tests cover settings-sector
+  validation and recovery from failed writes. Carry the NOR read and CRC check into the
+  RouterBOARD hardware test suite.
+
 - **A crash record keeps no detail.** Each board keeps its reset record in DDR that RouterBOOT
   leaves alone (probed on hardware across a software reset and a watchdog bite), but the record
   holds only the mark: a fault's PC and cause, and an assert's file, line and message, are lost.
@@ -2717,9 +2716,10 @@ also broadcasts console output as UDP.
   image; nothing has broken, but nothing has proven it either.
 - **Flash and persistence.** 16MB SPI NOR: RouterBOOT occupies `0x0-0x40000` (hard_config
   holds the base MAC, soft_config the boot settings), and `0x40000-0x1000000` is a YAFFS2-like
-  "minor" filesystem holding `kernel`. Flash boot needs that written; config persistence needs
-  somewhere that is not RouterBOOT's. Verify `/system/reboot netboot=true` over
-  `driver.flash.nor` on a bench RB760iGS.
+  "minor" filesystem holding `kernel`. Keep config persistence outside RouterBOOT's region.
+  A hardware one-shot netboot through `driver.flash.nor` returned to `flash-then-ethernet`
+  with the original settings-sector checksum.
+
 - **Check the model against the build.** hard_config carries the board code (`RB760iGS`) and the
   RAM size (tag 0x0D); warn when an image runs on a board it was not built for, and take the RAM
   size from there instead of `board.mk`.
@@ -2734,7 +2734,7 @@ also broadcasts console output as UDP.
   since the UserLocal register is optional in MIPS32r2. Native TLS would be cheaper if the
   1004Kc has Config3.ULRI.
 - **The sysroot is hand-built.** picolibc and compiler-rt builtins are built locally per
-  `third_party/urt/platforms/mt7621/README.txt`; CI has no MIPS job.
+  `third_party/urt/platforms/mt7621/README.txt`. CI builds the MIPS release with `BOARD=rb760igs`.
 
 #### hAP ac2
 
@@ -2750,7 +2750,7 @@ telnet console and passes Ethernet loopback on hardware.
   buttons follow the OpenWrt device tree.
 - Verify Ethernet from power-on once an ac2 flash image is available. The RAM image resets ESS,
   checks all descriptor bases cleared, and initializes both queue-zero rings at first open.
-- **`driver.routerboot` holds hAP ac2 board facts**: the NOR's BLSP pins, its search window and copy
+- **`driver.boards.routerboot` holds hAP ac2 board facts**: the NOR's BLSP pins, its search window and copy
   size belong in the board, and `_loaded` caches only success, so a missing hard_config re-reads
   the flash on every call. The whole copy (4 KB on the hEX S, 8 KB on the ac2) stays in BSS to
   serve two tags.

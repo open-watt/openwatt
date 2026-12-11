@@ -231,17 +231,23 @@ implement this, and elsewhere the command reports that the platform has no bootl
 mode and does not reboot. If the bootloader cannot be entered, the command says so and the
 node keeps running.
 
-`netboot=true` restarts into the board's bootloader with a one-shot network boot armed: it asks
-BOOTP/TFTP for an image and falls back to the image in flash when nobody answers. Where the board
-cannot arm one, the command says so and does not reboot. A platform may offer both modes; given
-both, `bootloader=` wins.
+On supported builds, `/system/reboot netboot=1` restarts the node to boot an image
+over the network. The request applies to the next boot and preserves an existing
+persistent network boot setting. If the request fails, the node stays running.
+When both options are given, `bootloader=` takes precedence over `netboot=`.
 
-**Platform notes**
+#### Boot mode
 
-- hEX S: `netboot=` arms RouterBOOT's "try Ethernet once" in its soft_config. The other
-  RouterBOOT boards read their factory data without writing flash, and have no netboot.
-- BL808: `bootloader=` enters the boot ROM's UART/USB download mode, which the vendor flash tools
-  speak.
+On supported builds, `/system/boot-mode` prints the saved boot mode.
+`/system/boot-mode mode=<mode>` saves the mode for the next restart. The command
+leaves the node running.
+
+| Mode | Behavior on reboot |
+| --- | --- |
+| `ethernet` | Request a network image on every boot. |
+| `ethernet-once` | Request a network image on the next boot, then return to flash-first boot. |
+| `flash` | Boot from flash. |
+| `flash-then-ethernet` | Try flash first and request a network image if flash boot fails. |
 
 `/system/identify [duration=<duration>]` shows the identify gesture on the node's status light,
 `system.panel.status`, for `duration` (default `10s`). A node without a status light ignores it.
@@ -660,6 +666,9 @@ expose these properties in addition to the common interface properties above:
 | --- | --- | --- | --- | --- |
 | `cfm-level` | read/write | `0` to `7` | `7` | 802.1ag maintenance level used for CFM loopback. |
 | `mac` | read/write; VLAN read-only | MAC address | driver, parent, or generated address | Address used by the station on its Ethernet segment. |
+
+Where a physical port has a factory MAC, its Ethernet or SFP interface uses that
+address by default. Renaming the interface preserves the port association.
 
 A driver-backed station adopts the driver's address so its source address
 matches the address accepted by the medium. A supported `mac` assignment is

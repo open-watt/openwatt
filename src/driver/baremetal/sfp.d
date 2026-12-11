@@ -72,9 +72,10 @@ protected:
             return CompletionStatus.error;
         }
         set_connected(false);
-        MACAddress hardware;
-        if (port_address(_port, hardware))
-            adopt_mac(hardware);
+        MACAddress address;
+        if (!port_address(_port, address))
+            return CompletionStatus.error;
+        report_port_mac(address);
         set_laser(true);
         return CompletionStatus.complete;
     }

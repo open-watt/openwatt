@@ -14,7 +14,8 @@ import urt.variant : Variant;
 import manager.bootguard : boot_guard_status;
 import manager.saved_config : config_unsaved;
 
-import driver.system : has_download_mode, has_netboot, reset_reason, system_reboot, system_reset_to_bootloader, system_reset_to_netboot;
+import manager.console.command : CommandState;
+import driver.system : has_download_mode, has_netboot, reset_reason, system_reboot, system_reset_to_bootloader;
 
 import manager : get_module, g_app;
 import manager.console.session;
@@ -280,8 +281,17 @@ void show_time(Session session)
     session.write_line(getDateTime());
 }
 
-void reboot(Session session, Nullable!uint bootloader, Nullable!bool netboot, Nullable!bool crash, Nullable!bool hang)
+CommandState reboot(Session session, Nullable!uint bootloader, Nullable!bool netboot, Nullable!bool crash, Nullable!bool hang)
 {
+    static if (has_netboot)
+    {
+        import driver.system : boot_settings_busy;
+        if (boot_settings_busy())
+        {
+            session.write_line("reboot: boot settings operation in progress");
+            return null;
+        }
+    }
     if (crash && crash.value)
     {
         session.write_line("reboot: crashing...");
@@ -300,33 +310,34 @@ void reboot(Session session, Nullable!uint bootloader, Nullable!bool netboot, Nu
             session.write_line("reboot: entering bootloader...");
             if (!system_reset_to_bootloader())
                 session.write_line("reboot: could not enter the bootloader");
-            return;
+            return null;
         }
         else
         {
             session.write_line("reboot: no bootloader mode on this platform");
-            return;
+            return null;
         }
     }
     if (netboot && netboot.value)
     {
         static if (has_netboot)
         {
+            import driver.system : netboot_command;
             session.write_line("reboot: netbooting...");
-            if (!system_reset_to_netboot())
-                session.write_line("reboot: could not arm a netboot");
+            return netboot_command(session);
         }
         else
             session.write_line("reboot: no netboot on this platform");
-        return;
+        return null;
     }
     session.write_line("reboot: rebooting...");
     system_reboot();
+    return null;
 }
 
 version (fs)
 {
-    import manager.console.command : CommandState, CommandCompletionState;
+    import manager.console.command : CommandCompletionState;
 
     CommandState fs_info(Session session)
         => launch(session, FsCommand.Kind.info);

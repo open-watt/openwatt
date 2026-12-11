@@ -129,7 +129,7 @@
     <DCompile Include="src\driver\linux\wifi_ap.d" />
     <DCompile Include="src\driver\linux\wifi_sta.d" />
     <DCompile Include="src\driver\linux\wpa_supplicant.d" />
-    <DCompile Include="src\driver\routerboot\package.d" />
+    <DCompile Include="src\driver\boards\routerboot\package.d" />
     <DCompile Include="src\driver\power\hardware.d" />
     <DCompile Include="src\driver\power\regulator.d" />
     <DCompile Include="src\driver\rtc\pcf85063.d" />

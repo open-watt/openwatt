@@ -544,7 +544,7 @@
     <DCompile Include="src\driver\linux\wpa_supplicant.d">
       <Filter>src\driver\linux</Filter>
     </DCompile>
-    <DCompile Include="src\driver\routerboot\package.d">
+    <DCompile Include="src\driver\boards\routerboot\package.d">
       <Filter>src\driver</Filter>
     </DCompile>
     <DCompile Include="src\driver\power\hardware.d">

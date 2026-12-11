@@ -20,6 +20,7 @@ module = $(eval MODULE_KEYS += $(strip $1))$(eval MOD_REQ_$(strip $1) := $(strip
 umbrella = $(call module,$1,$2)$(eval MOD_UMBRELLAS += $(strip $1))
 owns = $(eval MOD_OWNS_$(strip $1) := $(strip $2))
 
+$(call module, routerboot,    )
 $(call module, shell,         )
 $(call module, sync,          )
 $(call module, profile,       )

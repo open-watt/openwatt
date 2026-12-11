@@ -136,6 +136,12 @@ ModuleRegistration[] collect_modules()
         result ~= collect_module!(driver.boards.smartevse)();
     }
 
+    version (routerboot)
+    {
+        import driver.boards.routerboot;
+        result ~= collect_module!(driver.boards.routerboot)();
+    }
+
     version (HapAc2)
     {
         import driver.boards.hap_ac2;
