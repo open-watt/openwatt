@@ -289,6 +289,15 @@ void run_file_job(ref FileRequest request, const(char)[] path, FileJobFn fn, voi
     submit(request);
 }
 
+// As above, on the mount of an open file.
+void run_file_job(ref FileRequest request, ref File file, FileJobFn fn, void* arg)
+{
+    Command* c = stage(request, CommandKind.job, &file._handle);
+    c.job = fn;
+    c.arg = arg;
+    submit(request);
+}
+
 // Synchronous calls on one mount, available only inside a FileJobFn; paths are full paths below that mount.
 struct FileJob
 {
@@ -298,13 +307,17 @@ nothrow @nogc:
     FileCaps caps() const
         => _mount.backend.ops.caps;
 
-    Result open(ref File file, const(char)[] path, FileOpenMode mode)
+    Result open(ref File file, const(char)[] path, FileOpenMode mode, FileOpenFlags flags = FileOpenFlags.None)
     {
         Command c;
         c.kind = CommandKind.open;
         c.mode = mode;
+        c.flags = flags;
         c.handle = &file._handle;
-        return at(c, path);
+        Result result = at(c, path);
+        if (result)
+            file._handle._mount = _mount;
+        return result;
     }
 
     Result read(ref File file, void[] buffer, out size_t bytes)
@@ -338,7 +351,28 @@ nothrow @nogc:
         Command c;
         c.kind = CommandKind.close;
         c.handle = &file._handle;
+        file._handle._mount = null;
         return call(c);
+    }
+
+    Result write_at(ref File file, const(void)[] data, ulong offset)
+    {
+        Command c;
+        c.kind = CommandKind.write_at;
+        c.handle = &file._handle;
+        c.data = data;
+        c.offset = offset;
+        size_t bytes;
+        Result result = call(c, &bytes);
+        return result && bytes != data.length ? InternalResult.failed : result;
+    }
+
+    Result info(ref FileVolumeInfo volume)
+    {
+        Command c;
+        c.kind = CommandKind.volume_info;
+        c.volume = &volume;
+        return caps & FileCaps.volume_info ? call(c) : InternalResult.unsupported;
     }
 
     Result size(ref File file, out ulong size)

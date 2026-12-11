@@ -413,42 +413,39 @@ version (fs)
                 return null;
             log._path = path.make_string();
             log._limit = queue_limit;
-            log._request.callback = &log.advance;
-            fs.open(log._request, log._file, log._path[], truncate ? fs.FileOpenMode.WriteTruncate : fs.FileOpenMode.Write, fs.FileOpenFlags.Sequential);
+            log._truncate = truncate;
+            log._request.callback = &log.flushed;
+            log.pump();
             return log;
         }
 
         // A record is kept or dropped whole; keep is for one that later records depend on.
         bool append(const(void)[] data, bool keep = false)
         {
-            if (_step >= Step.close || (!keep && _queued.length + data.length > _limit))
+            if (_closing || _dead || (!keep && _queued.length + data.length > _limit))
             {
                 _dropped += data.length;
                 return false;
             }
             _queued ~= cast(const(ubyte)[])data;
-            if (_step == Step.idle)
-                pump();
+            pump();
             return true;
         }
 
         bool dead() const
-            => _step == Step.dead;
+            => _dead;
 
         // length_at receives the bytes logged, as a ulong, at that offset from where the log began.
         void close(uint length_at = uint.max)
         {
             _length_at = length_at;
             _closing = true;
-            if (_step == Step.idle)
-                pump();
-            else if (_step == Step.dead)
-                release();
+            if (_dead && !_request.pending)
+                return release();
+            pump();
         }
 
     private:
-        enum Step : ubyte { open, size, write, patch, idle, close, dead }
-
         fs.FileRequest _request;
         fs.File _file;
         Array!ubyte _queued;
@@ -459,49 +456,62 @@ version (fs)
         ulong _dropped;
         size_t _limit;
         uint _length_at;
-        Step _step;
+        bool _truncate;
         bool _closing;
+        bool _finish;
+        bool _dead;
 
         void pump()
         {
-            if (_queued.length)
-            {
-                swap(_queued, _writing);
-                return submit(Step.write);
-            }
-            if (!_closing)
-                _step = Step.idle;
-            else
-                submit(_length_at == uint.max ? Step.close : Step.patch);
+            if (_request.pending || _dead)
+                return;
+            swap(_queued, _writing);
+            _finish = _closing;
+            if (_writing.length || _finish || !_file.is_open())
+                fs.run_file_job(_request, _path[], &flush, &this);
         }
 
-        void submit(Step next)
+        static fs.Result flush(ref fs.FileJob job, void* arg)
         {
-            _step = next;
-            switch (next)
+            LogFile* log = cast(LogFile*)arg;
+            fs.Result result;
+            if (!log._file.is_open())
             {
-                case Step.size:
-                    return fs.get_size(_request, _file, _origin);
-                case Step.write:
-                    return fs.write_at(_request, _file, _writing[], _origin + _written);
-                case Step.patch:
-                    return fs.write_at(_request, _file, (&_written)[0 .. 1], _origin + _length_at);
-                default:
-                    return fs.close(_request, _file);
+                result = job.open(log._file, log._path[], log._truncate ? fs.FileOpenMode.WriteTruncate : fs.FileOpenMode.Write, fs.FileOpenFlags.Sequential);
+                if (result)
+                    result = job.size(log._file, log._origin);
             }
+            if (result && log._writing.length)
+            {
+                result = job.write_at(log._file, log._writing[], log._origin + log._written);
+                if (result)
+                    log._written += log._writing.length;
+            }
+            if (result && log._finish && log._length_at != uint.max)
+                result = job.write_at(log._file, (&log._written)[0 .. 1], log._origin + log._length_at);
+            if (log._file.is_open() && (log._finish || !result))
+                job.close(log._file);
+            return result;
         }
 
-        void fail()
+        void flushed(ref fs.FileRequest request)
         {
-            log_warning("log", "'", _path, "' failed: ", _request.result);
-            _dropped += _queued.length + _writing.length;
-            _queued.clear();
+            if (!request.result)
+            {
+                log_warning("log", "'", _path, "' failed: ", request.result);
+                _dropped += _queued.length + _writing.length;
+                _queued.clear();
+                _dead = true;
+            }
             _writing.clear();
-            if (_file.is_open())
-                return submit(Step.close);
-            _step = Step.dead;
-            if (_closing)
-                release();
+            if (_dead || _finish)
+            {
+                _dead = true;
+                if (_closing)
+                    release();
+                return;
+            }
+            pump();
         }
 
         void release()
@@ -509,35 +519,6 @@ version (fs)
             if (_dropped)
                 log_warning("log", "'", _path, "' dropped ", _dropped, " bytes");
             free(&this);
-        }
-
-        void advance(ref fs.FileRequest request)
-        {
-            if (_step != Step.close && (!request.result || (_step == Step.write && !request.bytes)))
-                return fail();
-            final switch (_step)
-            {
-                case Step.open:
-                    return submit(Step.size);
-                case Step.size:
-                    return pump();
-                case Step.write:
-                    _written += request.bytes;
-                    _writing.remove(0, request.bytes);
-                    if (_writing.length)
-                        return submit(Step.write);
-                    return pump();
-                case Step.patch:
-                    return submit(Step.close);
-                case Step.close:
-                    _step = Step.dead;
-                    if (_closing)
-                        release();
-                    return;
-                case Step.idle:
-                case Step.dead:
-                    assert(false);
-            }
         }
     }
 }
