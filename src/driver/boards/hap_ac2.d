@@ -3,7 +3,7 @@ module driver.boards.hap_ac2;
 version (HapAc2):
 
 import urt.driver.ethernet : EthLinkInfo;
-import urt.driver.qualcomm.ethernet : set_conduit_link;
+import urt.driver.ipq4018.ethernet : set_conduit_link;
 import urt.driver.timer_queue : next_periodic_deadline;
 import urt.time;
 
