@@ -227,131 +227,270 @@ nothrow @nogc:
     void[] data;
 
     bool pending() const
-        => _step != Step.idle;
+        => _request.pending;
 
     Result result() const
-        => _result;
+        => _request.result;
 
 private:
-    enum Step : ubyte { idle, open, size, read, write, flush, close }
-
     FileRequest _request;
-    File _file;
+    const(char)[] _path;
     const(void)[] _source;
     const(void)[] _tail;
-    ulong _size;
-    Result _result;
-    Step _step;
+    FileOpenMode _mode;
     bool _load;
 
-    void begin(const(char)[] path, FileOpenMode mode)
+    void begin(const(char)[] path)
     {
-        _request.callback = &advance;
-        _result = Result.success;
-        _size = 0;
-        _step = Step.open;
-        open(_request, _file, path, mode);
+        assert(!pending());
+        _path = path;
+        _request.callback = &done;
+        run_file_job(_request, path, &transfer, &this);
     }
 
-    void advance(ref FileRequest request)
+    void done(ref FileRequest)
     {
-        Result result = request.result;
-        if (_step == Step.close)
-            return finish(_result ? result : _result);
-        if (!result)
-        {
-            _result = result;
-            if (_step == Step.open)
-                return finish(result);
-            return step(Step.close);
-        }
-        final switch (_step)
-        {
-            case Step.idle:
-            case Step.close:
-                assert(false);
-            case Step.open:
-                return step(_load ? Step.size : _source.length ? Step.write : Step.flush);
-            case Step.size:
-                if (_size > size_t.max || (data = alloc(cast(size_t)_size)).length != _size)
-                {
-                    _result = InternalResult.no_memory;
-                    return step(Step.close);
-                }
-                _size = 0;
-                return step(data.length ? Step.read : Step.close);
-            case Step.read:
-                _size += request.bytes;
-                return step(request.bytes && _size < data.length ? Step.read : Step.close);
-            case Step.write:
-                _size += request.bytes;
-                if (!request.bytes)
-                    _result = InternalResult.failed;
-                else if (_size == _source.length && _tail.length)
-                {
-                    _source = _tail;
-                    _tail = null;
-                    _size = 0;
-                }
-                return step(!_result ? Step.close : _size < _source.length ? Step.write : Step.flush);
-            case Step.flush:
-                return step(Step.close);
-        }
-    }
-
-    void step(Step next)
-    {
-        _step = next;
-        switch (next)
-        {
-            case Step.size:
-                return get_size(_request, _file, _size);
-            case Step.read:
-                return read(_request, _file, data[cast(size_t)_size .. $]);
-            case Step.write:
-                return write(_request, _file, _source[cast(size_t)_size .. $]);
-            case Step.flush:
-                return flush(_request, _file);
-            default:
-                return close(_request, _file);
-        }
-    }
-
-    void finish(Result result)
-    {
-        _step = Step.idle;
-        _result = result;
-        if (_load)
-        {
-            if (result)
-                data = data[0 .. cast(size_t)_size];
-            else
-            {
-                free(data);
-                data = null;
-            }
-        }
         if (callback)
             callback(this);
     }
+
+    static Result transfer(ref FileJob fs, void* arg)
+    {
+        FileTransfer* t = cast(FileTransfer*)arg;
+        return t._load ? fs.load(t._path, t.data) : fs.save(t._path, t._source, t._tail, t._mode);
+    }
 }
 
-// The path is borrowed until the open completes, a save's data and tail until the callback.
+// The path, a save's data and tail are borrowed until the callback.
 void load_file(ref FileTransfer transfer, const(char)[] path)
 {
-    assert(!transfer.pending());
     transfer.data = null;
     transfer._load = true;
-    transfer.begin(path, FileOpenMode.ReadExisting);
+    transfer.begin(path);
 }
 
 void save_file(ref FileTransfer transfer, const(char)[] path, const(void)[] data, const(void)[] tail = null, FileOpenMode mode = FileOpenMode.WriteTruncate)
 {
-    assert(!transfer.pending());
-    transfer._source = data.length ? data : tail;
-    transfer._tail = data.length ? tail : null;
+    transfer._source = data;
+    transfer._tail = tail;
+    transfer._mode = mode;
     transfer._load = false;
-    transfer.begin(path, mode);
+    transfer.begin(path);
+}
+
+alias FileJobFn = Result function(ref FileJob fs, void* arg) nothrow @nogc;
+
+// Runs fn on the worker of the mount that holds `path`; it reaches only that mount, synchronously, and must not log or touch main-loop state.
+void run_file_job(ref FileRequest request, const(char)[] path, FileJobFn fn, void* arg)
+{
+    Command* c = stage(request, CommandKind.job, null, path);
+    c.job = fn;
+    c.arg = arg;
+    submit(request);
+}
+
+// Synchronous calls on one mount, available only inside a FileJobFn; paths are full paths below that mount.
+struct FileJob
+{
+nothrow @nogc:
+    @disable this(this);
+
+    FileCaps caps() const
+        => _mount.backend.ops.caps;
+
+    Result open(ref File file, const(char)[] path, FileOpenMode mode)
+    {
+        Command c;
+        c.kind = CommandKind.open;
+        c.mode = mode;
+        c.handle = &file._handle;
+        return at(c, path);
+    }
+
+    Result read(ref File file, void[] buffer, out size_t bytes)
+    {
+        Command c;
+        c.kind = CommandKind.read;
+        c.handle = &file._handle;
+        c.buffer = buffer;
+        return call(c, &bytes);
+    }
+
+    Result write(ref File file, const(void)[] data)
+    {
+        Command c;
+        c.kind = CommandKind.write;
+        c.handle = &file._handle;
+        while (data.length)
+        {
+            size_t bytes;
+            c.data = data;
+            Result result = call(c, &bytes);
+            if (!result || !bytes)
+                return result ? InternalResult.failed : result;
+            data = data[bytes .. $];
+        }
+        return Result.success;
+    }
+
+    Result close(ref File file)
+    {
+        Command c;
+        c.kind = CommandKind.close;
+        c.handle = &file._handle;
+        return call(c);
+    }
+
+    Result size(ref File file, out ulong size)
+    {
+        Command c;
+        c.kind = CommandKind.get_size;
+        c.handle = &file._handle;
+        c.value = &size;
+        return call(c);
+    }
+
+    Result flush(ref File file)
+    {
+        Command c;
+        c.kind = CommandKind.flush;
+        c.handle = &file._handle;
+        return call(c);
+    }
+
+    Result remove(const(char)[] path)
+    {
+        Command c;
+        c.kind = CommandKind.remove;
+        return at(c, path);
+    }
+
+    Result rename(const(char)[] source, const(char)[] destination)
+    {
+        if (!(caps & FileCaps.rename) || !local(destination))
+            return InternalResult.unsupported;
+        Command c;
+        c.kind = CommandKind.rename;
+        c.destination = destination;
+        return at(c, source);
+    }
+
+    Result open(ref Directory directory, const(char)[] path, bool for_create = false)
+    {
+        Command c;
+        c.kind = for_create ? CommandKind.open_directory_for_create : CommandKind.open_directory;
+        c.handle = &directory._handle;
+        return at(c, path);
+    }
+
+    Result read(ref Directory directory, ref DirEntry entry, out bool end)
+    {
+        Command c;
+        c.kind = CommandKind.read_directory;
+        c.handle = &directory._handle;
+        c.entry = &entry;
+        return call(c, null, &end);
+    }
+
+    Result close(ref Directory directory)
+    {
+        Command c;
+        c.kind = CommandKind.close_directory;
+        c.handle = &directory._handle;
+        return call(c);
+    }
+
+    // The caller frees data.
+    Result load(const(char)[] path, out void[] data)
+    {
+        File file;
+        Result result = open(file, path, FileOpenMode.ReadExisting);
+        if (!result)
+            return result;
+        ulong length;
+        result = size(file, length);
+        if (result && (length > size_t.max || (data = alloc(cast(size_t)length)).length != length))
+            result = InternalResult.no_memory;
+        size_t total;
+        while (result && total < data.length)
+        {
+            size_t bytes;
+            result = read(file, data[total .. $], bytes);
+            if (!bytes)
+                break;
+            total += bytes;
+        }
+        Result closed = close(file);
+        if (result)
+            result = closed;
+        if (result)
+            data = data[0 .. total];
+        else
+        {
+            free(data);
+            data = null;
+        }
+        return result;
+    }
+
+    Result save(const(char)[] path, const(void)[] data, const(void)[] tail = null, FileOpenMode mode = FileOpenMode.WriteTruncate)
+    {
+        File file;
+        Result result = open(file, path, mode);
+        if (!result)
+            return result;
+        result = write(file, data);
+        if (result)
+            result = write(file, tail);
+        if (result)
+            result = flush(file);
+        Result closed = close(file);
+        return result ? closed : result;
+    }
+
+private:
+    Mount* _mount;
+
+    Result at(ref Command c, const(char)[] path)
+    {
+        if (!local(path))
+            return InternalResult.invalid_parameter;
+        c.path = path;
+        return call(c);
+    }
+
+    bool local(ref const(char)[] path)
+        => normalise(path) && _mount.holds(path);
+
+    Result call(ref Command c, size_t* bytes = null, bool* end = null)
+    {
+        size_t n;
+        bool e;
+        Result result = _mount.backend.ops.perform(_mount.backend.context, c, n, e);
+        if (bytes)
+            *bytes = n;
+        if (end)
+            *end = e;
+        return result;
+    }
+}
+
+// Worker side: runs a submitted command or job, then completes the request.
+void perform_request(ref FileRequest request)
+{
+    Mount* mount = request._mount;
+    Command* c = &request._command;
+    size_t bytes;
+    bool end;
+    Result result;
+    if (c.kind == CommandKind.job)
+    {
+        FileJob fs = FileJob(mount);
+        result = c.job(fs, c.arg);
+    }
+    else
+        result = mount.backend.ops.perform(mount.backend.context, *c, bytes, end);
+    request.complete(result, bytes, end);
 }
 
 bool mount_filesystem(const(char)[] prefix, FileBackend backend)
@@ -455,7 +594,7 @@ enum CommandKind : ubyte
     open, close, read, read_at, write, write_at, get_size, set_size, get_pos, set_pos, flush,
     stat, rename, remove, create_directory, remove_directory,
     open_directory, open_directory_for_create, read_directory, close_directory,
-    format, volume_info,
+    format, volume_info, job,
 }
 
 struct Command
@@ -470,9 +609,11 @@ struct Command
         void[] buffer;
         const(void)[] data;
         const(char)[] destination;
+        FileJobFn job;
     }
     union
     {
+        void* arg;
         ulong* value;
         FileAttributes* attributes;
         FileVolumeInfo* volume;
@@ -527,6 +668,16 @@ nothrow @nogc:
     ushort handles;
     ushort in_flight;
     bool formatting;
+
+    // path is normalised; on a match it is cut to the part below the prefix.
+    bool holds(ref const(char)[] path) const
+    {
+        size_t n = prefix.length;
+        if (n > path.length || (n && n < path.length && path[n] != '/') || prefix[] != path[0 .. n])
+            return false;
+        path = n == path.length ? null : path[n ? n + 1 : 0 .. $];
+        return true;
+    }
 
     pragma(inline, false)
     bool clashes(const(char)[] other, FileBackend other_backend) const

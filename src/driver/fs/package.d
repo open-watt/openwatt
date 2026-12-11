@@ -8,7 +8,7 @@ import urt.result : InternalResult, Result;
 import urt.time : MonoTime;
 
 import manager : EventPriority, register_doorbell, ring;
-import manager.fs : Command, CommandKind, FileRequest, FileVolumeInfo, not_found;
+import manager.fs : Command, CommandKind, FileRequest, FileVolumeInfo, not_found, perform_request;
 
 public import urt.file : DirEntry, FileAttributeFlag, FileAttributes, FileOpenFlags, FileOpenMode;
 
@@ -48,10 +48,11 @@ enum FileCaps : ubyte
     directories = 1 << 4,
 }
 
-// execute never blocks; it completes the request exactly once, from any context, now or later.
+// execute never blocks; it completes the request exactly once, from any context, now or later. perform runs one command on the backend's worker.
 struct FileBackendOps
 {
     void function(void* context, ref FileRequest request) nothrow @nogc execute;
+    Result function(void* context, ref Command command, out size_t bytes, out bool end) nothrow @nogc perform;
     bool function(void* context) nothrow @nogc start;
     void function(void* context) nothrow @nogc stop;
     FileCaps caps;
@@ -126,6 +127,7 @@ template StorageBackend(Backend)
 
     immutable FileBackendOps ops = {
         execute: &execute,
+        perform: &perform,
         start: start_backend,
         stop: &stop,
         caps: cast(FileCaps)(
@@ -148,9 +150,15 @@ template StorageBackend(Backend)
 
     void run(void*, ref FileRequest request)
     {
-        Command* c = &request.command();
-        size_t bytes;
-        bool end;
+        static if (__traits(hasMember, Backend, "format"))
+            if (request.command().kind == CommandKind.format)
+                return Backend.format(request);
+        perform_request(request);
+    }
+
+    Result perform(void*, ref Command command, out size_t bytes, out bool end)
+    {
+        Command* c = &command;
         Result result = Result.success;
         final switch (c.kind)
         {
@@ -213,10 +221,8 @@ template StorageBackend(Backend)
                 close_directory(cast(DirectoryState*)c.handle.state);
                 break;
             case CommandKind.format:
-                static if (__traits(hasMember, Backend, "format"))
-                    return Backend.format(request);
-                else
-                    assert(false);
+            case CommandKind.job:
+                assert(false);
             case CommandKind.volume_info:
                 static if (__traits(hasMember, Backend, "info"))
                 {
@@ -229,7 +235,7 @@ template StorageBackend(Backend)
                     assert(false);
                 break;
         }
-        request.complete(result, bytes, end);
+        return result;
     }
 
 private:

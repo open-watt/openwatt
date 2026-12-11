@@ -12,7 +12,7 @@ import urt.sync.mutex : Mutex;
 import urt.sync.semaphore : Semaphore;
 import urt.thread : Thread, thread_join, thread_spawn;
 
-import manager.fs : Command, CommandKind, FileRequest;
+import manager.fs : Command, CommandKind, FileRequest, perform_request;
 
 import driver.fs : FileBackend, FileBackendOps, FileCaps;
 
@@ -46,21 +46,16 @@ struct HostRoot
     bool mounted;
 }
 
-struct Job
-{
-    void* context;
-    FileRequest* request;
-}
-
 __gshared HostRoot[4] _roots;
 __gshared Thread _worker;
 __gshared Mutex _lock;
 __gshared Semaphore _wake;
-__gshared Array!Job _jobs;
+__gshared Array!(FileRequest*) _jobs;
 __gshared uint _mounts;
 
 immutable FileBackendOps ops = {
     execute: &execute,
+    perform: &perform,
     start: &start,
     stop: &stop,
     caps: cast(FileCaps)(FileCaps.rename | FileCaps.atomic_replace | FileCaps.directories),
@@ -89,9 +84,9 @@ void stop(void* context)
     root.mounted = false;
 }
 
-void execute(void* context, ref FileRequest request)
+void execute(void*, ref FileRequest request)
 {
-    post(Job(context, &request));
+    post(&request);
 }
 
 bool start_worker()
@@ -111,7 +106,7 @@ bool start_worker()
 
 void stop_worker()
 {
-    post(Job());
+    post(null);
     thread_join(_worker);
     _worker = null;
     _jobs.clear();
@@ -119,10 +114,10 @@ void stop_worker()
     _lock.destroy();
 }
 
-void post(Job job)
+void post(FileRequest* request)
 {
     _lock.lock();
-    _jobs.push_back(job);
+    _jobs.push_back(request);
     _lock.unlock();
     _wake.signal();
 }
@@ -133,21 +128,19 @@ void work()
     {
         _wake.wait();
         _lock.lock();
-        Job job = _jobs.pop_front();
+        FileRequest* request = _jobs.pop_front();
         _lock.unlock();
-        if (!job.request)
+        if (!request)
             return;
-        run(job.context, *job.request);
+        perform_request(*request);
     }
 }
 
-void run(void* context, ref FileRequest request)
+Result perform(void* context, ref Command command, out size_t bytes, out bool end)
 {
-    Command* c = &request.command();
+    Command* c = &command;
     const(char)[] root = context ? (cast(HostRoot*)context).path[] : null;
     File* file = c.handle ? cast(File*)c.handle.state : null;
-    size_t bytes;
-    bool end;
     Result result = Result.success;
     final switch (c.kind)
     {
@@ -217,9 +210,10 @@ void run(void* context, ref FileRequest request)
             break;
         case CommandKind.format:
         case CommandKind.volume_info:
+        case CommandKind.job:
             assert(false);
     }
-    request.complete(result, bytes, end);
+    return result;
 }
 
 const(char)[] host_path(const(char)[] root, const(char)[] path)
