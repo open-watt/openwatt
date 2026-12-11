@@ -8,3 +8,6 @@ BOARD_PSRAM_SIZE := 32MB
 
 # The IP101GRI on the RJ45; system.conf creates the interface.
 USE_ETHERNET := 1
+
+# The microSD socket uses the dedicated slot 0 pins and SD_VREF on LDO4.
+BOARD_FATFS_SDMMC = $(if $(filter esp32-p4,$(PLATFORM)),1)

@@ -48,10 +48,20 @@ elseif(OW_FS_BACKEND STREQUAL "spiffs")
     list(APPEND ESP32_SYS_SOURCES "${OW_FS_DIR}/spiffs_glue.c")
 endif()
 
+if(OW_FATFS_SDMMC)
+    set(FATFS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../third_party/fatfs")
+    list(APPEND ESP32_SYS_SOURCES "${OW_FS_DIR}/fatfs_glue.c" "${OW_FS_DIR}/fatfs_sdmmc.c"
+                                  "${FATFS_DIR}/ff.c" "${FATFS_DIR}/ffunicode.c")
+endif()
+
 idf_component_register(SRCS ${ESP32_SYS_SOURCES}
                        INCLUDE_DIRS ""
                        PRIV_REQUIRES ${MAIN_PRIV_REQUIRES}
                        WHOLE_ARCHIVE)
+
+if(OW_FATFS_SDMMC)
+    target_include_directories(${COMPONENT_LIB} PRIVATE "${FATFS_DIR}")
+endif()
 
 if(PRESERVE_NVS)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE OW_PRESERVE_NVS)

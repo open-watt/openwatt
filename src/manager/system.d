@@ -372,8 +372,11 @@ version (fs)
             session.write_line("mount: specify exactly one of region= or path=");
             return;
         }
-        if (mount_filesystem(mountpoint, fs, region ? region.value : null, path ? path.value : null))
+        bool incompatible_region;
+        if (mount_filesystem(mountpoint, fs, region ? region.value : null, path ? path.value : null, &incompatible_region))
             session.write_line("mounted ", fs, " at '", mountpoint, "'");
+        else if (incompatible_region)
+            session.write_line("mount failed: ", fs, " does not support region '", region.value, "'");
         else
             session.write_line("mount failed: ", fs, " at '", mountpoint, "'");
     }

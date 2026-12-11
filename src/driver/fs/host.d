@@ -2,19 +2,16 @@ module driver.fs.host;
 
 version (fs_host):
 
-import urt.array : Array;
 import urt.file;
 import urt.mem : alloc, free;
 import urt.mem.temp : tconcat;
 import urt.result : InternalResult, Result;
 import urt.string : String, make_string;
-import urt.sync.mutex : Mutex;
-import urt.sync.semaphore : Semaphore;
-import urt.thread : Thread, thread_join, thread_spawn;
 
 import manager.fs : Command, CommandKind, FileRequest;
 
 import driver.fs : FileBackend, FileBackendOps, FileCaps;
+import driver.fs.file_worker : acquire_file_worker, release_file_worker, submit_file_job;
 
 nothrow @nogc:
 
@@ -46,18 +43,7 @@ struct HostRoot
     bool mounted;
 }
 
-struct Job
-{
-    void* context;
-    FileRequest* request;
-}
-
 __gshared HostRoot[4] _roots;
-__gshared Thread _worker;
-__gshared Mutex _lock;
-__gshared Semaphore _wake;
-__gshared Array!Job _jobs;
-__gshared uint _mounts;
 
 immutable FileBackendOps ops = {
     execute: &execute,
@@ -68,11 +54,8 @@ immutable FileBackendOps ops = {
 
 bool start(void* context)
 {
-    if (!_mounts++ && !start_worker())
-    {
-        _mounts = 0;
+    if (!acquire_file_worker())
         return false;
-    }
     if (context)
         (cast(HostRoot*)context).mounted = true;
     return true;
@@ -80,8 +63,7 @@ bool start(void* context)
 
 void stop(void* context)
 {
-    if (!--_mounts)
-        stop_worker();
+    release_file_worker();
     if (!context)
         return;
     HostRoot* root = cast(HostRoot*)context;
@@ -90,56 +72,7 @@ void stop(void* context)
 }
 
 void execute(void* context, ref FileRequest request)
-{
-    post(Job(context, &request));
-}
-
-bool start_worker()
-{
-    if (!_lock.init())
-        return false;
-    if (_wake.init())
-    {
-        _worker = thread_spawn(() { work(); });
-        if (_worker)
-            return true;
-        _wake.destroy();
-    }
-    _lock.destroy();
-    return false;
-}
-
-void stop_worker()
-{
-    post(Job());
-    thread_join(_worker);
-    _worker = null;
-    _jobs.clear();
-    _wake.destroy();
-    _lock.destroy();
-}
-
-void post(Job job)
-{
-    _lock.lock();
-    _jobs.push_back(job);
-    _lock.unlock();
-    _wake.signal();
-}
-
-void work()
-{
-    for (;;)
-    {
-        _wake.wait();
-        _lock.lock();
-        Job job = _jobs.pop_front();
-        _lock.unlock();
-        if (!job.request)
-            return;
-        run(job.context, *job.request);
-    }
-}
+    => submit_file_job(&run, context, request);
 
 void run(void* context, ref FileRequest request)
 {

@@ -376,8 +376,9 @@ bool mount_filesystem(const(char)[] prefix, FileBackend backend)
 }
 
 version (Tiny) {} else
-bool mount_filesystem(const(char)[] mountpoint, const(char)[] filesystem, const(char)[] region, const(char)[] path = null)
-    => mount_filesystem(mountpoint, find_file_backend(filesystem, region, path));
+bool mount_filesystem(const(char)[] mountpoint, const(char)[] filesystem, const(char)[] region, const(char)[] path = null,
+    bool* incompatible_region = null)
+    => mount_filesystem(mountpoint, find_file_backend(filesystem, region, path, incompatible_region));
 
 bool unmount_filesystem(const(char)[] prefix)
 {
