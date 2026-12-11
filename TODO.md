@@ -1019,9 +1019,18 @@ Remaining, roughly in order:
   a second function type to prove the composite layout, and high-speed descriptors (the bulk size
   follows the port's maximum speed, with no device qualifier or other-speed configuration).
 - **Backends.** DWC2 (ESP32-S2, S3, P4, S31 if it carries it; STM32 OTG) with the halt-on-NAK
-  channel rotation a scarce channel count needs; ESP32 USB-Serial-JTAG as a fixed-function device
-  port sharing the S3's PHY with OTG, which retires `/stream/usb-serial` and the S2's ROM console;
-  xHCI on MT7621; EHCI on BL616/618; usbfs on Linux.
+  channel rotation a scarce channel count needs, which retires the S2's ROM console
+  (`/stream/usb-serial`); xHCI on MT7621; EHCI on BL616/618; usbfs on Linux.
+- **ESP32 `jtag` port.** The USB-Serial-JTAG backend carries the console. Remaining: the S3's
+  OTG port shares its PHY and needs the hand-over (a `phy` per port, opened exclusively); line
+  state is not reported, though C5, C6, H2, P4 and S31 latch DTR, RTS and line coding with an
+  interrupt each (S3 and C3 do not); a host that suspends the bus reads as gone, as there is no
+  suspend interrupt to tell the two apart; a zero-length OUT packet does not end a receive (the
+  ACM stream receives a packet at a time, so it does not need it); bcdDevice is read from the
+  S3 (0x0101) and C5 (0x0102) only, and the rest report the S3's; a burst of console output
+  larger than the 256-byte capture ring loses what does not fit. Console output still reaches the FIFO directly where the port cannot take it:
+  the ROM's prints, lwIP builds (no `_write_r` wrap), and a P4 whose secondary console is the
+  USB-Serial-JTAG.
 - **Hubs** live in the port's core: `max_peers` grows, the enumerator walks hub ports, and split
   transactions are needed for full and low speed behind a high-speed hub.
 - **OTG** role switching (`role_changed`) has no backend yet.

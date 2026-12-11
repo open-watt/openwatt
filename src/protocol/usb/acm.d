@@ -59,27 +59,20 @@ nothrow @nogc:
     static void bind(USBInterface port, UsbPeer peer, ref Array!ActiveObject functions)
     {
         const(ubyte)[] config = usb_config_descriptor(peer);
-        int comm = -1;
-        for (UsbDescriptors d = UsbDescriptors(config); !d.empty; d.popFront())
+        ubyte comm, data;
+        for (UsbDescriptors d = UsbDescriptors(config); next_acm(d, comm, data); )
         {
-            const(ubyte)[] b = d.front;
-            if (d.type == UsbDescriptorType.interface_ && b.length >= 9)
-                comm = b[3] == 0 && b[5] == UsbClass.cdc && b[6] == cdc_acm ? b[2] : -1;
-            else if (comm >= 0 && d.type == UsbDescriptorType.cs_interface && b.length >= 5 && b[2] == cdc_union)
-            {
-                UsbAcmStream s = Collection!UsbAcmStream().alloc(tconcat(port.name[], ".acm", comm), ObjectFlags.dynamic);
-                if (!s)
-                    continue;
-                s._usb = port;
-                s._peer = peer;
-                s._on_host = true;
-                s._comm = cast(ubyte)comm;
-                s._data = b[4];
-                find_bulk(config, s._data, s._ep_rx, s._ep_tx);
-                Collection!UsbAcmStream().add(s);
-                functions ~= s;
-                comm = -1;
-            }
+            UsbAcmStream s = Collection!UsbAcmStream().alloc(tconcat(port.name[], ".acm", comm), ObjectFlags.dynamic);
+            if (!s)
+                continue;
+            s._usb = port;
+            s._peer = peer;
+            s._on_host = true;
+            s._comm = comm;
+            s._data = data;
+            find_bulk(config, data, s._ep_rx, s._ep_tx);
+            Collection!UsbAcmStream().add(s);
+            functions ~= s;
         }
     }
 
@@ -153,8 +146,16 @@ protected:
         {
             if (port.role != UsbRole.device)
                 return CompletionStatus.continue_;
-            port.export_function(this);
-            _exported = true;
+            if (const(UsbIdentity)* fixed = port.fixed_identity)
+            {
+                if (!mount(fixed.configurations[0]))
+                    return CompletionStatus.error;
+            }
+            else
+            {
+                port.export_function(this);
+                _exported = true;
+            }
         }
         port.subscribe(&on_packet, PacketFilter(type: PacketType.usb, direction: PacketDirection.incoming));
         port.subscribe(&port_signal);
@@ -232,7 +233,7 @@ private:
             port.withdraw_function(this);
             _exported = false;
         }
-        else if (_on_host)
+        else if (_peer.is_valid)
         {
             usb_release_interface(_peer, _data);
             usb_release_interface(_peer, _comm);
@@ -324,6 +325,36 @@ private:
         return true;
     }
 
+    // A fixed-function port's own ACM function, which the silicon presents and answers for.
+    bool mount(const(ubyte)[] config)
+    {
+        UsbDescriptors d = UsbDescriptors(config);
+        if (!next_acm(d, _comm, _data))
+            return false;
+        find_bulk(config, _data, _ep_tx, _ep_rx);
+        return _ep_tx && _ep_rx;
+    }
+
+    // Advances d past the next ACM function of a configuration.
+    static bool next_acm(ref UsbDescriptors d, out ubyte comm, out ubyte data)
+    {
+        int c = -1;
+        for (; !d.empty; d.popFront())
+        {
+            const(ubyte)[] b = d.front;
+            if (d.type == UsbDescriptorType.interface_ && b.length >= 9)
+                c = b[3] == 0 && b[5] == UsbClass.cdc && b[6] == cdc_acm ? b[2] : -1;
+            else if (c >= 0 && d.type == UsbDescriptorType.cs_interface && b.length >= 5 && b[2] == cdc_union)
+            {
+                comm = cast(ubyte)c;
+                data = b[4];
+                d.popFront();
+                return true;
+            }
+        }
+        return false;
+    }
+
     static void find_bulk(const(ubyte)[] config, ubyte interface_, ref ubyte ep_in, ref ubyte ep_out)
     {
         bool selected;
@@ -340,6 +371,19 @@ private:
 
 unittest
 {
+    // ESP32 USB-Serial-JTAG's configuration, read from the silicon
+    static immutable ubyte[98] jtag = [ 9, 2, 98, 0, 3, 1, 0, 0xC0, 0xFA, 8, 0x0B, 0, 2, 0x02, 0x02, 0x00, 0,
+                                        9, 4, 0, 0, 1, 0x02, 0x02, 0x00, 0, 5, 0x24, 0x00, 0x10, 0x01, 4, 0x24, 0x02, 0x02,
+                                        5, 0x24, 0x06, 0, 1, 5, 0x24, 0x01, 0x03, 1, 7, 5, 0x82, 3, 64, 0, 1,
+                                        9, 4, 1, 0, 2, 0x0A, 0x02, 0x00, 0, 7, 5, 0x01, 2, 64, 0, 1, 7, 5, 0x81, 2, 64, 0, 1,
+                                        9, 4, 2, 0, 2, 0xFF, 0xFF, 0x01, 0, 7, 5, 0x02, 2, 64, 0, 1, 7, 5, 0x83, 2, 64, 0, 1 ];
+    UsbDescriptors functions = UsbDescriptors(jtag[]);
+    ubyte comm, data, ep_in, ep_out;
+    assert(UsbAcmStream.next_acm(functions, comm, data) && comm == 0 && data == 1);
+    assert(!UsbAcmStream.next_acm(functions, comm, data));
+    UsbAcmStream.find_bulk(jtag[], 1, ep_in, ep_out);
+    assert(ep_in == 0x81 && ep_out == 0x01);
+
     static if (is(typeof(loopback_host)))
     {
         import urt.mem.pagepool : page_alloc, page_free, Page;

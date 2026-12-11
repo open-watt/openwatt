@@ -153,6 +153,10 @@ nothrow @nogc:
     final UsbPeer host_peer() const pure
         => _host;
 
+    // A fixed-function port's own identity. Its functions mount on the port rather than export to it.
+    final const(UsbIdentity)* fixed_identity() const
+        => _usb.is_open ? usb_port_info(_usb.port).identity : null;
+
     // Device role: a function joins the port's configuration, and the host sees the port reconnect.
     final void export_function(UsbFunction function_)
     {
@@ -292,8 +296,11 @@ private:
     // driver binding it cached for another function set under the same VID:PID.
     bool start_device()
     {
+        UsbPortInfo info = usb_port_info(_usb.port);
+        if (info.identity)
+            return usb_device_start(_usb, null).succeeded;
         UsbConfigBuilder b;
-        b.bulk_max_packet = usb_bulk_max_packet(usb_port_info(_usb.port));
+        b.bulk_max_packet = usb_bulk_max_packet(info);
         static immutable ubyte[9] head = [ 9, UsbDescriptorType.configuration, 0, 0, 0, 1, 0, 0x80, 50 ];
         b.bytes ~= head[];
         foreach (f; _exports[])
