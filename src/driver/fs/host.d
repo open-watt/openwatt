@@ -12,9 +12,9 @@ import urt.sync.mutex : Mutex;
 import urt.sync.semaphore : Semaphore;
 import urt.thread : Thread, thread_join, thread_spawn;
 
-import manager.fs : Command, CommandKind, FileRequest, perform_request;
+import manager.fs : FileHandle, FileRequest, FileVolumeInfo, perform_request;
 
-import driver.fs : FileBackend, FileBackendOps, FileCaps;
+import driver.fs : FileBackend, FileBackendOps, FileCaps, seek_cur, seek_end;
 
 nothrow @nogc:
 
@@ -55,9 +55,23 @@ __gshared uint _mounts;
 
 immutable FileBackendOps ops = {
     execute: &execute,
-    perform: &perform,
     start: &start,
     stop: &stop,
+    open: &host_open,
+    close: &host_close,
+    read: &host_read,
+    write: &host_write,
+    seek: &host_seek,
+    size: &host_size,
+    set_size: &host_set_size,
+    flush: &host_flush,
+    stat: &host_stat,
+    remove: &host_remove,
+    rename: &host_rename,
+    create_directory: &host_create_directory,
+    open_directory: &host_open_directory,
+    read_directory: &host_read_directory,
+    close_directory: &host_close_directory,
     caps: cast(FileCaps)(FileCaps.rename | FileCaps.atomic_replace | FileCaps.directories),
 };
 
@@ -136,84 +150,91 @@ void work()
     }
 }
 
-Result perform(void* context, ref Command command, out size_t bytes, out bool end)
+const(char)[] local(void* context, const(char)[] path)
+    => host_path(context ? (cast(HostRoot*)context).path[] : null, path);
+
+Result host_open(void* context, ref FileHandle handle, const(char)[] path, FileOpenMode mode, FileOpenFlags flags)
 {
-    Command* c = &command;
-    const(char)[] root = context ? (cast(HostRoot*)context).path[] : null;
-    File* file = c.handle ? cast(File*)c.handle.state : null;
-    Result result = Result.success;
-    final switch (c.kind)
-    {
-        case CommandKind.open:
-            result = open_file(*c, host_path(root, c.path));
-            break;
-        case CommandKind.close:
-            close(*file);
-            free(file);
-            break;
-        case CommandKind.read:
-            result = read(*file, c.buffer, bytes);
-            break;
-        case CommandKind.read_at:
-        case CommandKind.write_at:
-        {
-            // ReadFile and WriteFile at an OVERLAPPED offset move a synchronous handle's position.
-            version (Windows)
-                ulong position = get_pos(*file);
-            result = c.kind == CommandKind.read_at ? read_at(*file, c.buffer, c.offset, bytes) : write_at(*file, c.data, c.offset, bytes);
-            version (Windows)
-                set_pos(*file, position);
-            break;
-        }
-        case CommandKind.write:
-            result = write(*file, c.data, bytes);
-            break;
-        case CommandKind.get_size:
-            *c.value = get_size(*file);
-            break;
-        case CommandKind.set_size:
-            result = set_size(*file, c.offset);
-            break;
-        case CommandKind.get_pos:
-            *c.value = get_pos(*file);
-            break;
-        case CommandKind.set_pos:
-            result = set_pos(*file, c.offset);
-            break;
-        case CommandKind.flush:
-            result = flush(*file);
-            break;
-        case CommandKind.stat:
-            result = get_file_attributes(host_path(root, c.path), *c.attributes);
-            break;
-        case CommandKind.rename:
-            result = replace(host_path(root, c.path), host_path(root, c.destination));
-            break;
-        case CommandKind.remove:
-            result = delete_file(host_path(root, c.path));
-            break;
-        case CommandKind.create_directory:
-            result = create_directory(host_path(root, c.path));
-            break;
-        case CommandKind.remove_directory:
-            result = remove_directory(host_path(root, c.path));
-            break;
-        case CommandKind.open_directory:
-        case CommandKind.open_directory_for_create:
-            result = open_directory(*c, host_path(root, c.path));
-            break;
-        case CommandKind.read_directory:
-            end = !read(*cast(Directory*)c.handle.state, *c.entry);
-            break;
-        case CommandKind.close_directory:
-            close_directory(cast(Directory*)c.handle.state);
-            break;
-        case CommandKind.format:
-        case CommandKind.volume_info:
-        case CommandKind.job:
-            assert(false);
-    }
+    File* file = alloc!File();
+    if (!file)
+        return InternalResult.no_memory;
+    Result result = open(*file, local(context, path), mode, flags);
+    if (result)
+        handle.state = file;
+    else
+        free(file);
     return result;
+}
+
+Result host_close(void*, ref FileHandle handle)
+{
+    File* file = cast(File*)handle.state;
+    close(*file);
+    free(file);
+    return Result.success;
+}
+
+Result host_read(void*, ref FileHandle handle, void[] buffer, out size_t bytes)
+    => read(*cast(File*)handle.state, buffer, bytes);
+
+Result host_write(void*, ref FileHandle handle, const(void)[] data, out size_t bytes)
+    => write(*cast(File*)handle.state, data, bytes);
+
+Result host_seek(void*, ref FileHandle handle, long offset, int whence, out ulong position)
+{
+    File* file = cast(File*)handle.state;
+    position = (whence == seek_cur ? get_pos(*file) : whence == seek_end ? get_size(*file) : 0) + offset;
+    return set_pos(*file, position);
+}
+
+Result host_size(void*, ref FileHandle handle, out ulong size)
+{
+    size = get_size(*cast(File*)handle.state);
+    return Result.success;
+}
+
+Result host_set_size(void*, ref FileHandle handle, ulong size)
+    => set_size(*cast(File*)handle.state, size);
+
+Result host_flush(void*, ref FileHandle handle)
+    => flush(*cast(File*)handle.state);
+
+Result host_stat(void* context, const(char)[] path, ref FileAttributes attributes)
+    => get_file_attributes(local(context, path), attributes);
+
+Result host_remove(void* context, const(char)[] path, bool directory)
+    => directory ? remove_directory(local(context, path)) : delete_file(local(context, path));
+
+Result host_rename(void* context, const(char)[] source, const(char)[] destination)
+    => replace(local(context, source), local(context, destination));
+
+Result host_create_directory(void* context, const(char)[] path)
+    => create_directory(local(context, path));
+
+Result host_open_directory(void* context, ref FileHandle handle, const(char)[] path, bool)
+{
+    Directory* dir = alloc!Directory();
+    if (!dir)
+        return InternalResult.no_memory;
+    Result result = open(*dir, local(context, path));
+    if (result)
+        handle.state = dir;
+    else
+        free(dir);
+    return result;
+}
+
+Result host_read_directory(void*, ref FileHandle handle, ref DirEntry entry, out bool end)
+{
+    end = !read(*cast(Directory*)handle.state, entry);
+    return Result.success;
+}
+
+void host_close_directory(void*, ref FileHandle handle)
+{
+    Directory* dir = cast(Directory*)handle.state;
+    close(*dir);
+    free(dir);
 }
 
 const(char)[] host_path(const(char)[] root, const(char)[] path)
@@ -223,19 +244,6 @@ const(char)[] host_path(const(char)[] root, const(char)[] path)
     if (!path.length)
         return root;
     return root[$ - 1] == '/' ? tconcat(root, path) : tconcat(root, '/', path);
-}
-
-Result open_file(ref Command c, const(char)[] path)
-{
-    File* file = alloc!File();
-    if (!file)
-        return InternalResult.no_memory;
-    Result result = open(*file, path, c.mode, c.flags);
-    if (result)
-        c.handle.state = file;
-    else
-        free(file);
-    return result;
 }
 
 Result replace(const(char)[] source, const(char)[] destination)
@@ -279,26 +287,6 @@ Result sync_parent(const(char)[] path)
     close(directory);
     return result;
 }
-
-Result open_directory(ref Command c, const(char)[] path)
-{
-    Directory* dir = alloc!Directory();
-    if (!dir)
-        return InternalResult.no_memory;
-    Result result = open(*dir, path);
-    if (result)
-        c.handle.state = dir;
-    else
-        free(dir);
-    return result;
-}
-
-void close_directory(Directory* dir)
-{
-    close(*dir);
-    free(dir);
-}
-
 
 unittest
 {
