@@ -182,6 +182,10 @@ nothrow @nogc:
     final UsbPeer host_peer() const pure
         => _host;
 
+    // The function a fixed-function port has in silicon, which a stream takes rather than exporting its own.
+    final const(UsbAcmFunction)* fixed_function() const
+        => _usb.is_open ? usb_port_info(_usb.port).fixed : null;
+
     // A PacketType.usb packet is one transfer to its frame's peer. An IN comes back to subscribers as the same packet,
     // its frame holding the status; the callback reports either direction.
     override int transmit(Packet* packet, MessageCallback callback, const(QueuePolicy)* policy)
@@ -277,9 +281,9 @@ private:
     bool start_device()
     {
         static if (usb_gadget_ports)
-            return start_gadget();
-        else
-            return false;
+            if (!fixed_function)
+                return start_gadget();
+        return usb_device_start(_usb, null).succeeded;
     }
 
     void on_event(UsbEvent event, ref const UsbEventInfo info)

@@ -76,7 +76,7 @@ from the [README](../README.md); outstanding work is in [TODO.md](../TODO.md).
 | GoodWe | Working | AA55 vendor protocol decoder and binding. |
 | GPIO and RF433 | Working | Realtime edge sampler (gpio-cdev, pigpiod when present) feeding held series; 433 MHz OOK capture profiles. Transmit is Planned. |
 | I2C | Working | Bus interface for board peripherals. |
-| USB ports | WIP | Host and device ports with CDC ACM serial in both roles, proven on a virtual cable. |
+| USB ports | WIP | Host and device ports with CDC ACM serial in both roles, proven on a virtual cable; the ESP32 USB-Serial-JTAG console runs on hardware. |
 | USB serial | Working | Port registry with USB vendor, product and path metadata; stable by-path naming. |
 
 ## Applications
