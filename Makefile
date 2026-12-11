@@ -436,6 +436,25 @@ endif
 
 # -- Main target -------------------------------------------------------
 
+ifeq ($(PLATFORM),bl618)
+  BL618_RF_BIN := $(OBJDIR)/rf_profile.bin
+  BAREMETAL_OBJS += $(OBJDIR)/rf_profile.o
+  ifneq ($(BL618_RADIO_PROBE_LIBS),)
+    DFLAGS += $(VERSION_FLAG)BL618RadioProbe $(BL618_RADIO_PROBE_FLAGS)
+    DFLAGS += -L--start-group $(addprefix -L,$(BL618_RADIO_PROBE_LIBS)) -L--end-group
+  endif
+  ifeq ($(BL618_WIFI_ADAPTER),1)
+    ifeq ($(and $(BL618_RADIO_PROBE_LIBS),$(BL618_RADIO_FRAME_OBJ)),)
+      $(error BL618_WIFI_ADAPTER requires the probe archives and frame I/O object)
+    endif
+    DFLAGS += $(VERSION_FLAG)BL618WifiAdapter -L--wrap=tcpip_input
+    BAREMETAL_OBJS += $(BL618_RADIO_FRAME_OBJ)
+    ifeq ($(BL618_WIFI_TRACE),1)
+      DFLAGS += $(VERSION_FLAG)BL618WifiTrace
+    endif
+  endif
+endif
+
 BUILD_STAMP = $(OBJDIR)/build.stamp
 # Replaces $(1) with "$$tmp" when the content differs; a concurrent build may publish the same content.
 publish_tmp = { cmp -s "$$tmp" "$(1)" || mv -f "$$tmp" "$(1)" || cmp -s "$$tmp" "$(1)"; }; s=$$?; rm -f "$$tmp"; exit $$s
@@ -514,6 +533,16 @@ $(TARGET): $(IPQ6010_LD) $(BOARD_MAKEFILES)
 $(TARGETDIR)/kernel: $(TARGET) $(ROUTERBOOT_ELF_CHECK)
 	$(BAREMETAL_GCC:-gcc=-objcopy) --strip-all $< $@
 	python3 $(ROUTERBOOT_ELF_CHECK) $@ $(ROUTERBOOT_LOAD_ADDRESS)
+endif
+
+ifeq ($(PLATFORM),bl618)
+$(BL618_RF_BIN): platforms/bl618/m0p-rf.dts tools/bl618-rf-profile.py
+	@mkdir -p $(OBJDIR)
+	python3 tools/bl618-rf-profile.py $< $@
+
+$(OBJDIR)/rf_profile.o: $(BL618_RF_BIN) Makefile
+	printf '%s\n' '.section .rftlv,"a",@progbits' '.incbin "$<"' | \
+		$(BAREMETAL_GCC) $(BAREMETAL_CFLAGS) -x assembler -c -o $@ -
 endif
 
 .PHONY: module-versions windows-props modlint

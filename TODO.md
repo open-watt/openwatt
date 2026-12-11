@@ -335,6 +335,25 @@ and the panel left outstanding.
 - **BL618 urt test images have no console**: urt brings up UART0 only on BL808 M0 (`uart0_early_init`)
   and D0, so an on-target urt unittest image on BL618 prints nothing; OpenWatt's console comes
   from `system.conf`. The M0P Dock's console is TX GPIO23 / RX GPIO22, not the README's 14/15.
+- **M0P Dock runtime USB console**: USB-C connects to the BL618 USB controller. The ROM exposes
+  the download port, but OpenWatt needs an application-mode USB device and CDC ACM stream backend.
+  The vendor CDC probe enumerated and sent data over COM16 on Windows.
+  Verify Windows enumeration, input, output, and unplug/replug before moving the default console.
+- **BL618 / BL808 M0 I2C/SPI**: field-test the shared I2C0 and SPI0 drivers when peripherals are
+  available. Cover I2C repeated starts, NACK, clock stretching and bus recovery, and SPI modes,
+  full duplex and GPIO chip-select timing. Add I2C1 and controller-driven SPI chip select when
+  needed. SDMMC and USB CDC still need BL618 backends.
+- **BL618 radio bring-up**: finish the vendor Wi-Fi adapter and package its RF profile and boot
+  image. Verify a cold boot, AP association, DHCP and sustained traffic before dropping the
+  UART-based watchdog trace. Station WPA2-PSK, a DHCP lease and bidirectional ICMP passed on an independent
+  2.4 GHz AP. The M0P also joined a hidden WPA2 AP pinned by BSSID on channel 11, acquired
+  a DHCP lease and exchanged traffic with its gateway while a Windows client pinged the
+  M0P through its soft AP. Fix AP-first channel following: after the station associated on
+  channel 11 the radio reported 11, but both DS and HT beacon fields still advertised 6,
+  even with the AP-stop-on-association test build. Retest loss after confirming the switch
+  over the air. Add the full OpenWatt BL618 image to CI once its radio build is reproducible.
+  BLE needs the pinned BL616 controller, its HCI transport and a uRT backend.
+  The M0P Dock ADC buttons still need individual press/release checks.
 - **urt's on-target `object` unittest asserts on BL808 M0 and BL618** at `src/object.d:2066` (the
   `Blitted` postblit test), halting the run before any later module; undiagnosed.
 
@@ -445,8 +464,9 @@ in #482, #483 or #484 has run on hardware.
   errata, so only a protocol check catches the corruption; `Job.half_us` would wrap below 2 kHz;
   `timing()` tests run only in an STM32 unittest build CI never executes.
 - MT7621's on-target test needs pull-ups on GPIO3/GPIO4.
-- Further ports: IPQ6010 QUP, BL808/BL618 (refuse combined writes over 4 bytes and packets over
-  256), RP2350, STM32F4 v1. Also a zero-length probe for bus scans and multi-buffer writes.
+- Further ports: IPQ6010 QUP, BL808 D0, RP2350, STM32F4 v1. The BL618 and BL808 M0 I2C0
+  controller refuses combined writes over 4 bytes and data packets over 256 bytes. Also a
+  zero-length probe for bus scans and multi-buffer writes.
 
 **SPI (#483)**
 - Yielded fibres resume once per `Application.update`, and MT7621 yields per 36-byte shift (a 4K
@@ -468,6 +488,10 @@ in #482, #483 or #484 has run on hardware.
 - Tidy: `mt7621/spi.d`'s three-line header, and `spi.d`'s unittest block sits above `private:`.
 
 **SD/MMC (#484)**
+- Add a BL618 SD host backend and read a card on the M0P Dock's native four-bit slot on GPIO10–15.
+  The shared API currently has ESP32 and STM32 backends. Check card identification and sector reads
+  before adding filesystem mounting or writes. The vendor probe returned 113 during the initial
+  application-command handshake with a card of unknown condition. Repeat with a known-good card.
 - A card must be identified and read on ESP32, S3, P4, STM32F4, F7 and H7, covering the F4/F7 DMA
   drain (and 8-byte SCR reads against the INCR4 burst), D0 busy, F7/H7 cache maintenance and the
   card-change debounce on a real socket.

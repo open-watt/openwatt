@@ -32,8 +32,11 @@ nothrow @nogc:
         => _bssid_filter;
     final void bssid_filter(MACAddress value)
     {
+        if (_bssid_filter == value)
+            return;
         _bssid_filter = value;
         mark_set!(typeof(this), "bssid-filter")();
+        restart();
     }
 
     MACAddress bssid() const

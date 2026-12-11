@@ -232,9 +232,20 @@ int main(string[] args)
             }
         }
 
+        version (BL618RadioProbe)
+        {
+            import urt.driver.bl618.wifi_probe : service_wifi_probe;
+            service_wifi_probe();
+        }
+        version (BL618WifiTrace)
+        {
+            import urt.driver.bl618.wifi_trace : trace_checkpoint;
+            trace_checkpoint(3);
+        }
         // handle any expired timers (heartbeat-driven update() lives in here).
         MonoTime next_deadline = g_app.process_due();
 
+        version (BL618WifiTrace) trace_checkpoint(4);
         if (boot.done && reboot_pending())
             break;
 
@@ -242,7 +253,9 @@ int main(string[] args)
             break;
 
         // sleep until either the next timer deadline or an event fires.
+        version (BL618WifiTrace) trace_checkpoint(5);
         g_app.wait_for_wake(next_deadline);
+        version (BL618WifiTrace) trace_checkpoint(6);
         g_app.process_events();
     }
 
@@ -305,6 +318,7 @@ private:
         enum system_conf = "";
 
     version (BK7231N) enum bringup_available = has!"wifi_ap" && has!"inet" && has!"dhcp_server";
+    else version (BL618) enum bringup_available = has!"wifi_ap" && has!"inet" && has!"dhcp_server";
     else enum bringup_available = true;
     static if (bringup_available && __traits(compiles, import("default.conf")))
         static immutable default_conf = import("default.conf");
