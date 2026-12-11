@@ -66,13 +66,48 @@ The CPU port never learns. A group change flushes every learned address in the c
 send 802.1X PAE frames and the reserved addresses -00 to -03 and -0E to the CPU alone. The chip has
 no trap for the others, so each is a static entry in VLAN 0 for the CPU port.
 
+## Boards
+
+| Board | Chip | Front ports |
+|---|---|---|
+| hEX S | MT7621, MT7530 | ether1..5 are MT7530 ports 0..4 |
+| hAP ax2 | IPQ6010 PPE, QCA8075 | ether1..5 are PPE ports 5..1 |
+
+A Qualcomm switch takes its groups at any time and applies them once it is up. The hAP default
+bridges nothing: each jack is a naked port with its own DHCP client, so first boot programs no
+group.
+
 ## Not proven on hardware
 
-An earlier version of the switch object and the MT7530 groups forwarded within a group on a hEX S;
-this version has not run. To check there: the five ports come up once each at boot with no failed
-open in the log, and survive the switch being disabled and enabled; two bridged ports forward to
-each other while they count only broadcasts; two bridges stay apart; a port in no bridge sees none of
-a group's traffic; the bridge's own address answers from every member; a port leaving a bridge is
-isolated again; VLAN-tagged frames cross a group unchanged; a frame to each reserved address,
-01-80-C2-00-00-00 to -0F, tagged and untagged, sent into one grouped port reaches the CPU,
-attributed to that port, and no other port.
+An earlier version of the switch object and the port groups forwarded within a group on the hEX S
+and the hAP ax2. This version has run on the hAP ax2 alone, with one jack cabled: it boots, survives
+a switch restart and group changes, and passes the reserved addresses to the CPU. To check on each
+board:
+
+- the five ports come up once each at boot with no failed open in the log, and survive the switch
+  being disabled and enabled;
+- `ether1..5` are the jacks so labelled, each links alone and reports its own speed, and DHCP
+  completes on each alone;
+- a frame sent on one port leaves no other jack, and two naked jacks do not reach each other;
+- two bridged jacks forward with the bridge's forward counters still, and their broadcasts arrive
+  attributed to the source port;
+- two bridges stay apart, and a jack in no bridge sees none of a group's traffic;
+- the bridge's own address answers from every member;
+- disabling one of two bridged jacks cuts it off from the other, and a jack taken out of the bridge
+  stops receiving its unicast at once;
+- VLAN-tagged frames cross a group unchanged;
+- a frame to each reserved address, 01-80-C2-00-00-00 to -0F, tagged and untagged, sent into one
+  grouped port reaches the CPU, attributed to that port, and no other port.
+
+What the hAP ax2 driver takes from the QSDK U-Boot `ipq6018_edma.c`/`ipq6018_ppe.c`, nss-dp `edma_v1`
+or qca-ssdk `hppe` without proof:
+
+- that a frame to one port bypasses lookup, VSI membership and PORT_BRIDGE_CTRL isolation, which is
+  inferred; no source states it. It uses the port's unicast queue, and RouterBOOT's queue and
+  scheduler tables are trusted as they are;
+- VSIs 6 to 10: no reservation of them was found, and what RouterBOOT does with them is unknown.
+  VSI_TBL should read back a bridged pair at PPE 0x061800 + 0x10 * (6 + the lower port's index):
+  word 0 holds both ports and the CPU in every byte, word 1 has bits 0 and 3, learning, set;
+- the FDB flush (FDB_TBL_OP type 4) when groups change, and that its result count tells a failure;
+- the reserved address table and the APP_CTRL rule that redirects its addresses to the CPU. The rule
+  takes entry 0, whatever RouterBOOT left there.
