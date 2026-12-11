@@ -23,10 +23,8 @@ import manager.saved_config : saved_config_file, valid_saved_config;
 
 static if (has!"fs")
 {
-    import urt.result : Result;
-
     import manager.config_revision : ConfigRevisions, load_config_revision, newest_config_revision;
-    import manager.fs : FileTransfer, load_file;
+    import manager.fs : FileTransfer, load_file, wait_for_files;
     import manager.secret : load_secret_store;
 }
 
@@ -201,25 +199,13 @@ int main(string[] args)
         log_info("system", "Entering main loop");
 
     ObjectRef!Session interactive_session;
-    bool applied;
-    bool startup_pending;
+    bool startup_pending = true;
     int exit_code;
+    if (!reboot_pending() && (!boot.ok || (boot.combined_config.length && !g_app.console.execute_script(startup_session, boot.combined_config.move))))
+        exit_code = -1;
 
-    for (;;)
+    while (exit_code == 0 && !reboot_pending())
     {
-        if (boot.done && !applied)
-        {
-            if (reboot_pending())
-                break;
-            applied = true;
-            if (!boot.ok || (boot.combined_config.length && !g_app.console.execute_script(startup_session, boot.combined_config.move)))
-            {
-                exit_code = -1;
-                break;
-            }
-            startup_pending = true;
-        }
-
         if (startup_pending && startup_session.is_idle())
         {
             startup_pending = false;
@@ -235,10 +221,10 @@ int main(string[] args)
         // handle any expired timers (heartbeat-driven update() lives in here).
         MonoTime next_deadline = g_app.process_due();
 
-        if (boot.done && reboot_pending())
+        if (reboot_pending())
             break;
 
-        if (applied && !startup_pending && interactive_mode && (!interactive_session || !interactive_session.attached()))
+        if (!startup_pending && interactive_mode && (!interactive_session || !interactive_session.attached()))
             break;
 
         // sleep until either the next timer deadline or an event fires.
@@ -284,7 +270,6 @@ nothrow @nogc:
     bool interactive_mode;
     bool stderr_redirected;
     bool ok;
-    bool done;
 
     void start()
     {
@@ -295,7 +280,7 @@ nothrow @nogc:
             if (interactive_mode)
                 append_interactive_session_defaults(combined_config);
         }
-        resume();
+        load();
     }
 
 private:
@@ -311,176 +296,132 @@ private:
     else
         enum default_conf = "";
 
-    enum Stage : ubyte { newest, startup, guard, saved, secrets, system, configuration, defaults, user, finish }
-
-    static if (has!"fs")
-    {
-        ConfigRevisions revisions;
-        FileTransfer file;
-        const(char)[] fallback;
-    }
-    char[] text;
-    char[] conf;
-    BootDecision decision;
-    int newest_revision;
-    int revision;
-    Stage stage;
-    bool has_startup;
-    bool using_saved_config;
-    bool using_defaults;
     bool loaded_configuration;
 
-    void resume()
+    void load()
     {
-        for (;;)
+        BootDecision decision;
+        int newest_revision;
+        int revision;
+        bool using_saved_config;
+        char[] conf = read(config_path, config_path_explicit ? null : "startup.conf");
+        bool has_startup = conf !is null;
+
+        // An explicit --config bypasses the boot guard.
+        if (!config_path_explicit)
         {
-            Stage current = stage;
-            stage = cast(Stage)(current + 1);
-            final switch (current)
+            static if (has!"fs")
             {
-                case Stage.newest:
-                    static if (has!"fs")
-                    {
-                        if (config_path_explicit)
-                            break;
-                        revisions.callback = &revisions_done;
-                        return newest_config_revision(revisions, saved_config_file);
-                    }
-                    else
-                        break;
-
-                case Stage.startup:
-                    if (read(config_path, config_path_explicit ? null : "startup.conf"))
-                        return;
-                    break;
-
-                case Stage.guard:
-                    // An explicit --config bypasses the boot guard; it starts before any script is read.
-                    has_startup = text !is null;
-                    conf = take();
-                    if (config_path_explicit)
-                        break;
-                    return boot_guard_read(&resume);
-
-                case Stage.saved:
-                    if (config_path_explicit)
-                        break;
-                    decision = boot_guard_begin(newest_revision, has_startup);
-                    if (decision.rung > Rung.startup)
+                ConfigRevisions revisions;
+                newest_config_revision(revisions, saved_config_file);
+                wait_for_files(&watchdog_feed);
+                if (revisions.result)
+                    newest_revision = revisions.revision;
+                else
+                    log_warning("system", "cannot list the saved configuration revisions");
+            }
+            boot_guard_read();
+            static if (has!"fs")
+                wait_for_files(&watchdog_feed);
+            decision = boot_guard_begin(newest_revision, has_startup);
+            if (decision.rung > Rung.startup)
+            {
+                free(conf);
+                conf = null;
+            }
+            static if (has!"fs")
+            {
+                if (decision.rung == Rung.saved)
+                {
+                    load_config_revision(revisions, saved_config_file, &valid_saved_config, decision.retire_revision);
+                    wait_for_files(&watchdog_feed);
+                    if (!revisions.result)
+                        log_error("system", "cannot read the saved configuration '", saved_config_file, "'");
+                    else if (revisions.data)
                     {
                         free(conf);
-                        conf = null;
+                        conf = revisions.data;
+                        revisions.data = null;
+                        revision = revisions.revision;
+                        using_saved_config = true;
                     }
-                    static if (has!"fs")
-                    {
-                        if (decision.rung == Rung.saved)
-                            return load_config_revision(revisions, saved_config_file, &valid_saved_config, decision.retire_revision);
-                    }
-                    break;
+                }
+            }
+            boot_guard_loaded(using_saved_config ? Rung.saved : conf ? Rung.startup : Rung.defaults, revision);
+        }
+        else if (conf is null)
+            log_error("system", "config '", config_path, "' could not be loaded");
 
-                case Stage.secrets:
-                    if (!config_path_explicit)
-                        boot_guard_loaded(using_saved_config ? Rung.saved : conf ? Rung.startup : Rung.defaults, revision);
-                    if (conf is null && config_path_explicit)
-                        log_error("system", "config '", config_path, "' could not be loaded");
-                    static if (has!"fs")
-                    {
-                        version (CoreDump)
-                        {
-                            import driver.esp32.crash : export_pending_crash_dump;
-                            export_pending_crash_dump();
-                        }
-                        return load_secret_store(&secrets_ready);
-                    }
-                    else
-                        break;
+        static if (has!"fs")
+        {
+            version (CoreDump)
+            {
+                import driver.esp32.crash : export_pending_crash_dump;
+                export_pending_crash_dump();
+            }
+            load_secret_store();
+            wait_for_files(&watchdog_feed);
+        }
 
-                case Stage.system:
-                    static if (system_conf.length == 0)
-                    {
-                        if (read("conf/system.conf"))
-                            return;
-                    }
-                    break;
+        static if (system_conf.length > 0)
+            append(system_conf);
+        else
+            append(read("conf/system.conf"));
 
-                case Stage.configuration:
-                    static if (system_conf.length > 0)
-                        append(system_conf);
-                    else
-                        append(take());
-                    if (conf !is null)
-                    {
-                        if (using_saved_config)
-                            log_info("system", "using saved configuration '", saved_config_file, "'; startup script skipped");
-                        else if (newest_revision > 0 && decision.rung != Rung.saved)
-                            log_warning("system", "using startup.conf; the saved configuration is skipped by the boot guard");
-                        else static if (default_conf.length > 0)
-                            log_info("system", "using startup.conf from the filesystem; bring-up defaults skipped");
-                        append(conf);
-                        conf = null;
-                        break;
-                    }
-                    if (config_path_explicit)
-                        break;
-                    using_defaults = true;
-                    if (decision.one_shot || (decision.rung == Rung.defaults && (newest_revision || has_startup)))
-                        log_warning("system", "boot guard: running bring-up defaults");
-                    if (read("conf/default.conf", "default.conf"))
-                        return;
-                    break;
-
-                case Stage.defaults:
-                    if (!using_defaults)
-                        break;
-                    if (text !is null)
-                    {
-                        log_info("system", "using default.conf from the filesystem");
-                        append(take());
-                    }
-                    else static if (default_conf.length > 0)
-                    {
-                        log_info("system", "using built-in default.conf");
-                        append(default_conf);
-                    }
-                    break;
-
-                case Stage.user:
-                    if (!decision.one_shot && read("conf/user.conf", "user.conf"))
-                        return;
-                    break;
-
-                case Stage.finish:
-                    append(take());
-                    version (Embedded) {}
-                    else if (interactive_mode)
-                        activate_interactive_session(combined_config);
-                    ok = loaded_configuration || interactive_mode;
-                    if (!loaded_configuration)
-                        log_error("system", "No configuration loaded (tried system.conf, ", config_path, ", startup.conf, conf/default.conf, default.conf, user.conf)");
-                    done = true;
-                    return;
+        if (conf !is null)
+        {
+            if (using_saved_config)
+                log_info("system", "using saved configuration '", saved_config_file, "'; startup script skipped");
+            else if (newest_revision > 0 && decision.rung != Rung.saved)
+                log_warning("system", "using startup.conf; the saved configuration is skipped by the boot guard");
+            else static if (default_conf.length > 0)
+                log_info("system", "using startup.conf from the filesystem; bring-up defaults skipped");
+            append(conf);
+        }
+        else if (!config_path_explicit)
+        {
+            if (decision.one_shot || (decision.rung == Rung.defaults && (newest_revision || has_startup)))
+                log_warning("system", "boot guard: running bring-up defaults");
+            char[] fallback = read("conf/default.conf", "default.conf");
+            if (fallback !is null)
+            {
+                log_info("system", "using default.conf from the filesystem");
+                append(fallback);
+            }
+            else static if (default_conf.length > 0)
+            {
+                log_info("system", "using built-in default.conf");
+                append(default_conf);
             }
         }
+
+        if (!decision.one_shot)
+            append(read("conf/user.conf", "user.conf"));
+
+        version (Embedded) {}
+        else if (interactive_mode)
+            activate_interactive_session(combined_config);
+        ok = loaded_configuration || interactive_mode;
+        if (!loaded_configuration)
+            log_error("system", "No configuration loaded (tried system.conf, ", config_path, ", startup.conf, conf/default.conf, default.conf, user.conf)");
     }
 
-    bool read(const(char)[] path, const(char)[] alternative = null)
+    char[] read(const(char)[] path, const(char)[] alternative = null)
     {
         static if (has!"fs")
         {
-            file.callback = &file_done;
-            fallback = alternative;
+            FileTransfer file;
             load_file(file, path);
-            return true;
+            wait_for_files(&watchdog_feed);
+            if (!file.result && alternative)
+            {
+                load_file(file, alternative);
+                wait_for_files(&watchdog_feed);
+            }
+            return cast(char[])file.data;
         }
         else
-            return false;
-    }
-
-    char[] take()
-    {
-        char[] taken = text;
-        text = null;
-        return taken;
+            return null;
     }
 
     void append(const(char)[] config)
@@ -498,51 +439,6 @@ private:
         free(config);
     }
 
-    static if (has!"fs")
-    {
-        void file_done(ref FileTransfer io)
-        {
-            if (io.result)
-            {
-                text = cast(char[])io.data;
-                io.data = null;
-            }
-            else if (fallback)
-            {
-                const(char)[] path = fallback;
-                fallback = null;
-                return load_file(io, path);
-            }
-            resume();
-        }
-
-        void revisions_done(ref ConfigRevisions io)
-        {
-            if (stage == Stage.startup)
-            {
-                if (io.result)
-                    newest_revision = io.revision;
-                else
-                    log_warning("system", "cannot list the saved configuration revisions");
-            }
-            else if (!io.result)
-                log_error("system", "cannot read the saved configuration '", saved_config_file, "'");
-            else if (io.data)
-            {
-                free(conf);
-                conf = io.data;
-                io.data = null;
-                revision = io.revision;
-                using_saved_config = true;
-            }
-            resume();
-        }
-
-        void secrets_ready(Result)
-        {
-            resume();
-        }
-    }
 }
 
 void append_process_defaults(ref Array!char config, bool log_enabled)

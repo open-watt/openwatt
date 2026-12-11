@@ -46,24 +46,21 @@ enum Duration gesture_window = 5.seconds;
 enum Duration healthy_uptime = 60.seconds;
 
 
-alias BootGuardReady = void delegate() nothrow @nogc;
-
-void boot_guard_read(BootGuardReady ready)
+// The record is in once the load settles; boot waits for it before boot_guard_begin.
+void boot_guard_read()
 {
     static if (file_state)
     {
         _storage = mounted(boot_state_path);
         if (_storage)
         {
-            _ready = ready;
             _state_file.path = boot_state_path;
             _state_file.validate = &valid_boot_state;
             _state_file.produce = &_state_io.produce;
             _state_file.saved = &_state_io.saved;
-            return _state_file.load(&_state_io.loaded);
+            _state_file.load(&_state_io.loaded);
         }
     }
-    ready();
 }
 
 BootDecision boot_guard_begin(int newest_revision, bool has_startup)
@@ -203,7 +200,6 @@ static if (file_state)
     __gshared Persisted _state_file;
     __gshared BootRecord _record;
     __gshared size_t _record_size;
-    __gshared BootGuardReady _ready;
     __gshared bool _storage;
 }
 
@@ -363,9 +359,6 @@ static if (file_state)
                 if (_record_size == BootRecord.sizeof)
                     memcpy(&_record, data.ptr, _record_size);
             }
-            BootGuardReady ready = _ready;
-            _ready = null;
-            ready();
         }
 
         bool produce(ref MutableString!0 bytes)
@@ -592,7 +585,7 @@ unittest
     else static if (file_state)
     {
         import urt.file : host_create_directory = create_directory, host_remove_directory = remove_directory;
-        import manager.fs : FileRequest, FileTransfer, create_directory, delete_file, mount_filesystem, process_file_completions, remove_directory, save_file, unmount_filesystem;
+        import manager.fs : FileRequest, FileTransfer, create_directory, delete_file, mount_filesystem, process_file_completions, remove_directory, save_file, unmount_filesystem, wait_for_files;
         import driver.fs.host : host_backend;
 
         enum root = "bootguard_test.tmp";
@@ -600,24 +593,13 @@ unittest
         assert(mount_filesystem("conf", host_backend(root)));
         scope(exit) _storage = false;
 
-        static struct Ready
-        {
-            bool set;
-        nothrow @nogc:
-            void raise()
-            {
-                set = true;
-            }
-        }
-        Ready ready;
         FileTransfer file;
         FileRequest request;
         void read()
         {
-            ready.set = false;
             _record_size = 0;
-            boot_guard_read(&ready.raise);
-            process_file_completions(() => ready.set);
+            boot_guard_read();
+            wait_for_files();
         }
 
         read();
