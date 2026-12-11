@@ -4,6 +4,7 @@ version (usb):
 
 import urt.array;
 import urt.crc;
+import urt.driver.gpio : gpio_count;
 import urt.driver.usb;
 import urt.lifetime : move;
 import urt.log;
@@ -58,6 +59,7 @@ final class USBInterface : BaseInterface
     alias Properties = AliasSeq!(Prop!("port", port),
                                  Prop!("mode", mode),
                                  Prop!("role", role),
+                                 Prop!("vbus-gpio", vbus_gpio, "host"),
                                  Prop!("vendor-id", vendor_id, "device"),
                                  Prop!("product-id", product_id, "device"),
                                  Prop!("manufacturer", manufacturer, "device"),
@@ -99,6 +101,17 @@ nothrow @nogc:
 
     final UsbRole role() const
         => usb_role(_usb);
+
+    final byte vbus_gpio() const pure
+        => _vbus_gpio;
+    final void vbus_gpio(byte value)
+    {
+        if (_vbus_gpio == value)
+            return;
+        _vbus_gpio = value;
+        mark_set!(typeof(this), "vbus-gpio")();
+        restart();
+    }
 
     final ushort vendor_id() const pure
         => _vendor_id;
@@ -198,7 +211,7 @@ protected:
     override bool validate() const
     {
         int index = usb_find_port(_port[]);
-        if (index < 0)
+        if (index < 0 || _vbus_gpio >= cast(int)gpio_count())
             return false;
         UsbPortInfo info = usb_port_info(cast(ubyte)index);
         final switch (_mode)
@@ -214,6 +227,7 @@ protected:
         ubyte index = cast(ubyte)usb_find_port(_port[]);
         UsbConfig cfg;
         cfg.mode = _mode;
+        cfg.vbus_enable_gpio = _vbus_gpio;
         if (usb_open(_usb, index, cfg, &event_dispatch, cast(void*)this).failed)
         {
             log.error("port ", _port[], " failed to open");
@@ -266,6 +280,7 @@ private:
     ushort _vendor_id;
     ushort _product_id;
     UsbMode _mode;
+    byte _vbus_gpio = -1;
     bool _wakeup_armed;
 
     struct Function
