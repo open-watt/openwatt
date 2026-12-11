@@ -27,6 +27,9 @@ through them and remove sections as they are absorbed.
 - A configuration saved on a hEX S before this change sets `port=N` on `ether1..ether5`; those
   lines are now refused and nothing migrates them. A client that keeps or replays such a
   configuration drops the property.
+- The hAP ax2 no longer has an interface named `switch`. `switch1` on `switch0` creates
+  `ether1..ether5`. By default `ether1` is the WAN with a DHCP client, and `ether2..ether5` are
+  bridged as `lan` on 192.168.4.1/24 with a DHCP server.
 
 ## 2026-12-11: file uploads over an existing file
 
