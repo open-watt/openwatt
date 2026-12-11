@@ -32,6 +32,7 @@ ESP_TARGETS = {
 }
 RETIRED_TARGETS = {"esp32-h2-switch", "esp32-p4", "esp32-p4x"}
 TARGETS = {
+    "bl618": "`PLATFORM=bl618`, M0P base firmware image and static RAM.",
     "bl808": "`PLATFORM=bl808`, combined M0+D0 flash image and M0 static RAM.",
     "rp2350": "`PLATFORM=rp2350`, raw `fw.bin`.",
     "hap-ax2": "`BOARD=hap-ax2`, stripped RouterBOOT `kernel` ELF.",

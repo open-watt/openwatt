@@ -351,7 +351,7 @@ and the panel left outstanding.
   M0P through its soft AP. Fix AP-first channel following: after the station associated on
   channel 11 the radio reported 11, but both DS and HT beacon fields still advertised 6,
   even with the AP-stop-on-association test build. Retest loss after confirming the switch
-  over the air. Add the full OpenWatt BL618 image to CI once its radio build is reproducible.
+  over the air. Extend the base BL618 CI build to the radio-enabled image once its dependencies are reproducible.
   BLE needs the pinned BL616 controller, its HCI transport and a uRT backend.
   The M0P Dock ADC buttons still need individual press/release checks.
 - **urt's on-target `object` unittest asserts on BL808 M0 and BL618** at `src/object.d:2066` (the

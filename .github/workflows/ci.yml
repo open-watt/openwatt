@@ -179,14 +179,17 @@ jobs:
       rb760igs: ${{ steps.measure.outputs.rb760igs }}
       hap-ac2: ${{ steps.measure.outputs.hap-ac2 }}
       hap-ax2: ${{ steps.measure.outputs.hap-ax2 }}
+      bl618: ${{ steps.measure.outputs.bl618 }}
       bl808: ${{ steps.measure.outputs.bl808 }}
       rp2350: ${{ steps.measure.outputs.rp2350 }}
       devebox-h7xx-m: ${{ steps.measure.outputs.devebox-h7xx-m }}
       bk7231n: ${{ steps.measure.outputs.bk7231n }}
     strategy:
       matrix:
-        platform: [bl808, rp2350, stm32h7, bk7231n, mt7621, ipq4018, ipq6010]
+        platform: [bl618, bl808, rp2350, stm32h7, bk7231n, mt7621, ipq4018, ipq6010]
         include:
+          - platform: bl618
+            toolchain: riscv64-unknown-elf
           - platform: bl808
             toolchain: riscv64-unknown-elf
           - platform: mt7621
