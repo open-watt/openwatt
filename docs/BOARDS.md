@@ -85,61 +85,34 @@ deployed core-dump partition layout.
 
 ## Supported boards
 
-Board profiles in the tree. Build with `make esp-idf-build BOARD=<name> CONFIG=release`; the
-output lands in `bin/<platform>_<board>_<config>/`. Each board's `system.conf` wires its
-peripherals and its `default.conf` brings up the HTTP API, sync, OTA and file server, so a fresh
-unit is reachable before it has any credentials. Boards with a radio also open a setup access
-point; a board without one is reachable over its console until a `startup.conf` gives it a
-network.
+Build with `make BOARD=<name> CONFIG=release`. For ESP-IDF builds, use
+`make esp-idf-build BOARD=<name> CONFIG=release`. Release images are in
+`bin/<platform>_<board>_release/`. On MikroTik boards, serve the `kernel` file for RAM netboot.
+
+A board profile’s `system.conf` configures its peripherals. Its `default.conf` sets up
+network access and services for first boot.
 
 | Board | `BOARD=` | Platform | Flash | PSRAM |
 | --- | --- | --- | ---: | ---: |
+| **Appliances** | | | | |
 | SmartEVSE v3.0 | `smartevse-v30` | `esp32` | 4 MB | none |
+| **Routers** | | | | |
+| MikroTik hEX S (RB760iGS) | `rb760igs` | `mt7621` | 16 MB | none |
+| MikroTik hAP ac² | `hap-ac2` | `ipq4018` | 16 MB | none |
+| MikroTik hAP ax² | `hap-ax2` | `ipq6010` | 128 MB | none |
+| **Industrial boards** | | | | |
 | Waveshare ESP32-S3-RS485-CAN | `waveshare-esp32-s3-rs485-can` | `esp32-s3` | 16 MB | 8 MB |
+| JZ-F407VET6 | `jz-f407vet6` | `stm32f4` | 512 KB | none |
+| **Development boards** | | | | |
 | ESP32-S31-Function-CoreBoard-1 | `esp32-s31-function-coreboard-1` | `esp32-s31` | 16 MB | 16 MB |
 | Wireless-Tag WT99P4C5-S1 | `wt99p4c5-s1` | `esp32-p4` | 16 MB | 32 MB |
 | mcudev DevEBox STM32H7XX_M | `devebox-h7xx-m` | `stm32h7` | 2 MB | none |
-| JZ-F407VET6 | `jz-f407vet6` | `stm32f4` | 512 KB | none |
 
-**ESP32-S31-Function-CoreBoard-1** enables the fitted 16 MB octal PSRAM at 200 MHz.
-Its setup AP is at `192.168.4.1`. The RJ45 is `eth1`, a Motorcomm YT8531 on RGMII (`phy=yt8531`), built but not yet run.
-Espressif documents its fitted memory on the [S31 board page](https://esp32-s31.espressif.com/en).
-
-**SmartEVSE v3.0** replaces the stock SmartEVSE firmware in place. The build is `switch-http`,
-headless and tiny, with Modbus, the HTTP client and the file server compiled out, and the
-`SmartEVSE` version set selects the EVSE hardware driver (`/driver/boards/smartevse`), its
-binding, the front panel, and RS485 on UART1. The image is app-only: it retains the stock partition
-table, NVS and SPIFFS, is uploaded through the stock web interface's `/update` page, and the open
-`OpenWatt-SmartEVSE` access point accepts a stock `firmware.bin` back through `/ota` to return the
-unit. The full procedure is in
-[platforms/esp32/boards/smartevse-v30/MIGRATION.md](../platforms/esp32/boards/smartevse-v30/MIGRATION.md).
-
-**Waveshare ESP32-S3-RS485-CAN** is the reference industrial gateway board: RS485 on UART1, CAN
-through the TWAI controller, a PCF85063 RTC on I2C that seeds system time at boot (`startup.conf`
-waits on `object:rtc?state=online` before proceeding), the USB-serial console, LittleFS storage,
-and WiFi running access point and station concurrently alongside BLE scanning. Its setup access
-point is WPA2 (`OpenWatt-Waveshare`, password `openwatt-setup`) and it also opens a telnet
-console.
-
-The STM32 boards build with `make BOARD=<name> CONFIG=release` and flash over the ROM's USB DFU
-with `make BOARD=<name> CONFIG=release stm32-flash`. They bring up only a console on USART1
-(PA9/PA10); no network yet.
-
-**mcudev DevEBox STM32H7XX_M** carries an STM32H743VIT6 with a 25 MHz crystal. It has no BOOT
-button, so K1 (PE3) held through reset enters the ROM bootloader, as does
-`/system/reboot bootloader=1` from a running image.
-
-**JZ-F407VET6** is a Chinese industrial board (RS232, RS485, two CAN ports, RMII Ethernet)
-carrying a Geehy APM32F407VET6, which builds as `stm32f4`. Its image does not fit yet: the
-`switch` build is about 70 KB over the 512 KB flash. DFU is through the BOOT0 jumper.
-
-**Wireless-Tag WT99P4C5-S1** is a WT0132P4-A1 module (ESP32-P4 N16R32, 16 MB flash and 32 MB HEX
-PSRAM) on a carrier with a 10/100 Ethernet port, an ESP32-C5-WROOM-1 for Wi-Fi 6, BLE and
-802.15.4, RS485, an SD slot and MIPI DSI/CSI connectors. `BOARD=` matters more than usual here:
-it selects `esp32-p4`, and an `esp32-p4x` image will not boot this one. The console is
-UART0 out of the USB-C marked USB_UART. The RJ45 is `eth1`, an IP101GRI on the EMAC, and takes an
-address by DHCP out of the box. **The C5 has no driver yet**, so the wire is the only network; its
-SDIO pin map is recorded in `system.conf`.
+- **SmartEVSE v3.0**: Follow the [installation and stock firmware recovery guide](../platforms/esp32/boards/smartevse-v30/MIGRATION.md).
+- **Waveshare ESP32-S3-RS485-CAN**: Connect to the `OpenWatt-Waveshare` setup network with password `openwatt-setup` for console access over Telnet.
+- **Wireless-Tag WT99P4C5-S1**: Use Ethernet with DHCP or the serial console on `USB_UART`. Wireless networking is unavailable.
+- **DevEBox STM32H7XX_M**: Hold K1 through reset or run `/system/reboot bootloader=1`, then flash over USB with `make BOARD=devebox-h7xx-m CONFIG=release stm32-flash`. Use the USART1 console on PA9/PA10.
+- **JZ-F407VET6**: The current image exceeds the available flash.
 
 ## Espressif reference profiles
 

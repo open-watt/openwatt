@@ -99,9 +99,11 @@ from the [README](../README.md); outstanding work is in [TODO.md](../TODO.md).
 | Beken BK7231N/T | WIP | Switch tier; station associates. |
 | STM32 F4, F7, H7 | Alpha | The H7 runs on the DevEBox board (`BOARD=devebox-h7xx-m`): console, a TLSF pool per memory bank with an uncached DMA pool, and ROM DFU recovery from a button or the console. F4 and F7 build but have not run. |
 | RP2350, esp8266 | Alpha | Build targets present; bring-up in progress. |
-| MediaTek MT7621A (MikroTik hEX S) | Alpha | Bare-metal, netbooted through RouterBOOT; unit tests pass on hardware, ether1..5 as switch ports. |
-| Qualcomm IPQ4018 (MikroTik hAP ac2) | Alpha | Bare-metal RAM image netbooted through RouterBOOT; DHCP and the telnet console on the CPU conduit, the five jacks as one switch domain. No Wi-Fi. |
-| Qualcomm IPQ6010 (MikroTik hAP ax2) | Alpha | Bare-metal RAM image netbooted through RouterBOOT; DHCP and the telnet console on the CPU conduit, the jacks as one switch domain. No Wi-Fi. |
+| MikroTik hEX S (MT7621A) | Alpha | Five copper switch ports and SFP. Hardware unit tests pass. RouterBOOT RAM netboot and boot-mode CLI. |
+| MikroTik hAP ac² (IPQ4018) | Alpha | Five jacks share one switch interface. RouterBOOT RAM netboot and boot-mode CLI. DHCP and telnet verified. Wi-Fi unsupported. |
+| MikroTik hAP ax² (IPQ6010) | Alpha | Five jacks share one switch interface. RouterBOOT RAM netboot via RES/WPS. DHCP and telnet verified. Boot-mode writes and Wi-Fi remain pending. |
+
+See [supported boards](BOARDS.md#supported-boards) and the [boot-mode commands](CLI.md#boot-mode).
 
 ## Device support
 

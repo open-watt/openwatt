@@ -2624,10 +2624,15 @@ Hanging improvements to the three RouterBOOT boards: the hEX S (RB760iGS, MT7621
 
 #### Every board
 
-- **No board installs itself.** Each runs only as a RAM image that RouterBOOT netboots, armed by
-  hand or, on the hEX S, by `/system/reboot netboot=true`. Writing the image into RouterBOOT's
-  boot filesystem would let a board boot it from flash, and update without a netboot.
-- **hAP ax2 boot-mode support.** Identify its boot NOR, confirm erase geometry and match hard_config against the RAM snapshot before enabling soft_config writes.
+- **Flash installation.** The bench hEX S boots an installed OpenWatt image. Qualify an
+  OpenWatt installer and update path. Cold boot from an installed hAP ac² or ax² image
+  remains unverified.
+- **hAP ac² boot-mode writes.** The shell read `ethernet` and returned from
+  `/system/reboot netboot=1` with that setting intact. Verify a changed setting on
+  hardware and read it back after reset.
+- **hAP ax² boot-mode support.** Identify the boot NOR, verify its erase geometry and
+  match physical `hard_config` against the RAM snapshot before enabling `soft_config` writes.
+
 - **Bring up the hAP ax2 NAND through uRT.** The main storage is 128 MB NAND. The
   IPQ6018 device tree describes QPIC and BAM DMA. A RAM image booted and answered
   over Ethernet, then a read-only probe of the TLMM mux, GCC clocks, and QPIC
@@ -2649,8 +2654,10 @@ Hanging improvements to the three RouterBOOT boards: the hEX S (RB760iGS, MT7621
   ac2's QCA8K or the ax2's PHYs; find one and drop the timer.
 - **The hAP boards duplicate their switch service.** `SwitchService` in `hap_ac2.d` and
   `hap_ax2.d` differ only in how the switch is brought up; share it in `driver.switches`.
-- **The NOR read and the soft_config CRC have no test.** uRT's former on-target test of them was not
-  carried over to `driver.boards.routerboot`.
+- **Restore the on-target settings regression test.** Host tests cover settings-sector
+  validation and recovery from failed writes. Carry the NOR read and CRC check into the
+  RouterBOARD hardware test suite.
+
 - **A crash record keeps no detail.** Each board keeps its reset record in DDR that RouterBOOT
   leaves alone (probed on hardware across a software reset and a watchdog bite), but the record
   holds only the mark: a fault's PC and cause, and an assert's file, line and message, are lost.
@@ -2709,9 +2716,10 @@ also broadcasts console output as UDP.
   image; nothing has broken, but nothing has proven it either.
 - **Flash and persistence.** 16MB SPI NOR: RouterBOOT occupies `0x0-0x40000` (hard_config
   holds the base MAC, soft_config the boot settings), and `0x40000-0x1000000` is a YAFFS2-like
-  "minor" filesystem holding `kernel`. Flash boot needs that written; config persistence needs
-  somewhere that is not RouterBOOT's. Verify `/system/reboot netboot=true` over
-  `driver.flash.nor` on a bench RB760iGS.
+  "minor" filesystem holding `kernel`. Keep config persistence outside RouterBOOT's region.
+  A hardware one-shot netboot through `driver.flash.nor` returned to `flash-then-ethernet`
+  with the original settings-sector checksum.
+
 - **Check the model against the build.** hard_config carries the board code (`RB760iGS`) and the
   RAM size (tag 0x0D); warn when an image runs on a board it was not built for, and take the RAM
   size from there instead of `board.mk`.
@@ -2726,7 +2734,7 @@ also broadcasts console output as UDP.
   since the UserLocal register is optional in MIPS32r2. Native TLS would be cheaper if the
   1004Kc has Config3.ULRI.
 - **The sysroot is hand-built.** picolibc and compiler-rt builtins are built locally per
-  `third_party/urt/platforms/mt7621/README.txt`; CI has no MIPS job.
+  `third_party/urt/platforms/mt7621/README.txt`. CI builds the MIPS release with `BOARD=rb760igs`.
 
 #### hAP ac2
 
