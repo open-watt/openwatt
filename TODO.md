@@ -2692,8 +2692,7 @@ also broadcasts console output as UDP.
   - Unclaimed ports stay powered and merely isolated; power their PHYs down once the netconsole is gone.
   - Receive trusts the frame engine's special-tag untag (`rxd2` VTAG, port in `rxd3`). 802.1Q frames on a
     front port pass inline both ways (ether1.3 takes a DHCP lease); 802.1ad is untested.
-  - DMA buffers are uncached and transmit waits for each release; move to cached buffers with MIPS L1/L2
-    cache maintenance and reclaim from the release ring.
+  - Reclaim TX asynchronously from the release ring. Transmit currently waits for each release.
 - **sfp1 has never linked over fibre.** GE2 and the AR8033 behind the cage are driven (urt#347)
   and a UF-INSTANT GPON stick links and passes traffic, but the bench's BiDi BX10 module needs a
   BX-U partner, so an optical link on sfp1 is untested. The AR8033's cage side speaks
@@ -2745,7 +2744,10 @@ telnet console and passes Ethernet loopback on hardware.
 - **The KPSS watchdog's cause bit does not survive to the next boot** on the ac2 or the ax2, so a
   bite classifies only through the record's `running` mark, as an unexpected reset. A bark
   interrupt ahead of the bite could write a `watchdog` mark into the record.
-- Validate on-demand DMA allocation under concurrent traffic on all three boards. Follow up with cached Ethernet payload buffers and TX/RX cache maintenance at each ownership handoff.
+- Qualify cached Ethernet DMA buffers on all three boards. Exercise simultaneous TX/RX, small and
+  maximum-size frames, and repeated ring wrap. Check the remaining on-demand uncached allocations
+  under that load. The shared page pool requests DMA memory. Audit its users before switching its
+  CPU-only allocations to cached RAM.
 - **The panel bindings are untested on hardware**: the PWR and USR LEDs and the RES/WPS and MODE
   buttons follow the OpenWrt device tree.
 - Verify Ethernet from power-on once an ac2 flash image is available. The RAM image resets ESS,
