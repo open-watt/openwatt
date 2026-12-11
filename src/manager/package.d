@@ -1083,7 +1083,7 @@ nothrow @nogc:
             if (!load)
                 return CompletionStatus.error;
             _profiles.insert(basename.make_string(), ProfileCacheEntry(null, 0, true));
-            load.next_directory();
+            load.start();
             return acquire_profile(basename, profile);
         }
         else
@@ -2157,31 +2157,14 @@ nothrow @nogc:
             free(data);
         }
 
-        void next_directory()
+        void start()
         {
-            if (!search.second.empty || _ends.empty)
-                return finish_search();
-            size_t start = _ends.length > 1 ? _ends[$ - 2] : 0;
-            _length = _ends[$ - 1] - start;
-            _path[0 .. _length] = _pending[start .. $];
-            _depth = _depths[$ - 1];
-            _pending.resize(start);
-            _ends.pop_back();
-            _depths.pop_back();
-            _children.clear();
-            _child_ends.clear();
-            _request.callback = &directory_step;
-            _step = Step.open;
-            fs.open(_request, _directory, _path[0 .. _length]);
+            _request.callback = &done;
+            fs.run_file_job(_request, _pending[0 .. _ends[0]], &walk, &this);
         }
 
     private:
-        enum Step : ubyte { open, read, close }
-
         fs.FileRequest _request;
-        fs.Directory _directory;
-        fs.DirEntry _entry;
-        fs.FileTransfer _transfer;
         Array!char _pending;
         Array!uint _ends;
         Array!ubyte _depths;
@@ -2190,7 +2173,6 @@ nothrow @nogc:
         size_t _length;
         char[MaxProfilePath] _path = void;
         ubyte _depth;
-        Step _step;
 
         void push(const(char)[] path, ubyte depth)
         {
@@ -2199,33 +2181,46 @@ nothrow @nogc:
             _depths ~= depth;
         }
 
-        void directory_step(ref fs.FileRequest request)
+        // A listing is closed before descending: littlefs has very few directory handles.
+        static fs.Result walk(ref fs.FileJob job, void* arg)
         {
-            fs.Result result = request.result;
-            final switch (_step)
+            ProfileLoad* load = cast(ProfileLoad*)arg;
+            ref ProfileSearch search = load.search;
+            while (search.second.empty && !load._ends.empty)
             {
-                case Step.open:
-                    if (!result)
-                    {
+                size_t start = load._ends.length > 1 ? load._ends[$ - 2] : 0;
+                load._length = load._ends[$ - 1] - start;
+                load._path[0 .. load._length] = load._pending[start .. $];
+                load._depth = load._depths[$ - 1];
+                load._pending.resize(start);
+                load._ends.pop_back();
+                load._depths.pop_back();
+                load._children.clear();
+                load._child_ends.clear();
+                fs.Directory directory;
+                if (!job.open(directory, load._path[0 .. load._length]))
+                {
+                    search.incomplete = true;
+                    continue;
+                }
+                fs.DirEntry entry;
+                for (bool end; search.second.empty;)
+                {
+                    if (!job.read(directory, entry, end))
                         search.incomplete = true;
-                        return next_directory();
-                    }
-                    _step = Step.read;
-                    return fs.read(request, _directory, _entry);
-                case Step.read:
-                    if (!result)
-                        search.incomplete = true;
-                    if (!result || request.at_end || !search.second.empty)
+                    else if (!end)
                     {
-                        _step = Step.close;
-                        return fs.close(request, _directory);
+                        load.consider(entry);
+                        continue;
                     }
-                    consider(_entry);
-                    return fs.read(request, _directory, _entry);
-                case Step.close:
-                    descend();
-                    return next_directory();
+                    break;
+                }
+                job.close(directory);
+                load.descend();
             }
+            if (!search.overflow && !search.incomplete && search.second.empty && !search.first.empty)
+                job.load(search.first[], load.data);
+            return fs.Result.success;
         }
 
         void consider(ref const fs.DirEntry entry)
@@ -2245,11 +2240,14 @@ nothrow @nogc:
                 if (_length + 1 + entry.name.length >= MaxProfilePath)
                     search.overflow = true;
                 else
-                    search.found(tconcat(_path[0 .. _length], '/', entry.name));
+                {
+                    _path[_length] = '/';
+                    _path[_length + 1 .. _length + 1 + entry.name.length] = entry.name[];
+                    search.found(_path[0 .. _length + 1 + entry.name.length]);
+                }
             }
         }
 
-        // a listing is closed before descending: littlefs has very few directory handles
         void descend()
         {
             foreach_reverse (i, end; _child_ends[])
@@ -2269,24 +2267,7 @@ nothrow @nogc:
             }
         }
 
-        void finish_search()
-        {
-            if (!search.overflow && !search.incomplete && search.second.empty && !search.first.empty)
-            {
-                _transfer.callback = &profile_loaded;
-                return fs.load_file(_transfer, search.first[]);
-            }
-            finish();
-        }
-
-        void profile_loaded(ref fs.FileTransfer transfer)
-        {
-            data = transfer.data;
-            transfer.data = null;
-            finish();
-        }
-
-        void finish()
+        void done(ref fs.FileRequest)
         {
             if (g_app)
                 g_app.finish_profile_load(this);

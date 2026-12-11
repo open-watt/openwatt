@@ -2083,7 +2083,7 @@ time.
 
 A factory member (no key) is adopted by the first claiming authority: the claim hands the
 fleet key over (the one trust-on-first-use moment), and the member persists its allegiance
-(`{cluster, key}` in `conf/fleet.id`) across reboots, beaconing `adopted` and refusing any
+(`{cluster, key}` in `conf/fleet.id.<revision>`) across reboots, beaconing `adopted` and refusing any
 claim that cannot prove the key. `reset` is the factory reset: it clears the allegiance and
 the node is adoptable again immediately.
 

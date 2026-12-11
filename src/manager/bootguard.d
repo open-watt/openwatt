@@ -13,10 +13,12 @@ import manager.features : has;
 
 static if (has!"fs")
 {
-    import urt.mem : alloc, free, memcpy;
+    import urt.mem : memcpy;
+    import urt.result : Result;
+    import urt.string : MutableString;
 
-    import manager.config_revision : ConfigRevisions, RevisionCompletion, checksum_commit, load_config_revision, save_config_revision;
-    import manager.fs : FileRequest, FileTransfer, delete_file, load_file, missing, mounted, rename_file, save_file;
+    import manager.config_revision : Persisted;
+    import manager.fs : mounted;
 }
 
 import driver.system : ResetClass, ImageId, OtaImage, reset_class, reset_reason, ota_running_image, ota_accept_image, ota_previous_image, ota_revert, system_reboot;
@@ -44,26 +46,21 @@ enum Duration gesture_window = 5.seconds;
 enum Duration healthy_uptime = 60.seconds;
 
 
-alias BootGuardReady = void delegate() nothrow @nogc;
-
-void boot_guard_read(BootGuardReady ready)
+// The record is in once the load settles; boot waits for it before boot_guard_begin.
+void boot_guard_read()
 {
     static if (file_state)
     {
         _storage = mounted(boot_state_path);
         if (_storage)
         {
-            _ready = ready;
-            _file_io.callback = &_state_io.file_loaded;
-            if (!checksum_commit(boot_state_path, true))
-                return load_file(_file_io, boot_state_path);
-            if (start_revision_io(&_state_io.revision_loaded))
-                return load_config_revision(*_revision_io, boot_state_path, &valid_boot_state_revision);
-            _ready = null;
-            unreadable_state();
+            _state_file.path = boot_state_path;
+            _state_file.validate = &valid_boot_state;
+            _state_file.produce = &_state_io.produce;
+            _state_file.saved = &_state_io.saved;
+            _state_file.load(&_state_io.loaded);
         }
     }
-    ready();
 }
 
 BootDecision boot_guard_begin(int newest_revision, bool has_startup)
@@ -200,16 +197,10 @@ __gshared bool _accept_pending;
 enum file_state = !has_nvs && has!"fs";
 static if (file_state)
 {
-    __gshared ConfigRevisions* _revision_io;
-    __gshared FileTransfer _file_io;
-    __gshared FileRequest _state_request;
+    __gshared Persisted _state_file;
     __gshared BootRecord _record;
     __gshared size_t _record_size;
-    __gshared BootGuardReady _ready;
     __gshared bool _storage;
-    __gshared bool _persisted;
-    __gshared bool _rewrite;
-    __gshared bool _legacy_state;
 }
 
 // The retained record carries the trial where the platform has one; checkpoint() writes it back.
@@ -340,7 +331,7 @@ void checkpoint()
     else static if (file_state)
     {
         if (_storage)
-            write_state_file();
+            _state_file.save();
     }
 }
 
@@ -355,136 +346,37 @@ void settle_checkpoint(bool committed)
 
 static if (file_state)
 {
-    void write_state_file()
-    {
-        if (_revision_io || _file_io.pending || _state_request.pending)
-        {
-            _rewrite = true;
-            return;
-        }
-        _rewrite = false;
-        _record = BootRecord(_state);
-        if (_have_stored && _state == _stored)
-            return state_written(true);
-        if (!checksum_commit(boot_state_path, true))
-        {
-            _file_io.callback = &_state_io.file_saved;
-            return save_file(_file_io, boot_state_temporary, _record.bytes);
-        }
-        if (!start_revision_io(&_state_io.revision_saved))
-            return state_written(false);
-        save_config_revision(*_revision_io, boot_state_path, cast(const(char)[])_record.bytes);
-    }
-
-    bool start_revision_io(RevisionCompletion done)
-    {
-        _revision_io = alloc!ConfigRevisions();
-        if (!_revision_io)
-            return false;
-        _revision_io.callback = done;
-        return true;
-    }
-
-    void release_revision_io()
-    {
-        free(_revision_io);
-        _revision_io = null;
-    }
-
-    void state_written(bool written)
-    {
-        if (written)
-        {
-            _stored = _record.state;
-            _have_stored = true;
-        }
-        _persisted = written;
-        settle_checkpoint(commit_transition!persisted());
-        if (_rewrite)
-            write_state_file();
-    }
-
-    bool persisted()
-        => _persisted;
-
     struct StateIO
     {
     nothrow @nogc:
-        void revision_saved(ref ConfigRevisions io)
+        void loaded(Result result, const(char)[] data)
         {
-            bool saved = !!io.result;
-            release_revision_io();
-            if (!saved || !_legacy_state)
-                return state_written(saved);
-            _state_request.callback = &legacy_state_removed;
-            delete_file(_state_request, boot_state_path);
-        }
-
-        void legacy_state_removed(ref FileRequest request)
-        {
-            _legacy_state = !request.result && !missing(request.result);
-            state_written(true);
-        }
-
-        void file_saved(ref FileTransfer io)
-        {
-            if (!io.result)
-                return state_written(false);
-            _state_request.callback = &file_committed;
-            rename_file(_state_request, boot_state_temporary, boot_state_path);
-        }
-
-        void file_committed(ref FileRequest request)
-        {
-            state_written(!!request.result);
-        }
-
-        void revision_loaded(ref ConfigRevisions io)
-        {
-            bool loaded = !!io.result;
-            char[] data = io.data;
-            io.data = null;
-            release_revision_io();
-            if (!loaded)
+            if (!result)
                 unreadable_state();
-            else if (!data)
-                return load_file(_file_io, boot_state_path);
-            else
+            else if (data)
             {
-                memcpy(&_record, data.ptr, BootRecord.sizeof);
-                _record_size = BootRecord.sizeof;
-                free(data);
+                _record_size = data.length;
+                if (_record_size == BootRecord.sizeof)
+                    memcpy(&_record, data.ptr, _record_size);
             }
-            state_read();
         }
 
-        void file_loaded(ref FileTransfer io)
+        bool produce(ref MutableString!0 bytes)
         {
-            if (!io.result)
-            {
-                if (!missing(io.result))
-                    unreadable_state();
-            }
-            else
-            {
-                _record_size = io.data.length;
-                if (_record_size == BootRecord.sizeof)
-                    memcpy(&_record, io.data.ptr, _record_size);
-                free(io.data);
-                io.data = null;
-                _legacy_state = checksum_commit(boot_state_path, true) && _record.valid(_record_size);
-            }
-            state_read();
+            BootRecord record = BootRecord(_state);
+            bytes.append(cast(const(char)[])record.bytes);
+            return true;
+        }
+
+        void saved(Result)
+        {
+            settle_checkpoint(commit_transition!persisted());
         }
     }
     __gshared StateIO _state_io;
 
-    void state_read()
-    {
-        BootGuardReady ready = _ready;
-        _ready = null;
-        ready();
-    }
+    bool persisted()
+        => !!_state_file.result;
 }
 
 bool commit_transition(alias persist = write_state, alias accept = ota_accept_image, alias revert = ota_revert, alias reboot = system_reboot)()
@@ -544,13 +436,12 @@ static assert(BootState.gesture.offsetof == 68 && BootState.pending.offsetof == 
 static assert(BootRecord.sizeof == 80 && BootRecord.state.offsetof == 4 && BootRecord.crc.offsetof == 76);
 
 enum boot_state_path = "conf/boot.state";
-enum boot_state_temporary = "conf/boot.state.tmp";
 
 static if (file_state)
 {
-    bool valid_boot_state_revision(const(char)[] data)
+    bool valid_boot_state(const(char)[] data)
     {
-        if (data.length < BootRecord.sizeof)
+        if (data.length != BootRecord.sizeof)
             return false;
         BootRecord record = void;
         memcpy(&record, data.ptr, BootRecord.sizeof);
@@ -585,10 +476,7 @@ bool read_state()
     if (!record.valid(size))
         return false;
     _state = _stored = record.state;
-    static if (file_state)
-        _have_stored = !_legacy_state;
-    else
-        _have_stored = true;
+    _have_stored = true;
     return true;
 }
 
@@ -697,7 +585,7 @@ unittest
     else static if (file_state)
     {
         import urt.file : host_create_directory = create_directory, host_remove_directory = remove_directory;
-        import manager.fs : create_directory, mount_filesystem, process_file_completions, remove_directory, unmount_filesystem;
+        import manager.fs : FileRequest, FileTransfer, create_directory, delete_file, mount_filesystem, process_file_completions, remove_directory, save_file, unmount_filesystem, wait_for_files;
         import driver.fs.host : host_backend;
 
         enum root = "bootguard_test.tmp";
@@ -705,24 +593,13 @@ unittest
         assert(mount_filesystem("conf", host_backend(root)));
         scope(exit) _storage = false;
 
-        static struct Ready
-        {
-            bool set;
-        nothrow @nogc:
-            void raise()
-            {
-                set = true;
-            }
-        }
-        Ready ready;
         FileTransfer file;
         FileRequest request;
         void read()
         {
-            ready.set = false;
             _record_size = 0;
-            boot_guard_read(&ready.raise);
-            process_file_completions(() => ready.set);
+            boot_guard_read();
+            wait_for_files();
         }
 
         read();

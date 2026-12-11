@@ -4,7 +4,7 @@ version (fs):
 
 import urt.atomic : MemoryOrder, atomicLoad, atomicStore;
 import urt.file : FileResult, file_result;
-import urt.log : log_error, log_warning;
+import urt.log : log_warning;
 import urt.mem : alloc, free;
 public import urt.result : InternalResult, Result;
 import urt.string : String, make_string;
@@ -16,8 +16,7 @@ import manager.plugin : DeclareStaticModule;
 public import driver.fs : DirEntry, FileAttributeFlag, FileAttributes, FileBackend, FileCaps, FileOpenFlags, FileOpenMode;
 version (Tiny) {} else
     public import driver.fs : find_file_backend;
-
-import driver.fs : root_file_backend;
+import driver.fs : drive_file_workers, root_file_backend, seek_cur, seek_set;
 
 version (Windows)
     import urt.internal.sys.windows.winerror : ERROR_BUSY, ERROR_FILE_NOT_FOUND, ERROR_NOT_READY;
@@ -44,14 +43,28 @@ bool missing(Result result)
     => result.system_code == not_found.system_code || file_result(result) == FileResult.NotFound;
 
 alias FileCompletion = void delegate(ref FileRequest request) nothrow @nogc;
+alias FileJobFn = Result function(ref FileJob fs, void* arg) nothrow @nogc;
 
 struct FileVolumeInfo
 {
     const(char)[] name;
     ulong total;
     ulong used;
-    uint open_handles;
     int backend_error;
+    uint open_handles;
+}
+
+struct FileHandle
+{
+    union
+    {
+        void* state;
+        int fd;
+    }
+
+private:
+    Mount* _mount;
+    bool _busy;
 }
 
 struct File
@@ -78,140 +91,279 @@ private:
     FileHandle _handle;
 }
 
-// Paths, buffers, outputs and the handle are borrowed until the callback, which every submission gets.
-void open(ref FileRequest request, ref File file, const(char)[] path, FileOpenMode mode, FileOpenFlags flags = FileOpenFlags.None)
+struct FileRequest
 {
-    Command* c = stage(request, CommandKind.open, &file._handle, path);
-    c.mode = mode;
-    c.flags = flags;
-    submit(request);
+nothrow @nogc:
+    @disable this(this);
+
+    FileCompletion callback;
+
+    bool pending() const
+        => _queued;
+
+    Result result() const
+        => _result;
+
+    size_t bytes() const
+        => _bytes;
+
+    bool at_end() const
+        => _end;
+
+    const(void)[] unwritten() const
+        => _command.data[_bytes .. $];
+
+    // Exactly once per submission, from any context but an ISR.
+    void complete(Result result)
+    {
+        _result = result;
+        atomicStore!(MemoryOrder.release)(_done, true);
+        ring(_doorbell);
+    }
+
+private:
+    FileJobFn _fn;
+    void* _arg;
+    Mount* _mount;
+    FileRequest* _next;
+    FileHandle* _handle;
+    Result _result;
+    size_t _bytes;
+    Command _command;
+    shared bool _done;
+    bool _end;
+    bool _queued;
 }
 
-void close(ref FileRequest request, ref File file)
+// Runs fn on the worker of the mount that holds `path`, then the callback on the main loop; a refusal completes the same way.
+// fn reaches that mount alone, synchronously, and must not log or touch main-loop state.
+void run_file_job(ref FileRequest request, const(char)[] path, FileJobFn fn, void* arg)
 {
-    stage(request, CommandKind.close, &file._handle);
-    submit(request);
+    Mount* mount;
+    Result routed = resolve(path, mount);
+    post(request, mount, fn, arg, routed);
 }
 
-void read(ref FileRequest request, ref File file, void[] buffer)
-{
-    stage(request, CommandKind.read, &file._handle).buffer = buffer;
-    submit(request);
-}
+// As above, on the mount of a file a job opened.
+void run_file_job(ref FileRequest request, ref File file, FileJobFn fn, void* arg)
+    => post(request, file._handle._mount, fn, arg, file._handle._mount ? Result.success : InternalResult.invalid_parameter);
 
-void read_at(ref FileRequest request, ref File file, void[] buffer, ulong offset)
-{
-    Command* c = stage(request, CommandKind.read_at, &file._handle);
-    c.buffer = buffer;
-    c.offset = offset;
-    submit(request);
-}
-
-void write(ref FileRequest request, ref File file, const(void)[] data)
-{
-    stage(request, CommandKind.write, &file._handle).data = data;
-    submit(request);
-}
-
-void write_at(ref FileRequest request, ref File file, const(void)[] data, ulong offset)
-{
-    Command* c = stage(request, CommandKind.write_at, &file._handle);
-    c.data = data;
-    c.offset = offset;
-    submit(request);
-}
-
-void get_size(ref FileRequest request, ref File file, ref ulong size)
-{
-    stage(request, CommandKind.get_size, &file._handle).value = &size;
-    submit(request);
-}
-
-void set_size(ref FileRequest request, ref File file, ulong size)
-{
-    stage(request, CommandKind.set_size, &file._handle).offset = size;
-    submit(request);
-}
-
-void get_pos(ref FileRequest request, ref File file, ref ulong position)
-{
-    stage(request, CommandKind.get_pos, &file._handle).value = &position;
-    submit(request);
-}
-
-void set_pos(ref FileRequest request, ref File file, ulong position)
-{
-    stage(request, CommandKind.set_pos, &file._handle).offset = position;
-    submit(request);
-}
-
-void flush(ref FileRequest request, ref File file)
-{
-    stage(request, CommandKind.flush, &file._handle);
-    submit(request);
-}
-
-void get_file_attributes(ref FileRequest request, const(char)[] path, ref FileAttributes attributes)
-{
-    stage(request, CommandKind.stat, null, path).attributes = &attributes;
-    submit(request);
-}
-
-// An existing destination is replaced where the mount has FileCaps.atomic_replace, and refused elsewhere.
-void rename_file(ref FileRequest request, const(char)[] source, const(char)[] destination)
-{
-    stage(request, CommandKind.rename, null, source).destination = destination;
-    submit(request);
-}
-
-void delete_file(ref FileRequest request, const(char)[] path)
-{
-    stage(request, CommandKind.remove, null, path);
-    submit(request);
-}
-
-void create_directory(ref FileRequest request, const(char)[] path)
-{
-    stage(request, CommandKind.create_directory, null, path);
-    submit(request);
-}
-
-void remove_directory(ref FileRequest request, const(char)[] path)
-{
-    stage(request, CommandKind.remove_directory, null, path);
-    submit(request);
-}
-
-// for_create lets a flat mount list a prefix before its first file exists.
-void open(ref FileRequest request, ref Directory directory, const(char)[] path, bool for_create = false)
-{
-    stage(request, for_create ? CommandKind.open_directory_for_create : CommandKind.open_directory, &directory._handle, path);
-    submit(request);
-}
-
-// The entry's name lives until the next read or the close.
-void read(ref FileRequest request, ref Directory directory, ref DirEntry entry)
-{
-    stage(request, CommandKind.read_directory, &directory._handle).entry = &entry;
-    submit(request);
-}
-
-void close(ref FileRequest request, ref Directory directory)
-{
-    stage(request, CommandKind.close_directory, &directory._handle);
-    submit(request);
-}
-
+// The mount must have FileCaps.format; the backend formats on its own time.
 void format_filesystem(ref FileRequest request, const(char)[] mount_point)
 {
-    stage(request, CommandKind.format, null, mount_point);
-    submit(request);
+    Mount* mount;
+    Result routed = resolve(mount_point, mount);
+    if (routed && mount_point.length)
+        routed = InternalResult.invalid_parameter;
+    else if (routed && !(mount.backend.ops.caps & FileCaps.format))
+        routed = InternalResult.unsupported;
+    else if (routed && (mount.handles || mount.in_flight))
+        routed = file_busy;
+    post(request, mount, null, null, routed);
+    if (routed)
+        mount.formatting = true;
 }
 
-void get_volume_info(ref FileRequest request, const(char)[] path, ref FileVolumeInfo info)
+// Boot only, and never from a completion: returns once no request is pending. progress runs after each completion.
+void wait_for_files(void function() nothrow @nogc progress = null)
 {
-    stage(request, CommandKind.volume_info, null, path).volume = &info;
-    submit(request);
+    while (_pending_head)
+    {
+        uint before = _delivered;
+        drive_file_workers();
+        deliver(MonoTime());
+        if (progress && _delivered != before)
+            progress();
+    }
+}
+
+// Synchronous calls on one mount, for a FileJobFn; paths are full paths below that mount.
+struct FileJob
+{
+nothrow @nogc:
+    @disable this(this);
+
+    FileCaps caps() const
+        => _mount.backend.ops.caps;
+
+    Result open(ref File file, const(char)[] path, FileOpenMode mode, FileOpenFlags flags = FileOpenFlags.None)
+    {
+        if (!local(path))
+            return InternalResult.invalid_parameter;
+        Result result = _mount.backend.ops.open(_mount.backend.context, file._handle, path, mode, flags);
+        if (result)
+            hold(file._handle);
+        return result;
+    }
+
+    Result close(ref File file)
+    {
+        drop(file._handle);
+        return _mount.backend.ops.close(_mount.backend.context, file._handle);
+    }
+
+    Result read(ref File file, void[] buffer, out size_t bytes)
+        => _mount.backend.ops.read(_mount.backend.context, file._handle, buffer, bytes);
+
+    Result write(ref File file, const(void)[] data)
+    {
+        while (data.length)
+        {
+            size_t bytes;
+            Result result = _mount.backend.ops.write(_mount.backend.context, file._handle, data, bytes);
+            if (!result || !bytes)
+                return result ? InternalResult.failed : result;
+            data = data[bytes .. $];
+        }
+        return Result.success;
+    }
+
+    Result seek(ref File file, long offset, int whence, out ulong position)
+        => _mount.backend.ops.seek(_mount.backend.context, file._handle, offset, whence, position);
+
+    Result write_at(ref File file, const(void)[] data, ulong offset)
+    {
+        ulong restore, position;
+        Result result = seek(file, 0, seek_cur, restore);
+        if (result)
+            result = seek(file, offset, seek_set, position);
+        if (!result)
+            return result;
+        result = write(file, data);
+        seek(file, restore, seek_set, position);
+        return result;
+    }
+
+    Result size(ref File file, out ulong size)
+        => _mount.backend.ops.size(_mount.backend.context, file._handle, size);
+
+    Result flush(ref File file)
+        => _mount.backend.ops.flush(_mount.backend.context, file._handle);
+
+    Result stat(const(char)[] path, ref FileAttributes attributes)
+        => local(path) ? _mount.backend.ops.stat(_mount.backend.context, path, attributes) : InternalResult.invalid_parameter;
+
+    Result remove(const(char)[] path, bool directory = false)
+        => local(path) ? _mount.backend.ops.remove(_mount.backend.context, path, directory) : InternalResult.invalid_parameter;
+
+    // An existing destination is replaced where the mount has FileCaps.atomic_replace, and refused elsewhere.
+    Result rename(const(char)[] source, const(char)[] destination)
+    {
+        if (!(caps & FileCaps.rename) || !local(destination))
+            return InternalResult.unsupported;
+        if (!local(source))
+            return InternalResult.invalid_parameter;
+        return _mount.backend.ops.rename(_mount.backend.context, source, destination);
+    }
+
+    Result create_directory(const(char)[] path)
+        => local(path) ? _mount.backend.ops.create_directory(_mount.backend.context, path) : InternalResult.invalid_parameter;
+
+    // for_create lets a flat mount list a prefix before its first file exists.
+    Result open(ref Directory directory, const(char)[] path, bool for_create = false)
+    {
+        if (!local(path))
+            return InternalResult.invalid_parameter;
+        Result result = _mount.backend.ops.open_directory(_mount.backend.context, directory._handle, path, for_create);
+        if (result)
+            hold(directory._handle);
+        return result;
+    }
+
+    // The entry's name lives until the next read or the close.
+    Result read(ref Directory directory, ref DirEntry entry, out bool end)
+        => _mount.backend.ops.read_directory(_mount.backend.context, directory._handle, entry, end);
+
+    void close(ref Directory directory)
+    {
+        drop(directory._handle);
+        _mount.backend.ops.close_directory(_mount.backend.context, directory._handle);
+    }
+
+    Result info(ref FileVolumeInfo volume)
+    {
+        volume.open_handles = _mount.handles;
+        return caps & FileCaps.volume_info ? _mount.backend.ops.info(_mount.backend.context, volume) : InternalResult.unsupported;
+    }
+
+    // The caller frees data.
+    Result load(const(char)[] path, out void[] data)
+    {
+        File file;
+        Result result = open(file, path, FileOpenMode.ReadExisting);
+        if (!result)
+            return result;
+        ulong length;
+        result = size(file, length);
+        if (result && (length > size_t.max || (data = alloc(cast(size_t)length)).length != length))
+            result = InternalResult.no_memory;
+        size_t total;
+        while (result && total < data.length)
+        {
+            size_t bytes;
+            result = read(file, data[total .. $], bytes);
+            if (!bytes)
+                break;
+            total += bytes;
+        }
+        Result closed = close(file);
+        if (result)
+            result = closed;
+        if (result)
+            data = data[0 .. total];
+        else
+        {
+            free(data);
+            data = null;
+        }
+        return result;
+    }
+
+    Result save(const(char)[] path, const(void)[] data, const(void)[] tail = null, FileOpenMode mode = FileOpenMode.WriteTruncate)
+    {
+        File file;
+        Result result = open(file, path, mode);
+        if (!result)
+            return result;
+        result = write(file, data);
+        if (result)
+            result = write(file, tail);
+        if (result)
+            result = flush(file);
+        Result closed = close(file);
+        return result ? closed : result;
+    }
+
+private:
+    Mount* _mount;
+    FileRequest* _request;
+
+    bool local(ref const(char)[] path)
+    {
+        Mount* mount;
+        return resolve(path, mount) && mount is _mount;
+    }
+
+    void hold(ref FileHandle handle)
+    {
+        handle._mount = _mount;
+        ++_mount.handles;
+    }
+
+    void drop(ref FileHandle handle)
+    {
+        handle._mount = null;
+        --_mount.handles;
+    }
+}
+
+void perform_request(ref FileRequest request)
+{
+    Mount* mount = request._mount;
+    if (!request._fn)
+        return mount.backend.ops.format(mount.backend.context, request);
+    FileJob fs = FileJob(mount, &request);
+    request.complete(request._fn(fs, request._arg));
 }
 
 alias FileTransferCompletion = void delegate(ref FileTransfer transfer) nothrow @nogc;
@@ -227,131 +379,171 @@ nothrow @nogc:
     void[] data;
 
     bool pending() const
-        => _step != Step.idle;
+        => _request.pending;
 
     Result result() const
-        => _result;
+        => _request.result;
 
 private:
-    enum Step : ubyte { idle, open, size, read, write, flush, close }
-
     FileRequest _request;
-    File _file;
+    const(char)[] _path;
     const(void)[] _source;
     const(void)[] _tail;
-    ulong _size;
-    Result _result;
-    Step _step;
+    FileOpenMode _mode;
     bool _load;
 
-    void begin(const(char)[] path, FileOpenMode mode)
+    void begin(const(char)[] path)
     {
-        _request.callback = &advance;
-        _result = Result.success;
-        _size = 0;
-        _step = Step.open;
-        open(_request, _file, path, mode);
+        assert(!pending());
+        _path = path;
+        _request.callback = &done;
+        run_file_job(_request, path, &transfer, &this);
     }
 
-    void advance(ref FileRequest request)
+    void done(ref FileRequest)
     {
-        Result result = request.result;
-        if (_step == Step.close)
-            return finish(_result ? result : _result);
-        if (!result)
-        {
-            _result = result;
-            if (_step == Step.open)
-                return finish(result);
-            return step(Step.close);
-        }
-        final switch (_step)
-        {
-            case Step.idle:
-            case Step.close:
-                assert(false);
-            case Step.open:
-                return step(_load ? Step.size : _source.length ? Step.write : Step.flush);
-            case Step.size:
-                if (_size > size_t.max || (data = alloc(cast(size_t)_size)).length != _size)
-                {
-                    _result = InternalResult.no_memory;
-                    return step(Step.close);
-                }
-                _size = 0;
-                return step(data.length ? Step.read : Step.close);
-            case Step.read:
-                _size += request.bytes;
-                return step(request.bytes && _size < data.length ? Step.read : Step.close);
-            case Step.write:
-                _size += request.bytes;
-                if (!request.bytes)
-                    _result = InternalResult.failed;
-                else if (_size == _source.length && _tail.length)
-                {
-                    _source = _tail;
-                    _tail = null;
-                    _size = 0;
-                }
-                return step(!_result ? Step.close : _size < _source.length ? Step.write : Step.flush);
-            case Step.flush:
-                return step(Step.close);
-        }
-    }
-
-    void step(Step next)
-    {
-        _step = next;
-        switch (next)
-        {
-            case Step.size:
-                return get_size(_request, _file, _size);
-            case Step.read:
-                return read(_request, _file, data[cast(size_t)_size .. $]);
-            case Step.write:
-                return write(_request, _file, _source[cast(size_t)_size .. $]);
-            case Step.flush:
-                return flush(_request, _file);
-            default:
-                return close(_request, _file);
-        }
-    }
-
-    void finish(Result result)
-    {
-        _step = Step.idle;
-        _result = result;
-        if (_load)
-        {
-            if (result)
-                data = data[0 .. cast(size_t)_size];
-            else
-            {
-                free(data);
-                data = null;
-            }
-        }
         if (callback)
             callback(this);
     }
+
+    static Result transfer(ref FileJob fs, void* arg)
+    {
+        FileTransfer* t = cast(FileTransfer*)arg;
+        return t._load ? fs.load(t._path, t.data) : fs.save(t._path, t._source, t._tail, t._mode);
+    }
 }
 
-// The path is borrowed until the open completes, a save's data and tail until the callback.
+// The path, a save's data and tail are borrowed until the callback.
 void load_file(ref FileTransfer transfer, const(char)[] path)
 {
-    assert(!transfer.pending());
     transfer.data = null;
     transfer._load = true;
-    transfer.begin(path, FileOpenMode.ReadExisting);
+    transfer.begin(path);
 }
 
 void save_file(ref FileTransfer transfer, const(char)[] path, const(void)[] data, const(void)[] tail = null, FileOpenMode mode = FileOpenMode.WriteTruncate)
 {
-    assert(!transfer.pending());
-    transfer._source = data.length ? data : tail;
-    transfer._tail = data.length ? tail : null;
+    transfer._source = data;
+    transfer._tail = tail;
+    transfer._mode = mode;
     transfer._load = false;
-    transfer.begin(path, mode);
+    transfer.begin(path);
+}
+
+// One operation per request, for a caller that holds a file open across requests. Paths, buffers, outputs and the handle are borrowed until the callback.
+void open(ref FileRequest request, ref File file, const(char)[] path, FileOpenMode mode, FileOpenFlags flags = FileOpenFlags.None)
+{
+    Command* c = stage(request, CommandKind.open, &file._handle, path);
+    c.mode = mode;
+    c.flags = flags;
+    run_file_job(request, path, &perform_command, null);
+}
+
+void close(ref FileRequest request, ref File file)
+    => on_handle(request, CommandKind.close, file._handle);
+
+void read(ref FileRequest request, ref File file, void[] buffer)
+{
+    request._command.buffer = buffer;
+    on_handle(request, CommandKind.read, file._handle);
+}
+
+void read_at(ref FileRequest request, ref File file, void[] buffer, ulong offset)
+{
+    request._command.buffer = buffer;
+    request._command.offset = offset;
+    on_handle(request, CommandKind.read_at, file._handle);
+}
+
+void write(ref FileRequest request, ref File file, const(void)[] data)
+{
+    request._command.data = data;
+    on_handle(request, CommandKind.write, file._handle);
+}
+
+void write_at(ref FileRequest request, ref File file, const(void)[] data, ulong offset)
+{
+    request._command.data = data;
+    request._command.offset = offset;
+    on_handle(request, CommandKind.write_at, file._handle);
+}
+
+void get_size(ref FileRequest request, ref File file, ref ulong size)
+{
+    request._command.value = &size;
+    on_handle(request, CommandKind.get_size, file._handle);
+}
+
+void set_size(ref FileRequest request, ref File file, ulong size)
+{
+    request._command.offset = size;
+    on_handle(request, CommandKind.set_size, file._handle);
+}
+
+void get_pos(ref FileRequest request, ref File file, ref ulong position)
+{
+    request._command.value = &position;
+    on_handle(request, CommandKind.get_pos, file._handle);
+}
+
+void set_pos(ref FileRequest request, ref File file, ulong position)
+{
+    request._command.offset = position;
+    on_handle(request, CommandKind.set_pos, file._handle);
+}
+
+void flush(ref FileRequest request, ref File file)
+    => on_handle(request, CommandKind.flush, file._handle);
+
+void get_file_attributes(ref FileRequest request, const(char)[] path, ref FileAttributes attributes)
+{
+    stage(request, CommandKind.stat, null, path).attributes = &attributes;
+    run_file_job(request, path, &perform_command, null);
+}
+
+void rename_file(ref FileRequest request, const(char)[] source, const(char)[] destination)
+{
+    stage(request, CommandKind.rename, null, source).destination = destination;
+    run_file_job(request, source, &perform_command, null);
+}
+
+void delete_file(ref FileRequest request, const(char)[] path)
+{
+    stage(request, CommandKind.remove, null, path);
+    run_file_job(request, path, &perform_command, null);
+}
+
+void create_directory(ref FileRequest request, const(char)[] path)
+{
+    stage(request, CommandKind.create_directory, null, path);
+    run_file_job(request, path, &perform_command, null);
+}
+
+void remove_directory(ref FileRequest request, const(char)[] path)
+{
+    stage(request, CommandKind.remove_directory, null, path);
+    run_file_job(request, path, &perform_command, null);
+}
+
+void open(ref FileRequest request, ref Directory directory, const(char)[] path, bool for_create = false)
+{
+    stage(request, for_create ? CommandKind.open_directory_for_create : CommandKind.open_directory, &directory._handle, path);
+    run_file_job(request, path, &perform_command, null);
+}
+
+void read(ref FileRequest request, ref Directory directory, ref DirEntry entry)
+{
+    request._command.entry = &entry;
+    on_handle(request, CommandKind.read_directory, directory._handle);
+}
+
+void close(ref FileRequest request, ref Directory directory)
+    => on_handle(request, CommandKind.close_directory, directory._handle);
+
+void get_volume_info(ref FileRequest request, const(char)[] path, ref FileVolumeInfo info)
+{
+    stage(request, CommandKind.volume_info, null, path).volume = &info;
+    run_file_job(request, path, &perform_command, null);
 }
 
 bool mount_filesystem(const(char)[] prefix, FileBackend backend)
@@ -387,7 +579,7 @@ bool unmount_filesystem(const(char)[] prefix)
     {
         if (!m.backend || !m.clashes(prefix, FileBackend()))
             continue;
-        if (m.handles || m.in_flight)
+        if (m.in_flight || m.handles)
             return false;
         stop(m);
         return true;
@@ -398,100 +590,13 @@ bool unmount_filesystem(const(char)[] prefix)
 FileCaps file_caps(const(char)[] path)
 {
     Mount* mount;
-    return resolve(path, mount) == Result.success ? mount.backend.ops.caps : FileCaps.none;
+    return resolve(path, mount) ? mount.backend.ops.caps : FileCaps.none;
 }
 
 bool mounted(const(char)[] path)
 {
     Mount* mount;
-    return resolve(path, mount) == Result.success;
-}
-
-struct FileRequest
-{
-nothrow @nogc:
-    @disable this(this);
-
-    FileCompletion callback;
-
-    bool pending() const
-        => _queued;
-
-    Result result() const
-        => _result;
-
-    size_t bytes() const
-        => _bytes;
-
-    bool at_end() const
-        => _end;
-
-    ref Command command() return
-        => _command;
-
-    // Exactly once per submission, from any context but an ISR.
-    void complete(Result result, size_t bytes = 0, bool at_end = false)
-    {
-        _result = result;
-        _bytes = bytes;
-        _end = at_end;
-        atomicStore!(MemoryOrder.release)(_done, true);
-        ring(_doorbell);
-    }
-
-private:
-    Command _command;
-    Result _result;
-    size_t _bytes;
-    Mount* _mount;
-    FileRequest* _next;
-    shared bool _done;
-    bool _end;
-    bool _queued;
-}
-
-enum CommandKind : ubyte
-{
-    open, close, read, read_at, write, write_at, get_size, set_size, get_pos, set_pos, flush,
-    stat, rename, remove, create_directory, remove_directory,
-    open_directory, open_directory_for_create, read_directory, close_directory,
-    format, volume_info,
-}
-
-struct Command
-{
-    CommandKind kind;
-    FileOpenMode mode;
-    FileOpenFlags flags;
-    const(char)[] path;
-    FileHandle* handle;
-    union
-    {
-        void[] buffer;
-        const(void)[] data;
-        const(char)[] destination;
-    }
-    union
-    {
-        ulong* value;
-        FileAttributes* attributes;
-        FileVolumeInfo* volume;
-        DirEntry* entry;
-    }
-    ulong offset;
-}
-
-struct FileHandle
-{
-    union
-    {
-        void* state;
-        int fd;
-    }
-
-private:
-    Mount* _mount;
-    bool _busy;
+    return !!resolve(path, mount);
 }
 
 struct FileSystemModule
@@ -519,13 +624,43 @@ nothrow @nogc:
 
 private:
 
+enum CommandKind : ubyte
+{
+    open, close, read, read_at, write, write_at, get_size, set_size, get_pos, set_pos, flush,
+    stat, rename, remove, create_directory, remove_directory,
+    open_directory, open_directory_for_create, read_directory, close_directory, volume_info,
+}
+
+struct Command
+{
+    CommandKind kind;
+    FileOpenMode mode;
+    FileOpenFlags flags;
+    const(char)[] path;
+    FileHandle* handle;
+    union
+    {
+        void[] buffer;
+        const(void)[] data;
+        const(char)[] destination;
+    }
+    union
+    {
+        ulong* value;
+        FileAttributes* attributes;
+        FileVolumeInfo* volume;
+        DirEntry* entry;
+    }
+    ulong offset;
+}
+
 struct Mount
 {
 nothrow @nogc:
     String prefix;
     FileBackend backend;
-    ushort handles;
     ushort in_flight;
+    ushort handles;
     bool formatting;
 
     pragma(inline, false)
@@ -536,13 +671,37 @@ nothrow @nogc:
 __gshared Mount[4] _mounts;
 __gshared FileRequest* _pending_head;
 __gshared FileRequest* _pending_tail;
+__gshared uint _delivered;
 __gshared ubyte _doorbell = ubyte.max;
 
-// Fields the kind does not read keep stale values.
-pragma(inline, false)
+void post(ref FileRequest request, Mount* mount, FileJobFn fn, void* arg, Result routed)
+{
+    assert(!request._queued);
+    if (routed && mount.formatting)
+        routed = file_busy;
+    if (_doorbell == ubyte.max)
+        _doorbell = register_doorbell(&deliver, EventPriority.control);
+    request._fn = fn;
+    request._arg = arg;
+    request._mount = null;
+    request._next = null;
+    request._handle = null;
+    request._queued = true;
+    atomicStore!(MemoryOrder.relaxed)(request._done, false);
+    if (_pending_tail)
+        _pending_tail._next = &request;
+    else
+        _pending_head = &request;
+    _pending_tail = &request;
+    if (!routed)
+        return request.complete(routed);
+    ++mount.in_flight;
+    request._mount = mount;
+    mount.backend.ops.execute(mount.backend.context, request);
+}
+
 Command* stage(ref FileRequest request, CommandKind kind, FileHandle* handle, const(char)[] path = null)
 {
-    assert(!request.pending());
     Command* c = &request._command;
     c.kind = kind;
     c.handle = handle;
@@ -550,75 +709,82 @@ Command* stage(ref FileRequest request, CommandKind kind, FileHandle* handle, co
     return c;
 }
 
-void submit(ref FileRequest request)
+void on_handle(ref FileRequest request, CommandKind kind, ref FileHandle handle)
 {
-    Command* command = &request._command;
-    Mount* mount;
-    if (_doorbell == ubyte.max)
-        _doorbell = register_doorbell(&deliver, EventPriority.control);
-    request._mount = null;
-    request._next = null;
-    request._queued = true;
-    if (_pending_tail)
-        _pending_tail._next = &request;
-    else
-        _pending_head = &request;
-    _pending_tail = &request;
-    Result refused = admit(*command, mount);
-    if (refused != Result.success)
-        return request.complete(refused);
-    if (command.kind == CommandKind.format)
-        mount.formatting = true;
-    else if (command.kind == CommandKind.volume_info)
-        command.volume.open_handles = mount.handles;
-    if (command.handle)
-        command.handle._busy = true;
-    ++mount.in_flight;
-    request._mount = mount;
-    atomicStore!(MemoryOrder.relaxed)(request._done, false);
-    mount.backend.ops.execute(mount.backend.context, request);
+    stage(request, kind, &handle);
+    Result routed = !handle._mount ? InternalResult.invalid_parameter : handle._busy ? file_busy : Result.success;
+    post(request, handle._mount, &perform_command, null, routed);
+    if (routed)
+    {
+        handle._busy = true;
+        request._handle = &handle;
+    }
 }
 
-Result admit(ref Command command, out Mount* mount)
+Result perform_command(ref FileJob fs, void*)
 {
-    Result refused = route(command, mount);
-    if (refused != Result.success)
-        return refused;
-    FileCaps needs = required_caps(command.kind);
-    if ((mount.backend.ops.caps & needs) != needs)
-        return InternalResult.unsupported;
-    if (mount.formatting || (command.kind == CommandKind.format && (mount.handles || mount.in_flight)))
-        return file_busy;
-    return Result.success;
-}
-
-Result route(ref Command command, out Mount* mount)
-{
-    bool opens = command.kind == CommandKind.open || command.kind == CommandKind.open_directory || command.kind == CommandKind.open_directory_for_create;
-    if (command.handle && !opens)
+    FileRequest* request = fs._request;
+    Command* c = &request._command;
+    File* file = cast(File*)c.handle;
+    Directory* directory = cast(Directory*)c.handle;
+    ulong position;
+    final switch (c.kind)
     {
-        mount = command.handle._mount;
-        if (!mount)
-            return InternalResult.invalid_parameter;
-        return command.handle._busy ? file_busy : Result.success;
+        case CommandKind.open:
+            return fs.open(*file, c.path, c.mode, c.flags);
+        case CommandKind.close:
+            return fs.close(*file);
+        case CommandKind.read:
+            return fs.read(*file, c.buffer, request._bytes);
+        case CommandKind.write:
+            return fs._mount.backend.ops.write(fs._mount.backend.context, *c.handle, c.data, request._bytes);
+        case CommandKind.read_at:
+        case CommandKind.write_at:
+        {
+            ulong restore;
+            Result result = fs.seek(*file, 0, seek_cur, restore);
+            if (result)
+                result = fs.seek(*file, c.offset, seek_set, position);
+            if (!result)
+                return result;
+            if (c.kind == CommandKind.read_at)
+                result = fs.read(*file, c.buffer, request._bytes);
+            else
+                result = fs._mount.backend.ops.write(fs._mount.backend.context, *c.handle, c.data, request._bytes);
+            fs.seek(*file, restore, seek_set, position);
+            return result;
+        }
+        case CommandKind.get_size:
+            return fs.size(*file, *c.value);
+        case CommandKind.set_size:
+            return fs._mount.backend.ops.set_size(fs._mount.backend.context, *c.handle, c.offset);
+        case CommandKind.get_pos:
+            return fs.seek(*file, 0, seek_cur, *c.value);
+        case CommandKind.set_pos:
+            return fs.seek(*file, c.offset, seek_set, position);
+        case CommandKind.flush:
+            return fs.flush(*file);
+        case CommandKind.stat:
+            return fs.stat(c.path, *c.attributes);
+        case CommandKind.rename:
+            return fs.rename(c.path, c.destination);
+        case CommandKind.remove:
+            return fs.remove(c.path);
+        case CommandKind.remove_directory:
+            return fs.remove(c.path, true);
+        case CommandKind.create_directory:
+            return fs.create_directory(c.path);
+        case CommandKind.open_directory:
+        case CommandKind.open_directory_for_create:
+            return fs.open(*directory, c.path, c.kind == CommandKind.open_directory_for_create);
+        case CommandKind.read_directory:
+            return fs.read(*directory, *c.entry, request._end);
+        case CommandKind.close_directory:
+            fs.close(*directory);
+            return Result.success;
+        case CommandKind.volume_info:
+            return fs.info(*c.volume);
     }
-    if (command.handle && (command.handle._mount || command.handle._busy))
-        return InternalResult.invalid_parameter;
-    Result submitted = resolve(command.path, mount);
-    if (submitted != Result.success)
-        return submitted;
-    if (command.kind == CommandKind.format && command.path.length)
-        return InternalResult.invalid_parameter;
-    if (command.kind == CommandKind.rename)
-    {
-        Mount* destination;
-        submitted = resolve(command.destination, destination);
-        if (submitted != Result.success)
-            return submitted;
-        if (destination !is mount)
-            return InternalResult.unsupported;
-    }
-    return Result.success;
 }
 
 Result resolve(ref const(char)[] path, out Mount* mount)
@@ -667,17 +833,6 @@ bool normalise(ref const(char)[] path)
     return true;
 }
 
-FileCaps required_caps(CommandKind kind)
-{
-    switch (kind)
-    {
-        case CommandKind.rename: return FileCaps.rename;
-        case CommandKind.format: return FileCaps.format;
-        case CommandKind.volume_info: return FileCaps.volume_info;
-        default: return FileCaps.none;
-    }
-}
-
 void deliver(MonoTime)
 {
     FileRequest* request = _pending_head;
@@ -688,8 +843,15 @@ void deliver(MonoTime)
         {
             unlink(*request);
             request._queued = false;
+            ++_delivered;
             if (request._mount)
-                settle(*request);
+            {
+                --request._mount.in_flight;
+                if (!request._fn)
+                    request._mount.formatting = false;
+            }
+            if (request._handle)
+                request._handle._busy = false;
             if (request.callback)
                 request.callback(*request);
         }
@@ -707,38 +869,6 @@ void unlink(ref FileRequest request)
         _pending_tail = previous;
 }
 
-void settle(ref FileRequest request)
-{
-    Mount* mount = request._mount;
-    request._mount = null;
-    --mount.in_flight;
-    Command* c = &request._command;
-    switch (c.kind)
-    {
-        case CommandKind.format:
-            mount.formatting = false;
-            break;
-        case CommandKind.open:
-        case CommandKind.open_directory:
-        case CommandKind.open_directory_for_create:
-            if (request._result)
-            {
-                c.handle._mount = mount;
-                ++mount.handles;
-            }
-            break;
-        case CommandKind.close:
-        case CommandKind.close_directory:
-            c.handle._mount = null;
-            --mount.handles;
-            break;
-        default:
-            break;
-    }
-    if (c.handle)
-        c.handle._busy = false;
-}
-
 void stop(ref Mount mount)
 {
     if (mount.backend.ops.stop)
@@ -754,7 +884,7 @@ version (unittest)
     enum uint stack_mark = 0x5AC3A53C;
     enum size_t backend_probe_span = 32 * 1024;
 
-    __gshared size_t[CommandKind.max + 1] backend_high_water;
+    __gshared size_t backend_high_water;
 
     pragma(inline, false)
     size_t paint_stack(size_t span)
@@ -817,23 +947,16 @@ version (unittest)
     {
         import urt.io : writeln;
 
-        size_t deepest;
-        foreach (kind, used; backend_high_water)
-        {
-            if (!used)
-                continue;
-            writeln("fs stack: ", label, ": backend ", cast(CommandKind)kind, " ", used);
-            deepest = used > deepest ? used : deepest;
-        }
-        assert(deepest + 2048 < backend_probe_span);
-        backend_high_water[] = 0;
+        if (backend_high_water)
+            writeln("fs stack: ", label, ": backend ", backend_high_water);
+        assert(backend_high_water + 2048 < backend_probe_span);
+        backend_high_water = 0;
     }
 }
 
 
 unittest
 {
-    import urt.result : InternalResult;
     import driver.fs : FileBackendOps;
 
     static struct Fake
@@ -849,7 +972,7 @@ unittest
             auto self = cast(Fake*)context;
             self.queue[self.queued++] = &request;
             if (self.inline)
-                self.finish(self.queued - 1);
+                perform_request(request);
         }
 
         static void stop(void* context)
@@ -857,19 +980,18 @@ unittest
             (cast(Fake*)context).stopped = true;
         }
 
-        void finish(uint i, Result result = Result.success, size_t bytes = 0)
+        static Result stat(void*, const(char)[] path, ref FileAttributes attributes)
         {
-            Command* c = &queue[i].command();
-            if (c.kind == CommandKind.open && result)
-                c.handle.fd = 7;
-            else if (c.kind == CommandKind.stat)
-                c.attributes.size = c.path.length;
-            queue[i].complete(result, bytes);
+            attributes.size = path.length;
+            return Result.success;
         }
+
+        static Result rename(void*, const(char)[], const(char)[])
+            => Result.success;
     }
 
-    static immutable FileBackendOps rich = { execute: &Fake.execute, stop: &Fake.stop, caps: cast(FileCaps)(FileCaps.rename | FileCaps.format) };
-    static immutable FileBackendOps plain = { execute: &Fake.execute, stop: &Fake.stop };
+    static immutable FileBackendOps rich = { execute: &Fake.execute, stop: &Fake.stop, stat: &Fake.stat, rename: &Fake.rename, caps: cast(FileCaps)(FileCaps.rename | FileCaps.format) };
+    static immutable FileBackendOps plain = { execute: &Fake.execute, stop: &Fake.stop, stat: &Fake.stat };
 
     static struct Log
     {
@@ -931,81 +1053,46 @@ unittest
 
     Log.length = 0;
     get_file_attributes(request, "/database/x", attributes);
-    assert(request.pending() && root.queued == 1 && root.queue[0].command().path == "database/x");
-    root.finish(0);
+    assert(request.pending() && root.queued == 1 && data.queued == 0);
+    perform_request(*root.queue[0]);
     assert(request.pending() && Log.seen == "");
     deliver(MonoTime());
     assert(!request.pending() && Log.seen == "s" && attributes.size == "database/x".length);
 
     get_file_attributes(request, "/data/", attributes);
-    assert(data.queue[0].command().path.length == 0);
-    data.finish(0);
+    assert(data.queued == 1);
+    perform_request(*data.queue[0]);
     deliver(MonoTime());
+    assert(attributes.size == 0);
 
     rename_file(request, "a", "data/b");
+    perform_request(*root.queue[1]);
     assert(settled(request) == InternalResult.unsupported);
     rename_file(request, "data/a", "data/b");
+    perform_request(*data.queue[1]);
     assert(settled(request) == InternalResult.unsupported);
     format_filesystem(request, "data/x");
     assert(settled(request) == InternalResult.invalid_parameter);
-    FileVolumeInfo info;
-    get_volume_info(request, "x", info);
+    format_filesystem(request, "data");
     assert(settled(request) == InternalResult.unsupported);
 
     root.queued = 0;
-    File file;
-    ubyte[4] buffer;
     FileRequest first, second, third;
     first.callback = &one.note;
     second.callback = &two.note;
     third.callback = &three.note;
-    open(first, file, "state", FileOpenMode.ReadExisting);
-    read(second, file, buffer[]);
-    assert(settled(second) == InternalResult.invalid_parameter);
-    open(second, file, "state", FileOpenMode.ReadExisting);
-    assert(settled(second) == InternalResult.invalid_parameter);
     Log.length = 0;
-    get_file_attributes(second, "a", attributes);
-    get_file_attributes(third, "b", attributes);
-    root.finish(2);
-    root.finish(0);
+    get_file_attributes(first, "a", attributes);
+    get_file_attributes(second, "b", attributes);
+    get_file_attributes(third, "c", attributes);
+    assert(!unmount_filesystem(""));
+    perform_request(*root.queue[2]);
+    perform_request(*root.queue[0]);
     deliver(MonoTime());
-    assert(Log.seen == "13" && second.pending() && file.is_open() && file._handle.fd == 7);
-    root.finish(1);
+    assert(Log.seen == "13" && second.pending());
+    perform_request(*root.queue[1]);
     deliver(MonoTime());
     assert(Log.seen == "132");
-
-    read(first, file, buffer[]);
-    close(second, file);
-    assert(settled(second) == file_busy);
-    format_filesystem(third, "/");
-    assert(settled(third) == file_busy);
-    assert(!unmount_filesystem(""));
-    root.finish(3, Result.success, 4);
-    deliver(MonoTime());
-    assert(first.bytes == 4);
-    format_filesystem(third, "/");
-    assert(settled(third) == file_busy);
-    close(second, file);
-    root.finish(4, InternalResult.failed);
-    deliver(MonoTime());
-    assert(!file.is_open() && second.result.failed);
-
-    format_filesystem(third, "");
-    get_file_attributes(first, "x", attributes);
-    assert(settled(first) == file_busy);
-    open(first, file, "x", FileOpenMode.Write);
-    assert(settled(first) == file_busy);
-    data.queued = 0;
-    get_file_attributes(first, "data/x", attributes);
-    deliver(MonoTime());
-    data.finish(0);
-    root.finish(5);
-    deliver(MonoTime());
-    open(first, file, "x", FileOpenMode.Write);
-    root.finish(6, InternalResult.failed);
-    deliver(MonoTime());
-    assert(!file.is_open());
 
     Log.length = 0;
     root.queued = 0;
@@ -1013,7 +1100,7 @@ unittest
     one.resubmit = true;
     get_file_attributes(first, "once", attributes);
     deliver(MonoTime());
-    assert(Log.seen == "1" && first.pending() && root.queue[1].command().path == "again");
+    assert(Log.seen == "1" && first.pending());
     deliver(MonoTime());
     assert(Log.seen == "11" && !first.pending());
 

@@ -561,129 +561,98 @@ nothrow @nogc:
     void start()
     {
         _request.callback = &done;
-        final switch (_kind)
-        {
-            case Kind.info:
-                return fs.get_volume_info(_request, null, _info);
-            case Kind.write:
-                _transfer.callback = &written;
-                return fs.save_file(_transfer, _path[], _text[]);
-            case Kind.remove:
-                return fs.delete_file(_request, _path[]);
-            case Kind.format:
-                return fs.format_filesystem(_request, null);
-            case Kind.list:
-                return fs.open(_request, _directory, _path[]);
-        }
+        if (_kind == Kind.format)
+            return fs.format_filesystem(_request, null);
+        fs.run_file_job(_request, _path[], &work, cast(void*)this);
     }
 
 private:
+    enum list_page = 512;
+
     fs.FileRequest _request;
-    fs.FileTransfer _transfer;
     fs.FileVolumeInfo _info;
     fs.Directory _directory;
-    fs.DirEntry _entry;
+    MutableString!0 _out;
     String _path;
     String _text;
     ulong _total;
     uint _count;
     CommandCompletionState _state;
     Kind _kind;
+    bool _end;
     bool _cancelled;
-    bool _listing;
-    bool _closing;
 
-    void finish(bool success)
+    static fs.Result work(ref fs.FileJob job, void* arg)
     {
-        _state = success ? CommandCompletionState.finished : CommandCompletionState.error;
-    }
-
-    bool refused(fs.Result result)
-    {
-        const(char)[] why = refusal(result);
-        if (!why)
-            return false;
-        session.write_line(names[_kind], ": ", why);
-        finish(false);
-        return true;
-    }
-
-    void next()
-    {
-        if (_cancelled)
-            return close();
-        fs.read(_request, _directory, _entry);
-    }
-
-    void close()
-    {
-        _closing = true;
-        fs.close(_request, _directory);
-    }
-
-    void listed(ref fs.FileRequest request)
-    {
-        if (_closing)
+        FsCommand self = cast(FsCommand)arg;
+        final switch (self._kind)
         {
-            session.write_line(_count, " entries, ", _total, " bytes");
-            return finish(!_cancelled);
+            case Kind.info:
+                return job.info(self._info);
+            case Kind.write:
+                return job.save(self._path[], self._text[]);
+            case Kind.remove:
+                return job.remove(self._path[]);
+            case Kind.format:
+                assert(false);
+            case Kind.list:
+                fs.Result result = self._directory.is_open ? fs.Result.success : job.open(self._directory, self._path[]);
+                if (!result)
+                    return result;
+                fs.DirEntry entry;
+                while (!self._cancelled && self._out.length < list_page)
+                {
+                    result = job.read(self._directory, entry, self._end);
+                    if (!result || self._end)
+                        break;
+                    self._out.append(self._out.length ? "\n" : "", entry.is_directory ? "d " : "  ", entry.size, "\t", entry.name);
+                    self._total += entry.size;
+                    ++self._count;
+                }
+                if (!result || self._end || self._cancelled)
+                    job.close(self._directory);
+                return result;
         }
-        if (!_listing)
-        {
-            if (!request.result)
-            {
-                session.write_line("cannot list '", _path[], "'");
-                return finish(false);
-            }
-            _listing = true;
-            return next();
-        }
-        if (!request.result || request.at_end)
-            return close();
-        session.write_line(_entry.is_directory ? "d " : "  ", _entry.size, "\t", _entry.name);
-        _total += _entry.size;
-        ++_count;
-        next();
     }
 
     void done(ref fs.FileRequest request)
     {
-        if (!_listing && refused(request.result))
-            return;
-        final switch (_kind)
+        fs.Result result = request.result;
+        if (const(char)[] why = refusal(result))
+            session.write_line(names[_kind], ": ", why);
+        else final switch (_kind)
         {
             case Kind.info:
-                if (request.result)
-                {
+                if (result)
                     session.write_line(_info.name, ": ", _info.used, " / ", _info.total, " bytes used, ", _info.total - _info.used, " free");
-                    session.write_line("open handles: ", _info.open_handles);
-                }
                 else
                     session.write_line(_info.name, ": info failed (backend error ", _info.backend_error, ")");
                 break;
+            case Kind.write:
+                if (result)
+                    session.write_line("wrote ", _text.length, " bytes to '", _path[], "'");
+                else
+                    session.write_line("write failed: ", result.system_code);
+                break;
             case Kind.remove:
-                session.write_line(request.result ? "deleted" : "delete failed");
+                session.write_line(result ? "deleted" : "delete failed");
                 break;
             case Kind.format:
-                session.write_line(request.result ? "format: complete" : "format: failed");
+                session.write_line(result ? "format: complete" : "format: failed");
                 break;
             case Kind.list:
-                return listed(request);
-            case Kind.write:
-                assert(false);
+                if (_out.length)
+                    session.write_line(_out[]);
+                _out.clear();
+                if (result && !_end && !_cancelled)
+                    return fs.run_file_job(_request, _path[], &work, cast(void*)this);
+                if (!result)
+                    session.write_line("cannot list '", _path[], "'");
+                else if (_end)
+                    session.write_line(_count, " entries, ", _total, " bytes");
+                break;
         }
-        finish(request.result.succeeded);
-    }
-
-    void written(ref fs.FileTransfer transfer)
-    {
-        if (refused(transfer.result))
-            return;
-        if (transfer.result)
-            session.write_line("wrote ", _text.length, " bytes to '", _path[], "'");
-        else
-            session.write_line("write failed: ", transfer.result.system_code);
-        finish(transfer.result.succeeded);
+        _state = result ? CommandCompletionState.finished : CommandCompletionState.error;
     }
 }
 
@@ -699,7 +668,8 @@ nothrow @nogc:
         super(session, null);
         _path = name.make_string();
         _file.woken = &woken;
-        fs.open(arm(&opened), _file.file, _path[], fs.FileOpenMode.ReadExisting);
+        _file.request.callback = &opened;
+        fs.run_file_job(_file.request, _path[], &open, cast(void*)this);
     }
 
     override CommandCompletionState update()
@@ -712,7 +682,8 @@ nothrow @nogc:
         _file.release();
         if (!_file.file.is_open)
             return CommandCompletionState.finished;
-        fs.close(arm(null), _file.file);
+        _file.request.callback = null;
+        fs.run_file_job(_file.request, _file.file, &close, cast(void*)this);
         return CommandCompletionState.in_progress;
     }
 
@@ -726,11 +697,15 @@ private:
     String _path;
     bool _stopping;
 
-    ref fs.FileRequest arm(fs.FileCompletion callback) return
+    static fs.Result open(ref fs.FileJob job, void* arg)
     {
-        _file.request.callback = callback;
-        return _file.request;
+        FileRead self = cast(FileRead)arg;
+        fs.Result result = job.open(self._file.file, self._path[], fs.FileOpenMode.ReadExisting);
+        return result ? job.size(self._file.file, self._file.remaining) : result;
     }
+
+    static fs.Result close(ref fs.FileJob job, void* arg)
+        => job.close((cast(FileRead)arg)._file.file);
 
     void stop()
     {
@@ -753,18 +728,14 @@ private:
     {
         if (_stopping)
             return;
-        if (request.result)
-            return fs.get_size(arm(&sized), _file.file, _file.remaining);
-        session.write_line("read failed / not found: '", _path[], "'");
-        _stopping = true;
-    }
-
-    void sized(ref fs.FileRequest request)
-    {
-        if (_stopping)
+        if (!request.result)
+        {
+            session.write_line("read failed / not found: '", _path[], "'");
+            _stopping = true;
             return;
+        }
         session.write(tconcat(_file.remaining, " bytes: "));
-        _file.remaining = request.result ? FileProducer.to_eof : 0;
+        _file.remaining = FileProducer.to_eof;
         session.feed_output(&_file.produce);
     }
 }

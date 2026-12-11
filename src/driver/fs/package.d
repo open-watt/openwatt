@@ -8,7 +8,7 @@ import urt.result : InternalResult, Result;
 import urt.time : MonoTime;
 
 import manager : EventPriority, register_doorbell, ring;
-import manager.fs : Command, CommandKind, FileRequest, FileVolumeInfo, not_found;
+import manager.fs : FileHandle, FileRequest, FileVolumeInfo, not_found, perform_request;
 
 public import urt.file : DirEntry, FileAttributeFlag, FileAttributes, FileOpenFlags, FileOpenMode;
 
@@ -48,14 +48,34 @@ enum FileCaps : ubyte
     directories = 1 << 4,
 }
 
-// execute never blocks; it completes the request exactly once, from any context, now or later.
+// execute posts the request to the backend's worker, which hands it to perform_request. format completes the request itself, from any context. The rest run on that worker.
 struct FileBackendOps
 {
-    void function(void* context, ref FileRequest request) nothrow @nogc execute;
-    bool function(void* context) nothrow @nogc start;
-    void function(void* context) nothrow @nogc stop;
+nothrow @nogc:
+    void function(void* context, ref FileRequest request) execute;
+    bool function(void* context) start;
+    void function(void* context) stop;
+    void function(void* context, ref FileRequest request) format;
+    Result function(void* context, ref FileHandle file, const(char)[] path, FileOpenMode mode, FileOpenFlags flags) open;
+    Result function(void* context, ref FileHandle file) close;
+    Result function(void* context, ref FileHandle file, void[] buffer, out size_t bytes) read;
+    Result function(void* context, ref FileHandle file, const(void)[] data, out size_t bytes) write;
+    Result function(void* context, ref FileHandle file, long offset, int whence, out ulong position) seek;
+    Result function(void* context, ref FileHandle file, out ulong size) size;
+    Result function(void* context, ref FileHandle file, ulong size) set_size;
+    Result function(void* context, ref FileHandle file) flush;
+    Result function(void* context, const(char)[] path, ref FileAttributes attributes) stat;
+    Result function(void* context, const(char)[] path, bool directory) remove;
+    Result function(void* context, const(char)[] source, const(char)[] destination) rename;
+    Result function(void* context, const(char)[] path) create_directory;
+    Result function(void* context, ref FileHandle directory, const(char)[] path, bool for_create) open_directory;
+    Result function(void* context, ref FileHandle directory, ref DirEntry entry, out bool end) read_directory;
+    void function(void* context, ref FileHandle directory) close_directory;
+    Result function(void* context, ref FileVolumeInfo volume) info;
     FileCaps caps;
 }
+
+enum : int { seek_set = 0, seek_cur = 1, seek_end = 2 }
 
 struct FileBackend
 {
@@ -115,19 +135,27 @@ template StorageBackend(Backend)
     static if (Backend.flat)
         import driver.fs.flat_directory : FlatDirectory;
 
-    static if (__traits(hasMember, Backend, "start"))
-    {
-        bool start(void*)
-            => Backend.start();
-        enum start_backend = &start;
-    }
-    else
-        enum start_backend = null;
-
     immutable FileBackendOps ops = {
         execute: &execute,
-        start: start_backend,
+        start: &start,
         stop: &stop,
+        format: &format,
+        open: &open,
+        close: &close,
+        read: &read,
+        write: &write,
+        seek: &seek,
+        size: &size,
+        set_size: &set_size,
+        flush: &flush,
+        stat: &stat,
+        remove: &remove,
+        rename: &rename,
+        create_directory: &create_directory,
+        open_directory: &open_directory,
+        read_directory: &read_directory,
+        close_directory: &close_directory,
+        info: &info,
         caps: cast(FileCaps)(
             rename_caps |
             (__traits(hasMember, Backend, "format") ? FileCaps.format : FileCaps.none) |
@@ -135,112 +163,38 @@ template StorageBackend(Backend)
             (!Backend.flat ? FileCaps.directories : FileCaps.none)),
     };
 
-    void stop(void*)
-    {
-        static if (__traits(hasMember, Backend, "stop"))
-            Backend.stop();
-    }
-
-    void execute(void* context, ref FileRequest request)
-    {
-        run_serially(&run, context, request);
-    }
-
-    void run(void*, ref FileRequest request)
-    {
-        Command* c = &request.command();
-        size_t bytes;
-        bool end;
-        Result result = Result.success;
-        final switch (c.kind)
-        {
-            case CommandKind.open:
-                result = open(*c);
-                break;
-            case CommandKind.close:
-                result = check(Backend.close(c.handle.fd));
-                break;
-            case CommandKind.read:
-                result = transfer(Backend.read(c.handle.fd, c.buffer), bytes);
-                break;
-            case CommandKind.write:
-                result = transfer(Backend.write(c.handle.fd, c.data), bytes);
-                break;
-            case CommandKind.read_at:
-            case CommandKind.write_at:
-                result = transfer_at(*c, bytes);
-                break;
-            case CommandKind.get_size:
-                *c.value = Backend.size(c.handle.fd);
-                break;
-            case CommandKind.set_size:
-                result = check(Backend.set_size(c.handle.fd, c.offset));
-                break;
-            case CommandKind.get_pos:
-                result = get_pos(c.handle.fd, *c.value);
-                break;
-            case CommandKind.set_pos:
-                result = check(Backend.seek(c.handle.fd, c.offset, seek_set) >= 0);
-                break;
-            case CommandKind.flush:
-                result = check(Backend.sync(c.handle.fd));
-                break;
-            case CommandKind.stat:
-                result = Backend.stat(c.path, c.attributes.size) ? Result.success : failure(c.path);
-                break;
-            case CommandKind.rename:
-                static if (has_rename)
-                    result = rename(c.path, c.destination);
-                else
-                    assert(false);
-                break;
-            case CommandKind.remove:
-            case CommandKind.remove_directory:
-                result = Backend.remove(c.path) ? Result.success : failure(c.path);
-                break;
-            case CommandKind.create_directory:
-                static if (__traits(hasMember, Backend, "mkdir"))
-                    result = check(Backend.mkdir(c.path));
-                break;
-            case CommandKind.open_directory:
-            case CommandKind.open_directory_for_create:
-                result = open_directory(*c);
-                break;
-            case CommandKind.read_directory:
-                result = read_directory(*cast(DirectoryState*)c.handle.state, *c.entry, end);
-                break;
-            case CommandKind.close_directory:
-                close_directory(cast(DirectoryState*)c.handle.state);
-                break;
-            case CommandKind.format:
-                static if (__traits(hasMember, Backend, "format"))
-                    return Backend.format(request);
-                else
-                    assert(false);
-            case CommandKind.volume_info:
-                static if (__traits(hasMember, Backend, "info"))
-                {
-                    c.volume.name = Backend.name;
-                    result = check(Backend.info(c.volume.total, c.volume.used));
-                    if (!result)
-                        c.volume.backend_error = Backend.last_error();
-                }
-                else
-                    assert(false);
-                break;
-        }
-        request.complete(result, bytes, end);
-    }
-
 private:
-    enum : int { seek_set = 0, seek_cur = 1, seek_end = 2 }
-
     struct DirectoryState
     {
         int fd;
         char[256] name = void;
         static if (Backend.flat)
             FlatDirectory flat;
+    }
+
+    void execute(void*, ref FileRequest request)
+    {
+        run_serially(request);
+    }
+
+    bool start(void*)
+    {
+        static if (__traits(hasMember, Backend, "start"))
+            return Backend.start();
+        else
+            return true;
+    }
+
+    void stop(void*)
+    {
+        static if (__traits(hasMember, Backend, "stop"))
+            Backend.stop();
+    }
+
+    void format(void*, ref FileRequest request)
+    {
+        static if (__traits(hasMember, Backend, "format"))
+            Backend.format(request);
     }
 
     Result check(bool ok)
@@ -260,20 +214,6 @@ private:
             return InternalResult.failed;
     }
 
-    static if (has_rename)
-    Result rename(const(char)[] source, const(char)[] destination)
-    {
-        static if (!Backend.atomic_rename)
-        {
-            ulong size;
-            if (!Backend.stat(source, size))
-                return failure(source);
-            if (Backend.stat(destination, size))
-                return InternalResult.already_exists;
-        }
-        return check(Backend.rename(source, destination));
-    }
-
     Result transfer(ptrdiff_t count, out size_t bytes)
     {
         if (count < 0)
@@ -282,65 +222,121 @@ private:
         return Result.success;
     }
 
-    Result get_pos(int fd, out ulong position)
-    {
-        long pos = Backend.seek(fd, 0, seek_cur);
-        position = pos;
-        return check(pos >= 0);
-    }
-
-    Result transfer_at(ref Command c, out size_t bytes)
-    {
-        int fd = c.handle.fd;
-        long restore = Backend.seek(fd, 0, seek_cur);
-        if (restore < 0 || Backend.seek(fd, c.offset, seek_set) < 0)
-            return InternalResult.failed;
-        Result result = transfer(c.kind == CommandKind.read_at ? Backend.read(fd, c.buffer) : Backend.write(fd, c.data), bytes);
-        Backend.seek(fd, restore, seek_set);
-        return result;
-    }
-
-    Result open(ref Command c)
+    Result open(void*, ref FileHandle file, const(char)[] path, FileOpenMode mode, FileOpenFlags)
     {
         with (FileOpenMode)
         {
-            bool write = c.mode != ReadExisting;
             ulong size;
-            if (c.mode == ReadWriteExisting && !Backend.stat(c.path, size))
-                return failure(c.path);
-            int fd = Backend.open(c.path, write, c.mode == WriteTruncate || c.mode == ReadWriteTruncate);
+            if (mode == ReadWriteExisting && !Backend.stat(path, size))
+                return failure(path);
+            int fd = Backend.open(path, mode != ReadExisting, mode == WriteTruncate || mode == ReadWriteTruncate);
             if (fd < 0)
-                return failure(c.path);
-            if ((c.mode == WriteAppend || c.mode == ReadWriteAppend) && Backend.seek(fd, 0, seek_end) < 0)
+                return failure(path);
+            if ((mode == WriteAppend || mode == ReadWriteAppend) && Backend.seek(fd, 0, seek_end) < 0)
             {
                 Backend.close(fd);
                 return InternalResult.failed;
             }
-            c.handle.fd = fd;
+            file.fd = fd;
         }
         return Result.success;
     }
 
-    Result open_directory(ref Command c)
+    Result close(void*, ref FileHandle file)
+        => check(Backend.close(file.fd));
+
+    Result read(void*, ref FileHandle file, void[] buffer, out size_t bytes)
+        => transfer(Backend.read(file.fd, buffer), bytes);
+
+    Result write(void*, ref FileHandle file, const(void)[] data, out size_t bytes)
+        => transfer(Backend.write(file.fd, data), bytes);
+
+    Result seek(void*, ref FileHandle file, long offset, int whence, out ulong position)
+    {
+        long pos = Backend.seek(file.fd, offset, whence);
+        position = pos;
+        return check(pos >= 0);
+    }
+
+    Result size(void*, ref FileHandle file, out ulong size)
+    {
+        size = Backend.size(file.fd);
+        return Result.success;
+    }
+
+    Result set_size(void*, ref FileHandle file, ulong size)
+        => check(Backend.set_size(file.fd, size));
+
+    Result flush(void*, ref FileHandle file)
+        => check(Backend.sync(file.fd));
+
+    Result stat(void*, const(char)[] path, ref FileAttributes attributes)
+        => Backend.stat(path, attributes.size) ? Result.success : failure(path);
+
+    Result remove(void*, const(char)[] path, bool)
+        => Backend.remove(path) ? Result.success : failure(path);
+
+    Result rename(void*, const(char)[] source, const(char)[] destination)
+    {
+        static if (has_rename)
+        {
+            static if (!Backend.atomic_rename)
+            {
+                ulong size;
+                if (!Backend.stat(source, size))
+                    return failure(source);
+                if (Backend.stat(destination, size))
+                    return InternalResult.already_exists;
+            }
+            return check(Backend.rename(source, destination));
+        }
+        else
+            return InternalResult.unsupported;
+    }
+
+    Result create_directory(void*, const(char)[] path)
+    {
+        static if (__traits(hasMember, Backend, "mkdir"))
+            return check(Backend.mkdir(path));
+        else
+            return Result.success;
+    }
+
+    Result info(void*, ref FileVolumeInfo volume)
+    {
+        static if (__traits(hasMember, Backend, "info"))
+        {
+            volume.name = Backend.name;
+            Result result = check(Backend.info(volume.total, volume.used));
+            if (!result)
+                volume.backend_error = Backend.last_error();
+            return result;
+        }
+        else
+            return InternalResult.unsupported;
+    }
+
+    Result open_directory(void*, ref FileHandle directory, const(char)[] path, bool for_create)
     {
         auto dir = alloc!DirectoryState();
         if (!dir)
             return InternalResult.no_memory;
         static if (Backend.flat)
-            Result result = c.kind == CommandKind.open_directory_for_create ? dir.flat.open!(Backend, true)(c.path, dir.fd) : dir.flat.open!Backend(c.path, dir.fd);
+            Result result = for_create ? dir.flat.open!(Backend, true)(path, dir.fd) : dir.flat.open!Backend(path, dir.fd);
         else
-            Result result = (dir.fd = Backend.dir_open(c.path)) >= 0 ? Result.success : failure(c.path);
+            Result result = (dir.fd = Backend.dir_open(path)) >= 0 ? Result.success : failure(path);
         if (!result)
         {
             free(dir);
             return result;
         }
-        c.handle.state = dir;
+        directory.state = dir;
         return Result.success;
     }
 
-    void close_directory(DirectoryState* dir)
+    void close_directory(void*, ref FileHandle directory)
     {
+        DirectoryState* dir = cast(DirectoryState*)directory.state;
         static if (Backend.flat)
             Backend.scan_close(dir.fd);
         else
@@ -348,8 +344,9 @@ private:
         free(dir);
     }
 
-    Result read_directory(ref DirectoryState dir, ref DirEntry entry, out bool end)
+    Result read_directory(void*, ref FileHandle directory, ref DirEntry entry, out bool end)
     {
+        DirectoryState* dir = cast(DirectoryState*)directory.state;
         bool is_dir;
         entry = DirEntry();
         static if (Backend.flat)
@@ -381,6 +378,19 @@ private:
     }
 }
 
+// Boot only: lets the workers make progress while the main loop is not running.
+void drive_file_workers()
+{
+    version (fs_host)
+    {
+        import urt.system : sleep;
+        import urt.time : msecs;
+        sleep(1.msecs);
+    }
+    if (_doorbell != ubyte.max)
+        step(MonoTime());
+}
+
 version (unittest)
 {
     void stack_workload(const(char)[] backend)
@@ -389,7 +399,7 @@ version (unittest)
         import urt.string : startsWith;
         import manager.config_revision : ConfigRevisions, erase_config_revisions, load_config_revision, newest_config_revision, save_config_revision;
         import manager.fs;
-        import manager.secret : flush_secret_store, load_secret_store, secret_store_file, store_secret_material;
+        import manager.secret : load_secret_store, secret_store_file, secret_store_saved, store_secret_material;
 
         FileRequest request;
         bool run(scope void delegate(ref FileRequest) nothrow @nogc submit)
@@ -469,23 +479,10 @@ version (unittest)
         {
             static immutable ubyte[4] hash = [1, 2, 3, 4];
             ubyte[8] plain = [9, 8, 7, 6, 5, 4, 3, cast(ubyte)backend.length];
-            static struct Done
-            {
-                bool set;
-            nothrow @nogc:
-                void settled(Result)
-                {
-                    set = true;
-                }
-            }
-            Done done;
-            load_secret_store(&done.settled);
-            process_file_completions(() => done.set);
+            load_secret_store();
+            wait_for_files();
             store_secret_material(hash[], plain[]);
-            done.set = false;
-            Result flushed;
-            assert(flush_secret_store(&done.settled, flushed));
-            process_file_completions(() => done.set);
+            process_file_completions(() => secret_store_saved());
             erase_config_revisions(revisions, secret_store_file);
             settle();
             assert(revisions.result);
@@ -511,17 +508,8 @@ version (unittest)
 
 private:
 
-alias Runner = void function(void* context, ref FileRequest request) nothrow @nogc;
-
-struct Job
-{
-    Runner run;
-    void* context;
-    FileRequest* request;
-}
-
-__gshared Array!Job _jobs;
-__gshared Job _current;
+__gshared Array!(FileRequest*) _jobs;
+__gshared FileRequest* _current;
 __gshared ubyte _doorbell = ubyte.max;
 
 version (PreemptibleFileWorker)
@@ -530,7 +518,7 @@ version (PreemptibleFileWorker)
     __gshared PreemptibleWorker _worker;
 }
 
-void run_serially(Runner run, void* context, ref FileRequest request)
+void run_serially(ref FileRequest request)
 {
     if (_doorbell == ubyte.max)
     {
@@ -538,7 +526,7 @@ void run_serially(Runner run, void* context, ref FileRequest request)
         version (PreemptibleFileWorker)
             _worker.init(preemptible_worker_port(), worker_stack);
     }
-    _jobs.push_back(Job(run, context, &request));
+    _jobs.push_back(&request);
     ring(_doorbell);
 }
 
@@ -552,7 +540,7 @@ void step(MonoTime)
         {
             _current = _jobs.pop_front();
             if (!_worker.submit(&run_current, null, null))
-                _current.request.complete(InternalResult.no_memory);
+                _current.complete(InternalResult.no_memory);
         }
         if (_worker.pending() || _jobs.length)
             ring(_doorbell);
@@ -579,11 +567,10 @@ void run_current(void*)
         import manager.fs : backend_high_water, backend_probe_span, paint_stack, stack_used;
         uint origin;
         size_t top = paint_stack(backend_probe_span);
-        _current.run(_current.context, *_current.request);
+        perform_request(*_current);
         size_t used = stack_used(top, backend_probe_span, cast(size_t)&origin);
-        size_t* high = &backend_high_water[_current.request.command().kind];
-        *high = used > *high ? used : *high;
+        backend_high_water = used > backend_high_water ? used : backend_high_water;
     }
     else
-        _current.run(_current.context, *_current.request);
+        perform_request(*_current);
 }
