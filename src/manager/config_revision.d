@@ -305,9 +305,9 @@ Result list(ref FileJob fs, const(char)[] base, bool checksum, bool incomplete, 
         if (revision_number(suffix, number))
             revisions ~= number;
     }
-    Result closed = fs.close(directory);
+    fs.close(directory);
     qsort!((a, b) => a > b)(revisions[]);
-    return result ? closed : result;
+    return result;
 }
 
 void prune(ref FileJob fs, ConfigRevisions* job, const(int)[] old)

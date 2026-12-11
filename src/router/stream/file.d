@@ -291,7 +291,7 @@ private:
             return;
         if (!request.result || request.bytes == 0)
             return fail_line();
-        const(void)[] rest = request.command().data[request.bytes .. $];
+        const(void)[] rest = request.unwritten;
         if (rest.length)
             return write(request, _tx, rest);
         drain_tx();
