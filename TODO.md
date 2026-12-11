@@ -2630,6 +2630,8 @@ Hanging improvements to the three RouterBOOT boards: the hEX S (RB760iGS, MT7621
 - **hAP ac² boot-mode writes.** The shell read `ethernet` and returned from
   `/system/reboot netboot=1` with that setting intact. Verify a changed setting on
   hardware and read it back after reset.
+- **PoE out has no control.** The hEX S supplies PoE on `ether5` and the hAP ax2 on `ether1`.
+  Give the port's interface a property to switch it; how each board drives it is not known yet.
 - **hAP ax² boot-mode support.** Identify the boot NOR, verify its erase geometry and
   match physical `hard_config` against the RAM snapshot before enabling `soft_config` writes.
 
@@ -2645,16 +2647,18 @@ Hanging improvements to the three RouterBOOT boards: the hEX S (RB760iGS, MT7621
   as base 36 would give each a collision-free ID by one rule, at the cost of every hEX S's ID.
 - **The hAP images link with GNU ld**, which has no identical-code folding. The hAP ac2 runtime
   was 224 KB smaller linked by LDC's lld with `--icf=all`.
-- **The hAP boards do not use `/interface/switch`.** The hEX S declares a switch object on its
-  switch device, which creates the port interfaces; the hAP boards run one ethernet interface plus
-  a `driver.switches` driver. Converge them on the hEX S model.
-- **The hAP switches never learn addresses.** The ac2 and ax2 run one domain with learning off, so
-  every jack-to-jack frame floods to all jacks and to the CPU's EDMA ring. Program the CPU port and
+- **The hAP ac2 does not use `/interface/switch`.** The hEX S and the hAP ax2 declare a switch
+  object on their switch device, which creates the port interfaces; the ac2 runs one ethernet
+  interface plus `driver.switches` and the `SwitchService` in `hap_ac2.d`. Move the QCA8K behind
+  `eth_ports` and `eth_set_port_groups` in uRT, then delete `driver.switches` and
+  `urt.driver.ipq4018.ethernet`.
+- **The hAP ac2 switch never learns addresses.** It runs one domain with learning off, so every
+  jack-to-jack frame floods to all jacks and to the CPU's EDMA ring. Program the CPU port and
   enable learning.
-- **The hAP boards poll their switch's link every 100 ms.** No link interrupt is wired from the
-  ac2's QCA8K or the ax2's PHYs; find one and drop the timer.
-- **The hAP boards duplicate their switch service.** `SwitchService` in `hap_ac2.d` and
-  `hap_ax2.d` differ only in how the switch is brought up; share it in `driver.switches`.
+- **The hAP boards poll for link.** No link interrupt is wired from the ac2's QCA8K or the ax2's
+  PHYs. The ac2 polls from a 100 ms timer; the ax2 samples its PHYs when the MAC is serviced, so a
+  link change can wait for the 1 s heartbeat, and until then a transmit is accepted into a port
+  whose link has gone. Find the interrupts.
 - **Restore the on-target settings regression test.** Host tests cover settings-sector
   validation and recovery from failed writes. Carry the NOR read and CRC check into the
   RouterBOARD hardware test suite.
@@ -2853,6 +2857,64 @@ completes DHCP and serves the telnet console on hardware.
 - **No Wi-Fi.** Both radios are unsupported.
 - **IPQ6010 RX interrupts rest on RouterBOOT's settings.** The datapath keeps RX_INT_CTRL as
   RouterBOOT left it (0 on the ax2) and never clears RXDESC_INT_STAT; set both explicitly.
+- **The five front ports have run on hardware as naked ports and as two bridges.** Proven on the
+  board: transmit to one port through the preheader's destination (`0x2000 | port`), receive
+  attribution by the preheader's source port, a VSI per standalone port and a VSI per group, two
+  groups kept apart (a DHCP client on one bridge leased from the server on the other through a
+  cable between them, each frame attributed to its own bridge), a group forwarding between its
+  jacks without the CPU with learning on (a lease and unicast crossed it while its jacks counted
+  only the broadcasts), and the factory address of each jack. The jacks are wired in reverse, `ether1` on PPE port 5, which the links match against the
+  cabling. Unproven, each taken from the QSDK U-Boot `ipq6018_edma.c`/`ipq6018_ppe.c`,
+  nss-dp `edma_v1` or qca-ssdk `hppe`:
+  - that a frame to one port bypasses lookup, VSI membership and PORT_BRIDGE_CTRL isolation,
+    which is inferred; no source states it. It uses the port's unicast queue, and RouterBOOT's
+    queue and scheduler tables are trusted as they are;
+  - VSIs 6 to 10: no reservation of them was found, and what RouterBOOT does with them is unknown;
+  - the FDB flush (FDB_TBL_OP type 4) when groups change.
+  The checks, in order, are in `docs/wip/SWITCH.md`.
+- **A port group forwards the IEEE reserved addresses** (01-80-C2-00-00-0x: STP, LACP, LLDP,
+  PAE) between its jacks, where a software bridge drops them and the MT7530 traps them to the CPU.
+  Trap them to the CPU port.
+- **The FDB flush verdict is not trusted.** A group change is applied whatever the flush reports;
+  a reported failure counts in the switch's `flush-failures` and the entries left behind age out.
+  The decode is the valid count of qca-ssdk's `_adpt_hppe_fdb_tbl_op_rslt_reg_get`. Its command
+  id echo is always 0 here, says nothing and is not tested, and OP_RSLT (bit 4) is checked neither
+  there nor here. The flush is `adpt_hppe_fdb_del_all` with FAL_FDB_DEL_STATIC, which deletes static
+  entries too: it will eat the static CPU entries proposed below, which need a delete per entry.
+- **A port group floods frames addressed to the CPU.** The CPU's addresses are never in the FDB:
+  a frame from the CPU names its egress port and is taken not to be learned, so a unicast to an
+  OpenWatt address is unknown and goes to every member as well as to the CPU. Add a static entry
+  per group VSI (qca-ssdk FDB_TBL_OP add).
+- **Changing a port group flushes every learned address**, the other groups' too, and addresses
+  learned by a previous run are not flushed at init. qca-ssdk deletes by port by walking the
+  2048 entries.
+- **The port MACs are programmed for speed and duplex only.** U-Boot also sets the GCC NSS port
+  clock dividers per speed (`ipq6018_speed_clock_set`) and resets the port MAC; RouterBOOT's
+  clocks are kept, so a 10M or 100M link is unproven.
+- **PPE state outside the forwarding tables is RouterBOOT's**: the CPU port's VSI, PROMISC_EN,
+  the L3_VP_PORT_TBL bits beside the VSI, VLAN egress modes, queues and schedulers.
+- **One frame is in flight at a time, through one RX and one TX buffer.** A transmit waits up
+  to 1 ms for the frame before it, a busy-wait in the main loop: about 4 ms for a flood sent as
+  five copies when completions are slow, and the copies are dropped when they are slower still.
+  A completion that never arrives marks the start failed after 100 ms and the same service call
+  restarts EDMA; the links of all five interfaces drop only if that restart fails. Give each
+  ring slot its own buffer.
+- **A failed PHY scan repeats the whole start.** Until the QCA8075 answers, every later open and
+  service resets EDMA and scans MDIO again.
+- **A full-size tagged frame is refused both ways.** `max_frame_size` is 1518, so a 1522-byte
+  802.1Q frame fails `prepare_tx` and `completed_rx`. The buffers hold it; what is not
+  established is the MRU and MTU RouterBOOT left in the PPE port MACs.
+- **A frame the preheader attributes to no front port counts as an rx drop on every open port**,
+  there being no port to charge. If attribution is wrong on hardware, every port shows
+  `rx-dropped` climbing with nothing received.
+- **Two jacks stopped receiving and only a relink recovered them.** With a cable between `ether3`
+  and `ether4`, both standalone, each received the other's frames for some minutes and then nothing
+  while both kept transmitting; `ether1` and `ether5` were unaffected. Disabling and enabling the
+  interfaces did not recover them, unplugging and replugging the cable did. The cause is unknown.
+- **uRT holds a hAP ax2 board fact**: `ether`n is PPE port 6 - n.
+- **Netbooting holds the reset button through boot, which the panel reads as a press.** Released
+  within 5 s of the panel starting it reboots, and between 5 and 20 s it erases the stored
+  configuration and reboots; only a longer hold is safe. Ignore a press already down at boot.
 
 ### Template instantiation is 32% of the BK7231N image (2026-09-12)
 

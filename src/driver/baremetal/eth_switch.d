@@ -32,7 +32,8 @@ nothrow @nogc:
 final class EthSwitch : ActiveObject
 {
     alias Properties = AliasSeq!(Prop!("device", device),
-                                 Prop!("port-names", port_names));
+                                 Prop!("port-names", port_names),
+                                 Prop!("flush-failures", flush_failures, "status", "d"));
 nothrow @nogc:
 
     ~this() {}
@@ -77,6 +78,9 @@ nothrow @nogc:
         }
         mark_set!(typeof(this), "port-names")();
     }
+
+    uint flush_failures() const
+        => _subscribed ? eth_flush_failures(_mac) : 0;
 
 protected:
 

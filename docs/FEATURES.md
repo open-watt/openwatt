@@ -101,7 +101,7 @@ from the [README](../README.md); outstanding work is in [TODO.md](../TODO.md).
 | RP2350, esp8266 | Alpha | Build targets present; bring-up in progress. |
 | MikroTik hEX S (MT7621A) | Alpha | Five copper switch ports and SFP. Hardware unit tests pass. RouterBOOT RAM netboot and boot-mode CLI. |
 | MikroTik hAP ac² (IPQ4018) | Alpha | Five jacks share one switch interface. RouterBOOT RAM netboot and boot-mode CLI. DHCP and telnet verified. Wi-Fi unsupported. |
-| MikroTik hAP ax² (IPQ6010) | Alpha | Five jacks share one switch interface. RouterBOOT RAM netboot via RES/WPS. DHCP and telnet verified. Boot-mode writes and Wi-Fi remain pending. |
+| MikroTik hAP ax² (IPQ6010) | Alpha | Five copper switch ports. RouterBOOT RAM netboot via RES/WPS. DHCP and telnet verified, and two bridges kept apart and forwarding in the switch. Boot-mode writes and Wi-Fi remain pending. |
 
 See [supported boards](BOARDS.md#supported-boards) and the [boot-mode commands](CLI.md#boot-mode).
 

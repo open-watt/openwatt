@@ -83,7 +83,7 @@ override PLATFORM_WITHOUT += $(filter-out $(BOARD_MODULES),routerboot) $(if $(fi
     $(if $(FS_BACKEND),,fs) $(filter-out $(FS_MODULES),fs_host fs_littlefs fs_spiffs fs_tuya_uf) \
     $(if $(filter windows linux ubuntu,$(OS))$(filter bk7231n bk7231t bl808 esp32 esp32-s2 esp32-s3 esp32-s31 esp32-c2 esp32-c3 esp32-c5 esp32-c6,$(PLATFORM)),,wifi_radio) \
     $(if $(filter windows,$(OS))$(filter bk7231t,$(PLATFORM)),wifi_ap) \
-    $(if $(filter windows linux ubuntu,$(OS))$(filter mt7621,$(PLATFORM)),,eth_switch)
+    $(if $(filter windows linux ubuntu,$(OS))$(filter mt7621 ipq6010,$(PLATFORM)),,eth_switch)
 
 include modules.mk
 
