@@ -485,11 +485,12 @@ new record once without cursor movement, screen clearing, or a status footer.
 Ctrl+C returns to the prompt. The session can be disabled or removed if the
 underlying port is needed for another role.
 
-ESP targets model the actual programming transport. C3, C5, C6, H2, P4, and S3
-use `/stream/usb-serial` for their native USB Serial/JTAG peripheral; S2 uses
-the same stream scope with its native USB CDC backend. The original ESP32 and
-C2 use `/stream/serial` on UART0 because their programming USB connection is an
-external UART bridge.
+ESP targets model the actual programming transport. C3, C5, C6, H2, S3, and S31
+put the console on `/stream/usb-acm`, mounted on the `jtag` port, their native
+USB Serial/JTAG peripheral (see `/interface/usb`). S2 uses `/stream/usb-serial`,
+its ROM's USB CDC console. The original ESP32 and C2 use `/stream/serial` on
+UART0 because their programming USB connection is an external UART bridge, and
+the P4's default does the same.
 
 Creating two consumers for one stream is currently permitted. Reader ownership
 and exclusivity are intentionally not specified yet; configuration should avoid
@@ -631,6 +632,10 @@ configuration and reconnects whenever a function is added or removed. The functi
 host's line coding and control line requests and keeps their values; it does not act on them. Bytes
 written while no host has configured the port are discarded, unless earlier output is still queued.
 
+On a fixed-function port such as ESP32's `jtag`, the stream mounts on the ACM function the silicon
+presents instead of exporting one. The silicon answers the host's line coding and control line
+requests, and pulsing DTR and RTS resets the chip as `esptool` expects.
+
 | Property | Access | Description |
 | --- | --- | --- |
 | `usb` | read/write | The USB port: the port the function was found on, or the device port to export it on. |
@@ -638,13 +643,14 @@ written while no host has configured the port are discarded, unless earlier outp
 ```text
 /interface/usb/add name=gadget port=loop-device mode=device vendor-id=0x1209 product-id=0x0001
 /stream/usb-acm/add name=serial usb=gadget
+/interface/usb/add name=usb port=jtag mode=device
+/stream/usb-acm/add name=console usb=usb
 ```
 
 ### `/stream/usb-serial`
 
-This stream exposes the native USB programming port on supported ESP targets.
-It uses USB Serial/JTAG on C3, C5, C6, H2, P4, and S3, and USB CDC on S2. It has
-no transport properties.
+This stream exposes the ESP32-S2's ROM USB CDC console, which drives the S2's
+USB port itself. It has no transport properties.
 
 ```text
 /stream/usb-serial/add name=console
@@ -1113,6 +1119,13 @@ up while the host has it configured. Changing the identity reconnects.
 Ports are named by the platform; debug builds on Windows and Linux carry `loop-host` and
 `loop-device`, joined by a virtual cable. A build has the host properties and `peers` only if one of
 its ports can be a host, and the identity properties only if one can present an identity it is given.
+
+ESP32 chips with USB Serial/JTAG (C3, C5, C6, H2, P4, S3, S31) carry `jtag`, a fixed-function device
+port: the silicon presents Espressif's own CDC ACM and JTAG composite (303A:1001) and enumerates
+itself, so functions mount on it rather than export to it.
+The host counts as present while it sends start-of-frame packets, so a host that suspends the bus
+reads as gone. While the port is open it carries the C console's output too, interleaved with the
+stream's at packet boundaries; a burst beyond 256 bytes waiting is cut short.
 
 | Property | Access | Values | Default | Description |
 | --- | --- | --- | --- | --- |

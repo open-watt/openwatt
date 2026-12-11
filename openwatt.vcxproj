@@ -597,6 +597,9 @@
     <DCompile Include="third_party\urt\src\urt\driver\esp32\uart.d">
       <ExcludedFromBuild>true</ExcludedFromBuild>
     </DCompile>
+    <DCompile Include="third_party\urt\src\urt\driver\esp32\usb.d">
+      <ExcludedFromBuild>true</ExcludedFromBuild>
+    </DCompile>
     <DCompile Include="third_party\urt\src\urt\driver\esp32\wifi.d">
       <ExcludedFromBuild>true</ExcludedFromBuild>
     </DCompile>
