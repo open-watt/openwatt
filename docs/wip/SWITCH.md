@@ -66,9 +66,21 @@ The CPU port never learns. A group change flushes every learned address in the c
 send 802.1X PAE frames and the reserved addresses -00 to -03 and -0E to the CPU alone. The chip has
 no trap for the others, so each is a static entry in VLAN 0 for the CPU port.
 
+## Boards
+
+| Board | Chip | Front ports |
+|---|---|---|
+| hEX S | MT7621, MT7530 | ether1..5 are MT7530 ports 0..4 |
+| hAP ax2 | IPQ6010 PPE, QCA8075 | ether1..5 are PPE ports 5..1 |
+
+A Qualcomm switch takes its groups at any time and applies them once it is up.
+
+By default ether1 is the WAN with a DHCP client, and ether2..5 are one bridge with a DHCP server,
+so first boot programs one group.
+
 ## Hardware status
 
-Run on the hEX S with ether2 and ether3 cabled to a PC:
+Run on the hEX S and the hAP ax2 with ether2 and ether3 cabled to a PC:
 
 - frames cross a group both ways, tagged and untagged, between a gigabit link and a 100 Mb/s one, and
   known unicast does not reach the CPU;
@@ -77,4 +89,17 @@ Run on the hEX S with ether2 and ether3 cabled to a PC:
 - a frame to each reserved address, 01-80-C2-00-00-00 to -0F, tagged or untagged, reaches the CPU
   from its own jack and no other jack.
 
-Not run: ether4, ether5 and a 10 Mb/s link.
+On the hAP ax2, a disabled jack is also cut off, and the bridge's own address answers on the jack that
+asked and on no other. Not run on any board: ether4, ether5 and a 10 Mb/s link.
+
+What the hAP ax2 driver takes from the QSDK U-Boot `ipq6018_edma.c`/`ipq6018_ppe.c`, nss-dp `edma_v1`
+or qca-ssdk `hppe` without proof:
+
+- that a frame to one port bypasses lookup, VSI membership and PORT_BRIDGE_CTRL isolation, which is
+  inferred; no source states it. It uses the port's unicast queue, and RouterBOOT's queue and
+  scheduler tables are trusted as they are;
+- VSIs 6 to 10: no reservation of them was found, and what RouterBOOT does with them is unknown.
+  VSI_TBL should read back a bridged pair at PPE 0x061800 + 0x10 * (6 + the lower port's index):
+  word 0 holds both ports and the CPU in every byte, word 1 has bits 0 and 3, learning, set;
+- the FDB flush (FDB_TBL_OP type 4) when groups change, and that its result count tells a failure;
+- that entry 0 of APP_CTRL, which the reserved address rule takes, held nothing RouterBOOT needs.
