@@ -41,6 +41,14 @@ else
         import urt.driver.reset : ResetMark, has_system_reset, reset_record_mark, system_reset;
         import urt.log : log_notice;
 
+        static if (has_netboot)
+        {
+            if (boot_settings_busy())
+            {
+                log_notice("system", "reboot refused while boot settings are being updated");
+                return;
+            }
+        }
         reset_record_mark(ResetMark.deliberate);
         static if (has_system_reset)
             system_reset();

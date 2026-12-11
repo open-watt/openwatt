@@ -54,8 +54,7 @@ version (RouterBootSpiNor)
     enum bool has_netboot = true;
 
     import manager.console.command : CommandState, CommandCompletionState;
-    import urt.async : Promise, async, free_promise;
-    import urt.mem.alloc : alloc;
+    import urt.mem.alloc : alloc, free;
     import manager.plugin : DeclareStaticModule;
     import manager.console.session : Session;
     import urt.meta.nullable : Nullable;
@@ -77,9 +76,12 @@ version (RouterBootSpiNor)
             return null;
         }
         auto command = alloc!BootSettingsCommand(session, mode, netboot);
-        if (!command)
-            session.write_line("could not allocate RouterBOOT command");
-        return command;
+        if (command && command.start())
+            return command;
+        if (command)
+            free(command);
+        session.write_line("could not start RouterBOOT settings operation");
+        return null;
     }
 
     private final class BootSettingsCommand : CommandState
@@ -89,42 +91,50 @@ version (RouterBootSpiNor)
         BootDevice _current;
         bool _netboot;
         bool _cancelled;
-        Promise!bool* _work;
+        bool _success;
+        PreemptibleWorker _worker;
 
         this(Session session, Nullable!BootDevice mode, bool netboot)
         {
             super(session);
             _mode = mode;
             _netboot = netboot;
-            updating = true;
-            _work = async(&access);
         }
 
         ~this() {}
 
-        bool access()
+        bool start()
         {
+            if (!init_boot_worker(_worker))
+                return false;
+            return _worker.start(&access, cast(void*)this, null, null);
+        }
+
+        static void access(void* context)
+        {
+            auto command = cast(BootSettingsCommand)context;
+            updating = true;
             BootDevice mode;
-            if (_mode)
-                mode = _mode.value;
-            return access_boot_device(_current, _mode ? &mode : null, _netboot);
+            if (command._mode)
+                mode = command._mode.value;
+            command._success = access_boot_device(command._current, command._mode ? &mode : null, command._netboot);
         }
 
         override CommandCompletionState update()
         {
-            if (!_work.finished())
+            if (_worker.pending())
+                _worker.resume();
+            if (_worker.pending())
                 return _cancelled ? CommandCompletionState.cancel_pending : CommandCompletionState.in_progress;
-            const success = _work.result();
-            free_promise(_work);
             updating = false;
-            if (_netboot && success)
+            if (_netboot && _success)
             {
                 import driver.system : system_reboot;
                 system_reboot();
             }
             if (_cancelled)
                 return CommandCompletionState.cancelled;
-            if (!success)
+            if (!_success)
                 session.write_line(_netboot ? "reboot: could not arm a netboot" :
                                              "RouterBOOT settings unavailable or update failed");
             else
@@ -468,6 +478,46 @@ version (RouterBootSpiNor)
 
 version (RouterBootSpiNor) version = TestableBootRegion;
 else version (unittest) version = TestableBootRegion;
+
+version (RouterBootSpiNor) version = RouterBootFibreWorker;
+else version (unittest)
+{
+    version (FreeRTOS) {}
+    else version = RouterBootFibreWorker;
+}
+
+version (RouterBootFibreWorker)
+{
+    import urt.async : PreemptibleWorker, PreemptibleWorkerPort;
+    import urt.fibre : Fibre, default_stack_size;
+    import urt.time : Duration;
+
+    bool init_boot_worker(ref PreemptibleWorker worker, size_t stack_size = default_stack_size)
+    {
+        // NOR waits yield voluntarily. The console advances the worker when its wait expires.
+        static void enter(void*, ref PreemptibleWorker, ref Fibre fibre, Duration, uint) nothrow @nogc
+        {
+            fibre.resume();
+        }
+        static void disarm(void*) nothrow @nogc {}
+        return worker.init(PreemptibleWorkerPort(&enter, &disarm), stack_size);
+    }
+
+    unittest
+    {
+        // Neither worker admission nor an impossible stack may start the transaction.
+        static void run(void* context) nothrow @nogc { *cast(bool*)context = true; }
+        PreemptibleWorker worker;
+        bool started;
+        assert(!worker.start(&run, &started, null, null));
+        static if (size_t.sizeof > uint.sizeof)
+        {
+            assert(init_boot_worker(worker, size_t.max));
+            assert(!worker.start(&run, &started, null, null));
+        }
+        assert(!worker.pending() && !started);
+    }
+}
 
 version (TestableBootRegion)
 {
