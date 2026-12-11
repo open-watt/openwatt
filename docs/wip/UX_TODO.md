@@ -12,8 +12,8 @@ through them and remove sections as they are absorbed.
 - A configuration saved on a hEX S before this change sets `port=N` on `ether1..ether5`; those
   lines are now refused and nothing migrates them. A client that keeps or replays such a
   configuration drops the property.
-- The hAP ax2 no longer has an interface named `switch`. `switch1` on `switch0` creates
-  `ether1..ether5`; by default each runs its own DHCP client.
+- The hAP ax2 and the hAP ac2 no longer have an interface named `switch`. `switch1` on `switch0`
+  creates `ether1..ether5`; by default each runs its own DHCP client.
 - A `switch` object has a read-only `flush-failures` counter. It is never pushed: read it on
   demand.
 

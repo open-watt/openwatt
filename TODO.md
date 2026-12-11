@@ -2647,18 +2647,10 @@ Hanging improvements to the three RouterBOOT boards: the hEX S (RB760iGS, MT7621
   as base 36 would give each a collision-free ID by one rule, at the cost of every hEX S's ID.
 - **The hAP images link with GNU ld**, which has no identical-code folding. The hAP ac2 runtime
   was 224 KB smaller linked by LDC's lld with `--icf=all`.
-- **The hAP ac2 does not use `/interface/switch`.** The hEX S and the hAP ax2 declare a switch
-  object on their switch device, which creates the port interfaces; the ac2 runs one ethernet
-  interface plus `driver.switches` and the `SwitchService` in `hap_ac2.d`. Move the QCA8K behind
-  `eth_ports` and `eth_set_port_groups` in uRT, then delete `driver.switches` and
-  `urt.driver.ipq4018.ethernet`.
-- **The hAP ac2 switch never learns addresses.** It runs one domain with learning off, so every
-  jack-to-jack frame floods to all jacks and to the CPU's EDMA ring. Program the CPU port and
-  enable learning.
 - **The hAP boards poll for link.** No link interrupt is wired from the ac2's QCA8K or the ax2's
-  PHYs. The ac2 polls from a 100 ms timer; the ax2 samples its PHYs when the MAC is serviced, so a
-  link change can wait for the 1 s heartbeat, and until then a transmit is accepted into a port
-  whose link has gone. Find the interrupts.
+  PHYs. `urt.driver.qualcomm.ethernet` samples link when the MAC is serviced, at most every
+  100 ms, so a link change can wait for the 1 s heartbeat, and until then a transmit is accepted
+  into a port whose link has gone. Find the interrupts.
 - **Restore the on-target settings regression test.** Host tests cover settings-sector
   validation and recovery from failed writes. Carry the NOR read and CRC check into the
   RouterBOARD hardware test suite.
@@ -2848,6 +2840,65 @@ telnet console and passes Ethernet loopback on hardware.
   the flash on every call. The whole copy (4 KB on the hEX S, 8 KB on the ac2) stays in BSS to
   serve two tags.
 - **No Wi-Fi.** Both radios are unsupported.
+- **The five front ports have run on hardware as naked ports and as two bridges.** Proven on the
+  board: PSGMII calibration stepped by a uRT one-shot in the timer interrupt, link read from the ESS
+  port status registers, transmit to one port by one bit of the descriptor's port bitmap, receive
+  attribution by the return descriptor's port id (RRD word 1 bits 12 to 14), the factory address
+  of each jack, `ether1`, `ether3` and `ether4` as the jacks so labelled, and two groups kept apart
+  from each other and from the standalone `ether1` (a DHCP client on one bridge leased from the
+  server on the other only while a cable joined them), and a group forwarding between its jacks
+  without the CPU (a lease and unicast crossed it while its jacks counted only the broadcasts). The descriptor's from-CPU bit 25, which OpenWrt sets with
+  the port bitmap (`702-net-ipqess-Add-out-of-band-DSA-tagging-support.patch`), stops every frame
+  with the port headers off as here, so it stays clear. Unproven:
+  - that a frame sent to one port bypasses lookup and the lookup members, which is inferred; no
+    source states it;
+  - isolation of two naked jacks from each other. A standalone or closed port holds the CPU with
+    learning off, a group the CPU and its open members with learning on (`qca8k_port_bridge_join`,
+    `qca8k_port_bridge_leave`). The flood destinations in GLOBAL_FW_CTRL1 stay at every port
+    (`0x3f3f3f3f`), where mainline qca8k floods to the CPU alone, so isolation rests on the ingress
+    port's lookup members masking them; the two groups stayed apart on that basis;
+  - the address flush of one port, ATU function 5 with a port (`qca8k_port_fast_age`);
+  - `ether2` and `ether5` as ESS ports 4 and 1 (OpenWrt `qcom-ipq4018-hap-ac2.dts` with
+    `707-arm-dts-ipq4019-add-switch-node.patch`).
+  The checks, in order, are in `docs/wip/SWITCH.md`.
+- **The ESS address table is shared by every forwarding domain, which is a correctness hole for
+  two bridges on one switch.** A frame arriving on one domain for an address learned in another
+  matches the table, finds its destination outside the ingress port's members and is dropped,
+  where the contract wants it at the CPU. So a station that moves from one bridge to the other,
+  or from a bridge to a standalone port, is unreachable from where it left until its entry ages,
+  and software cannot bridge a hardware group to a port outside it. Standalone ports never
+  learn, so ports that are all standalone are clear of it. `qca8k_port_fdb_add` files untagged
+  addresses under the port's default VID, which suggests a default VID per domain
+  (PORT_VLAN_CTRL0) would split the table; what is missing is proof that lookup keys on that VID
+  with 802.1Q mode off, and what egress then does to the tag.
+- **A port group forwards the IEEE reserved addresses** between its jacks, as on the ax2: trap
+  them to the CPU port.
+- **A port group floods frames addressed to the CPU**, as on the ax2: the CPU port does not
+  learn, so OpenWatt's addresses are unknown unicast. Load a static entry per address toward
+  port 0 (ATU function 2, `qca8k_fdb_add`).
+- **An address flush that fails is only counted**, in the switch's `flush-failures`: the group
+  change is applied either way and the entries left behind age out.
+- **The ESS port MACs follow in-band status.** They run with LINK_AUTO from switch start, open
+  or not, and the driver reads link, speed and duplex back from PORT_STATUS, as the single-port driver did.
+  OpenWrt does neither: `ar40xx.c` polls each PHY's status register over MDIO, forces the MAC
+  and works around stuck queues (its "qm error" check), and `qca8k-ipq4019.c` forces the MAC
+  from phylib. If a link sticks or flaps, read the PHYs as the IPQ6010 `port_link` does; the
+  MDIO controller is the same. A closed port leaves its group's lookup members but its MAC stays
+  enabled, so its frames still reach the CPU and are dropped there.
+- **A calibration that never completes retries for ever**, one sequence a second from the timer
+  interrupt, and nothing reports it: the ports stay in `Starting`.
+- **Nothing detects a stuck transmit ring** on the IPQ4018, where the IPQ6010 restarts EDMA.
+- **The two chips duplicate the regroup.** `ipq4018/ess.d` and `ipq6010/ppe.d` each carry the
+  three phases (confine every port to the members its old and new group share, flush, write the
+  new members) and the `members()` computation, and `qualcomm/ethernet.d` carries chip
+  conditionals. The sequence and the front-port member masks belong in the shared layer, with a
+  chip supplying `program(port, front_mask, learn)` and `flush(changed_mask)`.
+- **A frame the return descriptor attributes to no front port counts as an rx drop on every open
+  port**, there being no port to charge. If attribution is wrong on hardware, every port shows
+  `rx-dropped` climbing with nothing received.
+- **uRT holds hAP ac2 board facts**: the jack order, the PSGMII PHY's MDIO address (5) and the
+  TCSR interface select in the ipq4018 driver. They belong to the board once a second board uses
+  the chip.
 
 #### hAP ax2
 

@@ -79,20 +79,21 @@ open in the log, and survive the switch being disabled and enabled.
 |---|---|---|---|
 | hEX S | MT7621, MT7530 | ether1..5 are MT7530 ports 0..4 | Standalone ports, two groups and forwarding within a group run on hardware. |
 | hAP ax2 | IPQ6010 PPE, QCA8075 | ether1..5 are PPE ports 5..1 | Front ports, their jack order, two groups and forwarding within a group run on hardware. |
+| hAP ac2 | IPQ4018 ESS, QCA8075 | ether1..5 are ESS ports 5..1 | Front ports, two groups and forwarding within a group run on hardware. |
 
 A Qualcomm MAC is `switch0`. Its switch takes its groups at any time and applies them once it is
 up, a closed port and a port alone in its group count as standalone, and a group change is applied
 whatever its address flush reports: `flush-failures` on the switch counts the flushes that reported
 failure.
 
-The hAP default bridges nothing: each jack is a naked port with its own DHCP client, so first
-boot programs no group. Check on a hAP ax2, in order: each jack links alone and reports its own
-speed; `ether1..5` are the jacks so labelled; DHCP completes on each jack alone (transmit and
-receive on that port); `rx-dropped` stays still on every port (it climbs on all of them if
-receive attribution is wrong); a frame sent on one port leaves no other jack; two naked jacks do
-not reach each other. Then bridge two jacks by hand: `flush-failures` stays 0, on the ax2
-VSI_TBL reads back the pair (PPE 0x061800 + 0x10 * (6 + the lower port's index): word 0 holds both
-ports and the CPU in every byte, word 1 has bits 0 and 3, learning, set), the two forward
-with the bridge's forward counters still, their broadcasts still arrive attributed to the source
-port, a third jack sees none of it, disabling one of the two cuts it off from the other, and a
-jack taken out of the bridge stops receiving its unicast at once.
+The hAP defaults bridge nothing: each jack is a naked port with its own DHCP client, so first boot
+programs no group. Check on a hAP ax2 and a hAP ac2, in order: on the ac2 the ports come up within
+a second or two of boot; each jack links alone and reports its own speed; `ether1..5` are the jacks
+so labelled; DHCP completes on each jack alone (transmit and receive on that port); `rx-dropped`
+stays still on every port (it climbs on all of them if receive attribution is wrong); a frame sent
+on one port leaves no other jack; two naked jacks do not reach each other. Then bridge two jacks by
+hand: `flush-failures` stays 0, on the ax2 VSI_TBL reads back the pair (PPE 0x061800 + 0x10 * (6 +
+the lower port's index): word 0 holds both ports and the CPU in every byte, word 1 has bits 0 and
+3, learning, set), the two forward with the bridge's forward counters still, their broadcasts still
+arrive attributed to the source port, a third jack sees none of it, disabling one of the two cuts
+it off from the other, and a jack taken out of the bridge stops receiving its unicast at once.
