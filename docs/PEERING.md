@@ -147,7 +147,7 @@ Nobody types keys. The fleet forms Zigbee-join style, trust on first use:
 - A **factory** member holds no key and accepts any claim. An authority adopting one mints the
   fleet key if it does not hold one yet (32 random bytes, persisted) and hands it over inside the
   claim. That is the one moment the channel is trusted.
-- The member persists its **allegiance**, `{cluster, key}`, in `conf/fleet.id` beside `node.id`.
+- The member persists its **allegiance**, `{cluster, key}`, in `conf/fleet.id.<revision>` beside `node.id`.
   From then on it beacons `adopted` and refuses any claim that cannot prove the key. Proof is
   `hex(HMAC-SHA256(key, member_nonce || cluster))` over the member's per-session hello nonce: the
   key never travels again, and a captured claim cannot replay into a new session. An authority

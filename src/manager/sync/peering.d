@@ -26,7 +26,8 @@ static if (has!"fs")
 {
     import urt.result : InternalResult;
 
-    import manager.fs : FileRequest, FileTransfer, Result, delete_file, load_file, missing, save_file;
+    import manager.config_revision : Persisted;
+    import manager.fs : Result;
 }
 
 import router.iface;
@@ -539,10 +540,7 @@ package:
 
     static if (has!"fs")
     {
-        FileTransfer _allegiance_io;
-        FileRequest _allegiance_erase;
-        char[] _allegiance_text;
-        bool _allegiance_dirty;
+        Persisted _allegiance;
     }
 
 private:
@@ -666,9 +664,12 @@ private:
     {
         static if (has!"fs")
         {
-            _allegiance_io.callback = &allegiance_loaded;
+            _allegiance.path = fleet_id_file;
+            _allegiance.produce = &allegiance_text;
+            _allegiance.saved = &allegiance_saved;
+            _allegiance.secret = true;
             _allegiance_unknown = true;
-            load_file(_allegiance_io, fleet_id_file);
+            _allegiance.load(&allegiance_read);
         }
     }
 
@@ -676,49 +677,20 @@ private:
     {
         static if (has!"fs")
         {
-            if (_allegiance_io.pending || _allegiance_erase.pending)
-            {
-                _allegiance_dirty = true;
-                return;
-            }
-            _allegiance_dirty = false;
-            if (!_secret.length)
-            {
-                _allegiance_erase.callback = &allegiance_erased;
-                delete_file(_allegiance_erase, fleet_id_file);
-                return;
-            }
-            const(char)[] cluster = _allegiance_cluster.length ? _allegiance_cluster[] : _cluster[];
-            _allegiance_text = cast(char[])alloc(cluster.length + _secret.length + 2);
-            if (_allegiance_text)
-            {
-                _allegiance_text[0 .. cluster.length] = cluster[];
-                _allegiance_text[cluster.length] = '\n';
-                _allegiance_text[cluster.length + 1 .. $ - 1] = _secret[];
-                _allegiance_text[$ - 1] = '\n';
-                _allegiance_io.callback = &allegiance_saved;
-                return save_file(_allegiance_io, fleet_id_file, _allegiance_text);
-            }
-            log.warning("couldn't persist fleet allegiance to ", fleet_id_file, "; adoption is ephemeral this boot");
+            if (_secret.length)
+                _allegiance.save();
+            else
+                _allegiance.erase();
         }
     }
 
     static if (has!"fs")
     {
-        void allegiance_loaded(ref FileTransfer io)
-        {
-            allegiance_read(io.result, cast(const(char)[])io.data);
-            free(io.data);
-            io.data = null;
-            if (_allegiance_dirty)
-                persist_allegiance();
-        }
-
         void allegiance_read(Result result, const(char)[] s)
         {
             if (!_allegiance_unknown)
                 return;
-            if (result)
+            if (result && s)
             {
                 String cluster, key;
                 if (parse_allegiance(s, cluster, key))
@@ -729,30 +701,23 @@ private:
                 else
                     result = InternalResult.data_error;
             }
-            if (result || missing(result))
-            {
-                _allegiance_unknown = false;
-                if (_secret.length)
-                    apply_announce_state();
-            }
-            else
-                log.error("couldn't read fleet allegiance from ", fleet_id_file, "; claims are refused until /sync/peering reset");
+            if (!result)
+                return log.error("couldn't read fleet allegiance from ", fleet_id_file, "; claims are refused until /sync/peering reset");
+            _allegiance_unknown = false;
+            if (_secret.length)
+                apply_announce_state();
         }
 
-        void allegiance_saved(ref FileTransfer io)
+        bool allegiance_text(ref MutableString!0 text)
         {
-            free(_allegiance_text);
-            _allegiance_text = null;
-            if (!io.result)
+            text.append(_allegiance_cluster.length ? _allegiance_cluster[] : _cluster[], '\n', _secret[], '\n');
+            return true;
+        }
+
+        void allegiance_saved(Result result)
+        {
+            if (!result)
                 log.warning("couldn't persist fleet allegiance to ", fleet_id_file, "; adoption is ephemeral this boot");
-            if (_allegiance_dirty)
-                persist_allegiance();
-        }
-
-        void allegiance_erased(ref FileRequest)
-        {
-            if (_allegiance_dirty)
-                persist_allegiance();
         }
     }
 

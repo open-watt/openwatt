@@ -389,7 +389,7 @@ version (unittest)
         import urt.string : startsWith;
         import manager.config_revision : ConfigRevisions, erase_config_revisions, load_config_revision, newest_config_revision, save_config_revision;
         import manager.fs;
-        import manager.secret : flush_secret_store, load_secret_store, secret_store_file, store_secret_material;
+        import manager.secret : load_secret_store, secret_store_file, secret_store_saved, store_secret_material;
 
         FileRequest request;
         bool run(scope void delegate(ref FileRequest) nothrow @nogc submit)
@@ -482,10 +482,7 @@ version (unittest)
             load_secret_store(&done.settled);
             process_file_completions(() => done.set);
             store_secret_material(hash[], plain[]);
-            done.set = false;
-            Result flushed;
-            assert(flush_secret_store(&done.settled, flushed));
-            process_file_completions(() => done.set);
+            process_file_completions(() => secret_store_saved());
             erase_config_revisions(revisions, secret_store_file);
             settle();
             assert(revisions.result);
