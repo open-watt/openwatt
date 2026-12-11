@@ -412,8 +412,12 @@ bool port_address(ref MacPort p, out MACAddress address)
             eth_get_hardware_address(p.eth.mac, p.eth.port, address.b).failed)
         {
             address = MACAddress.init;
-            return true;
         }
+    }
+    if (address == MACAddress.init || address.is_multicast)
+    {
+        p.owner.log.warning("no valid Ethernet address; configure mac explicitly");
+        return false;
     }
     if (eth_set_address(p.eth, address.b).succeeded)
         return true;

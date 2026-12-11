@@ -15,13 +15,8 @@ public import urt.driver.reset : has_download_mode, system_reset_to_bootloader;
 version (MT7621) version (routerboot) version = RouterBootNetboot;
 version (HapAc2) version (routerboot) version = RouterBootNetboot;
 
-version (RouterBootNetboot) public import driver.boards.routerboot : has_netboot, system_reset_to_netboot;
-else
-{
-    enum bool has_netboot = false;
-
-    bool system_reset_to_netboot() nothrow @nogc => false;
-}
+version (RouterBootNetboot) public import driver.boards.routerboot : has_netboot, netboot_command, boot_settings_busy;
+else enum bool has_netboot = false;
 
 version (Windows)        public import driver.windows.system;
 else version (linux)     public import driver.linux.system;

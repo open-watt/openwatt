@@ -53,25 +53,91 @@ version (RouterBootSpiNor)
 {
     enum bool has_netboot = true;
 
-    // Arms RouterBOOT's "try Ethernet once, then NAND" for the next reset; RouterBOOT disarms it itself.
-    bool system_reset_to_netboot()
-    {
-        import urt.driver.reset : ResetMark, reset_record_mark, system_reset;
-
-        BootDevice current;
-        immutable once = BootDevice.ethernet_once;
-        if (!access_boot_device(current, &once, true))
-            return false;
-        reset_record_mark(ResetMark.deliberate);
-        system_reset();
-    }
-}
-
-version (RouterBootSpiNor)
-{
+    import manager.console.command : CommandState, CommandCompletionState;
+    import urt.async : Promise, async, free_promise;
+    import urt.mem.alloc : alloc;
     import manager.plugin : DeclareStaticModule;
     import manager.console.session : Session;
     import urt.meta.nullable : Nullable;
+
+    bool boot_settings_busy()
+        => updating;
+
+    // RouterBOOT clears its one-shot Ethernet selection after using it.
+    CommandState netboot_command(Session session)
+    {
+        return start_boot_command(session, Nullable!BootDevice(BootDevice.ethernet_once), true);
+    }
+
+    private CommandState start_boot_command(Session session, Nullable!BootDevice mode, bool netboot = false)
+    {
+        if (updating)
+        {
+            session.write_line("RouterBOOT settings operation in progress");
+            return null;
+        }
+        auto command = alloc!BootSettingsCommand(session, mode, netboot);
+        if (!command)
+            session.write_line("could not allocate RouterBOOT command");
+        return command;
+    }
+
+    private final class BootSettingsCommand : CommandState
+    {
+    nothrow @nogc:
+        Nullable!BootDevice _mode;
+        BootDevice _current;
+        bool _netboot;
+        bool _cancelled;
+        Promise!bool* _work;
+
+        this(Session session, Nullable!BootDevice mode, bool netboot)
+        {
+            super(session);
+            _mode = mode;
+            _netboot = netboot;
+            updating = true;
+            _work = async(&access);
+        }
+
+        ~this() {}
+
+        bool access()
+        {
+            BootDevice mode;
+            if (_mode)
+                mode = _mode.value;
+            return access_boot_device(_current, _mode ? &mode : null, _netboot);
+        }
+
+        override CommandCompletionState update()
+        {
+            if (!_work.finished())
+                return _cancelled ? CommandCompletionState.cancel_pending : CommandCompletionState.in_progress;
+            const success = _work.result();
+            free_promise(_work);
+            updating = false;
+            if (_netboot && success)
+            {
+                import driver.system : system_reboot;
+                system_reboot();
+            }
+            if (_cancelled)
+                return CommandCompletionState.cancelled;
+            if (!success)
+                session.write_line(_netboot ? "reboot: could not arm a netboot" :
+                                             "RouterBOOT settings unavailable or update failed");
+            else
+                print_boot_device(session, _current);
+            return CommandCompletionState.finished;
+        }
+
+        override void request_cancel()
+        {
+            // Finish a flash transaction, including any rollback, before releasing the command.
+            _cancelled = true;
+        }
+    }
 
     struct RouterBootModule
     {
@@ -84,35 +150,34 @@ version (RouterBootSpiNor)
             g_app.console.register_command!(boot_mode, "boot-mode")("/system", &this);
         }
 
-        void boot_mode(Session session, Nullable!(const(char)[]) mode) nothrow @nogc
+        CommandState boot_mode(Session session, Nullable!(const(char)[]) mode) nothrow @nogc
         {
-            BootDevice requested, current;
-            if (mode)
+            if (!mode)
+                return start_boot_command(session, Nullable!BootDevice.init);
+            BootDevice requested;
+            switch (mode.value)
             {
-                switch (mode.value)
-                {
-                case "ethernet": requested = BootDevice.ethernet; break;
-                case "flash-then-ethernet": requested = BootDevice.flash_then_ethernet; break;
-                case "ethernet-once": requested = BootDevice.ethernet_once; break;
-                case "flash": requested = BootDevice.flash; break;
-                default:
-                    session.write_line("expected ethernet, flash-then-ethernet, ethernet-once or flash");
-                    return;
-                }
+            case "ethernet": requested = BootDevice.ethernet; break;
+            case "flash-then-ethernet": requested = BootDevice.flash_then_ethernet; break;
+            case "ethernet-once": requested = BootDevice.ethernet_once; break;
+            case "flash": requested = BootDevice.flash; break;
+            default:
+                session.write_line("expected ethernet, flash-then-ethernet, ethernet-once or flash");
+                return null;
             }
-            if (!access_boot_device(current, mode ? &requested : null))
-            {
-                session.write_line("RouterBOOT settings unavailable or update failed");
-                return;
-            }
-            switch (current)
-            {
-            case BootDevice.ethernet: session.write_line("ethernet"); break;
-            case BootDevice.flash_then_ethernet: session.write_line("flash-then-ethernet"); break;
-            case BootDevice.ethernet_once: session.write_line("ethernet-once"); break;
-            case BootDevice.flash: session.write_line("flash"); break;
-            default: session.write_line("unknown boot device ", cast(uint)current); break;
-            }
+            return start_boot_command(session, Nullable!BootDevice(requested));
+        }
+    }
+
+    private void print_boot_device(Session session, BootDevice current)
+    {
+        switch (current)
+        {
+        case BootDevice.ethernet: session.write_line("ethernet"); break;
+        case BootDevice.flash_then_ethernet: session.write_line("flash-then-ethernet"); break;
+        case BootDevice.ethernet_once: session.write_line("ethernet-once"); break;
+        case BootDevice.flash: session.write_line("flash"); break;
+        default: session.write_line("unknown boot device ", cast(uint)current); break;
         }
     }
 }
@@ -387,10 +452,6 @@ version (RouterBootSpiNor)
 
     bool access_boot_device(out BootDevice current, const(BootDevice)* requested, bool for_reboot = false)
     {
-        if (updating)
-            return false;
-        updating = true;
-        scope (exit) updating = false;
         version (HapAc2)
         {
             SpiBus bus;
@@ -475,8 +536,7 @@ version (TestableBootRegion)
 // A failed transfer can leave an accepted erase/program running in the chip.
 version (TestableBootRegion) bool await_ready(ref FlashRegion region)
 {
-    import urt.fibre : is_in_fibre, fibre_sleep = sleep;
-    import urt.system : thread_sleep = sleep;
+    import urt.fibre : sleep;
     import urt.time : get_time, msecs;
 
     immutable deadline = get_time() + 1000.msecs;
@@ -484,10 +544,7 @@ version (TestableBootRegion) bool await_ready(ref FlashRegion region)
     {
         if (get_time() >= deadline)
             return false;
-        if (is_in_fibre())
-            fibre_sleep(1.msecs);
-        else
-            thread_sleep(1.msecs);
+        sleep(1.msecs);
     }
     return true;
 }
@@ -622,7 +679,28 @@ unittest
         immutable mode = BootDevice.ethernet;
         assert(access_region(region, current, null, false, null));
         assert(current == BootDevice.flash_then_ethernet && flash.writes == 0);
-        assert(access_region(region, current, &mode, false, null) == (failure == 0));
+        if (flash.delayed_program)
+        {
+            import urt.async : async, async_update, free_promise;
+            import urt.system : sleep;
+            import urt.time : msecs;
+            static bool update_mode(FlashRegion region, BootDevice* current, const(BootDevice)* mode) nothrow @nogc
+            {
+                return access_region(region, *current, mode, false, null);
+            }
+            auto work = async(&update_mode, region, &current, &mode);
+            assert(!work.finished(), "rollback must yield while the NOR is busy");
+            assert(flash.writes == 1 && flash.busy_checks > 0);
+            while (!work.finished())
+            {
+                sleep(1.msecs);
+                async_update();
+            }
+            assert(!work.result());
+            free_promise(work);
+        }
+        else
+            assert(access_region(region, current, &mode, false, null) == (failure == 0));
         if (failure)
             assert(flash.writes == 2 && flash.data == original);
         else

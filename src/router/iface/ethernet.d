@@ -137,10 +137,7 @@ protected:
     final void report_port_mac(ref MACAddress value)
     {
         if (mac != value)
-        {
             prop_element(prop_index!(EthernetStation, "mac")).store_record((&value)[0 .. 1]);
-            mark_assigned!(EthernetStation, "mac")();
-        }
     }
 
     final void adopt_generated_mac()
