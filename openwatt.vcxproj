@@ -615,6 +615,9 @@
     <DCompile Include="third_party\urt\src\urt\driver\flash.d" />
     <DCompile Include="third_party\urt\src\urt\driver\gpio.d" />
     <DCompile Include="third_party\urt\src\urt\driver\i2c.d" />
+    <DCompile Include="third_party\urt\src\urt\driver\ipq4018\usb.d">
+      <ExcludedFromBuild>true</ExcludedFromBuild>
+    </DCompile>
     <DCompile Include="third_party\urt\src\urt\driver\irq.d" />
     <DCompile Include="third_party\urt\src\urt\driver\mt7621\cache.d">
       <ExcludedFromBuild>true</ExcludedFromBuild>
@@ -653,6 +656,9 @@
       <ExcludedFromBuild>true</ExcludedFromBuild>
     </DCompile>
     <DCompile Include="third_party\urt\src\urt\driver\mt7621\uart.d">
+      <ExcludedFromBuild>true</ExcludedFromBuild>
+    </DCompile>
+    <DCompile Include="third_party\urt\src\urt\driver\mt7621\usb.d">
       <ExcludedFromBuild>true</ExcludedFromBuild>
     </DCompile>
     <DCompile Include="third_party\urt\src\urt\driver\mt7621\watchdog.d">
@@ -798,6 +804,7 @@
     </DCompile>
     <DCompile Include="third_party\urt\src\urt\driver\wpan.d" />
     <DCompile Include="third_party\urt\src\urt\driver\ws2812.d" />
+    <DCompile Include="third_party\urt\src\urt\driver\xhci.d" />
     <DCompile Include="third_party\urt\src\urt\encoding.d" />
     <DCompile Include="third_party\urt\src\urt\endian.d" />
     <DCompile Include="third_party\urt\src\urt\exception.d" />
