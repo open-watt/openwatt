@@ -1045,9 +1045,18 @@ Remaining, roughly in order:
   that selects a configuration or the data interface's setting again without a reset cancels the
   stream's transfers, and nothing restarts it in either direction.
 - **Backends.** DWC2 (ESP32-S2, S3, P4, S31 if it carries it; STM32 OTG) with the halt-on-NAK
-  channel rotation a scarce channel count needs; ESP32 USB-Serial-JTAG as a fixed-function device
-  port sharing the S3's PHY with OTG, which retires `/stream/usb-serial` and the S2's ROM console;
-  xHCI on MT7621; EHCI on BL616/618; usbfs on Linux.
+  channel rotation a scarce channel count needs, which retires the S2's ROM console
+  (`/stream/usb-serial`); xHCI on MT7621; EHCI on BL616/618; usbfs on Linux.
+- **ESP32 `jtag` port.** The USB-Serial-JTAG backend carries the console. Remaining: the S3's
+  OTG port shares its PHY and needs the hand-over (a `phy` per port, opened exclusively); line
+  state is not reported, though C5, C6, H2, P4 and S31 latch DTR, RTS and line coding with an
+  interrupt each (S3 and C3 do not); a host that suspends the bus reads as gone, as there is no
+  suspend interrupt to tell the two apart; a zero-length OUT packet does not end a receive (the
+  ACM stream receives a packet at a time, so it does not need it); a burst of console output larger
+  than the 256-byte capture ring loses what does not fit. Console output still reaches the FIFO
+  directly where the port cannot take it: the ROM's prints, lwIP builds (no `_write_r` wrap), and a
+  P4 whose secondary console is the USB-Serial-JTAG. A second stream on the port is not refused, and
+  stopping one leaves the other deaf.
 - **Hubs** live in the port's core: `max_peers` grows, the enumerator walks hub ports, and split
   transactions are needed for full and low speed behind a high-speed hub.
 - **OTG** role switching (`role_changed`) has no backend yet.
@@ -1990,10 +1999,10 @@ Step 5 boxed the clean modules and compiles all of `src/`; these are what it lef
   consumers still learn of progress from a tick. TLS advances its handshake from `startup()`,
   which the state machine re-drives each frame, rather than from the bytes' arrival; the DNS
   server polls its UDP sockets with `recvfrom` each frame; `Session` polls terminal events.
-  Sources with no receive event (Windows console input, a shared-memory FIFO, the IDF USB drivers,
+  Sources with no receive event (Windows console input, a shared-memory FIFO, the S2 ROM console,
   a replayed file) poll themselves through
   `poll_rx()`; each wants an event where its platform offers one (a reactor `watch_io` for stdin
-  on Linux, the IDF drivers' callbacks).
+  on Linux).
 
 - **Push-receive review follow-ups** (2026-10-06, #814):
   - A connection paused by `recv_handler(null)` does not see the peer's FIN or a reset until it
@@ -2053,13 +2062,11 @@ Step 5 boxed the clean modules and compiles all of `src/`; these are what it lef
   DevKitM-1's CH343 bridge and gives a fully interactive console, so the stream and the shim are
   fine; uart0 stays silent whether IDF's console is on it, on USB-JTAG, or disabled. Something
   about UART0 after the ROM leaves it is not being re-initialised. Until that is understood the
-  H2's console stays on `usb-serial`.
+  H2's console stays on the `jtag` port.
 
-- **The H2's `usb-serial` console wedges the host USB link**: the firmware logs
-  `usb-serial 'console': online`, but the CDC device drops into Windows error 31 within seconds
-  and only a physical replug clears it; the board never resets meanwhile. Suspect the endpoint
-  being written continuously with nothing draining it. The C3/C6/S3 use the same config without
-  trouble.
+- **The H2's USB console wedged the host USB link** when it ran on the IDF driver: the CDC device
+  dropped into Windows error 31 within seconds and only a physical replug cleared it. The console
+  has since moved to `/interface/usb port=jtag`, which has not been tried on an H2.
 
 - **`/system/fs/format` did not take on the H2**: the command returns no output and littlefs
   still reports `Corrupted dir pair at {0x0, 0x1}` on the next boot, so `manager.ows` cannot pass
@@ -2648,10 +2655,9 @@ at 12MHz by clean UART framing. Outstanding:
   because nothing checked them against a primary source. A small generator emitting
   `regs.d` from the pico-sdk headers would be authoritative and re-runnable; pico-sdk is
   BSD-3-Clause against urt's MIT, so the attribution question needs deciding first.
-- **No USB device stack.** `router/stream/usb_serial.d` is ESP32-only and rides that part's
-  hardware USB-Serial-JTAG block. RP2350 needs a real CDC-ACM driver (controller bring-up,
-  EP0, enumeration, bulk endpoints); until then the board does not enumerate at all once
-  our image is running, and the UART is the only console.
+- **No USB backend.** RP2350 needs one for its native controller (bring-up, EP0, bulk endpoints)
+  under `urt.driver.usb`; until then the board does not enumerate at all once our image is
+  running, and the UART is the only console.
 - **The board is a Y23A-RP2350B**, not the WeAct whose pico-sdk header bring-up used; its WS2812
   on GP20 is `system.panel.status`. Its other pins, and any user key, are unverified.
 
@@ -3059,7 +3065,7 @@ scaffolded but never built. Release is 2,371,264 bytes, 75% of the 3 MB `ota_0` 
 
 - **The console is UART0, not USB-serial-JTAG.** The board brings the console out of a USB-C
   socket marked USB_UART through a CP2102N; the part's own USB-serial-JTAG is on GPIO24/25 and is
-  not wired out. `/stream/usb-serial` still builds for the part.
+  not wired out. The `jtag` port still builds for the part.
 
 - **The v3 bootloader has almost no headroom**: 0x5f40 of the 0x6000 between its offset and the
   partition table, against 0x5c30 on v1. Neither varies with `CONFIG`, since

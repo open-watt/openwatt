@@ -1549,6 +1549,9 @@
     <DCompile Include="third_party\urt\src\urt\driver\esp32\uart.d">
       <Filter>third_party\urt\src\urt\driver\esp32</Filter>
     </DCompile>
+    <DCompile Include="third_party\urt\src\urt\driver\esp32\usb.d">
+      <Filter>third_party\urt\src\urt\driver\esp32</Filter>
+    </DCompile>
     <DCompile Include="third_party\urt\src\urt\driver\esp32\wifi.d">
       <Filter>third_party\urt\src\urt\driver\esp32</Filter>
     </DCompile>

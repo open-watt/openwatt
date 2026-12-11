@@ -164,7 +164,13 @@ protected:
         {
             if (port.role != UsbRole.device)
                 return CompletionStatus.continue_;
-            static if (usb_gadget_ports)
+            if (const(UsbAcmFunction)* fixed = port.fixed_function)
+            {
+                _data = fixed.data;
+                _ep_tx = fixed.ep_in;
+                _ep_rx = fixed.ep_out;
+            }
+            else static if (usb_gadget_ports)
             {
                 port.export_function(this);
                 _exported = true;
@@ -249,7 +255,7 @@ private:
                 _exported = false;
                 _peer = UsbPeer();
             }
-        if (_on_host)
+        if (_peer.is_valid)
         {
             usb_release_interface(_peer, _data);
             usb_release_interface(_peer, _comm);
