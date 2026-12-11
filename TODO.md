@@ -506,13 +506,19 @@ from the build's backend in `FileSystemModule.init`.
   allegiance, saved config with its revisions, EC key file: about 6.3 KB), an append log (pcap,
   console history, file stream: about 3.4 KB), a directory scan (profile load, revision listing,
   `/system/fs ls`, WebDAV: about 2.4 KB) and a streamed read (fileserver GET, `/system/fs cat`,
-  file stream). Give `manager.fs` those four primitives and fold the revision layer into the
-  persisted blob. Branch `wip/fs-async-api` has a first step: every submission completes through
-  its callback, never inside the call, and completions are owner-bound delegates (-0.65 KB, and
-  it removes the complete-inside-submit re-entrancy). The worker runtime (preemptible worker,
-  fibre, timer) is another 3.3 KB on BK7231N; consider a smaller Tiny implementation.
-- **Peak heap at boot is unmeasured**: the boot guard and secret store each allocate an 872 B
-  revision job per operation, and both can be live at boot. Take a heap watermark on BK7231N.
+  file stream). The persisted blob is `Persisted` in `manager/config_revision.d`; the append
+  log, directory scan and streamed read remain. The worker runtime (preemptible worker, fibre,
+  timer) is another 3.3 KB on BK7231N; consider a smaller Tiny implementation.
+- **Peak heap at boot is unmeasured**: every `Persisted` shares one revision job (about 900 B),
+  allocated while any blob is busy. Take a heap watermark on BK7231N.
+- **`Persisted` has no write pacing**: a save writes as soon as the queue reaches it, coalescing
+  only the saves made before then. Before a high-rate owner such as an energy accumulator moves
+  onto it, add a minimum interval per blob and flush paced blobs before every reboot. The append
+  writers (console history per line, pcap, the supervisor's log) wear flash harder today.
+- **Not on `Persisted`**: the EC key file and ACME certificate files, because the user names them
+  and may replace them by hand; the ACME save writes the certificate and its key as two files, so
+  a crash between them leaves a mismatched pair. `crash.seq` on ESP32 could be dropped by numbering
+  dumps from the directory listing the prune already reads.
 
 - **Shutdown drops work still in flight after five seconds**: `shutdown_application` runs the loop
   while fs is busy, then the deinit phase stops the mounts, leaking a transfer or log writer that
@@ -534,18 +540,14 @@ from the build's backend in `FileSystemModule.init`.
   finds its origin with `get_size` then writes with `write_at` (three seeks a record on a descriptor
   backend) where `WriteAppend` plus one `get_pos` would do.
 - **Completions still inside the call**: `boot_guard_read` calls `ready` at once when there is no
-  file to read (NVS, unmounted) or its `ConfigRevisions` cannot be allocated, and
-  `load_secret_store` calls `done` at once when out of memory. Boot tolerates it; nothing else
-  in the async contract does.
+  file to read (NVS, unmounted), and a `Persisted` completes inside the call when out of memory
+  and inside `save()` when nothing is written. Boot and the current owners tolerate it.
 - **Console history on an unusable path**: a refused load used to drop the `HistoryLog`; it now
   stays and every append submits a save that fails. Stop appending after a load that fails other
   than not-found.
 - **The BK7231N fs worker stack**: 2.5 KiB with no guard, sized from static prologue analysis of
   the CI ELF and the host paint test (`stack_workload`); confirm the high-water on the bench by
   painting the stack at creation and scanning it at retire.
-- **Factory reset races a save in flight**: the panel erases the saved configuration, the secret
-  store and the fleet id, then reboots; a config save, secret flush or allegiance write already
-  under way can land between the erase and the reboot and survive it.
 - **WebDAV tree operations hold a directory per level**: COPY and DELETE of a collection keep one
   open directory per level, up to 16, and fail with 500 beyond. littlefs has two directory handles,
   so a tree three levels deep already fails there, and a directory whose open is refused is
@@ -574,9 +576,9 @@ from the build's backend in `FileSystemModule.init`.
 - **Unreadable revisions no longer fall back**: a listed revision that cannot be read stops the
   load with an error instead of trying older revisions, so one bad sector blocks the boot rung.
   Decide whether a read failure should retire the revision as a bad checksum does.
-- **A leftover `conf/boot.state` outlives a failed delete**: on a mount without atomic replace the
-  fixed-format record is migrated into `conf/boot.state.<n>` revisions and deleted after the first
-  revision lands; if that delete fails, a later boot reads the revisions and never looks at it again.
+- **A leftover unnumbered file outlives a failed delete**: `Persisted` reads a plain file at its
+  path when no revision exists and deletes it after the first revision lands; if that delete fails,
+  a later boot reads the revisions and never looks at it again.
 - **Still on `urt.file`**: `node_id()` in `manager/system.d` (host builds only; it returns
   the id synchronously at boot), and the series container in `manager/ows.d` and
   `manager/record.d` (random-access read/write, pending the db redesign). On embedded builds
