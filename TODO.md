@@ -1020,7 +1020,27 @@ Remaining, roughly in order:
   follows the port's maximum speed, with no device qualifier or other-speed configuration).
 - **Backends.** DWC2 (ESP32-S2, S3, P4, S31 if it carries it; STM32 OTG) with the halt-on-NAK
   channel rotation a scarce channel count needs, which retires the S2's ROM console
-  (`/stream/usb-serial`); xHCI on MT7621; EHCI on BL616/618; usbfs on Linux.
+  (`/stream/usb-serial`); EHCI on BL616/618; RP2350's native controller; usbfs on Linux and WinUSB
+  on Windows.
+- **xHCI (hEX S, hAP ac2).** `urt.driver.xhci` builds for both boards and has not run on either:
+  the controller bring-up (MT7621 T-PHY and port control, IPQ4018 clocks, PHY resets and DWC3 host
+  role) is transcribed from Linux, OpenWrt and U-Boot and needs a first boot with a device plugged
+  in. Known limits: one device (the first root port to connect), no hubs; every payload crosses a
+  1920-byte bounce buffer, a chunk at a time, so no caller sees the DMA rules and nothing is
+  zero-copy; a control data stage is limited to that buffer; controller commands (address,
+  configure, stop) block until they complete, a bus transaction at most; a stalled endpoint is
+  reset in the controller but the device is not sent CLEAR_FEATURE(ENDPOINT_HALT); the hAP ac2's
+  SuperSpeed PHY stays in reset, as the board wires USB 2.0 only; no suspend or remote wakeup; no
+  overcurrent report (`vbus_fault`); MediaTek's periodic scheduler is given one packet at offset 0,
+  which serves one interrupt endpoint and no more.
+  Also open: a high-bandwidth interrupt endpoint loses its extra-transaction bits (the core keeps
+  `wMaxPacketSize & 0x7FF`), so its burst and ESIT payload are wrong; a port enable change with the
+  device still connected is ignored; a timed-out Disable Slot holds the only slot until the port
+  reopens; a failed `xhci_start` leaves the platform half powered; `vbus-gpio` stays claimed and
+  driven low after close or a change of pin; the first TRB of a TD is written with its cycle bit
+  before the TRBs after it; data events and recovery assume core peer slot 0. Redundant state to
+  fold away: `EpHw.bounce` (always ring + 128), the control-only `got` and `data_trb`,
+  `_mem_bytes`, `_speed` and `_mps0` (the core holds both), and the unused `_eps[0]`.
 - **ESP32 `jtag` port.** The USB-Serial-JTAG backend carries the console. Remaining: the S3's
   OTG port shares its PHY and needs the hand-over (a `phy` per port, opened exclusively); line
   state is not reported, though C5, C6, H2, P4 and S31 latch DTR, RTS and line coding with an

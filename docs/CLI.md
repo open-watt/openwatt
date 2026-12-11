@@ -1104,11 +1104,16 @@ The host counts as present while it sends start-of-frame packets, so a host that
 reads as gone. While the port is open it carries the C console's output too, interleaved with the
 stream's at packet boundaries; a burst beyond 256 bytes waiting is cut short.
 
+The MikroTik hEX S and hAP ac2 carry `usb`, the host port behind their USB-A socket, on an xHCI
+controller. It takes one device, plugged straight into the socket: a hub enumerates as a device
+and nothing behind it is reached. `vbus-gpio` names the pin that switches the socket's 5 V.
+
 | Property | Access | Values | Default | Description |
 | --- | --- | --- | --- | --- |
 | `port` | read/write | port name | required | The USB port, for example `loop-host`. |
 | `mode` | read/write | `host`, `device`, `otg` | `host` | Role to take; `otg` follows the ID pin or Type-C CC where the port supports it. |
 | `role` | read-only | `none`, `host`, `device` | `none` | Role the port runs in now. |
+| `vbus-gpio` | read/write | GPIO number, `-1` for none | `-1` | Host role: the pin that enables VBUS, driven high while the port is open. |
 | `vendor-id` | read/write | `0x0000` to `0xFFFF` | `0` | Device role: idVendor. |
 | `product-id` | read/write | `0x0000` to `0xFFFF` | `0` | Device role: idProduct. |
 | `manufacturer` | read/write | text | empty | Device role: manufacturer string. |
