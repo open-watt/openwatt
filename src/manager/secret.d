@@ -17,7 +17,7 @@ import manager.features;
 
 static if (has!"fs")
 {
-    import manager.config_revision : ConfigRevisions, RevisionCompletion, load_config_revision, save_config_revision;
+    import manager.config_revision : Persisted;
     import manager.fs : FileTransfer, load_file, missing, save_file;
 }
 
@@ -570,51 +570,42 @@ void store_secret_material(const(ubyte)[] hash, const(ubyte)[] plain)
         Array!ubyte v = plain[];
         g_secret_store.insert(key.move, v.move);
     }
-    g_secret_store_dirty = true;
     static if (has!"fs")
-        write_secret_store();
+    {
+        if (g_secret_file.produce)
+            g_secret_file.save();
+    }
 }
 
 static if (has!"fs")
 {
     alias SecretStoreCompletion = void delegate(Result result) nothrow @nogc;
 
-    // At boot, before any configuration runs; done follows the read, at once when out of memory.
+    // At boot, before any configuration runs.
     void load_secret_store(SecretStoreCompletion done)
     {
-        wait_secret_store(done);
-        if (start_secret_io(&g_secret_events.loaded))
-            return load_config_revision(*g_secret_io, secret_store_file);
-        log_error("secret", "cannot read '", secret_store_file, "'; secrets will not be saved this boot");
-        settle_secret_store(InternalResult.no_memory);
+        assert(!g_secret_loaded);
+        g_secret_loaded = done;
+        g_secret_file.path = secret_store_file;
+        g_secret_file.produce = &g_secret_events.produce;
+        g_secret_file.saved = &g_secret_events.saved;
+        g_secret_file.secret = true;
+        g_secret_file.load(&g_secret_events.loaded);
     }
 
-    bool flush_secret_store(SecretStoreCompletion done, out Result result)
-    {
-        if (!g_secret_io && !g_secret_store_dirty)
-            return false;
-        result = InternalResult.failed;
-        if (!g_secret_store_loaded)
-            return false;
-        write_secret_store();
-        if (!g_secret_io)
-            return false;
-        wait_secret_store(done);
-        return true;
-    }
+    // Every secret stored so far has reached the disk.
+    bool secret_store_saved()
+        => !g_secret_file.unsaved && g_secret_file.result;
 }
 
 private:
 
 __gshared Map!(String, Array!ubyte) g_secret_store;
-__gshared bool g_secret_store_loaded;
-__gshared bool g_secret_store_dirty;
 
 static if (has!"fs")
 {
-    __gshared ConfigRevisions* g_secret_io;
-    __gshared MutableString!0 g_secret_text;
-    __gshared SecretStoreCompletion g_secret_waiter;
+    __gshared Persisted g_secret_file;
+    __gshared SecretStoreCompletion g_secret_loaded;
 }
 
 const(char)[] tconcat_hex(const(ubyte)[] bytes)
@@ -633,111 +624,51 @@ const(char)[] tconcat_hex(const(ubyte)[] bytes)
 
 static if (has!"fs")
 {
-    void wait_secret_store(SecretStoreCompletion done)
-    {
-        assert(!g_secret_waiter);
-        g_secret_waiter = done;
-    }
-
-    void settle_secret_store(Result result)
-    {
-        SecretStoreCompletion done = g_secret_waiter;
-        g_secret_waiter = null;
-        if (done)
-            done(result);
-    }
-
-    bool start_secret_io(RevisionCompletion done)
-    {
-        g_secret_io = alloc!ConfigRevisions();
-        if (!g_secret_io)
-            return false;
-        g_secret_io.callback = done;
-        return true;
-    }
-
-    void release_secret_io()
-    {
-        free(g_secret_io);
-        g_secret_io = null;
-    }
-
     struct SecretEvents
     {
     nothrow @nogc:
-        void loaded(ref ConfigRevisions io)
+        void loaded(Result result, const(char)[] text)
         {
-            Result result = io.result;
             if (!result)
                 log_error("secret", "cannot read '", secret_store_file, "'; secrets will not be saved this boot");
-            else
+            while (!text.empty)
             {
-                g_secret_store_loaded = true;
-                const(char)[] text = io.data;
-                while (!text.empty)
-                {
-                    const(char)[] line = text.split!'\n';
-                    if (line.empty)
-                        continue;
-                    const(char)[] key = line.split!':';
-                    if (key.empty || line.empty || (line.length & 1))
-                        continue;
-                    Array!ubyte plain;
-                    plain.resize(line.length / 2);
-                    if (hex_decode(line, plain[]) != plain.length)
-                        continue;
-                    g_secret_store.insert(key.make_string(), plain.move);
-                }
-                free(io.data);
-                io.data = null;
+                const(char)[] line = text.split!'\n';
+                const(char)[] key = line.split!':';
+                if (key.empty || line.empty || (line.length & 1))
+                    continue;
+                Array!ubyte plain;
+                plain.resize(line.length / 2);
+                if (hex_decode(line, plain[]) != plain.length)
+                    continue;
+                g_secret_store.insert(key.make_string(), plain.move);
             }
-            release_secret_io();
-            settle_secret_store(result);
-            write_secret_store();
+            SecretStoreCompletion done = g_secret_loaded;
+            g_secret_loaded = null;
+            done(result);
         }
 
-        void written(ref ConfigRevisions io)
+        bool produce(ref MutableString!0 text)
         {
-            Result result = io.result;
-            release_secret_io();
+            import urt.string.ascii : hex_digits;
+
+            foreach (ref kvp; g_secret_store[])
+            {
+                text.append(kvp.key[], ':');
+                foreach (b; kvp.value[])
+                    text.append(hex_digits[b >> 4], hex_digits[b & 0xF]);
+                text.append('\n');
+            }
+            return true;
+        }
+
+        void saved(Result result)
+        {
             if (!result)
-                return secret_store_failed(result);
-            secure_zero(cast(ubyte[])g_secret_text[]);
-            g_secret_text.clear();
-            if (g_secret_store_dirty)
-                return write_secret_store();
-            settle_secret_store(Result.success);
+                log_warning("secret", "could not write '", secret_store_file, "'");
         }
     }
     __gshared SecretEvents g_secret_events;
-
-    void write_secret_store()
-    {
-        import urt.string.ascii : hex_digits;
-
-        if (g_secret_io || !g_secret_store_dirty || !g_secret_store_loaded)
-            return;
-        g_secret_store_dirty = false;
-        foreach (ref kvp; g_secret_store[])
-        {
-            g_secret_text.append(kvp.key[], ':');
-            foreach (b; kvp.value[])
-                g_secret_text.append(hex_digits[b >> 4], hex_digits[b & 0xF]);
-            g_secret_text.append('\n');
-        }
-        if (!start_secret_io(&g_secret_events.written))
-            return secret_store_failed(InternalResult.no_memory);
-        save_config_revision(*g_secret_io, secret_store_file, g_secret_text[]);
-    }
-
-    void secret_store_failed(Result result)
-    {
-        secure_zero(cast(ubyte[])g_secret_text[]);
-        g_secret_text.clear();
-        g_secret_store_dirty = true;
-        log_warning("secret", "could not write '", secret_store_file, "'");
-        settle_secret_store(result);
-    }
 }
 
 version (ecdsa) version (fs)

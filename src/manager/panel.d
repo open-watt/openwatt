@@ -17,8 +17,9 @@ static if (has!"fs")
 {
     import urt.mem : alloc, free;
 
-    import manager.config_revision : ConfigRevisions, erase_config_revisions;
-    import manager.fs : FileRequest, delete_file, missing;
+    import urt.result : Result;
+
+    import manager.config_revision : Persisted;
     import manager.saved_config : saved_config_file;
     import manager.secret : secret_store_file;
     import manager.sync.peering : fleet_id_file;
@@ -338,7 +339,7 @@ private:
         static if (has!"fs")
         {
             if (FactoryErase* erase = alloc!FactoryErase())
-                return erase.next();
+                return erase.start();
         }
         system_reboot();
     }
@@ -356,38 +357,28 @@ static if (has!"fs")
     nothrow @nogc:
         @disable this(this);
 
-        ConfigRevisions revisions;
-        FileRequest request;
+        static immutable string[3] paths = [ saved_config_file, secret_store_file, fleet_id_file ];
+
+        Persisted[paths.length] files;
         ubyte erased;
         bool failed;
 
-        static immutable string[2] bases = [ saved_config_file, secret_store_file ];
-
-        void next()
+        void start()
         {
-            if (erased < bases.length)
+            foreach (i, ref file; files)
             {
-                revisions.callback = &revisions_erased;
-                return erase_config_revisions(revisions, bases[erased++]);
+                file.path = paths[i];
+                file.saved = &one_erased;
+                file.erase();
             }
-            request.callback = &fleet_id_removed;
-            delete_file(request, fleet_id_file);
         }
 
-        void revisions_erased(ref ConfigRevisions io)
+        void one_erased(Result result)
         {
-            failed |= !io.result;
-            next();
-        }
-
-        void fleet_id_removed(ref FileRequest request)
-        {
-            finish(request.result || missing(request.result));
-        }
-
-        void finish(bool removed)
-        {
-            if (failed || !removed)
+            failed |= !result;
+            if (++erased < files.length)
+                return;
+            if (failed)
                 log_error("panel", "factory reset: the stored configuration could not be fully erased");
             free(&this);
             system_reboot();

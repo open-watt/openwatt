@@ -17,7 +17,7 @@ static if (has!"fs")
 {
     import urt.mem : alloc, free;
 
-    import manager.config_revision : ConfigRevisions, max_revision_base, save_config_revision;
+    import manager.config_revision : Persisted, max_revision_base;
 }
 
 nothrow @nogc:
@@ -84,31 +84,18 @@ CommandState config_save(Session session, Nullable!(const(char)[]) file)
             session.write_line("path too long; previous configuration revision retained");
             return null;
         }
-        ConfigSave* job = alloc!ConfigSave();
-        if (!job)
-        {
-            session.write_line("out of memory; previous configuration revision retained");
-            return null;
-        }
-        export_all(job.text);
-        if (!valid_saved_config(job.text[]))
-        {
-            free(job);
-            session.write_line("configuration export is invalid; previous revision retained");
-            return null;
-        }
-        job.path = path.make_string();
-        job.primary = path == saved_config_file;
-        ConfigSaveCommand command = alloc!ConfigSaveCommand(session, job);
+        ConfigSaveCommand command = alloc!ConfigSaveCommand(session, path);
         if (!command)
         {
-            free(job);
             session.write_line("out of memory; previous configuration revision retained");
             return null;
         }
-        if (job.primary)
+        if (command.primary)
+        {
             g_app.config_dirty = false;
-        ConfigSave.queue(job);
+            ++g_primary_saves;
+        }
+        command.file.save();
         return command;
     }
     else
@@ -122,14 +109,9 @@ CommandState config_save(Session session, Nullable!(const(char)[]) file)
 bool config_unsaved()
 {
     static if (has!"fs")
-    {
-        for (ConfigSave* job = g_config_saves; job; job = job.next)
-        {
-            if (job.primary)
-                return true;
-        }
-    }
-    return g_app.config_dirty;
+        return g_app.config_dirty || g_primary_saves;
+    else
+        return g_app.config_dirty;
 }
 
 bool valid_saved_config(const(char)[] source)
@@ -149,119 +131,34 @@ private:
 
 static if (has!"fs")
 {
-    struct ConfigSave
-    {
-    nothrow @nogc:
-        @disable this(this);
-
-        ConfigSaveCommand command;
-        ConfigSave* next;
-        MutableString!0 text;
-        String path;
-        ConfigRevisions io;
-        Result result;
-        bool secrets_failed;
-        bool primary;
-        bool done;
-
-        static void queue(ConfigSave* job)
-        {
-            ConfigSave** link = &g_config_saves;
-            while (*link)
-                link = &(*link).next;
-            *link = job;
-            if (g_config_saves is job)
-                advance();
-        }
-
-        static void advance()
-        {
-            import manager.secret : flush_secret_store;
-
-            while (g_config_saves)
-            {
-                Result flushed;
-                if (flush_secret_store(&g_config_saves.secrets_flushed, flushed) || g_config_saves.save(flushed))
-                    return;
-            }
-        }
-
-        void secrets_flushed(Result flushed)
-        {
-            if (!save(flushed))
-                advance();
-        }
-
-        bool save(Result flushed)
-        {
-            secrets_failed = !flushed;
-            result = flushed;
-            if (!flushed)
-            {
-                finish();
-                return false;
-            }
-            io.callback = &saved;
-            save_config_revision(io, path[], text[]);
-            return true;
-        }
-
-        void saved(ref ConfigRevisions io)
-        {
-            result = io.result;
-            finish();
-            advance();
-        }
-
-        void finish()
-        {
-            import manager.bootguard : boot_guard_config_saved;
-
-            g_config_saves = next;
-            if (primary)
-            {
-                if (result)
-                    boot_guard_config_saved();
-                else if (!config_unsaved())
-                    g_app.config_dirty = true;
-            }
-            done = true;
-            if (!command)
-                free(&this);
-        }
-    }
-
-    __gshared ConfigSave* g_config_saves;
+    __gshared uint g_primary_saves;
 
     final class ConfigSaveCommand : CommandState
     {
     nothrow @nogc:
+        Persisted file;
+        bool primary;
 
-        this(Session session, ConfigSave* job)
+        ~this() {}
+
+        this(Session session, const(char)[] path)
         {
             super(session);
-            _job = job;
-            job.command = this;
-        }
-
-        ~this()
-        {
-            if (_job.done)
-                free(_job);
-            else
-                _job.command = null;
+            _path = path.make_string();
+            primary = path == saved_config_file;
+            file.path = _path[];
+            file.produce = &produce;
+            file.saved = &saved;
         }
 
         override CommandCompletionState update()
         {
-            if (!_job.done)
+            if (!_done)
                 return CommandCompletionState.in_progress;
-            if (_job.secrets_failed)
-                session.write_line("secret store could not be saved; previous configuration revision retained");
-            else if (_job.result)
-                session.write_line("saved configuration revision ", _job.io.revision, " to '", _job.path[], '.', _job.io.revision, "' (", _job.text.length, " bytes)");
+            if (file.result)
+                session.write_line("saved configuration revision ", file.revision, " to '", _path[], '.', file.revision, "'");
             else
-                session.write_line("failed to save configuration to '", _job.path[], "'");
+                session.write_line(_why ? _why : "failed to save the configuration", "; previous configuration revision retained");
             return CommandCompletionState.finished;
         }
 
@@ -270,6 +167,38 @@ static if (has!"fs")
         }
 
     private:
-        ConfigSave* _job;
+        String _path;
+        string _why;
+        bool _done;
+
+        bool produce(ref MutableString!0 text)
+        {
+            import manager.secret : secret_store_saved;
+
+            if (!secret_store_saved())
+                _why = "secret store could not be saved";
+            else
+            {
+                export_all(text);
+                if (valid_saved_config(text[]))
+                    return true;
+                _why = "configuration export is invalid";
+            }
+            return false;
+        }
+
+        void saved(Result result)
+        {
+            import manager.bootguard : boot_guard_config_saved;
+
+            _done = true;
+            if (!primary)
+                return;
+            --g_primary_saves;
+            if (result)
+                boot_guard_config_saved();
+            else
+                g_app.config_dirty = true;
+        }
     }
 }
