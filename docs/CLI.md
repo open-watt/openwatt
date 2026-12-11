@@ -473,11 +473,12 @@ new record once without cursor movement, screen clearing, or a status footer.
 Ctrl+C returns to the prompt. The session can be disabled or removed if the
 underlying port is needed for another role.
 
-ESP targets model the actual programming transport. C3, C5, C6, H2, P4, and S3
-use `/stream/usb-serial` for their native USB Serial/JTAG peripheral; S2 uses
-the same stream scope with its native USB CDC backend. The original ESP32 and
-C2 use `/stream/serial` on UART0 because their programming USB connection is an
-external UART bridge.
+ESP targets model the actual programming transport. C3, C5, C6, H2, S3, and S31
+put the console on `/stream/usb-acm`, mounted on the `jtag` port, their native
+USB Serial/JTAG peripheral (see `/interface/usb`). S2 uses `/stream/usb-serial`,
+its ROM's USB CDC console. The original ESP32 and C2 use `/stream/serial` on
+UART0 because their programming USB connection is an external UART bridge, and
+the P4's default does the same.
 
 Creating two consumers for one stream is currently permitted. Reader ownership
 and exclusivity are intentionally not specified yet; configuration should avoid
@@ -608,11 +609,36 @@ Additional commands:
 - Linux opens a port with low latency, which takes an FTDI adapter's read timer from 16 ms to 1.
   Windows leaves it at the driver's setting.
 
+### `/stream/usb-acm`
+
+A CDC ACM serial function. On a host port it is a function of a peer: the port creates and destroys
+these itself (see `/interface/usb`), and the stream raises DTR and RTS when it starts, as a host
+serial driver does, and runs whatever line coding the device defaults to.
+
+Added by hand on a device-role port, it exports an ACM function to the host. The port rebuilds its
+configuration and reconnects whenever a function is added or removed. The function answers the
+host's line coding and control line requests and keeps their values; it does not act on them. Bytes
+written while no host has configured the port are discarded.
+
+On a fixed-function port such as ESP32's `jtag`, the stream mounts on the ACM function the silicon
+presents instead of exporting one. The silicon answers the host's line coding and control line
+requests, and pulsing DTR and RTS resets the chip as `esptool` expects.
+
+| Property | Access | Description |
+| --- | --- | --- |
+| `usb` | read/write | The USB port: the port the function was found on, or the device port to export it on. |
+
+```text
+/interface/usb/add name=gadget port=loop-device mode=device vendor-id=0x1209 product-id=0x0001
+/stream/usb-acm/add name=serial usb=gadget
+/interface/usb/add name=usb port=jtag mode=device
+/stream/usb-acm/add name=console usb=usb
+```
+
 ### `/stream/usb-serial`
 
-This stream exposes the native USB programming port on supported ESP targets.
-It uses USB Serial/JTAG on C3, C5, C6, H2, P4, and S3, and USB CDC on S2. It has
-no transport properties.
+This stream exposes the ESP32-S2's ROM USB CDC console, which drives the S2's
+USB port itself. It has no transport properties.
 
 ```text
 /stream/usb-serial/add name=console
@@ -1061,6 +1087,53 @@ identity, so only broadcast frames and `promiscuous` capture reach the interface
 ```text
 /interface/wpan/add name=wpan1 channel=15 promiscuous=yes
 ```
+
+### `/interface/usb`
+
+A USB port in host or device role. In host role the port enumerates what is plugged in and reports
+each device as a peer, listed by `/interface/usb/peers`; the link is up while any peer is attached.
+In device role the port presents itself to the upstream host with the identity below and no
+functions yet; the link is up while the host has it configured. Changing the identity reconnects.
+Ports are named by the platform; debug builds on Windows and Linux carry `loop-host` and
+`loop-device`, joined by a virtual cable.
+
+ESP32 chips with USB Serial/JTAG (C3, C5, C6, H2, P4, S3, S31) carry `jtag`, a fixed-function device
+port: the silicon presents Espressif's own CDC ACM and JTAG composite (303A:1001) and enumerates
+itself, so the identity properties do not apply and functions mount on it rather than export to it.
+The host counts as present while it sends start-of-frame packets, so a host that suspends the bus
+reads as gone. While the port is open it carries the C console's output too, interleaved with the
+stream's at packet boundaries; a burst beyond 256 bytes waiting is cut short.
+
+| Property | Access | Values | Default | Description |
+| --- | --- | --- | --- | --- |
+| `port` | read/write | port name | required | The USB port, for example `loop-host`. |
+| `mode` | read/write | `host`, `device`, `otg` | `host` | Role to take; `otg` follows the ID pin or Type-C CC where the port supports it. |
+| `role` | read-only | `none`, `host`, `device` | `none` | Role the port runs in now. |
+| `vendor-id` | read/write | `0x0000` to `0xFFFF` | `0` | Device role: idVendor. |
+| `product-id` | read/write | `0x0000` to `0xFFFF` | `0` | Device role: idProduct. |
+| `manufacturer` | read/write | text | empty | Device role: manufacturer string. |
+| `product` | read/write | text | empty | Device role: product string. |
+| `serial` | read/write | text | empty | Device role: serial number string. |
+
+`/interface/usb/peers iface=<name>` lists the attached peers of a host port: path, VID:PID, device
+class, speed, and the manufacturer, product and serial strings.
+
+```text
+/interface/usb/add name=host port=loop-host mode=host
+/interface/usb/add name=gadget port=loop-device mode=device vendor-id=0x1209 product-id=0x0001 product="USB proof"
+/interface/usb/peers iface=host
+```
+
+In host role the port binds the functions it finds in each peer's configuration, creating a dynamic
+object for each and destroying it when the peer goes:
+
+| Function | Object |
+| --- | --- |
+| CDC ACM | `/stream/usb-acm`, named `<port>.acm<interface>` |
+
+In device role the port presents the functions exported to it as one configuration, a composite
+device (class EF/02/01) with an interface association per function. Its bcdDevice is a CRC of that
+configuration, so a host never reuses a driver binding it cached for another set of functions.
 
 ### `/interface/wlan`
 

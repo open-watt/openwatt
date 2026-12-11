@@ -986,6 +986,56 @@ one primitive (most belong in urt) and its copies deleted:
   Switch to `IBluetoothLEDeviceStatics2.FromBluetoothAddressWithBluetoothAddressTypeAsync`.
   Blocked on testing against the car.
 
+## USB
+
+The port API (`urt.driver.usb`), the software enumeration core and a loopback backend have landed,
+with `/interface/usb` proven against them: host enumeration, identity, configuration, unplug.
+Remaining, roughly in order:
+
+- **Data path.** Transfers ride as `PacketType.usb` packets through `USBInterface.forward`, with
+  the `UsbTransfer` and its callback parked in the packet's own headroom; an IN comes back to
+  subscribers as the same packet. urt has bulk and interrupt endpoints and interface claims, proven
+  on the loopback. Remaining: `abort(handle)` (cancel a forwarded transfer), stall recovery
+  (CLEAR_FEATURE ENDPOINT_HALT), isochronous, and `UsbFrame` OW-header encode/decode so transfers
+  can cross the fabric to a remote port.
+- **DMA-capable pages.** The pool does not promise DMA-capable memory, and on a target where it is
+  not (MT7621 KSEG, ESP32 PSRAM) the backend would bounce. The pool needs a DMA category, or the
+  USB allocator needs a DMA page source. Armed IN pages are pinned until they complete, so arming
+  depth needs a budget, and the reclaimer should cancel armed INs under pressure.
+- **Function drivers as dynamic objects.** A host port binds CDC ACM functions as dynamic
+  `/stream/usb-acm` objects when a peer is configured, and destroys them when it goes. Remaining:
+  a registry of drivers matched by class code or VID:PID once there is a second one (FTDI, CP210x,
+  CH34x serial; ECM/NCM `EthernetInterface`; HCI `BLEInterface`); stable names from a rule object
+  instead of `<port>.acm<n>`; configuration choice by the drivers rather than "first
+  configuration"; unclaimed functions listed by `peers`.
+- **ACM stream.** Line coding (`baud-rate` and framing via SET_LINE_CODING) is not sent by a host
+  stream, and a device stream keeps what the host sets without exposing it; the notification
+  endpoint (serial state) is declared but never serviced. TX copies each write into a USB packet;
+  stream pages could carry the headroom to go out in place. An RX transfer that cannot be armed
+  for want of a page is not retried.
+- **Device-role functions.** Exported functions describe themselves into the port's one
+  configuration, which the port rebuilds and reconnects on every export or withdrawal. Remaining:
+  an endpoint and FIFO budget per backend (the builder hands out endpoint numbers with no limit),
+  a second function type to prove the composite layout, and high-speed descriptors (the bulk size
+  follows the port's maximum speed, with no device qualifier or other-speed configuration).
+- **Backends.** DWC2 (ESP32-S2, S3, P4, S31 if it carries it; STM32 OTG) with the halt-on-NAK
+  channel rotation a scarce channel count needs, which retires the S2's ROM console
+  (`/stream/usb-serial`); xHCI on MT7621; EHCI on BL616/618; usbfs on Linux.
+- **ESP32 `jtag` port.** The USB-Serial-JTAG backend carries the console. Remaining: the S3's
+  OTG port shares its PHY and needs the hand-over (a `phy` per port, opened exclusively); line
+  state is not reported, though C5, C6, H2, P4 and S31 latch DTR, RTS and line coding with an
+  interrupt each (S3 and C3 do not); a host that suspends the bus reads as gone, as there is no
+  suspend interrupt to tell the two apart; a zero-length OUT packet does not end a receive (the
+  ACM stream receives a packet at a time, so it does not need it); bcdDevice is read from the
+  S3 (0x0101) and C5 (0x0102) only, and the rest report the S3's; a burst of console output
+  larger than the 256-byte capture ring loses what does not fit. Console output still reaches the FIFO directly where the port cannot take it:
+  the ROM's prints, lwIP builds (no `_write_r` wrap), and a P4 whose secondary console is the
+  USB-Serial-JTAG.
+- **Hubs** live in the port's core: `max_peers` grows, the enumerator walks hub ports, and split
+  transactions are needed for full and low speed behind a high-speed hub.
+- **OTG** role switching (`role_changed`) has no backend yet.
+- `peers` prints the path and speed raw (`[0]`, `UsbSpeed.full`).
+
 ## 802.15.4 radio (WpanInterface)
 
 - **Receive is validated on hardware; transmit is not.** On an ESP32-C5 DevKitC-1,
@@ -1148,6 +1198,11 @@ decisions are in [docs/wip/SYSTEM_IO.draft.md](docs/wip/SYSTEM_IO.draft.md). The
     change should drop the ones the new kind does not bind.
 
 ## Data model
+
+- **An enum `NamedArgument` crashes `Collection.create` without the enum registered**: a unittest
+  passing `NamedArgument("mode", UsbMode.device)` segfaults in the property set, because
+  `register_enum` only runs from module `init()`. The conversion should fail cleanly, or enum
+  properties should not depend on the runtime registry.
 
 - **`system_reboot()` loses the last log lines on bare metal**: log sinks flush from the main
   loop and the reset is immediate, so the reset button's "factory reset" notice never reaches the
