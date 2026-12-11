@@ -69,18 +69,19 @@ to the CPU alone, so a group does not forward what a software bridge would not.
 |---|---|---|
 | hEX S | MT7621, MT7530 | ether1..5 are MT7530 ports 0..4 |
 | hAP ax2 | IPQ6010 PPE, QCA8075 | ether1..5 are PPE ports 5..1 |
+| hAP ac2 | IPQ4018 ESS, QCA8075 | ether1..5 are ESS ports 5..1 |
 
-A Qualcomm switch takes its groups at any time and applies them once it is up. The hAP default
-bridges nothing: each jack is a naked port with its own DHCP client, so first boot programs no
-group.
+A Qualcomm switch takes its groups at any time and applies them once it is up. The hAP
+defaults bridge nothing: each jack is a naked port with its own DHCP client, so first boot programs
+no group.
 
 ## Not proven on hardware
 
-An earlier version of the switch object and the port groups forwarded within a group on the hEX S
-and the hAP ax2; this version has not run. To check on each board:
+An earlier version of the switch object and the port groups forwarded within a group on all
+three boards; this version has not run. To check on each board:
 
-- the five ports come up once each at boot with no failed open in the log, and survive the switch
-  being disabled and enabled;
+- the five ports come up once each at boot with no failed open in the log, within a second or two on
+  the hAP ac2, and survive the switch being disabled and enabled;
 - `ether1..5` are the jacks so labelled, each links alone and reports its own speed, and DHCP
   completes on each alone;
 - a frame sent on one port leaves no other jack, and two naked jacks do not reach each other;
@@ -103,3 +104,14 @@ or qca-ssdk `hppe` without proof:
   VSI_TBL should read back a bridged pair at PPE 0x061800 + 0x10 * (6 + the lower port's index):
   word 0 holds both ports and the CPU in every byte, word 1 has bits 0 and 3, learning, set;
 - the FDB flush (FDB_TBL_OP type 4) when groups change.
+
+What the hAP ac2 driver takes from OpenWrt's qca8k, ipqess and essedma without proof:
+
+- that a frame sent to one port bypasses lookup and the lookup members, which is inferred; no source
+  states it;
+- isolation of two naked jacks from each other. The flood destinations in GLOBAL_FW_CTRL1 stay at
+  every port (`0x3f3f3f3f`), where mainline qca8k floods to the CPU alone, so isolation rests on the
+  ingress port's lookup members masking them;
+- the address flush of one port, ATU function 5 with a port (`qca8k_port_fast_age`);
+- `ether2` and `ether5` as ESS ports 4 and 1 (OpenWrt `qcom-ipq4018-hap-ac2.dts` with
+  `707-arm-dts-ipq4019-add-switch-node.patch`).
