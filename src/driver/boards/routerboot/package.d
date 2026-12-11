@@ -25,11 +25,12 @@ version (routerboot)
     // The board assigns factory addresses to physical ports, independently of interface names.
     bool board_port_mac(ubyte controller, ubyte port, ref ubyte[6] address)
     {
+        import urt.driver.ethernet : eth_ports;
         version (MT7621)
-            enum hex_s = true;
+            enum sfp = true;
         else
-            enum hex_s = false;
-        return port_mac(hard_config_tag(Tag.mac_address), controller, port, hex_s, address);
+            enum sfp = false;
+        return port_mac(hard_config_tag(Tag.mac_address), controller, port, eth_ports(0), sfp, address);
     }
 
     ulong board_unique_id()
@@ -248,15 +249,13 @@ bool base_mac(const(ubyte)[] mac, ref ubyte[6] address)
     return true;
 }
 
-bool port_mac(const(ubyte)[] base, ubyte controller, ubyte port, bool hex_s, ref ubyte[6] address)
+// The first controller's ports take the base address in order; the hEX S's GE2 SFP port follows them.
+bool port_mac(const(ubyte)[] base, ubyte controller, ubyte port, uint copper_ports, bool sfp, ref ubyte[6] address)
 {
-    // The hEX S exposes five GE1 copper ports and one GE2 SFP port.
-    // Each hAP exposes one CPU-facing port for the entire switch.
-    immutable copper_ports = hex_s ? 5u : 1u;
     uint offset;
     if (controller == 0 && port < copper_ports)
         offset = port;
-    else if (hex_s && controller == 1 && port == 0)
+    else if (sfp && controller == 1 && port == 0)
         offset = copper_ports;
     else
         return false;
@@ -768,16 +767,17 @@ unittest
     ubyte[6] address;
     foreach (ubyte port; 0 .. 5)
     {
-        assert(port_mac(base[], 0, port, true, address));
+        assert(port_mac(base[], 0, port, 5, true, address));
         assert(address[0 .. 3] == base[0 .. 3]);
         assert((address[3] << 16 | address[4] << 8 | address[5]) == 0xfffe + port);
     }
-    assert(port_mac(base[], 1, 0, true, address) && address == [0xc4, 0xad, 0x34, 1, 0, 3]);
-    assert(port_mac(base[], 0, 0, false, address) && address == base);
-    assert(!port_mac(base[], 0, 1, false, address));
-    assert(!port_mac(base[], 1, 0, false, address));
-    assert(!port_mac(base[], 0, 5, true, address));
-    assert(!port_mac(null, 0, 0, true, address));
+    assert(port_mac(base[], 1, 0, 5, true, address) && address == [0xc4, 0xad, 0x34, 1, 0, 3]);
+    assert(port_mac(base[], 0, 0, 1, false, address) && address == base);
+    assert(!port_mac(base[], 0, 1, 1, false, address));
+    assert(port_mac(base[], 0, 4, 5, false, address) && address == [0xc4, 0xad, 0x34, 1, 0, 2]);
+    assert(!port_mac(base[], 1, 0, 5, false, address));
+    assert(!port_mac(base[], 0, 5, 5, true, address));
+    assert(!port_mac(null, 0, 0, 5, true, address));
     static immutable ubyte[6] last = [2, 1, 2, 0xff, 0xff, 0xff];
-    assert(!port_mac(last[], 0, 1, true, address));
+    assert(!port_mac(last[], 0, 1, 5, true, address));
 }
