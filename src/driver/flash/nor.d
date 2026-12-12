@@ -143,6 +143,9 @@ private:
         immutable deadline = get_time() + limit;
         for (;;)
         {
+            // An SPI status transfer can yield after sampling the chip. An old busy
+            // sample cannot establish that the chip was still busy at the deadline.
+            const sample_started = get_time();
             ubyte value;
             if (!status(value))
                 return false;
@@ -151,7 +154,7 @@ private:
                 _needs_ready = false;
                 return true;
             }
-            if (get_time() >= deadline || aborting())
+            if (sample_started >= deadline || aborting())
                 return false;
             if (is_in_fibre())
                 fibre_sleep(interval);
@@ -197,6 +200,7 @@ unittest
         bool fail_after_erase;
         bool in_progress;
         bool status_unavailable;
+        bool delay_busy_sample;
         uint programs;
         uint erases;
 
@@ -213,6 +217,12 @@ unittest
                 if (chip.status_unavailable)
                     return false;
                 response[0] = (chip.enabled ? write_enabled : 0) | (chip.in_progress ? write_in_progress : 0);
+                if (chip.delay_busy_sample && chip.in_progress)
+                {
+                    chip.delay_busy_sample = false;
+                    chip.in_progress = false;
+                    thread_sleep(70.msecs);
+                }
                 return true;
             }
             uint address = (cast(uint)command[1] << 16) | (cast(uint)command[2] << 8) | command[3];
@@ -273,6 +283,13 @@ unittest
     assert(!region.sync() && !region.read(0, readback[]));
     chip.in_progress = false;
     assert(region.sync() && region.read(0, readback[]));
+
+    // A busy sample taken before the deadline is delivered after it, as it can be
+    // when the controller yields to a cooperative worker.
+    chip.in_progress = chip.delay_busy_sample = true;
+    assert(nor.wait_ready(50.msecs, 200.usecs));
+    chip.in_progress = true;
+    assert(!nor.wait_ready(2.msecs, 200.usecs));
 
     SpiNor outside_encoding = SpiNor(&chip, &Chip.transfer, address_limit, spi_nor_erase_size);
     assert(outside_encoding.region().size == 0);
