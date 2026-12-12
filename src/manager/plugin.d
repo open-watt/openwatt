@@ -227,7 +227,7 @@ ModuleRegistration[] collect_modules()
     import driver.ble, driver.can;
     import protocol.ble, protocol.can, protocol.cpc, protocol.dhcp, protocol.dns, protocol.esphome, protocol.ezsp,
            protocol.goodwe, protocol.gpio, protocol.http, protocol.http.binding, protocol.ip, protocol.modbus,
-           protocol.mqtt, protocol.ntp, protocol.obd, protocol.ppp, protocol.spinel, protocol.tls,
+           protocol.mqtt, protocol.ntp, protocol.obd, protocol.ppp, protocol.snmp, protocol.spinel, protocol.tls,
            protocol.zigbee;
     result ~= collect_module!(protocol.ble)();
     static if (is(BLEDriverModule))
@@ -250,7 +250,7 @@ ModuleRegistration[] collect_modules()
     result ~= collect_module!(protocol.ntp)();
     result ~= collect_module!(protocol.obd)();
     result ~= collect_module!(protocol.ppp)();
-//    result ~= collect_module!(protocol.snmp)();
+    result ~= collect_module!(protocol.snmp)();
     result ~= collect_module!(protocol.spinel)();
     static if (has!"telnet")
     {
