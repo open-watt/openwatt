@@ -24,9 +24,20 @@ BL618_RADIO_FRAME_OBJ := $(bl_obj)/frame_io.o
 BL618_RADIO_PROBE_LIBS := $(bl_vendor)/lib/libwifi6.a $(bl_vendor)/lib/librf.a $(bl_obj)/support.a
 BL618_RADIO_PROBE_FLAGS := -L--wrap=rfparam_init -L--wrap=udelay -L--defsym=close=_close -L--defsym=read=_read -L--defsym=write=_write -L--defsym=lseek=_lseek
 vpath %.c $(sort $(dir $(bl_sources))) $(bl_vendor)
+bl_compile = $(BAREMETAL_GCC) $(bl_flags) $(addprefix -I,$(bl_includes)) -MMD -MP -c $< -o $@
 $(bl_obj)/%.o: %.c platforms/bl618/radio.mk
 	@mkdir -p $(@D)
-	$(BAREMETAL_GCC) $(bl_flags) $(addprefix -I,$(bl_includes)) -MMD -MP -c $< -o $@
+	$(bl_compile)
+
+# The SDK assigns int32_t rfparam_load to an int8_t callback. Adapt its
+# return type in the build directory, leaving the SDK checkout untouched.
+$(bl_obj)/rfparam_adapter.c: $(bl_rf)/Src/rfparam_adapter.c platforms/bl618/radio.mk
+	@mkdir -p $(@D)
+	sed -e '/^int32_t rfparam_init(/i static int8_t bl618_load_callback(struct wl_param_t *p) { return (int8_t)rfparam_load(p); }' \
+	    -e 's/param_load = rfparam_load;/param_load = bl618_load_callback;/' $< > $@
+$(bl_obj)/rfparam_adapter.o: $(bl_obj)/rfparam_adapter.c
+	$(bl_compile)
+
 -include $(bl_objects:.o=.d) $(BL618_RADIO_FRAME_OBJ:.o=.d)
 $(bl_obj)/support.a: $(bl_objects)
 	riscv64-unknown-elf-ar rcs $@ $^
