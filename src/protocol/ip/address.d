@@ -11,12 +11,13 @@ import manager.base;
 import manager.collection;
 import manager.features : has;
 
+import protocol.ip.route;
 import router.iface;
 
 nothrow @nogc:
 
 
-final class IPAddress : BaseObject
+final class IPAddress : ActiveObject
 {
     alias Properties = AliasSeq!(Prop!("address", address),
                                  Prop!("interface", iface));
@@ -42,9 +43,12 @@ nothrow @nogc:
     }
     const(char)[] address(IPNetworkAddress value)
     {
+        bool subnet_changed = !_address.addr || !value.addr || _address.prefix_len != value.prefix_len || _address.get_network != value.get_network;
         _address = value;
         mark_set!(typeof(this), "address")();
         bump_route_generation();
+        if (subnet_changed)
+            restart();
         return null;
     }
 
@@ -58,10 +62,12 @@ nothrow @nogc:
             return "interface cannot be null";
         if (_iface is value)
             return null;
+        unsubscribe_iface();
         _iface = value;
         mark_set!(typeof(this), "interface")();
         mark_set!(typeof(this), [ "flags" ])();
         bump_route_generation();
+        restart();
         return null;
     }
 
@@ -70,9 +76,77 @@ protected:
     override bool validate() const pure nothrow @nogc
         => _iface !is null;
 
+    override CompletionStatus startup()
+    {
+        BaseInterface link = _iface.get;
+        if (!link || !link.link_up)
+            return CompletionStatus.continue_;
+
+        if (_address.addr && _address.prefix_len < 32)
+        {
+            IPNetworkAddress subnet = IPNetworkAddress(_address.get_network, _address.prefix_len);
+            foreach (other; Collection!IPAddress().values)
+            {
+                IPRoute route = other._connected_route.get;
+                if (route && route.connected && route.out_interface is link && route.destination == subnet)
+                {
+                    _connected_route = route;
+                    break;
+                }
+            }
+            if (!_connected_route)
+                _connected_route = IPRoute.create_connected(subnet, link);
+            if (!_connected_route)
+            {
+                _fail_reason = "Cannot create connected route";
+                return CompletionStatus.error;
+            }
+        }
+
+        link.subscribe(&iface_state_change);
+        _subscribed = true;
+        return CompletionStatus.complete;
+    }
+
+    override void offline()
+    {
+        IPRoute route = _connected_route.get;
+        _connected_route = null;
+        if (!route || !route.connected)
+            return;
+        foreach (other; Collection!IPAddress().values)
+            if (other._connected_route.get is route)
+                return;
+        route.destroy();
+        bump_route_generation();
+    }
+
+    override CompletionStatus shutdown()
+    {
+        unsubscribe_iface();
+        return CompletionStatus.complete;
+    }
+
 private:
     IPNetworkAddress _address;
     ObjectRef!BaseInterface _iface;
+    ObjectRef!IPRoute _connected_route;
+    bool _subscribed;
+
+    void unsubscribe_iface()
+    {
+        if (_subscribed)
+        {
+            _iface.unsubscribe(&iface_state_change);
+            _subscribed = false;
+        }
+    }
+
+    void iface_state_change(ActiveObject, StateSignal signal)
+    {
+        if (signal == StateSignal.link_down)
+            restart();
+    }
 }
 
 

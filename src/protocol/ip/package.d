@@ -136,9 +136,6 @@ nothrow @nogc:
 //     primary plus secondary IP). (med)
 //   - Per-egress metric / multipath: model allows it, lookup doesn't.
 //     [medium] (low — single-uplink deployments)
-//   - Implicit-connected fallback in route_lookup_v4_dst is a HACK. Either
-//     document and keep, or require explicit /protocol/ip/route entries --
-//     decide before this pattern entrenches.
 //   - No policy routing (mark-based / src-based). [medium] (low)
 //   - No per-interface forwarding toggle. We forward whenever a route says
 //     so; can't disable forwarding on, say, a guest WiFi interface. [small]

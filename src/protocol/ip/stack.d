@@ -186,42 +186,25 @@ nothrow @nogc:
         }
 
         IPRoute best_rt = null;
-        ubyte best_prefix = 0;
+        RouteResult best = RouteResult(RouteResult.Kind.none);
         foreach (rt; Collection!IPRoute().values)
         {
             if (!rt.destination.contains(dst))
                 continue;
-            ubyte plen = rt.destination.prefix_len;
-            if (!route_preferred(plen, rt.distance, best_rt !is null, best_prefix, best_rt ? best_rt.distance : 0))
+            if (best_rt && !route_preferred_v4(rt, best_rt))
                 continue;
-            best_rt = rt;
-            best_prefix = plen;
-        }
-
-        RouteResult best = RouteResult(RouteResult.Kind.none);
-        if (best_rt)
-        {
-            if (best_rt.blackhole)
+            if (rt.blackhole)
                 best = RouteResult(RouteResult.Kind.blackhole);
             else
             {
-                IPAddr next = best_rt.gateway != IPAddr.any ? best_rt.gateway : dst;
-                BaseInterface egress = best_rt.out_interface;
-                if (!egress && best_rt.gateway != IPAddr.any)
-                    egress = resolve_connected_iface(best_rt.gateway);
-                if (egress)
-                    best = RouteResult(RouteResult.Kind.forward, egress, next);
+                BaseInterface egress = rt.out_interface;
+                if (!egress && rt.gateway != IPAddr.any)
+                    egress = resolve_connected_iface(rt.gateway);
+                if (!egress || (rt.connected && !egress.link_up))
+                    continue;
+                best = RouteResult(RouteResult.Kind.forward, egress, rt.gateway != IPAddr.any ? rt.gateway : dst);
             }
-        }
-
-        // TODO: HACK - DO WE WANT THIS??? shoudl we expect the route table to be correct?
-        // Fallback: any IPAddress whose subnet contains dst is an implicit
-        // connected route. Lets configurations declare addresses without
-        // needing a corresponding /protocol/ip/route entry.
-        if (best.kind == RouteResult.Kind.none)
-        {
-            if (BaseInterface egress = resolve_connected_iface(dst))
-                best = RouteResult(RouteResult.Kind.forward, egress, dst);
+            best_rt = rt;
         }
 
         version (DebugIPRoute)
@@ -719,10 +702,16 @@ private:
 
     BaseInterface resolve_connected_iface(IPAddr ip)
     {
-        foreach (a; Collection!IPAddress().values)
-            if (a.address.contains(ip))
-                return a.iface;
-        return null;
+        IPRoute best;
+        foreach (route; Collection!IPRoute().values)
+        {
+            BaseInterface iface = route.out_interface;
+            if (!route.connected || !iface || !iface.link_up || !route.destination.contains(ip))
+                continue;
+            if (!best || route_preferred_v4(route, best))
+                best = route;
+        }
+        return best ? best.out_interface : null;
     }
 
     static if (has!"inet6")
@@ -915,6 +904,104 @@ static if (has!"inet6")
 
 private bool route_preferred(ubyte prefix, ubyte distance, bool have_best, ubyte best_prefix, ubyte best_distance) pure
     => !have_best || prefix > best_prefix || (prefix == best_prefix && distance < best_distance);
+
+private bool route_preferred_v4(IPRoute route, IPRoute best)
+{
+    ubyte prefix = route.destination.prefix_len;
+    ubyte best_prefix = best.destination.prefix_len;
+    if (prefix != best_prefix || route.distance != best.distance)
+        return route_preferred(prefix, route.distance, true, best_prefix, best.distance);
+    if (!route.connected || !best.connected)
+        return false;
+    BaseInterface iface = route.out_interface, best_iface = best.out_interface;
+    return iface && best_iface && iface.name.opCmp(best_iface.name[]) < 0;
+}
+
+unittest
+{
+    import manager.base : ObjectFlags;
+    import manager.expression : NamedArgument;
+
+    static class Link : BaseInterface
+    {
+        enum type_name = "connected-route-test-link";
+    nothrow @nogc:
+
+        ~this() {}
+
+        this(CID id, ObjectFlags flags = ObjectFlags.none)
+        {
+            super(collection_type_info!Link, id, flags);
+        }
+
+        override int transmit(Packet*, MessageCallback, const(QueuePolicy)*)
+            => -1;
+
+        void carrier_up(bool up)
+            => set_link(up);
+    }
+
+    auto addresses = Collection!IPAddress();
+    auto routes = Collection!IPRoute();
+    uint initial_routes = routes.item_count();
+    Link second = Collection!Link().create("connected-test-b");
+    Link first = Collection!Link().create("connected-test-a");
+    assert(first && second && first.link_up && second.link_up);
+    scope (exit)
+    {
+        first.destroy();
+        second.destroy();
+    }
+
+    IPAddr peer = IPAddr(192, 0, 2, 254);
+    IPRoute default_route = routes.create("connected-test-default", ObjectFlags.none,
+        NamedArgument("destination", IPNetworkAddress(IPAddr.any, 0)),
+        NamedArgument("out-interface", cast(BaseInterface)second));
+    assert(default_route);
+    scope (exit) default_route.destroy();
+
+    IPAddress b = addresses.create("connected-test-b", ObjectFlags.none,
+        NamedArgument("address", IPNetworkAddress(IPAddr(192, 0, 2, 1), 24)),
+        NamedArgument("interface", cast(BaseInterface)second));
+    IPAddress a1 = addresses.create("connected-test-a1", ObjectFlags.none,
+        NamedArgument("address", IPNetworkAddress(IPAddr(192, 0, 2, 2), 24)),
+        NamedArgument("interface", cast(BaseInterface)first));
+    IPAddress a2 = addresses.create("connected-test-a2", ObjectFlags.dynamic,
+        NamedArgument("address", IPNetworkAddress(IPAddr(192, 0, 2, 3), 24)),
+        NamedArgument("interface", cast(BaseInterface)first));
+    assert(b && a1 && a2);
+    scope (exit)
+    {
+        a2.destroy();
+        b.destroy();
+    }
+
+    IPStack stack;
+    assert(routes.item_count() == initial_routes + 3);
+    assert(stack.route_lookup_v4_dst(peer).out_iface is first);
+    assert(stack.resolve_connected_iface(peer) is first);
+    a1.destroy();
+    assert(routes.item_count() == initial_routes + 3);
+    assert(stack.route_lookup_v4_dst(peer).out_iface is first);
+
+    first.carrier_up(false);
+    assert(routes.item_count() == initial_routes + 2);
+    assert(stack.route_lookup_v4_dst(peer).out_iface is second);
+    first.carrier_up(true);
+    addresses.update_all();
+    assert(routes.item_count() == initial_routes + 3);
+    assert(stack.route_lookup_v4_dst(peer).out_iface is first);
+
+    a2.address = IPNetworkAddress(IPAddr(198, 51, 100, 3), 24);
+    addresses.update_all();
+    assert(stack.resolve_connected_iface(peer) is second);
+    IPAddr new_peer = IPAddr(198, 51, 100, 254);
+    assert(stack.route_lookup_v4_dst(new_peer).out_iface is first);
+    a2.address = IPNetworkAddress(a2.address.addr, 32);
+    addresses.update_all();
+    assert(routes.item_count() == initial_routes + 2);
+    assert(stack.route_lookup_v4_dst(new_peer).out_iface is second);
+}
 
 
 unittest
