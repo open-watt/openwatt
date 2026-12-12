@@ -1,0 +1,48 @@
+// SPDX-License-Identifier: Apache-2.0
+// RF fields from the M0P Dock's bl_factory_params_IoTKitA_auto.dts.
+// Source: https://github.com/bouffalolab/bouffalo_sdk/blob/e6e8da79a50aeb4fcb67ac380c3bd8885cd56faf/bsp/board/bl616dk/config/bl_factory_params_IoTKitA_auto.dts
+/dts-v1/;
+
+/ {
+    wifi {
+        brd_rf {
+            xtal_mode = "MF";
+            xtal = <36 36 0 60 60>;
+            pwr_mode = "bf";
+            pwr_table_11b        = <20 20 20 20>;
+            pwr_table_11g        = <18 18 18 18 18 18 16 16>;
+            pwr_table_11n_ht20   = <18 18 18 18 18 16 15 15>;
+            pwr_table_11n_ht40   = <18 18 18 18 18 16 15 14>;
+            pwr_table_11ac_vht20 = <18 18 18 18 18 16 15 15 15 14>;
+            pwr_table_11ac_vht40 = <18 18 18 18 18 16 15 14 14 13>;
+            pwr_table_11ac_vht80 = <18 18 18 18 18 15 14 13 13 12>;
+            pwr_table_11ax_he20  = <18 18 18 18 18 16 15 15 15 14 13 13>;
+            pwr_table_11ax_he40  = <18 18 18 18 18 16 15 14 14 13 12 12>;
+            pwr_table_11ax_he80  = <18 18 18 18 18 15 14 13 13 12 11 11>;
+            pwr_table_11ax_he160 = <18 18 18 18 18 15 14 13 12 11 10 10>;
+            pwr_offset    = <16 16 16 16 16 16 16 16 16 16 16 16 16 16>;
+            pwr_offset_lp = <16 16 16 16 16 16 16 16 16 16 16 16 16 16>;
+        };
+        rf_temp {
+            en_tcal = <0>;
+            linear_or_follow = <1>;
+            Tchannels       = <2412 2427 2442 2457 2472>;
+            Tchannel_os     = <180 168 163 160 157>;
+            Tchannel_os_low = <199 186 170 165 160>;
+            Troom_os        = <255>;
+        };
+    };
+    bluetooth_zigbee {
+        brd_rf {
+            pwr_table_ble = <13>;
+            pwr_table_bt = <10 8 8>;
+            pwr_table_zigbee = <13>;
+            pwr_offset = <16 16 16 16 16>;
+        };
+    };
+    info {
+        brd {
+            country_code = <86>;
+        };
+    };
+};

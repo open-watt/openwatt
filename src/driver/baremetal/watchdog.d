@@ -16,6 +16,11 @@ version (BL808_M0)
     import urt.driver.bl808.watchdog : wdt_feed, wdt_start, wdt_stop;
     version = HardwareWatchdog;
 }
+else version (BL618WifiTrace)
+{
+    import urt.driver.bl808.watchdog : watchdog_caused_reset, wdt_feed, wdt_start, wdt_stop;
+    version = HardwareWatchdog;
+}
 else version (MT7621)
 {
     import urt.driver.mt7621.watchdog : wdt_feed, wdt_start, wdt_stop;
@@ -42,7 +47,15 @@ void watchdog_init(Duration timeout)
 {
     version (BL808_M0)
         ipc_handle(IpcId.d0_heartbeat, &d0_beat);
-    version (HardwareWatchdog)
+    version (BL618WifiTrace)
+    {
+        import urt.driver.bl_common.uart : uart0_hw_puts;
+        if (watchdog_caused_reset())
+            uart0_hw_puts("BL618 watchdog reset latched\r\n");
+        // Allow RF calibration to finish before the first heartbeat.
+        wdt_start(12_000);
+    }
+    else version (HardwareWatchdog)
         wdt_start(cast(uint)timeout.as!"msecs");
 }
 

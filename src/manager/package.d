@@ -792,7 +792,13 @@ nothrow @nogc:
             auto handler = timer.handler;
             auto scheduled = MonoTime(timer.deadline);
             _timer_pool.free(timer);
+            version (BL618WifiTrace)
+            {
+                import urt.driver.bl618.wifi_trace : trace_checkpoint, trace_timer_handler;
+                trace_timer_handler(cast(const(void)*)handler.funcptr);
+            }
             handler(scheduled);
+            version (BL618WifiTrace) trace_checkpoint(3);
         }
         return MonoTime(_timers.deadline());
     }
