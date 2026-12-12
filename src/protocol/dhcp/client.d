@@ -180,7 +180,6 @@ private:
 
     // dynamic objects we own (created on bind, destroyed on release)
     ObjectRef!IPAddress _our_address;
-    ObjectRef!IPRoute _network_route;
     ObjectRef!IPRoute _default_route;
 
     void iface_state_change(ActiveObject, StateSignal signal)
@@ -586,29 +585,6 @@ private:
                 log.error("failed to create dynamic IPAddress");
         }
 
-        IPNetworkAddress subnet = IPNetworkAddress(_address & _subnet_mask, plen);
-        if (IPRoute r = _network_route.get)
-        {
-            if (plen == 32)
-            {
-                r.destroy();
-                _network_route = null;
-            }
-            else if (r.destination != subnet)
-                r.destination = subnet;
-        }
-        else if (plen < 32)
-        {
-            const(char)[] rt_name = Collection!IPRoute().generate_name(name[]);
-            _network_route = Collection!IPRoute().create(
-                rt_name,
-                ObjectFlags.dynamic,
-                NamedArgument("destination", subnet),
-                NamedArgument("out-interface", cast(BaseInterface)_iface));
-            if (!_network_route)
-                log.error("failed to create dynamic network route");
-        }
-
         bool want_default = _add_default_route && _gateway != IPAddr.any;
         if (IPRoute r = _default_route.get)
         {
@@ -639,9 +615,6 @@ private:
         if (auto a = _our_address.get())
             a.destroy();
         _our_address = null;
-        if (auto r = _network_route.get())
-            r.destroy();
-        _network_route = null;
         if (auto r = _default_route.get())
             r.destroy();
         _default_route = null;

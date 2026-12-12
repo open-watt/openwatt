@@ -504,9 +504,9 @@ RateLimiter* rate_limiter_for(ubyte type)
 
 unittest
 {
-    import urt.mem : free;
     import manager.base : ObjectFlags;
     import manager.collection : collection_type_info;
+    import manager.expression : NamedArgument;
     import router.iface.ethernet : EthernetStation;
 
     static class Link : EthernetStation
@@ -519,7 +519,6 @@ unittest
         this(CID id, ObjectFlags flags = ObjectFlags.none)
         {
             super(collection_type_info!Link, id, flags);
-            _state = State.running;
         }
         override void medium_tx(Packet* packet)
         {
@@ -528,16 +527,15 @@ unittest
         }
     }
     Link link = Collection!Link().create("icmp-echo-test-link");
-    IPAddress address = Collection!IPAddress().create("icmp-echo-test-address");
+    IPAddr local = IPAddr(192, 0, 2, 1), remote = IPAddr(192, 0, 2, 2);
+    IPAddress address = Collection!IPAddress().create("icmp-echo-test-address", ObjectFlags.none,
+        NamedArgument("address", IPNetworkAddress(local, 24)),
+        NamedArgument("interface", cast(BaseInterface)link));
     scope(exit)
     {
-        Collection!IPAddress().remove(address);
-        free(address);
+        address.destroy();
         link.destroy();
     }
-    IPAddr local = IPAddr(192, 0, 2, 1), remote = IPAddr(192, 0, 2, 2);
-    address.address = IPNetworkAddress(local, 24);
-    address.iface = link;
     IPStack stack;
     ubyte[6] mac = [2, 0, 0, 0, 0, 1];
     stack.neighbour_v4_cache.learn(remote, link, mac[]);

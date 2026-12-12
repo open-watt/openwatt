@@ -205,6 +205,11 @@ nothrow @nogc:
 
     void on_object_created(BaseObject obj)
     {
+        // The kernel derives connected prefixes from the mirrored IPv4 addresses.
+        if (auto route = dyn_cast!IPRoute(obj))
+            if (route.connected)
+                return;
+
         ubyte kind = ubyte.max;
         static foreach (i, T; Mirrored)
         {

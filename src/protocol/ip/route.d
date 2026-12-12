@@ -39,6 +39,24 @@ nothrow @nogc:
         bump_route_generation();
     }
 
+    package static IPRoute create_connected(IPNetworkAddress subnet, BaseInterface iface)
+    {
+        import urt.mem.temp : tconcat;
+
+        auto routes = Collection!IPRoute();
+        IPRoute route = routes.alloc(routes.generate_name(tconcat(iface.name[], ".connected")), ObjectFlags.dynamic);
+        if (!route)
+            return null;
+        route.destination = subnet;
+        route.out_interface = iface;
+        route._connected = true;
+        routes.add(route);
+        return route;
+    }
+
+    package bool connected() const pure
+        => _connected;
+
     // Properties
     IPNetworkAddress destination() const pure
         => _destination;
@@ -114,6 +132,7 @@ private:
     IPAddr _gateway;
     ObjectRef!BaseInterface _iface;
     bool _blackhole;
+    bool _connected;
     ubyte _distance;
 }
 

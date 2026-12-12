@@ -1384,6 +1384,13 @@ network that advertises one.
 | `interface` | interface name | Interface the address lives on. |
 | `deprecated` | `yes`/`no` | `address6` only. Not chosen as a source for new connections while another address on the interface is available; set by SLAAC when the preferred lifetime lapses. |
 
+An enabled IPv4 address with a prefix shorter than `/32` contributes a dynamic
+connected route while its interface has link. Addresses in the same subnet on
+one interface share a single route. OpenWatt's internal IP stack breaks ties
+between connected routes by interface name. Manage these routes through the
+associated addresses. On Linux kernel-dataplane builds, the kernel derives its
+own connected prefixes from the mirrored addresses.
+
 `/protocol/ip/route` and `/protocol/ip/route6` properties:
 
 | Property | Values | Description |
@@ -1442,12 +1449,12 @@ and retries. Retaining local configuration does not establish upstream reachabil
 
 #### `/protocol/dhcp/client`
 
-Acquires an IPv4 lease on an ethernet interface. The bound address appears as a
-dynamic `address`, the subnet as a dynamic connected `route`, and the offered
-router as a dynamic default `route`; all three are updated in place when a
-renewal changes them and destroyed when the lease is released. Replies are
-accepted only for the exchange in flight and, outside REBINDING, only from the
-selected server. A NAK or an expired lease restarts the client from DISCOVER.
+Acquires an IPv4 lease on an ethernet interface. The client manages the dynamic
+`address` and, when enabled, the offered router's dynamic default `route`.
+The address contributes a connected route under the same rules as a manually
+configured address. Replies are accepted only for the exchange in flight and,
+outside REBINDING, only from the selected server. A NAK or an expired lease
+restarts the client from DISCOVER.
 
 | Property | Values | Default | Description |
 | --- | --- | --- | --- |

@@ -3,6 +3,14 @@
 Client-visible changes land here as dated task sections; UX clients (sync consumers) work
 through them and remove sections as they are absorbed.
 
+## 2026-12-12 IPv4 connected routes
+
+- Show dynamic connected rows in the IPv4 route table for manual and DHCP
+  addresses. Track route additions and removals across link changes and prefix
+  edits. Multiple addresses can share a route on one interface.
+- IPv4 address rows expose the running flag and status of the address on its
+  interface.
+
 ## 2026-12-11: file uploads over an existing file
 
 - On a node whose filesystem cannot replace a file atomically (SPIFFS: smartevse-v30), a file
