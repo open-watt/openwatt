@@ -355,29 +355,11 @@ version (MT7621)
             config.cs_line = 0;
             if (!spi_open(_nor_bus, 0, config))
                 return FlashRegion();
-            _nor = SpiNor(&_nor_bus, &mt7621_nor_transfer, 0, routerboot_size);
+            _nor = SpiNor(&_nor_bus, &nor_transfer, 0, routerboot_size);
         }
         return _nor.region();
     }
 
-
-    bool mt7621_nor_transfer(void* context, const(ubyte)[] command, ubyte[] response)
-    {
-        if (command.length != 4 || command[0] != 0x03)
-            return nor_transfer(context, command, response);
-
-        // SpiNor checks that the chip is idle before entering the memory-mapped read path.
-        const address = (cast(uint)command[1] << 16) | (cast(uint)command[2] << 8) | command[3];
-        uint word;
-        foreach (i, ref byte_; response)
-        {
-            const offset = address + cast(uint)i;
-            if (!i || (offset & 3) == 0)
-                word = mmio_read(nor_window + (offset & ~3u));
-            byte_ = cast(ubyte)(word >> ((offset & 3) * 8));
-        }
-        return true;
-    }
 
     bool load_hard_config(ref Sector s) => load(hard_config_magic, s) != 0;
 
