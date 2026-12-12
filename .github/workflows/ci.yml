@@ -190,6 +190,8 @@ jobs:
         include:
           - platform: bl618
             toolchain: riscv64-unknown-elf
+            build_timeout: 360
+            make_args: BL618_SDK=.bouffalo-sdk BL618_BLE=1 WITH='dhcp_server ble'
           - platform: bl808
             toolchain: riscv64-unknown-elf
           - platform: mt7621
@@ -268,6 +270,23 @@ jobs:
         with:
           gcc: ${{ matrix.toolchain }}-gcc
 
+      - name: Check out M0P radio dependencies
+        if: matrix.platform == 'bl618'
+        uses: actions/checkout@v5
+        with:
+          repository: bouffalolab/bouffalo_sdk
+          ref: e6e8da79a50aeb4fcb67ac380c3bd8885cd56faf
+          path: .bouffalo-sdk
+          sparse-checkout: |
+            components/net/lwip/lwip
+            components/utils/log
+            components/wireless/bluetooth/btblecontroller
+            drivers/lhal/include
+            drivers/lhal/src/flash
+            drivers/rfparam
+            drivers/soc/bl616/std
+            examples/wifi/sta/wifi_tcp
+
       - name: Setup BK7231N SDK
         if: matrix.platform == 'bk7231n'
         uses: ./.github/actions/setup-beken-sdk
@@ -290,7 +309,7 @@ jobs:
         run: |
           build_log="$RUNNER_TEMP/firmware-build.log"
           status=0
-          timeout 180 make -j$(nproc) PLATFORM="$TARGET" CONFIG=release ${{ matrix.make_args || '' }} 2>&1 \
+          timeout ${{ matrix.build_timeout || 180 }} make -j$(nproc) PLATFORM="$TARGET" CONFIG=release ${{ matrix.make_args || '' }} 2>&1 \
             | tee "$build_log" || status=$?
           build_failed=false
           image=(--image "$BIN_DIR/${{ matrix.image || 'fw.bin' }}")

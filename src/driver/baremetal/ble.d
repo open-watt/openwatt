@@ -120,7 +120,14 @@ protected:
         _active_radios[_port] = this;
 
         BLEScanConfig scan_cfg;
-        ble_scan_start(_ble, scan_cfg);
+        // Leave the shared antenna available for Wi-Fi beacons and association.
+        version (BL618)
+            scan_cfg.window_ms = 10;
+        if (!ble_scan_start(_ble, scan_cfg))
+        {
+            log.error("BLE scan start failed");
+            return CompletionStatus.error;
+        }
 
         log.info("BLE started on interface '", name, "'");
         return CompletionStatus.complete;
@@ -266,6 +273,12 @@ private:
             case BLEAdvPDU.adv_scan_ind:
             case BLEAdvPDU.adv_direct_ind:
                 BLEAdvConfig cfg;
+                if (f.code == BLEAdvPDU.adv_nonconn_ind)
+                    cfg.adv_type = BLEAdvType.nonconnectable;
+                else if (f.code == BLEAdvPDU.adv_scan_ind)
+                    cfg.adv_type = BLEAdvType.scannable;
+                else if (f.code == BLEAdvPDU.adv_direct_ind)
+                    cfg.adv_type = BLEAdvType.connectable_direct;
                 cfg.adv_data = cast(const(ubyte)[])frame.packet.data;
                 auto adv = ble_adv_start(_ble, cfg);
                 if (!adv.is_valid)

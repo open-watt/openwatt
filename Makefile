@@ -86,6 +86,11 @@ endif
 
 URT_NOBUILD_GOALS := explain-modules module-versions windows-props modlint release unittest routeros-clean bk7231-clean esp-monitor esp-check-isr
 include $(URT_DIR)/platforms.mk
+ifeq ($(PLATFORM),bl618)
+  ifneq ($(BL618_SDK),)
+    BL618_WIFI_ADAPTER := 1
+  endif
+endif
 include features.mk
 
 ROUTERBOOT_ELF_CHECK := tools/check-routerboot-elf.py
@@ -439,6 +444,9 @@ endif
 ifeq ($(PLATFORM),bl618)
   BL618_RF_BIN := $(OBJDIR)/rf_profile.bin
   BAREMETAL_OBJS += $(OBJDIR)/rf_profile.o
+  ifneq ($(BL618_SDK),)
+    include platforms/bl618/radio.mk
+  endif
   ifneq ($(BL618_RADIO_PROBE_LIBS),)
     DFLAGS += $(VERSION_FLAG)BL618RadioProbe $(BL618_RADIO_PROBE_FLAGS)
     DFLAGS += -L--start-group $(addprefix -L,$(BL618_RADIO_PROBE_LIBS)) -L--end-group
