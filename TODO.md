@@ -332,9 +332,6 @@ and the panel left outstanding.
   helpers. The assembly review is complete; isolated LDC 1.43 / LLVM 22 `-Oz` probes of both
   functions and their numeric tables are 528 bytes below the original on ARM968E-S, 116 bytes
   above on RV32IMAFC and 184 above on Cortex-M4. These are not firmware totals.
-- **BL618 urt test images have no console**: urt brings up UART0 only on BL808 M0 (`uart0_early_init`)
-  and D0, so an on-target urt unittest image on BL618 prints nothing; OpenWatt's console comes
-  from `system.conf`. The M0P Dock's console is TX GPIO23 / RX GPIO22, not the README's 14/15.
 - **M0P Dock runtime USB console**: USB-C connects to the BL618 USB controller. The ROM exposes
   the download port, but OpenWatt needs an application-mode USB device and CDC ACM stream backend.
   The vendor CDC probe enumerated and sent data over COM16 on Windows.
@@ -343,17 +340,11 @@ and the panel left outstanding.
   available. Cover I2C repeated starts, NACK, clock stretching and bus recovery, and SPI modes,
   full duplex and GPIO chip-select timing. Add I2C1 and controller-driven SPI chip select when
   needed. SDMMC and USB CDC still need BL618 backends.
-- **BL618 radio bring-up**: finish the vendor Wi-Fi adapter and package its RF profile and boot
-  image. Verify a cold boot, AP association, DHCP and sustained traffic before dropping the
-  UART-based watchdog trace. Station WPA2-PSK, a DHCP lease and bidirectional ICMP passed on an independent
-  2.4 GHz AP. The M0P also joined a hidden WPA2 AP pinned by BSSID on channel 11, acquired
-  a DHCP lease and exchanged traffic with its gateway while a Windows client pinged the
-  M0P through its soft AP. Fix AP-first channel following: after the station associated on
-  channel 11 the radio reported 11, but both DS and HT beacon fields still advertised 6,
-  even with the AP-stop-on-association test build. Retest loss after confirming the switch
-  over the air. Extend the base BL618 CI build to the radio-enabled image once its dependencies are reproducible.
-  BLE needs the pinned BL616 controller, its HCI transport and a uRT backend.
-  The M0P Dock ADC buttons still need individual press/release checks.
+- **BL618 M0P validation**: run extended AP+STA traffic across repeated cold boots with
+  BLE scanning enabled. The AP now follows the station from channel 6 to 11 in both DS and HT
+  beacon fields. Track association retries and latency under load. Add BLE connection and GATT
+  support beyond the observer and broadcaster roles. Check S1/S2 press and release separately
+  from the radio work, including the combined ADC band.
 - **urt's on-target `object` unittest asserts on BL808 M0 and BL618** at `src/object.d:2066` (the
   `Blitted` postblit test), halting the run before any later module; undiagnosed.
 
