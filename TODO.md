@@ -2651,6 +2651,9 @@ Hanging improvements to the three RouterBOOT boards: the hEX S (RB760iGS, MT7621
 - **Flash installation.** The bench hEX S boots an installed OpenWatt image. Qualify an
   OpenWatt installer and update path. Cold boot from an installed hAP ac² or ax² image
   remains unverified.
+- **hEX S one-shot netboot.** Qualify the memory-mapped settings read-back with
+  the console worker. The bench image reported a failed settings update and
+  recovery after #1104, then still read a valid `flash-then-ethernet` setting.
 - **hAP ac² boot-mode writes.** The shell read `ethernet` and returned from
   `/system/reboot netboot=1` with that setting intact. Verify a changed setting on
   hardware and read it back after reset.
