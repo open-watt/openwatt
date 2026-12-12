@@ -86,6 +86,7 @@ enum CollectionType : ubyte
     tesla_twc,
     telnet_server,
     bridge_port,
+    eth_switch,
     count
 }
 

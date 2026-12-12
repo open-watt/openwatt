@@ -1,73 +1,74 @@
 # Switch chips behind an Ethernet MAC
 
-Design for SoCs whose CPU MAC is wired to an integrated or external managed switch. First target:
-MT7621 GE1 to the MT7530 CPU port (MikroTik hEX S: ether1..ether5 are MT7530 ports 0..4; sfp1 is
-GE2 through the PHY at MDIO 7 and is not a switch port). Delete this file when the work lands.
+A SoC whose CPU MAC is wired to a managed switch: the switch is an object bound to a hardware
+device, and each front port is an ordinary ethernet interface. The CPU port has no interface. First
+target: MT7621 GE1 to the MT7530 CPU port on the MikroTik hEX S (ether1..ether5 are MT7530 ports
+0..4; sfp1 is GE2 through the PHY at MDIO 7 and is not a switch port). Delete this file when the
+work has run on hardware; what remains open is in TODO.md.
 
-## Layering
+## Model
 
-Every MAC is a switch with `eth_ports(mac)` front ports; a MAC wired to one PHY is the one-port
-case. The port is the handle: `EthPort {mac, port}` opens, sends, receives, reports link and counts
-drops, and callbacks carry the context it was opened with. The tag format and the chip's register
-map never leave urt.
+```text
+/interface/switch add name=switch1 device=switch0 port-names=ether1,ether2,ether3,ether4,ether5
+```
 
-### urt (`urt.driver.ethernet` and the platform driver)
+- **Devices.** A device name is what the platform calls the thing, or `<class><n>` where the
+  platform has only indices. A MAC with more than one front port is a switch device (`switch0`),
+  never an ethernet device: an ethernet interface that names it does not validate. A single-port
+  MAC is an ethernet device (`ge2`, or `eth<n>`). Unnamed means the first device of the class.
+- **Switch** (`/interface/switch`, `driver.baremetal.eth_switch`, module `eth_switch`). Not an
+  interface. Starting, it resolves its device and checks every port name before it touches
+  anything: it fails with a status that says why if the device is unknown, is not a switch or is
+  held by another switch, if two ports would share a name, or if a name belongs to an interface
+  it does not own. Then it binds one `/interface/ethernet` to each front port (`eth_ports(mac)`),
+  creating the ones it does not own yet already bound, so a port never exists as a plain
+  interface.
+- **Ownership.** A port records the switch that created it and is bound while it has a device.
+  Only its switch binds it, and the switch never adopts an interface it did not create. Stopping,
+  the switch unbinds its ports: they keep their configuration but are invalid, never a plain
+  interface on another MAC. Starting again it rebinds the ports whose names it still uses and
+  destroys the rest; destroyed, it destroys them all. A port the operator removes restarts the
+  switch, which creates it again.
+- **Ports** are created with the switch, in `system.conf`, so every later config line can name
+  them. They are not dynamic: the saved configuration carries the properties set on them (address
+  override, comment) under their names; its create line is refused because the port exists, and
+  its set lines apply. `disabled` is the exception: a port comes up enabled after a reboot.
+- **A naked port is isolated**: it forwards only to and from the CPU.
+- **Bridge offload.** The switch maps bridges onto port groups: the ports of one running bridge
+  without VLAN filtering share a group, numbered after the lowest port, and a port in no bridge or
+  alone in one is group 0. It hands the whole map to `eth_set_port_groups` and recomputes it when
+  bridge membership or `vlan-filtering` changes, when a bridge starts or stops, and when the
+  switch does. A port that closes drops out of its group's forwarding inside the driver.
+- **Hardware domains.** Each bridge member carries a hardware domain, 0 for none. The switch sets
+  its grouped ports to its own domain once the chip has accepted the groups. The bridge neither
+  forwards nor floods a frame received on a member of a domain to another member of that domain;
+  frames from the local stack and from other members still go to each grouped port. A chip that
+  refuses the groups is set back to standalone ports and the bridge forwards in software; if it
+  refuses that too, the switch restarts.
 
-- MACs are named in the vendor's space by the platform driver (`ge1`, `ge2` on MT7621); OpenWatt
-  matches on the name.
-- `eth_ports(mac)`: front ports of a MAC, 1 or more; the frontend refuses a port already open.
-- RX: frames arrive on the port's callback; urt strips the tag and attributes the source port.
-- TX: `eth_tx` sends on the port; urt builds the tag.
-- Link events arrive on the port's callback; the MAC comes up with its first open port and goes
-  down with its last.
-- Configuration is declarative: OpenWatt hands over the complete desired state per front port
-  (forwarding group or standalone, learning, VLAN mode/PVID/membership, forwarding state, enabled).
-  urt diffs it against the chip, programs what changed, flushes learned addresses on ports whose
-  group changed, and reports what it could not express.
+## urt
 
-### OpenWatt
+`urt.driver.ethernet` keeps the port as the handle: `EthPort {mac, port}` opens, sends, receives
+and reports link, and the tag format and register map never leave the platform driver.
+`eth_name(mac)` is the device name of a MAC: `switch<k>` for the k-th MAC with front ports, the
+backend's name for a single-port MAC that has one, `eth<mac>` otherwise.
+`eth_set_port_groups(mac, groups)` takes the complete forwarding state, one group per front port,
+and answers `unsupported` where the backend has none.
 
-- One class, `/interface/ethernet`, with identity properties:
-  - `device`: the MAC, in vendor naming (`ge1`); unset is the first MAC.
-  - `port`: the front port, in the chip's numbering; default 0.
-- `validate()` rejects an unknown `device` or a `port` the MAC does not have; a second interface
-  on an open port fails at startup, since urt refuses the open.
-- Unclaimed front ports are isolated and do not forward; their PHYs stay powered for now (TODO.md).
-- `wire_send` sends on the port; RX and link events come back through the port's callback with
-  the interface as context, so no lookup table exists in OpenWatt.
-- Each port has its own address, supplied by urt from the board (hEX S: hard_config base + index,
-  ether1..5 = +0..+4, sfp1 = +5).
-- Out-of-the-box connectivity is the board's default config declaring every port and bridging the
-  LAN ports; there is no implicit catch-all.
+The MT7530 follows what Linux's mt7530 driver does for a VLAN-unaware bridge. A grouped port runs
+in fallback mode with learning on and a port matrix of the CPU and its open peers; a standalone
+port runs in port-matrix mode with learning off and a matrix of the CPU alone. Every port has
+PVID 0 and is transparent to tags, and one VLAN 0 entry (independent learning, FID 1, every port
+a member) serves all groups, so they share an address table and only the matrix separates them.
+The CPU port never learns. A group change flushes every learned address in the chip. Frames to
+the reserved addresses the chip can trap (01-80-C2-00-00-00 to -03, -0E) and 802.1X PAE frames go
+to the CPU alone, so a group does not forward what a software bridge would not.
 
-## Bridge offload
-
-Not before OpenWatt runs standalone on the target. Until then the chip does no switching at all:
-every claimed port is isolated and CPU-only, and bridges forward in software.
-
-- The switch-front driver hooks the bridge's `ports_changed`, works out per bridge which members are
-  its ports, and whether the chip can reproduce the bridge's semantics for them. If so they form a
-  hardware group; otherwise they stay standalone and the software bridge forwards (always correct).
-- Decline offload when the bridge uses VLAN filtering the chip cannot mirror, or a member has
-  software-only per-port processing (filters, capture) that hardware-forwarded frames would skip.
-- Grouped ports still deliver broadcast, unknown-unicast and CPU-bound frames to the CPU, tagged with
-  their source port. The bridge gains one rule: a frame received on a member in hardware domain D is
-  not forwarded in software to other members of D (switchdev's offload forward mark). The existing
-  kernel-bridge CPU-port seam stays as it is for Linux.
-
-## Phases
-
-Status 2026-09-26 on the hEX S: phase 0 runs except GE2; phase 1 runs except the netconsole's move
-to a UDP log sink; phase 2 drives GE2 and the cage, with sfp1's link untested for want of a partner. The MT7621 entry in TODO.md lists what
-the first cut left open.
-
-0. MIPS GIC interrupt driver and timer tick; a real frame-engine driver (QDMA TX, interrupt-driven
-   PDMA RX, both GMACs) replacing the bring-up netconsole; hard_config read through the memory-mapped NOR.
-1. urt port API and MT7530 driver; standalone ports; per-port link from the port status
-   registers (heartbeat until the switch interrupt is wired); netconsole becomes a UDP log sink.
-2. sfp1 on GE2: the SerDes PHY at MDIO 7, the SFP cage object (I2C EEPROM and DDM, presence, LOS,
-   TX-disable GPIOs) and the per-port media description shared with copper ports (see the MT7621
-   entry in TODO.md).
-3. Bridge offload through hardware domains; per-bridge-port `hw` flag, default on.
-4. VLAN-filtering bridge offload through the MT7530 VLAN table.
-5. Own switch and PHY init, independent of RouterBOOT's state; MIB counters as interface stats.
+On a hEX S a standalone port and a group of two have exchanged traffic with another switch, each
+frame attributed to its own port; two bridges have stayed apart: a DHCP client on one leased from
+the server on the other only while a cable joined them; and a group of two carried a lease and
+unicast between two other switches while its ports counted only the broadcasts. Still to check: a
+port in no bridge sees none of a group's traffic; the bridge's own address answers from every member; a port leaving a bridge is isolated
+again; VLAN-tagged frames cross a group unchanged; an LLDP or STP frame sent into one grouped
+port reaches the CPU and no other port; the five ports come up once each at boot with no failed
+open in the log, and survive the switch being disabled and enabled.
