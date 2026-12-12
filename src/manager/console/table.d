@@ -973,12 +973,22 @@ unittest
 
         MonoTime later = getTime() + seconds(3600);
         TxStatus status;
-        static immutable uint[3][3] shapes = [[6, 2, 2], [2, 12, 6], [1, 1, 60]];
+        version (Tiny)
+        {
+            // The small tree still spans multiple pulls and fits the embedded stack.
+            enum reference_size = 2048;
+            static immutable uint[3][1] shapes = [[6, 2, 2]];
+        }
+        else
+        {
+            enum reference_size = 16_384;
+            static immutable uint[3][3] shapes = [[6, 2, 2], [2, 12, 6], [1, 1, 60]];
+        }
         static immutable size_t[3] chunk_sizes = [512, 700, 1600];
         foreach (ref shape; shapes)
         {
             TreePrint whole = alloc!TreePrint(session, shape[0], shape[1], shape[2]);
-            char[16384] full_buf = void;
+            char[reference_size] full_buf = void;
             const(char)[] full = full_buf[0 .. whole.produce(full_buf[], later, status)];
             assert(status == TxStatus.end && full.length > 0);
             free(whole);

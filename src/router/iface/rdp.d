@@ -2162,9 +2162,10 @@ unittest
     }
 
     // fragmented messages on four lanes over a lossy link, across seeds
-    static immutable PCP[4] mixed = [PCP.be, PCP.ca, PCP.vo, PCP.bk];
+    version (Tiny) {} else
     foreach (uint seed; 1 .. 9)
     {
+        static immutable PCP[4] mixed = [PCP.be, PCP.ca, PCP.vo, PCP.bk];
         Wire w;
         w.seed = seed;
         w.addr_a = wire.addr_a;

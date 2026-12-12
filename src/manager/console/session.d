@@ -1810,7 +1810,8 @@ unittest
         stream.limit = size_t.max;
     }
 
-    // writes past the held cap are lost, and the first one that goes again says how many
+    // Draining a full backlog also keeps a copy in the mock stream.
+    version (Tiny) {} else
     {
         size_t before = stream.output.length;
         stream.limit = before;
@@ -1826,10 +1827,11 @@ unittest
         assert(text.contains("[session: ") && text.contains(" lines lost]") && text[$ - 5 .. $] == "end\r\n", "the marker precedes the next write");
     }
 
-    // the cap is on what the client receives: bare newlines count twice for a CRLF client
+    // The cap is on what the client receives: bare newlines count twice for a CRLF client.
+    version (Tiny) {} else
     {
-        size_t before = stream.output.length;
-        stream.limit = before;
+        size_t before_crlf = stream.output.length;
+        stream.limit = before_crlf;
         char[4096] bare = '\n';
         assert(session.write_output(bare[], false) && chain_bytes(session._text) == 8192, "4096 bare newlines are 8192 bytes held");
         assert(!session.write_output("x", false) && chain_bytes(session._text) == 8192 && session._lost_lines == 1, "a write that does not fit leaves the chain as it was");
@@ -1838,8 +1840,8 @@ unittest
         assert(chain_bytes(session._text) == 0, "the line pulls the held text when it has room");
         session.write_line("end");
         import urt.string : contains;
-        const(char)[] text = cast(const(char)[])stream.output[before .. $];
-        assert(session._lost_lines == 0 && text.contains("[session: 1 lines lost]") && text[$ - 5 .. $] == "end\r\n");
+        const(char)[] crlf_output = cast(const(char)[])stream.output[before_crlf .. $];
+        assert(session._lost_lines == 0 && crlf_output.contains("[session: 1 lines lost]") && crlf_output[$ - 5 .. $] == "end\r\n");
     }
 
     // an offered record waits while a page is held for the stream, and is not counted as lost
@@ -1856,7 +1858,7 @@ unittest
         stream.tx_handler(&session.provide_output_page);
     }
 
-    // a print the stream takes whole completes on its first update; one it cannot take waits for the line
+    // A print the stream takes whole completes on its first update.
     {
         import manager.console.table : print_table, Table;
 
@@ -1867,6 +1869,12 @@ unittest
         CommandState print = print_table(session, small);
         assert(print.update() == CommandCompletionState.finished, "output the stream takes at once completes at once");
         free(print);
+    }
+
+    // A print that exceeds the stream's available space waits for the line.
+    version (Tiny) {} else
+    {
+        import manager.console.table : print_table, Table;
 
         Table large;
         large.add_column("name");
@@ -1876,11 +1884,11 @@ unittest
             large.cell("a row of some length");
         }
         stream.limit = stream.output.length + 1000;
-        print = print_table(session, large);
-        assert(print.update() == CommandCompletionState.in_progress);
-        print.request_cancel();
-        assert(print.update() == CommandCompletionState.finished);
-        free(print);
+        CommandState large_print = print_table(session, large);
+        assert(large_print.update() == CommandCompletionState.in_progress);
+        large_print.request_cancel();
+        assert(large_print.update() == CommandCompletionState.finished);
+        free(large_print);
         stream.limit = size_t.max;
     }
 
