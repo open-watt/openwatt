@@ -211,6 +211,19 @@ protected:
         cfg.tx_power = tx_power;
         cfg.channel = super.channel;
         cfg.band = band;
+        version (BL618) if (country.length)
+        {
+            if (country.length != cfg.country.length)
+                return CompletionStatus.error;
+            import urt.string.ascii : to_upper;
+            foreach (i, letter; country)
+            {
+                const c = to_upper(letter);
+                if (c < 'A' || c > 'Z')
+                    return CompletionStatus.error;
+                cfg.country[i] = cast(ubyte)c;
+            }
+        }
 
         if (!wifi_open(_wifi, 0, cfg))
         {
@@ -282,6 +295,12 @@ protected:
             update_drv_mode();
         if (enabled && super.channel != 0 && _num_client == 0 && _num_ap == 0)
             apply_channel(super.channel);
+    }
+
+    version (BL618) override void on_country_changed()
+    {
+        if (_wifi.is_open)
+            restart();
     }
 
     override void on_band_changed(WifiBand)
