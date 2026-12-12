@@ -855,6 +855,7 @@ address and bridge.
 | --- | --- | --- |
 | `device` | unset | The switch device, `switch<n>` in the part's MAC order. Unset means the part's first switch. |
 | `port-names` | `<switch>-<n>` | Names of the port interfaces, in the chip's port order. A port past the end of the list is named after the switch, counted from 1. |
+| `flush-failures` | read-only | Address flushes that a change of port groups could not complete. The change still applies; the addresses left behind age out. Always 0 on a chip that reports no such thing. |
 
 - A switch fails to start, and says why in its status, when its `device` is unknown, is not a
   switch or is held by another switch, when two of its ports would share a name, or when a port's
