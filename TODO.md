@@ -950,6 +950,27 @@ one primitive (most belong in urt) and its copies deleted:
   when importing) above the 50 W noise floor. The accounts are unaffected because `add_island_rogue`
   skips `island.root`, but the published bus state lies.
 
+- **Implement or de-document the energy-app setpoints**: COMPONENT_TEMPLATES.md describes
+  `Battery.target_state`/`min_state`, `WaterHeater` and `HVAC` `min_temperature`/`super_temperature`,
+  and `PowerControl.measured`/`autonomous_reference` as driven or read by the energy app. The
+  allocator writes only `setpoint` and `enable`, and nothing reads the two aliases. Wire them, or
+  mark them planned so profile authors stop expecting them.
+
+- **Several control surfaces per appliance**: the spec lets a device expose more than one
+  `PowerControl` (split charge and discharge surfaces) and conditions Switch-as-control on Port
+  association; `find_actuator_in` takes the first match anywhere in the tree and the registry holds
+  one `Control` per appliance.
+
+- **Reconcile the `DeviceInfo.type` vocabulary**: the doc enumerates `energy-meter`, `inverter`,
+  `battery`, `evse`, `smart-switch`, `contact-sensor`; the energy app also classifies on `pv`,
+  `solar`, `generator`, `car`, `vehicle`, `hvac` and `water-heater`. A standalone PV device written
+  to the documented list is treated as a boundary port.
+
+- **Pylon profile limits**: `can_profiles/pylon.conf` maps `chargeCurrentLimit` and
+  `dischargeCurrentLimit` under a `BMS` template no template table knows; the documented home is
+  `Battery.max_charge_current`/`max_discharge_current`. Fix alongside `ow/energy-bms-limits`, which
+  is what will read them.
+
 ## Tesla TWC
 
 - Mark sampled series gaps when a binding loses observation. TWC master outages
