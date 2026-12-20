@@ -10,6 +10,29 @@ through them and remove sections as they are absorbed.
 - `drive` is `io` or `ws2812`. `pwm` and `rgb` are gone: every light on a platform with PWM has
   `level`, and a light with more than one line has `colour`. `channels` can now be `RG`.
 
+## 2026-12-22: one `/binding/ble` replaces `/binding/ble/client`
+
+- The `ble-client-binding` type at `/binding/ble/client` is replaced by `ble-binding` at
+  `/binding/ble`. It has `peer` (MAC address) and `interface` (BLE interface) instead of
+  `client`; `profile` and `model` are unchanged. Forms that created a client and then a
+  binding now create the binding only.
+- The binding creates its own `/protocol/ble/client`, named after the binding, while it has
+  GATT work. That client is dynamic and temporary: hide it from saved-configuration views and
+  do not offer edits that would outlive it. It disappears after the initial reads unless the
+  profile has notifying characteristics.
+- GATT elements start read-only. One the profile marks writable becomes writable when the device
+  allows reading and writing it and a read returns exactly the mapped length. It goes back to
+  read-only if a later read fails or has another length.
+- A refused write leaves the element unset until it is read back. If that read fails, it stays
+  unset until a later connection reads it, so show "no value" rather than the rejected one.
+- Access changes do not reach sync clients that are already connected, so their controls stay
+  stale until they reconnect.
+- Every BLE device publishes `status.network` [Network] with mode `bluetooth` and a
+  `bluetooth` [Bluetooth] component: `mac_address`, `rssi` of the last advertisement, and
+  `status` (`connected` while a GATT session is open, otherwise `disconnected`). `rssi`
+  is unset after the binding restarts until the peer advertises again.
+- Profiles can mix `bthome:` advertisement objects with `ble:` characteristics.
+
 ## 2026-12-12 IPv4 connected routes
 
 - Show dynamic connected rows in the IPv4 route table for manual and DHCP
