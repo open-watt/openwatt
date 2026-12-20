@@ -391,28 +391,35 @@ private:
         ctl.max_cycles_per_hour_e = sw.find_element("max_cycles_per_hour");
         ctl.can_disable_e         = sw.find_element("can_disable");
 
-        // A switch is both actuator and state witness.
         ctl.enable_e = sw.find_element("switch");
-        ctl.state_e  = ctl.enable_e;
     }
 
     Element* pick_state_element(Component c)
     {
         if (c is null)
             return null;
-        foreach (name; ["soc", "state", "temperature", "temp", "switch"])
+        if (Element* e = template_state_element(c))
+            return e;
+        foreach (name; ["soc", "state", "temperature", "temp"])
             if (Element* e = c.find_element(name))
                 return e;
-        if (Component bat = c.get_first_component_by_template("Battery"))
+        foreach (name; ["Battery", "WaterHeater"])
+            if (Component t = c.find_first_component_by_template_recursive(name))
+                if (Element* e = template_state_element(t))
+                    return e;
+        return null;
+    }
+
+    Element* template_state_element(Component c)
+    {
+        if (c.template_[] == "Battery")
         {
-            if (Element* e = bat.find_element("soc"))
+            if (Element* e = c.find_element("soc"))
                 return e;
-            if (Element* e = bat.find_element("state"))
-                return e;
+            return c.find_element("state");
         }
-        if (Component ts = c.get_first_component_by_template("ThermalStore"))
-            if (Element* e = ts.find_element("temperature"))
-                return e;
+        if (c.template_[] == "WaterHeater")
+            return c.find_element("temperature");
         return null;
     }
 
@@ -542,4 +549,84 @@ unittest
     registry.resync_all(graph, sessions);
     Control* direct = car.id in registry.by_owner;
     assert(direct && direct.state_e is floor);
+}
+
+unittest
+{
+    import urt.mem : alloc, free;
+    import urt.si.quantity : Quantity;
+    import urt.si.unit : Celsius, Percent;
+    import manager.series : register_value_format;
+    import apps.energy.policy : Goal, GoalKind, witness_element;
+
+    alias Temp = Quantity!(float, Celsius);
+    alias Soc = Quantity!(float, Percent);
+
+    DeviceTable devices;
+    Element*[3] temperature;
+    Element* relay_switch;
+    Element* soc;
+    Device[4] dev;
+    static immutable string[4] ids = ["witness-relay-hws", "witness-pc-hws", "witness-state-hws", "witness-bms"];
+    foreach (i, id; ids[0 .. 3])
+    {
+        DeviceBuilder b = devices.create(id);
+        dev[i] = b.device;
+        Component tank = b.component("tank", "WaterHeater");
+        b.element(tank, "state", register_value_format!float());
+        temperature[i] = b.element(tank, "temperature", register_value_format!Temp());
+        temperature[i].value(Temp(55));
+        if (i == 1)
+            b.element(b.component("control", "PowerControl"), "setpoint", register_value_format!float());
+        else
+        {
+            Element* e = b.element(b.component("relay", "Switch"), "switch", register_value_format!bool());
+            if (i == 0)
+                relay_switch = e;
+        }
+    }
+    {
+        DeviceBuilder b = devices.create(ids[3]);
+        dev[3] = b.device;
+        soc = b.element(b.component(b.component("battery", "Port"), "store", "Battery"), "soc", register_value_format!Soc());
+        soc.value(Soc(60));
+        b.element(b.component("control", "PowerControl"), "setpoint", register_value_format!float());
+    }
+    scope(exit) foreach (d; dev) free(d);
+
+    Appliance[4] app;
+    foreach (i, id; ids)
+    {
+        app[i] = Collection!Appliance().alloc(id);
+        Collection!Appliance().add(app[i]);
+        app[i].vin(id);
+    }
+    scope(exit) foreach (a; app)
+    {
+        Collection!Appliance().remove(a);
+        free(a);
+    }
+    app[2].state("witness-state-hws.tank");
+    foreach (a; app)
+        assert(a.resolve_refs(devices));
+
+    TopologyGraph graph;
+    ChargeSessionTracker sessions;
+    ControlRegistry registry = alloc!ControlRegistry();
+    scope(exit) free(registry);
+    registry.resync_all(graph, sessions);
+
+    Goal on = Goal(GoalKind.on);
+    Goal temp = Goal(GoalKind.temp);
+    Control* relay = app[0].id in registry.by_owner;
+    assert(relay && relay.enable_e is relay_switch);
+    assert(witness_element(on, relay) is relay_switch);
+    assert(witness_element(temp, relay) is temperature[0]);
+    foreach (i; 1 .. 3)
+    {
+        Control* c = app[i].id in registry.by_owner;
+        assert(c && c.state_e is temperature[i]);
+    }
+    Control* bms = app[3].id in registry.by_owner;
+    assert(bms && bms.state_e is soc);
 }
