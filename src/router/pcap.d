@@ -1,5 +1,7 @@
 module router.pcap;
 
+version (pcap_binary):
+
 import urt.array;
 import urt.endian;
 import urt.lifetime;

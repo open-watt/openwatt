@@ -9,6 +9,8 @@ import urt.mem;
 import urt.mem.pagepool : Page;
 import urt.meta.nullable;
 import urt.string;
+version (pcap_cli)
+    import urt.string.format : concat;
 import urt.time;
 
 import manager;
@@ -71,6 +73,14 @@ struct CANFrame
 
     static bool is_multicast(ulong address) pure nothrow @nogc
         => true; // CAN is always broadcast
+
+    version (pcap_cli)
+    static ptrdiff_t format_text(const(Packet)* p, char[] buffer) nothrow @nogc
+    {
+        ref const f = p.hdr!CANFrame;
+        char[] result = buffer.concat("can id=", f.id, f.extended ? " extended" : " standard", f.remote_transmission_request ? " rtr" : " data");
+        return !buffer.ptr || result.ptr ? cast(ptrdiff_t)result.length : -1;
+    }
 
     // OW encapsulation wire codec: [id:4 BE][flags:1] (bit0 = extended, bit1 = rtr)
     static ptrdiff_t encode_ow_header(const(Packet)* p, ubyte[] buffer) nothrow @nogc

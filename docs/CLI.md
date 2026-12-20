@@ -658,6 +658,16 @@ managed-item properties above:
 port can be found: for `duration`, or until it is run again with `duration=0`. It needs a running
 interface with an `led`.
 
+`/interface/capture iface=<interface>` prints live packet headers and hex payloads.
+Use `type=` to select the kind of frame or datagram the interface passes to
+OpenWatt, such as `type=ethernet`, `type=can`, `type=udp`, or `type=raw`.
+For example, `type=ethernet` matches Ethernet frames regardless of the protocol
+they carry. Use `direction=incoming|outgoing|both` to filter by direction.
+By default, capture includes all packet types and both directions.
+Set `count=` or `duration=` to stop automatically, or press Ctrl+C. `bytes=` sets
+the maximum payload bytes shown per packet (default 64, maximum 512). Run this
+command from the direct system console, such as the host terminal or onboard console.
+
 ### Ethernet station properties
 
 Ethernet-class interfaces (`ethernet`, `wlan`, `ap`, `bridge`, and `vlan`)

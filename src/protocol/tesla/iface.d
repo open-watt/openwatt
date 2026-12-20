@@ -58,6 +58,14 @@ struct TWCFrame
     static bool is_multicast(ulong address) pure nothrow @nogc
         => (address & 0xFFFF) == broadcast;
 
+    version (pcap_cli)
+    static ptrdiff_t format_text(const(Packet)* p, char[] buffer) nothrow @nogc
+    {
+        ref const f = p.hdr!TWCFrame;
+        char[] result = buffer.concat("tesla-twc src=", f.src, " dst=", f.dst);
+        return !buffer.ptr || result.ptr ? cast(ptrdiff_t)result.length : -1;
+    }
+
     // OW encapsulation wire codec: [src:2 BE][dst:2 BE]
     static ptrdiff_t encode_ow_header(const(Packet)* p, ubyte[] buffer) nothrow @nogc
     {

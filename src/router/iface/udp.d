@@ -97,6 +97,13 @@ nothrow @nogc:
             port = a._a.ether.port;
         }
     }
+
+    version (pcap_cli)
+    static ptrdiff_t format_text(const(Packet)* packet, char[] buffer) nothrow @nogc
+    {
+        char[] result = buffer.concat("udp peer=", packet.hdr!UDPFrame.address);
+        return !buffer.ptr || result.ptr ? cast(ptrdiff_t)result.length : -1;
+    }
 }
 
 // what a datagram's payload gives up to the link: IP and UDP headers, or the ow transport and UDP header on ether

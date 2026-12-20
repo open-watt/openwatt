@@ -8,6 +8,9 @@ import urt.meta : AliasSeq;
 import urt.time;
 import urt.util : align_down;
 
+version (pcap_cli)
+    import urt.string.format : concat;
+
 public import router.iface.mac;
 
 nothrow @nogc:
@@ -146,6 +149,8 @@ alias IsMulticastAddress = bool function(ulong address) pure nothrow @nogc;
 // wire hdr_len (older node, newer peer); the payload is located by hdr_len regardless.
 alias OWHeaderEncode = ptrdiff_t function(const(Packet)*, ubyte[] buffer) nothrow @nogc;
 alias OWHeaderDecode = ptrdiff_t function(Packet*, const(ubyte)[] header) nothrow @nogc;
+version (pcap_cli)
+    alias PacketTextFormat = ptrdiff_t function(const(Packet)*, char[] buffer) nothrow @nogc;
 
 struct PacketCodec
 {
@@ -154,25 +159,35 @@ struct PacketCodec
     IsMulticastAddress is_multicast;
     OWHeaderEncode encode;
     OWHeaderDecode decode;
+    version (pcap_cli)
+        PacketTextFormat format_text;
 }
 
 void register_packet_codec(Hdr)()
 {
     static assert(Hdr.Type < PacketType.count);
     PacketCodec c;
-    c.extract_src = &Hdr.extract_src;
-    c.extract_dst = &Hdr.extract_dst;
-    c.is_multicast = &Hdr.is_multicast;
+    static if (__traits(hasMember, Hdr, "extract_src"))
+    {
+        c.extract_src = &Hdr.extract_src;
+        c.extract_dst = &Hdr.extract_dst;
+        c.is_multicast = &Hdr.is_multicast;
+    }
+    else
+        static assert(__traits(hasMember, Hdr, "format_text"));
     static if (__traits(hasMember, Hdr, "encode_ow_header"))
     {
         c.encode = &Hdr.encode_ow_header;
         c.decode = &Hdr.decode_ow_header;
     }
+    version (pcap_cli)
+        static if (__traits(hasMember, Hdr, "format_text"))
+            c.format_text = &Hdr.format_text;
     g_packet_codecs[Hdr.Type] = c;
 }
 
 const(PacketCodec)* get_ow_codec(PacketType type)
-    => g_packet_codecs[type].encode ? &g_packet_codecs[type] : null;
+    => type < PacketType.count && g_packet_codecs[type].encode ? &g_packet_codecs[type] : null;
 
 enum ulong network_address_vid_mask = ulong(0xFFF) << 48;
 
@@ -350,6 +365,15 @@ nothrow @nogc:
     void set_checksum_verified() pure
     {
         _flags |= checksum_verified_flag;
+    }
+
+    version (pcap_cli)
+    ptrdiff_t format_text(char[] buffer) const
+    {
+        if (type < PacketType.count && g_packet_codecs[type].format_text)
+            return g_packet_codecs[type].format_text(&this, buffer);
+        char[] result = buffer.concat(type);
+        return !buffer.ptr || result.ptr ? cast(ptrdiff_t)result.length : -1;
     }
 
     // monotonic; a packet is a physical event, not a wall-clock label. Project to SysTime only at record boundaries (element values, pcap, logs).
@@ -632,6 +656,13 @@ struct RawFrame
     enum Type = PacketType.raw;
 
     bool is_text; // payload is text, which can be verified for validity, or drive WebSocket text flag for instance
+
+    version (pcap_cli)
+    static ptrdiff_t format_text(const(Packet)* p, char[] buffer) nothrow @nogc
+    {
+        char[] result = buffer.concat("raw text=", p.hdr!RawFrame.is_text);
+        return !buffer.ptr || result.ptr ? cast(ptrdiff_t)result.length : -1;
+    }
 }
 
 // When the start-of-frame delimiter crossed the receiving MAC, on the clock of that MAC:
@@ -674,6 +705,14 @@ struct Ethernet
         else
             return ((address >> 40) & 1) != 0;
     }
+
+    version (pcap_cli)
+    static ptrdiff_t format_text(const(Packet)* p, char[] buffer) nothrow @nogc
+    {
+        ref const f = p.hdr!Ethernet;
+        char[] result = buffer.concat("ethernet src=", f.src, " dst=", f.dst, " type=", f.ether_type);
+        return !buffer.ptr || result.ptr ? cast(ptrdiff_t)result.length : -1;
+    }
 }
 
 struct Wifi80211
@@ -713,6 +752,14 @@ struct Wifi80211
 
     static bool is_multicast(ulong address) pure nothrow @nogc
         => Ethernet.is_multicast(address);
+
+    version (pcap_cli)
+    static ptrdiff_t format_text(const(Packet)* p, char[] buffer) nothrow @nogc
+    {
+        ref const f = p.hdr!Wifi80211;
+        char[] result = buffer.concat("wifi src=", f.addr2, " dst=", f.addr1, " bssid=", f.addr3, " rssi=", f.rssi, "dBm channel=", f.channel);
+        return !buffer.ptr || result.ptr ? cast(ptrdiff_t)result.length : -1;
+    }
 
     // OW encapsulation wire codec: [fc:2 LE][seq_ctrl:2 LE][addr1:6][addr2:6][addr3:6][rssi:1][channel:1]
     // FC and seq_ctrl keep 802.11's little-endian convention
@@ -759,6 +806,12 @@ enum ushort packet_prefix_size = Packet.sizeof;
 static assert(packet_page_start % Packet.alignof == 0);
 
 immutable ushort[6] vlan_tpids = [0, EtherType.vlan, EtherType.qinq, EtherType._9100, EtherType._9200, EtherType._9300];
+version (pcap_cli)
+__gshared PacketCodec[PacketType.count] g_packet_codecs = [
+    PacketCodec(null, null, null, null, null, &RawFrame.format_text),
+    PacketCodec(&Ethernet.extract_src, &Ethernet.extract_dst, &Ethernet.is_multicast, null, null, &Ethernet.format_text)
+];
+else
 __gshared PacketCodec[PacketType.count] g_packet_codecs = [ PacketCodec(), PacketCodec(&Ethernet.extract_src, &Ethernet.extract_dst, &Ethernet.is_multicast) ];
 
 ref const(PacketCodec) packet_codec(PacketType type) pure
@@ -906,4 +959,13 @@ unittest
     assert(packet.pcp == PCP.vo);
     assert(packet.vid == 0);
     assert(packet.vlan_tag == VlanTag.none);
+
+    version (pcap_cli)
+    {
+        char[128] text = void;
+        assert(packet.format_text(text[]) > 0);
+    }
+    assert(get_ow_codec(PacketType.raw) is null);
+    assert(get_ow_codec(PacketType.ethernet) is null);
+    assert(get_ow_codec(PacketType.unknown) is null);
 }

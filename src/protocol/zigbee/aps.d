@@ -3,6 +3,8 @@ module protocol.zigbee.aps;
 version (zigbee):
 
 import urt.endian;
+version (pcap_cli)
+    import urt.string.format : concat;
 
 import router.iface.packet;
 
@@ -95,6 +97,38 @@ struct APSFrame
 
     static bool is_multicast(ulong address) pure nothrow @nogc
         => (address & 0xFFFF) >= 0xFFFB;
+
+    version (pcap_cli)
+    static ptrdiff_t format_text(const(Packet)* p, char[] buffer) nothrow @nogc
+    {
+        ref const f = p.hdr!APSFrame;
+        char[] result = buffer.concat("zigbee-aps ", f.type, " ", f.delivery_mode, " src=", f.src, ":", f.src_endpoint, " dst=", f.dst, ":", f.dst_endpoint, " profile=", f.profile_id, " cluster=", f.cluster_id, " lqi=", f.last_hop_lqi, " rssi=", f.last_hop_rssi, "dBm");
+        return !buffer.ptr || result.ptr ? cast(ptrdiff_t)result.length : -1;
+    }
+}
+
+version (pcap_cli)
+unittest
+{
+    StackPacket packet;
+    ref frame = packet.init!APSFrame(null);
+    frame.type = APSFrameType.command;
+    frame.delivery_mode = APSDeliveryMode.group;
+    frame.src = 1234;
+    frame.src_endpoint = 1;
+    frame.dst = 5678;
+    frame.dst_endpoint = 2;
+    frame.profile_id = 260;
+    frame.cluster_id = 6;
+    frame.last_hop_lqi = 150;
+    frame.last_hop_rssi = -65;
+
+    enum expected = "zigbee-aps APSFrameType.command APSDeliveryMode.group src=1234:1 dst=5678:2 profile=260 cluster=6 lqi=150 rssi=-65dBm";
+    char[expected.length] text = void;
+    assert(APSFrame.format_text(&packet.packet, null) == expected.length);
+    assert(APSFrame.format_text(&packet.packet, text[]) == expected.length);
+    assert(text[] == expected);
+    assert(APSFrame.format_text(&packet.packet, text[0 .. $ - 1]) == -1);
 }
 
 ptrdiff_t parse_aps_frame(const void[] packet, out APSFrame frame) pure

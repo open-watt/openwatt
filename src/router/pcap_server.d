@@ -1,5 +1,6 @@
 module router.pcap_server;
 
+version (pcap_binary):
 version (tcp):
 
 import urt.array;
