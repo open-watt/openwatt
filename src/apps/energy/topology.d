@@ -1464,21 +1464,12 @@ private:
         if (dark is null)
             return false;
 
-        dark.meter_data.reset_to_missing();
-        dark.meter_data.write_value(MeterField.power, 0, -sum);
-        dark.meter_data.mark(MeterField.power, 0, Provenance.inferred_subtraction);
-
         // A closed contact is one electrical node, so voltage carries across;
         // appliance ports may sit on different domains and never share it.
+        const(MeterData)* across;
         if (g.ports.length == 2 && g.kind != PortGroupKind.appliance)
-        {
-            Port* known = g.ports[0] is dark ? g.ports[1] : g.ports[0];
-            if (known.meter_data.has(MeterField.voltage))
-            {
-                dark.meter_data.voltage[0] = known.meter_data.voltage[0];
-                dark.meter_data.mark(MeterField.voltage, 0, Provenance.inferred_subtraction);
-            }
-        }
+            across = &(g.ports[0] is dark ? g.ports[1] : g.ports[0]).meter_data;
+        solve_dark_power(dark, -sum, across);
         return true;
     }
 
@@ -1621,15 +1612,28 @@ private:
         if (b.residual_power < 0 && dark.flow == FlowDomain.supply)
             return false;
 
-        dark.meter_data.reset_to_missing();
-        dark.meter_data.write_value(MeterField.power, 0, -b.residual_power);
-        dark.meter_data.mark(MeterField.power, 0, Provenance.inferred_subtraction);
-        if (b.balance.has(MeterField.voltage))
-        {
-            dark.meter_data.voltage[0] = b.balance.voltage[0];
-            dark.meter_data.mark(MeterField.voltage, 0, Provenance.inferred_subtraction);
-        }
+        solve_dark_power(dark, -b.residual_power, &b.balance);
         return true;
+    }
+
+    void solve_dark_power(Port* dark, float power, const(MeterData)* reference)
+    {
+        ref MeterData d = dark.meter_data;
+        const MeterVolts volts = d.voltage[0];
+        const Provenance volts_source = d.source(MeterField.voltage);
+        d.reset_to_missing();
+        d.write_value(MeterField.power, 0, power);
+        d.mark(MeterField.power, 0, Provenance.inferred_subtraction);
+        if (volts_source != Provenance.missing)
+        {
+            d.voltage[0] = volts;
+            d.mark(MeterField.voltage, 0, volts_source);
+        }
+        else if (reference !is null && reference.has(MeterField.voltage))
+        {
+            d.voltage[0] = reference.voltage[0];
+            d.mark(MeterField.voltage, 0, Provenance.inferred_subtraction);
+        }
     }
 
     void aggregate_bus(Bus* b)
@@ -1647,7 +1651,7 @@ private:
 
         float signed_power = 0;
         float flow_scale = 0;
-        bool dark_can_sink, dark_can_source;
+        bool dark_can_sink, dark_can_source, voltage_from_solved;
         foreach (p; b.ports[])
         {
             if (!p.meter_data.has(MeterField.power))
@@ -1665,10 +1669,12 @@ private:
                 flow_scale = absf(p.meter_data.active[0].value);
             b.balance.write_value(MeterField.power, 0, signed_power);
             b.balance.mark(MeterField.power, 0, Provenance.inferred_sum);
-            if (p.meter_data.has(MeterField.voltage) && !b.balance.has(MeterField.voltage))
+            const bool solved = p.meter_data.is_inferred(MeterField.power);
+            if (p.meter_data.has(MeterField.voltage) && (!b.balance.has(MeterField.voltage) || (voltage_from_solved && !solved)))
             {
                 b.balance.voltage[0] = p.meter_data.voltage[0];
                 b.balance.mark(MeterField.voltage, 0, Provenance.inferred_sum);
+                voltage_from_solved = solved;
             }
             if (p.meter_data.has(MeterField.current))
             {
@@ -1883,5 +1889,106 @@ unittest
         }
         assert(absf(into - out_of) <= 0.01f);
         g2.clear();
+    }
+
+    // a solved dark port keeps its measured voltage, so protection reads |P| / V_own
+    {
+        import urt.si.quantity : Quantity;
+        import urt.si.unit : KilowattHour, Volt, Watt;
+        import urt.time : getSysTime;
+        import urt.variant : Variant;
+        import manager.device : DeviceBuilder, DeviceTable;
+        import manager.series : DataFormat, SeriesKind, ValueType, register_format;
+
+        static void add(ref DeviceBuilder b, Component c, const(char)[] id, double value, ScaledUnit unit)
+        {
+            Element* e = b.element(c, id, register_format(DataFormat(ValueType.f64, SeriesKind.held, unit)));
+            e.value(Variant(Quantity!double(value, unit)), getSysTime());
+        }
+
+        DeviceTable devices;
+        Component main_meter, sub_meter;
+        {
+            DeviceBuilder b = devices.create("bench");
+            main_meter = b.component("main");
+            add(b, main_meter, "power", -1000, ScaledUnit(Watt));
+            add(b, main_meter, "voltage", 240, ScaledUnit(Volt));
+            sub_meter = b.component("sub");
+            add(b, sub_meter, "voltage", 236, ScaledUnit(Volt));
+            add(b, sub_meter, "current", 4.2, ScaledUnit(Ampere));
+            add(b, sub_meter, "import", 12.5, KilowattHour);
+            add(b, sub_meter, "export", 0.3, KilowattHour);
+        }
+
+        foreach (dark_first; 0 .. 2)
+        {
+            TopologyGraph g3;
+            Bus* site = g3.ensure_bus("site");
+            Port* sub_p;
+            if (dark_first)
+                sub_p = g3.add_port(null, site, PortRole.connection, FlowDomain.bidirectional, sub_meter, 0);
+            Port* main_p = g3.add_port(null, site, PortRole.connection, FlowDomain.bidirectional, main_meter, 0);
+            if (!dark_first)
+                sub_p = g3.add_port(null, site, PortRole.connection, FlowDomain.bidirectional, sub_meter, 0);
+            g3.add_to_group(g3.add_group("main", PortGroupKind.handover), main_p);
+            g3.add_to_group(g3.add_group("sub", PortGroupKind.appliance), sub_p);
+            g3.refresh();
+
+            ref const MeterData d = sub_p.meter_data;
+            assert(d.source(MeterField.power) == Provenance.inferred_subtraction);
+            assert(absf(d.active[0].value - 1000) <= 0.01f);
+            assert(d.is_measured(MeterField.voltage) && absf(d.voltage[0].value - 236) <= 0.01f);
+            assert(!d.has(MeterField.current) && absf(meter_current_amps(d) - 1000.0f / 236) <= 0.001f);
+            assert(!d.has(MeterField.total_import_active) && !d.has(MeterField.total_export_active));
+            assert(site.balance.has(MeterField.voltage) && absf(site.balance.voltage[0].value - 240) <= 0.01f);
+            g3.clear();
+        }
+
+        Component feed_meter, load_meter, lone_meter, power_meter;
+        {
+            DeviceBuilder b = devices.create("breaker-bench");
+            feed_meter = b.component("feed");
+            add(b, feed_meter, "voltage", 253, ScaledUnit(Volt));
+            add(b, feed_meter, "current", 1, ScaledUnit(Ampere));
+            load_meter = b.component("load");
+            add(b, load_meter, "power", 3450, ScaledUnit(Watt));
+            add(b, load_meter, "voltage", 230, ScaledUnit(Volt));
+            lone_meter = b.component("lone");
+            add(b, lone_meter, "voltage", 253, ScaledUnit(Volt));
+            power_meter = b.component("power-only");
+            add(b, power_meter, "power", -1000, ScaledUnit(Watt));
+        }
+
+        TopologyGraph g4;
+        Bus* upstream = g4.ensure_bus("upstream");
+        Bus* downstream = g4.ensure_bus("downstream");
+        Port* feed_p = g4.add_port(null, upstream, PortRole.parent, FlowDomain.bidirectional, feed_meter, 0, MeterSign.normal, "parent", "breaker");
+        Port* child_p = g4.add_port(null, downstream, PortRole.child, FlowDomain.bidirectional, null, 0, MeterSign.normal, "child", "breaker");
+        Link* breaker16 = g4.add_link(null, upstream, downstream, feed_p, child_p, 16, true, "breaker");
+        PortGroup* breaker_g = g4.add_group("breaker", PortGroupKind.switchgear, null, breaker16);
+        g4.add_to_group(breaker_g, feed_p);
+        g4.add_to_group(breaker_g, child_p);
+        Port* load_p = g4.add_port(null, downstream, PortRole.connection, FlowDomain.consume, load_meter, 0);
+        g4.add_to_group(g4.add_group("load", PortGroupKind.appliance), load_p);
+        g4.refresh();
+        assert(feed_p.meter_data.is_measured(MeterField.voltage) && absf(feed_p.meter_data.voltage[0].value - 253) <= 0.01f);
+        assert(!feed_p.meter_data.has(MeterField.current));
+        assert(absf(link_current_amps(breaker16) - 3450.0f / 253) <= 0.001f);
+        assert(absf(link_headroom_amps(breaker16) - (16 - 3450.0f / 253)) <= 0.001f);
+        g4.clear();
+
+        TopologyGraph g5;
+        Bus* blind = g5.ensure_bus("blind");
+        Port* supply_p = g5.add_port(null, blind, PortRole.connection, FlowDomain.bidirectional, power_meter, 0);
+        g5.add_to_group(g5.add_group("supply", PortGroupKind.handover), supply_p);
+        Port* lone_p = g5.add_port(null, blind, PortRole.parent, FlowDomain.bidirectional, lone_meter, 0, MeterSign.normal, "parent", "feed");
+        Link* feed = g5.add_link(null, blind, null, lone_p, null, 16, true, "feed");
+        g5.add_to_group(g5.add_group("lone", PortGroupKind.appliance), lone_p);
+        g5.refresh();
+        assert(lone_p.meter_data.source(MeterField.power) == Provenance.inferred_subtraction);
+        assert(lone_p.meter_data.is_measured(MeterField.voltage));
+        assert(absf(link_current_amps(feed) - 1000.0f / 253) <= 0.001f);
+        assert(blind.balance.has(MeterField.voltage) && absf(blind.balance.voltage[0].value - 253) <= 0.01f);
+        g5.clear();
     }
 }
