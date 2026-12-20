@@ -13,7 +13,7 @@ nothrow @nogc:
 
 Component resolve_component_path(const(char)[] path)
 {
-    return resolve_component_path(path, g_app.devices);
+    return g_app ? resolve_component_path(path, g_app.devices) : null;
 }
 
 Component resolve_component_path(const(char)[] path, ref DeviceTable devices)
