@@ -10,6 +10,10 @@ on:
 permissions:
   contents: read
 
+env:
+  # The 2026-12-15 DMD nightly dropped uRT type registration constructors.
+  DMD_COMPILER: dmd-2.114.0
+
 jobs:
   build-and-test:
     runs-on: ${{ startsWith(matrix.arch, 'arm') && 'ubuntu-24.04-arm' || format('{0}-latest', matrix.os == 'linux' && 'ubuntu' || matrix.os) }}  # GitHub-hosted runners
@@ -51,7 +55,11 @@ jobs:
       - name: Setup ${{ matrix.compiler == 'ldc' && 'LDC' || 'DMD' }}
         uses: dlang-community/setup-dlang@v2
         with:
-          compiler: ${{ matrix.compiler == 'dmd' && 'dmd-master' || matrix.compiler }}
+          compiler: ${{ matrix.compiler == 'dmd' && env.DMD_COMPILER || matrix.compiler }}
+
+      - name: Show compiler version
+        shell: bash
+        run: '"$DC" --version'
 
       # Linux needs mbedtls for TLS/crypto support
       - name: Install mbedtls
@@ -158,7 +166,11 @@ jobs:
       - name: Setup ${{ matrix.compiler == 'ldc' && 'LDC' || 'DMD' }}
         uses: dlang-community/setup-dlang@v2
         with:
-          compiler: ${{ matrix.compiler == 'dmd' && 'dmd-master' || matrix.compiler }}
+          compiler: ${{ matrix.compiler == 'dmd' && env.DMD_COMPILER || matrix.compiler }}
+
+      - name: Show compiler version
+        shell: bash
+        run: '"$DC" --version'
 
       - name: Install mbedtls
         uses: ./.github/actions/apt-install
