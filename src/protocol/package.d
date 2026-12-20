@@ -21,4 +21,5 @@ public static import protocol.snmp;
 public static import protocol.spinel;
 public static import protocol.telnet;
 public static import protocol.tesla;
+public static import protocol.thread;
 public static import protocol.zigbee;

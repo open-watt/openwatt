@@ -222,6 +222,8 @@ ModuleRegistration[] collect_modules()
         result ~= collect_module!(protocol.spinel)();
         result ~= collect_module!(protocol.telnet)();
         result ~= collect_module!(protocol.tesla)();
+        static if (has!"thread")
+            result ~= collect_module!(protocol.thread)();
         result ~= collect_module!(protocol.zigbee)();
 
         static if (has!"tls")

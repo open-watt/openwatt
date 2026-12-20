@@ -53,6 +53,7 @@ $(call module, dns,           udp)
 $(call module, ntp,           udp)
 $(call module, snmp,          udp)
 $(call module, ppp,           inet)
+$(call module, thread,        wpan inet6)
 $(call module, telnet,        tcp)
 $(call module, tls,           tcp)
 
@@ -107,6 +108,7 @@ $(call owns, dhcp_server,   protocol/dhcp/lease.d)
 $(call owns, http_files,    protocol/http/fileserver.d)
 $(call owns, mqtt_broker,   protocol/mqtt/session.d protocol/mqtt/topic.d)
 $(call owns, tesla_twc,     protocol/tesla/)
+$(call owns, thread,        protocol/thread/)
 
 # mod_resolve(roots, barred) closes over the mod_root sets named in roots into MOD_SET, MOD_WHY_<key> and MOD_ERRORS.
 

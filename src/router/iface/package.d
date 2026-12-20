@@ -72,6 +72,7 @@ enum PacketDirection : ubyte
     ordered  = 1 << 2, // frames are delivered in transmit order
     hw_timestamp = 1 << 3, // creation_time of a received packet is when the MAC saw it, not when software did
     tx_checksum = 1 << 4, // the MAC completes a TCP or UDP checksum left pending
+    lowpan = 1 << 5, // an IPv6 egress that takes its datagrams as LowpanFrame packets
 }
 
 enum MessageState
@@ -861,6 +862,11 @@ protected:
             return drop(packet);
         }
 
+        deliver(packet);
+    }
+
+    final void deliver(Packet* packet)
+    {
         if (auto handler = _frame_handlers[packet.type])
             handler(packet, this);
         else

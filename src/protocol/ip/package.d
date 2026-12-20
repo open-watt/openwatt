@@ -2187,8 +2187,10 @@ nothrow @nogc:
             _stack.init_resolvers();
 
             register_frame_handler(PacketType.ethernet, &_stack.on_packet);
+            static if (has!"inet6")
+                register_frame_handler(PacketType._6lowpan, &_stack.on_packet);
             // TODO: register additional frame handlers when other L3 carriers land
-            //       (PacketType._6lowpan, ppp/IPCP frame type, raw_ip tunnels).
+            //       (ppp/IPCP frame type, raw_ip tunnels).
 
             set_ether_tcp_input(&ether_tcp_input);
 
@@ -2208,6 +2210,8 @@ nothrow @nogc:
         {
             set_ether_tcp_input(null);
             unregister_frame_handler(PacketType.ethernet);
+            static if (has!"inet6")
+                unregister_frame_handler(PacketType._6lowpan);
         }
         else
         {

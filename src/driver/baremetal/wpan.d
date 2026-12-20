@@ -51,6 +51,8 @@ nothrow @nogc:
 
     override int transmit(Packet* packet, MessageCallback callback, const(QueuePolicy)* policy)
     {
+        if (packet.type == PacketType._6lowpan)
+            return transmit_lowpan(packet, callback, policy);
         if (packet.type != PacketType.wpan || !_wpan.is_open || packet.length == 0)
             return drop_tx(packet);
         int tag = _queue.enqueue(packet, callback, policy);
@@ -131,6 +133,7 @@ protected:
         }
         _queue.abort_all();
         _in_flight = -1;
+        lowpan_reset();
         return CompletionStatus.complete;
     }
 

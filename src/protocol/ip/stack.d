@@ -15,10 +15,11 @@ import manager.features : has;
 import router.iface;
 import router.iface.endpoint : ether_transport_input;
 import router.iface.ethernet;
+import router.iface.lowpan;
 import router.iface.mac;
 import router.iface.packet;
 
-import protocol.ip : IPv4Header, IPv6Header, IPProtocol, ipv6_multicast_mac;
+import protocol.ip : IPv4Header, IPv6Header, IPProtocol, ipv6_multicast_mac, store_ipv6_address;
 import protocol.ip.address;
 import protocol.ip.arp;
 import protocol.ip.firewall;
@@ -366,7 +367,11 @@ nothrow @nogc:
             if (station)
                 return ethernet_ingress(pkt, station);
         }
-        // TODO: sixlowpan handler -> register for PacketType._6lowpan
+        static if (has!"inet6")
+        {
+            if (pkt.type == PacketType._6lowpan)
+                return ingress_v6(pkt, iface);
+        }
         // TODO: ppp handler -> register for an appropriate PacketType
         // TODO: raw_ip tunnel handler -> register for PacketType.raw (peek IP version byte)
         packet_free(pkt);
@@ -619,6 +624,21 @@ private:
 
         version (DebugIPEgress)
             log.trace("egress6 if=", out_iface.name, " next_hop=", next_hop, " (", pkt.length, ")");
+
+        if (out_iface.caps & InterfaceCaps.lowpan)
+        {
+            // TODO: a next hop that was not formed from its link address needs a neighbour entry
+            ref link = pkt.reframe!LowpanFrame();
+            link = LowpanFrame.init;
+            if (!next_hop.is_multicast)
+            {
+                ubyte[16] hop = void;
+                store_ipv6_address(hop.ptr, next_hop);
+                link.dst_length = cast(ubyte)lowpan_iid_link(hop[8 .. 16], link.dst[]);
+            }
+            out_iface.forward(pkt);
+            return;
+        }
 
         if (next_hop.is_multicast)
         {
