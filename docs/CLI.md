@@ -1137,7 +1137,7 @@ lines are, and the binding builds the matching component at `component` in
 | `capture` | `gpio` | a timestamped edge series `state` |
 | `button` | `gpio` | a [`Button`](COMPONENT_TEMPLATES.md#button): `mode`, `state` and a point series `event` of `click`, `double`, `triple`, `hold` and `release` |
 | `switch` | `gpio` | a [`Switch`](COMPONENT_TEMPLATES.md#switch) whose writable `switch` drives the line |
-| `light` | `gpio` | a [`Light`](COMPONENT_TEMPLATES.md#light) with `switch`, `effect`, `indicate` and `pulse`; `indicate` overrides the owner's state while it is not `none`, and each `pulse` inverts a steady output for 50ms; `drive` adds `level` and, for `ws2812`, `colour` |
+| `light` | `gpio` | a [`Light`](COMPONENT_TEMPLATES.md#light) with `switch`, `effect`, `indicate` and `pulse`. An indication overrides the current state. A pulse inverts steady output for 50 ms. |
 
 A button reacts to edge interrupts where the platform has them and otherwise samples its line
 every `debounce`. A WS2812 chain needs a platform that drives one. PWM comes from the chip's PWM
@@ -1159,9 +1159,12 @@ otherwise one to three presses each within `click-gap` of the last are a
 | `debounce` | duration | `30ms` for `button`, `0` otherwise | How long a level must hold. |
 | `hold` | duration | `1s` | Press duration that makes a `hold`. |
 | `click-gap` | duration | `300ms` | Longest gap between the presses of a multi-click. |
-| `drive` | `io`, `pwm`, `ws2812` | `io` | How a `light` reaches its line. `io` switches it. `pwm` takes a PWM channel and gains `level`, and `breathe` fades; with no channel free it warns and switches on and off only. `ws2812` makes the line a WS2812 chain and the light one pixel of it, with `level`, `colour`, `indicate_colour` and `channels` (`RGB`), and the `rainbow` effect. |
+| `drive` | `io`, `pwm`, `ws2812`, `rgb` | `io` | `io` switches a pin. `pwm` adds `level` when available. `ws2812` drives one pixel. `rgb` reserves three consecutive pins from `gpio` (R, G, B) with one polarity. Pins without PWM switch on for any nonzero value. |
 | `index` | `0` to `15` | `0` | The light's pixel on a `ws2812` chain; several lights on one `gpio` share the chain. |
-| `pwm-channel` | read-only | | `none`, `hardware` or `software`: what the light holds. A channel other code needs exact moves from hardware to software, so this can change. |
+| `pwm-channel` | read-only | | `hardware`, `software` or `none`. RGB reports the first active PWM channel in R, G, B order. |
+
+Both `rgb` and `ws2812` support `colour`, `indicate_colour`, `channels` and `rainbow`.
+RGB exposes `level` when at least one pin has PWM. WS2812 always exposes it.
 
 `capture` also reports `records`, `buckets`, `edge-rate`, `last-edge`,
 `backend`, `clock`, `stream-start` and `anchor-error` as status. A `button`'s `backend` is
