@@ -70,6 +70,23 @@ aa55: 1,  0, u16be, 0.1V,  desc: info_v_pv1, V, realtime, "PV1 voltage"
 aa55: 6, 26, u8, %,        desc: data_soc, , high, "State of Charge"
 ```
 
+### BLE
+
+`/binding/ble` reads BTHome v2 advertisements with `bthome: object_id, occurrence, type`.
+Occurrence counts from zero when one report repeats an object.
+
+```conf
+elements:
+	bthome: 0x44, 0, u16:0.01m/s	desc: wind, m/s, report, "Wind speed"
+	bthome: 0x44, 1, u16:0.01m/s	desc: gust, m/s, report, "Gust speed"
+```
+
+Supported object IDs are `01 20 2E 46` (one byte), `08 0C 44 45 5E 5F` (two) and
+`04 05` (three).
+
+A `ble:` GATT mapping marked `/RW` can be written if it is one number, boolean or enum
+that fills the whole characteristic, up to 20 bytes.
+
 ### Zigbee
 
 **Source Section**: `elements:`
@@ -93,6 +110,10 @@ element-map: manufacturer, @1:mfg_name
 ```
 
 ## Data Types
+
+Compound units can contain division, for example `u16:0.01m/s`. A trailing
+`/R`, `/W` or `/RW` is a legacy access suffix. Prefer the separate access
+column where available.
 
 ### Numeric Types
 - **Unsigned integers**: `u8`, `u16`, `u32`, `u64`
