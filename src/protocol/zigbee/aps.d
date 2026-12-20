@@ -3,6 +3,7 @@ module protocol.zigbee.aps;
 version (zigbee):
 
 import urt.endian;
+version (pcap_cli) import urt.string.format : concat;
 
 import router.iface.packet;
 
@@ -95,6 +96,18 @@ struct APSFrame
 
     static bool is_multicast(ulong address) pure nothrow @nogc
         => (address & 0xFFFF) >= 0xFFFB;
+
+    version (pcap_cli)
+    static ptrdiff_t format_text(const(Packet)* p, char[] buffer) nothrow @nogc
+    {
+        ref const f = p.hdr!APSFrame;
+        char[] result = buffer.concat("zigbee-aps ", f.type, " ", f.delivery_mode,
+            " src=", f.src, ":", f.src_endpoint,
+            " dst=", f.dst, ":", f.dst_endpoint,
+            " profile=", f.profile_id, " cluster=", f.cluster_id,
+            " lqi=", f.last_hop_lqi, " rssi=", f.last_hop_rssi, "dBm");
+        return !buffer.ptr || result.ptr ? cast(ptrdiff_t)result.length : -1;
+    }
 }
 
 ptrdiff_t parse_aps_frame(const void[] packet, out APSFrame frame) pure

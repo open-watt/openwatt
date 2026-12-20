@@ -60,7 +60,8 @@ enum BufferOverflowBehaviour : byte
 enum PacketDirection : ubyte
 {
     incoming = 1,
-    outgoing = 2
+    outgoing = 2,
+    both = incoming | outgoing,
 }
 
 @bitfield enum InterfaceCaps : ushort
@@ -119,6 +120,22 @@ private:
 // tx_floor() when no class is admitted
 enum ubyte tx_full = 8;
 
+version (pcap_cli)
+{
+    enum uint capture_max_payload_bytes = 512;
+
+    void write_capture_line(Session session, MonoTime begun, MonoTime timestamp, const(char)[] iface, PacketDirection direction, const(char)[] header, const(ubyte)[] payload, uint payload_bytes)
+    {
+        size_t shown = payload.length < payload_bytes ? payload.length : payload_bytes;
+        char[capture_max_payload_bytes * 3] payload_buffer = void;
+        const(char)[] payload_text = payload[0 .. shown].toHexString(payload_buffer[], 1);
+        long elapsed_ms = (timestamp - begun).as!"msecs";
+        if (elapsed_ms < 0)
+            elapsed_ms = 0;
+
+        session.write_line("+", elapsed_ms, "ms ", direction, " ", iface, " ", header, " len=", payload.length, shown ? " data=" : "", payload_text, shown < payload.length ? " ..." : "");
+    }
+}
 
 __gshared IncomingPacketHandler[PacketType.count] _frame_handlers;
 
@@ -248,12 +265,17 @@ MACAddress generate_mac_address(const(char)[] name)
 
 class BaseInterface : ActiveObject
 {
+    version (pcap_binary)
+        alias PcapProperties = AliasSeq!(Prop!("pcap", pcap));
+    else
+        alias PcapProperties = AliasSeq!();
+
     alias Properties = AliasSeq!(Prop!("caps", caps),
                                  Prop!("actual-mtu", actual_mtu, null, "d"),
                                  Prop!("mtu", mtu, null, "d"),
                                  Prop!("l2mtu", l2mtu, null, "d"),
                                  Prop!("max-l2mtu", max_l2mtu, null, "d"),
-                                 Prop!("pcap", pcap),
+                                 PcapProperties,
                                  Prop!("led", led),
                                  Prop!("last-status-change-time", last_status_change_time, "status"),
                                  Prop!("connected", connected, "status", "d"),
@@ -320,6 +342,7 @@ nothrow @nogc:
 //    {
 //        assert(false, "TODO: we need to store the pcap thing!");
 //    }
+    version (pcap_binary)
     final const(char)[] pcap(const(char)[] value)
     {
         // TODO: unsubscribe from old pcap interface, if any...
@@ -465,17 +488,18 @@ nothrow @nogc:
     alias subscribe = typeof(super).subscribe;
     alias unsubscribe = typeof(super).unsubscribe;
 
-    final void subscribe(InterfaceSubscriber.PacketHandler packet_handler, ref const PacketFilter filter, void* user_data = null)
+    final bool subscribe(InterfaceSubscriber.PacketHandler packet_handler, ref const PacketFilter filter, void* user_data = null)
     {
         if (_num_subscribers >= _subscribers.length)
         {
             log.error("subscriber table full (", cast(uint)_subscribers.length, " slots); refusing subscription");
-            return;
+            return false;
         }
         bool was = _num_subscribers != 0;
         _subscribers[_num_subscribers++] = InterfaceSubscriber(filter, packet_handler, user_data);
         if (!was)
             on_subscribers_changed(true);
+        return true;
     }
 
     final void unsubscribe(InterfaceSubscriber.PacketHandler packet_handler)
@@ -1263,6 +1287,13 @@ nothrow @nogc:
         g_app.console.register_collection!InterfaceGroup();
         g_app.console.register_collection!UDPInterface();
         g_app.console.register_collection!VLANInterface();
+        version (pcap_cli)
+        {
+            g_app.register_enum!PacketDirection();
+            g_app.register_enum!PacketType();
+            register_packet_codec!UDPFrame();
+            g_app.console.register_command!(interface_capture, "capture")("/interface", &this);
+        }
     }
 
     void post_init()
@@ -1288,6 +1319,138 @@ nothrow @nogc:
         Collection!BaseInterface().update_all();
         update_udp_endpoints();
         expire_mac_probes();
+    }
+
+    version (pcap_cli)
+    {
+        CaptureState interface_capture(Session session, BaseInterface iface, Nullable!PacketType type, Nullable!PacketDirection direction, Nullable!uint count, Nullable!Duration duration, Nullable!uint bytes)
+        {
+            if (!iface)
+            {
+                session.write_line("capture requires an interface");
+                return null;
+            }
+
+            PacketDirection dir = direction ? direction.value : PacketDirection.both;
+            if (dir != PacketDirection.incoming && dir != PacketDirection.outgoing && dir != PacketDirection.both)
+            {
+                session.write_line("capture direction must be incoming, outgoing, or both");
+                return null;
+            }
+
+            uint payload_bytes = bytes ? bytes.value : 64;
+            if (payload_bytes > CaptureState.max_payload_bytes)
+                payload_bytes = CaptureState.max_payload_bytes;
+
+            CaptureState state = alloc!CaptureState(session, iface, PacketFilter(type ? type.value : PacketType.unknown, dir), count ? count.value : 0, duration ? duration.value : Duration.zero, payload_bytes);
+            if (!state.armed)
+            {
+                session.write_line("interface '", iface.name[], "' has no free packet subscriber slots");
+                free(state);
+                return null;
+            }
+            session.write_line("Capturing '", iface.name[], "' (Ctrl+C to stop)");
+            return state;
+        }
+
+        static final class CaptureState : CommandState
+        {
+        nothrow @nogc:
+
+            enum uint max_payload_bytes = capture_max_payload_bytes;
+
+            this(Session session, BaseInterface iface, PacketFilter filter, uint limit, Duration duration, uint payload_bytes)
+            {
+                super(session, null);
+                _iface = iface;
+                _limit = limit;
+                _duration = duration;
+                _payload_bytes = payload_bytes;
+                _begun = getTime();
+                iface.subscribe(&iface_state_change);
+                _state_subscribed = true;
+                _packet_subscribed = iface.subscribe(&packet_handler, filter);
+                if (!_packet_subscribed)
+                {
+                    iface.unsubscribe(&iface_state_change);
+                    _state_subscribed = false;
+                }
+            }
+
+            ~this()
+            {
+                close();
+            }
+
+            bool armed() const pure
+                => _packet_subscribed;
+
+            override CommandCompletionState update()
+            {
+                if (_cancelled)
+                {
+                    close();
+                    return CommandCompletionState.cancelled;
+                }
+                if (_destroyed || (_limit && _captured >= _limit) || (_duration > Duration.zero && getTime() - _begun >= _duration))
+                {
+                    close();
+                    session.write_line(_captured, " packets captured");
+                    return CommandCompletionState.finished;
+                }
+                return CommandCompletionState.in_progress;
+            }
+
+            override void request_cancel()
+            {
+                _cancelled = true;
+            }
+
+        private:
+            ObjectRef!BaseInterface _iface;
+            MonoTime _begun;
+            Duration _duration;
+            uint _limit;
+            uint _payload_bytes;
+            uint _captured;
+            bool _packet_subscribed;
+            bool _state_subscribed;
+            bool _cancelled;
+            bool _destroyed;
+            bool _writing;
+
+            void packet_handler(const(Packet)* packet, BaseInterface iface, PacketDirection direction, void*)
+            {
+                if (_cancelled || _destroyed || _writing || (_limit && _captured >= _limit))
+                    return;
+                ++_captured;
+
+                char[256] header_buffer = void;
+                ptrdiff_t header_len = packet.format_text(header_buffer[]);
+                const(char)[] header = header_len >= 0 ? header_buffer[0 .. header_len] : "packet";
+
+                _writing = true;
+                write_capture_line(session, _begun, packet.creation_time, iface.name[], direction, header, cast(const(ubyte)[])packet.data, _payload_bytes);
+                _writing = false;
+            }
+
+            void iface_state_change(ActiveObject, StateSignal signal)
+            {
+                if (signal == StateSignal.destroyed)
+                    _destroyed = true;
+            }
+
+            void close()
+            {
+                BaseInterface iface = _iface.get;
+                if (iface && _packet_subscribed)
+                    iface.unsubscribe(&packet_handler);
+                if (iface && _state_subscribed)
+                    iface.unsubscribe(&iface_state_change);
+                _packet_subscribed = false;
+                _state_subscribed = false;
+            }
+        }
     }
 
     void locate(Session session, BaseInterface iface, Nullable!Duration duration)

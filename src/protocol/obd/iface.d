@@ -10,6 +10,7 @@ import urt.log;
 import urt.mem.pagepool : Page;
 import urt.string;
 import urt.string.ascii;
+version (pcap_cli) import urt.string.format : concat;
 import urt.time;
 
 import manager;
@@ -59,6 +60,14 @@ struct OBDFrame
     {
         uint id = cast(uint)(address & 0xFFFFFFFFFFFF);
         return id == obd_functional_11 || id == obd_functional_29;
+    }
+
+    version (pcap_cli)
+    static ptrdiff_t format_text(const(Packet)* p, char[] buffer) nothrow @nogc
+    {
+        ref const f = p.hdr!OBDFrame;
+        char[] result = buffer.concat("obd src=", f.src_id, " dst=", f.dst_id, f.extended ? " extended" : " standard");
+        return !buffer.ptr || result.ptr ? cast(ptrdiff_t)result.length : -1;
     }
 
     // OW encapsulation wire codec: [src:4 BE][dst:4 BE][flags:1] (bit0 = extended)

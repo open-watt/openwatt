@@ -34,6 +34,19 @@ int main(string[] args)
     expect("umbrella drops", ["MODULES=ip", "WITHOUT=tcp"], ["inet", "udp"], ["ip", "tcp"]);
     expect("weak require", ["MODULES=gateway", "WITHOUT=inet6"], ["ip_forward", "dhcp_server"], ["ipv6_ra"]);
     expect("weak require taken", ["MODULES=gateway ipv6"], ["ipv6_ra"]);
+    expect("pcap umbrella", ["MODULES=pcap"], ["pcap", "pcap_binary", "pcap_cli"], ["fs", "tcp"]);
+    expect("pcap CLI only", ["MODULES=pcap_cli sync"], ["pcap_cli", "sync"], ["pcap", "pcap_binary", "fs", "tcp"]);
+    expect("pcap binary only", ["MODULES=pcap_binary"], ["pcap_binary"], ["pcap", "pcap_cli", "fs", "tcp"]);
+    expect("no pcap", ["WITHOUT=pcap"], ["sync"], ["pcap", "pcap_binary", "pcap_cli"]);
+    expect("no pcap CLI", ["WITHOUT=pcap_cli"], ["pcap_binary"], ["pcap_cli"]);
+    expect("no binary pcap", ["WITHOUT=pcap_binary"], ["pcap_cli"], ["pcap_binary"]);
+    foreach (preset; ["switch", "switch-ip", "switch-http", "switch-https"])
+    {
+        expect("preset capture", ["FEATURES=" ~ preset], ["pcap_binary", "pcap_cli"]);
+        expect("preset CLI only", ["FEATURES=" ~ preset, "WITHOUT=pcap_binary"], ["pcap_cli"], ["pcap_binary"]);
+        expect("preset binary only", ["FEATURES=" ~ preset, "WITHOUT=pcap_cli"], ["pcap_binary"], ["pcap_cli"]);
+        expect("preset no capture", ["FEATURES=" ~ preset, "WITHOUT=pcap"], ["sync"], ["pcap", "pcap_binary", "pcap_cli"]);
+    }
     expect("with", ["WITH=sfp", "WITHOUT=rdp"], ["sfp"], ["rdp"]);
     expect("without required", ["MODULES=mqtt", "WITHOUT=tcp"], [], [], "WITHOUT=tcp: required by mqtt (MODULES)");
     expect("unknown", ["WITH=ipp"], [], [], "unknown module 'ipp'; did you mean ip?");

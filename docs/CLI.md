@@ -658,6 +658,16 @@ managed-item properties above:
 port can be found: for `duration`, or until it is run again with `duration=0`. It needs a running
 interface with an `led`.
 
+With `pcap_cli` selected, use `/interface/capture iface=<interface>` to print live packet headers and
+hex payloads. Optional filters are `type=` and `direction=incoming|outgoing|both`
+(default `both`). Set `count=` or `duration=` to stop automatically, or press
+Ctrl+C. `bytes=` controls how many payload bytes are shown per packet
+(default 64, maximum 512). This command prints to the console.
+
+The build selector `pcap` selects both `pcap_cli` and `pcap_binary`. `pcap_binary`
+provides the existing file and RPCAP capture features. Select either leaf on its own
+or use `WITHOUT=pcap` to omit both.
+
 ### Ethernet station properties
 
 Ethernet-class interfaces (`ethernet`, `wlan`, `ap`, `bridge`, and `vlan`)

@@ -171,7 +171,7 @@ ModuleRegistration[] collect_modules()
         }
     }
 
-    static if (has!"pcap")
+    version (pcap_binary)
     {
         import router.pcap;
         result ~= collect_module!(router.pcap)();

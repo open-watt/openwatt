@@ -14,6 +14,7 @@ import urt.mem.pagepool : Page;
 import urt.meta.nullable;
 import urt.result;
 import urt.string;
+version (pcap_cli) import urt.string.format : concat;
 import urt.time;
 
 import manager;
@@ -86,6 +87,14 @@ struct ModbusFrame
 
     static bool is_multicast(ulong addr) pure nothrow @nogc
         => (addr & 0x7F) == 0;
+
+    version (pcap_cli)
+    static ptrdiff_t format_text(const(Packet)* p, char[] buffer) nothrow @nogc
+    {
+        ref const f = p.hdr!ModbusFrame;
+        char[] result = buffer.concat("modbus ", f.type, " src=", f.src_address, " dst=", f.dst_address, " function=", f.function_code, " sequence=", f.sequence_number);
+        return !buffer.ptr || result.ptr ? cast(ptrdiff_t)result.length : -1;
+    }
 
     // OW encapsulation wire codec: [seq:2 BE][type:1][src:1][dst:1][fnc:1]
     static ptrdiff_t encode_ow_header(const(Packet)* p, ubyte[] buffer) nothrow @nogc

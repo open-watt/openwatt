@@ -139,6 +139,28 @@ jobs:
         shell: bash
         run: dmd -run test/modules.d ARCH=x86_64 OS=${{ matrix.os }}
 
+      - name: Test capture build selection
+        if: matrix.os == 'linux' && matrix.arch == 'x86_64' && matrix.compiler == 'ldc'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for excluded in pcap pcap_cli pcap_binary; do
+            make -j2 ARCH=x86_64 OS=linux CONFIG=release COMPILER=ldc WITH=sync WITHOUT="$excluded" BUILD_VARIANT_SUFFIX="_$excluded"
+            elf="bin/x86_64_linux_release_$excluded/openwatt"
+            nm "$elf" > "$RUNNER_TEMP/pcap-symbols"
+            grep -q 'manager4sync' "$RUNNER_TEMP/pcap-symbols"
+            if [ "$excluded" = pcap_binary ]; then
+              grep -q 'interface_capture' "$RUNNER_TEMP/pcap-symbols"
+            else
+              if grep -qE 'interface_capture|Packet11format_text' "$RUNNER_TEMP/pcap-symbols"; then exit 1; fi
+            fi
+            if [ "$excluded" = pcap_cli ]; then
+              grep -q 'PcapModule' "$RUNNER_TEMP/pcap-symbols"
+            else
+              if grep -qE 'PcapModule|PCAPServer' "$RUNNER_TEMP/pcap-symbols"; then exit 1; fi
+            fi
+          done
+
       - name: Lint modules
         if: ${{ matrix.arch == 'x86_64' && matrix.compiler == 'dmd' }}
         shell: bash
@@ -324,6 +346,26 @@ jobs:
           if [ "$build_failed" = false ]; then
             echo "packed=true" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Compare BK7231N without capture
+        if: github.event_name == 'pull_request' && matrix.platform == 'bk7231n'
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          candidate=$(git rev-parse HEAD)
+          git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          for revision in "$candidate" "$BASE_SHA"; do
+            git switch --detach "$revision"
+            make -j"$(nproc)" PLATFORM=bk7231n CONFIG=release WITH=sync WITHOUT=pcap BUILD_ID=pcap-off BUILD_VARIANT_SUFFIX=_pcap_off ${{ matrix.make_args }} bin/bk7231n_release_pcap_off/fw.bin
+            ldc_bin="$(dirname "$(command -v ldc2)")"
+            echo "### BK7231N WITHOUT=pcap at $revision" >> "$GITHUB_STEP_SUMMARY"
+            rdmd --compiler="$ldc_bin/ldmd2" -defaultlib=phobos2-ldc,druntime-ldc \
+              "-L-L$ldc_bin/../lib" tools/binstats.d bin/bk7231n_release_pcap_off/openwatt \
+              --image bin/bk7231n_release_pcap_off/fw.bin | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+          git switch --detach "$candidate"
 
       - name: Upload firmware
         if: ${{ github.event_name == 'push' && steps.measure.outputs.packed == 'true' }}
@@ -539,6 +581,31 @@ jobs:
           export TOOLCHAIN="LDC $ldc_version / ESP-IDF ${IDF_REF#v}"
           log="$RUNNER_TEMP/esp-firmware.log"
           python3 tools/size_ledger.py measure "$TARGET" false "$log" < "$log"
+
+      - name: Compare SmartEVSE v3 without capture
+        if: github.event_name == 'pull_request' && matrix.target.board == 'smartevse-v30'
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          ESP_IDF_LLC: ${{ steps.esp-idf.outputs.llc }}
+        run: |
+          set -euo pipefail
+          candidate=$(git rev-parse HEAD)
+          git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          args=()
+          if [ -n "$ESP_IDF_LLC" ]; then
+            args+=("ESPRESSIF_LLC=$ESP_IDF_LLC")
+          fi
+          ldc_version="$(ldc2 --version | sed -n '1s/.*(\([^)]*\)):.*/\1/p')"
+          export TOOLCHAIN="LDC $ldc_version / ESP-IDF ${IDF_REF#v}"
+          for revision in "$candidate" "$BASE_SHA"; do
+            git switch --detach "$revision"
+            log="$RUNNER_TEMP/esp-pcap-off.log"
+            make esp-idf-build $MAKE_TARGET CONFIG=release WITH=sync WITHOUT=pcap BUILD_ID=pcap-off BUILD_VARIANT_SUFFIX=_pcap_off "${args[@]}" 2>&1 | tee "$log"
+            echo "### SmartEVSE v3 WITHOUT=pcap at $revision" >> "$GITHUB_STEP_SUMMARY"
+            GITHUB_OUTPUT="$RUNNER_TEMP/pcap-off-sizes" python3 tools/size_ledger.py measure smart-v30 false "$log" < "$log" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+          git switch --detach "$candidate"
 
       - name: Report ESP-IDF cache statistics
         if: ${{ !cancelled() && steps.idf-objects.outcome == 'success' }}
