@@ -56,6 +56,7 @@ enum LightDrive : ubyte
     io,
     pwm,
     ws2812,
+    rgb,
 }
 
 final class GpioBinding : ProtocolBinding
@@ -245,7 +246,12 @@ nothrow @nogc:
     }
 
     final PwmChannel pwm_channel() const
-        => !_pwm.is_open ? PwmChannel.none : _pwm.is_hardware ? PwmChannel.hardware : PwmChannel.software;
+    {
+        foreach (ref channel; _pwm)
+            if (channel.is_open)
+                return channel.is_hardware ? PwmChannel.hardware : PwmChannel.software;
+        return PwmChannel.none;
+    }
 
     final const(char)[] backend() const pure
     {
@@ -260,13 +266,24 @@ nothrow @nogc:
     final inout(Element)* element() inout pure
         => _element;
 
+    private bool rgb() const pure => _kind == GpioKind.light && _drive == LightDrive.rgb;
+
+    private static bool overlaps(uint a, uint na, uint b, uint nb) pure
+        => a <= b ? b - a < na : a - b < nb;
+
+    static assert(overlaps(12, 3, 14, 1) && overlaps(14, 1, 12, 3));
+    static assert(overlaps(12, 3, 10, 3) && !overlaps(12, 3, 15, 1));
+
     final override bool validate() const
     {
         if (_device.empty || _gpio == uint.max)
             return false;
         if (_kind == GpioKind.capture)
             return true;
-        if (_component.empty || _chip != 0 || _gpio >= gpio_count())
+        immutable count = gpio_count();
+        if (_component.empty || _chip != 0 || _gpio >= count)
+            return false;
+        if (rgb && count - _gpio < 3)
             return false;
         if ((_pull == Pull.up && !has_pull_up) || (_pull == Pull.down && !has_pull_down))
             return false;
@@ -305,10 +322,10 @@ nothrow @nogc:
                 DataFormat pulse = data_format_of!bool();
                 pulse.kind = SeriesKind.point;
                 _pulse = report(bind_element(builder, c, "pulse", register_format(pulse), Access.write));
-                _level = _pwm.is_open || _ws.is_open ? report(bind_element(builder, c, "level", register_value_format!Level(), Access.read_write)) : null;
-                _colour = _ws.is_open ? report(bind_element(builder, c, "colour", register_value_format!Colour(), Access.read_write)) : null;
-                _indicate_colour = _ws.is_open ? report(bind_element(builder, c, "indicate_colour", register_value_format!Colour(), Access.read_write)) : null;
-                if (_ws.is_open)
+                _level = pwm_channel != PwmChannel.none || _ws.is_open ? report(bind_element(builder, c, "level", register_value_format!Level(), Access.read_write)) : null;
+                _colour = _ws.is_open || _drive == LightDrive.rgb ? report(bind_element(builder, c, "colour", register_value_format!Colour(), Access.read_write)) : null;
+                _indicate_colour = _colour ? report(bind_element(builder, c, "indicate_colour", register_value_format!Colour(), Access.read_write)) : null;
+                if (_colour)
                     builder.constant(c, "channels", "RGB");
                 goto case;
             }
@@ -321,17 +338,40 @@ nothrow @nogc:
 
     override CompletionStatus startup()
     {
+        if (!_chip)
+        {
+            immutable ubyte width = rgb ? 3 : 1;
+            foreach (GpioBinding other; Collection!GpioBinding().values)
+            {
+                if (other is this || !other._span || (width == 1 && other._span == 1))
+                    continue;
+                if (overlaps(_gpio, width, other._claimed, other._span))
+                {
+                    log.error("gpio range overlaps ", other.name);
+                    return CompletionStatus.error;
+                }
+            }
+            _claimed = _gpio;
+            _span = width;
+        }
         if (_kind == GpioKind.light)
         {
             final switch (_drive)
             {
                 case LightDrive.io:
                     break;
+                case LightDrive.rgb:
                 case LightDrive.pwm:
-                    if (!pwm_acquire(_pwm, PwmConfig(GpioLine(_chip, _gpio), pwm_frequency, pwm_period, 0, _active == ActiveLevel.low)))
-                        log.warning("no PWM channel for gpio ", _gpio, "; it switches on and off only");
+                {
+                    foreach (uint i; 0 .. _span)
+                    {
+                        immutable line = GpioLine(_chip, _gpio + i);
+                        if (!pwm_acquire(_pwm[i], PwmConfig(line, pwm_frequency, pwm_period, 0, _active == ActiveLevel.low)))
+                            log.warning("no PWM channel for gpio ", line.line, "; it switches on and off only");
+                    }
                     mark_set!(typeof(this), "pwm-channel")();
                     break;
+                }
                 case LightDrive.ws2812:
                     if (!ws2812_open(_ws, GpioLine(_chip, _gpio)))
                     {
@@ -391,13 +431,17 @@ nothrow @nogc:
             ws2812_set(_ws, _pixel, 0);
             ws2812_close(_ws);
         }
-        pwm_close(_pwm);
-        static if (has_gpio)
+        foreach (uint i; 0 .. _pwm.length)
         {
-            if (_claimed != uint.max)
-                gpio_release(_claimed);
+            if (_pwm[i].is_open)
+                pwm_close(_pwm[i]);
+            else static if (has_gpio)
+            {
+                if (i < _lines)
+                    gpio_release(_claimed + i);
+            }
         }
-        _claimed = uint.max;
+        _lines = _span = 0;
         _element = null;
         _effect = _indicate = _pulse = _level = _colour = _indicate_colour = null;
         _clicks = 0;
@@ -474,9 +518,10 @@ private:
     Duration _click_gap = 300.msecs;
     uint _chip = 0;
     uint _gpio = uint.max;
-    uint _claimed = uint.max;
+    uint _claimed;
     Link _link;
-    Pwm _pwm;
+    Pwm[3] _pwm;
+    ubyte _span, _lines;
     Ws2812 _ws;
     shared uint _signalled;
     GpioKind _kind;
@@ -541,7 +586,7 @@ private:
         static if (has_gpio)
         {
             gpio_input_init(_gpio, _pull);
-            _claimed = _gpio;
+            _lines = 1;
             g_app.schedule(getTime() + debounce, &baseline);
             set_device_online(true);
             return CompletionStatus.complete;
@@ -676,10 +721,12 @@ private:
                 }
             }
             _element.subscribe(&output_changed);
-            if (!_pwm.is_open && !_ws.is_open)
+            if (!_ws.is_open)
             {
-                gpio_output_init(_gpio, _active == ActiveLevel.low);
-                _claimed = _gpio;
+                _lines = _span;
+                foreach (uint i; 0 .. _lines)
+                    if (!_pwm[i].is_open)
+                        gpio_output_init(_claimed + i, _active == ActiveLevel.low);
             }
             render();
             set_device_online(true);
@@ -739,9 +786,9 @@ private:
                 _pattern = cast(LightEffect)_effect.value.asLong;
         }
         _phase = lit;
-        if (_pattern == LightEffect.rainbow && !_ws.is_open)
+        if (_pattern == LightEffect.rainbow && !_colour)
             _pattern = LightEffect.none;
-        if (_pattern == LightEffect.breathe && (_pwm.is_open || _ws.is_open))
+        if (_pattern == LightEffect.breathe && _level)
         {
             _step = 0;
             breathe_step(getTime());
@@ -808,16 +855,29 @@ private:
     // intensity runs to pwm_period
     void output(uint intensity)
     {
-        if (_ws.is_open)
+        if (_colour)
             pixel(colour(), intensity);
-        else if (_pwm.is_open)
-            pwm_set_duty(_pwm, intensity);
+        else
+            channel_output(0, intensity);
+    }
+
+    void channel_output(uint i, uint intensity)
+    {
+        if (_pwm[i].is_open)
+            pwm_set_duty(_pwm[i], intensity);
         else static if (has_gpio)
-            gpio_output_set(_gpio, (intensity != 0) != (_active == ActiveLevel.low));
+            gpio_output_set(_claimed + i, (intensity != 0) != (_active == ActiveLevel.low));
     }
 
     void pixel(Colour c, uint intensity)
     {
+        if (!_ws.is_open)
+        {
+            channel_output(0, c.r * intensity / 255);
+            channel_output(1, c.g * intensity / 255);
+            channel_output(2, c.b * intensity / 255);
+            return;
+        }
         ws2812_set(_ws, _pixel, (c.r * intensity / pwm_period) << 16 | (c.g * intensity / pwm_period) << 8 | c.b * intensity / pwm_period);
     }
 
