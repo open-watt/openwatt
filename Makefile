@@ -294,6 +294,8 @@ else ifeq ($(PLATFORM),esp32-p4)
     CONF_DIR := platforms/esp32p4
 else ifeq ($(PLATFORM),esp32-p4x)
     CONF_DIR := platforms/esp32p4x
+else ifeq ($(PLATFORM),rtl8720)
+    CONF_DIR := platforms/rtl8720
 else ifeq ($(PLATFORM),mt7621)
     CONF_DIR := platforms/mt7621
 else ifdef STM32_VARIANT
@@ -352,6 +354,8 @@ ifdef BAREMETAL_DIR
     BAREMETAL_LD := $(URT_PLATFORMS)/bl618/bl618.ld
   else ifneq ($(filter bk7231n bk7231t,$(PLATFORM)),)
     BAREMETAL_LD := $(URT_PLATFORMS)/bk7231/$(PLATFORM).ld
+  else ifeq ($(PLATFORM),rtl8720)
+    BAREMETAL_LD := $(URT_PLATFORMS)/ameba/rtl8720.ld
   else ifeq ($(PLATFORM),rp2350)
     BAREMETAL_LD := $(URT_PLATFORMS)/rp2350/rp2350.ld
   else ifeq ($(PLATFORM),mt7621)
@@ -477,6 +481,9 @@ ifneq ($(filter mt7621 ipq4018 ipq6010,$(PLATFORM)),)
     BINSTATS_IMAGE := kernel
 endif
 
+ifeq ($(PLATFORM),rtl8720)
+    EXTRA_ARTEFACTS := $(TARGETDIR)/km4_image2.bin
+endif
 ifeq ($(PLATFORM),rp2350)
     EXTRA_ARTEFACTS := $(TARGETDIR)/fw.uf2
 endif
@@ -505,6 +512,12 @@ endif
 
 .PHONY: build
 build: $(TARGET) $(EXTRA_ARTEFACTS)
+
+ifeq ($(PLATFORM),rtl8720)
+$(TARGETDIR)/km4_image2.bin: $(TARGET) $(URT_DIR)/tools/pack_amebad.py $(BOARD_MAKEFILES)
+	python3 $(URT_DIR)/tools/pack_amebad.py arm-none-eabi-objcopy $< $@ $(BOARD_KM4_BYTES)
+	-@$(BINSTATS) "$<" --image "$@" $(BINSTATS_LEDGER)
+endif
 
 ifeq ($(PLATFORM),ipq4018)
 IPQ4018_DIR := platforms/ipq4018
@@ -668,7 +681,7 @@ ifneq ($(filter esp%,$(PLATFORM)),)
 	@echo "=== D object ready: $(TARGET) ==="
 	@echo "To build flashable firmware:  make esp-idf-build PLATFORM=$(PLATFORM)$(if $(BOARD), BOARD=$(BOARD)) CONFIG=$(CONFIG)"
 	@echo "To flash:                     make esp-flash PLATFORM=$(PLATFORM)$(if $(BOARD), BOARD=$(BOARD))"
-else ifeq ($(filter bl808 bk7231n ipq4018 ipq6010,$(PLATFORM)),)
+else ifeq ($(filter bl808 bk7231n ipq4018 ipq6010 rtl8720,$(PLATFORM)),)
 	-@$(BINSTATS) $(TARGET) $(if $(BINSTATS_IMAGE),--image $(TARGETDIR)/$(BINSTATS_IMAGE)) $(BINSTATS_LEDGER)
 endif
 	@tmp=$$(mktemp "$(BUILD_STAMP).XXXXXX") && printf 'STAMPED_FLAGS := |%s|\nSTAMPED_SOURCES := %s\n' "$$OW_STAMP_FLAGS" "$$OW_STAMP_SOURCES" > "$$tmp" && $(call publish_tmp,$(BUILD_STAMP))
