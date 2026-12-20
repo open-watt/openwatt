@@ -34,6 +34,7 @@ nothrow @nogc:
 
 
 package __gshared uint ble_section_kind;
+package __gshared uint bthome_section_kind;
 
 struct BLEModule
 {
@@ -52,23 +53,50 @@ nothrow @nogc:
         register_frame_handler(PacketType.ble, &on_ble_frame);
 
         ble_section_kind = register_profile_section("ble", &this);
+        bthome_section_kind = register_profile_section("bthome", &this);
 
         g_app.console.register_collection!BLEClient();
-        g_app.console.register_collection!BLEClientBinding();
+        g_app.console.register_collection!BLEBinding();
         g_app.console.register_collection!BLESerialStream();
         g_app.console.register_command!(print_devices, "print")("/protocol/ble/device", &this);
         g_app.console.register_command!(cmd_read, "read")("/protocol/ble/client", &this);
         g_app.console.register_command!(cmd_gatt, "gatt")("/protocol/ble/client", &this);
     }
 
-    uint element_size(uint)
-        => cast(uint)ElementDesc_BLE.sizeof;
+    uint element_size(uint kind)
+        => kind == bthome_section_kind ? ElementDesc_BTHome.sizeof : ElementDesc_BLE.sizeof;
 
     void count_element(uint, ref const ConfItem, ref ProfileSize) {}
 
     bool parse_element(uint kind, ref const ConfItem item, void[] slot, ref ProfileBuilder b)
     {
         const(char)[] tail = item.value;
+        if (kind == bthome_section_kind)
+        {
+            auto obj = cast(ElementDesc_BTHome*)slot.ptr;
+            *obj = ElementDesc_BTHome.init;
+            auto id = tail.split!',';
+            auto occurrence = tail.split!',';
+            auto type = tail.split!','.unQuote;
+            size_t id_taken, occurrence_taken;
+            ulong code = id.parse_uint_with_base(&id_taken);
+            ulong index = occurrence.parse_uint_with_base(&occurrence_taken);
+            ubyte length;
+            ushort desc;
+            if (!id_taken || id_taken != id.length || !code || code > ubyte.max ||
+                !occurrence_taken || occurrence_taken != occurrence.length || index > ubyte.max ||
+                tail.length || !b.compile_value(type, null, stream_le_context, desc, length) || length != bthome_width(cast(ubyte)code))
+            {
+                writeWarning("Invalid BTHome mapping for ", b.element_id, ": ", item.value);
+                return false;
+            }
+            obj.id = cast(ubyte)code;
+            obj.occurrence = cast(ubyte)index;
+            b.access(manager.profile.Access.read);
+            obj.desc = desc;
+            return true;
+        }
+
         ElementDesc_BLE* ble = cast(ElementDesc_BLE*)slot.ptr;
         *ble = ElementDesc_BLE.init;
 
@@ -115,6 +143,7 @@ nothrow @nogc:
             ble.desc = ushort.max;
             return false;
         }
+        b.access(manager.profile.Access.read);
         return true;
     }
 
@@ -187,7 +216,10 @@ nothrow @nogc:
             dev.connectable = true;
 
         // always parse - ADV_IND and SCAN_RSP carry different data
-        dev.parse_ad_payload(payload);
+        auto data = dev.parse_ad_payload(payload);
+        foreach (binding; Collection!BLEBinding().values)
+            if (binding.running && binding.peer == addr)
+                binding.on_advert(data, rssi);
 
         if (is_new)
         {

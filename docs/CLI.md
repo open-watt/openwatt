@@ -761,7 +761,8 @@ A BLE interface is one Bluetooth LE radio. It scans continuously while running,
 feeding discovered advertisements to `/protocol/ble/device/print`, and carries
 connections opened by `/protocol/ble/client` entries. On Linux, scanning pauses
 while connecting, and an attempt that times out after about 10 seconds is
-followed by about 10 seconds of scanning before the next one.
+followed by about 10 seconds of scanning before the next one. Stop `bluetoothd`
+first, because the interface does not start while it is running.
 
 | Property | Access | Values | Default | Description |
 | --- | --- | --- | --- | --- |
@@ -1127,7 +1128,62 @@ other source remains online, the device becomes offline until fresh activity.
 | Property | Values | Default | Description |
 | --- | --- | --- | --- |
 | `device` | device name | required | Device to create or populate. |
-| `offline-timeout` | duration | `0` (disabled; `30s` for CAN and Tesla TWC) | Marks the device offline when no data has arrived for this long, even while the transport stays up. |
+| `offline-timeout` | duration | `0` (disabled; `30s` for CAN and Tesla TWC; `60s` for BLE advertisements) | Marks the device offline when no data has arrived for this long, even while the transport stays up. |
+
+### `/binding/ble`
+
+Binds one BLE device to a profile, which may map advertisement objects
+(`bthome:`), GATT characteristics (`ble:`) or both. All elements are read-only.
+
+- **Advertisements** are unencrypted BTHome v2 reports from `peer`, heard by any
+  scanning BLE interface. They need no connection or pairing.
+- **GATT characteristics** need `interface`. At startup the binding connects,
+  reads each one once and disconnects, because a connected device usually stops
+  advertising. If any of them notifies, the connection stays open. A lost
+  connection is retried after 5 seconds.
+
+Use `/protocol/ble/device/print` to identify the device.
+
+| Property | Values | Default | Description |
+| --- | --- | --- | --- |
+| `peer` | MAC address | required | Device address. |
+| `interface` | BLE interface name | none | Radio for GATT connections. Without it GATT elements stay empty, and a profile with only GATT elements fails to start. |
+| `profile` | profile name | required | Device profile to materialise. |
+| `model` | model name | none | Model within a multi-model profile. |
+
+```text
+/binding/ble/add name=station peer=A1:B2:C3:D4:E5:F6 interface=ble1 profile=ecowitt_ws90 device=weather
+```
+
+Install `ecowitt_ws90.conf` under the profile search path separately until the
+bundled catalogue includes it. The default `offline-timeout` is 60s when the
+profile maps advertisements and disabled otherwise. The binding publishes
+`status.network` with mode `bluetooth`, the peer's `mac_address`, the `rssi` of
+its last advertisement, and `status`: `connected` while a GATT connection is
+open and `disconnected` otherwise.
+
+#### Migrating from `/binding/ble/client`
+
+`/binding/ble/client` and its `client` property are gone. A saved configuration
+that used them fails to load those lines. Replace the standalone client and its
+binding with one `/binding/ble`, moving the client's `peer` and `interface`
+onto the binding. Remove the old `/protocol/ble/client`, because it would hold
+the peer's only connection. For example, a Xiaomi LYWSD03MMC configured as
+
+```text
+/protocol/ble/client/add name=thermo interface=ble1 peer=A4:C1:38:00:00:01
+/binding/ble/client/add name=thermo client=thermo profile=xiaomi_lywsd03mmc device=lounge
+```
+
+becomes
+
+```text
+/binding/ble/add name=thermo peer=A4:C1:38:00:00:01 interface=ble1 profile=xiaomi_lywsd03mmc device=lounge
+```
+
+Its readings arrive as notifications, so the binding keeps the connection
+open as the old client did. The client it creates is named after the binding
+and is not saved.
 
 ### `/binding/gpio`
 
@@ -1318,7 +1374,8 @@ stops advertising, so it leaves this list while a client holds it.
 
 A BLE client is one GATT connection to a peer device. It connects on startup and
 completes service and characteristic discovery before reporting `Running`, so a
-running client always has a populated attribute table.
+running client always has a populated attribute table. A `/binding/ble` with
+GATT elements creates its own temporary client named after the binding.
 
 | Property | Access | Values | Default | Description |
 | --- | --- | --- | --- | --- |

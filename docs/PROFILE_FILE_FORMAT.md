@@ -70,6 +70,26 @@ aa55: 1,  0, u16be, 0.1V,  desc: info_v_pv1, V, realtime, "PV1 voltage"
 aa55: 6, 26, u8, %,        desc: data_soc, , high, "State of Charge"
 ```
 
+### BLE advertisements (BTHome v2)
+
+Use `bthome: object_id, occurrence, type` under `elements:` with
+`/binding/ble`. Occurrence counts from zero within one report.
+BTHome and `ble:` mappings are always read-only, even if a descriptor includes a
+write access suffix. The two speed fields below are wind and gust on a Shelly WS90.
+
+```conf
+elements:
+	bthome: 0x44, 0, u16:0.01m/s	desc: wind, m/s, report, "Wind speed"
+	bthome: 0x44, 1, u16:0.01m/s	desc: gust, m/s, report, "Gust speed"
+```
+
+Objects are little endian. Supported hex IDs by width are `01 20 2E 46`
+(one byte), `08 0C 44 45 5E 5F` (two) and `04 05` (three). A leading
+`00` packet ID suppresses repeats for five seconds. Only cleartext `FCD2`
+service data is sampled. Truncated, unsorted or unsupported object streams
+are discarded as a whole. The same profile may also map `ble:` GATT
+characteristics, which are read once after connecting and sampled on notification.
+
 ### Zigbee
 
 **Source Section**: `elements:`
@@ -93,6 +113,10 @@ element-map: manufacturer, @1:mfg_name
 ```
 
 ## Data Types
+
+Compound units can contain division, for example `u16:0.01m/s`. A trailing
+`/R`, `/W` or `/RW` is a legacy access suffix. Prefer the separate access
+column where available.
 
 ### Numeric Types
 - **Unsigned integers**: `u8`, `u16`, `u32`, `u64`

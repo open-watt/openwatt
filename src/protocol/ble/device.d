@@ -69,16 +69,19 @@ struct BLEAdvEntry
     bool has_company;
     Array!ushort service_uuids_16;
 
-    void parse_ad_payload(const(ubyte)[] payload) nothrow @nogc
+    const(ubyte)[] parse_ad_payload(const(ubyte)[] payload) nothrow @nogc
     {
         import urt.endian;
 
+        const(ubyte)[] bthome;
         uint offset = 0;
         while (offset < payload.length)
         {
-            if (offset + 1 >= payload.length) break;
             ubyte len = payload[offset++];
-            if (len == 0 || offset + len > payload.length) break;
+            if (!len)
+                break;
+            if (len > payload.length - offset)
+                return null;
             ubyte ad_type = payload[offset];
             const(ubyte)[] ad_data = payload[offset + 1 .. offset + len];
             offset += len;
@@ -92,6 +95,11 @@ struct BLEAdvEntry
                         import urt.mem;
                         name = (cast(const(char)[])ad_data).make_string();
                     }
+                    break;
+
+                case ADType.service_data_16:
+                    if (ad_data.length >= 2 && ad_data[0] == 0xD2 && ad_data[1] == 0xFC)
+                        bthome = ad_data[2 .. $];
                     break;
 
                 case ADType.flags:
@@ -131,5 +139,6 @@ struct BLEAdvEntry
                     break;
             }
         }
+        return bthome;
     }
 }

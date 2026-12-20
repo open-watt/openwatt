@@ -87,12 +87,15 @@ nothrow @nogc:
     final const(GattChar)[] characteristics() const pure
         => _chars[];
 
-    final ushort find_characteristic(GUID service, GUID char_uuid) const
+    final ushort find_characteristic(GUID service, GUID char_uuid, ubyte* props = null) const
     {
         foreach (ref c; _chars[])
         {
-            if (c.uuid == char_uuid && _services[c.service].uuid == service)
-                return c.value_handle;
+            if (c.uuid != char_uuid || _services[c.service].uuid != service)
+                continue;
+            if (props)
+                *props = c.props;
+            return c.value_handle;
         }
         return 0;
     }
@@ -373,6 +376,19 @@ private:
             log.warning("read failed: error=", error);
         else
             log.info("read_rsp: [ ", cast(void[])value, " ]");
+    }
+
+    version (unittest)
+    {
+        // lets bindings in this package drive the ATT engine without an interface
+        final package void test_connect(ushort mtu)
+        {
+            _connected = true;
+            att_start(mtu);
+        }
+
+        final package void test_receive(const(ubyte)[] pdu)
+            => att_on_pdu(pdu);
     }
 
     final package void incoming_frame(const(Packet)* p, BaseInterface iface)
