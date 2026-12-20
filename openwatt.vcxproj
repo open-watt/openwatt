@@ -790,7 +790,6 @@
     <DCompile Include="third_party\urt\src\urt\format\json.d" />
     <DCompile Include="third_party\urt\src\urt\format\xml.d" />
     <DCompile Include="third_party\urt\src\urt\driver\fs\flat_directory.d" />
-    <DCompile Include="third_party\urt\src\urt\driver\fs\host.d" />
     <DCompile Include="third_party\urt\src\urt\driver\fs\littlefs.d" />
     <DCompile Include="third_party\urt\src\urt\driver\fs\native.d" />
     <DCompile Include="third_party\urt\src\urt\driver\fs\spiffs.d" />

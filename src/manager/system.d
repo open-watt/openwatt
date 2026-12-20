@@ -317,29 +317,13 @@ version (UseTuyaUF) version = HasFilesystem;
 
 version (HasFilesystem)
 {
-    import urt.file : close, delete_file, File, FileOpenMode, get_size, open, save_file;
+    import urt.file : close, delete_file, File, FileOpenMode, FileVolumeInfo, file_mounts, get_size, get_volume_info, open,
+        save_file;
     import urt.mem.temp : tconcat;
-    import urt.result : Result;
+    import urt.result : InternalResult, Result;
     import manager.async_file : reactor_files_supported;
     import manager.console.command : CommandState, CommandCompletionState;
     import router.stream.file : FileProducer;
-
-    // Whichever backend is built; littlefs wins when both are.
-    version (UseLittleFS)
-    {
-        import urt.driver.fs.littlefs;
-        private alias Fs = LittleFsBackend;
-    }
-    else version (UseSpiffs)
-    {
-        import urt.driver.fs.spiffs;
-        private alias Fs = SpiffsBackend;
-    }
-    else
-    {
-        import urt.driver.fs.tuya_uf : TuyaUfBackend;
-        private alias Fs = TuyaUfBackend;
-    }
 
     void fs_info(Session session)
     {
@@ -353,28 +337,27 @@ version (HasFilesystem)
                     return;
                 }
             }
-            ulong total, used;
-            if (!Fs.info(total, used))
-            {
-                session.write_line(Fs.name, ": not mounted (last error ", Fs.last_error(), ")");
-                return;
-            }
-            session.write_line(Fs.name, ": ", used, " / ", total, " bytes used, ", total - used, " free");
-            version (UseLittleFS)
-                session.write_line("open handles: ", Fs.open_handles());
         }
-        else
-        {
-            import manager.async_file : reactor_files_supported;
 
-            static if (reactor_files_supported)
-            {
-                import manager.async_file : have_startup_files;
-                session.write_line(have_startup_files() ? "Tuya UF: root configured" : "Tuya UF: no root configured");
-            }
-            else
-                session.write_line(Fs.available() ? "Tuya UF: mounted" : "Tuya UF: not mounted");
+        FileVolumeInfo info;
+        auto result = get_volume_info("", info);
+        if (result == InternalResult.unsupported)
+        {
+            session.write_line(file_mounts.has_root()
+                ? "filesystem: root configured, capacity unavailable" : "filesystem: no root configured");
+            return;
         }
+        if (!result)
+        {
+            if (info.name.length)
+                session.write_line(info.name, ": info failed (backend error ", info.backend_error, ")");
+            else
+                session.write_line("filesystem info failed");
+            return;
+        }
+        session.write_line(info.name, ": ", info.used, " / ", info.total, " bytes used, ", info.total - info.used, " free");
+        if (info.open_handles >= 0)
+            session.write_line("open handles: ", info.open_handles);
     }
 
     void fs_write(Session session, const(char)[] name, const(char)[] text)
@@ -383,12 +366,7 @@ version (HasFilesystem)
         if (r)
             session.write_line("wrote ", text.length, " bytes to '", name, "'");
         else
-        {
-            version (HasFormatFilesystem)
-                session.write_line("write failed: ", r.system_code, " (backend error ", Fs.last_error(), ")");
-            else
-                session.write_line("write failed: ", r.system_code);
-        }
+            session.write_line("write failed: ", r.system_code);
     }
 
     CommandState fs_read(Session session, const(char)[] name)
@@ -396,10 +374,7 @@ version (HasFilesystem)
         File file;
         if (!file.open(name, FileOpenMode.ReadExisting))
         {
-            version (HasFormatFilesystem)
-                session.write_line("read failed / not found: '", name, "' (backend error ", Fs.last_error(), ")");
-            else
-                session.write_line("read failed / not found: '", name, "'");
+            session.write_line("read failed / not found: '", name, "'");
             return null;
         }
         return alloc!FileRead(session, file);
@@ -680,10 +655,7 @@ private:
         session.write_line();
         if (!_file.failure)
         {
-            version (HasFormatFilesystem)
-                session.write_line("read failed: ", _file.failure.system_code, " (backend error ", Fs.last_error(), ")");
-            else
-                session.write_line("read failed: ", _file.failure.system_code);
+            session.write_line("read failed: ", _file.failure.system_code);
         }
     }
 }

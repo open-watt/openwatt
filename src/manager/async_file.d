@@ -1,8 +1,14 @@
 module manager.async_file;
 
-import urt.file : EmbeddedFileWorkerSupported, FileQueueSupported;
+version (Windows) version = NativeFilesystem;
+else version (linux) version = NativeFilesystem;
+version (UseLittleFS) version = EmbeddedFilesystem;
+else version (UseSpiffs) version = EmbeddedFilesystem;
+else version (UseTuyaUF) version = EmbeddedFilesystem;
 
-enum reactor_files_supported = FileQueueSupported || EmbeddedFileWorkerSupported;
+version (NativeFilesystem) enum reactor_files_supported = true;
+else version (EmbeddedFilesystem) enum reactor_files_supported = true;
+else enum reactor_files_supported = false;
 
 version (Embedded)
 {
@@ -10,7 +16,7 @@ version (Embedded)
 
     void mount_filesystem(Session session, const(char)[] backend, const(char)[] path) nothrow @nogc
     {
-        static if (EmbeddedFileWorkerSupported)
+        version (EmbeddedFilesystem)
         {
             if (backend == "auto")
             {
@@ -41,9 +47,9 @@ nothrow @nogc:
 
     bool register_startup_files()
     {
-        static if (FileQueueSupported)
+        version (NativeFilesystem)
         {
-            import urt.driver.fs.host : register_native_filesystem;
+            import urt.driver.fs.native : register_native_filesystem;
             return register_native_filesystem() && mount_file_backend("", "native");
         }
         else
@@ -87,6 +93,7 @@ nothrow @nogc:
     struct ReactorFileOperation
     {
     nothrow @nogc:
+
         @disable this(this);
 
         alias Completion = void function(void*, ref FileOperation) nothrow @nogc;
@@ -107,7 +114,7 @@ nothrow @nogc:
             _next = _pending;
             _pending = &this;
 
-            static if (FileQueueSupported)
+            version (NativeFilesystem)
                 auto admission = native_path ? file_backends.find("native").submit(_operation, request)
                                              : file_mounts.submit(_operation, request);
             else

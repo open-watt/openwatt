@@ -1785,9 +1785,6 @@
     <DCompile Include="third_party\urt\src\urt\driver\fs\flat_directory.d">
       <Filter>third_party\urt\src\urt\driver\fs</Filter>
     </DCompile>
-    <DCompile Include="third_party\urt\src\urt\driver\fs\host.d">
-      <Filter>third_party\urt\src\urt\driver\fs</Filter>
-    </DCompile>
     <DCompile Include="third_party\urt\src\urt\driver\fs\native.d">
       <Filter>third_party\urt\src\urt\driver\fs</Filter>
     </DCompile>
