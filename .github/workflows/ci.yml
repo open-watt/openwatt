@@ -193,12 +193,13 @@ jobs:
       hap-ax2: ${{ steps.measure.outputs.hap-ax2 }}
       bl618: ${{ steps.measure.outputs.bl618 }}
       bl808: ${{ steps.measure.outputs.bl808 }}
+      nicemcu-8720-v1: ${{ steps.measure.outputs.nicemcu-8720-v1 }}
       rp2350: ${{ steps.measure.outputs.rp2350 }}
       devebox-h7xx-m: ${{ steps.measure.outputs.devebox-h7xx-m }}
       bk7231n: ${{ steps.measure.outputs.bk7231n }}
     strategy:
       matrix:
-        platform: [bl618, bl808, rp2350, stm32h7, bk7231n, mt7621, ipq4018, ipq6010]
+        platform: [bl618, bl808, rtl8720, rp2350, stm32h7, bk7231n, mt7621, ipq4018, ipq6010]
         include:
           - platform: bl618
             toolchain: riscv64-unknown-elf
@@ -229,6 +230,12 @@ jobs:
             size_key: hap-ax2
             artifact: hap-ax2_routerboot
             image: kernel
+          - platform: rtl8720
+            toolchain: arm-none-eabi
+            make_args: BOARD=nicemcu-8720-v1
+            build_name: rtl8720_nicemcu-8720-v1
+            size_key: nicemcu-8720-v1
+            image: km4_image2.bin
           - platform: rp2350
             toolchain: arm-none-eabi
           - platform: stm32h7
@@ -324,6 +331,23 @@ jobs:
           if [ "$build_failed" = false ]; then
             echo "packed=true" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Check NiceMCU KM4 image
+        if: matrix.platform == 'rtl8720'
+        run: |
+          image=bin/rtl8720_nicemcu-8720-v1_release/km4_image2.bin
+          mv "$image" "$RUNNER_TEMP/km4.bin"
+          make BOARD=nicemcu-8720-v1 CONFIG=release
+          cmp "$RUNNER_TEMP/km4.bin" "$image"
+          python3 third_party/urt/tools/tests/rtl8720_image.py "$image"
+
+      - name: Upload NiceMCU KM4 test component
+        if: matrix.platform == 'rtl8720' && github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: nicemcu-8720-v1-km4
+          path: bin/rtl8720_nicemcu-8720-v1_release/km4_image2.bin
+          if-no-files-found: error
 
       - name: Upload firmware
         if: ${{ github.event_name == 'push' && steps.measure.outputs.packed == 'true' }}
