@@ -19,6 +19,11 @@ Stop if the layout differs. These offsets describe the tested board only.
 | KM4 start | 0x01d000 | 0x21d000 |
 | Factory KM4 end (exclusive) | 0x108000 | 0x308000 |
 
+OpenWatt mounts littlefs on the top 64 KiB of flash, 0x3f0000 to 0x400000, and
+writes nothing else. A new board needs `/system/fs/format` once before
+configuration can be saved. The sectors at 0x200000 and 0x201000 hold the factory AT
+firmware's settings. They are not used, but keep them with the rest of the dump.
+
 The board limits the **padded** component to 962,560 bytes. On the tested board
 only the second KM4 range was updated. Preserve KM0, the first slot, bootloaders
 and all other sectors, including calibration and settings. Compare a full readback

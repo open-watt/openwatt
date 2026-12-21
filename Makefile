@@ -183,7 +183,7 @@ ifneq ($(filter fs_littlefs,$(MOD_SET)),)
     OW_FS_CC := cc $(if $(filter x86,$(ARCH)),-m32) -O1 -I$(OW_LFS_DIR) -DLFS_NO_DEBUG -DLFS_NO_WARN -DLFS_NO_ERROR
     SOURCES += $(OW_FS_OBJS)
   else ifeq ($(OS),baremetal)
-    OW_FS_CC = $(BAREMETAL_GCC) $(BAREMETAL_CFLAGS) $(BAREMETAL_SPECS) -ffreestanding -Os -ffunction-sections -fdata-sections -I$(OW_LFS_DIR) -DLFS_NO_DEBUG -DLFS_NO_WARN
+    OW_FS_CC = $(BAREMETAL_GCC) $(BAREMETAL_CFLAGS) $(BAREMETAL_SPECS) -ffreestanding -Os -ffunction-sections -fdata-sections -I$(OW_LFS_DIR) -DLFS_NO_DEBUG -DLFS_NO_WARN -DLFS_NO_ERROR
     VENDOR_OBJS += $(OW_FS_OBJS)
   else
     OW_FS_OBJS :=
@@ -356,6 +356,10 @@ ifdef BAREMETAL_DIR
     BAREMETAL_LD := $(URT_PLATFORMS)/bk7231/$(PLATFORM).ld
   else ifeq ($(PLATFORM),rtl8720)
     BAREMETAL_LD := $(URT_PLATFORMS)/ameba/rtl8720.ld
+    # uRT exposes no filesystem partition unless the board reserves a flash window for one.
+    ifdef BOARD_FS_START
+      DFLAGS := $(DFLAGS) -L--defsym=__filesystem_start=$(BOARD_FS_START) -L--defsym=__filesystem_end=$(BOARD_FS_END)
+    endif
   else ifeq ($(PLATFORM),rp2350)
     BAREMETAL_LD := $(URT_PLATFORMS)/rp2350/rp2350.ld
   else ifeq ($(PLATFORM),mt7621)
