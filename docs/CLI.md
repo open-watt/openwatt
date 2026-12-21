@@ -105,7 +105,7 @@ Here are some of the common commands used in the `conf/startup.conf` file:
 - `/interface/modbus`: Creates and configures Modbus interfaces.
 - `/interface/bridge`: Creates bridges between interfaces.
 - `/protocol/modbus/client`: Configures Modbus clients for communicating with devices.
-- `/apps/energy/appliance`: Configures appliances within the energy management system.
+- `/apps/energy`: The energy manager: links, appliances and policies over a circuit graph.
 - etc...
 
 ## Example Configuration
@@ -1747,7 +1747,75 @@ then explicitly reset. Reset restarts the session and discards pending controls.
 Encrypted vehicle responses remain required. Legacy firmware support requires
 development and acceptance testing with an old offline car.
 
+### `/apps/energy`
+
+The energy manager models a site as circuits joined by links, with appliances bound to circuits
+through their ports and policies declaring intent against appliances
+([ENERGY.draft.md](ENERGY.draft.md)). The `link`, `appliance` and `policy` collections accept
+configuration at any time; nothing is modelled until `start` runs, and the other commands answer
+`Energy app is not started; run /apps/energy/start` before then. Circuits are not declared: naming
+one from a link or a port binding brings it into existence, and the circuit named `grid` is the
+grid.
+
+| Command | Arguments | Description |
+| --- | --- | --- |
+| `start` | | Create the `energy` device and begin modelling. |
+| `topology` | `-w` | The graph: buses, links and ports with roles, meters, coverage, power and current. `-w` (or `--watch`) keeps the view live. |
+| `circuit` | `-w` | Per-circuit readings: power, import, export, apparent and reactive power, voltage, current, power factor and frequency. |
+| `control` | | Every discovered control surface: kind, direction, unit, range, setpoint and nameplate. |
+| `why` | | Per-policy decisions: goal, current value, satisfaction, marginal value and the reason for the current command. |
+| `live` | | A live view of the island accounts: solar, battery, grid, rogue generation, generation, load and rogue load. |
+
+### `/apps/energy/link`
+
+A link is installed infrastructure joining circuits in feed direction: a breaker, an inline meter,
+a contactor. Its upstream circuit is `parent`, or `circuit` when `parent` is empty; the two are
+interchangeable. With `child`, the link bridges the upstream circuit (`grid` if neither is set) to
+`child`; validation still requires `parent` there, though the graph builds the link either way.
+Without `child`, the link dangles from the upstream circuit toward unenumerated equipment and its
+far end becomes a diffuse-load sink named after the link.
+
+| Property | Values | Default | Description |
+| --- | --- | --- | --- |
+| `kind` | free text | inferred | `breaker` when `capacity` is set, else `meter` when `meter` is set. On a link without `child`, `pv`, `solar` or `generator` make the connection a supply and `battery` or `inverter` bidirectional. |
+| `parent` | circuit name | none | The upstream circuit. |
+| `child` | circuit name | none | The downstream circuit. |
+| `circuit` | circuit name | none | The upstream circuit when `parent` is empty. |
+| `role` | `pv`, `battery`, ... | none | With `child`, declares otherwise-unmodelled equipment on the child circuit and accepts only `pv` or `battery` (anything else is logged and ignored); `role=pv` books backfeed as solar. Without `child`, the role of the dangling far end. |
+| `capacity` | amps (`20A`; a bare number is amps) | none | Current limit enforced by protection. |
+| `closed` | `yes`/`no` | `yes` | Whether the link conducts. |
+| `meter` | component path | none | Any `EnergyMeter` component measuring the flow at this point. |
+| `meter-phase` | `0` to `3` | `0` | Phase of a multi-phase meter to read; `0` is the total. Values above `3` are not rejected and must not be used. |
+| `meter-sign` | `normal`, `inverted` | `normal` | Polarity correction. |
+
+```text
+/apps/energy/link add name=main kind=breaker parent=grid child=main meter=se_meter.meter capacity=63A meter-phase=1
+/apps/energy/link add name=house_gpo_outlets parent=house.gpo
+```
+
 ### `/apps/energy/appliance`
+
+An appliance consumes, produces or stores energy. Its electrical shape comes from its device's
+`Port` components, each bound to a circuit with `<port>=<circuit>`: any property name not listed
+below is taken as a port binding (`grid=house`, `solar.mppt1=cabin.pv1`). When no device port is
+bound, each binding becomes a port of its own, its role taken from the port name. An appliance with
+no device and no meter is a valid intent anchor for policies.
+
+| Property | Values | Default | Description |
+| --- | --- | --- | --- |
+| `device` | component path | none | The protocol device or sub-component carrying data and controls. |
+| `kind` | free text | the device's `info.type` | Appliance class. The energy app acts on `pv`, `solar`, `generator`, `battery`, `inverter`, `evse`, `car`, `vehicle` and `grid`; other values such as `water-heater` are labels. |
+| `meter` | component path | none | Consumption meter when it is not on the device. |
+| `meter-sign` | `normal`, `inverted` | `normal` | Polarity correction for `meter`. |
+| `state` | component path | none | Where `soc()` and `temp()` goals read their witness, ahead of the device. A `Battery` gives its `soc`, a `WaterHeater` its `temperature`. |
+| `vin` | VIN | none | Vehicle identity; without `device`, the appliance uses the VIN's vehicle device. |
+| `capacity` | kWh | none | Usable battery capacity for a car's charge session when the vehicle does not report `battery.full_capacity`. Used for nothing else. |
+| `root` | `yes`/`no` | `no` | Marks the circuits its non-consuming ports (or its only port) attach to as roots: delivery paths end there, and attribution grows from one when the site has no grid. |
+
+```text
+/apps/energy/appliance add name=goodwe grid=house backup=house.backup_feed battery=dc_bus device=goodwe_ems
+/apps/energy/appliance add name=cabin_hot_water connection=cabin.laundry kind=water-heater
+```
 
 With `vin=<VIN>` and no explicit `device`, the appliance uses the VIN-rooted
 vehicle device and its `charge` port. `device` remains empty; changing or clearing
@@ -1761,6 +1829,27 @@ started, paths resolve automatically when a device appears or its tree gains
 children, including children received later over sync. Resolution occurs before
 the next topology rebuild. Device/subtree removal and recreation remain separate
 lifecycle work in `TODO.md`.
+
+### `/apps/energy/policy`
+
+A policy is intent the allocator services every tick: a target appliance, a tier and a goal.
+Policies target the appliance, never the charger: a car's policies drive whichever EVSE it is
+paired to. Each tick the unsatisfied policies are ranked by marginal value and each control is
+driven by the highest-ranked policy that reaches it; the rest report `shadowed by higher-tier
+policy`. Every tier drives its control at the full rate the control and path headroom allow.
+
+| Property | Values | Default | Description |
+| --- | --- | --- | --- |
+| `target` | appliance name | required | The appliance the intent applies to; must exist. Vehicles adopted from a `Vehicle` device are named by VIN. |
+| `tier` | `floor`, `essential`, `important`, `opportunistic` | `floor` | Ranking. `floor` outranks everything. `essential` (0.8) and `important` (0.5) differ only in weight, each boosted up to 2x as deadline slack runs out. `opportunistic` (0.2) scales down to zero as battery charge above the floor and essential reserve falls from 1.5x to 1x the opportunistic demand, and its `soc()` and `temp()` goals on a control with a setpoint are capped to the measured export surplus. |
+| `goal` | `on`, `off`, `soc(N)`, `temp(N)`, `(expression)` | required | What satisfies the policy. `duty(Nh\|Nm\|Ns)` parses but is refused at validation until controls carry a duty accumulator. |
+| `deadline` | `HH:MM` | none | Boosts `essential` and `important` `soc()` goals as slack runs out, when the energy required and the maximum rate are known. `00:00` means no deadline. |
+
+```text
+/apps/energy/policy add name=car_reserve target=LRW3F7EKXMC392131 tier=floor goal="soc(20)"
+/apps/energy/policy add name=car_ready target=LRW3F7EKXMC392131 tier=important goal="soc(40)" deadline=11:00
+/apps/energy/policy add name=hotwater_super target=cabin_hot_water tier=opportunistic goal="temp(70)"
+```
 
 ### `/automation`
 
