@@ -1663,6 +1663,72 @@ private:
 }
 
 
+private Variant device_display_value(const(Element)* e)
+{
+    if (!e.format.valid || !e.has_value)
+        return Variant();
+    const(DataFormat)* fmt = e.data_format;
+    if (fmt.type != ValueType.f32 || !fmt.is_scalar)
+        return e.value;
+
+    // Keep double precision when the formatter may rescale the reading.
+    if (fmt.desc == DataFormat.Desc.quantity && (!fmt.unit.siScale || fmt.unit.exp != 0))
+        return e.value;
+    Variant value = Variant(e.read!float());
+    if (fmt.desc == DataFormat.Desc.quantity)
+        value.set_unit(fmt.unit);
+    return value;
+}
+
+unittest
+{
+    static const(char)[] display(ref Element e, char[] buf)
+    {
+        Table table;
+        table.add_column("value");
+        table.add_row();
+        table.cell(device_display_value(&e));
+        size_t[1] widths = [32];
+        auto len = table.format_row(buf, widths[], 0);
+        enum clear_line = "\x1b[K";
+        assert(len >= clear_line.length && buf[len - clear_line.length .. len] == clear_line);
+        return buf[0 .. len - clear_line.length];
+    }
+
+    static void check_display(T)(T sample, const(char)[] expected)
+    {
+        Element e;
+        e.format = register_value_format!T();
+        e.write_sample(sample);
+        char[40] buf;
+        assert(display(e, buf) == expected);
+    }
+
+    check_display(3.2616f, "3.2616");
+    check_display(Quantity!(float, ScaledUnit(Volt))(3.2616f), "3.2616V");
+    check_display(Quantity!(double, ScaledUnit(Volt))(3.2616000123), "3.2616000123V");
+    check_display(Quantity!(ubyte, Percent)(100), "100%");
+    check_display(Quantity!(uint, ScaledUnit(Metre, -9))(1310), "1310nm");
+
+    alias Decivolts = Quantity!(float, ScaledUnit(Volt, -1));
+    Element e;
+    char[40] buf;
+    assert(display(e, buf).length == 0);
+    e.format = register_value_format!Decivolts();
+    assert(display(e, buf).length == 0);
+    foreach (reading; [1.250000238418579f, 1.2500003576278687f])
+    {
+        e.write_sample(Decivolts(reading));
+        auto printed = display(e, buf);
+        assert(printed.length && printed[$ - 1] == 'V');
+        Decivolts parsed;
+        assert(parsed.fromString(printed) == printed.length && parsed.value == reading);
+    }
+    e.invalidate();
+    assert(display(e, buf).length == 0);
+}
+
+
 final class DevicePrint : TablePrint
 {
 nothrow @nogc:
@@ -1766,7 +1832,7 @@ protected:
                     continue;
                 ++emitted;
                 bool last = emitted == visible;
-                if (!row(tconcat(prefix[], last ? t_last : t_branch, e.id[]), e.value, e.last_update && e.sampling_mode != SamplingMode.constant ? tformat("{0,t2.1}", now - e.last_update) : ""))
+                if (!row(tconcat(prefix[], last ? t_last : t_branch, e.id[]), device_display_value(e), e.last_update && e.sampling_mode != SamplingMode.constant ? tformat("{0,t2.1}", now - e.last_update) : ""))
                     return false;
                 end(depth);
             }
@@ -1858,7 +1924,7 @@ nothrow @nogc:
         {
             TreeNodeInfo info = TreeNodeInfo(path[], e.id[], depth, is_last, false);
             yield(info, (ref Table t) {
-                t.cell(e.value);
+                t.cell(device_display_value(e));
                 t.cell(e.last_update && e.sampling_mode != SamplingMode.constant
                     ? tformat("{0,t2.1}", now - e.last_update) : "");
             });
