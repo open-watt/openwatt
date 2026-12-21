@@ -19,9 +19,27 @@ Stop if the layout differs. These offsets describe the tested board only.
 | KM4 start | 0x01d000 | 0x21d000 |
 | Factory KM4 end (exclusive) | 0x108000 | 0x308000 |
 
+OpenWatt mounts littlefs on the top 64 KiB of flash, 0x3f0000 to 0x400000, and
+writes nothing else. A new board needs `/system/fs/format` once before
+configuration can be saved. The sectors at 0x200000 and 0x201000 hold the factory AT
+firmware's settings. They are not used, but keep them with the rest of the dump.
+
 The board limits the **padded** component to 962,560 bytes. On the tested board
 only the second KM4 range was updated. Preserve KM0, the first slot, bootloaders
 and all other sectors, including calibration and settings. Compare a full readback
 against the backup with the component overlaid. For recovery, enter the serial
 loader and restore the changed KM4 sectors from the verified dump, then repeat
 the full comparison before rebooting. Never use a whole-chip erase.
+
+## Upgrading from a hashed flash UID
+
+A provisioned factory Wi-Fi address still takes precedence. Without one, the
+board now uses the eight flash UID bytes directly as an unsigned 64-bit node ID,
+most-significant byte first. Upgrading from a build that hashed the flash UID
+changes the node ID once. The default hostname also changes because the
+suffix in `openwatt-xxxx` uses the low 16 bits of that ID. A hostname set in
+`startup.conf` still overrides the default.
+
+Keep the existing filesystem intact. After boot, check external peer and
+device references for the old node ID or default hostname and update them
+to use the new values.

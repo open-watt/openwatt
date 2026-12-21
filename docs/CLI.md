@@ -70,6 +70,7 @@ recoverable plaintext. Missing secrets must be re-entered.
 
 - STM32 reports its reset pin, so a press reads as a power-on.
 - The BL808 cannot name a watchdog reset.
+- AmebaD (RTL8720) reads a reset-pin press as a power-on.
 
 ### Configuration property round trips
 
