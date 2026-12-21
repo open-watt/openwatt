@@ -120,8 +120,8 @@ nothrow @nogc:
         return null;
     }
 
-    ref const(String) remote() const pure
-        => _conn.host;
+    const(char)[] remote() const
+        => _conn.remote_name();
     const(char)[] remote(String value)
     {
         if (value.empty)
@@ -1313,6 +1313,41 @@ unittest
         this(CID id, ObjectFlags flags = ObjectFlags.none)
         {
             super(collection_type_info!Transport, id, flags);
+        }
+    }
+
+    {
+        TLSStream endpoint = alloc!TLSStream(Collection!TLSStream().allocate_id("tls-remote-test"));
+        scope (exit) free(endpoint);
+        assert(endpoint.remote() is null);
+        assert(endpoint.get("remote").isNull);
+        size_t index;
+        auto prop = endpoint.properties().find("remote", index);
+        assert(prop && prop.default_literal && prop.default_literal.isNull);
+        MutableString!0 unset;
+        endpoint.export_config(unset, TLSStream.path);
+        assert(!unset[].contains("remote="));
+
+        void check_remote(const(char)[] input, const(char)[] expected)
+        {
+            assert(endpoint.remote(input.make_string()) is null);
+            assert(endpoint.remote() == expected);
+            auto managed = endpoint.get("remote");
+            // The first allocation may start mid-buffer. The next two cover both halves.
+            foreach (i; 0 .. 3)
+                (cast(char[])talloc(TempMemSize / 2))[] = 'x';
+            assert(managed.asString == expected);
+            MutableString!0 exported;
+            endpoint.export_config(exported, TLSStream.path);
+            assert(exported[].contains(tconcat("remote=", '"', expected, '"')[]));
+        }
+
+        foreach (remote; ["192.0.2.1:443", "[2001:db8::1]:443", "example.invalid:443"])
+            check_remote(remote, remote);
+        foreach (host; ["192.0.2.1", "[2001:db8::1]"])
+        {
+            check_remote(tconcat(host, ":0")[], host);
+            check_remote(host, host);
         }
     }
 
