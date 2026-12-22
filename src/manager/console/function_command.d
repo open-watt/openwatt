@@ -196,7 +196,10 @@ private:
                 d.args_init = &args_init;
         }
         static if (ArgCount > 0)
-            d.args = function_args[];
+        {
+            d.args_ptr = &function_args[0];
+            d.arg_count = ArgCount;
+        }
         static foreach (j; 0 .. ParamNames.length)
         {
             static if (ParamNames[j] == "args")
@@ -359,7 +362,7 @@ struct FunctionCommandDesc
 
     CommandDesc command;
     GenericCall fn;
-    immutable(FunctionArgument)[] args;
+    immutable(FunctionArgument)* args_ptr;
     CustomSuggestFn custom_suggest;
     const(void)* args_init;
     ushort args_size;
@@ -367,6 +370,10 @@ struct FunctionCommandDesc
     // Max denotes an absent catch-all parameter.
     ushort args_offset = ushort.max;
     ushort named_args_offset = ushort.max;
+    ushort arg_count;
+
+    immutable(FunctionArgument)[] args() const pure nothrow @nogc
+        => args_ptr[0 .. arg_count];
 }
 
 static assert(FunctionCommandDesc.command.offsetof == 0);
@@ -470,23 +477,24 @@ const(char)[] marshal_arguments(ref immutable FunctionCommandDesc desc, const Va
     ubyte* base = cast(ubyte*)buffer;
     const bool has_args_param = desc.args_offset != ushort.max;
     const bool has_named_args = desc.named_args_offset != ushort.max;
+    auto arg_specs = desc.args;
     uint got;
 
     foreach (ref param; parameters)
     {
         size_t i = 0;
-        for (; i < desc.args.length; ++i)
+        for (; i < arg_specs.length; ++i)
         {
-            if (desc.args[i].name[] == param.name)
+            if (arg_specs[i].name[] == param.name)
                 break;
         }
-        if (i == desc.args.length)
+        if (i == arg_specs.length)
         {
             if (has_named_args)
                 continue;
             return tconcat("Unknown parameter '", param.name, "'");
         }
-        if (const(char)[] error = desc.args[i].convert(param.value, base + desc.args[i].offset))
+        if (const(char)[] error = arg_specs[i].convert(param.value, base + arg_specs[i].offset))
             return tconcat("Argument '", param.name, "' error: ", error);
         got |= 1U << i;
     }
@@ -498,7 +506,7 @@ const(char)[] marshal_arguments(ref immutable FunctionCommandDesc desc, const Va
     else
     {
         size_t next = 0;
-        foreach (i, ref arg; desc.args)
+        foreach (i, ref arg; arg_specs)
         {
             if ((got & (1U << i)) || next >= args.length)
                 continue;
@@ -514,7 +522,7 @@ const(char)[] marshal_arguments(ref immutable FunctionCommandDesc desc, const Va
     if (has_named_args)
         *cast(const(NamedArgument)[]*)(base + desc.named_args_offset) = parameters;
 
-    foreach (i, ref arg; desc.args)
+    foreach (i, ref arg; arg_specs)
     {
         if (!(got & (1U << i)) && !(arg.flags & FunctionArgument.Flags.optional))
             return tconcat("Missing argument: ", arg.name);
