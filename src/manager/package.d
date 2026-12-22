@@ -371,6 +371,74 @@ nothrow @nogc:
     }
 }
 
+package struct ReactorTimers
+{
+nothrow @nogc:
+    @disable this(this);
+
+    void schedule(MonoTime when, TimerHandler handler)
+    {
+        auto timer = _pool.alloc();
+        timer.deadline = when.ticks;
+        timer.handler = handler;
+        _queue.insert(*timer);
+    }
+
+    uint cancel(TimerHandler handler, uint count = 1)
+    {
+        static struct CancelTimer
+        {
+            TimerHandler handler;
+            TimerPool* pool;
+
+            bool matches(ref Timer timer) nothrow @nogc
+                => timer.handler is handler;
+
+            void dispose(Timer* timer) nothrow @nogc
+                => pool.free(timer);
+        }
+
+        auto cancellation = CancelTimer(handler, &_pool);
+        return _queue.remove_matching(cancellation, count);
+    }
+
+    MonoTime process_due(MonoTime now)
+    {
+        while (auto timer = _queue.pop_due(now.ticks))
+        {
+            auto handler = timer.handler;
+            auto scheduled = MonoTime(timer.deadline);
+            _pool.free(timer);
+            version (BL618WifiTrace)
+            {
+                import urt.driver.bl618.wifi_trace : trace_checkpoint, trace_timer_handler;
+                trace_timer_handler(cast(const(void)*)handler.funcptr);
+            }
+            handler(scheduled);
+            version (BL618WifiTrace) trace_checkpoint(3);
+        }
+        return MonoTime(_queue.deadline());
+    }
+
+    ~this()
+    {
+        while (auto timer = _queue.pop_due(ulong.max))
+            _pool.free(timer);
+    }
+
+private:
+    struct Timer
+    {
+        Timer* next;
+        ulong deadline;
+        TimerHandler handler;
+    }
+
+    alias TimerPool = FreeList!(Timer, 1, false, MemFlags.none);
+    TimerQueue!Timer _queue;
+    TimerPool _pool;
+}
+
 final class Application
 {
 nothrow @nogc:
@@ -538,8 +606,6 @@ nothrow @nogc:
         clear_encoding_registry();
         unregister_reclaimer(&reclaim_element_history);
         unsubscribe_clock_change(&notify_wallclock_change);
-        while (auto timer = _timers.pop_due(ulong.max))
-            _timer_pool.free(timer);
         _wake_event.destroy();
         g_app = null;
     }
@@ -759,49 +825,13 @@ nothrow @nogc:
 
     // MAIN THREAD ONLY; off-thread/ISR callers post a message to schedule a new event
     void schedule(MonoTime when, TimerHandler handler)
-    {
-        auto timer = _timer_pool.alloc();
-        timer.deadline = when.ticks;
-        timer.handler = handler;
-        _timers.insert(*timer);
-    }
+        => timers.schedule(when, handler);
 
     uint cancel(TimerHandler handler, uint count = 1)
-    {
-        static struct CancelTimer
-        {
-            TimerHandler handler;
-            ReactorTimerPool* pool;
-
-            bool matches(ref ReactorTimer timer) nothrow @nogc
-                => timer.handler is handler;
-
-            void dispose(ReactorTimer* timer) nothrow @nogc
-                => pool.free(timer);
-        }
-
-        auto cancellation = CancelTimer(handler, &_timer_pool);
-        return _timers.remove_matching(cancellation, count);
-    }
+        => timers.cancel(handler, count);
 
     MonoTime process_due()
-    {
-        immutable now = getTime().ticks;
-        while (auto timer = _timers.pop_due(now))
-        {
-            auto handler = timer.handler;
-            auto scheduled = MonoTime(timer.deadline);
-            _timer_pool.free(timer);
-            version (BL618WifiTrace)
-            {
-                import urt.driver.bl618.wifi_trace : trace_checkpoint, trace_timer_handler;
-                trace_timer_handler(cast(const(void)*)handler.funcptr);
-            }
-            handler(scheduled);
-            version (BL618WifiTrace) trace_checkpoint(3);
-        }
-        return MonoTime(_timers.deadline());
-    }
+        => timers.process_due(getTime());
 
     void subscribe_wallclock_change(WallclockHandler h)
     {
@@ -1499,16 +1529,7 @@ private:
 
     Array!WallclockHandler _wallclock_handlers;
 
-    struct ReactorTimer
-    {
-        ReactorTimer* next;
-        ulong deadline;
-        TimerHandler handler;
-    }
-
-    TimerQueue!ReactorTimer _timers;
-    alias ReactorTimerPool = FreeList!(ReactorTimer, 1, false, MemFlags.none);
-    ReactorTimerPool _timer_pool;
+    package ReactorTimers timers;
 
     Reactor _wake_event;
 

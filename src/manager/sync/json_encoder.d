@@ -28,6 +28,9 @@ import manager.sync.encoder;
 import manager.sync.peer;
 import manager.value : append_json;
 
+import router.iface;
+import router.iface.packet;
+
 
 nothrow @nogc:
 
@@ -273,6 +276,65 @@ nothrow @nogc:
         return peer.discard_log(_buf.length + 1, true, loss_notice) || send_frame(peer, TxQueue.log) >= 0;
     }
 
+    override void encode_capture_sub(SyncPeer peer, uint id, const(char)[] iface, PacketType type, PacketDirection direction, bool off)
+    {
+        begin_frame("capture_sub");
+        _buf.append(",\"id\":", id);
+        _buf.append(",\"interface\":");
+        write_str(iface);
+        _buf.append(",\"type\":\"", enum_key_from_value!PacketType(type), '"');
+        _buf.append(",\"direction\":\"", enum_key_from_value!PacketDirection(direction), '"');
+        if (off)
+            _buf.append(",\"off\":true");
+        send_frame(peer);
+    }
+
+    override void encode_capture_status(SyncPeer peer, uint id, const(char)[] error)
+    {
+        begin_frame("capture_status");
+        _buf.append(",\"id\":", id);
+        if (error.length)
+        {
+            _buf.append(",\"error\":");
+            write_str(error);
+        }
+        send_frame(peer);
+    }
+
+    override bool encode_capture(SyncPeer peer, uint id, const(char)[] iface, const(CapturedPacket)[] packets)
+    {
+        import urt.encoding : base64_encode, base64_encode_length;
+
+        Array!char payload;
+        begin_frame("capture");
+        _buf.append(",\"id\":", id);
+        _buf.append(",\"interface\":");
+        write_str(iface);
+        _buf.append(",\"packets\":[");
+        foreach (i, ref const captured; packets)
+        {
+            ref const Packet packet = *captured.packet;
+            char[256] header = void;
+            ptrdiff_t header_len = packet.format_text(header[]);
+            payload.resize(base64_encode_length(packet.data.length));
+            base64_encode(packet.data, payload[]);
+
+            if (i)
+                _buf ~= ',';
+            _buf.append("{\"direction\":\"", enum_key_from_value!PacketDirection(captured.direction), '"');
+            _buf.append(",\"elapsed_us\":", captured.elapsed_us);
+            _buf.append(",\"type\":\"", enum_key_from_value!PacketType(packet.type), '"');
+            _buf.append(",\"vlan\":", packet.vlan);
+            _buf.append(",\"header\":");
+            write_str(header_len >= 0 ? header[0 .. header_len] : null);
+            _buf.append(",\"payload\":\"");
+            _buf ~= payload[];
+            _buf.append("\"}");
+        }
+        _buf ~= ']';
+        return send_frame(peer, TxQueue.capture) >= 0;
+    }
+
     override void encode_enum(SyncPeer peer, const(char)[] type_name, ref const Variant members, uint seq)
     {
         begin_frame("enum");
@@ -339,7 +401,7 @@ nothrow @nogc:
         bool first = true;
         foreach (bit; 0 .. 8)
         {
-            if (!(local_sync_caps & (1 << bit)))
+            if (!(peer.capabilities & (1 << bit)))
                 continue;
             if (!first)
                 _buf ~= ',';
@@ -887,6 +949,46 @@ nothrow @nogc:
                 break;
             }
 
+            case "capture_sub":
+            {
+                const(PacketType)* type = enum_from_key!PacketType(json.getMember("type").asString());
+                const(PacketDirection)* direction = enum_from_key!PacketDirection(json.getMember("direction").asString());
+                Variant* off = json.getMember("off");
+                if (type && direction)
+                    sync.inbound_capture_sub(peer, json.getMember("id").asUint(), json.getMember("interface").asString(), *type, *direction, off && off.asBool());
+                break;
+            }
+
+            case "capture_status":
+            {
+                Variant* error = json.getMember("error");
+                sync.inbound_capture_status(peer, json.getMember("id").asUint(), error ? error.asString() : null);
+                break;
+            }
+
+            case "capture":
+            {
+                import urt.encoding : base64_decode, base64_decode_length;
+
+                uint id = json.getMember("id").asUint();
+                const(char)[] iface = json.getMember("interface").asString();
+                Variant* packets = json.getMember("packets");
+                if (!packets || !packets.isArray)
+                    break;
+                Array!ubyte payload;
+                foreach (ref packet; packets.asArray()[])
+                {
+                    const(PacketType)* type = enum_from_key!PacketType(packet.getMember("type").asString());
+                    const(PacketDirection)* direction = enum_from_key!PacketDirection(packet.getMember("direction").asString());
+                    const(char)[] encoded = packet.getMember("payload").asString();
+                    payload.resize(base64_decode_length(encoded));
+                    ptrdiff_t payload_len = base64_decode(encoded, payload[]);
+                    if (type && direction && payload_len >= 0)
+                        sync.inbound_capture_text(peer, id, iface, *direction, packet.getMember("elapsed_us").as!ulong, *type, packet.getMember("header").asString(), payload[0 .. payload_len]);
+                }
+                break;
+            }
+
             case "type":
             {
                 Variant* fmt = json.getMember("format");
@@ -1253,9 +1355,9 @@ private:
     {
         _buf ~= '}';
         const(ubyte)[] frame = cast(const(ubyte)[])_buf[];
-        immutable bool direct = queue == TxQueue.control && !bundled;
+        immutable bool direct = (queue == TxQueue.control && !bundled) || queue == TxQueue.capture;
         int r = direct ? peer.transmit_frame(frame, true, queue) : peer.bundle(frame, queue);
-        if (r < 0 && direct)
+        if (r < 0 && queue == TxQueue.control && direct)
         {
             // event-driven encodes (state/cmd/result/error/sub/...) have no retry path!!
             // a drop here means the peer permanently misses this event; a refused bundle stays with its producer.

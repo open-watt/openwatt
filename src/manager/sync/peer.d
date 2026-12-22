@@ -56,6 +56,7 @@ enum SyncCaps : ubyte
     time    = 1 << 4,
     console_session = 1 << 5,
     templates = 1 << 6, // understands `add {class:"component"}` shape refreshes
+    capture = 1 << 7,
 }
 
 enum ubyte local_sync_caps = SyncCaps.objects | SyncCaps.model | SyncCaps.console | SyncCaps.logs | SyncCaps.time | SyncCaps.console_session | SyncCaps.templates;
@@ -66,6 +67,15 @@ enum TxQueue : ubyte
     control,
     val,
     log,
+    capture,
+}
+
+
+struct CapturedPacket
+{
+    Packet* packet;
+    PacketDirection direction;
+    ulong elapsed_us;
 }
 
 
@@ -184,6 +194,8 @@ nothrow @nogc:
         // a dialled endpoint, opened with this peer's handlers; the peer owns it from here
         final package void adopt_rdp(RDPEndpoint* endpoint, ref const InetAddress remote)
         {
+            if (uses_rdp && owns_rdp && remote == _remote && _rdp !is endpoint)
+                close_rdp();
             this.remote(remote);
             _rdp = endpoint;
         }
@@ -248,6 +260,12 @@ nothrow @nogc:
         return limit;
     }
 
+    final bool capture_supported() const pure
+        => uses_rdp;
+
+    final ubyte capabilities() const pure
+        => capture_supported ? local_sync_caps | SyncCaps.capture : local_sync_caps;
+
     // the largest frame transmit_frame takes this session; past send_limit it travels as fragments
     final uint max_message(bool is_text)
         => is_text || !_remote_max_message ? send_limit : _remote_max_message;
@@ -271,6 +289,15 @@ nothrow @nogc:
         // refusals come before a frame is sent, so neither the session nor a burst fails with them
         if (queue != TxQueue.control && !control_room())
             return -1;
+        if (queue == TxQueue.capture)
+        {
+            static if (has!"rdp")
+            {
+                if (capture_supported && !_capture_tx && frame.length <= send_limit && frame.length <= capture_batch_bytes && _rdp.tx_ready(_remote, log_lane))
+                    return raw_tx(frame, is_text, queue);
+            }
+            return -1;
+        }
         if (_frag_tx.length && queue != TxQueue.log)
         {
             // the model lane is ordered behind the train; values wait in their producers
@@ -452,6 +479,32 @@ nothrow @nogc:
         }
     }
 
+    const(char)[] set_capture_sub(uint id, const(char)[] iface_name, PacketFilter filter, bool off)
+    {
+        if (off)
+        {
+            if (_capture_id == id)
+                clear_capture_sink();
+            return null;
+        }
+
+        if (_capture_active && _capture_id != id)
+            return "capture already active";
+        clear_capture_sink();
+        BaseInterface iface = Collection!BaseInterface().get(iface_name);
+        if (!iface)
+            return "unknown interface";
+        if (!iface.subscribe(&capture_packet, filter))
+            return "interface has no free packet subscriber slots";
+
+        iface.subscribe(&capture_iface_state);
+        _capture_iface = iface;
+        _capture_id = id;
+        _capture_begun = getTime();
+        _capture_active = true;
+        return null;
+    }
+
     final bool discard_log(size_t encoded_size, bool is_text, bool loss_notice)
     {
         if (loss_notice || encoded_size <= max_message(is_text))
@@ -565,6 +618,7 @@ protected:
 
     override CompletionStatus shutdown()
     {
+        clear_capture_sink();
         _bundle.clear();
         _peer_flags &= ~PeerFlags.bundle_closed;
         // the module's drain reaps the cancelled commands once they finish
@@ -976,6 +1030,19 @@ private:
     // control and values share a lane, so a val never overtakes its add; logs stand aside on a bulk lane
     enum model_lane = PCP.ca;
     enum log_lane = PCP.bk;
+    enum capture_batch_bytes = 1200;
+    enum capture_flush_ms = 20;
+
+    ObjectRef!BaseInterface _capture_iface;
+    Array!CapturedPacket    _capture_batch;
+    size_t                  _capture_batch_bytes;
+    MonoTime                _capture_begun;
+    uint                    _capture_id;
+    int                     _capture_tx;
+    bool                    _capture_active;
+    bool                    _capture_emitting;
+    bool                    _capture_flush_scheduled;
+    version (unittest) ReactorTimers* _test_capture_timers;
 
     @bitfield enum PeerFlags : ubyte
     {
@@ -1014,7 +1081,9 @@ private:
         {
             if (uses_rdp)
             {
-                p.pcp = queue == TxQueue.log ? log_lane : model_lane;
+                p.pcp = queue == TxQueue.log || queue == TxQueue.capture ? log_lane : model_lane;
+                if (queue == TxQueue.capture)
+                    return _rdp.send(&p.packet, _remote, &capture_sent, &_capture_tx) < 0 ? -1 : 0;
                 return _rdp.send(&p.packet, _remote) < 0 ? -1 : 0;
             }
         }
@@ -1029,6 +1098,146 @@ private:
         get_module!LogModule.unregister_consumer(_log_consumer);
         _log_consumer = LogConsumerHandle.init;
         _log_active = false;
+    }
+
+    void clear_capture_sink()
+    {
+        stop_capture();
+        static if (has!"rdp")
+            if (_capture_tx && uses_rdp && _rdp)
+                _rdp.abort(_capture_tx);
+    }
+
+    void stop_capture()
+    {
+        _capture_active = false;
+        if (BaseInterface iface = _capture_iface)
+        {
+            iface.unsubscribe(&capture_iface_state);
+            iface.unsubscribe(&capture_packet);
+        }
+        _capture_iface = null;
+        _capture_id = 0;
+        _capture_begun = MonoTime.init;
+        discard_capture_batch();
+    }
+
+    void capture_sent(int handle, MessageState)
+    {
+        if (_capture_tx == handle)
+            _capture_tx = 0;
+    }
+
+    ReactorTimers* capture_timers()
+    {
+        version (unittest)
+            if (_test_capture_timers)
+                return _test_capture_timers;
+        return &g_app.timers;
+    }
+
+    void capture_packet(const(Packet)* packet, BaseInterface iface, PacketDirection direction, void*)
+    {
+        uint limit = send_limit;
+        if (limit > capture_batch_bytes)
+            limit = capture_batch_bytes;
+        if (!_capture_active || _capture_emitting || packet.data.length > limit)
+            return;
+
+        size_t bytes = capture_packet_bytes(packet);
+        enum batch_header = 80;
+        if (batch_header + bytes > limit)
+            return;
+        if (!_capture_batch.empty && _capture_batch_bytes + bytes > limit)
+            flush_capture_batch();
+        if (!_capture_active || _capture_iface.get !is iface)
+            return;
+
+        Packet* copy = packet_retain(packet);
+        if (!copy)
+            return;
+        if (_capture_batch.empty)
+            _capture_batch_bytes = batch_header;
+        ulong elapsed_us = packet.creation_time >= _capture_begun ? cast(ulong)((packet.creation_time - _capture_begun).as!"usecs") : 0;
+        _capture_batch ~= CapturedPacket(copy, direction, elapsed_us);
+        _capture_batch_bytes += bytes;
+
+        if (_capture_batch_bytes >= limit)
+            flush_capture_batch();
+        else if (!_capture_flush_scheduled)
+        {
+            capture_timers.schedule(getTime() + msecs(capture_flush_ms), &capture_flush_timer);
+            _capture_flush_scheduled = true;
+        }
+    }
+
+    void capture_flush_timer(MonoTime)
+    {
+        _capture_flush_scheduled = false;
+        flush_capture_batch();
+    }
+
+    size_t capture_packet_bytes(const(Packet)* packet)
+    {
+        ptrdiff_t formatted = packet.format_text(null);
+        size_t header_bytes = formatted > 0 ? cast(size_t)formatted : 0;
+        if (_encoder == SyncEncoderKind.json)
+            return ((packet.data.length + 2) / 3 * 4) + header_bytes + 112;
+        return packet.data.length + header_bytes + 24;
+    }
+
+    void flush_capture_batch()
+    {
+        if (_capture_batch.empty)
+            return;
+        if (_capture_flush_scheduled)
+        {
+            capture_timers.cancel(&capture_flush_timer);
+            _capture_flush_scheduled = false;
+        }
+
+        BaseInterface iface = _capture_iface.get;
+        if (iface && _capture_active)
+        {
+            auto batch = _capture_batch.move;
+            _capture_batch_bytes = 0;
+            _capture_emitting = true;
+            encoder_for(_encoder).encode_capture(this, _capture_id, iface.name[], batch[]);
+            _capture_emitting = false;
+            foreach (ref captured; batch[])
+                packet_free(captured.packet);
+            batch.clear();
+            _capture_batch = batch.move;
+        }
+        free_capture_batch();
+    }
+
+    void discard_capture_batch()
+    {
+        if (_capture_flush_scheduled)
+        {
+            capture_timers.cancel(&capture_flush_timer);
+            _capture_flush_scheduled = false;
+        }
+        free_capture_batch();
+    }
+
+    void free_capture_batch()
+    {
+        foreach (ref captured; _capture_batch)
+            packet_free(captured.packet);
+        _capture_batch.clear();
+        _capture_batch_bytes = 0;
+    }
+
+    void capture_iface_state(ActiveObject, StateSignal signal)
+    {
+        if (signal == StateSignal.destroyed)
+        {
+            uint id = _capture_id;
+            clear_capture_sink();
+            encoder_for(_encoder).encode_capture_status(this, id, "interface destroyed");
+        }
     }
 
     // control has no gap semantics, so a refusal invalidates the session; a refused value or log is backpressure,
@@ -1141,9 +1350,16 @@ private:
         {
             if (uses_rdp && _rdp)
             {
-                if (owns_rdp)
-                    _rdp.close();
+                stop_capture();
+                RDPEndpoint* endpoint = _rdp;
+                bool owned = owns_rdp;
+                int handle = _capture_tx;
+                _capture_tx = 0;
                 _rdp = null;
+                if (handle)
+                    endpoint.detach_send(handle);
+                if (owned)
+                    endpoint.close();
             }
         }
     }
@@ -2174,6 +2390,7 @@ unittest
             InetAddress addr_a;
             InetAddress addr_b;
             Array!Datagram queue;
+            void delegate() nothrow @nogc on_send;
 
             void carry(RDPEndpoint* from, const(ubyte)[] frame, ref const InetAddress)
             {
@@ -2182,6 +2399,8 @@ unittest
                 d.from = from is a ? addr_a : addr_b;
                 d.bytes ~= frame;
                 queue ~= d.move;
+                if (on_send)
+                    on_send();
             }
 
             void pump()
@@ -2240,6 +2459,8 @@ unittest
         near.live(true);
         far.live(true);
         assert(!near.transport_ready && near.local_segment == rdp_max_message);
+        assert(near.capabilities & SyncCaps.capture);
+        assert(!(peer.capabilities & SyncCaps.capture));
 
         ubyte[3] add = [1, 1, 1];
         ubyte[3] val = [2, 2, 2];
@@ -2253,6 +2474,104 @@ unittest
         far._pre_start.clear();
         far._pre_start_bytes = 0;
 
+        ubyte[SyncPeer.capture_batch_bytes + 1] oversized;
+        assert(near.transmit_frame(oversized[], false, TxQueue.capture) < 0);
+        SyncModule* sync = alloc!SyncModule();
+        auto saved_encoders = g_encoders;
+        g_encoders[SyncEncoderKind.binary] = alloc!BinaryEncoder(sync);
+        g_encoders[SyncEncoderKind.json] = alloc!JsonEncoder(sync);
+        scope (exit)
+        {
+            free(g_encoders[SyncEncoderKind.json]);
+            free(g_encoders[SyncEncoderKind.binary]);
+            g_encoders = saved_encoders;
+            free(sync);
+        }
+
+        StackPacket nwk;
+        nwk.init!RawFrame(val[]);
+        nwk.packet.type = PacketType.zigbee_nwk;
+        StackPacket raw;
+        raw.init!RawFrame(line[]);
+        CapturedPacket[2] records = [CapturedPacket(&nwk.packet, PacketDirection.incoming, 17), CapturedPacket(&raw.packet, PacketDirection.outgoing, 23)];
+        static struct CaptureReceiver
+        {
+            uint received;
+            SyncPeer peer;
+            bool reduced_segment;
+            void receive(uint id, SyncPeer source, const(char)[] iface, PacketDirection direction, ulong elapsed_us, PacketType type, const(char)[] header, const(ubyte)[] payload) nothrow @nogc
+            {
+                if (reduced_segment)
+                {
+                    assert(id == 117 && source is peer && iface == "sync-test-capture" && header.length);
+                    assert(type == PacketType.raw && direction == PacketDirection.outgoing && payload == [3, 3, 3]);
+                    ++received;
+                    return;
+                }
+                assert(id == 117 && source is peer && iface == "can-test" && header.length);
+                if (received++ == 0)
+                    assert(type == PacketType.zigbee_nwk && direction == PacketDirection.incoming && elapsed_us == 17 && payload == [2, 2, 2]);
+                else
+                    assert(type == PacketType.raw && direction == PacketDirection.outgoing && elapsed_us == 23 && payload == [3, 3, 3]);
+            }
+        }
+        CaptureReceiver receiver = CaptureReceiver(0, far);
+        assert(get_ow_codec(PacketType.zigbee_nwk) is null);
+        assert(sync.request_capture(far, "can-test", PacketType.can, PacketDirection.both, &receiver.receive, null) == 0);
+
+        foreach (kind; [SyncEncoderKind.binary, SyncEncoderKind.json])
+        {
+            near._encoder = far._encoder = kind;
+            receiver.received = 0;
+            sync.pending_captures[117u] = PendingCapture(far, &receiver.receive, null);
+            assert(encoder_for(kind).encode_capture(near, 117, "can-test", records[]));
+            assert(near._capture_tx > 0);
+            ushort tag = cast(ushort)near._capture_tx;
+            assert(!encoder_for(kind).encode_capture(near, 117, "can-test", records[]));
+            wire.pump();
+            assert(far._pre_start.length == 1);
+            encoder_for(kind).decode_and_dispatch(far, far._pre_start[0][]);
+            assert(receiver.received == 2);
+            far._pre_start.clear();
+            far._pre_start_bytes = 0;
+            wire.b.test_ack_received();
+            wire.pump();
+            assert(near._capture_tx == 0);
+            wire.a.test_reuse_tag(tag);
+            wire.a._test_blocked = true;
+            assert(wire.a.send(&opener.packet, wire.addr_b) == tag);
+            near.clear_capture_sink();
+            assert(wire.a.msg_state(tag) == MessageState.queued);
+            wire.a.abort(tag);
+            wire.a._test_blocked = false;
+            near._pre_start.clear();
+            near._pre_start_bytes = 0;
+        }
+        sync.pending_captures.remove(117u);
+
+        wire.a._test_blocked = true;
+        assert(near.transmit_frame(line[], false, TxQueue.capture) == 0);
+        assert(near._capture_tx > 0);
+        near._capture_id = 117;
+        near._remote_caps = SyncCaps.capture;
+        near._capture_batch ~= CapturedPacket(packet_retain(&raw.packet), PacketDirection.outgoing, 24);
+        near._capture_batch_bytes = 90;
+        far._encoder = near._encoder = SyncEncoderKind.binary;
+        encoder_for(far._encoder).encode_capture_sub(far, 117, null, PacketType.unknown, PacketDirection.both, true);
+        wire.pump();
+        assert(near._pre_start.length == 1);
+        encoder_for(near._encoder).decode_and_dispatch(near, near._pre_start[0][]);
+        assert(near._capture_tx == 0 && near._capture_batch.empty && near._capture_batch_bytes == 0);
+        wire.a._test_blocked = false;
+        assert(near.transmit_frame(add[]) == 0);
+        wire.pump();
+        assert(far._pre_start.length == 2 && far._pre_start[0][0] == Verb.capture_status && far._pre_start[1][] == add[]);
+        far._pre_start.clear();
+        far._pre_start_bytes = 0;
+        near._pre_start.clear();
+        near._pre_start_bytes = 0;
+
+
         assert(near.transmit_frame(add[]) == 0);
         assert(near.transmit_frame(val[], false, TxQueue.val) == 0);
         assert(near.transmit_frame(line[], false, TxQueue.log) == 0);
@@ -2265,6 +2584,7 @@ unittest
         while (near.control_room())
             assert(near.transmit_frame(val[], false, TxQueue.val) == 0);
         assert(near.transmit_frame(line[], false, TxQueue.log) < 0, "a log waits at bulk's floor");
+        assert(near.transmit_frame(line[], false, TxQueue.capture) < 0);
         assert(near.tx_full() && near.transmit_frame(add[]) == 0, "control still finds room above bulk's floor");
         near_invites.count = 0;
         wire.a._test_blocked = false;
@@ -2274,6 +2594,107 @@ unittest
         assert(near_invites.count == 0, "the fall under a send is not announced inside it");
         wire.a.test_next_pass();
         assert(near.control_room() && near_invites.count == 1, "the next pass re-invites the producer once");
+        far._pre_start.clear();
+        far._pre_start_bytes = 0;
+        far._pre_start_overflow = false;
+        wire.b.test_ack_received();
+        wire.pump();
+
+        {
+            ReactorTimers timers;
+            near._test_capture_timers = &timers;
+            scope (exit) near._test_capture_timers = null;
+
+            Wire replacement;
+            replacement.addr_a = InetAddress(station.mac.b, 4003);
+            replacement.addr_b = InetAddress(station.mac.b, 4004);
+            replacement.a = rdp_open(&replacement.addr_a, null, &near.on_rdp_message, null, station);
+            replacement.b = rdp_open(&replacement.addr_b, null, &far.on_rdp_message, null, station);
+            assert(replacement.a && replacement.b);
+            scope (exit)
+            {
+                replacement.a.close();
+                replacement.b.close();
+            }
+            replacement.a._test_wire = &replacement.carry;
+            replacement.b._test_wire = &replacement.carry;
+            int opening = replacement.a.send(&opener.packet, replacement.addr_b);
+            assert(opening > 0);
+            replacement.pump();
+            replacement.b.test_ack_received();
+            replacement.pump();
+            assert(replacement.a.msg_state(opening) == MessageState.complete);
+
+            near._remote_segment = 200;
+            assert(link.mtu(512) is null);
+            assert(near.set_capture_sub(117, link.name[], PacketFilter(PacketType.raw, PacketDirection.both), false) is null);
+            ubyte[201] too_big;
+            StackPacket large;
+            large.init!RawFrame(too_big[]).is_text = false;
+            assert(link.forward(&raw.packet) == 0);
+            assert(link.forward(&large.packet) == 0);
+            assert(near._capture_batch.length == 1 && near._capture_flush_scheduled);
+            timers.process_due(getTime() + msecs(SyncPeer.capture_flush_ms));
+            int handle = near._capture_tx;
+            assert(handle > 0 && wire.a.msg_state(handle) == MessageState.in_flight);
+            near.bind_rdp_session(replacement.a, replacement.addr_b);
+            assert(near._capture_tx == 0 && !near._capture_active);
+            replacement.a.test_reuse_tag(cast(ushort)handle);
+            assert(near.set_capture_sub(118, link.name[], PacketFilter(PacketType.raw, PacketDirection.both), false) is null);
+            assert(link.forward(&raw.packet) == 0);
+            timers.process_due(getTime() + msecs(SyncPeer.capture_flush_ms));
+            assert(near._capture_tx == handle && replacement.a.msg_state(handle) == MessageState.in_flight);
+
+            wire.pump();
+            assert(far._pre_start.length && far._pre_start[$ - 1][0] == Verb.capture && far._pre_start[$ - 1].length <= 200);
+            receiver.reduced_segment = true;
+            receiver.received = 0;
+            sync.pending_captures[117u] = PendingCapture(far, &receiver.receive, null);
+            encoder_for(far._encoder).decode_and_dispatch(far, far._pre_start[$ - 1][]);
+            assert(receiver.received == 1);
+            sync.pending_captures.remove(117u);
+            wire.b.test_ack_received();
+            wire.pump();
+            assert(wire.a.msg_state(handle) == MessageState.complete);
+            assert(near._capture_tx == handle && replacement.a.msg_state(handle) == MessageState.in_flight);
+            replacement.pump();
+            replacement.b.test_ack_received();
+            replacement.pump();
+            assert(replacement.a.msg_state(handle) == MessageState.complete);
+            assert(near._capture_tx == 0);
+            near.bind_rdp_session(wire.a, wire.addr_b);
+            size_t observed_before = link.frames.length;
+
+            assert(near.set_capture_sub(117, link.name[], PacketFilter(PacketType.raw, PacketDirection.both), false) is null);
+            link.forward(&raw.packet);
+            assert(near._capture_flush_scheduled);
+            wire.a._test_blocked = true;
+            assert(near.transmit_frame(line[], false, TxQueue.capture) == 0);
+            assert(near.transmit_frame(add[]) == 0);
+            static struct Tap
+            {
+                BaseInterface iface;
+                const(void)[] payload;
+                bool observed;
+                void outgoing() nothrow @nogc
+                {
+                    observed = true;
+                    StackPacket packet;
+                    packet.init!RawFrame(payload).is_text = false;
+                    iface.forward(&packet.packet);
+                }
+            }
+            Tap tap = Tap(link, line[]);
+            wire.on_send = &tap.outgoing;
+            wire.a._test_blocked = false;
+            near.clear_capture_sink();
+            wire.on_send = null;
+            assert(tap.observed && !near._capture_active && !near._capture_tx);
+            assert(link.frames.length > observed_before);
+            assert(near._capture_batch.empty && !near._capture_flush_scheduled);
+            assert(timers.cancel(&near.capture_flush_timer) == 0);
+            wire.pump();
+        }
 
         near.on_rdp_event(wire.a, wire.addr_b, RDPEvent.closed);
         assert(!near.running);

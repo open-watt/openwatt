@@ -26,6 +26,9 @@ import manager.sync;
 import manager.sync.encoder;
 import manager.sync.peer;
 
+import router.iface;
+import router.iface.packet;
+
 
 nothrow @nogc:
 
@@ -73,6 +76,9 @@ enum Verb : ubyte
     console,
     identity,
     fragment,
+    capture_sub,
+    capture_status,
+    capture,
 }
 
 
@@ -308,6 +314,47 @@ nothrow @nogc:
         return peer.discard_log(_buf.length, false, loss_notice) || send_frame(peer, TxQueue.log) >= 0;
     }
 
+    override void encode_capture_sub(SyncPeer peer, uint id, const(char)[] iface, PacketType type, PacketDirection direction, bool off)
+    {
+        begin_frame(Verb.capture_sub);
+        _buf.put_varint(id);
+        _buf.put_str(iface);
+        _buf.put_varint(cast(ushort)type);
+        _buf ~= cast(ubyte)direction;
+        _buf ~= cast(ubyte)off;
+        send_frame(peer);
+    }
+
+    override void encode_capture_status(SyncPeer peer, uint id, const(char)[] error)
+    {
+        begin_frame(Verb.capture_status);
+        _buf.put_varint(id);
+        _buf.put_str(error);
+        send_frame(peer);
+    }
+
+    override bool encode_capture(SyncPeer peer, uint id, const(char)[] iface, const(CapturedPacket)[] packets)
+    {
+        begin_frame(Verb.capture);
+        _buf.put_varint(id);
+        _buf.put_str(iface);
+        _buf.put_varint(packets.length);
+        foreach (ref const captured; packets)
+        {
+            ref const Packet packet = *captured.packet;
+            _buf ~= cast(ubyte)captured.direction;
+            _buf.put_varint(captured.elapsed_us);
+            _buf ~= cast(ubyte)packet.type;
+            _buf.put_varint(packet.vlan);
+
+            char[256] header = void;
+            ptrdiff_t length = packet.format_text(header[]);
+            _buf.put_str(length >= 0 ? header[0 .. length] : null);
+            _buf.put_str(cast(const(char)[])packet.data);
+        }
+        return send_frame(peer, TxQueue.capture) >= 0;
+    }
+
     // Outbound: time sync
 
     override void encode_time_req(SyncPeer peer, uint seq)
@@ -346,7 +393,7 @@ nothrow @nogc:
 
         begin_frame(Verb.hello);
         _buf.put_varint(model_protocol_version);
-        _buf ~= local_sync_caps;
+        _buf ~= peer.capabilities;
         _buf.put_varint(peer.local_max_message);
         _buf.put_varint(node_id());
         _buf ~= peer.claim ? PeerRole.authority : get_module!SyncDiscoveryModule.local_role;
@@ -1033,6 +1080,51 @@ nothrow @nogc:
                     sync.inbound_console(peer, seq, event, data, terminal);
                 break;
             }
+
+            case Verb.capture_sub:
+            {
+                uint id = cast(uint)r.varint();
+                const(char)[] iface = r.str();
+                ushort type = cast(ushort)r.varint();
+                ubyte direction = r.u8();
+                bool off = r.u8() != 0;
+                if (!r.fail && (type == PacketType.unknown || type < PacketType.count) && direction >= PacketDirection.incoming && direction <= PacketDirection.both)
+                    sync.inbound_capture_sub(peer, id, iface, cast(PacketType)type, cast(PacketDirection)direction, off);
+                break;
+            }
+
+            case Verb.capture_status:
+            {
+                uint id = cast(uint)r.varint();
+                const(char)[] error = r.str();
+                if (!r.fail)
+                    sync.inbound_capture_status(peer, id, error);
+                break;
+            }
+
+            case Verb.capture:
+            {
+                uint id = cast(uint)r.varint();
+                const(char)[] iface = r.str();
+                size_t count = cast(size_t)r.varint();
+                if (r.fail || count > frame.length / 6)
+                    break;
+                foreach (i; 0 .. count)
+                {
+                    ubyte direction = r.u8();
+                    ulong elapsed_us = r.varint();
+                    ubyte type = r.u8();
+                    ushort vlan = cast(ushort)r.varint();
+                    const(char)[] header = r.str();
+                    const(ubyte)[] payload = cast(const(ubyte)[])r.str();
+                    if (r.fail)
+                        break;
+                    if (direction != PacketDirection.incoming && direction != PacketDirection.outgoing)
+                        continue;
+                    sync.inbound_capture_text(peer, id, iface, cast(PacketDirection)direction, elapsed_us, type < PacketType.count ? cast(PacketType)type : PacketType.unknown, header, payload);
+                }
+                break;
+            }
         }
 
         if (r.fail)
@@ -1140,9 +1232,9 @@ private:
 
     int send_frame(SyncPeer peer, TxQueue queue = TxQueue.control, bool bundled = false)
     {
-        immutable bool direct = queue == TxQueue.control && !bundled;
+        immutable bool direct = (queue == TxQueue.control && !bundled) || queue == TxQueue.capture;
         int r = direct ? peer.transmit_frame(_buf[], false, queue) : peer.bundle(_buf[], queue);
-        if (r < 0 && direct)
+        if (r < 0 && queue == TxQueue.control && direct)
         {
             // event-driven encodes (state/cmd/result/error/sub/...) have no retry path!!
             // a drop here means the peer permanently misses this event; a refused bundle stays with its producer.

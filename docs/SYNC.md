@@ -66,7 +66,8 @@ node-id, role and a fresh 16-byte nonce for peering, then `segment`. It has a fi
 bytes, so it fits every link but raw CAN; a peer that cannot fit it fails to start rather than run
 without a handshake. The hostname and cluster follow in `identity`, the next frame.
 Capability names the verb families this build serves: `objects` (the object mirror), `model` (the
-data-model plane), `console`, `logs`, `time`, `console_session` and `templates`.
+data-model plane), `console`, `logs`, `time`, `console_session`, `templates` and `capture`
+(binary capability bit 7, advertised on RDP sessions).
 Value and log messages travel bundled, several to a frame, handled in order: on the JSON encoder a
 JSON array of messages, on the binary encoder one `val` or `log` verb whose records follow one
 another until the frame ends. A read's `val`s bundle on the control plane like a feed's on its
@@ -274,6 +275,28 @@ timestamp the subordinate collects until the next push. The authority is either 
 | `templates` | `add {class:"component"}` |
 | `logs` | `log_sub`, `log` |
 | `time` | `time_req`, `time_resp`, `time_push` |
+| `capture` | `capture_sub`, `capture_status`, `capture` |
+
+## Live capture
+
+`capture_sub` arms a subscription by ID, interface, packet type and direction.
+The same ID with `off` disarms it. `capture_status` reports success or an error
+for that ID. Both messages use the reliable control lane.
+
+`capture` carries the ID, source interface and a batch of packet records.
+Each record includes direction, capture-relative microseconds, packet type,
+VLAN metadata, a formatted header and payload. Binary sends the header as text
+and the payload as bytes. JSON sends the header as a string and the payload
+as base64. A receiver can display records for protocols it did not compile in.
+
+Capture is supported over RDP. Its data uses the background lane, with at most
+one batch outstanding per peer. RDP repairs admitted batches while reserving
+queue capacity for control. A batch is discarded if the background lane cannot
+admit it. Batches flush after 20 ms or when the next record would exceed the
+budget. They fit within both 1200 bytes and the negotiated segment and are
+never fragmented by Sync. Disarm drops the pending batch and cancels queued
+capture data. A batch already handed to RDP's transmit window may still arrive. Control latency
+still depends on link availability and other control traffic.
 
 ## Sessions over RDP
 
