@@ -785,8 +785,10 @@ nothrow @nogc:
     }
 
     MonoTime process_due()
+        => process_due(getTime().ticks);
+
+    private MonoTime process_due(ulong now)
     {
-        immutable now = getTime().ticks;
         while (auto timer = _timers.pop_due(now))
         {
             auto handler = timer.handler;
@@ -1678,6 +1680,69 @@ private Variant device_display_value(const(Element)* e)
     if (fmt.desc == DataFormat.Desc.quantity)
         value.set_unit(fmt.unit);
     return value;
+}
+
+static if (has!"automation" || has!"mqtt") unittest
+{
+    // A second application startup fails on Windows, regardless of test order.
+    auto app = create_application();
+    scope(exit) shutdown_application();
+    version (automation) test_timer_release(app);
+    version (mqtt)
+    {
+        import protocol.mqtt.ha_discovery : test_ha_discovery;
+        test_ha_discovery(app);
+    }
+}
+
+version (unittest) version (automation)
+private void test_timer_release(Application app)
+{
+    import apps.automation : Automation;
+    import manager.base : ObjectFlags;
+    import manager.expression : NamedArgument, make_script;
+
+    // Advance only these rules' deadlines, leaving the application tick and heartbeat alone.
+    auto pending = app._timers;
+    app._timers = typeof(app._timers).init;
+    scope(exit) app._timers = pending;
+    auto rules = Collection!Automation();
+    auto remove = rules.create("drop", ObjectFlags.none, NamedArgument("schedule", 1.seconds),
+        NamedArgument("do", make_script("/automation/remove drop")));
+    auto change = rules.create("change", ObjectFlags.none, NamedArgument("schedule", 1.seconds),
+        NamedArgument("do", make_script("/automation/set change schedule=3s")));
+    assert(remove && change);
+    assert(app._timers.front && app._timers.front.next && !app._timers.front.next.next);
+    auto first = MonoTime(app._timers.front.next.deadline);
+    app.process_due(first.ticks);
+    assert(remove.run_count == 1);
+    assert(!rules.get("drop"));
+    assert(change.run_count == 1 && !app._timers.front);
+
+    // Shutdown runs in the sink. The next update starts the replacement.
+    auto earliest = getTime() + 3.seconds;
+    rules.update_all();
+    auto next = app.process_due((first + 1.seconds).ticks);
+    assert(change.run_count == 1 && next >= earliest && next <= getTime() + 3.seconds);
+    foreach (count; 2 .. 4)
+    {
+        assert(app._timers.front && !app._timers.front.next);
+        auto following = app.process_due(next.ticks);
+        assert(change.run_count == count && following == next + 3.seconds);
+        next = following;
+    }
+    change.destroy();
+    rules.update_all();
+    assert(!app._timers.front);
+
+    auto listeners = app._wallclock_handlers.length;
+    auto daily = rules.create("daily", ObjectFlags.none, NamedArgument("on", "at:12:00"),
+        NamedArgument("do", make_script("/automation/remove daily")));
+    assert(daily && app._wallclock_handlers.length == listeners + 1);
+    app.process_due(app._timers.deadline());
+    assert(daily.run_count == 1 && !rules.get("daily"));
+    assert(!app._timers.front && app._wallclock_handlers.length == listeners);
+    rules.update_all();
 }
 
 unittest
