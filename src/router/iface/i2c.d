@@ -9,6 +9,8 @@ import urt.lifetime;
 import urt.log;
 import urt.result;
 import urt.string;
+version (pcap_cli)
+    import urt.string.format : concat;
 import urt.time;
 
 import manager;
@@ -66,6 +68,13 @@ nothrow @nogc:
     static bool is_multicast(ulong address) pure
         => (address & 0x3FF) == 0;
 
+    version (pcap_cli)
+    static ptrdiff_t format_text(const(Packet)* packet, char[] buffer) nothrow @nogc
+    {
+        ref const frame = packet.hdr!I2CFrame;
+        char[] result = buffer.concat("i2c ", frame.type, " address=", frame.address, " read-length=", frame.read_length, " sequence=", frame.sequence_number, frame.flags & I2CFrameFlags.ten_bit_address ? " 10-bit" : " 7-bit");
+        return !buffer.ptr || result.ptr ? cast(ptrdiff_t)result.length : -1;
+    }
     static ptrdiff_t encode_ow_header(const(Packet)* packet, ubyte[] buffer)
     {
         if (buffer.length < 8)

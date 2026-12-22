@@ -10,6 +10,8 @@ import urt.map;
 import urt.mem;
 import urt.result;
 import urt.string;
+version (pcap_cli)
+    import urt.string.format : concat;
 import urt.time;
 import urt.uuid;
 
@@ -123,6 +125,14 @@ struct BLEFrame
 
     static bool is_multicast(ulong address) pure nothrow @nogc
         => (address & 0xFFFF_FFFF_FFFF) == 0xFFFF_FFFF_FFFF;
+
+    version (pcap_cli)
+    static ptrdiff_t format_text(const(Packet)* p, char[] buffer) nothrow @nogc
+    {
+        ref const f = p.hdr!BLEFrame;
+        char[] result = buffer.concat("ble ", f.kind, " code=", f.code, " src=", f.src, " dst=", f.dst, " rssi=", f.rssi, "dBm");
+        return !buffer.ptr || result.ptr ? cast(ptrdiff_t)result.length : -1;
+    }
 
     // OW encapsulation wire codec: [src:6][dst:6][kind:1][code:1][rssi:1]
     static ptrdiff_t encode_ow_header(const(Packet)* p, ubyte[] buffer) nothrow @nogc
