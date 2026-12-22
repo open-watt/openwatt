@@ -224,10 +224,16 @@ struct TimeSpec
 // validate() (discards the spec) and subscribe() (copies it into the allocated TimeSub).
 StringResult parse_time(ref const SignalUri uri, out TimeSpec spec)
 {
+    if (const(char)[] r = uri_param(uri.query, "repeat"))
+        spec.repeat = !(r == "false" || r == "0" || r == "no");
+
     switch (uri.scheme)
     {
         case "every":
-            if (spec.schedule.fromString(uri.body) != cast(ptrdiff_t)uri.body.length)
+            // A negative delay shorter than one platform tick parses as zero.
+            if (!uri.body.length || uri.body[0] == '-' ||
+                spec.schedule.fromString(uri.body) != cast(ptrdiff_t)uri.body.length ||
+                (spec.repeat && spec.schedule == Duration.zero))
                 return StringResult(tconcat("bad duration: ", uri.body));
             spec.kind = TimeKind.duration;
             break;
@@ -247,8 +253,6 @@ StringResult parse_time(ref const SignalUri uri, out TimeSpec spec)
             return StringResult(tconcat("unsupported time signal: ", uri.scheme));
     }
 
-    if (const(char)[] r = uri_param(uri.query, "repeat"))
-        spec.repeat = !(r == "false" || r == "0" || r == "no");
     return StringResult.success;
 }
 
@@ -266,4 +270,26 @@ ubyte parse_days(const(char)[] s)
             mask |= cast(ubyte)(1 << *day);
     }
     return mask ? mask : 0x7F;
+}
+
+unittest
+{
+    SignalUri uri;
+    TimeSpec spec;
+    foreach (input; ["every:-1s", "every:0s", "every:0s?repeat=true", "every:-1s?repeat=false", "every:-1ns?repeat=false"])
+    {
+        assert(parse_signal_uri(input, uri));
+        assert(!CronModule.module_state.validate(uri));
+    }
+
+    foreach (input; ["every:0s?repeat=false", "every:0s?repeat=0", "every:0s?repeat=no"])
+    {
+        assert(parse_signal_uri(input, uri));
+        assert(parse_time(uri, spec));
+        assert(!spec.repeat && spec.schedule == Duration.zero);
+    }
+
+    assert(parse_signal_uri("every:1ms", uri));
+    assert(parse_time(uri, spec));
+    assert(spec.repeat && spec.schedule == 1.msecs);
 }

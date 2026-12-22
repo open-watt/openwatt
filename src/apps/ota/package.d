@@ -22,6 +22,7 @@ import manager.collection;
 import manager.panel : Gesture, Indication, end_indication, indicate;
 import apps.automation : AutomationModule;
 import manager.plugin;
+import manager.value : NonnegativeDuration;
 
 import protocol.http.message;
 import protocol.http.server;
@@ -95,9 +96,9 @@ nothrow @nogc:
 
     Duration reboot_delay() const pure
         => _reboot_delay;
-    void reboot_delay(Duration value)
+    void reboot_delay(NonnegativeDuration delay)
     {
-        _reboot_delay = value;
+        _reboot_delay = delay.value;
         mark_set!(typeof(this), "reboot-delay")();
     }
 
@@ -306,5 +307,57 @@ nothrow @nogc:
     static void update()
     {
         Collection!OTAUpdater().update_all();
+    }
+}
+
+unittest
+{
+    import apps.automation : Automation;
+    import manager.expression : EvalContext, free_expression, parse_expression;
+    import urt.variant : Variant;
+
+    auto app = create_application();
+    scope(exit) shutdown_application();
+
+    auto updater = Collection!OTAUpdater().alloc("test-ota");
+    scope(exit) free(updater);
+    foreach (input; ["-1s", "-1ns", "-0.1ns", `"-1ns"`, `"-0.1ns"`])
+    {
+        const(char)[] text = input;
+        auto expr = parse_expression(text);
+        assert(expr && !text.length);
+        scope(exit) free_expression(expr);
+        EvalContext ctx;
+        Variant invalid = expr.evaluate(ctx);
+        assert(input[0] == '"' ? invalid.isString : invalid.isDuration);
+        if (input == "-0.1ns")
+            assert(invalid.asDuration == Duration.zero);
+        assert(!updater.set("reboot-delay", invalid));
+        assert(updater.reboot_delay == 500.msecs);
+    }
+    Variant delay = Variant("0s");
+    assert(updater.set("reboot-delay", delay));
+    assert(updater.reboot_delay == Duration.zero);
+
+    auto once = get_module!AutomationModule.schedule_oneshot(updater.reboot_delay, "/device/print");
+    assert(once && once.run_count == 0);
+    app.process_due();
+    assert(once.run_count == 1 && once.next_run() == SysTime());
+    app.process_due();
+    assert(once.run_count == 1);
+    once.destroy();
+    Collection!Automation().update_all();
+
+    auto rule = Collection!Automation().alloc("test-schedule");
+    scope(exit) free(rule);
+    const(Automation) view = rule;
+    Variant interval = Variant("5s");
+    assert(rule.set("schedule", interval));
+    assert(view.on()[0] == "every:5s");
+    foreach (input; ["0s", "-1s"])
+    {
+        interval = Variant(input);
+        assert(!rule.set("schedule", interval));
+        assert(view.on()[0] == "every:5s");
     }
 }
