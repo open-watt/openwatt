@@ -86,6 +86,11 @@ endif
 
 URT_NOBUILD_GOALS := explain-modules module-versions windows-props modlint release unittest routeros-clean bk7231-clean esp-monitor esp-check-isr
 include $(URT_DIR)/platforms.mk
+ifeq ($(PLATFORM),bl618)
+  ifneq ($(BL618_SDK),)
+    BL618_WIFI_ADAPTER := 1
+  endif
+endif
 include features.mk
 
 ROUTERBOOT_ELF_CHECK := tools/check-routerboot-elf.py
@@ -439,6 +444,9 @@ endif
 ifeq ($(PLATFORM),bl618)
   BL618_RF_BIN := $(OBJDIR)/rf_profile.bin
   BAREMETAL_OBJS += $(OBJDIR)/rf_profile.o
+  ifneq ($(BL618_SDK),)
+    include platforms/bl618/radio.mk
+  endif
   ifneq ($(BL618_RADIO_PROBE_LIBS),)
     DFLAGS += $(VERSION_FLAG)BL618RadioProbe $(BL618_RADIO_PROBE_FLAGS)
     DFLAGS += -L--start-group $(addprefix -L,$(BL618_RADIO_PROBE_LIBS)) -L--end-group
@@ -447,7 +455,7 @@ ifeq ($(PLATFORM),bl618)
     ifeq ($(and $(BL618_RADIO_PROBE_LIBS),$(BL618_RADIO_FRAME_OBJ)),)
       $(error BL618_WIFI_ADAPTER requires the probe archives and frame I/O object)
     endif
-    DFLAGS += $(VERSION_FLAG)BL618WifiAdapter -L--wrap=tcpip_input
+    DFLAGS += $(VERSION_FLAG)BL618WifiAdapter
     BAREMETAL_OBJS += $(BL618_RADIO_FRAME_OBJ)
     ifeq ($(BL618_WIFI_TRACE),1)
       DFLAGS += $(VERSION_FLAG)BL618WifiTrace

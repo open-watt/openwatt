@@ -120,7 +120,14 @@ protected:
         _active_radios[_port] = this;
 
         BLEScanConfig scan_cfg;
-        ble_scan_start(_ble, scan_cfg);
+        // Leave the shared antenna available for Wi-Fi beacons and association.
+        version (BL618)
+            scan_cfg.window_ms = 10;
+        if (!ble_scan_start(_ble, scan_cfg))
+        {
+            log.error("BLE scan start failed");
+            return CompletionStatus.error;
+        }
 
         log.info("BLE started on interface '", name, "'");
         return CompletionStatus.complete;
@@ -257,6 +264,23 @@ private:
 
     // --- submit helpers ---
 
+    bool replace_advert(MACAddress source, ref const BLEAdvConfig cfg)
+    {
+        // A single-slot controller must release this source before reuse.
+        auto old = source in _adv_handles;
+        if (old && (*old).is_valid)
+        {
+            if (!ble_adv_stop(_ble, *old))
+                return false;
+            *old = BLEAdv.init;
+        }
+        auto adv = ble_adv_start(_ble, cfg);
+        if (!adv.is_valid)
+            return false;
+        _adv_handles[source] = adv;
+        return true;
+    }
+
     bool submit_advert(QueuedFrame* frame, ref BLEFrame f)
     {
         switch (f.code)
@@ -266,18 +290,15 @@ private:
             case BLEAdvPDU.adv_scan_ind:
             case BLEAdvPDU.adv_direct_ind:
                 BLEAdvConfig cfg;
+                if (f.code == BLEAdvPDU.adv_nonconn_ind)
+                    cfg.adv_type = BLEAdvType.nonconnectable;
+                else if (f.code == BLEAdvPDU.adv_scan_ind)
+                    cfg.adv_type = BLEAdvType.scannable;
+                else if (f.code == BLEAdvPDU.adv_direct_ind)
+                    cfg.adv_type = BLEAdvType.connectable_direct;
                 cfg.adv_data = cast(const(ubyte)[])frame.packet.data;
-                auto adv = ble_adv_start(_ble, cfg);
-                if (!adv.is_valid)
+                if (!replace_advert(f.src, cfg))
                     return false;
-                if (BLEAdv* old = f.src in _adv_handles)
-                {
-                    if ((*old).is_valid)
-                        ble_adv_stop(_ble, *old);
-                    *old = adv;
-                }
-                else
-                    _adv_handles[f.src] = adv;
                 register_adv_source(f.src, f.src);
                 _queue.complete(frame.tag, MessageState.complete);
                 return true;
