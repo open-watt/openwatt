@@ -30,6 +30,9 @@ import manager.expression : NamedArgument;
 import manager.series : DataFormat, RecordBlock, SeriesKind, ValueType;
 import manager.sync.peer;
 
+import router.iface : PacketDirection;
+import router.iface.packet : Packet, PacketType;
+
 
 nothrow @nogc:
 
@@ -240,6 +243,10 @@ nothrow @nogc:
     // true consumes the line, including a permanent size loss; false retains it for retry.
     // A loss notice is retained if it cannot fit; it must not count itself as a loss.
     abstract bool encode_log(SyncPeer peer, const(char)[] line, bool loss_notice = false);
+
+    abstract void encode_capture_sub(SyncPeer peer, uint id, const(char)[] iface, PacketType type, PacketDirection direction, bool off);
+    abstract void encode_capture_status(SyncPeer peer, uint id, const(char)[] error);
+    abstract bool encode_capture(SyncPeer peer, uint id, const(char)[] iface, const(CapturedPacket)[] packets);
 
     // Time sync (clock discipline over the channel)
     //

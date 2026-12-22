@@ -83,6 +83,9 @@ static if (has!"rdp")
 static if (has!"websocket")
     import manager.sync.ws_server;
 
+import router.iface;
+import router.iface.packet;
+
 nothrow @nogc:
 
 
@@ -141,6 +144,16 @@ nothrow @nogc:
     }
 }
 
+alias CaptureFrameHandler = void delegate(uint id, SyncPeer peer, const(char)[] iface, PacketDirection direction, ulong elapsed_us, PacketType type, const(char)[] header, const(ubyte)[] payload) nothrow @nogc;
+alias CaptureStatusHandler = void delegate(uint id, SyncPeer peer, const(char)[] error) nothrow @nogc;
+
+struct PendingCapture
+{
+    SyncPeer peer;
+    CaptureFrameHandler frame_handler;
+    CaptureStatusHandler status_handler;
+}
+
 struct SyncModule
 {
     mixin DeclareStaticModule!"sync";
@@ -152,6 +165,7 @@ nothrow @nogc:
     Map!(CID, SyncPeer)        authority;         // only remote auth; absence = local
     Map!(uint, PendingForward) pending_forwards;
     Map!(uint, PendingSyncConsole) pending_sync_consoles;
+    Map!(uint, PendingCapture) pending_captures;
     uint                       next_seq;
     uint                       _timebase_version;  // our version as a clock authority
     SyncPeer                   _applying_push;     // peer whose delta push we're applying
@@ -174,6 +188,7 @@ nothrow @nogc:
         g_app.console.register_command!(sync_log_sub, "log-sub")("/sync", &this);
         g_app.console.register_command!(sync_model_sub, "model-sub")("/sync", &this);
         g_app.console.register_command!(sync_console, "console")("/sync", &this);
+        g_app.console.register_command!(sync_capture, "capture")("/sync", &this);
 
         set_log_hostname(hostname[]);
 
@@ -794,6 +809,19 @@ nothrow @nogc:
             }
         }
 
+        doomed.clear();
+        foreach (kvp; pending_captures[])
+        {
+            if (kvp.value.peer is p)
+            {
+                if (kvp.value.status_handler)
+                    kvp.value.status_handler(kvp.key, p, "peer disconnected");
+                doomed ~= kvp.key;
+            }
+        }
+        foreach (k; doomed[])
+            pending_captures.remove(k);
+
         debug assert(p._commands.empty, "detach with in-flight inbound commands; shutdown must drain them first");
 
         foreach (i, existing; peers[])
@@ -1238,6 +1266,56 @@ nothrow @nogc:
         get_module!LogModule.source(cast(void*)from);
         write_log(msg);
         get_module!LogModule.source(null);
+    }
+
+    uint request_capture(SyncPeer peer, const(char)[] iface, PacketType type, PacketDirection direction, CaptureFrameHandler frame_handler, CaptureStatusHandler status_handler)
+    {
+        if (!peer || !peer.running || !peer.capture_supported || !(peer._remote_caps & SyncCaps.capture) || frame_handler is null)
+            return 0;
+        uint id = alloc_seq();
+        pending_captures[id] = PendingCapture(peer, frame_handler, status_handler);
+        encoder_for(peer._encoder).encode_capture_sub(peer, id, iface, type, direction, false);
+        return (id in pending_captures) ? id : 0;
+    }
+
+    void cancel_capture(uint id)
+    {
+        PendingCapture* pending = id in pending_captures;
+        if (!pending)
+            return;
+        SyncPeer peer = pending.peer;
+        pending_captures.remove(id);
+        if (peer && peer.running)
+            encoder_for(peer._encoder).encode_capture_sub(peer, id, null, PacketType.unknown, PacketDirection.both, true);
+    }
+
+    void inbound_capture_sub(SyncPeer from, uint id, const(char)[] iface, PacketType type, PacketDirection direction, bool off)
+    {
+        if (!id || !from.capture_supported || !(from._remote_caps & SyncCaps.capture))
+            return;
+        PacketFilter filter = PacketFilter(type, direction);
+        const(char)[] error = from.set_capture_sub(id, iface, filter, off);
+        encoder_for(from._encoder).encode_capture_status(from, id, error);
+    }
+
+    void inbound_capture_status(SyncPeer from, uint id, const(char)[] error)
+    {
+        PendingCapture* pending = id in pending_captures;
+        if (!pending || pending.peer !is from)
+            return;
+        auto handler = pending.status_handler;
+        if (error.length)
+            pending_captures.remove(id);
+        if (handler)
+            handler(id, from, error);
+    }
+
+    void inbound_capture_text(SyncPeer from, uint id, const(char)[] iface, PacketDirection direction, ulong elapsed_us, PacketType type, const(char)[] header, const(ubyte)[] payload)
+    {
+        PendingCapture* pending = id in pending_captures;
+        if (!pending || pending.peer !is from)
+            return;
+        pending.frame_handler(id, from, iface, direction, elapsed_us, type, header, payload);
     }
 
     // Inbound: commands, errors, enums, subscriptions
@@ -2926,7 +3004,7 @@ nothrow @nogc:
             uint s = ++next_seq;
             if (s == 0)
                 continue;
-            if ((s in pending_forwards) is null && (s in pending_sync_consoles) is null)
+            if ((s in pending_forwards) is null && (s in pending_sync_consoles) is null && (s in pending_captures) is null)
                 return s;
         }
     }
@@ -3045,6 +3123,149 @@ CommandState sync_log_sub(Session session, const(char)[] peer, Nullable!Severity
     bool off = !severity;
     target.request_logs(off ? Severity.info : severity.value, off, tag ? tag.value : null);
     return null;
+}
+
+CommandState sync_capture(Session session, SyncPeer peer, const(char)[] iface, Nullable!PacketType type, Nullable!PacketDirection direction, Nullable!uint count, Nullable!Duration duration, Nullable!uint bytes)
+{
+    if (!peer || !peer.running)
+    {
+        session.write_line("sync peer is not active");
+        return null;
+    }
+    if (!peer.capture_supported || !(peer._remote_caps & SyncCaps.capture))
+    {
+        session.write_line("sync peer '", peer.name[], "' has no capture capability");
+        return null;
+    }
+    if (iface.length == 0)
+    {
+        session.write_line("capture requires a remote interface name");
+        return null;
+    }
+
+    PacketDirection dir = direction ? direction.value : PacketDirection.both;
+    if (dir != PacketDirection.incoming && dir != PacketDirection.outgoing && dir != PacketDirection.both)
+    {
+        session.write_line("capture direction must be incoming, outgoing, or both");
+        return null;
+    }
+    uint payload_bytes = bytes ? bytes.value : 64;
+    if (payload_bytes > capture_max_payload_bytes)
+        payload_bytes = capture_max_payload_bytes;
+
+    RemoteCaptureState state = alloc!RemoteCaptureState(session, peer, iface, type ? type.value : PacketType.unknown, dir, count ? count.value : 0, duration ? duration.value : Duration.zero, payload_bytes);
+    if (!state.armed)
+    {
+        free(state);
+        session.write_line("could not request capture from '", peer.name[], "'");
+        return null;
+    }
+    session.write_line("Requesting capture of '", iface, "' from '", peer.name[], "' (Ctrl+C to stop)");
+    return state;
+}
+
+final class RemoteCaptureState : CommandState
+{
+nothrow @nogc:
+
+    this(Session session, SyncPeer peer, const(char)[] iface, PacketType type, PacketDirection direction, uint limit, Duration duration, uint payload_bytes)
+    {
+        super(session, null);
+        _module = get_module!SyncModule;
+        _peer = peer;
+        _begun = getTime();
+        _limit = limit;
+        _duration = duration;
+        _payload_bytes = payload_bytes;
+        peer.subscribe(&peer_state_change);
+        _peer_subscribed = true;
+        _id = _module.request_capture(peer, iface, type, direction, &capture_frame, &capture_status);
+    }
+
+    ~this()
+    {
+        close();
+    }
+
+    bool armed() const pure
+        => _id != 0;
+
+    override CommandCompletionState update()
+    {
+        if (_cancelled || _failed || !_peer || !_peer.running || (_limit && _captured >= _limit) || (_duration > Duration.zero && getTime() - _begun >= _duration))
+        {
+            bool cancelled = _cancelled;
+            close();
+            if (!cancelled)
+                session.write_line(_captured, " packets captured");
+            return cancelled ? CommandCompletionState.cancelled : CommandCompletionState.finished;
+        }
+        return CommandCompletionState.in_progress;
+    }
+
+    override void request_cancel()
+    {
+        _cancelled = true;
+        close_capture();
+    }
+
+private:
+    SyncModule* _module;
+    ObjectRef!SyncPeer _peer;
+    MonoTime _begun;
+    Duration _duration;
+    uint _id;
+    uint _limit;
+    uint _payload_bytes;
+    uint _captured;
+    bool _peer_subscribed;
+    bool _cancelled;
+    bool _failed;
+
+    void capture_frame(uint id, SyncPeer, const(char)[] iface, PacketDirection direction, ulong elapsed_us, PacketType, const(char)[] header, const(ubyte)[] payload)
+    {
+        if (id != _id || (_limit && _captured >= _limit))
+            return;
+        ++_captured;
+        write_capture_line(session, _begun, _begun + usecs(elapsed_us), iface, direction, header, payload, _payload_bytes);
+    }
+
+    void capture_status(uint id, SyncPeer, const(char)[] error)
+    {
+        if (id != _id)
+            return;
+        if (error.length)
+        {
+            session.write_line("Capture failed: ", error);
+            _id = 0;
+            _failed = true;
+        }
+    }
+
+    void peer_state_change(ActiveObject, StateSignal signal)
+    {
+        if (signal != StateSignal.online)
+            _failed = true;
+    }
+
+    void close_capture()
+    {
+        if (!_id)
+            return;
+        _module.cancel_capture(_id);
+        _id = 0;
+    }
+
+    void close()
+    {
+        close_capture();
+        if (_peer_subscribed)
+        {
+            if (SyncPeer peer = _peer)
+                peer.unsubscribe(&peer_state_change);
+            _peer_subscribed = false;
+        }
+    }
 }
 
 

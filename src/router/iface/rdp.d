@@ -121,8 +121,8 @@ nothrow @nogc:
         return s ? s.limit : rdp_max_message;
     }
 
-    // takes the message; its PCP is the lane
-    int send(Packet* message, InetAddress dst, MessageCallback callback = null)
+    // Takes the message and publishes its tag before pumping can call back.
+    int send(Packet* message, InetAddress dst, MessageCallback callback = null, int* pending = null)
     {
         enter();
         scope (exit) leave();
@@ -140,6 +140,8 @@ nothrow @nogc:
         s._active = now_time();
         ushort tag = next_tag();
         s._queue ~= RDPSession.TxItem(kept, callback, 0, tag, kept.pcp);
+        if (pending)
+            *pending = tag;
         ubyte floor = s.queue_floor();
         if (floor > s._floor)
             s._floor = floor;
@@ -154,6 +156,34 @@ nothrow @nogc:
             if (s.abort(handle, reason))
                 break;
         leave();
+    }
+
+    // Abort a queued send or drop its callback once the transmit window owns the bytes.
+    void detach_send(int handle)
+    {
+        enter();
+        scope (exit) leave();
+        foreach (s; _sessions[])
+        {
+            foreach (ref item; s._queue[])
+            {
+                if (item.tag == handle)
+                {
+                    item.callback = null;
+                    break;
+                }
+            }
+            if (s.abort(handle, MessageState.aborted))
+                return;
+            foreach (ref pending; s._cut[])
+            {
+                if (pending.tag == handle)
+                {
+                    pending.callback = null;
+                    return;
+                }
+            }
+        }
     }
 
     MessageState msg_state(int handle) const
@@ -187,6 +217,18 @@ nothrow @nogc:
     {
         void delegate(RDPEndpoint*, const(ubyte)[], ref const InetAddress) nothrow @nogc _test_wire;
         bool _test_blocked;
+
+        void test_reuse_tag(ushort tag)
+        {
+            _next_tag = cast(ushort)(tag - 1);
+        }
+
+        void test_ack_received()
+        {
+            foreach (s; _sessions[])
+                if (s._ack_pending)
+                    s.send_ack(now_time());
+        }
 
         void test_deliver(const(void)[] data, ref UDPReceiveInfo info)
             => on_datagram(null, data, info);

@@ -1984,6 +1984,13 @@ Operate an existing peer session from the local console. Each takes `peer=`.
 | `/sync console` | `peer=` | Open an interactive console session on the remote node over the sync channel. |
 | `/sync log-sub` | `peer=`, `severity=`, `tag=` | Tap the remote node's log stream at the given severity, optionally filtered by tag. |
 | `/sync model-sub` | `peer=`, `pattern=`, `once=` | Subscribe to the remote data model by path pattern; `once=yes` fetches and closes. |
+| `/sync capture` | `peer=`, `iface=`, local capture options | Print packets from a remote interface on a peer that supports capture. |
+
+Remote capture uses the same filters, output, and stop controls as
+`/interface/capture` and requires an RDP peer and a build with `pcap_cli`. Capture batches flush after 20 ms or when the next record
+would exceed the size budget. The encoded batch must fit both 1200 bytes and
+one negotiated transport segment. Capture data can be dropped under congestion,
+while RDP reserves queue capacity for capture control on the higher-priority lane.
 
 See [SYNC.md](SYNC.md) for the channel these ride.
 
