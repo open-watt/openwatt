@@ -2191,8 +2191,9 @@ nothrow @nogc:
             register_object_lifecycle_handler(&object_lifecycle);
 
             register_frame_handler(PacketType.ethernet, &_stack.on_packet);
-            // TODO: register additional frame handlers when other L3 carriers land
-            //       (PacketType._6lowpan, ppp/IPCP frame type, raw_ip tunnels).
+            static if (has!"inet6")
+                register_frame_handler(PacketType._6lowpan, &_stack.on_packet);
+            // TODO: register PPP/IPCP and raw IP tunnel frame handlers
 
             set_ether_tcp_input(&ether_tcp_input);
 
@@ -2213,6 +2214,8 @@ nothrow @nogc:
             set_ether_tcp_input(null);
             unregister_object_lifecycle_handler(&object_lifecycle);
             unregister_frame_handler(PacketType.ethernet);
+            static if (has!"inet6")
+                unregister_frame_handler(PacketType._6lowpan);
         }
         else
         {

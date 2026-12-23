@@ -353,7 +353,11 @@ nothrow @nogc:
             if (station)
                 return ethernet_ingress(pkt, station);
         }
-        // TODO: sixlowpan handler -> register for PacketType._6lowpan
+        static if (has!"inet6")
+        {
+            if (pkt.type == PacketType._6lowpan)
+                return ingress_v6(pkt, iface);
+        }
         // TODO: ppp handler -> register for an appropriate PacketType
         // TODO: raw_ip tunnel handler -> register for PacketType.raw (peek IP version byte)
         packet_free(pkt);
@@ -1672,5 +1676,32 @@ unittest
             }
             assert(!stack.neighbour_v6.find(stuck, ends[1]));
         }
+
+        static struct Bare
+        {
+            enum Type = PacketType._6lowpan;
+        }
+        address.address = IPv6NetworkAddress(local, 64);
+        address.iface = mesh;
+
+        align(uint.sizeof) ubyte[IPv6Header.sizeof + 8] echo;
+        auto request = cast(IPv6Header*)echo.ptr;
+        request.ver_tc_flow[0] = 0x60;
+        storeBigEndian(cast(ushort*)request.payload_length.ptr, ushort(8));
+        request.next_header = IPProtocol.icmp6;
+        request.hop_limit = 255;
+        request.src_addr = peer;
+        request.dst_addr = local;
+        ubyte[8] message = [ Icmp6Type.echo_request, 0, 0, 0, 0, 1, 0, 1 ];
+        echo[IPv6Header.sizeof .. $] = message[];
+        import protocol.ip : pseudo_header_checksum_v6;
+        ushort pseudo = pseudo_header_checksum_v6(request.src, request.dst, 8, IPProtocol.icmp6);
+        storeBigEndian(cast(ushort*)(echo.ptr + IPv6Header.sizeof + 2), internet_checksum(echo[IPv6Header.sizeof .. $], pseudo));
+
+        Packet* incoming = alloc_packet!Bare(echo.length);
+        (cast(ubyte[])incoming.payload)[] = echo[];
+        uint sent = seen.sends;
+        stack.on_packet(incoming, mesh);
+        assert(seen.sends == sent + 1 && seen.next_hop == peer && seen.link[0 .. 2] == [ 0x08, 0x00 ]);
     }
 }
