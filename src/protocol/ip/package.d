@@ -501,6 +501,27 @@ TCPConnection* tcp_connect(InetAddress remote, TCPRecvHandler on_recv, TCPEventH
     }
 }
 
+bool set_ipv6_only(Socket socket)
+{
+    version (UseInternalIPStack)
+        return true;
+    else version (Windows)
+    {
+        int yes = 1;
+        return ws_setsockopt(socket.handle, WSA_IPPROTO_IPV6, WSA_IPV6_V6ONLY, &yes, int.sizeof) == 0;
+    }
+    else
+    {
+        enum int IPPROTO_IPV6_ = 41;
+        version (linux)
+            enum int IPV6_V6ONLY_ = 26;
+        else
+            enum int IPV6_V6ONLY_ = 27;
+        int yes = 1;
+        return os_setsockopt(socket.handle, IPPROTO_IPV6_, IPV6_V6ONLY_, &yes, cast(uint)yes.sizeof) == 0;
+    }
+}
+
 TCPListener* tcp_listen(InetAddress local, TCPAcceptHandler on_accept)
 {
     version (UseInternalIPStack)
@@ -574,7 +595,7 @@ TCPListener* tcp_listen(InetAddress local, TCPAcceptHandler on_accept)
         s.set_socket_option(SocketOption.non_blocking, true);
         s.set_socket_option(SocketOption.reuse_address, true);
 
-        if (s.bind(local).failed || s.listen().failed)
+        if ((af == AddressFamily.ipv6 && !set_ipv6_only(s)) || s.bind(local).failed || s.listen().failed)
         {
             s.close();
             return null;
@@ -596,8 +617,24 @@ TCPListener* tcp_listen(InetAddress local, TCPAcceptHandler on_accept)
     }
 }
 
+static if (has!"inet")
+    enum tcp_listen_family = AddressFamily.ipv4;
+else version (UseInternalIPStack)
+    enum tcp_listen_family = AddressFamily.unspecified;
+else version (Windows)
+    enum tcp_listen_family = AddressFamily.unspecified;
+else
+    enum tcp_listen_family = has!"inet6" ? AddressFamily.ipv6 : AddressFamily.unspecified;
+
 TCPListener* tcp_listen(ushort port, TCPAcceptHandler on_accept)
-    => tcp_listen(InetAddress(IPAddr.any, port), on_accept);
+{
+    static if (tcp_listen_family == AddressFamily.ipv4)
+        return tcp_listen(InetAddress(IPAddr.any, port), on_accept);
+    else static if (tcp_listen_family == AddressFamily.ipv6)
+        return tcp_listen(InetAddress(IPv6Addr.any, port), on_accept);
+    else
+        return null;
+}
 
 struct TCPConnection
 {
@@ -1684,7 +1721,7 @@ nothrow @nogc:
             int yes = 1;
             bool configured = g_recv_msg !is null;
             if (v6)
-                configured = configured && ws_setsockopt(socket, WSA_IPPROTO_IPV6, WSA_IPV6_V6ONLY, &yes, int.sizeof) == 0 && ws_setsockopt(socket, WSA_IPPROTO_IPV6, WSA_IPV6_PKTINFO, &yes, int.sizeof) == 0;
+                configured = configured && set_ipv6_only(datagram) && ws_setsockopt(socket, WSA_IPPROTO_IPV6, WSA_IPV6_PKTINFO, &yes, int.sizeof) == 0;
             else
                 configured = configured && ws_setsockopt(socket, WSA_IPPROTO_IP, WSA_IP_PKTINFO, &yes, int.sizeof) == 0;
             SockAddrBuf address;
@@ -1738,19 +1775,10 @@ nothrow @nogc:
                     return false;
                 }
             }
-            if (family == AddressFamily.ipv6)
+            if (family == AddressFamily.ipv6 && !set_ipv6_only(socket))
             {
-                enum int IPPROTO_IPV6_ = 41;
-                version (linux)
-                    enum int IPV6_V6ONLY_ = 26;
-                else
-                    enum int IPV6_V6ONLY_ = 27;
-                int yes = 1;
-                if (os_setsockopt(socket.handle, IPPROTO_IPV6_, IPV6_V6ONLY_, &yes, cast(uint)yes.sizeof) != 0)
-                {
-                    socket.close();
-                    return false;
-                }
+                socket.close();
+                return false;
             }
             if (socket.bind(local ? *local : any).failed || (remote && socket.connect(*remote).failed) || socket.get_socket_name(_local).failed)
             {
