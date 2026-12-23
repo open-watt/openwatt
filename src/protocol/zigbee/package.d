@@ -267,6 +267,7 @@ struct NodeMap
 
     Device device; // if a device has been created for this node
 
+    uint address_revision;
     ushort pan_id = 0xFFFF; // not joined
     ushort id = 0xFFFE; // not online
     ushort parent_id = 0xFFFE;
@@ -294,8 +295,17 @@ nothrow @nogc:
     bool available() const pure
         => pan_id != 0xFFFF && id != 0xFFFE;
 
-    void seen()
+    void publish_address()
     {
+        if (device)
+            if (auto address = device.find_element("status.network.zigbee.address"))
+                address.value = id;
+    }
+
+    void seen(bool identified = false)
+    {
+        if (identified)
+            address_revision = get_module!ZigbeeProtocolModule._revision;
         last_seen = getSysTime();
         if (device)
             device.set_online(cast(void*)get_module!ZigbeeProtocolModule, true);
@@ -345,13 +355,15 @@ nothrow @nogc:
         BaseInterface via;
         ushort pan_id;
         ushort id;
-        bool scanning;
+        uint request;
+        bool probing;
     }
 
 
     Map!(EUI64, NodeMap) nodes_by_eui;
     Map!(uint, NodeMap*) nodes_by_pan;
     Array!UnknownNode unknown_nodes;
+    private uint _revision;
 
     void init()
     {
@@ -500,11 +512,19 @@ nothrow @nogc:
         NodeMap* n = eui in nodes_by_eui;
         if (!n)
             n = nodes_by_eui.insert(eui, NodeMap(eui: eui));
-        if ((n.id != 0xFFFE && id != n.id) || (n.pan_id != 0xFFFF && pan_id != n.pan_id))
-            detach_node(n.pan_id, n.id);
-        n.id = id;
-        n.pan_id = pan_id;
-        nodes_by_pan.insert((cast(uint)pan_id << 16) | id, n);
+        forget_pending(pan_id, id);
+        if (n.id != id || n.pan_id != pan_id)
+        {
+            if (n.available)
+                detach_node(n.pan_id, n.id);
+            if (find_node(pan_id, id))
+                detach_node(pan_id, id);
+            n.id = id;
+            n.pan_id = pan_id;
+            nodes_by_pan.insert((cast(uint)pan_id << 16) | id, n);
+            n.publish_address();
+        }
+        n.address_revision = _revision;
         note_awake(n);
         return n;
     }
@@ -514,14 +534,14 @@ nothrow @nogc:
         NodeMap* n = eui in nodes_by_eui;
         if (!n)
             return;
+        if (n.available)
+            detach_node(n.pan_id, n.id);
         if (n.device)
             n.device.remove_online_source(cast(void*)&this);
-        if (n.pan_id != 0xFFFF && n.id != 0xFFFE)
-            detach_node(n.pan_id, n.id);
         nodes_by_eui.remove(eui);
     }
 
-    void detach_node(ushort pan_id, ushort id)
+    void forget_pending(ushort pan_id, ushort id)
     {
         foreach (i, ref unk; unknown_nodes)
         {
@@ -531,14 +551,24 @@ nothrow @nogc:
                 break;
             }
         }
+    }
 
+    void detach_node(ushort pan_id, ushort id)
+    {
+        forget_pending(pan_id, id);
         uint local_id = ((cast(uint)pan_id << 16) | id);
         NodeMap** n = local_id in nodes_by_pan;
         if (!n)
             return;
-        (*n).pan_id = 0xFFFF;
-        (*n).id = 0xFFFE;
+        auto node = *n;
         nodes_by_pan.remove(local_id);
+        node.address_revision = _revision;
+        node.pan_id = 0xFFFF;
+        node.id = 0xFFFE;
+        node.parent_id = 0xFFFE;
+        node.publish_address();
+        if (node.device)
+            node.device.set_online(cast(void*)&this, false);
     }
 
     void detach_all_nodes(BaseInterface iface)
@@ -613,20 +643,39 @@ nothrow @nogc:
             c.node_awake(node);
     }
 
-    void discover_node(BaseInterface via, ushort pan_id, ushort id)
+    // A reply belongs to one observation, even if the address becomes vacant again.
+    uint begin_request(ref UnknownNode unk, bool probing)
     {
-        if (find_node(pan_id, id))
-            return;
-        foreach (ref n; unknown_nodes)
+        if (++_revision == 0)
+            ++_revision;
+        unk.probing = probing;
+        unk.request = _revision;
+        return unk.request;
+    }
+
+    UnknownNode* pending_request(void* token)
+    {
+        foreach (ref unk; unknown_nodes)
+            if (unk.request && unk.request == cast(size_t)token)
+                return &unk;
+        return null;
+    }
+
+    void complete_request(UnknownNode pending, EUI64 eui)
+    {
+        auto known = find_node(eui);
+        // Only move an existing identity if its mapping predates this request.
+        if (known && ((known.available && known.pan_id != pending.pan_id) ||
+                      _revision - known.address_revision <= _revision - pending.request))
         {
-            if (n.pan_id == pan_id && n.id == id)
-            {
-                note_work(); // it just spoke, so probe again while it is awake
-                return;
-            }
+            forget_pending(pending.pan_id, pending.id);
+            return;
         }
-        unknown_nodes.pushBack(UnknownNode(via, pan_id, id));
-        note_work();
+
+        auto n = attach_node(eui, pending.pan_id, pending.id);
+        n.via = pending.via;
+        n.seen();
+        note_awake(n);
     }
 
     void note_work()
@@ -736,7 +785,7 @@ nothrow @nogc:
                 u.cell(unk.via ? unk.via.name[] : "-");
                 u.cell(tformat("{0,04x}", unk.pan_id));
                 u.cell(tformat("{0,04x}", unk.id));
-                u.cell(unk.scanning ? "probing" : "pending");
+                u.cell(unk.request ? "probing" : "pending");
             }
         }
         return t.num_cols ? print_table(session, t, u) : print_table(session, u);

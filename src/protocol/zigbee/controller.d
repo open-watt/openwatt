@@ -28,6 +28,7 @@ import manager.series;
 import protocol.zigbee;
 import protocol.zigbee.aps;
 import protocol.zigbee.client;
+import protocol.zigbee.iface : is_zigbee_broadcast;
 import protocol.zigbee.zcl;
 import protocol.zigbee.zdo;
 
@@ -248,12 +249,12 @@ protected:
 
         foreach (ref unk; zb.unknown_nodes)
         {
-            if (!unk.scanning)
+            if (!unk.request)
             {
-                unk.scanning = true;
-                if (send_ieee_request(unk.id, PCP.ca, &probe_response, cast(void*)cast(size_t)unk.id) < 0)
+                uint request = zb.begin_request(unk, true);
+                if (send_ieee_request(unk.id, PCP.ca, &probe_response, cast(void*)cast(size_t)request) < 0)
                 {
-                    unk.scanning = false;
+                    unk.request = 0;
                     MonoTime retry = now + 1.seconds;
                     if (next == MonoTime() || retry < next)
                         next = retry;
@@ -288,40 +289,26 @@ protected:
         pump();
     }
 
-    void probe_response(ZigbeeResult result, ZDOStatus status, const(ubyte)[] message, void* user_data)
+    package(protocol.zigbee) void probe_response(ZigbeeResult result, ZDOStatus status, const(ubyte)[] message, void* user_data)
     {
         if (result == ZigbeeResult.pending)
             return;
 
-        auto zb_mod = get_module!ZigbeeProtocolModule;
-        ushort node_id = cast(ushort)cast(size_t)user_data;
-
-        foreach (i, ref unk; zb_mod.unknown_nodes)
+        auto zb = get_module!ZigbeeProtocolModule;
+        auto unk = zb.pending_request(user_data);
+        if (!unk)
+            return;
+        if (result == ZigbeeResult.success && status == ZDOStatus.success && message.length >= 10 &&
+            message[8..10].littleEndianToNative!ushort == unk.id)
         {
-            if (node_id == unk.id)
+            const eui = EUI64(message[0..8]);
+            if (eui != EUI64() && !eui.is_zigbee_broadcast)
             {
-                unk.scanning = false;
-
-                if (result == ZigbeeResult.success && status == ZDOStatus.success && message.length >= 10)
-                {
-                    if (message[8..10].littleEndianToNative!ushort != unk.id)
-                    {
-                        version (DebugZigbeeController)
-                            log.warningf("probe_response id mismatch for unknown node {0,04x}", unk.id);
-                        return;
-                    }
-
-                    const eui = EUI64(message[0..8]);
-                    NodeMap* n = zb_mod.attach_node(eui, unk.pan_id, unk.id);
-                    n.via = unk.via;
-                    version (DebugZigbeeController)
-                        log.debugf("discovered unknown node {0,04x} with EUI {1}", unk.id, eui);
-
-                    zb_mod.unknown_nodes.remove(i);
-                }
+                zb.complete_request(*unk, eui);
                 return;
             }
         }
+        unk.request = 0;
     }
 
     final void add_sample_element(Element* element, EUI64 eui, ref const ElementDesc desc, ref const ElementDesc_Zigbee zb, ubyte endpoint)

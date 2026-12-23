@@ -713,10 +713,10 @@ private:
         if (status == EmberDeviceUpdate.DEVICE_LEFT)
         {
             log.debugf("TC left - {0, 04x} {1}", new_node_id, eui);
-            if (NodeMap* left = mod_zb.find_node(eui))
-                if (left.device)
-                    left.device.set_online(cast(void*)mod_zb, false);
-            mod_zb.detach_node(pan_id, new_node_id);
+            auto left = mod_zb.find_node(pan_id, new_node_id);
+            // A leave can precede the lookup reply for an unmapped address.
+            if (!left || left.eui == eui)
+                mod_zb.detach_node(pan_id, new_node_id);
             return;
         }
 
@@ -799,24 +799,22 @@ private:
         ZigbeeProtocolModule* mod_zb = get_module!ZigbeeProtocolModule;
         auto eui = EUI64(child_eui64);
 
+        if (!joining)
+        {
+            // Losing a parent does not imply leaving the network.
+            auto child = mod_zb.find_node(pan_id, child_id);
+            if (child && child.eui == eui && child.parent_id == _node_id)
+                child.parent_id = 0xFFFE;
+            log.debugf("child left - {0, 04x} [{1}]", child_id, eui);
+            return;
+        }
+
         auto n = mod_zb.attach_node(eui, pan_id, child_id);
         n.desc.type = cast(NodeType)child_type;
         n.seen();
-//        n.via = _interface; // TODO: should we set `via` for a local node?
-
-        if (joining)
-        {
-            n.parent_id = _node_id;
-            arm_extended_timeout(*n);
-            log.debugf("child join - {0, 04x} [{1}] {2}", child_id, eui, child_type);
-        }
-        else
-        {
-            n.parent_id = 0xFFFE; // TODO: who is its parent now?
-            log.debugf("child left - {0, 04x} [{1}]", child_id, eui);
-
-            // TODO: is there a way to know if the child left the network completely?
-        }
+        n.parent_id = _node_id;
+        arm_extended_timeout(*n);
+        log.debugf("child join - {0, 04x} [{1}] {2}", child_id, eui, child_type);
     }
 
     void key_establishment(EmberEUI64 partner, EmberKeyStatus status)
@@ -845,6 +843,14 @@ private:
 protected:
     final override ZDOReply handle_zdo_frame(ref const APSFrame aps, const(Packet)* p)
         => super.handle_zdo_frame(aps, p);
+
+    version (unittest)
+    package void set_test_pan(ushort pan)
+    {
+        _network_params.pan_id = pan;
+        _node_id = 0;
+        _state = pan == 0xFFFF ? State.disabled : State.running;
+    }
 
     unittest
     {
