@@ -832,16 +832,7 @@ private:
 
 inout(T) dyn_cast(T)(inout(BaseObject) object) nothrow @nogc
     if (is(T : BaseObject) && !is(T == BaseObject))
-{
-    if (object is null)
-        return null;
-
-    const(DynTypeInfo)* target = dyn_type_info!T();
-    for (const(DynTypeInfo)* type_info = &object._typeInfo.dyn_type; type_info; type_info = type_info.parent)
-        if (type_info is target)
-            return cast(inout(T))cast(inout(void)*)object;
-    return null;
-}
+    => is_kind_of(object, dyn_type_info!T()) ? cast(inout(T))cast(inout(void)*)object : null;
 
 class ActiveObject : BaseObject
 {
@@ -1311,10 +1302,13 @@ nothrow @nogc:
         _id = object ? object.id : CID();
     }
 
-    this(const(char)[] name)
+    static if (is(typeof(Type.collection_id)))
     {
-        if (name.length)
-            _id = Collection!Type().table.reserve(name, Type.collection_id);
+        this(const(char)[] name)
+        {
+            if (name.length)
+                _id = Collection!Type().table.reserve(name, Type.collection_id);
+        }
     }
 
     void opAssign(Type object)
@@ -1323,7 +1317,12 @@ nothrow @nogc:
     }
 
     inout(Type) get() inout pure
-        => cast(inout(Type))cast(void*)get_item(_id); // void* makes it into a static cast, since we're already confident of the type
+    {
+        static if (is(Type == BaseObject))
+            return cast(inout(Type))get_item(_id);
+        else
+            return cast(inout(Type))cast(void*)resolve_object_ref(_id, dyn_type_info!Type());
+    }
 
     String name() const pure
         => get_id(_id);
@@ -1913,6 +1912,25 @@ template SynthSuggest(Setters...)
     }
 }
 
+pragma(inline, false)
+bool is_kind_of(const(BaseObject) object, const(DynTypeInfo)* target) pure nothrow @nogc
+{
+    if (object is null)
+        return false;
+    for (const(DynTypeInfo)* type_info = &object._typeInfo.dyn_type; type_info; type_info = type_info.parent)
+        if (type_info is target)
+            return true;
+    return false;
+}
+
+pragma(inline, false)
+BaseObject resolve_object_ref(CID id, const(DynTypeInfo)* target) pure
+{
+    import manager.collection : get_item;
+    BaseObject object = get_item(id);
+    return is_kind_of(object, target) ? object : null;
+}
+
 
 unittest
 {
@@ -2410,6 +2428,38 @@ unittest
             ++count;
         }
     }
+
+    // A sibling can claim the same slot while the original reference survives.
+    auto first_target = alloc!LifecycleTestObject(table.allocate("ref-typed", 0));
+    table.bind(first_target.id, first_target);
+    ObjectRef!LifecycleTestObject typed = first_target;
+    auto base_ref = ObjectRef!BaseObject(first_target);
+    assert(base_ref.get is first_target);
+    CID saved_id = first_target.id;
+    assert(typed.get is first_target);
+    table.remove(first_target.id);
+    assert(base_ref.get is null);
+    assert(typed.get is null);
+
+    auto sibling = alloc!ActiveTestObject(table.allocate("ref-typed", 0));
+    table.bind(sibling.id, sibling);
+    assert(dyn_cast!ActiveObject(table.get(saved_id)) is sibling);
+    assert(base_ref.get is sibling);
+    assert(typed.get is null);
+    table.remove(sibling.id);
+
+    auto replacement = alloc!LifecycleTestObject(table.allocate("ref-typed", 0));
+    table.bind(replacement.id, replacement);
+    assert(typed.get is replacement);
+    assert(base_ref.get is replacement);
+    base_ref = null;
+    assert(base_ref.get is null);
+    base_ref = replacement;
+    assert(base_ref.get is replacement);
+    table.remove(replacement.id);
+    free(replacement);
+    free(sibling);
+    free(first_target);
 
     // destroy() starts teardown immediately; the object leaves with shutdown already run
     LifecycleTestObject lifecycle = alloc!LifecycleTestObject(table.allocate("lifecycle-o", 0));
