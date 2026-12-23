@@ -587,24 +587,16 @@ private:
 
     ptrdiff_t incoming_request(const(void)[] msg, ref InetAddress sender, NSProtocol protocol)
     {
-        DNSMessage message;
-        ptrdiff_t r = msg.parse_dns_message(message);
+        DNSReader rd;
+        if (!rd.open(cast(const(ubyte)[])msg))
+            return -1;
+        DNSReader check = rd;
+        ptrdiff_t r = check.validate();
         if (r <= 0)
             return r;
 
-        if (protocol == NSProtocol.nbns)
-        {
-            foreach (ref q; message.questions)
-                q.name = decode_nbns_name(q.name[], q.netbios_type);
-            foreach (ref a; message.answers)
-                a.name = decode_nbns_name(a.name[], a.netbios_type);
-            foreach (ref a; message.authorities)
-                a.name = decode_nbns_name(a.name[], a.netbios_type);
-            foreach (ref a; message.additional)
-                a.name = decode_nbns_name(a.name[], a.netbios_type);
-            if (message.flags & 0x10)
-                protocol = NSProtocol.wins;
-        }
+        if (protocol == NSProtocol.nbns && (rd.flags & 0x10))
+            protocol = NSProtocol.wins;
 
 //        if (state == State.Negotiating && message.id == 0 && (message.flags & DNSFlags.QR))
 //        {
@@ -631,11 +623,21 @@ private:
         // handle requests, collect responses...
         version (DebugDNSMessageFlow)
         {
-            writeDebug(protocol, ": received message from ", sender, ": ID=", message.id);
-            foreach (q; message.questions)
-                writeDebugf("    question {0}, type={1,04x}, class={2,04x}", q.name, q.type, q.class_);
-            foreach (a; message.answers)
-                writeDebugf("    answer {0}, type={1,04x}, class={2,04x}, ttl={3} - {4}", a.name, a.type, a.class_, a.ttl, cast(void[])a.data[]);
+            writeDebug(protocol, ": received message from ", sender, ": ID=", rd.id);
+            foreach (i; 0 .. rd.count[DNSSection.question])
+            {
+                DNSQuestion q;
+                rd.question(q);
+                writeDebugf("    question {0}, type={1,04x}, class={2,04x}", request_name(rd, q.name, protocol), q.type, q.class_);
+            }
+            while (rd.more())
+            {
+                DNSRecord a;
+                rd.record(a);
+                if (a.section != DNSSection.answer)
+                    break;
+                writeDebugf("    answer {0}, type={1,04x}, class={2,04x}, ttl={3} - {4}", request_name(rd, a.name, protocol), a.type, a.class_, a.ttl, cast(const(void)[])rd.message[a.data .. a.data + a.length]);
+            }
         }
 
         return r;
@@ -762,6 +764,15 @@ private:
     }
 }
 
+
+String request_name(ref const DNSReader rd, uint at, NSProtocol protocol)
+{
+    ubyte[max_name] wire = void;
+    MutableString!0 text;
+    name_text(wire[0 .. name_at(rd.message, at, wire[])], text);
+    NBNSType type;
+    return protocol == NSProtocol.nbns || protocol == NSProtocol.wins ? decode_nbns_name(text[], type) : text[].make_string();
+}
 
 String decode_nbns_name(const(char)[] name, out NBNSType type)
 {
