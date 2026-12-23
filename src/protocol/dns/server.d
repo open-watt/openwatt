@@ -17,10 +17,21 @@ import urt.time;
 import manager;
 import manager.base;
 import manager.collection;
+import manager.features : has;
 import manager.system;
 
 import protocol.dns.message;
-import protocol.ip.tcp_stream;
+static if (has!"inet6")
+    import protocol.ip : set_ipv6_only;
+static if (has!"tcp")
+{
+    import protocol.ip : tcp_listen_family;
+    import protocol.ip.tcp_stream;
+
+    private enum tcp_available = tcp_listen_family != AddressFamily.unspecified;
+}
+else
+    private enum tcp_available = false;
 
 version (http_server)
 {
@@ -78,8 +89,6 @@ nothrow @nogc:
         super(collection_type_info!DNSServer, id, flags);
     }
 
-    // Properties...
-
     final inout(BaseInterface) iface() inout pure
         => _interface;
     final const(char)[] iface(BaseInterface value)
@@ -121,7 +130,7 @@ nothrow @nogc:
             if (p)
                 set |= 1 << *p;
         }
-        _protocols = set;
+        _protocols = set & built_protocols;
         mark_set!(typeof(this), "protocols")();
     }
     void protocols(ref Array!String value)
@@ -157,8 +166,6 @@ nothrow @nogc:
         }
     }
 
-    // API...
-
 protected:
 
     override CompletionStatus startup()
@@ -170,20 +177,23 @@ protected:
             if (!r)
                 return Socket.invalid;
 
+            static if (udp6)
+            {
+                if (af == AddressFamily.ipv6 && !set_ipv6_only(socket))
+                {
+                    socket.close();
+                    return Socket.invalid;
+                }
+            }
             r = socket.set_socket_option(SocketOption.non_blocking, true);
             if (r)
                 socket.set_socket_option(SocketOption.reuse_address, true);
             if (r && ipv4_group != IPAddr.any)
-            {
                 r = socket.set_socket_option(SocketOption.multicast, MulticastGroup(ipv4_group, IPAddr.any));
-                // TODO: not sure if this should be present or not...
-//                if (r)
-//                    r = socket.set_socket_option(SocketOption.multicast_loopback, false);
-            }
             if (r && ipv6_group != IPv6Addr.any)
                 r = socket.set_socket_option(SocketOption.multicast6, MulticastGroup6(ipv6_group, 0));
             if (r)
-                socket.bind(af == AddressFamily.ipv6 ? InetAddress(IPv6Addr.any, port) : InetAddress(IPAddr.any, port));
+                r = socket.bind(af == AddressFamily.ipv6 ? InetAddress(IPv6Addr.any, port) : InetAddress(IPAddr.any, port));
             if (!r)
             {
                 socket.close();
@@ -192,54 +202,45 @@ protected:
             return socket;
         }
 
-        // DNS
         if (_protocols & (1 << NSProtocol.dns) && !((_active | _failed) & (1 << NSProtocol.dns)))
         {
-            _udp4_socket = create_listener(AddressFamily.ipv4, DNSPort);
-            _udp6_socket = create_listener(AddressFamily.ipv6, DNSPort);
-
-            const(char)[] new_name = Collection!TCPServer().generate_name(name[]);
-            _tcp_server = Collection!TCPServer().create(new_name, ObjectFlags.dynamic, NamedArgument("port", DNSPort));
-            _tcp_server.set_connection_callback(&new_client, null);
-
-            if (_udp4_socket && _tcp_server) // we can tolerate no ipv6 listener (?)
+            bool listening;
+            static if (udp4)
+            {
+                _udp4_socket = create_listener(AddressFamily.ipv4, DNSPort);
+                listening = cast(bool)_udp4_socket;
+            }
+            static if (udp6)
+            {
+                _udp6_socket = create_listener(AddressFamily.ipv6, DNSPort);
+                listening = listening || _udp6_socket;
+            }
+            static if (tcp_available)
+            {
+                _tcp_server = open_server!TCPServer(DNSPort);
+                listening = listening || _tcp_server !is null;
+            }
+            if (listening)
                 _active |= 1 << NSProtocol.dns;
             else
-            {
-                if (_udp4_socket)
-                {
-                    _udp4_socket.close();
-                    _udp4_socket = null;
-                }
-                if (_udp6_socket)
-                {
-                    _udp6_socket.close();
-                    _udp6_socket = null;
-                }
-                if (_tcp_server)
-                    _tcp_server.destroy();
-
                 _failed |= 1 << NSProtocol.dns;
-            }
         }
 
-        if (_protocols & (1 << NSProtocol.dot) && !((_active | _failed) & (1 << NSProtocol.dot)))
+        static if (tcp_available && has!"tls")
         {
-            version (tls)
+            if (_protocols & (1 << NSProtocol.dot) && !((_active | _failed) & (1 << NSProtocol.dot)))
             {
-                const(char)[] new_name = Collection!TLSServer().generate_name(name[]);
-                _dot_server = Collection!TLSServer().create(new_name, ObjectFlags.dynamic, NamedArgument("port", DoTPort));
-                _dot_server.set_connection_callback(&new_client, null);
+                _dot_server = open_server!TLSServer(DoTPort);
+                if (_dot_server)
+                    _active |= 1 << NSProtocol.dot;
+                else
+                    _failed |= 1 << NSProtocol.dot;
             }
-            if (_dot_server)
-                _active |= 1 << NSProtocol.dot;
-            else
-                _failed |= 1 << NSProtocol.dot;
         }
 
-        if (_protocols & (1 << NSProtocol.doh) && !((_active | _failed) & (1 << NSProtocol.doh)))
+        version (http_server)
         {
-            version (http_server)
+            if (_protocols & (1 << NSProtocol.doh) && !((_active | _failed) & (1 << NSProtocol.doh)))
             {
                 if (_doh_server)
                 {
@@ -249,43 +250,38 @@ protected:
                 else
                     _failed |= 1 << NSProtocol.doh;
             }
-            else
-                _failed |= 1 << NSProtocol.doh;
         }
 
-        // LLMNR
         if (_protocols & (1 << NSProtocol.llmnr) && !((_active | _failed) & (1 << NSProtocol.llmnr)))
         {
-            _llmnr4_socket = create_listener(AddressFamily.ipv4, LLMNRPort, ipv4_group: LLMNRMulticastAddress);
-            _llmnr6_socket = create_listener(AddressFamily.ipv6, LLMNRPort, ipv6_group: LLMNRv6MulticastAddress);
-
-            if (_llmnr4_socket) // we can tolerate no ipv6 listener (?)
+            bool listening;
+            static if (udp4)
+            {
+                _llmnr4_socket = create_listener(AddressFamily.ipv4, LLMNRPort, ipv4_group: LLMNRMulticastAddress);
+                listening = cast(bool)_llmnr4_socket;
+            }
+            static if (udp6)
+            {
+                _llmnr6_socket = create_listener(AddressFamily.ipv6, LLMNRPort, ipv6_group: LLMNRv6MulticastAddress);
+                listening = listening || _llmnr6_socket;
+            }
+            if (listening)
                 _active |= 1 << NSProtocol.llmnr;
             else
-            {
-                if (_llmnr4_socket)
-                {
-                    _llmnr4_socket.close();
-                    _llmnr4_socket = null;
-                }
-                if (_llmnr6_socket)
-                {
-                    _llmnr6_socket.close();
-                    _llmnr6_socket = null;
-                }
                 _failed |= 1 << NSProtocol.llmnr;
-            }
         }
 
-        // NBNS / WINS
-        ubyte nbns_or_wins = _protocols & nbns_and_wins;
-        if (nbns_or_wins && ((_active | _failed) & nbns_or_wins) != nbns_or_wins)
+        static if (udp4)
         {
-            _nbns_socket = create_listener(AddressFamily.ipv4, NBNSPort);
-            if (_nbns_socket)
-                _active |= nbns_or_wins;
-            else
-                _failed |= nbns_or_wins;
+            ubyte nbns_or_wins = _protocols & nbns_and_wins;
+            if (nbns_or_wins && ((_active | _failed) & nbns_or_wins) != nbns_or_wins)
+            {
+                _nbns_socket = create_listener(AddressFamily.ipv4, NBNSPort);
+                if (_nbns_socket)
+                    _active |= nbns_or_wins;
+                else
+                    _failed |= nbns_or_wins;
+            }
         }
 
         if (_failed == _protocols)
@@ -302,48 +298,47 @@ protected:
             if (_doh_server)
                 doh_subscribe(_doh_server, null);
 
-        if (_tcp_server)
+        static if (tcp_available)
         {
-            _tcp_server.destroy();
-            _tcp_server = null;
-        }
-        if (_dot_server)
-        {
-            _dot_server.destroy();
-            _dot_server = null;
+            if (_tcp_server)
+            {
+                _tcp_server.destroy();
+                _tcp_server = null;
+            }
+            static if (has!"tls")
+            {
+                if (_dot_server)
+                {
+                    _dot_server.destroy();
+                    _dot_server = null;
+                }
+            }
+
+            foreach (ref c; _clients)
+                if (c.stream)
+                    c.stream.destroy();
+            _clients.clear();
         }
 
-        foreach (ref c; _clients)
-            c.stream.destroy();
-        _clients.clear();
+        static void close_listener(ref Socket socket)
+        {
+            if (socket)
+            {
+                socket.close();
+                socket = null;
+            }
+        }
 
-        if (_udp4_socket)
+        static if (udp4)
         {
-            _udp4_socket.close();
-            _udp4_socket = null;
+            close_listener(_udp4_socket);
+            close_listener(_llmnr4_socket);
+            close_listener(_nbns_socket);
         }
-        if (_udp6_socket)
+        static if (udp6)
         {
-            _udp6_socket.close();
-            _udp6_socket = null;
-        }
-        if (_llmnr4_socket)
-        {
-            _llmnr4_socket.close();
-            _llmnr4_socket = null;
-        }
-        if (_llmnr6_socket)
-        {
-            _llmnr6_socket.close();
-            _llmnr6_socket = null;
-        }
-        if (_nbns_socket)
-        {
-            // TODO: broadcast RELEASE message
-            // TODO: if we recognise a WINS server; send unicast RELEASE (I'm sure we'll never support this!)
-
-            _nbns_socket.close();
-            _nbns_socket = null;
+            close_listener(_udp6_socket);
+            close_listener(_llmnr6_socket);
         }
 
         _active = 0;
@@ -366,56 +361,68 @@ protected:
             }
         }
 
-        MonoTime now = getTime();
-
-        Result r;
-        InetAddress sender;
-        size_t bytes;
-        ubyte[1500] buffer = void;
-
-        // poll DNS
-        if (_udp4_socket && _udp4_socket.recvfrom(buffer, MsgFlags.none, &sender, &bytes))
-            incoming_request(buffer[0 .. bytes], sender, NSProtocol.dns);
-        if (_udp6_socket && _udp6_socket.recvfrom(buffer, MsgFlags.none, &sender, &bytes))
-            incoming_request(buffer[0 .. bytes], sender, NSProtocol.dns);
-
-        // poll LLMNR
-        if (_llmnr4_socket && _llmnr4_socket.recvfrom(buffer, MsgFlags.none, &sender, &bytes))
-            incoming_request(buffer[0 .. bytes], sender, NSProtocol.llmnr);
-        if (_llmnr6_socket && _llmnr6_socket.recvfrom(buffer, MsgFlags.none, &sender, &bytes))
-            incoming_request(buffer[0 .. bytes], sender, NSProtocol.llmnr);
-
-        // poll NBNS/WINS
-        if (_nbns_socket)
+        static if (udp4 || udp6)
         {
-            InetAddress dst;
-            if (_nbns_socket.recvfrom(buffer, MsgFlags.none, &sender, &bytes))
-                incoming_request(buffer[0 .. bytes], sender, NSProtocol.nbns);
+            ubyte[1500] buffer = void;
+            void poll(Socket socket, NSProtocol protocol)
+            {
+                InetAddress sender;
+                size_t bytes;
+                if (socket && socket.recvfrom(buffer, MsgFlags.none, &sender, &bytes))
+                    incoming_request(buffer[0 .. bytes], sender, protocol);
+            }
+
+            static if (udp4)
+            {
+                poll(_udp4_socket, NSProtocol.dns);
+                poll(_llmnr4_socket, NSProtocol.llmnr);
+                poll(_nbns_socket, NSProtocol.nbns);
+            }
+            static if (udp6)
+            {
+                poll(_udp6_socket, NSProtocol.dns);
+                poll(_llmnr6_socket, NSProtocol.llmnr);
+            }
         }
 
-        for (size_t i = 0; i < _clients.length; )
+        static if (tcp_available)
         {
-            ref client = _clients[i];
-
-            if (!client.stream.running || now - client.last_activity >= 30.seconds)
+            MonoTime now = getTime();
+            for (size_t i = 0; i < _clients.length; )
             {
-                // if the stream was closed, or timeout, remove the client
-                client.stream.destroy();
-                _clients.remove(i);
-                continue;
+                ref client = _clients[i];
+
+                if (client.stream && now - client.last_activity >= 30.seconds)
+                    client.stream.destroy();
+                if (!client.stream)
+                {
+                    _clients.remove(i);
+                    continue;
+                }
+                ++i;
             }
-            ++i;
         }
     }
 
 private:
-    enum nbns_and_wins = (1 << NSProtocol.nbns) |  (1 << NSProtocol.wins);
+    enum udp4 = has!"udp" && has!"inet";
+    enum udp6 = has!"udp" && has!"inet6";
+    enum nbns_and_wins = (1 << NSProtocol.nbns) | (1 << NSProtocol.wins);
+    enum ubyte built_protocols = !(has!"inet" || has!"inet6") ? 0 :
+          (has!"udp" || tcp_available ? 1 << NSProtocol.dns : 0)
+        | (tcp_available && has!"tls" ? 1 << NSProtocol.dot : 0)
+        | (tcp_available && has!"http_server" ? 1 << NSProtocol.doh : 0)
+        | (has!"udp" ? 1 << NSProtocol.llmnr : 0)
+        | (udp4 ? nbns_and_wins : 0);
 
-    struct Client
+    static if (tcp_available)
     {
-        Stream stream;
-        Array!ubyte buffer;
-        MonoTime last_activity;
+        struct Client
+        {
+            Stream stream;
+            Array!ubyte buffer;
+            MonoTime last_activity;
+        }
     }
 
     BaseInterface _interface;
@@ -423,15 +430,25 @@ private:
     ubyte _active;
     ubyte _failed;
 
-    Socket _udp4_socket;
-    Socket _udp6_socket;
-    Socket _llmnr4_socket;
-    Socket _llmnr6_socket;
-    Socket _nbns_socket;
+    static if (udp4)
+    {
+        Socket _udp4_socket;
+        Socket _llmnr4_socket;
+        Socket _nbns_socket;
+    }
+    static if (udp6)
+    {
+        Socket _udp6_socket;
+        Socket _llmnr6_socket;
+    }
 
-    TCPServer _tcp_server;
-    TCPServer _dot_server;
-    Array!Client _clients;
+    static if (tcp_available)
+    {
+        TCPServer _tcp_server;
+        static if (has!"tls")
+            TCPServer _dot_server;
+        Array!Client _clients;
+    }
 
     version (http_server)
     {
@@ -478,27 +495,60 @@ private:
         return r;
     }
 
-    void new_client(Stream client, ref const InetAddress remote, void* user_data)
+    static if (tcp_available)
     {
-        _clients ~= Client(client, last_activity: getTime());
-        client.rx_handler(&client_rx);
-    }
-
-    void client_rx(Stream stream, const(void)[] data, MonoTime rx_time)
-    {
-        foreach (ref client; _clients[])
+        TCPServer open_server(T)(ushort port)
         {
-            if (client.stream !is stream)
-                continue;
-            client.buffer ~= cast(const(ubyte)[])data;
-            client.last_activity = rx_time;
+            auto servers = Collection!T();
+            auto server = servers.create(servers.generate_name(name[]), ObjectFlags.dynamic, NamedArgument("port", port));
+            if (!server)
+                return null;
+            if (!server.running)
+            {
+                server.destroy();
+                return null;
+            }
+            server.set_connection_callback(&new_client, null);
+            return server;
+        }
 
-            ptrdiff_t taken = incoming_request(client.buffer[], InetAddress(/+ TODO: PASS THROUGH! +/), NSProtocol.dns);
-            if (taken < 0)
-                client.buffer.clear(); // malformed message; flush the buffer
-            else if (taken > 0)
-                client.buffer.remove(0, taken);
-            return;
+        void new_client(Stream client, ref const InetAddress remote, void* user_data)
+        {
+            _clients ~= Client(client, last_activity: getTime());
+            client.subscribe(&client_state);
+            client.rx_handler(&client_rx);
+        }
+
+        void client_state(ActiveObject object, StateSignal signal)
+        {
+            if (signal != StateSignal.destroyed)
+                return;
+            foreach (ref client; _clients[])
+            {
+                if (client.stream is object)
+                {
+                    client.stream = null;
+                    return;
+                }
+            }
+        }
+
+        void client_rx(Stream stream, const(void)[] data, MonoTime rx_time)
+        {
+            foreach (ref client; _clients[])
+            {
+                if (client.stream !is stream)
+                    continue;
+                client.buffer ~= cast(const(ubyte)[])data;
+                client.last_activity = rx_time;
+
+                ptrdiff_t taken = incoming_request(client.buffer[], InetAddress(/+ TODO: PASS THROUGH! +/), NSProtocol.dns);
+                if (taken < 0)
+                    client.buffer.clear();
+                else if (taken > 0)
+                    client.buffer.remove(0, taken);
+                return;
+            }
         }
     }
 
