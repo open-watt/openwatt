@@ -186,7 +186,7 @@ Can be nested for grouped parameters. Standard network sub-components:
 ### zigbee: Zigbee
 - `status: enum/string` - Connection status
 - `eui: EUI64` - MAC address
-- `address: u16` - Network address
+- `address: u16` - Current Zigbee short address, or `0xFFFE` when unassigned
 - `lqi: int` - Link quality index
 - `rssi: dBm` - Received Signal Power
 

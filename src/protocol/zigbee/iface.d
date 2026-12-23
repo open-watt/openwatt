@@ -606,10 +606,9 @@ private:
 
     void set_ezsp_callbacks(bool enable) nothrow
     {
-        _ezsp_client.set_message_handler(enable ? &unhandled_message : null);
+        _sender_eui = EUI64();
+        _ezsp_client.set_message_handler(enable ? &ezsp_message : null);
         _ezsp_client.set_callback_handler!EZSP_StackStatusHandler(enable ? &status_handler : null);
-        _ezsp_client.set_callback_handler!EZSP_IncomingSenderEui64Handler(enable ? &incoming_message_sender : null);
-        _ezsp_client.set_callback_handler!EZSP_IncomingMessageHandler(enable ? &incoming_message_handler : null);
         _ezsp_client.set_callback_handler!EZSP_MessageSentHandler(enable ? &message_sent_handler : null);
         _ezsp_client.set_callback_handler!EZSP_MacPassthroughMessageHandler(enable ? &mac_passthrough_handler : null);
         _ezsp_client.set_callback_handler!EZSP_CustomFrameHandler(enable ? &custom_frame_handler : null);
@@ -628,7 +627,10 @@ private:
         writeInfo("Zigbee: EZSP NETWORK STATUS CHANGE: ", status);
 
         if (status == EmberStatus.NETWORK_UP || status == EmberStatus.NETWORK_DOWN)
+        {
+            _sender_eui = EUI64();
             _network_status = status;
+        }
         else if (status == EmberStatus.NETWORK_OPENED)
         {
             // accept joins
@@ -639,14 +641,10 @@ private:
         }
     }
 
-    void incoming_message_sender(ubyte[8] sender) nothrow
+    void incoming_message_handler(EUI64 identity, EmberIncomingMessageType type, EmberApsFrame aps_frame, ubyte last_hop_lqi, int8s last_hop_rssi, EmberNodeId sender, ubyte bindingIndex, ubyte addressIndex, const(ubyte)[] message) nothrow
     {
-        _sender_eui = EUI64(sender);
-    }
-    void incoming_message_handler(EmberIncomingMessageType type, EmberApsFrame aps_frame, ubyte last_hop_lqi, int8s last_hop_rssi, EmberNodeId sender, ubyte bindingIndex, ubyte addressIndex, const(ubyte)[] message) nothrow
-    {
-        if (_coordinator.node_id == 0xFFFE)
-            return; // not joined to a network...
+        if (_coordinator.node_id == 0xFFFE || sender >= 0xFFF8)
+            return;
 
         StackPacket p;
         ref hdr = p.init!APSFrame(message);
@@ -729,20 +727,17 @@ private:
         // record sender...
         ZigbeeProtocolModule* mod_zb = get_module!ZigbeeProtocolModule;
         auto n = mod_zb.find_node(_coordinator.pan_id, sender);
-        if (!n)
+        bool identified = identity != EUI64() && !identity.is_zigbee_broadcast;
+        if (identified && (!n || n.eui != identity))
         {
-            if (_sender_eui != EUI64())
-            {
-                n = mod_zb.attach_node(_sender_eui, _coordinator.pan_id, sender);    
-                n.via = this;
-                _sender_eui = EUI64();
-            }
-            else
-                _ezsp_client.send_command!EZSP_LookupEui64ByNodeId(&lookup_eui_response, sender, cast(void*)(size_t(_coordinator.pan_id) << 16 | sender));
+            n = mod_zb.attach_node(identity, hdr.pan_id, sender);
+            n.via = this;
         }
+        if (!n)
+            lookup_sender(hdr.pan_id, sender);
         else
         {
-            n.seen();
+            n.seen(identified);
             n.lqi = last_hop_lqi;
             n.rssi = last_hop_rssi;
 
@@ -754,14 +749,8 @@ private:
                     e.value = n.lqi;
             }
 
-            if (n.desc.type == NodeType.sleepy_end_device)
-            {
-                // TODO: we can try and send some queued messages here?
-            }
-        }
-
-        if (n)
             mod_zb.note_awake(n);
+        }
 
         version (DebugZigbeeMessageFlow)
             writeDebugf("Zigbee: APS recv ({0, 03}) - {1, 04x}:{2, 02x}<-{3, 04x}:{4, 02x} [{5}:{6, 04x}] - [{7}]", hdr.counter, hdr.dst, hdr.dst_endpoint, hdr.src, hdr.src_endpoint, profile_name(hdr.profile_id), hdr.cluster_id, cast(void[])message);
@@ -771,23 +760,51 @@ private:
         incoming_packet(&p.packet);
     }
 
+    void lookup_sender(ushort pan, ushort sender)
+    {
+        auto zb = get_module!ZigbeeProtocolModule;
+        foreach (ref unk; zb.unknown_nodes)
+        {
+            if (unk.pan_id != pan || unk.id != sender)
+                continue;
+            if (!unk.request)
+                zb.note_work();
+            else if (!unk.probing && unk.via is this && !_ezsp_client.lookup_pending(unk.request))
+            {
+                // A malformed reply can drain the EZSP queue without a callback.
+                unk.request = 0;
+                zb.note_work();
+            }
+            return;
+        }
+
+        auto pending = ZigbeeProtocolModule.UnknownNode(this, pan, sender);
+        uint request = zb.begin_request(pending, false);
+        zb.unknown_nodes.pushBack(pending);
+        auto token = cast(void*)cast(size_t)request;
+        if (!_ezsp_client.send_command!EZSP_LookupEui64ByNodeId(&lookup_eui_response, sender, token))
+            lookup_eui_response(token, EmberStatus.ERR_FATAL, EmberEUI64.init);
+    }
+
     void lookup_eui_response(void* user_data, EmberStatus status, EmberEUI64 eui64)
     {
-        ushort sender = cast(ushort)(cast(size_t)user_data);
-        // the network may have gone down, or come up as another, while the lookup was out
-        if (_coordinator.node_id == 0xFFFE || cast(ushort)(cast(size_t)user_data >> 16) != _coordinator.pan_id)
+        auto zb = get_module!ZigbeeProtocolModule;
+        auto unk = zb.pending_request(user_data);
+        if (!unk)
             return;
-        ZigbeeProtocolModule* mod_zb = get_module!ZigbeeProtocolModule;
-
-        if (status == EmberStatus.SUCCESS)
+        if (_coordinator.node_id == 0xFFFE || unk.pan_id != _coordinator.pan_id)
         {
-            auto n = mod_zb.attach_node(EUI64(eui64[]), _coordinator.pan_id, sender);
-            n.seen();
-            n.via = this;
-            mod_zb.note_awake(n);
+            zb.forget_pending(unk.pan_id, unk.id);
+            return;
         }
+        auto identity = EUI64(eui64[]);
+        if (status == EmberStatus.SUCCESS && identity != EUI64() && !identity.is_zigbee_broadcast)
+            zb.complete_request(*unk, identity);
         else
-            mod_zb.discover_node(this, _coordinator.pan_id, sender);
+        {
+            unk.request = 0;
+            zb.note_work();
+        }
     }
 
     void mac_passthrough_handler(EmberMacPassthroughType message_type, ubyte last_hop_lqi, int8s last_hop_rssi, const(ubyte)[] message) nothrow
@@ -836,13 +853,260 @@ private:
         writeWarningf("TODO: Zigbee custom EZSP frame ignored: length={0}", payload.length);
     }
 
-    void unhandled_message(ubyte sequence, ushort command, const(ubyte)[] message) nothrow
+    void ezsp_message(ubyte sequence, ushort command, const(ubyte)[] message) nothrow
     {
+        import protocol.ezsp : ezsp_deserialise;
+
         switch (command)
         {
+            case EZSP_IncomingSenderEui64Handler.Command:
+                EZSP_IncomingSenderEui64Handler.Response sender;
+                _sender_eui = message.ezsp_deserialise(sender) ? EUI64(sender.senderEui64) : EUI64();
+                break;
+            case EZSP_IncomingMessageHandler.Command:
+                // The sender belongs to this callback even if decoding fails.
+                auto identity = _sender_eui;
+                _sender_eui = EUI64();
+                EZSP_IncomingMessageHandler.Response frame;
+                if (message.ezsp_deserialise(frame))
+                    incoming_message_handler(identity, frame.tupleof);
+                break;
             default:
                 writeErrorf("Zigbee: unhandled EZSP message: x{0,04x}", command);
         }
     }
 
+}
+
+unittest
+{
+    import urt.mem : alloc, free;
+    import manager.device;
+    import manager.series : register_value_format;
+
+    auto clients = Collection!EZSPClient();
+    auto client = clients.create("sender", ObjectFlags.disabled);
+    scope(exit) free(client);
+    scope(exit) clients.remove(client);
+    client.hold_commands_for_test(true);
+    scope(exit) client.hold_commands_for_test(false);
+    auto coord = alloc!ZigbeeCoordinator(CID(2));
+    scope(exit) free(coord);
+    auto radio = alloc!ZigbeeInterface(CID(3));
+    scope(exit) free(radio);
+    enum ushort pan = 0x1234, a = 101, b = 202;
+    auto first = EUI64(2,1,2,3,4,5,6,7);
+    auto second = EUI64(2,1,2,3,4,5,6,8);
+    coord.set_test_pan(pan);
+    scope(exit) coord.set_test_pan(0xFFFF);
+    radio._coordinator = coord;
+    radio._ezsp_client = client;
+    radio.set_ezsp_callbacks(true);
+    scope(exit) radio.set_ezsp_callbacks(false);
+    coord.subscribe_client(client, true);
+    scope(exit) coord.subscribe_client(client, false);
+    auto zb = get_module!ZigbeeProtocolModule;
+
+    void sender(EUI64 eui)
+    {
+        client.inject_callback_for_test(EZSP_IncomingSenderEui64Handler.Command, eui.b[]);
+    }
+
+    void frame(ushort id, ubyte kind = 0, byte strength = -40)
+    {
+        ubyte[19] data = [kind, 4,1, 10,0, 1,1, 0,0, 0,0, 1,
+                          90, cast(ubyte)strength, cast(ubyte)id, cast(ubyte)(id >> 8), 255,255,0];
+        client.inject_callback_for_test(EZSP_IncomingMessageHandler.Command, data[]);
+    }
+
+    void trust_leave(ushort id, EUI64 eui)
+    {
+        ubyte[14] trust;
+        trust[0..2] = id.nativeToLittleEndian;
+        trust[2..10] = eui.b[];
+        trust[10] = EmberDeviceUpdate.DEVICE_LEFT;
+        trust[11] = EmberJoinDecision.NO_ACTION;
+        client.inject_callback_for_test(EZSP_TrustCenterJoinHandler.Command, trust[]);
+    }
+
+    void leave(ushort id, EUI64 eui)
+    {
+        ubyte[13] child;
+        child[2..4] = id.nativeToLittleEndian;
+        child[4..12] = eui.b[];
+        child[12] = EmberNodeType.SLEEPY_END_DEVICE;
+        client.inject_callback_for_test(EZSP_ChildJoinHandler.Command, child[]);
+        trust_leave(id, eui);
+    }
+
+    foreach (i; 0..5)
+    {
+        auto n = zb.attach_node(first, pan, a);
+        if (i != 4)
+            sender(first);
+        if (i == 1)
+            frame(0, EmberIncomingMessageType.MULTICAST_LOOPBACK);
+        else if (i == 2)
+            client.inject_callback_for_test(EZSP_IncomingMessageHandler.Command, null);
+        else
+            frame(a);
+        assert((n.rssi == -40) == (i != 1 && i != 2));
+        auto prior = n.last_seen;
+        leave(a, first);
+        assert(!zb.find_node(pan, a) && !n.available);
+        if (i == 3)
+            sender(second);
+        frame(b);
+        if (i == 3)
+        {
+            assert(!client.queued_count);
+            assert(zb.find_node(pan, b).rssi == -40);
+        }
+        else
+        {
+            assert(client.queued_count == 1 && !zb.find_node(pan, b));
+            client.complete_lookup_for_test(second.b);
+        }
+        frame(b, 0, -66);
+        auto owner = zb.find_node(pan, b);
+        assert(owner && owner.eui == second && owner.rssi == -66);
+        assert(!n.available && n.rssi != -66 && n.last_seen == prior);
+        zb.remove_node(first);
+        zb.remove_node(second);
+    }
+
+    DeviceTable devices;
+    auto n = zb.attach_node(first, pan, a);
+    scope(exit) zb.remove_node(first);
+    auto builder = devices.create("sender-test");
+    n.device = builder.device;
+    auto address = builder.element("status.network.zigbee.address", register_value_format(n.id));
+    address.value = n.id;
+    auto signal = builder.element("status.network.zigbee.rssi", register_value_format!byte());
+    builder.commit();
+    n.seen();
+    leave(a, first);
+    assert(!n.available && address.value.asUint == 0xFFFE && !zb.find_node(pan, a));
+    assert(n.device.online_status == OnlineStatus.offline);
+    sender(first);
+    frame(b, 0, -61);
+    assert(zb.find_node(first) is n && zb.find_node(pan, b) is n);
+    assert(n.id == b && address.value.asUint == b && signal.value.asLong == -61);
+    assert(n.device.online_status == OnlineStatus.online);
+
+    auto other = zb.attach_node(second, pan, a);
+    scope(exit) zb.remove_node(second);
+    leave(a, first);
+    assert(zb.find_node(pan, a) is other && other.id == a);
+    assert(zb.find_node(pan, b) is n && n.device.online_status == OnlineStatus.online);
+    sender(second);
+    frame(b, 0, -72);
+    assert(!zb.find_node(pan, a) && zb.find_node(pan, b) is other);
+    assert(zb.find_node(second) is other && other.id == b && other.rssi == -72);
+    assert(zb.find_node(first) is n && !n.available && n.rssi == -61);
+    assert(address.value.asUint == 0xFFFE && n.device.online_status == OnlineStatus.offline);
+
+    frame(a);
+    assert(client.queued_count == 1);
+    sender(first);
+    frame(a);
+    client.complete_lookup_for_test(second.b);
+    assert(zb.find_node(pan, a) is n && zb.find_node(pan, b) is other);
+    assert(address.value.asUint == a && n.device.online_status == OnlineStatus.online);
+
+    // Traffic without an EUI at the old address cannot confirm that it still belongs to first.
+    enum ushort c = 303;
+    frame(c);
+    frame(c);
+    frame(a, 0, -53);
+    assert(n.rssi == -53);
+    assert(client.queued_count == 1);
+    client.complete_lookup_for_test(first.b);
+    assert(!zb.find_node(pan, a) && zb.find_node(pan, c) is n && zb.find_node(first) is n);
+    assert(n.id == c && address.value.asUint == c && n.device.online_status == OnlineStatus.online);
+
+    // Newer evidence for the same EUI wins even at a different short address.
+    frame(a);
+    sender(first);
+    frame(c);
+    client.complete_lookup_for_test(first.b);
+    assert(!zb.find_node(pan, a) && zb.find_node(pan, c) is n);
+    assert(address.value.asUint == c && n.device.online_status == OnlineStatus.online);
+
+    import protocol.zigbee.controller : ZigbeeController;
+    import protocol.zigbee.zdo : ZDOStatus;
+    auto controller = alloc!ZigbeeController(CID(4));
+    scope(exit) free(controller);
+
+    void* probe()
+    {
+        frame(a);
+        client.complete_lookup_for_test(first.b, EmberStatus.ERR_FATAL);
+        assert(zb.unknown_nodes.length == 1);
+        ref unk = zb.unknown_nodes[0];
+        assert(!unk.request && unk.pan_id == pan && unk.id == a);
+        return cast(void*)cast(size_t)zb.begin_request(unk, true);
+    }
+
+    void answer(void* request, EUI64 eui)
+    {
+        ubyte[10] data;
+        data[0..8] = eui.b[];
+        data[8..10] = a.nativeToLittleEndian;
+        controller.probe_response(ZigbeeResult.success, ZDOStatus.success, data[], request);
+    }
+
+    auto old = probe();
+    sender(first);
+    frame(a);
+    assert(!zb.unknown_nodes.length);
+    answer(old, second);
+    assert(zb.find_node(pan, a) is n && zb.find_node(pan, b) is other && !zb.find_node(pan, c));
+    assert(address.value.asUint == a && n.device.online_status == OnlineStatus.online);
+
+    // A claim followed by a leave must invalidate both kinds of outstanding reply.
+    leave(a, first);
+    frame(a);
+    sender(first);
+    frame(a);
+    leave(a, first);
+    client.complete_lookup_for_test(second.b);
+    assert(!zb.find_node(pan, a) && zb.find_node(pan, b) is other && !n.available);
+    assert(address.value.asUint == 0xFFFE && n.device.online_status == OnlineStatus.offline);
+
+    old = probe();
+    sender(first);
+    frame(a);
+    leave(a, first);
+    auto current = probe();
+    answer(old, second);
+    assert(!zb.find_node(pan, a) && zb.find_node(pan, b) is other && !n.available);
+    assert(address.value.asUint == 0xFFFE && n.device.online_status == OnlineStatus.offline);
+    answer(current, first);
+    assert(!zb.unknown_nodes.length && zb.find_node(pan, a) is n && zb.find_node(first) is n);
+    assert(n.id == a && address.value.asUint == a && n.device.online_status == OnlineStatus.online);
+
+    // A trust-center leave before resolution retires only the outstanding request.
+    leave(a, first);
+    frame(a);
+    trust_leave(a, first);
+    client.complete_lookup_for_test(first.b);
+    assert(!zb.unknown_nodes.length && !zb.find_node(pan, a) && !n.available);
+    assert(address.value.asUint == 0xFFFE && n.device.online_status == OnlineStatus.offline);
+    frame(a);
+    client.complete_lookup_for_test(first.b);
+    assert(zb.find_node(pan, a) is n && address.value.asUint == a && n.device.online_status == OnlineStatus.online);
+
+    leave(a, first);
+    old = probe();
+    trust_leave(a, first);
+    assert(!zb.unknown_nodes.length);
+    current = probe();
+    answer(old, first);
+    assert(!zb.find_node(pan, a) && !n.available && zb.find_node(pan, b) is other);
+    assert(address.value.asUint == 0xFFFE && n.device.online_status == OnlineStatus.offline);
+    answer(current, first);
+    trust_leave(a, second);
+    assert(!zb.unknown_nodes.length && zb.find_node(pan, a) is n && zb.find_node(pan, b) is other);
+    assert(n.id == a && address.value.asUint == a && n.device.online_status == OnlineStatus.online);
 }
