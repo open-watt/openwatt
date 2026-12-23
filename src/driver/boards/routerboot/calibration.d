@@ -1,0 +1,150 @@
+module driver.boards.routerboot.calibration;
+
+version (HapAx2) version = WlanCalibration;
+else version (unittest) version = WlanCalibration;
+version (WlanCalibration):
+
+nothrow @nogc:
+
+size_t unpack_wlan(const(ubyte)[] src, ubyte[] dst)
+{
+    auto bits = WlanBits(src);
+    size_t used;
+    uint previous;
+    while (bits.left())
+    {
+        uint distance;
+        uint length = 1;
+        if (bits.take(1))
+        {
+            if (!bits.left())
+                return 0;
+            if (!bits.take(1))
+            {
+                if (!previous)
+                    return 0;
+                distance = previous;
+                length = bits.count(0, 1);
+            }
+            else
+            {
+                distance = bits.count(4, 0);
+                if (distance > used)
+                    return 0;
+                if (distance)
+                {
+                    previous = distance;
+                    length = bits.count(0, 2);
+                }
+                else
+                {
+                    length = bits.count(4, 12);
+                    // A zero length field also encodes twelve literals when data follows.
+                    if (length == 12 && bits.left() < 96)
+                        return bits.left() < 32 && !bits.take(cast(uint)bits.left()) ? used : 0;
+                }
+            }
+        }
+        if (length > dst.length - used || (!distance && length > bits.left() / 8))
+            return 0;
+        foreach (i; 0 .. length)
+        {
+            dst[used] = distance ? dst[used - distance] : cast(ubyte)bits.take(8);
+            ++used;
+        }
+    }
+    return 0;
+}
+
+size_t unpack_runs(const(ubyte)[] src, ubyte[] dst)
+{
+    size_t used;
+    // The ax2 record includes a trailing byte that does not form a run.
+    while (src.length >= 2)
+    {
+        immutable run = cast(int)cast(byte)src[0];
+        immutable count = cast(size_t)(run < 0 ? -run : run);
+        immutable consume = run < 0 ? count : 1;
+        if (consume > src.length - 1)
+            return 0;
+        if (count > dst.length - used)
+            return 0;
+        src = src[1 .. $];
+        if (run < 0)
+            dst[used .. used + count] = src[0 .. count];
+        else
+            dst[used .. used + count] = src[0];
+        used += count;
+        src = src[consume .. $];
+    }
+    return used;
+}
+
+private:
+
+// RouterBOOT packs bits low first, but puts the high bit of each literal first.
+struct WlanBits
+{
+nothrow @nogc:
+    const(ubyte)[] data;
+    size_t pos;
+
+    size_t left() const => data.length * 8 - pos;
+
+    uint take(uint width)
+    {
+        if (width > left())
+            return uint.max;
+        uint value;
+        foreach (i; 0 .. width)
+        {
+            value = (value << 1) | ((data[pos / 8] >> (pos % 8)) & 1);
+            ++pos;
+        }
+        return value;
+    }
+
+    uint count(uint width, uint base)
+    {
+        // A leading one skips the current range and doubles its size.
+        while (width <= 17 && left())
+        {
+            if (!take(1))
+            {
+                immutable tail = take(width);
+                return tail == uint.max ? uint.max : base + tail;
+            }
+            base += 1u << width;
+            ++width;
+        }
+        return uint.max;
+    }
+}
+
+unittest
+{
+    static immutable ubyte[] overlap = [4, 135, 201, 0, 0];
+    static immutable ubyte[] literals = [3, 0, 0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 61, 0];
+    static immutable ubyte[] truncated = [4, 7];
+    static immutable ubyte[] underflow = [67, 3, 0];
+    static immutable ubyte[] no_history = [25, 0];
+    static immutable ubyte[] overflow = [4, 135, 99, 0, 0];
+    static immutable ubyte[] short_run = [254, 1];
+    static immutable ubyte[] large_run = [13, 1];
+    static immutable ubyte[] mixed = [254, 1, 2, 3, 4];
+    static immutable ubyte[] tail = [3, 5, 0xff];
+    ubyte[12] buf;
+    assert(unpack_wlan(overlap, buf[]) == 5 && buf[0 .. 5] == [65, 65, 65, 65, 65]);
+    assert(unpack_wlan(literals, buf[]) == 12);
+    foreach (i, b; buf)
+        assert(b == i);
+    assert(!unpack_wlan(truncated, buf[]));
+    assert(!unpack_wlan(underflow, buf[]));
+    assert(!unpack_wlan(no_history, buf[]));
+    assert(!unpack_wlan(overflow, buf[0 .. 5]));
+    assert(!unpack_runs(short_run, buf[]));
+    assert(!unpack_runs(large_run, buf[]));
+    assert(unpack_runs(tail, buf[]) == 3);
+    assert(!unpack_runs(tail[2 .. $], buf[]));
+    assert(unpack_runs(mixed, buf[]) == 5 && buf[0 .. 5] == [1, 2, 4, 4, 4]);
+}
