@@ -238,6 +238,11 @@ ModuleRegistration[] collect_modules()
     result ~= collect_module!(protocol.cpc)();
     result ~= collect_module!(protocol.dhcp)();
     result ~= collect_module!(protocol.dns)();
+    static if (has!"mdns")
+    {
+        import protocol.dns.mdns;
+        result ~= collect_module!(protocol.dns.mdns)();
+    }
     result ~= collect_module!(protocol.esphome)();
     result ~= collect_module!(protocol.ezsp)();
     result ~= collect_module!(protocol.goodwe)();

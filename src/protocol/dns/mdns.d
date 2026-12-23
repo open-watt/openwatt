@@ -1,0 +1,2825 @@
+module protocol.dns.mdns;
+
+version (mdns):
+
+import manager.features : has;
+
+static if (has!"inet6"):
+
+import urt.array;
+import urt.endian : nativeToBigEndian;
+import urt.inet;
+import urt.lifetime : move;
+import urt.log : Log;
+import urt.mem;
+import urt.meta : AliasSeq;
+import urt.string : String;
+import urt.rand : rand;
+import urt.time;
+import urt.traits : is_trivial;
+
+import manager : g_app;
+import manager.base;
+import manager.collection : Collection, CollectionEvent, CollectionType, collection_type_info;
+import manager.plugin;
+import manager.system : system_hostname = hostname;
+
+import protocol.dns.message;
+import protocol.ip.address : IPv6Address;
+
+import router.iface;
+import router.iface.endpoint : UDPEndpoint, UDPReceiveInfo, udp_open;
+
+nothrow @nogc:
+
+
+enum IPv6Addr mdns_address = IPv6AddrLit!"ff02::fb";
+enum ushort mdns_port = 5353;
+
+enum MDNSEvent : ubyte
+{
+    established,
+    conflict,
+    failed
+}
+
+// A failed set's handles are freed when the handler returns; a withdrawn host or service stays valid until it is removed.
+alias MDNSEventHandler = void delegate(MDNSAdvert* advert, MDNSEvent event, MDNSHost* host, MDNSService* service) nothrow @nogc;
+
+struct MDNSAdvert
+{
+private:
+    MDNSAdvert* next;
+    LinkState* link;
+    MDNSEventHandler on_event;
+    uint next_probe;
+    Phase phase;
+    MDNSEvent outcome;
+    ubyte probes_sent;
+    bool device;
+}
+
+struct MDNSHost
+{
+    this(this) @disable;
+private:
+    Item item;
+    Array!ubyte addrs;
+}
+
+struct MDNSService
+{
+    this(this) @disable;
+private:
+    Item item;
+    MDNSHost* host;
+    Array!ubyte srv;
+    Array!ubyte txt;
+    Array!ubyte subtypes;
+    Array!ulong subtype_sent;
+}
+
+
+__gshared Responder mdns;
+
+struct MDNSModule
+{
+    mixin DeclareStaticModule!"protocol.mdns";
+    static __gshared MDNSModule module_state;
+nothrow @nogc:
+
+    void init()
+    {
+        g_app.console.register_collection!MDNSServer();
+    }
+
+    void update()
+    {
+        Collection!MDNSServer().update_all();
+    }
+}
+
+
+class MDNSServer : ActiveObject
+{
+    alias Properties = AliasSeq!(Prop!("interfaces", interfaces),
+                                 Prop!("hostname", hostname));
+nothrow @nogc:
+
+    enum type_name = "mdns-server";
+    enum path = "/protocol/mdns/server";
+    enum collection_id = CollectionType.mdns_server;
+    enum singleton = true;
+
+    this(CID id, ObjectFlags flags = ObjectFlags.none)
+    {
+        super(collection_type_info!MDNSServer, id, flags);
+    }
+
+    ~this() {}
+
+    final inout(ObjectRef!BaseInterface)[] interfaces() inout pure
+        => _interfaces[];
+
+    final void interfaces(BaseInterface[] value...)
+    {
+        _interfaces.clear();
+        foreach (iface; value)
+            if (iface)
+                _interfaces.emplaceBack(iface);
+        mark_set!(typeof(this), "interfaces")();
+        restart();
+    }
+
+    final ref const(String) hostname() const pure
+        => _hostname;
+
+    final const(char)[] hostname(String value)
+    {
+        if (value.length > 63)
+            return "hostname exceeds 63 bytes";
+        _hostname = value.move;
+        mark_set!(typeof(this), "hostname")();
+        restart();
+        return null;
+    }
+
+protected:
+
+    override const(char)[] status_detail() const pure
+        => failure;
+
+    override CompletionStatus startup()
+    {
+        active_name = _hostname.length ? _hostname : system_hostname;
+        if (!active_name.length || active_name.length > 63)
+        {
+            failure = "mDNS hostname must contain 1 to 63 bytes";
+            return CompletionStatus.error;
+        }
+        InetAddress local = InetAddress(IPv6Addr.any, mdns_port);
+        ep = udp_open(&local, null, &recv);
+        if (!ep)
+        {
+            failure = "Cannot bind UDP port 5353";
+            return CompletionStatus.error;
+        }
+        failure = null;
+        Collection!IPv6Address().subscribe(&address_event);
+        mdns.start(this);
+        return CompletionStatus.complete;
+    }
+
+    override CompletionStatus shutdown()
+    {
+        if (ep)
+        {
+            mdns.stop();
+            Collection!IPv6Address().unsubscribe(&address_event);
+            g_app.cancel(&timer);
+            ep.close();
+            ep = null;
+        }
+        return CompletionStatus.complete;
+    }
+
+    const(char)[] device_name()
+        => active_name[];
+
+    bool eligible(BaseInterface link)
+    {
+        if (!link.running || !link.link_up)
+            return false;
+        if (!_interfaces.length)
+            return true;
+        foreach (ref iface; _interfaces[])
+            if (iface.get is link)
+                return true;
+        return false;
+    }
+
+    bool join(BaseInterface link)
+    {
+        if (ep.join(mdns_address, link))
+            return true;
+        log.error("cannot join ff02::fb on ", link.name);
+        return false;
+    }
+
+    void leave(BaseInterface link)
+    {
+        if (ep)
+            ep.leave(mdns_address, link);
+    }
+
+    bool send(BaseInterface link, ref const InetAddress dst, const(ubyte)[] message)
+        => ep && ep.sendto(message, dst, link) == message.length;
+
+    void wake(MonoTime when)
+    {
+        g_app.cancel(&timer);
+        if (when)
+            g_app.schedule(when, &timer);
+    }
+
+    MonoTime clock()
+        => getTime();
+
+private:
+
+    Array!(ObjectRef!BaseInterface) _interfaces;
+    String _hostname;
+    String active_name;
+    const(char)[] failure;
+    UDPEndpoint* ep;
+
+    void timer(MonoTime)
+    {
+        mdns.tick(getTime());
+    }
+
+    void recv(UDPEndpoint*, const(void)[] data, ref UDPReceiveInfo info)
+    {
+        mdns.receive(cast(const(ubyte)[])data, info.source, info.destination, info.ingress, getTime());
+    }
+
+    void address_event(BaseObject, CollectionEvent)
+    {
+        mdns.addresses_changed(getTime());
+    }
+}
+
+private:
+
+alias log = Log!"mdns";
+
+enum uint probe_interval = 250;
+enum Duration rate_limit = 1.seconds;
+enum uint device_ttl = 120;
+enum ubyte probe_count = 3;
+enum ubyte announce_count = 2;
+enum size_t max_message = 1440;
+enum size_t max_addresses = 32;
+enum size_t max_own_addresses = 16;
+enum size_t max_subtypes = 32 - UnitIndex.subtype;
+
+static immutable ubyte[] services_name = cast(immutable(ubyte)[])"\x09_services\x07_dns-sd\x04_udp\x05local\x00";
+static immutable ubyte[] subtype_infix = cast(immutable(ubyte)[])"\x04_sub";
+static immutable ubyte[1] empty_txt = [ 0 ];
+
+enum ItemState : ubyte
+{
+    pending,
+    probing,
+    discarded,
+    live,
+    restarting,
+    withdrawn
+}
+
+enum Kind : ubyte
+{
+    host,
+    service
+}
+
+enum Phase : ubyte
+{
+    idle,
+    waiting,
+    probing,
+    reported
+}
+
+enum Send : ubyte
+{
+    multicast,
+    unicast,
+    probe,
+    goodbye,
+    legacy
+}
+
+enum Free : ubyte
+{
+    all,
+    unpublished,
+    discarded
+}
+
+enum Match : ubyte
+{
+    question,
+    known,
+    response
+}
+
+enum UnitIndex : uint
+{
+    instance,
+    services,
+    srv,
+    txt,
+    subtype
+}
+
+enum uint services_ptr = 1u << UnitIndex.services;
+enum uint srv_unit = 1u << UnitIndex.srv;
+enum uint txt_unit = 1u << UnitIndex.txt;
+enum uint shared_units = ~(srv_unit | txt_unit);
+
+struct Item
+{
+    Item* next;
+    MDNSAdvert* pub;
+    Array!ubyte name;
+    uint ttl;
+    uint answer;
+    uint additional;
+    uint written;
+    uint deferred;
+    uint announce_due;
+    ItemState state;
+    Kind kind;
+    ubyte announcements;
+    MDNSEvent report;
+    ulong[UnitIndex.subtype] sent;  // full ticks: an idle record can outlive the millisecond clock.
+}
+
+struct Unit
+{
+    const(ubyte)[] owner;
+    const(ubyte)[] data;
+    DNSType type;
+}
+
+static assert(is_trivial!Unit);
+
+struct LinkState
+{
+nothrow @nogc:
+
+    LinkState* next;
+    BaseInterface object;
+    Item* items;
+    MDNSHost device;
+    uint deferred_due;
+    uint zone;
+    uint adverts;
+    uint device_users;
+    bool deferred;
+    bool joined;
+}
+
+struct Responder
+{
+nothrow @nogc:
+
+    MDNSAdvert* open(BaseInterface link, MDNSEventHandler on_event)
+    {
+        if (!link || !on_event)
+            return null;
+        LinkState* ls = links;
+        while (ls && ls.object !is link)
+            ls = ls.next;
+        if (!ls)
+        {
+            ls = alloc!LinkState();
+            ls.object = link;
+            ls.zone = link.scope_id;
+            ls.items = &ls.device.item;
+            ls.device.item.ttl = device_ttl;
+            configure(ls);
+            link.subscribe(&link_signal);
+            ls.next = links;
+            links = ls;
+        }
+        ++ls.adverts;
+        MDNSAdvert* p = alloc!MDNSAdvert();
+        p.link = ls;
+        p.on_event = on_event;
+        p.next = adverts;
+        adverts = p;
+        return p;
+    }
+
+    void close(MDNSAdvert* p)
+    {
+        if (!p)
+            return;
+        sync_time();
+        release_device(p);
+        LinkState* ls = p.link;
+        for (Item* it = ls.items; it; it = it.next)
+            if (it.pub is p)
+                retire(it);
+        goodbye(ls);
+        free_items(ls, p, null, Free.all);
+
+        for (MDNSAdvert** pp = &adverts; *pp; pp = &(*pp).next)
+        {
+            if (*pp is p)
+            {
+                *pp = p.next;
+                break;
+            }
+        }
+        if (--ls.adverts == 0)
+        {
+            for (LinkState** lp = &links; *lp; lp = &(*lp).next)
+            {
+                if (*lp is ls)
+                {
+                    *lp = ls.next;
+                    break;
+                }
+            }
+            if (BaseInterface link = ls.object)
+            {
+                link.unsubscribe(&link_signal);
+                if (ls.joined)
+                    transport.leave(link);
+            }
+            free(ls);
+        }
+        free(p);
+        rearm();
+    }
+
+    MDNSHost* add_host(MDNSAdvert* p, const(char)[] name, const(InetAddress)[] addrs, Duration ttl)
+    {
+        if (!p || addrs.length > max_addresses)
+            return null;
+        MDNSHost* h = alloc!MDNSHost();
+        if (!local_name(h.item.name, name, null))
+        {
+            free(h);
+            return null;
+        }
+        if (!append_addresses(h.addrs, addrs))
+        {
+            free(h);
+            return null;
+        }
+        append(p, &h.item, Kind.host, ttl);
+        return h;
+    }
+
+    MDNSService* add_service(MDNSAdvert* p, const(char)[] instance, const(char)[] type, MDNSHost* host, ushort port, const(ubyte)[] txt, const(const(char)[])[] subtypes, Duration ttl)
+    {
+        if (!p || !type.length)
+            return null;
+        LinkState* ls = p.link;
+        if (!host)
+            host = &ls.device;
+        else if (host.item.pub !is p || host.item.state == ItemState.discarded || host.item.state == ItemState.withdrawn)
+            return null;
+        if (host !is &ls.device && !host.item.name.length)
+            return null;
+        MDNSService* s = alloc!MDNSService();
+        if (!local_name(s.item.name, instance, type) || !subtype_labels(s, subtypes, s.subtypes))
+        {
+            free(s);
+            return null;
+        }
+        s.subtype_sent.resize(subtypes.length);
+        s.host = host;
+        s.srv.resize(6);
+        s.srv ~= host.item.name[];
+        set_port(s, port);
+        s.txt ~= txt.length ? txt : empty_txt[];
+        if (host is &ls.device)
+            ++ls.device_users;
+        for (Item* it = ls.items; it; it = it.next)
+        {
+            if (same_type(it, s))
+            {
+                s.item.sent[UnitIndex.services] = it.sent[UnitIndex.services];
+                break;
+            }
+        }
+        append(p, &s.item, Kind.service, ttl);
+        return s;
+    }
+
+    bool publish(MDNSAdvert* p)
+    {
+        if (!p || p.phase != Phase.idle)
+            return false;
+        sync_time();
+        LinkState* ls = p.link;
+        bool any;
+        for (Item* it = ls.items; it; it = it.next)
+        {
+            if (it.pub !is p || it.state != ItemState.pending)
+                continue;
+            it.state = ItemState.probing;
+            any = true;
+            if (it.kind == Kind.service && service(it).host is &ls.device && ls.device.item.state != ItemState.live)
+                p.device = true;
+        }
+        if (!any)
+            return false;
+        begin(p);
+        rearm();
+        return true;
+    }
+
+    void cancel(MDNSAdvert* p)
+    {
+        if (!p)
+            return;
+        sync_time();
+        p.phase = Phase.idle;
+        release_device(p);
+        free_items(p.link, p, null, Free.unpublished);
+        resume_prior(p);
+        rearm();
+    }
+
+    bool update_host(MDNSHost* h, const(InetAddress)[] addrs, Duration ttl)
+    {
+        if (!h || !h.item.pub || !updatable(&h.item) || addrs.length > max_addresses)
+            return false;
+        sync_time();
+        Array!ubyte fresh;
+        if (!append_addresses(fresh, addrs))
+            return false;
+        set_addresses(h.item.pub.link, h, fresh, ttl_seconds(ttl));
+        rearm();
+        return true;
+    }
+
+    bool update_service(MDNSService* s, ushort port, const(ubyte)[] txt, Duration ttl)
+    {
+        if (!s || !updatable(&s.item))
+            return false;
+        if (!txt.length)
+            txt = empty_txt[];
+        if (!probe_fits(s, txt.length))
+            return false;
+        set_port(s, port);
+        s.txt.clear();
+        s.txt ~= txt;
+        s.item.ttl = ttl_seconds(ttl);
+        sync_time();
+        announce(&s.item);
+        rearm();
+        return true;
+    }
+
+    bool set_subtypes(MDNSService* s, const(const(char)[])[] subtypes)
+    {
+        if (!s || !updatable(&s.item))
+            return false;
+        Array!ubyte fresh;
+        if (!subtype_labels(s, subtypes, fresh))
+            return false;
+        Array!ulong sent;
+        sent.resize(subtypes.length);
+        uint gone;
+        foreach (i, when; s.subtype_sent[])
+        {
+            size_t j = find_label(fresh[], label_at(s.subtypes[], i));
+            if (j == size_t.max)
+                gone |= 1u << (UnitIndex.subtype + i);
+            else
+                sent[][j] = when;
+        }
+        sync_time();
+        if (s.item.state == ItemState.live)
+        {
+            s.item.answer = gone;
+            goodbye(s.item.pub.link);
+        }
+        move(fresh, s.subtypes);
+        move(sent, s.subtype_sent);
+        announce(&s.item);
+        rearm();
+        return true;
+    }
+
+    void remove(MDNSHost* h)
+        => remove(cast(Item*)h);
+
+    void remove(MDNSService* s)
+        => remove(cast(Item*)s);
+
+private:
+
+    MDNSServer transport;
+    LinkState* links;
+    MDNSAdvert* adverts;
+    ulong ticks;
+    uint now;
+    uint armed;
+    bool scheduled;
+    bool refresh;
+    bool reports;
+
+    void resume_prior(MDNSAdvert* p)
+    {
+        bool resume;
+        for (Item* it = p.link.items; it; it = it.next)
+        {
+            if (it.pub !is p || it.state != ItemState.restarting)
+                continue;
+            resume = true;
+            if (it.kind == Kind.service && service(it).host is &p.link.device)
+                p.device = true;
+        }
+        if (resume)
+            begin(p);
+    }
+
+    void begin(MDNSAdvert* p)
+    {
+        LinkState* ls = p.link;
+        p.phase = Phase.waiting;
+        if (!ls.object)
+        {
+            report(p, MDNSEvent.failed);
+            return;
+        }
+        if (!ls.joined)
+            return;
+        if (p.device && ls.device.item.state == ItemState.pending)
+        {
+            ls.device.item.state = ItemState.probing;
+            ls.device.addrs.clear();
+            link_addresses(ls, ls.device.addrs);
+        }
+        p.phase = Phase.probing;
+        p.probes_sent = 0;
+        p.next_probe = jitter(now, 0, 250);
+
+        bool conflict, fits = true;
+        for (Item* it = ls.items; it; it = it.next)
+        {
+            if (!subject(p, it))
+                continue;
+            if (it !is &ls.device.item && taken(ls, it))
+                conflict = true;
+            if (it.kind == Kind.service)
+                fits &= probe_fits(service(it), service(it).txt.length);
+        }
+        if (!fits || (p.device && ls.device.item.state == ItemState.withdrawn))
+            report(p, MDNSEvent.failed);
+        else if (conflict)
+            report(p, MDNSEvent.conflict);
+    }
+
+    void remove(Item* it)
+    {
+        if (!it || !it.pub || it.state < ItemState.live)
+            return;
+        sync_time();
+        LinkState* ls = it.pub.link;
+        retire(it);
+        goodbye(ls);
+        free_items(ls, null, it, Free.all);
+        rearm();
+    }
+
+    void start(MDNSServer server)
+    {
+        transport = server;
+        set_time(server.clock());
+        for (LinkState* ls = links; ls; ls = ls.next)
+            configure(ls);
+        rearm();
+    }
+
+    void stop()
+    {
+        for (LinkState* ls = links; ls; ls = ls.next)
+            suspend_link(ls);
+        transport.wake(MonoTime());
+        transport = null;
+        scheduled = false;
+    }
+
+    void configure(LinkState* ls)
+    {
+        auto name = transport ? transport.device_name() : system_hostname[];
+        ls.device.item.name.clear();
+        local_name(ls.device.item.name, name, null);
+        for (Item* it = ls.items; it; it = it.next)
+        {
+            if (it.kind == Kind.service && service(it).host is &ls.device)
+            {
+                MDNSService* s = service(it);
+                s.srv.resize(6);
+                s.srv ~= ls.device.item.name[];
+            }
+        }
+        if (ls.object)
+        {
+            if (!transport || !transport.eligible(ls.object) || !transport.join(ls.object))
+                return;
+            ls.zone = ls.object.scope_id;
+            ls.joined = true;
+        }
+        for (MDNSAdvert* p = adverts; p; p = p.next)
+            if (p.link is ls && p.phase == Phase.waiting)
+                begin(p);
+    }
+
+    void suspend_link(LinkState* ls)
+    {
+        if (!ls.joined)
+            return;
+        ls.deferred = false;
+        for (Item* it = ls.items; it; it = it.next)
+        {
+            it.deferred = 0;
+            it.announcements = 0;
+            it.sent[] = 0;
+            if (it.kind == Kind.service)
+                foreach (ref when; service(it).subtype_sent[])
+                    when = 0;
+            if (it.state == ItemState.live)
+            {
+                it.answer = all_units(it);
+                it.state = ItemState.restarting;
+            }
+            if (!it.pub || !probing(it))
+                continue;
+            MDNSAdvert* p = it.pub;
+            if (p.phase == Phase.reported && p.outcome != MDNSEvent.established)
+                continue;
+            p.phase = Phase.waiting;
+            if (it.kind == Kind.service && service(it).host is &ls.device)
+                p.device = true;
+        }
+        goodbye(ls);
+        if (ls.device.item.state != ItemState.withdrawn)
+            ls.device.item.state = ItemState.pending;
+        if (ls.object)
+            transport.leave(ls.object);
+        ls.joined = false;
+    }
+
+    void link_signal(ActiveObject link, StateSignal signal)
+    {
+        LinkState* ls = links;
+        while (ls && ls.object !is link)
+            ls = ls.next;
+        if (!ls)
+            return;
+        if (signal == StateSignal.destroyed)
+            ls.object = null;
+        if (!transport)
+            return;
+        set_time(transport.clock());
+        if (!ls.object || signal == StateSignal.offline || signal == StateSignal.link_down)
+            suspend_link(ls);
+        if (!ls.object || (!ls.joined && (signal == StateSignal.online || signal == StateSignal.link_up)))
+            configure(ls);
+        rearm();
+    }
+
+    void receive(const(ubyte)[] data, ref const InetAddress source, ref const InetAddress destination, BaseInterface ingress, MonoTime time)
+    {
+        LinkState* ls = links;
+        while (ls && (!ingress || ls.object !is ingress))
+            ls = ls.next;
+        if (!ls || !ls.joined || source.family != AddressFamily.ipv6)
+            return;
+        set_time(time);
+        bool multicast = destination.family == AddressFamily.ipv6 && destination._a.ipv6.addr.is_multicast;
+        // RFC 6762 section 11: a packet to ff02::fb came from this link whatever its source prefix.
+        if (multicast ? destination._a.ipv6.addr != mdns_address : !on_link(ls, source._a.ipv6.addr))
+            return;
+        DNSReader start;
+        if (!start.open(data) || (start.flags & DNSFlags.OPCODE) != 0)
+            return;
+        DNSReader check = start;
+        if (check.validate() <= 0)
+            return;
+        if (!(start.flags & DNSFlags.QR))
+            incoming_query(ls, start, source);
+        else if (source._a.ipv6.port == mdns_port && !owns(ls, source._a.ipv6.addr, true))
+        {
+            DNSReader rd = start;
+            rd.skip_questions();
+            scan(ls, rd, Match.response);
+        }
+        rearm();
+    }
+
+    void addresses_changed(MonoTime time)
+    {
+        set_time(time);
+        refresh = true;
+        rearm();
+    }
+
+    void tick(MonoTime time)
+    {
+        set_time(time);
+        scheduled = false;
+        if (refresh)
+        {
+            refresh = false;
+            for (LinkState* ls = links; ls; ls = ls.next)
+            {
+                if (!ls.joined && ls.object)
+                    configure(ls);
+                MDNSHost* device = &ls.device;
+                if (device.item.state != ItemState.live && device.item.state != ItemState.probing)
+                    continue;
+                Array!ubyte current;
+                link_addresses(ls, current);
+                if (device.item.state == ItemState.live)
+                    set_addresses(ls, device, current, device_ttl);
+                else if (current[] != device.addrs[])
+                {
+                    move(current, device.addrs);
+                    for (MDNSAdvert* p = adverts; p; p = p.next)
+                        if (p.link is ls && p.device && p.phase == Phase.probing)
+                            p.probes_sent = 0;
+                }
+            }
+        }
+        for (MDNSAdvert* p = adverts; p; p = p.next)
+        {
+            if (p.phase != Phase.probing || before(now, p.next_probe))
+                continue;
+            if (p.probes_sent < probe_count)
+            {
+                if (!send_probe(p))
+                {
+                    p.next_probe = now + 1000;
+                    continue;
+                }
+                ++p.probes_sent;
+                p.next_probe = now + probe_interval;
+            }
+            else
+                report(p, MDNSEvent.established);
+        }
+
+        for (LinkState* ls = links; ls; ls = ls.next)
+        {
+            if (ls.deferred && !before(now, ls.deferred_due))
+            {
+                ls.deferred = false;
+                for (Item* it = ls.items; it; it = it.next)
+                {
+                    if (it.state == ItemState.live)
+                        it.answer = it.deferred;
+                    it.deferred = 0;
+                }
+                multicast(ls, true);
+            }
+            bool due;
+            for (Item* it = ls.items; it; it = it.next)
+            {
+                if (it.state != ItemState.live || !it.announcements || before(now, it.announce_due))
+                    continue;
+                it.answer = all_units(it);
+                --it.announcements;
+                it.announce_due = now + 1000;
+                due = true;
+            }
+            if (due)
+                multicast(ls, false);
+        }
+
+        while (reports)
+            reports = settle_one() || report_one();
+        rearm();
+    }
+
+private:
+
+    void sync_time()
+    {
+        if (transport)
+            set_time(transport.clock());
+    }
+
+    void set_time(MonoTime time)
+    {
+        ticks = time.ticks;
+        now = millis(time);
+    }
+
+    void rearm()
+    {
+        if (!transport)
+            return;
+        int delay = int.max;
+        if (reports || refresh)
+            delay = 0;
+        for (MDNSAdvert* p = adverts; p; p = p.next)
+            if (p.phase == Phase.probing)
+                sooner(delay, now, p.next_probe);
+        for (LinkState* ls = links; ls; ls = ls.next)
+        {
+            if (ls.deferred)
+                sooner(delay, now, ls.deferred_due);
+            for (Item* it = ls.items; it; it = it.next)
+                if (it.announcements)
+                    sooner(delay, now, it.announce_due);
+        }
+        bool pending = delay != int.max;
+        uint next = now + delay;
+        if (scheduled == pending && (!pending || next == armed))
+            return;
+        scheduled = pending;
+        armed = next;
+        transport.wake(pending ? MonoTime(ticks) + delay.msecs : MonoTime());
+    }
+
+    void report(MDNSAdvert* p, MDNSEvent event)
+    {
+        if (p.phase != Phase.probing && p.phase != Phase.waiting)
+            return;
+        p.phase = Phase.reported;
+        p.outcome = event;
+        reports = true;
+    }
+
+    bool settle_one()
+    {
+        MDNSAdvert* p = adverts;
+        while (p && p.phase != Phase.reported)
+            p = p.next;
+        if (!p)
+            return false;
+        LinkState* ls = p.link;
+        MDNSEvent event = p.outcome;
+        if (event == MDNSEvent.established && !ready(p))
+            event = MDNSEvent.failed;
+        bool success = event == MDNSEvent.established;
+        bool added;
+        for (Item* it = ls.items; it; it = it.next)
+        {
+            if (it.pub !is p || !probing(it))
+                continue;
+            if (success)
+            {
+                it.state = ItemState.live;
+                announce(it);
+            }
+            else if (it.state == ItemState.probing)
+            {
+                it.state = ItemState.discarded;
+                added = true;
+            }
+        }
+        if (p.device && success && ls.device.item.state == ItemState.probing)
+        {
+            ls.device.item.state = ItemState.live;
+            announce(&ls.device.item);
+        }
+        p.phase = Phase.idle;
+        release_device(p);
+        if (!success && !added)
+        {
+            for (Item* it = ls.items; it; it = it.next)
+            {
+                if (it.pub is p && it.state == ItemState.restarting)
+                {
+                    it.state = ItemState.withdrawn;
+                    it.report = event;
+                }
+            }
+            return true;
+        }
+        if (added)
+            resume_prior(p);
+        p.on_event(p, event, null, null);
+        if (added)
+            for (LinkState* link = links; link; link = link.next)
+                free_items(link, null, null, Free.discarded);
+        return true;
+    }
+
+    bool report_one()
+    {
+        for (LinkState* ls = links; ls; ls = ls.next)
+        {
+            for (Item* it = ls.items; it; it = it.next)
+            {
+                if (it.report == MDNSEvent.established)
+                    continue;
+                MDNSEvent event = it.report;
+                it.report = MDNSEvent.established;
+                bool is_host = it.kind == Kind.host;
+                it.pub.on_event(it.pub, event, is_host ? host(it) : null, is_host ? null : service(it));
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void release_device(MDNSAdvert* p)
+    {
+        if (!p.device)
+            return;
+        p.device = false;
+        LinkState* ls = p.link;
+        for (MDNSAdvert* other = adverts; other; other = other.next)
+            if (other.link is ls && other.device)
+                return;
+        if (ls.device.item.state == ItemState.probing)
+            ls.device.item.state = ItemState.pending;
+    }
+
+    bool ready(MDNSAdvert* p)
+    {
+        LinkState* ls = p.link;
+        if (!ls.object)
+            return false;
+        for (Item* it = ls.items; it; it = it.next)
+        {
+            if (it.pub !is p || it.kind != Kind.service || !probing(it))
+                continue;
+            MDNSHost* h = service(it).host;
+            if (!h || (h.item.state != ItemState.live && !subject(p, &h.item)))
+                return false;
+        }
+        return true;
+    }
+
+    bool send_probe(MDNSAdvert* p)
+    {
+        LinkState* ls = p.link;
+        BaseInterface link = ls.object;
+        if (!link)
+            return false;
+        size_t total;
+        for (Item* it = ls.items; it; it = it.next)
+            total += subject(p, it);
+        ubyte[max_message] buffer = void;
+        InetAddress group = mdns_group(ls);
+        size_t first = 0;
+        while (first < total)
+        {
+            size_t count = 1;
+            while (first + count < total && probe_message(p, first, count + 1, buffer[]))
+                ++count;
+            size_t length = probe_message(p, first, count, buffer[]);
+            if (!length || !transport.send(link, group, buffer[0 .. length]))
+                return false;
+            first += count;
+        }
+        return true;
+    }
+
+    size_t probe_message(MDNSAdvert* p, size_t first, size_t count, ubyte[] buffer)
+    {
+        DNSWriter w = DNSWriter(buffer, 0, 0);
+        foreach (pass; 0 .. 2)
+        {
+            size_t i;
+            for (Item* it = p.link.items; it; it = it.next)
+            {
+                if (!subject(p, it))
+                    continue;
+                if (i >= first && i < first + count)
+                {
+                    if (!pass)
+                        w.question(it.name[], DNSType.ANY, DNSClass.IN | 0x8000);
+                    else
+                        foreach (k; 0 .. units(it))
+                            if (unique(it, k))
+                                put_unit(w, it, k, DNSSection.authority, Send.probe);
+                }
+                ++i;
+            }
+        }
+        return w.message().length;
+    }
+
+    void incoming_query(LinkState* ls, ref const DNSReader start, ref const InetAddress source)
+    {
+        bool probe = start.count[DNSSection.authority] != 0;
+        if (probe)
+        {
+            for (MDNSAdvert* p = adverts; p; p = p.next)
+            {
+                if (p.link is ls && p.phase == Phase.probing && loses_tiebreak(p, start))
+                {
+                    p.probes_sent = 0;
+                    p.next_probe = now + 1000;
+                }
+            }
+        }
+
+        DNSReader rd;
+        rd.open(start.message);
+        bool unicast = on_link(ls, source._a.ipv6.addr);
+        bool any;
+        foreach (i; 0 .. rd.count[DNSSection.question])
+        {
+            DNSQuestion q;
+            rd.question(q);
+            if (q.class_ != DNSClass.IN && q.class_ != DNSClass.ANY)
+                continue;
+            ubyte[max_name] name = void;
+            if (match(ls, name[0 .. name_at(rd.message, q.name, name[])], q.type, null, 0, Match.question))
+            {
+                any = true;
+                unicast &= q.unicast;
+            }
+        }
+        if (!any)
+            return;
+        scan(ls, rd, Match.known);
+
+        bool marked, delay;
+        for (Item* it = ls.items; it; it = it.next)
+        {
+            // A partial address set would flush the known addresses from the querier's cache.
+            if (it.kind == Kind.host && it.answer)
+                it.answer = all_units(it);
+            if (it.answer)
+                marked = true;
+            if (it.kind == Kind.service && (it.answer & shared_units))
+                delay = true;
+        }
+        bool legacy = source._a.ipv6.port != mdns_port;
+        if (legacy || unicast)
+        {
+            add_additionals(ls);
+            transmit(ls, legacy ? Send.legacy : Send.unicast, &source, legacy ? start.message : null);
+            return;
+        }
+        if (marked && !delay)
+        {
+            multicast(ls, true, probe);
+            return;
+        }
+        for (Item* it = ls.items; it; it = it.next)
+        {
+            it.deferred |= it.answer;
+            it.answer = 0;
+        }
+        if (marked && !ls.deferred)
+        {
+            ls.deferred_due = jitter(now, 20, 101);
+            ls.deferred = true;
+        }
+    }
+
+    void scan(LinkState* ls, ref DNSReader rd, Match action)
+    {
+        uint sections = action == Match.known ? 1 << DNSSection.answer : 1 << DNSSection.answer | 1 << DNSSection.additional;
+        uint min_ttl = action != Match.known;
+        while (rd.more())
+        {
+            DNSRecord rec;
+            rd.record(rec);
+            if (rec.class_ != DNSClass.IN || !(sections & (1 << rec.section)) || rec.ttl < min_ttl)
+                continue;
+            ubyte[max_name] name = void;
+            ubyte[max_rdata] buffer = void;
+            match(ls, name[0 .. name_at(rd.message, rec.name, name[])], rec.type, record_data(rd.message, rec, buffer), rec.ttl, action);
+        }
+    }
+
+    bool match(LinkState* ls, const(ubyte)[] owner, DNSType type, const(ubyte)[] data, uint ttl, Match action)
+    {
+        bool any;
+        ubyte[max_name] buffer = void;
+        for (Item* it = ls.items; it; it = it.next)
+        {
+            bool checking = probing(it);
+            if (it.state != ItemState.live && !(checking && action == Match.response))
+                continue;
+            bool named, typed, same;
+            foreach (k; 0 .. units(it))
+            {
+                Unit u = unit(it, k, buffer);
+                if (!wire_equal(owner, u.owner))
+                    continue;
+                bool equal = u.type == type && u.data == data;
+                if (action == Match.question)
+                {
+                    if (u.type == type || type == DNSType.ANY)
+                    {
+                        it.answer |= 1u << k;
+                        any = true;
+                    }
+                }
+                else if (action == Match.known)
+                {
+                    if (equal && ulong(ttl) * 2 >= it.ttl)
+                        it.answer &= ~(1u << k);
+                }
+                else if (unique(it, k))
+                {
+                    named = true;
+                    typed |= u.type == type;
+                    same |= equal;
+                }
+            }
+            if (!named || same || !(checking || typed))
+                continue;
+            if (!checking)
+                withdraw(ls, it);
+            else
+                for (MDNSAdvert* p = adverts; p; p = p.next)
+                    if (p.link is ls && subject(p, it))
+                        report(p, MDNSEvent.conflict);
+        }
+        return any;
+    }
+
+    void withdraw(LinkState* ls, Item* it)
+    {
+        retire(it);
+        if (it.pub)
+            it.report = MDNSEvent.conflict;
+        if (it is &ls.device.item)
+        {
+            for (Item* t = ls.items; t; t = t.next)
+            {
+                if (t.kind == Kind.service && service(t).host is &ls.device && t.state == ItemState.live)
+                {
+                    retire(t);
+                    t.report = MDNSEvent.conflict;
+                }
+            }
+        }
+        reports = true;
+        goodbye(ls);
+    }
+
+    bool loses_tiebreak(MDNSAdvert* p, ref const DNSReader start)
+    {
+        for (Item* it = p.link.items; it; it = it.next)
+        {
+            if (!subject(p, it))
+                continue;
+            DNSReader rd;
+            rd.open(start.message);
+            if (asks(rd, it.name[]) && peer_wins(rd.message, it))
+                return true;
+        }
+        return false;
+    }
+
+    void add_additionals(LinkState* ls)
+    {
+        for (Item* it = ls.items; it; it = it.next)
+        {
+            if (it.kind != Kind.service)
+                continue;
+            uint answer = it.answer;
+            if (answer & ~(services_ptr | srv_unit | txt_unit))
+                it.additional |= srv_unit | txt_unit;
+            MDNSHost* h = service(it).host;
+            if ((answer & ~(services_ptr | txt_unit)) && h && h.item.state == ItemState.live)
+                h.item.additional = all_units(&h.item);
+        }
+    }
+
+    void drop_recent(LinkState* ls)
+    {
+        for (Item* it = ls.items; it; it = it.next)
+        {
+            uint blocked;
+            foreach (j; 0 .. it.sent.length)
+                if (recent(it.sent[j], ticks))
+                    blocked |= 1u << j;
+            if (it.kind == Kind.service)
+                foreach (j, when; service(it).subtype_sent[])
+                    if (recent(when, ticks))
+                        blocked |= 1u << (UnitIndex.subtype + j);
+            if (it.kind == Kind.host && (blocked & all_units(it)))
+                blocked = uint.max;
+            it.answer &= ~blocked;
+            it.additional &= ~blocked;
+        }
+    }
+
+    void multicast(LinkState* ls, bool with_additionals, bool probe = false)
+    {
+        if (with_additionals)
+        {
+            add_additionals(ls);
+            if (!probe)
+                drop_recent(ls);
+        }
+        transmit(ls, Send.multicast);
+    }
+
+    void goodbye(LinkState* ls)
+    {
+        transmit(ls, Send.goodbye);
+    }
+
+    void transmit(LinkState* ls, Send mode, const(InetAddress)* to = null, const(ubyte)[] query = null)
+    {
+        services_once(ls, mode == Send.goodbye);
+        if (ls.joined && ls.object)
+        {
+            BaseInterface link = ls.object;
+            InetAddress group = mdns_group(ls);
+            const(InetAddress)* dst = to ? to : &group;
+            ubyte[max_message] buffer = void;
+            DNSWriter w = DNSWriter(buffer[], 0, DNSFlags.QR | DNSFlags.AA);
+            DNSReader rd;
+            if (rd.open(query))
+            {
+                buffer[0 .. 2] = nativeToBigEndian(rd.id);
+                foreach (i; 0 .. rd.count[DNSSection.question])
+                {
+                    DNSQuestion q;
+                    rd.question(q);
+                    ubyte[max_name] name = void;
+                    w.question(name[0 .. name_at(rd.message, q.name, name[])], q.type, q.class_);
+                }
+            }
+            DNSWriter.Mark base = w.mark();
+            foreach (pass; 0 .. 2)
+            {
+                if (w.fail || (pass && !w.count[DNSSection.answer]))
+                    break;
+                DNSSection section = pass ? DNSSection.additional : DNSSection.answer;
+                for (Item* it = ls.items; it; it = it.next)
+                {
+                    uint bits = pass ? it.additional & ~it.answer : it.answer;
+                    uint k;
+                    while (bits)
+                    {
+                        while (!(bits & (1u << k)))
+                            ++k;
+                        uint mask = it.kind == Kind.host ? bits : 1u << k;
+                        DNSWriter.Mark mark = w.mark();
+                        ushort count = w.count[section];
+                        if (it.kind == Kind.host)
+                        {
+                            foreach (j; 0 .. units(it))
+                                put_unit(w, it, j, section, mode);
+                        }
+                        else
+                            put_unit(w, it, k, section, mode);
+                        if (!w.fail)
+                        {
+                            if (mode == Send.multicast)
+                                it.written |= mask;
+                            bits &= ~mask;
+                            continue;
+                        }
+                        w.rollback(mark);
+                        w.count[section] = count;
+                        if (pass || !w.count[DNSSection.answer])
+                        {
+                            bits &= ~mask;
+                            continue;
+                        }
+                        send_packet(ls, link, *dst, w, mode);
+                        w.rollback(base);
+                        w.count[DNSSection.answer] = 0;
+                    }
+                }
+            }
+            if (w.count[DNSSection.answer])
+                send_packet(ls, link, *dst, w, mode);
+        }
+        for (Item* it = ls.items; it; it = it.next)
+        {
+            it.answer = 0;
+            it.additional = 0;
+        }
+    }
+
+    void send_packet(LinkState* ls, BaseInterface link, ref const InetAddress dst, ref DNSWriter w, Send mode)
+    {
+        bool sent = transport.send(link, dst, w.message());
+        if (mode != Send.multicast)
+            return;
+        for (Item* it = ls.items; it; it = it.next)
+        {
+            uint bits = it.written;
+            it.written = 0;
+            if (!sent || !bits)
+                continue;
+            foreach (j; 0 .. it.sent.length)
+                if (bits & (1u << j))
+                    it.sent[j] = ticks;
+            if (it.kind == Kind.service && (bits & services_ptr))
+            {
+                for (Item* t = ls.items; t; t = t.next)
+                    if (same_type(t, service(it)))
+                        t.sent[UnitIndex.services] = ticks;
+            }
+            if (it.kind == Kind.service)
+                foreach (j, ref when; service(it).subtype_sent[])
+                    if (bits & (1u << (UnitIndex.subtype + j)))
+                        when = ticks;
+        }
+    }
+
+    void set_addresses(LinkState* ls, MDNSHost* h, ref Array!ubyte addrs, uint ttl)
+    {
+        if (addrs[] == h.addrs[] && ttl == h.item.ttl)
+            return;
+        // RFC 6762 section 8.4: the flushing announcement replaces the old addresses, so only an empty set says goodbye.
+        if (!addrs.length && h.item.state == ItemState.live)
+        {
+            h.item.answer = all_units(&h.item);
+            goodbye(ls);
+        }
+        move(addrs, h.addrs);
+        h.item.ttl = ttl;
+        announce(&h.item);
+    }
+
+    void announce(Item* it)
+    {
+        if (it.state != ItemState.live)
+            return;
+        it.announcements = announce_count;
+        it.announce_due = now;
+        it.deferred = 0;
+    }
+
+    void free_items(LinkState* ls, MDNSAdvert* p, Item* only, Free which)
+    {
+        for (Item** ip = &ls.items; *ip; )
+        {
+            Item* it = *ip;
+            if (only ? it !is only : (p && it.pub !is p) || !doomed(it.state, which))
+            {
+                ip = &it.next;
+                continue;
+            }
+            *ip = it.next;
+            if (it.kind == Kind.host)
+            {
+                for (Item* t = ls.items; t; t = t.next)
+                    if (t.kind == Kind.service && service(t).host is host(it))
+                        service(t).host = null;
+                free(host(it));
+                continue;
+            }
+            bool device = service(it).host is &ls.device;
+            free(service(it));
+            if (device && --ls.device_users == 0)
+            {
+                retire(&ls.device.item);
+                goodbye(ls);
+                ls.device.item.state = ItemState.pending;
+            }
+        }
+    }
+}
+
+
+MDNSHost* host(Item* it) pure
+    => cast(MDNSHost*)it;
+
+MDNSService* service(Item* it) pure
+    => cast(MDNSService*)it;
+
+void append(MDNSAdvert* p, Item* it, Kind kind, Duration ttl)
+{
+    it.pub = p;
+    it.kind = kind;
+    it.ttl = ttl_seconds(ttl);
+    Item** tail = &p.link.items;
+    while (*tail)
+        tail = &(*tail).next;
+    *tail = it;
+}
+
+uint ttl_seconds(Duration ttl)
+    => cast(uint)ttl.as!"seconds";
+
+bool updatable(Item* it)
+    => it.state == ItemState.live || it.state == ItemState.restarting;
+
+bool probing(Item* it)
+    => it.state == ItemState.probing || it.state == ItemState.restarting;
+
+bool subject(MDNSAdvert* p, Item* it)
+    => probing(it) && (it.pub is p || (it is &p.link.device.item && p.device));
+
+bool taken(LinkState* ls, Item* self)
+{
+    for (Item* it = ls.items; it; it = it.next)
+        if (it !is self && (it is &ls.device.item || probing(it) || it.state == ItemState.live) && wire_equal(it.name[], self.name[]))
+            return true;
+    return false;
+}
+
+bool probe_fits(MDNSService* s, size_t txt)
+    => 40 + s.item.name.length + s.srv.length + txt <= max_message;
+
+uint units(Item* it)
+    => it.kind == Kind.service ? UnitIndex.subtype + cast(uint)service(it).subtype_sent.length : cast(uint)host(it).addrs.length / 16;
+
+uint all_units(Item* it)
+{
+    uint n = units(it);
+    return n ? uint.max >> (32 - n) : 0;
+}
+
+bool unique(Item* it, uint k)
+    => it.kind == Kind.host || k == UnitIndex.srv || k == UnitIndex.txt;
+
+Unit unit(Item* it, uint k, ref ubyte[max_name] buffer)
+{
+    Unit u;
+    u.owner = it.name[];
+    if (it.kind == Kind.host)
+    {
+        u.data = host(it).addrs[][16 * k .. 16 * (k + 1)];
+        u.type = DNSType.AAAA;
+        return u;
+    }
+    MDNSService* s = service(it);
+    const(ubyte)[] type = service_type(s);
+    u.type = k == UnitIndex.srv ? DNSType.SRV : k == UnitIndex.txt ? DNSType.TXT : DNSType.PTR;
+    u.data = it.name[];
+    if (k == UnitIndex.instance)
+        u.owner = type;
+    else if (k == UnitIndex.services)
+    {
+        u.owner = services_name;
+        u.data = type;
+    }
+    else if (k == UnitIndex.srv)
+        u.data = s.srv[];
+    else if (k == UnitIndex.txt)
+        u.data = s.txt[];
+    else
+    {
+        ByteWriter w = ByteWriter(buffer[]);
+        w.bytes(label_at(s.subtypes[], k - UnitIndex.subtype));
+        w.bytes(subtype_infix);
+        w.bytes(type);
+        u.owner = w.data;
+    }
+    return u;
+}
+
+void put_unit(ref DNSWriter w, Item* it, uint k, DNSSection section, Send mode)
+{
+    ubyte[max_name] buffer = void;
+    Unit u = unit(it, k, buffer);
+    uint ttl = mode == Send.goodbye ? 0 : mode == Send.legacy && it.ttl > 10 ? 10 : it.ttl;
+    // A goodbye never flushes: it would age out the rest of its set on every peer.
+    bool flush = u.type != DNSType.PTR && mode <= Send.unicast;
+    size_t at = w.record(u.owner, u.type, cast(ushort)(DNSClass.IN | (flush ? 0x8000 : 0)), ttl);
+    if (u.type == DNSType.PTR)
+        w.put_name(u.data);
+    else if (u.type == DNSType.SRV)
+    {
+        w.bytes(u.data[0 .. 6]);
+        // RFC 6762 section 18.14: only multicast DNS compresses an SRV target.
+        w.put_name(u.data[6 .. $], mode != Send.legacy);
+    }
+    else
+        w.bytes(u.data);
+    w.end_record(section, at);
+}
+
+bool peer_wins(const(ubyte)[] message, Item* it)
+{
+    uint ours = it.kind == Kind.host ? all_units(it) : srv_unit | txt_unit;
+    uint matched, below_last;
+    uint below_first_extra = ours;
+    bool extra;
+    DNSReader rd;
+    rd.open(message);
+    rd.skip_questions();
+    while (rd.more())
+    {
+        DNSRecord rec;
+        rd.record(rec);
+        if (rec.section != DNSSection.authority || rec.class_ != DNSClass.IN || !name_equal(rd.message, rec.name, it.name[]))
+            continue;
+        ubyte[max_rdata] buffer = void;
+        const(ubyte)[] data = record_data(rd.message, rec, buffer);
+        uint equal, below;
+        for (uint k = 0; k < 32 && (ours >> k); ++k)
+        {
+            uint bit = 1u << k;
+            if (!(ours & bit))
+                continue;
+            ubyte[max_name] name = void;
+            Unit u = unit(it, k, name);
+            int c = compare(rec.type, data, u);
+            if (c == 0)
+                equal |= bit;
+            if (c > 0)
+                below |= bit;
+        }
+        below_last |= below;
+        matched |= equal;
+        if (!equal)
+        {
+            extra = true;
+            below_first_extra &= below;
+        }
+    }
+    // RFC 6762 section 8.2: a smaller unmatched record loses, unless the other list ran out first.
+    if (matched != ours)
+        return (below_first_extra & ~matched & below_last) != 0;
+    return extra && below_first_extra == ours;
+}
+
+int compare(DNSType type, const(ubyte)[] data, ref const Unit u)
+{
+    if (type != u.type)
+        return type < u.type ? -1 : 1;
+    const(ubyte)[] other = u.data;
+    size_t n = data.length < other.length ? data.length : other.length;
+    foreach (j; 0 .. n)
+        if (data[j] != other[j])
+            return data[j] < other[j] ? -1 : 1;
+    return data.length < other.length ? -1 : data.length > other.length;
+}
+
+void set_port(MDNSService* s, ushort port)
+{
+    s.srv[][4 .. 6] = nativeToBigEndian(port);
+}
+
+const(ubyte)[] service_type(MDNSService* s)
+    => s.item.name[1 + s.item.name[0] .. $];
+
+bool same_type(Item* it, MDNSService* s)
+    => it.kind == Kind.service && wire_equal(service_type(service(it)), service_type(s));
+
+void services_once(LinkState* ls, bool goodbye)
+{
+    for (Item* it = ls.items; it; it = it.next)
+    {
+        if (it.kind != Kind.service || !(it.answer & services_ptr))
+            continue;
+        bool before = true;
+        for (Item* t = ls.items; t; t = t.next)
+        {
+            if (t is it)
+            {
+                before = false;
+                continue;
+            }
+            if (t.kind != Kind.service)
+                continue;
+            bool live = t.state == ItemState.live;
+            bool answering = (t.answer & services_ptr) != 0;
+            if (((goodbye && live) || (before && answering)) && same_type(t, service(it)))
+            {
+                it.answer &= ~services_ptr;
+                break;
+            }
+        }
+    }
+}
+
+pragma(inline, false)
+bool asks(ref DNSReader rd, const(ubyte)[] name)
+{
+    bool asked;
+    foreach (i; 0 .. rd.count[DNSSection.question])
+    {
+        DNSQuestion q;
+        rd.question(q);
+        if ((q.class_ == DNSClass.IN || q.class_ == DNSClass.ANY) && name_equal(rd.message, q.name, name))
+            asked = true;
+    }
+    return asked;
+}
+
+pragma(inline, false)
+uint jitter(uint now, uint base, uint span)
+    => now + base + rand() % span;
+
+const(ubyte)[] label_at(const(ubyte)[] labels, size_t i)
+{
+    size_t at = 0;
+    for (; i; --i)
+        at += 1 + labels[at];
+    return labels[at .. at + 1 + labels[at]];
+}
+
+size_t find_label(const(ubyte)[] labels, const(ubyte)[] label)
+{
+    size_t i;
+    for (size_t at = 0; at < labels.length; at += 1 + labels[at], ++i)
+        if (wire_equal(labels[at .. at + 1 + labels[at]], label))
+            return i;
+    return size_t.max;
+}
+
+bool local_name(ref Array!ubyte name, const(char)[] label, const(char)[] type)
+{
+    ubyte[max_name] buffer = void;
+    ByteWriter w = ByteWriter(buffer[]);
+    if (!put_label(w, label) || (type.length && !put_labels(w, type)) || !put_labels(w, "local"))
+        return false;
+    w.put(0);
+    if (w.fail)
+        return false;
+    name ~= w.data;
+    return true;
+}
+
+bool subtype_labels(MDNSService* s, const(const(char)[])[] subtypes, ref Array!ubyte labels)
+{
+    if (subtypes.length > max_subtypes)
+        return false;
+    size_t fixed = subtype_infix.length + service_type(s).length;
+    foreach (sub; subtypes)
+    {
+        ubyte[64] buffer = void;
+        ByteWriter w = ByteWriter(buffer[]);
+        if (!put_label(w, sub) || w.length + fixed > max_name)
+            return false;
+        labels ~= w.data;
+    }
+    return true;
+}
+
+void retire(Item* it)
+{
+    if (it.state == ItemState.live)
+    {
+        it.answer = all_units(it);
+        it.state = ItemState.withdrawn;
+    }
+    it.deferred = 0;
+    it.announcements = 0;
+}
+
+bool doomed(ItemState state, Free which) pure
+    => which == Free.all || (which == Free.unpublished ? state < ItemState.live : state == ItemState.discarded);
+
+uint millis(MonoTime time)
+    => cast(uint)Duration(time.ticks).as!"msecs";
+
+bool before(uint a, uint b)
+    => cast(int)(a - b) < 0;
+
+void sooner(ref int delay, uint now, uint when)
+{
+    int d = cast(int)(when - now);
+    if (d < delay)
+        delay = d;
+}
+
+pragma(inline, false)
+bool recent(ulong at, ulong now)
+    => at && now - at < rate_limit.ticks;
+
+InetAddress mdns_group(LinkState* ls)
+    => InetAddress(mdns_address, mdns_port, 0, ls.zone);
+
+bool on_link(LinkState* ls, ref const IPv6Addr source)
+    => source.is_link_local || owns(ls, source, false);
+
+bool owns(LinkState* ls, ref const IPv6Addr addr, bool exact)
+{
+    BaseInterface link = ls.object;
+    foreach (a; Collection!IPv6Address().values)
+        if (link && a.iface is link && (exact ? a.address.addr == addr : a.address.contains(addr)))
+            return true;
+    return false;
+}
+
+void link_addresses(LinkState* ls, ref Array!ubyte addrs)
+{
+    BaseInterface link = ls.object;
+    foreach (a; Collection!IPv6Address().values)
+        if (link && a.iface is link && !a.deprecated_ && addrs.length < 16 * max_own_addresses)
+            addrs ~= address_bytes(a.address.addr)[];
+}
+
+bool append_addresses(ref Array!ubyte bytes, const(InetAddress)[] addrs)
+{
+    bytes.reserve(16 * addrs.length);
+    foreach (ref a; addrs)
+    {
+        if (a.family != AddressFamily.ipv6 || a._a.ipv6.port)
+            return false;
+        bytes ~= address_bytes(a._a.ipv6.addr)[];
+    }
+    return true;
+}
+
+ubyte[16] address_bytes(ref const IPv6Addr a) pure
+{
+    ubyte[16] b;
+    foreach (i, w; a.s)
+        b[i * 2 .. i * 2 + 2] = nativeToBigEndian(w);
+    return b;
+}
+
+
+unittest
+{
+    import urt.string : StringLit;
+    import manager.base : CID, ObjectFlags;
+    import manager.collection : collection_type_info;
+    import router.iface.packet : QueuePolicy, packet_free;
+
+    static class Link : BaseInterface
+    {
+        enum type_name = "mdns-test-link";
+    nothrow @nogc:
+
+        ~this() {}
+        this(CID id, ObjectFlags flags = ObjectFlags.none)
+        {
+            super(collection_type_info!Link, id, flags);
+            _state = State.running;
+        }
+        override int transmit(Packet* packet, MessageCallback callback, const(QueuePolicy)* policy) { packet_free(packet); return 0; }
+    }
+
+    struct Sent
+    {
+        BaseInterface link;
+        InetAddress dst;
+        Array!ubyte message;
+    }
+
+    struct Seen
+    {
+        MDNSAdvert* pub;
+        MDNSEvent event;
+        MDNSHost* host;
+        MDNSService* service;
+    }
+
+    static const(ubyte)[] wire(const(char)[] text, ref ubyte[max_name] buffer)
+    {
+        ByteWriter w = ByteWriter(buffer[]);
+        char[63] label = void;
+        size_t n;
+        for (size_t i = 0; i <= text.length; ++i)
+        {
+            if (i == text.length || text[i] == '.')
+            {
+                put_label(w, label[0 .. n]);
+                n = 0;
+                continue;
+            }
+            if (text[i] == '\\')
+                ++i;
+            label[n++] = text[i];
+        }
+        w.put(0);
+        return w.data;
+    }
+
+    static class Harness : MDNSServer
+    {
+    nothrow @nogc:
+
+        Array!Sent sent;
+        Array!Seen seen;
+        Array!BaseInterface joined;
+        Array!BaseInterface left;
+        const(char)[] label;
+        BaseInterface excluded;
+        BaseInterface refused;
+
+        bool failing;
+        bool fail_next_answer;
+        bool close_on_conflict;
+        MonoTime armed;
+        MonoTime* time;
+        void delegate(MDNSAdvert*) nothrow @nogc cancel;
+        void delegate(MDNSAdvert*) nothrow @nogc close;
+        MDNSAdvert* cancel_on_established;
+        void delegate(Item*) nothrow @nogc remove;
+        Item* remove_on_established;
+
+        ~this() {}
+        this(CID id)
+        {
+            super(id);
+        }
+
+        void event(MDNSAdvert* pub, MDNSEvent event, MDNSHost* host, MDNSService* service)
+        {
+            seen ~= Seen(pub, event, host, service);
+            if (event == MDNSEvent.established && remove_on_established)
+            {
+                remove(remove_on_established);
+                remove_on_established = null;
+            }
+            if (event == MDNSEvent.established && cancel_on_established)
+            {
+                cancel(cancel_on_established);
+                cancel_on_established = null;
+            }
+            if (event == MDNSEvent.conflict && close_on_conflict)
+            {
+                close_on_conflict = false;
+                close(pub);
+            }
+        }
+
+        size_t count(bool response, bool goodbye)
+        {
+            size_t n;
+            foreach (ref s; sent)
+            {
+                DNSReader rd;
+                if (!rd.open(s.message[]) || ((rd.flags & DNSFlags.QR) != 0) != response)
+                    continue;
+                DNSRecord first;
+                rd.skip_questions();
+                if (!response || !rd.count[DNSSection.answer] || (rd.record(first) && (first.ttl == 0) == goodbye))
+                    ++n;
+            }
+            return n;
+        }
+
+        bool has(size_t index, const(char)[] name, DNSType type, DNSSection section = DNSSection.answer, uint* ttl = null, bool* flush = null, const(ubyte)[] data = null)
+        {
+            DNSReader rd;
+            if (index >= sent.length || !rd.open(sent[index].message[]) || !rd.skip_questions())
+                return false;
+            ubyte[max_name] buffer;
+            const(ubyte)[] wanted = wire(name, buffer);
+            while (rd.more())
+            {
+                DNSRecord rec;
+                rd.record(rec);
+                if (rec.section == section && rec.type == type && name_equal(rd.message, rec.name, wanted))
+                {
+                    if (data.length && rd.message[rec.data .. rec.data + rec.length] != data)
+                        continue;
+                    if (ttl)
+                        *ttl = rec.ttl;
+                    if (flush)
+                        *flush = rec.flush;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+    protected:
+
+        override const(char)[] device_name()
+            => label.length ? label : system_hostname[];
+
+        override bool eligible(BaseInterface link)
+            => link !is excluded;
+
+        override bool join(BaseInterface link)
+        {
+            joined ~= link;
+            return link !is refused;
+        }
+
+        override void leave(BaseInterface link)
+        {
+            left ~= link;
+        }
+
+        override bool send(BaseInterface link, ref const InetAddress dst, const(ubyte)[] message)
+        {
+            if (failing)
+                return false;
+            if (fail_next_answer && (message[2] & 0x80))
+            {
+                fail_next_answer = false;
+                return false;
+            }
+            ref Sent s = sent.pushBack();
+            s.link = link;
+            s.dst = dst;
+            s.message ~= message;
+            return true;
+        }
+
+        override void wake(MonoTime when)
+        {
+            armed = when;
+        }
+
+        override MonoTime clock()
+            => *time;
+    }
+
+    static Harness create_harness(const(char)[] name, ref MonoTime time)
+    {
+        Harness harness = alloc!Harness(Collection!MDNSServer().allocate_id(name));
+        harness.time = &time;
+        return harness;
+    }
+
+    Link link_a = Collection!Link().create("mdns-test-a");
+    Link link_b = Collection!Link().create("mdns-test-b");
+    scope(exit)
+    {
+        link_a.destroy();
+        link_b.destroy();
+    }
+
+    auto saved_hostname = system_hostname;
+    scope(exit) system_hostname = saved_hostname;
+    system_hostname = StringLit!"OpenWatt";
+
+    {
+        import manager.console : Console, Session, StringSession;
+        import manager.console.collection_commands : add_collection_commands;
+        import urt.string : contains;
+        import urt.variant : Variant;
+
+        Console* console = alloc!Console(null, StringLit!"test.mdns");
+        scope(exit) free(console);
+        auto servers = Collection!MDNSServer();
+        add_collection_commands(*console, console.create_scope(MDNSServer.path), servers._base);
+        auto session = console.createSession!StringSession();
+        auto remote = servers.create("peer-mdns", ObjectFlags.remote);
+        auto server = servers.alloc("mdns-test", ObjectFlags.disabled);
+        auto pending = servers.alloc("mdns-pending", ObjectFlags.disabled);
+        assert(remote && server && pending);
+        servers.add(server);
+        Variant result;
+        console.execute(session, "/protocol/mdns/server add name=duplicate", result);
+        assert(session.getOutput().contains("Only one local mdns-server is allowed"));
+        assert(servers.get("mdns-test") is server && !servers.get("duplicate"));
+        system_hostname = null;
+        assert(server.startup() == CompletionStatus.error && server.status_message().contains("hostname"));
+        system_hostname = StringLit!"OpenWatt";
+        server.destroy();
+        servers.update_all();
+        servers.add(pending);
+        assert(servers.get("mdns-pending") is pending);
+        pending.destroy();
+        servers.update_all();
+        auto replacement = servers.create("mdns-replacement", ObjectFlags.disabled);
+        assert(replacement);
+        replacement.destroy();
+        remote.destroy();
+        console.destroy_session(session);
+        Collection!Session().update_all();
+    }
+
+    MonoTime t = MonoTime((cast(long)uint.max - 500).msecs.ticks);
+    Harness h = create_harness("mdns-test-harness", t);
+    scope(exit) free(h);
+    Responder r = Responder(h);
+    h.cancel = &r.cancel;
+    h.remove = &r.remove;
+    h.close = &r.close;
+    assert(before(uint.max, 0) && !before(0, uint.max));
+    assert(!recent(t.ticks, (t + (1L << 32).msecs).ticks));
+
+    static void run(ref Responder r, ref MonoTime t, Duration span)
+    {
+        for (Duration d; d < span; d += 50.msecs)
+        {
+            t += 50.msecs;
+            r.tick(t);
+        }
+    }
+
+    static size_t query(ref Responder r, Harness h, BaseInterface link, MonoTime t, const(char)[] name, DNSType type, ushort port = mdns_port, const(char)[] known = null, uint known_ttl = 0, DNSClass known_class = DNSClass.IN, bool qu = false, IPv6Addr querier = IPv6AddrLit!"fe80::99")
+    {
+        ubyte[512] buffer;
+        ubyte[max_name] owner, target;
+        DNSWriter w = DNSWriter(buffer[], 77, 0);
+        w.question(wire(name, owner), type, cast(ushort)(DNSClass.IN | (qu ? 0x8000 : 0)));
+        if (known)
+        {
+            size_t at = w.record(wire(name, owner), DNSType.PTR, known_class, known_ttl);
+            w.put_name(wire(known, target));
+            w.end_record(DNSSection.answer, at);
+        }
+        InetAddress from = InetAddress(querier, port, 0, querier.is_link_local ? link.scope_id : 0);
+        InetAddress to = InetAddress(mdns_address, mdns_port, 0, link.scope_id);
+        size_t before = h.sent.length;
+        r.receive(w.message(), from, to, link, t);
+        return before;
+    }
+
+    static void respond(ref Responder r, BaseInterface link, MonoTime t, const(char)[] name, IPv6Addr claimed, InetAddress from, DNSClass class_ = DNSClass.IN, IPv6Addr to = mdns_address, size_t length = 16)
+    {
+        ubyte[512] buffer;
+        ubyte[max_name] owner;
+        DNSWriter w = DNSWriter(buffer[], 0, DNSFlags.QR | DNSFlags.AA);
+        size_t at = w.record(wire(name, owner), DNSType.AAAA, cast(ushort)(class_ | 0x8000), 120);
+        ubyte[16] b = address_bytes(claimed);
+        w.bytes(b[0 .. length]);
+        w.end_record(DNSSection.answer, at);
+        r.receive(w.message(), from, InetAddress(to, mdns_port, 0, link.scope_id), link, t);
+    }
+
+    InetAddress[1] addrs = [ InetAddress(IPv6AddrLit!"fe80::1", 0) ];
+    {
+        Responder offline;
+        Harness net = create_harness("mdns-test-net", t);
+        scope(exit) free(net);
+        net.label = "kitchen";
+        MDNSAdvert* operational = offline.open(link_a, &net.event);
+        MDNSAdvert* commissioning = offline.open(link_a, &net.event);
+        MDNSService* normal = offline.add_service(operational, "stable", "_matter._tcp", null, 5540, null, null, 120.seconds);
+        assert(normal && offline.publish(operational));
+        assert(offline.add_service(commissioning, "window", "_matterc._udp", null, 5540, null, null, 120.seconds));
+        assert(offline.publish(commissioning));
+        assert(!net.sent.length && !net.seen.length && !offline.scheduled);
+        net.excluded = link_a;
+        offline.start(net);
+        assert(!net.joined.length && !offline.scheduled);
+        offline.stop();
+        net.excluded = null;
+        net.refused = link_b;
+        MDNSAdvert* delayed = offline.open(link_b, &net.event);
+        assert(offline.add_host(delayed, "delayed", addrs[], 120.seconds) && offline.publish(delayed));
+        offline.start(net);
+        run(offline, t, 3500.msecs);
+        assert(net.seen.length == 2 && net.seen[0].event == MDNSEvent.established && net.seen[1].event == MDNSEvent.established);
+        assert(delayed.phase == Phase.waiting);
+        net.refused = null;
+        offline.addresses_changed(t);
+        run(offline, t, 3500.msecs);
+        assert(net.seen.length == 3 && net.seen[2].pub is delayed && net.seen[2].event == MDNSEvent.established);
+        offline.close(delayed);
+        ubyte[max_name] target;
+        assert(normal.srv[6 .. $] == wire("kitchen.local", target));
+        offline.stop();
+        assert(net.count(true, true) && !net.armed);
+        net.seen.clear();
+        offline.close(commissioning);
+        assert(offline.add_host(operational, "cancelled", addrs[], 120.seconds));
+        offline.cancel(operational);
+        net.label = "upstairs";
+        size_t first = net.sent.length;
+        offline.start(net);
+        run(offline, t, 3500.msecs);
+        assert(net.seen.length == 1 && net.seen[0].pub is operational && net.seen[0].event == MDNSEvent.established);
+        assert(normal.srv[6 .. $] == wire("upstairs.local", target));
+        query(offline, net, link_a, t, "_matterc._udp.local", DNSType.PTR);
+        run(offline, t, 200.msecs);
+        foreach (i; first .. net.sent.length)
+            assert(!net.has(i, "_matterc._udp.local", DNSType.PTR) && !net.has(i, "window._matterc._udp.local", DNSType.SRV));
+        net.seen.clear();
+        offline.link_signal(link_a, StateSignal.link_down);
+        static immutable const(char)[][1] changed = [ "_new" ];
+        first = net.sent.length;
+        assert(offline.update_service(normal, 8888, null, 90.seconds));
+        assert(offline.set_subtypes(normal, changed[]));
+        run(offline, t, 1500.msecs);
+        assert(net.sent.length == first && !net.seen.length && !offline.scheduled);
+        net.failing = true;
+        offline.link_signal(link_a, StateSignal.link_up);
+        run(offline, t, 1500.msecs);
+        assert(!net.seen.length && offline.scheduled);
+        IPv6Address late = Collection!IPv6Address().create("mdns-test-late");
+        late.address = IPv6NetworkAddress(IPv6AddrLit!"fe80::77", 64);
+        late.iface = link_a;
+        offline.addresses_changed(t);
+        net.failing = false;
+        run(offline, t, 4500.msecs);
+        assert(!offline.scheduled && normal.srv[4] == 0x22 && normal.srv[5] == 0xb8);
+        assert(net.has(net.sent.length - 1, "_new._sub._matter._tcp.local", DNSType.PTR));
+        ubyte[16] expected = address_bytes(late.address.addr);
+        assert(net.has(first, "upstairs.local", DNSType.AAAA, DNSSection.authority, null, null, expected[]), "probe uses the address assigned during recovery");
+        assert(net.has(first + probe_count, "upstairs.local", DNSType.AAAA, DNSSection.answer, null, null, expected[]));
+        first = query(offline, net, link_a, t, "upstairs.local", DNSType.AAAA);
+        assert(net.has(first, "upstairs.local", DNSType.AAAA, DNSSection.answer, null, null, expected[]));
+        Collection!IPv6Address().remove(late);
+        free(late);
+        assert(net.seen.length == 1 && net.seen[0].event == MDNSEvent.established);
+        net.seen.clear();
+        offline.link_signal(link_a, StateSignal.link_down);
+        offline.link_signal(link_a, StateSignal.link_up);
+        offline.close(operational);
+        run(offline, t, 1500.msecs);
+        assert(!net.seen.length && !offline.scheduled);
+        offline.stop();
+        Link lost = Collection!Link().create("mdns-test-lost");
+        MDNSAdvert* stranded = offline.open(lost, &net.event);
+        assert(offline.add_host(stranded, "absent", addrs[], 120.seconds) && offline.publish(stranded));
+        lost.destroy();
+        offline.start(net);
+        run(offline, t, 1500.msecs);
+        assert(net.seen.length == 1 && net.seen[0].event == MDNSEvent.failed);
+        assert(offline.add_host(stranded, "later", addrs[], 120.seconds) && offline.publish(stranded));
+        run(offline, t, 100.msecs);
+        assert(net.seen.length == 2 && net.seen[1].event == MDNSEvent.failed);
+        offline.close(stranded);
+        offline.stop();
+    }
+
+    {
+        Harness net = create_harness("mdns-test-net", t);
+        scope(exit) free(net);
+        Responder bounce = Responder(net);
+        MDNSAdvert* advert = bounce.open(link_a, &net.event);
+        MDNSHost* prior = bounce.add_host(advert, "prior", addrs[], 120.seconds);
+        assert(prior && bounce.publish(advert));
+        run(bounce, t, 3500.msecs);
+        assert(net.seen.length == 1 && net.seen[0].event == MDNSEvent.established);
+        net.seen.clear();
+        assert(bounce.add_host(advert, "new", addrs[], 120.seconds) && bounce.publish(advert));
+        bounce.link_signal(link_a, StateSignal.link_down);
+        InetAddress[1] replacement = [ InetAddress(IPv6AddrLit!"fe80::42", 0) ];
+        assert(bounce.update_host(prior, replacement[], 120.seconds) && !bounce.scheduled);
+        bounce.link_signal(link_a, StateSignal.link_up);
+        InetAddress other = InetAddress(IPv6AddrLit!"fe80::88", mdns_port, 0, link_a.scope_id);
+        respond(bounce, link_a, t, "new.local", other._a.ipv6.addr, other);
+        run(bounce, t, 3500.msecs);
+        assert(net.seen.length == 2 && net.seen[0].event == MDNSEvent.conflict && !net.seen[0].host && !net.seen[0].service);
+        assert(net.seen[1].event == MDNSEvent.established && !bounce.scheduled);
+        assert(net.has(net.sent.length - 1, "prior.local", DNSType.AAAA));
+        assert(prior.addrs[] == address_bytes(replacement[0]._a.ipv6.addr)[]);
+        assert(bounce.update_host(prior, addrs[], 120.seconds));
+        net.seen.clear();
+        bounce.link_signal(link_a, StateSignal.link_down);
+        bounce.link_signal(link_a, StateSignal.link_up);
+        respond(bounce, link_a, t, "prior.local", other._a.ipv6.addr, other);
+        run(bounce, t, 1500.msecs);
+        assert(net.seen.length == 1 && net.seen[0].event == MDNSEvent.conflict && net.seen[0].host is prior);
+        assert(prior.item.state == ItemState.withdrawn);
+        bounce.remove(prior);
+        bounce.close(advert);
+    }
+
+    MDNSAdvert* pub = r.open(link_a, &h.event);
+    assert(pub);
+    static immutable ubyte[6] txt = [ 5, 'C', 'M', '=', '1', 0 ];
+    static immutable const(char)[][1] subs = [ "_L3840" ];
+
+    InetAddress[1] unsupported = [ InetAddress(IPAddr.loopback, 0) ];
+    assert(!r.add_host(pub, "v4", unsupported[], 120.seconds));
+    MDNSHost* host = r.add_host(pub, "dev", addrs[], 120.seconds);
+    char[245] longest_type = 'x';
+    longest_type[63] = longest_type[127] = longest_type[191] = '.';
+    assert(!r.add_service(pub, "x", longest_type[], host, 1, null, subs[], 120.seconds),
+        "a name that fits an instance can overflow a subtype owner");
+    MDNSService* svc = r.add_service(pub, "AB.CD", "_matterc._udp", host, 5540, txt[0 .. 5], subs[], 4500.seconds);
+    assert(host && svc);
+    assert(r.publish(pub));
+    assert(!r.publish(pub), "one set in flight");
+    assert(!h.seen.length && !h.sent.length, "publish neither reports nor sends inline");
+    assert(r.scheduled && h.armed && millis(h.armed) == pub.next_probe, "the first probe is the only deadline");
+    InetAddress peer = InetAddress(IPv6AddrLit!"fe80::55", mdns_port, 0, link_a.scope_id);
+    respond(r, link_a, t, "dev.local", peer._a.ipv6.addr, peer, DNSClass.IN, mdns_address, 15);
+    assert(pub.phase == Phase.probing, "a short AAAA cannot interrupt probing");
+    run(r, t, 300.msecs);
+    assert(h.count(false, false) >= 1 && !h.seen.length);
+    run(r, t, 800.msecs);
+    assert(h.count(false, false) == 3);
+    assert(h.seen.length == 1 && h.seen[0].event == MDNSEvent.established && h.seen[0].pub is pub && !h.seen[0].host && !h.seen[0].service);
+    assert(h.count(true, false) >= 1);
+    size_t first_announce = 3;
+    assert(h.has(first_announce, "AB\\.CD._matterc._udp.local", DNSType.SRV));
+    assert(h.has(first_announce, "_L3840._sub._matterc._udp.local", DNSType.PTR));
+    assert(h.has(first_announce, "dev.local", DNSType.AAAA));
+    assert(h.sent[first_announce].dst == InetAddress(mdns_address, mdns_port, 0, link_a.scope_id));
+    run(r, t, 1500.msecs);
+    assert(h.count(true, false) == 2, "two announcements");
+    h.seen.clear();
+    run(r, t, 1000.msecs);
+    assert(!r.scheduled, "nothing pending leaves no timer");
+    assert(!r.update_host(host, unsupported[], 120.seconds));
+
+    respond(r, link_a, t, "dev.local", peer._a.ipv6.addr, peer, DNSClass.IN, mdns_address, 15);
+    assert(host.item.state == ItemState.live, "a short AAAA cannot withdraw a host");
+    h.failing = true;
+    size_t at = query(r, h, link_a, t, "dev.local", DNSType.AAAA);
+    h.failing = false;
+    assert(h.sent.length == at);
+    query(r, h, link_a, t, "dev.local", DNSType.AAAA);
+    assert(h.sent.length == at + 1, "a failed multicast does not count");
+    run(r, t, 1100.msecs);
+    at = query(r, h, link_a, t, "_matterc._udp.local", DNSType.PTR);
+    assert(h.sent.length == at);
+    run(r, t, 200.msecs);
+    assert(h.sent.length == at + 1);
+    assert(h.has(at, "_matterc._udp.local", DNSType.PTR));
+    assert(h.has(at, "AB\\.CD._matterc._udp.local", DNSType.SRV, DNSSection.additional));
+    assert(h.has(at, "AB\\.CD._matterc._udp.local", DNSType.TXT, DNSSection.additional));
+    assert(h.has(at, "dev.local", DNSType.AAAA, DNSSection.additional));
+
+    at = query(r, h, link_a, t, "_matterc._udp.local", DNSType.PTR);
+    run(r, t, 200.msecs);
+    assert(h.sent.length == at, "rate limited");
+    at = query(r, h, link_a, t, "_L3840._sub._matterc._udp.local", DNSType.PTR);
+    run(r, t, 200.msecs);
+    assert(h.sent.length == at + 1 && !h.has(at, "dev.local", DNSType.AAAA, DNSSection.additional), "do not repeat additionals");
+    at = query(r, h, link_a, t, "dev.local", DNSType.AAAA);
+    assert(h.sent.length == at, "an additional also limits a direct answer");
+    run(r, t, 1000.msecs);
+    at = query(r, h, link_a, t, "_matterc._udp.local", DNSType.PTR, mdns_port, "AB\\.CD._matterc._udp.local", 4000);
+    run(r, t, 200.msecs);
+    assert(h.sent.length == at);
+    at = query(r, h, link_a, t, "_matterc._udp.local", DNSType.PTR, mdns_port, "AB\\.CD._matterc._udp.local", 4000, cast(DNSClass)3);
+    run(r, t, 200.msecs);
+    assert(h.sent.length == at + 1, "an answer of another class is not known");
+
+    uint ttl;
+    bool flush;
+    at = query(r, h, link_a, t, "dev.local", DNSType.AAAA, 40_000);
+    assert(h.sent.length == at + 1 && h.sent[at].dst._a.ipv6.port == 40_000);
+    assert(h.has(at, "dev.local", DNSType.AAAA, DNSSection.answer, &ttl, &flush) && ttl == 10 && !flush);
+    {
+        DNSReader rd;
+        assert(rd.open(h.sent[at].message[]) && rd.id == 77 && rd.count[DNSSection.question] == 1);
+    }
+
+    {
+        IPv6Address prefix = Collection!IPv6Address().create("mdns-test-prefix");
+        scope(exit)
+        {
+            Collection!IPv6Address().remove(prefix);
+            free(prefix);
+        }
+        prefix.address = IPv6NetworkAddress(IPv6AddrLit!"2001:db8:4::1", 64);
+        prefix.iface = link_a;
+        run(r, t, 1100.msecs);
+        static immutable IPv6Addr[3] queriers = [ IPv6AddrLit!"fe80::99", IPv6AddrLit!"2001:db8:4::99", IPv6AddrLit!"2001:db8:5::99" ];
+        foreach (i, querier; queriers)
+        {
+            at = query(r, h, link_a, t, "dev.local", DNSType.AAAA, mdns_port, null, 0, DNSClass.IN, true, querier);
+            assert(h.sent.length == at + 1 && h.has(at, "dev.local", DNSType.AAAA));
+            assert(h.sent[at].dst._a.ipv6.addr == (i < 2 ? querier : mdns_address) && h.sent[at].dst._a.ipv6.port == mdns_port);
+        }
+        run(r, t, 1100.msecs);
+    }
+
+    at = query(r, h, link_b, t, "dev.local", DNSType.AAAA);
+    run(r, t, 200.msecs);
+    assert(h.sent.length == at);
+
+    MDNSService* rival = r.add_service(pub, "taken", "_matterc._udp", host, 5541, null, null, 4500.seconds);
+    assert(rival && r.publish(pub));
+    {
+        ubyte[512] buffer;
+        ubyte[max_name] owner, target;
+        DNSWriter w = DNSWriter(buffer[], 0, DNSFlags.QR | DNSFlags.AA);
+        size_t rec = w.record(wire("taken._matterc._udp.local", owner), DNSType.SRV, DNSClass.IN | 0x8000, 120);
+        w.bytes(cast(const(ubyte)[])"\x00\x00\x00\x00\x27\x0F");
+        w.put_name(wire("other.local", target));
+        w.end_record(DNSSection.answer, rec);
+        r.receive(w.message(), InetAddress(IPv6AddrLit!"fe80::77", mdns_port, 0, link_a.scope_id), InetAddress(mdns_address, mdns_port, 0, link_a.scope_id), link_a, t);
+    }
+    run(r, t, 1500.msecs);
+    assert(h.seen.length == 1 && h.seen[0].event == MDNSEvent.conflict && h.seen[0].pub is pub && !h.seen[0].service);
+    h.seen.clear();
+    at = query(r, h, link_a, t, "taken._matterc._udp.local", DNSType.SRV);
+    run(r, t, 200.msecs);
+    assert(h.sent.length == at, "nothing of the rejected set was published");
+
+    MDNSAdvert* pub2 = r.open(link_a, &h.event);
+    MDNSHost* host2 = r.add_host(pub2, "proxy", addrs[], 120.seconds);
+    MDNSService* svc2 = r.add_service(pub2, "EF", "_matterc._udp", host2, 5540, null, null, 4500.seconds);
+    assert(r.publish(pub2));
+    run(r, t, 3000.msecs);
+    assert(h.seen.length == 1 && h.seen[0].event == MDNSEvent.established && h.seen[0].pub is pub2);
+    h.seen.clear();
+
+    at = h.sent.length;
+    assert(r.update_service(svc2, 5541, null, 4500.seconds));
+    assert(h.sent.length == at, "a unique record's new data flushes the old, so it needs no goodbye");
+    run(r, t, 100.msecs);
+    assert(h.sent.length == at + 1 && h.has(at, "EF._matterc._udp.local", DNSType.SRV, DNSSection.answer, &ttl, &flush) && ttl == 4500 && flush);
+    ubyte[1500] huge;
+    at = h.sent.length;
+    assert(!r.update_service(svc2, 5542, huge[], 4500.seconds) && h.sent.length == at, "a change that cannot fit is refused whole");
+    assert((svc2.srv[4] << 8 | svc2.srv[5]) == 5541);
+    run(r, t, 2500.msecs);
+
+    at = h.sent.length;
+    query(r, h, link_a, t, "_services._dns-sd._udp.local", DNSType.PTR);
+    run(r, t, 200.msecs);
+    assert(h.sent.length == at + 1 && h.has(at, "_services._dns-sd._udp.local", DNSType.PTR));
+    at = query(r, h, link_a, t, "_services._dns-sd._udp.local", DNSType.PTR);
+    run(r, t, 200.msecs);
+    assert(h.sent.length == at, "adverts of the same type share the enumeration limit");
+    r.remove(&svc.item);
+    assert(h.sent.length == at + 1);
+    assert(h.has(at, "_matterc._udp.local", DNSType.PTR, DNSSection.answer, &ttl, &flush) && ttl == 0 && !flush);
+    assert(h.has(at, "AB\\.CD._matterc._udp.local", DNSType.SRV));
+    assert(h.has(at, "_L3840._sub._matterc._udp.local", DNSType.PTR));
+    assert(!h.has(at, "_services._dns-sd._udp.local", DNSType.PTR), "still published for the other service");
+    assert(!h.has(at, "dev.local", DNSType.AAAA), "the host stays up");
+
+    respond(r, link_a, t, "dev.local", IPv6AddrLit!"fe80::55", InetAddress(IPv6AddrLit!"fe80::55", mdns_port, 0, link_a.scope_id));
+    run(r, t, 100.msecs);
+    assert(h.seen.length == 1 && h.seen[0].event == MDNSEvent.conflict && h.seen[0].host is host);
+    h.seen.clear();
+    at = query(r, h, link_a, t, "dev.local", DNSType.AAAA);
+    run(r, t, 200.msecs);
+    r.remove(&host.item);
+    assert(h.sent.length == at, "a withdrawn host is neither answered nor said goodbye to");
+
+    MDNSHost* temporary = r.add_host(pub, "temporary", addrs[], 120.seconds);
+    assert(temporary && r.publish(pub));
+    run(r, t, 1500.msecs);
+    h.seen.clear();
+    assert(r.add_service(pub, "waiting", "_matter._tcp", temporary, 5540, null, null, 120.seconds));
+    assert(r.add_host(pub2, "first", addrs[], 120.seconds));
+    assert(r.publish(pub) && r.publish(pub2));
+    pub.next_probe = pub2.next_probe;
+    h.remove_on_established = &temporary.item;
+    run(r, t, 1500.msecs);
+    assert(h.seen.length == 2 && h.seen[0].pub is pub2 && h.seen[0].event == MDNSEvent.established);
+    assert(h.seen[1].pub is pub && h.seen[1].event == MDNSEvent.failed, "an earlier callback removed the target");
+    h.seen.clear();
+
+    MDNSHost* never = r.add_host(pub, "never", addrs[], 120.seconds);
+    assert(never && r.publish(pub));
+    r.cancel(pub);
+    run(r, t, 1000.msecs);
+    assert(!h.seen.length);
+
+    static immutable const(char)[][1] cm = [ "_CM" ];
+    IPv6Address own = Collection!IPv6Address().create("mdns-test-own");
+    own.address = IPv6NetworkAddress(IPv6AddrLit!"fe80::d", 64);
+    own.iface = link_a;
+    MDNSAdvert* oper = r.open(link_a, &h.event);
+    MDNSService* op = r.add_service(oper, "OP", "_matter._tcp", null, 5540, null, null, 4500.seconds);
+    assert(op && r.publish(oper));
+    MDNSAdvert* broken = r.open(link_a, &h.event);
+    assert(r.add_service(broken, "broken", "_matter._tcp", null, 5540, huge[], null, 120.seconds));
+    assert(r.publish(broken));
+    run(r, t, 100.msecs);
+    assert(h.seen.length == 1 && h.seen[0].pub is broken && h.seen[0].event == MDNSEvent.failed);
+    r.close(broken);
+    h.seen.clear();
+    assert(oper.link.device.item.state == ItemState.probing, "the surviving advert still needs the device probe");
+    run(r, t, 3050.msecs);
+    assert(h.seen.length == 1 && h.seen[0].event == MDNSEvent.established && h.seen[0].pub is oper);
+    h.seen.clear();
+    at = query(r, h, link_a, t, "_matter._tcp.local", DNSType.PTR);
+    run(r, t, 200.msecs);
+    assert(h.sent.length == at + 1 && h.has(at, "OpenWatt.local", DNSType.AAAA, DNSSection.additional));
+
+    MDNSAdvert* window = r.open(link_a, &h.event);
+    MDNSAdvert* trigger = r.open(link_a, &h.event);
+    MDNSService* cw = r.add_service(window, "CW", "_matterc._udp", null, 5540, null, cm[], 4500.seconds);
+    assert(cw && r.add_host(trigger, "trigger", addrs[], 120.seconds));
+    assert(r.publish(window) && r.publish(trigger));
+    window.next_probe = trigger.next_probe;
+    h.cancel_on_established = window;
+    at = h.sent.length;
+    run(r, t, 3000.msecs);
+    assert(h.seen.length == 1 && h.seen[0].pub is trigger, "the cancelled set reports nothing");
+    foreach (i; at .. h.sent.length)
+        assert(!h.has(i, "CW._matterc._udp.local", DNSType.SRV) && !h.has(i, "_CM._sub._matterc._udp.local", DNSType.PTR));
+    h.seen.clear();
+    at = query(r, h, link_a, t, "OpenWatt.local", DNSType.AAAA);
+    assert(h.sent.length == at + 1, "the device host stays for the operational service");
+
+    MDNSHost* mine = r.add_host(pub2, system_hostname[], addrs[], 120.seconds);
+    assert(mine && r.publish(pub2));
+    run(r, t, 100.msecs);
+    assert(h.seen.length == 1 && h.seen[0].event == MDNSEvent.conflict && h.seen[0].pub is pub2, "this device's host name is always held");
+    h.seen.clear();
+
+    run(r, t, 1100.msecs);
+    at = query(r, h, link_a, t, "_matter._tcp.local", DNSType.PTR);
+    assert(h.sent.length == at, "a shared answer waits");
+    r.remove(&op.item);
+    assert(h.sent.length == at + 2 && h.has(at, "_matter._tcp.local", DNSType.PTR, DNSSection.answer, &ttl) && ttl == 0);
+    assert(h.has(at + 1, "OpenWatt.local", DNSType.AAAA, DNSSection.answer, &ttl) && ttl == 0, "the device host leaves with its last service");
+    run(r, t, 200.msecs);
+    assert(h.sent.length == at + 2, "the deferred answer went with its service");
+    Collection!IPv6Address().remove(own);
+    free(own);
+    r.close(window);
+    r.close(trigger);
+    r.close(oper);
+    h.seen.clear();
+
+    static immutable const(char)[][2] ab = [ "_A", "_B" ];
+    assert(r.set_subtypes(svc2, ab[]));
+    run(r, t, 2500.msecs);
+    static immutable string[2] owners = [ "_A._sub._matterc._udp.local", "_B._sub._matterc._udp.local" ];
+    foreach (name; owners)
+    {
+        at = query(r, h, link_a, t, name, DNSType.PTR);
+        run(r, t, 200.msecs);
+        assert(h.sent.length == at + 1 && h.has(at, name, DNSType.PTR), "each subtype answers independently");
+    }
+    at = query(r, h, link_a, t, "_A._sub._matterc._udp.local", DNSType.PTR);
+    run(r, t, 200.msecs);
+    assert(h.sent.length == at, "the first subtype is still rate limited");
+
+    run(r, t, 1100.msecs);
+    query(r, h, link_a, t, owners[0], DNSType.PTR);
+    run(r, t, 800.msecs);
+    at = query(r, h, link_a, t, owners[1], DNSType.PTR);
+    run(r, t, 400.msecs);
+    assert(h.sent.length == at + 1 && h.has(at, owners[1], DNSType.PTR));
+    at = query(r, h, link_a, t, owners[1], DNSType.PTR);
+    run(r, t, 200.msecs);
+    assert(h.sent.length == at, "B remains limited after A's second expires");
+    run(r, t, 600.msecs);
+    query(r, h, link_a, t, owners[1], DNSType.PTR);
+    run(r, t, 200.msecs);
+    assert(h.sent.length == at + 1 && h.has(at, owners[1], DNSType.PTR));
+    at = h.sent.length;
+    ulong last_b = svc2.subtype_sent[1];
+    assert(r.set_subtypes(svc2, ab[1 .. 2]));
+    assert(last_b && svc2.subtype_sent[0] == last_b, "the surviving label keeps its send time");
+    assert(h.sent.length == at + 1 && h.has(at, "_A._sub._matterc._udp.local", DNSType.PTR, DNSSection.answer, &ttl) && ttl == 0);
+    assert(!h.has(at, "_B._sub._matterc._udp.local", DNSType.PTR));
+    run(r, t, 2500.msecs);
+
+    MDNSAdvert* pub3 = r.open(link_a, &h.event);
+    assert(r.add_host(pub3, "victim", addrs[], 120.seconds) && r.publish(pub3));
+    run(r, t, 1500.msecs);
+    h.seen.clear();
+    h.close_on_conflict = true;
+    respond(r, link_a, t, "victim.local", IPv6AddrLit!"fe80::66", InetAddress(IPv6AddrLit!"fe80::66", mdns_port, 0, link_a.scope_id));
+    run(r, t, 100.msecs);
+    assert(h.seen.length == 1 && h.seen[0].event == MDNSEvent.conflict && !h.close_on_conflict, "a advert may close itself from its handler");
+    h.seen.clear();
+
+    MDNSHost* tie = r.add_host(pub2, "tie", addrs[], 120.seconds);
+    assert(tie && r.publish(pub2));
+    {
+        ubyte[512] buffer;
+        ubyte[max_name] owner;
+        DNSWriter w = DNSWriter(buffer[], 0, 0);
+        w.question(wire("tie.local", owner), DNSType.ANY, DNSClass.IN | 0x8000);
+        size_t rec = w.record(wire("tie.local", owner), DNSType.AAAA, DNSClass.IN, 120);
+        ubyte[16] b = address_bytes(IPv6AddrLit!"fe80::ff");
+        w.bytes(b[]);
+        w.end_record(DNSSection.authority, rec);
+        r.receive(w.message(), InetAddress(IPv6AddrLit!"fe80::ff", mdns_port, 0, link_a.scope_id), InetAddress(mdns_address, mdns_port, 0, link_a.scope_id), link_a, t);
+        rec = w.record(wire("tie.local", owner), DNSType.TXT, DNSClass.IN, 120);
+        ubyte[max_rdata + 1] large_txt;
+        w.bytes(large_txt[]);
+        w.end_record(DNSSection.authority, rec);
+        assert(!peer_wins(w.message(), &tie.item), "TXT sorts before AAAA even when it exceeds the name buffer");
+    }
+    assert(pub2.probes_sent == 0 && pub2.next_probe == millis(t) + 1000, "a greater rival probe defers ours");
+    run(r, t, 3500.msecs);
+    assert(h.seen.length == 1 && h.seen[0].event == MDNSEvent.established);
+    h.seen.clear();
+
+    InetAddress[24] many;
+    foreach (i, ref a; many)
+    {
+        a = InetAddress(IPv6AddrLit!"fe80::1", 0);
+        a._a.ipv6.addr.s[7] = cast(ushort)(i + 1);
+    }
+    MDNSHost* bulk;
+    foreach (i; 0 .. 4)
+    {
+        char[5] name = "bulk0";
+        name[4] += i;
+        bulk = r.add_host(pub2, name[], many[], 120.seconds);
+        assert(bulk);
+    }
+    at = h.sent.length;
+    assert(r.publish(pub2));
+    run(r, t, 1500.msecs);
+    assert(h.seen.length == 1 && h.seen[0].event == MDNSEvent.established);
+    h.seen.clear();
+    size_t probes, answers;
+    foreach (i; at .. h.sent.length)
+    {
+        DNSReader rd;
+        assert(rd.open(h.sent[i].message[]));
+        if (rd.flags & DNSFlags.QR)
+        {
+            assert(rd.validate() == rd.message.length);
+            assert(rd.count[DNSSection.answer] % many.length == 0, "keep each host together");
+            answers += rd.count[DNSSection.answer];
+            continue;
+        }
+        ++probes;
+        DNSReader records = rd;
+        records.skip_questions();
+        foreach (q; 0 .. rd.count[DNSSection.question])
+        {
+            DNSQuestion question;
+            rd.question(question);
+            ubyte[max_name] name;
+            const(ubyte)[] asked = name[0 .. name_at(rd.message, question.name, name[])];
+            DNSReader scan = records;
+            size_t found;
+            while (scan.more())
+            {
+                DNSRecord rec;
+                scan.record(rec);
+                found += name_equal(scan.message, rec.name, asked);
+            }
+            assert(found == many.length);
+        }
+        assert(rd.count[DNSSection.authority] == rd.count[DNSSection.question] * many.length);
+    }
+    assert(answers == 4 * many.length, "split announcements count each address once");
+    assert(probes > probe_count && probes % probe_count == 0);
+    h.fail_next_answer = true;
+    run(r, t, 600.msecs);
+    assert(!h.fail_next_answer);
+    at = query(r, h, link_a, t, "bulk0.local", DNSType.AAAA);
+    assert(h.sent.length == at + 1, "retry a failed packet of a split announcement");
+    at = query(r, h, link_a, t, "bulk3.local", DNSType.AAAA);
+    assert(h.sent.length == at, "a successful packet of the same announcement counts");
+
+    assert(r.add_host(pub2, "five", many[0 .. 5], 120.seconds) && r.publish(pub2));
+    run(r, t, 4000.msecs);
+    h.seen.clear();
+    at = query(r, h, link_a, t, "five.local", DNSType.AAAA);
+    assert(h.sent.length == at + 1);
+    run(r, t, 500.msecs);
+    {
+        ubyte[512] buffer;
+        ubyte[max_name] owner;
+        DNSWriter w = DNSWriter(buffer[], 0, 0);
+        w.question(wire("five.local", owner), DNSType.ANY, DNSClass.IN);
+        size_t rec = w.record(wire("five.local", owner), DNSType.AAAA, DNSClass.IN, 120);
+        ubyte[16] claimed = address_bytes(IPv6AddrLit!"fe80::ff");
+        w.bytes(claimed[]);
+        w.end_record(DNSSection.authority, rec);
+        r.receive(w.message(), InetAddress(IPv6AddrLit!"fe80::ff", mdns_port, 0, link_a.scope_id), InetAddress(mdns_address, mdns_port, 0, link_a.scope_id), link_a, t);
+    }
+    assert(h.sent.length == at + 2 && h.sent[at + 1].dst == h.sent[at].dst, "a probe is answered inside the rate limit");
+    run(r, t, 600.msecs);
+    at = query(r, h, link_a, t, "five.local", DNSType.AAAA);
+    run(r, t, 200.msecs);
+    assert(h.sent.length == at, "a host is never multicast without some of its addresses");
+
+    assert(r.add_service(pub2, "full", "_large._tcp", bulk, 1, huge[0 .. 1100], null, 120.seconds));
+    assert(r.publish(pub2));
+    run(r, t, 3500.msecs);
+    h.seen.clear();
+    at = query(r, h, link_a, t, "_large._tcp.local", DNSType.PTR);
+    run(r, t, 200.msecs);
+    assert(h.sent.length == at + 1 && h.has(at, "bulk3.local", DNSType.AAAA, DNSSection.additional));
+    assert(!h.has(at, "full._large._tcp.local", DNSType.TXT, DNSSection.additional));
+    at = query(r, h, link_a, t, "full._large._tcp.local", DNSType.TXT);
+    assert(h.sent.length == at + 1 && h.has(at, "full._large._tcp.local", DNSType.TXT), "an omitted additional does not count");
+
+    MDNSService* bloated = r.add_service(pub2, "huge", "_srpl._tcp", host2, 1, huge[], null, 120.seconds);
+    assert(bloated);
+    at = h.sent.length;
+    assert(r.publish(pub2));
+    run(r, t, 100.msecs);
+    assert(h.sent.length == at && h.seen.length == 1 && h.seen[0].event == MDNSEvent.failed);
+    h.seen.clear();
+    assert(r.add_host(pub2, "mute", addrs[], 120.seconds));
+    h.failing = true;
+    assert(r.publish(pub2));
+    run(r, t, 1500.msecs);
+    h.failing = false;
+    assert(!h.seen.length);
+    run(r, t, 3000.msecs);
+    assert(h.seen.length == 1 && h.seen[0].event == MDNSEvent.established);
+    h.seen.clear();
+
+    InetAddress[2] pair = [ InetAddress(IPv6AddrLit!"fe80::a1", 0), InetAddress(IPv6AddrLit!"fe80::a2", 0) ];
+    InetAddress[2] swapped = [ InetAddress(IPv6AddrLit!"fe80::a1", 0), InetAddress(IPv6AddrLit!"fe80::a3", 0) ];
+    MDNSHost* dual = r.add_host(pub2, "dual", pair[], 120.seconds);
+    assert(!r.update_host(dual, swapped[], 120.seconds), "only an established host updates");
+    assert(r.publish(pub2));
+    run(r, t, 4000.msecs);
+    h.seen.clear();
+    at = h.sent.length;
+    assert(r.update_host(dual, swapped[], 120.seconds));
+    run(r, t, 3000.msecs);
+    assert(h.sent.length > at, "address change must announce");
+    bool goodbye, announced;
+    foreach (i; at .. h.sent.length)
+    {
+        DNSReader rd;
+        assert(rd.open(h.sent[i].message[]) && rd.skip_questions());
+        bool kept, flushing;
+        ubyte[max_name] name;
+        while (rd.more())
+        {
+            DNSRecord rec;
+            rd.record(rec);
+            if (rec.type != DNSType.AAAA || !name_equal(rd.message, rec.name, wire("dual.local", name)))
+                continue;
+            const(ubyte)[] data = rd.message[rec.data .. rec.data + rec.length];
+            if (rec.ttl == 0)
+            {
+                assert(!rec.flush && data == address_bytes(pair[1]._a.ipv6.addr)[]);
+                goodbye = true;
+                continue;
+            }
+            flushing |= rec.flush;
+            kept |= data == address_bytes(pair[0]._a.ipv6.addr)[];
+            announced |= data == address_bytes(swapped[1]._a.ipv6.addr)[];
+        }
+        assert(!flushing || kept);
+    }
+    assert(!goodbye && announced, "the flushing announcement replaces a changed address");
+
+    at = h.sent.length;
+    assert(r.update_host(dual, swapped[], 60.seconds));
+    run(r, t, 200.msecs);
+    assert(h.sent.length > at && h.has(at, "dual.local", DNSType.AAAA, DNSSection.answer, &ttl) && ttl == 60);
+    run(r, t, 2000.msecs);
+    at = h.sent.length;
+    assert(r.update_host(dual, null, 60.seconds));
+    assert(h.sent.length == at + 1 && h.has(at, "dual.local", DNSType.AAAA, DNSSection.answer, &ttl) && ttl == 0, "a host left without addresses says goodbye");
+    run(r, t, 2000.msecs);
+    assert(h.sent.length == at + 1);
+
+    t = MonoTime((2L << 32).msecs.ticks);
+    r.addresses_changed(t);
+    assert(r.scheduled && r.armed == 0 && h.armed == t, "zero is a valid deadline after wrap");
+    run(r, t, 50.msecs);
+
+    Link link_c = Collection!Link().create("mdns-test-c");
+    MDNSAdvert* on_b = r.open(link_b, &h.event);
+    MDNSAdvert* on_c = r.open(link_c, &h.event);
+    assert(on_b && on_c && h.joined.length == 3 && h.joined[2] is link_c);
+    r.close(on_c);
+    assert(h.left.length == 1 && h.left[0] is link_c);
+    on_c = r.open(link_c, &h.event);
+    assert(h.joined.length == 4 && h.joined[3] is link_c);
+    uint zone_c = link_c.scope_id;
+    link_c.destroy();
+    Link link_c2 = Collection!Link().create("mdns-test-c");
+    assert(link_c2.scope_id == zone_c);
+    MDNSAdvert* on_c2 = r.open(link_c2, &h.event);
+    assert(on_c2 && h.joined.length == 5 && h.joined[4] is link_c2);
+    r.close(on_c);
+    assert(h.left.length == 2);
+    r.close(on_c2);
+    assert(h.left.length == 3 && h.left[2] is link_c2);
+    link_c2.destroy();
+    r.close(on_b);
+    assert(h.left.length == 4 && h.left[3] is link_b);
+
+    Link link_d = Collection!Link().create("mdns-test-d");
+    MDNSAdvert* on_d = r.open(link_d, &h.event);
+    assert(r.add_host(on_d, "stranded", addrs[], 120.seconds) && r.publish(on_d));
+    foreach (_; 0 .. probe_count)
+    {
+        t = h.armed;
+        r.tick(t);
+    }
+    assert(on_d.probes_sent == probe_count && !h.seen.length);
+    link_d.destroy();
+    link_d = Collection!Link().create("mdns-test-d");
+    at = h.sent.length;
+    run(r, t, 50.msecs);
+    assert(h.seen.length == 1 && h.seen[0].event == MDNSEvent.failed && h.seen[0].pub is on_d);
+    foreach (i; at .. h.sent.length)
+        assert(h.sent[i].link is link_a);
+    h.seen.clear();
+    r.close(on_d);
+    assert(h.left.length == 5, "the replacement was never joined");
+    link_d.destroy();
+
+    Link link_e = Collection!Link().create("mdns-test-e");
+    static struct Handler
+    {
+        Responder* responder;
+        BaseInterface link;
+        const(InetAddress)[] addresses;
+        MDNSHost* current;
+        MDNSAdvert* reopened;
+        uint calls;
+
+        void event(MDNSAdvert* p, MDNSEvent result, MDNSHost*, MDNSService*) nothrow @nogc
+        {
+            ++calls;
+            if (calls == 3)
+            {
+                assert(result == MDNSEvent.failed);
+                responder.close(p);
+                reopened = responder.open(link, &this.event);
+                current = responder.add_host(reopened, "moved", addresses, 120.seconds);
+                assert(current && responder.publish(reopened));
+                return;
+            }
+            assert(result == MDNSEvent.established && current.item.state == ItemState.live);
+            if (calls == 4)
+                return;
+            responder.remove(&current.item);
+            current = responder.add_host(p, "next", addresses, 120.seconds);
+            assert(current && responder.publish(p));
+            if (calls == 2)
+            {
+                responder.cancel(p);
+                ubyte[1500] large;
+                assert(responder.add_service(p, "large", "_matter._tcp", null, 5540, large[], null, 120.seconds));
+                assert(responder.publish(p));
+            }
+        }
+    }
+    Handler handler = Handler(&r, link_a, addrs[]);
+    MDNSAdvert* mover = r.open(link_e, &handler.event);
+    handler.current = r.add_host(mover, "mover", addrs[], 120.seconds);
+    assert(handler.current && r.publish(mover));
+    run(r, t, 4000.msecs);
+    assert(handler.calls == 4 && handler.reopened.link.object is link_a);
+    at = query(r, h, link_a, t, "moved.local", DNSType.AAAA, 40_000);
+    assert(h.sent.length == at + 1 && h.has(at, "moved.local", DNSType.AAAA));
+    r.close(handler.reopened);
+    link_e.destroy();
+
+    r.close(pub2);
+    r.close(pub);
+    assert(!r.links && !r.adverts);
+}

@@ -80,6 +80,16 @@ recoverable plaintext. Missing secrets must be re-entered.
   changing it restarts the listener. Example: `/protocol/telnet/server/add name=console port=23`.
 - Secret `services` and DNS-server `protocols` getters return arrays. Their setters accept
   comma-separated values; setting DNS protocols replaces the previous selection.
+- DNS-server `protocols` takes `dns`, `dot`, `doh`, `llmnr`, `nbns` and `wins`. The setter ignores
+  any other value without an error, including `mdns`, which the DNS server no longer serves: a
+  server configured with only `protocols=mdns` now has an empty selection and answers nothing. Drop
+  `mdns` from existing `/protocol/dns/server` lines. Use `/protocol/mdns/server add name=local` to enable multicast DNS.
+- Only one local mDNS server can exist. Set `interfaces` to a comma-separated list of interfaces
+  or leave it empty to allow any interface used by an advert. Set `hostname` to the device label
+  without `.local`. Leaving it empty uses the system hostname when the server starts.
+  Restart the server after changing the system hostname. The server currently advertises
+  IPv6 addresses only. Modules can register adverts before the server starts. When the server
+  or link returns, it probes the names again before announcing them.
 - TCP-client `remote` returns the configured hostname or the live typed network address.
 - TLS-stream `remote` returns and exports the configured hostname or numeric endpoint, including its port.
 - HTTP-server, MQTT-broker and TLS `certificates` getters return arrays of certificate names.
