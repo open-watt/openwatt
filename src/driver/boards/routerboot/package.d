@@ -192,6 +192,15 @@ version (RouterBootSpiNor)
     }
 }
 
+version (HapAx2) version = WlanCalibration;
+else version (unittest) version = WlanCalibration;
+
+version (WlanCalibration)
+    enum wlan_workspace_size = 2 * 65536;
+
+version (HapAx2)
+    const(ubyte)[] board_wlan_calibration(ubyte[] workspace) => decode_calibration(hard_config(), workspace);
+
 private:
 
 ulong unique_id(const(ubyte)[] serial, const(ubyte)[] mac)
@@ -275,25 +284,64 @@ enum Tag : ushort
 {
     mac_address = 0x04,
     serial      = 0x0B,
+    wlan        = 0x16,
 }
 
 enum uint hard_config_magic = 0x6472_6148;
 
-const(ubyte)[] find_tag(const(ubyte)[] records, ushort tag)
+const(ubyte)[] find_tag(bool unique = false)(const(ubyte)[] records, ushort tag)
 {
+    const(ubyte)[] result;
     while (records.length >= 4)
     {
         immutable node = littleEndianToNative!uint(records[0 .. 4]);
         immutable length = node >> 16;
         records = records[4 .. $];
-        if (node == 0 || node == uint.max || length > records.length)
-            break;
+        if (node == 0 || node == uint.max)
+            return result;
+        static if (unique)
+            if (!(node & 0xffff))
+                return null;
+        if (length > records.length)
+            return null;
         if ((node & 0xffff) == tag)
-            return records[0 .. length];
+        {
+            static if (unique)
+            {
+                if (result.length || !length)
+                    return null;
+                result = records[0 .. length];
+            }
+            else
+                return records[0 .. length];
+        }
         immutable padded = (length + 3) & ~3u;
         records = padded < records.length ? records[padded .. $] : null;
     }
     return null;
+}
+
+version (WlanCalibration)
+{
+    import driver.boards.routerboot.calibration : unpack_wlan, unpack_runs;
+
+    const(ubyte)[] decode_calibration(const(ubyte)[] records, ubyte[] workspace)
+    {
+        enum size = 64 * 1024;
+        if (workspace.length < wlan_workspace_size)
+            return null;
+        auto payload = find_tag!true(records, Tag.wlan);
+        if (payload.length < 4 || littleEndianToNative!uint(payload[0 .. 4]) != 0x4c5a3737)
+            return null;
+
+        auto scratch = workspace[size .. wlan_workspace_size];
+        immutable n = unpack_wlan(payload[4 .. $], scratch);
+        if (n < 4 || littleEndianToNative!uint(scratch[0 .. 4]) != 0x00455244)
+            return null;
+        auto runs = find_tag!true(scratch[4 .. n], 0x8001);
+        auto result = workspace[0 .. size];
+        return unpack_runs(runs, result) == size ? result : null;
+    }
 }
 
 version (routerboot)
@@ -780,4 +828,28 @@ unittest
     assert(!port_mac(null, 0, 0, true, address));
     static immutable ubyte[6] last = [2, 1, 2, 0xff, 0xff, 0xff];
     assert(!port_mac(last[], 0, 1, true, address));
+}
+
+unittest
+{
+    import urt.mem.alloc : alloc_array, free;
+
+    // Synthetic LZ77 stream with one ERD record, 516 repeated runs and a final four-byte run.
+    static immutable ubyte[] factory = [
+        0x16, 0, 32, 0, 0x37, 0x37, 0x5a, 0x4c,
+        0x44, 0x28, 0x11, 0x05, 0x00, 0x50, 0x00, 0x68, 0x20, 0xfc, 0x09, 0x8e, 0xfe, 0x07,
+        0x28, 0x10, 0x42, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc0, 0x00, 0x00, 0x00, 0x00,
+        0, 0, 0, 0];
+    auto workspace = alloc_array!ubyte(wlan_workspace_size);
+    assert(workspace.ptr);
+    scope (exit) free(workspace);
+    auto data = decode_calibration(factory, workspace);
+    assert(data.length == 65536);
+    foreach (i, b; data)
+        assert(b == (i < 65532 ? 'A' : 'B'));
+    assert(!decode_calibration(factory, workspace[1 .. $]).length);
+    foreach (n; 0 .. factory.length)
+        assert(!decode_calibration(factory[0 .. n], workspace).length);
+    static immutable ubyte[] duplicate = [1, 128, 1, 0, 2, 0, 0, 0, 1, 128, 1, 0, 3, 0, 0, 0, 0, 0, 0, 0];
+    assert(!find_tag!true(duplicate, 0x8001).length);
 }
