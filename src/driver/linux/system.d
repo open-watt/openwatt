@@ -2,8 +2,11 @@ module driver.linux.system;
 
 version (linux):
 
+import urt.driver.ota : ota_activation_unknown;
 import urt.endian : LittleEndian;
-import urt.internal.sys.posix : open, close, write, fsync, unlink, readlink, pread, ssize_t, mode_t, O_WRONLY, O_RDWR, O_CREAT, O_TRUNC;
+import urt.file : sync_directory;
+import urt.internal.stdc.errno : errno, ENOENT;
+import urt.internal.sys.posix : open, close, read, write, fsync, unlink, readlink, pread, ssize_t, mode_t, O_RDONLY, O_WRONLY, O_RDWR, O_CREAT, O_TRUNC;
 import urt.log;
 import urt.string.format : tconcat;
 import urt.time : MonoTime, getTime, msecs;
@@ -72,26 +75,7 @@ size_t ota_partition_size() => 256 * 1024 * 1024;
 
 int ota_begin(size_t image_size, ref uint handle)
 {
-    if (g_ota_fd >= 0)
-        return -1;
-    const(char)[] dir = install_dir();
-    if (!dir.length)
-        return -1;
-
-    int slot = current_slot();
-    g_ota_slot = (slot >= 0 ? slot : 0) + 1;
-
-    const(char)* part = zpath(g_ota_part, tconcat("openwatt.", g_ota_slot, ".part"));
-    if (!part)
-        return -1;
-    g_ota_fd = open(part, O_RDWR | O_CREAT | O_TRUNC, mode_0755);
-    if (g_ota_fd < 0)
-    {
-        log_error("ota", "open ", g_ota_part.ptr[0 .. cstrlen(g_ota_part.ptr)], " failed");
-        return -1;
-    }
-    handle = cast(uint)(g_ota_slot);
-    return 0;
+    return begin_slot(current_slot(), handle);
 }
 
 int ota_write(uint handle, const(ubyte)[] data)
@@ -113,40 +97,36 @@ int ota_end(uint handle)
 {
     if (g_ota_fd < 0)
         return -1;
-    fsync(g_ota_fd);
     if (!validate_elf(g_ota_fd))
     {
         log_error("ota", "uploaded image is not a compatible Linux ELF executable");
-        close(g_ota_fd);
-        g_ota_fd = -1;
-        unlink(g_ota_part.ptr);
+        ota_abort(handle);
         return -1;
     }
-    close(g_ota_fd);
+    bool ok = fsync(g_ota_fd) == 0;
+    ok = close(g_ota_fd) == 0 && ok;
     g_ota_fd = -1;
 
     char[4096] final_buf = void;
     const(char)* final_path = zpath(final_buf, tconcat("openwatt.", g_ota_slot));
-    if (!final_path || rename(g_ota_part.ptr, final_path) != 0)
+    // Settle any earlier uncertain marker change before reusing a slot name.
+    if (!ok || !final_path || !sync_install() || rename(g_ota_part.ptr, final_path) != 0 || !sync_install())
     {
-        log_error("ota", "rename to slot ", g_ota_slot, " failed");
+        unlink(g_ota_part.ptr);
+        log_error("ota", "persist slot ", g_ota_slot, " failed");
         return -1;
     }
 
-    // hand the staged slot to the supervisor; it launches it on the next restart.
-    char[4096] next_buf = void;
-    const(char)* next_path = zpath(next_buf, "openwatt.next");
-    if (next_path)
+    int result = write_next(g_ota_slot);
+    if (result == ota_activation_unknown)
     {
-        int fd = open(next_path, O_WRONLY | O_CREAT | O_TRUNC, mode_0755);
-        if (fd >= 0)
-        {
-            const(char)[] txt = tconcat(g_ota_slot, '\n');
-            write(fd, txt.ptr, txt.length);
-            fsync(fd);
-            close(fd);
-        }
+        // The rename was visible. A plain failure is safe only after durable restoration.
+        if (write_next(g_ota_previous) != 0)
+            return ota_activation_unknown;
+        return -1;
     }
+    if (result != 0)
+        return result;
     log_notice("ota", "staged slot ", g_ota_slot, "; restart to apply");
     return 0;
 }
@@ -192,6 +172,101 @@ void ota_push_policy(uint commit_secs, uint watchdog_ms, uint max_fail)
 }
 
 
+package bool read_next(out int slot, bool* malformed = null)
+{
+    char[4096] pb = void;
+    const(char)* p = zpath(pb, "openwatt.next");
+    if (!p)
+        return false;
+    int fd = open(p, O_RDONLY, 0);
+    if (fd < 0)
+        return errno == ENOENT;
+    char[64] buf = void;
+    size_t n;
+    while (n < buf.length)
+    {
+        ssize_t count = read(fd, buf.ptr + n, buf.length - n);
+        if (count < 0)
+        {
+            close(fd);
+            return false;
+        }
+        if (!count)
+            break;
+        n += count;
+    }
+    if (close(fd) != 0)
+        return false;
+    const(char)[] text = buf[0 .. n];
+    if (n < buf.length && take_number(text, "", slot) && slot > 0 && !text.length)
+        return true;
+    if (malformed)
+        *malformed = true;
+    return false;
+}
+
+package bool take_number(ref const(char)[] text, string key, out int value)
+{
+    if (text.length < key.length + 2 || text[0 .. key.length] != key)
+        return false;
+    foreach (i, c; text[key.length .. $])
+    {
+        if (c == '\n' && i)
+        {
+            text = text[key.length + i + 1 .. $];
+            return true;
+        }
+        if (c < '0' || c > '9' || value > (int.max - (c - '0')) / 10)
+            return false;
+        value = value * 10 + (c - '0');
+    }
+    return false;
+}
+
+package int write_next(int slot)
+{
+    if (slot)
+        return write_slot_file("openwatt.next", tconcat(slot, '\n'));
+    return remove_slot_file("openwatt.next");
+}
+
+package int remove_slot_file(string name)
+{
+    char[4096] pb = void;
+    const(char)* p = zpath(pb, name);
+    if (!p || (unlink(p) != 0 && errno != ENOENT))
+        return -1;
+    return sync_install() ? 0 : ota_activation_unknown;
+}
+
+package int write_slot_file(string name, const(char)[] txt)
+{
+    char[4096] tb = void, pb = void;
+    const(char)* tmp = zpath(tb, tconcat(name, ".tmp"));
+    const(char)* dst = zpath(pb, name);
+    if (!tmp || !dst)
+        return -1;
+    version (unittest)
+    {
+        bool fail = (write_faults & 1) != 0;
+        write_faults >>= 1;
+        if (fail)
+            return -1;
+    }
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, mode_0755);
+    if (fd < 0)
+        return -1;
+    bool ok = write(fd, txt.ptr, txt.length) == txt.length && fsync(fd) == 0;
+    ok = close(fd) == 0 && ok;
+    if (!ok || rename(tmp, dst) != 0)
+    {
+        unlink(tmp);
+        return -1;
+    }
+    return sync_install() ? 0 : ota_activation_unknown;
+}
+
+
 private:
 
 enum int SIGPIPE = 13;
@@ -200,6 +275,7 @@ __gshared char[4096] g_dir;
 __gshared size_t g_dir_len; // length incl. trailing '/'; 0 until resolved
 __gshared int g_ota_fd = -1;
 __gshared int g_ota_slot;
+__gshared int g_ota_previous;
 __gshared char[4096] g_ota_part; // null-terminated ".part" path of the in-progress write
 __gshared int g_watchdog_fd = -1;
 __gshared MonoTime g_last_feed;
@@ -212,6 +288,39 @@ extern(C) nothrow @nogc
     int chmod(scope const(char)* path, mode_t mode);
     int rename(scope const(char)* oldp, scope const(char)* newp);
     int atoi(scope const(char)* s);
+}
+
+int begin_slot(int slot, ref uint handle)
+{
+    if (g_ota_fd >= 0 || !install_dir().length)
+        return -1;
+
+    // During probation the running, known-good and pending images can all differ.
+    import driver.linux.supervisor : read_state;
+    int good, fail;
+    if (!read_state(good, fail))
+        return -1;
+    if (slot < good)
+        slot = good;
+    if (slot < 1)
+        slot = 1; // reserved for bootstrap
+    if (slot >= int.max - 1 || !read_next(g_ota_previous))
+        return -1;
+    g_ota_slot = slot + 1;
+    if (g_ota_slot == g_ota_previous)
+        ++g_ota_slot;
+
+    const(char)* part = zpath(g_ota_part, tconcat("openwatt.", g_ota_slot, ".part"));
+    if (!part)
+        return -1;
+    g_ota_fd = open(part, O_RDWR | O_CREAT | O_TRUNC, mode_0755);
+    if (g_ota_fd < 0)
+    {
+        log_error("ota", "open ", g_ota_part.ptr[0 .. cstrlen(g_ota_part.ptr)], " failed");
+        return -1;
+    }
+    handle = cast(uint)(g_ota_slot);
+    return 0;
 }
 
 void watchdog_write(const(char)[] s)
@@ -237,6 +346,18 @@ const(char)* zpath(char[] buf, const(char)[] name)
     buf[dir.length .. dir.length + name.length] = name[];
     buf[dir.length + name.length] = '\0';
     return buf.ptr;
+}
+
+bool sync_install()
+{
+    version (unittest)
+    {
+        bool fail = (sync_faults & 1) != 0;
+        sync_faults >>= 1;
+        if (fail)
+            return false;
+    }
+    return sync_directory(install_dir()).succeeded;
 }
 
 bool validate_elf(int fd)
@@ -286,4 +407,100 @@ ushort expected_elf_machine()
     else version (RISCV32) return 243; // EM_RISCV
     else version (RISCV64) return 243; // EM_RISCV
     else static assert(false, "Linux OTA ELF validation does not know this architecture");
+}
+
+
+version (unittest)
+{
+    import urt.internal.sys.posix : mkdir, rmdir;
+
+    extern(C) char* mkdtemp(char* path);
+    package __gshared uint sync_faults, write_faults;
+
+    package void with_test_install(scope void delegate() nothrow @nogc test)
+    {
+        char[4096] saved = g_dir;
+        auto len = g_dir_len;
+        enum temp = "./openwatt-ota-XXXXXX";
+        g_dir[0 .. temp.length + 1] = temp ~ "\0";
+        assert(mkdtemp(g_dir.ptr));
+        g_dir[temp.length] = '/';
+        g_dir_len = temp.length + 1;
+        scope(exit)
+        {
+            char[4096] buf = void;
+            static foreach (name; ["openwatt.next", "openwatt.state", "openwatt.rollback", "openwatt.2", "openwatt.3"])
+                unlink(zpath(buf, name));
+            g_dir[temp.length] = 0;
+            assert(rmdir(g_dir.ptr) == 0);
+            g_dir = saved;
+            g_dir_len = len;
+            sync_faults = write_faults = 0;
+        }
+        test();
+    }
+}
+
+unittest
+{
+    with_test_install({
+        uint handle, other;
+        int pending;
+        assert(write_slot_file("openwatt.state", "good=2\nfail=0\n") == 0);
+        assert(begin_slot(1, handle) == 0 && handle == 3);
+        ota_abort(handle);
+        assert(write_slot_file("openwatt.state", "good=1\nfail=0\n") == 0);
+        assert(write_slot_file("openwatt.2", "old") == 0);
+        assert(write_next(2) == 0);
+        assert(begin_slot(1, handle) == 0 && handle == 3);
+        assert(begin_slot(1, other) != 0);
+        ota_abort(handle);
+        assert(read_next(pending) && pending == 2);
+
+        assert(begin_slot(1, handle) == 0);
+        assert(ota_end(handle) == -1);
+        assert(read_next(pending) && pending == 2);
+
+        ubyte[64] header = void;
+        int fd = open("/proc/self/exe", O_RDONLY, 0);
+        assert(fd >= 0 && read(fd, header.ptr, header.length) == header.length);
+        close(fd);
+
+        assert(begin_slot(1, handle) == 0);
+        close(g_ota_fd);
+        g_ota_fd = open(g_ota_part.ptr, O_RDONLY, 0);
+        assert(g_ota_fd >= 0 && ota_write(handle, header) == -1);
+        ota_abort(handle);
+        assert(read_next(pending) && pending == 2);
+
+        // Directory barriers before reuse, after slot rename, after marker rename and on restoration.
+        static foreach (faults; [1u, 2u, 4u, 12u])
+        {
+            assert(begin_slot(1, handle) == 0 && handle == 3);
+            assert(ota_write(handle, header) == 0);
+            sync_faults = faults;
+            assert(ota_end(handle) == (faults == 12 ? ota_activation_unknown : -1));
+            assert(!sync_faults && read_next(pending) && pending == 2);
+        }
+        char[4096] buf = void;
+        fd = open(zpath(buf, "openwatt.2"), O_RDONLY, 0);
+        char[4] old;
+        assert(fd >= 0 && read(fd, old.ptr, old.length) == 3 && old[0 .. 3] == "old");
+        close(fd);
+
+        const(char)* tmp = zpath(buf, "openwatt.next.tmp");
+        assert(mkdir(tmp, mode_0755) == 0);
+        assert(begin_slot(1, handle) == 0 && ota_write(handle, header) == 0);
+        assert(ota_end(handle) == -1 && read_next(pending) && pending == 2);
+        assert(rmdir(tmp) == 0);
+        assert(begin_slot(1, handle) == 0 && ota_write(handle, header) == 0);
+        assert(ota_end(handle) == 0 && read_next(pending) && pending == 3);
+
+        assert(write_next(0) == 0);
+        assert(begin_slot(1, handle) == 0 && ota_write(handle, header) == 0);
+        sync_faults = 4;
+        assert(ota_end(handle) == -1 && read_next(pending) && !pending);
+        assert(write_slot_file("openwatt.next", "2") == 0);
+        assert(begin_slot(1, handle) != 0);
+    });
 }
