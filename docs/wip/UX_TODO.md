@@ -10,6 +10,24 @@ through them and remove sections as they are absorbed.
 - `drive` is `io` or `ws2812`. `pwm` and `rgb` are gone: every light on a platform with PWM has
   `level`, and a light with more than one line has `colour`. `channels` can now be `RG`.
 
+## 2026-12-23: mirrored devices go offline when their peer's session ends
+
+- A mirrored device's `status.online` goes false when its last true vote turns false, is withdrawn or
+  ends with its session. Votes come from sessions that bound that element and from local sources; a
+  session carrying only other elements of the device does not keep it online. Other values keep their
+  last value and time, so views that show them as current gate on `status.online`.
+- A lost path arrives as false with the same `t` as the true before it, so replace a sample of equal
+  `t`. A false from the device's own node has a newer `t`, and may repeat a false already shown.
+- A device whose relayed path comes back with nothing newer to say shows online two seconds later,
+  for each relay on the way.
+- When one peer says a global device is offline and only other peers still have it, it shows offline
+  for up to two seconds, less if one of them sends a newer true. If the node you are connected to
+  reaches the device itself, it stays online and only `t` moves.
+- A global device can show online wrongly after its source said offline, if a relay is more than two
+  seconds behind. It lasts until the relay's false arrives or its session ends, with no fixed limit, so
+  values gated on `status.online` can be stale for that time. A device owned by one node, such as
+  `system`, does not do this.
+
 ## 2026-12-12 IPv4 connected routes
 
 - Show dynamic connected rows in the IPv4 route table for manual and DHCP

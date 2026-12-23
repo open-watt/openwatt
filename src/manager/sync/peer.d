@@ -11,6 +11,7 @@ import urt.meta : AliasSeq;
 import urt.meta.enuminfo : bitfield, VoidEnumInfo;
 import urt.string;
 import urt.time;
+import urt.variant : Variant;
 
 import manager;
 import manager.base;
@@ -622,6 +623,12 @@ protected:
 
     override CompletionStatus shutdown()
     {
+        // before the commands drain; a subscriber that moves this peer to another state leaves the teardown to that state
+        immutable State entry = _state;
+        for (size_t i = 0; i < _model_bindings.length; ++i)
+            _model_bindings[i].withdraw();
+        if (_state != entry)
+            return CompletionStatus.continue_;
         _bundle.clear();
         _peer_flags &= ~PeerFlags.bundle_closed;
         // the module's drain reaps the cancelled commands once they finish
@@ -743,6 +750,19 @@ package:
                 _pending_vals.remove(i);
                 break;
             }
+    }
+
+    final bool cast_vote(Element* e, ref const Variant value, ulong t_ms, bool live)
+    {
+        if (e.id != "online")
+            return false;
+        Device device = e.parent.root_device();
+        if (e !is device.find_element("status.online"))
+            return false;
+        PeerBinding binding = model_binding(device);
+        if (binding && binding.access(e) != Access.none && live && t_ms <= max_model_time_ms && !(_state & _stop))
+            binding.vote(value, t_ms);
+        return true;
     }
 
     final void detach_model_bindings()
@@ -1323,6 +1343,25 @@ nothrow @nogc:
         return Access.none;
     }
 
+    void vote(ref const Variant value, ulong t_ms)
+    {
+        if (t_ms < _vote_ms || !(value.isBool || (value.isNull && t_ms)))
+            return;
+        _vote_ms = t_ms;
+        if (value.isBool)
+        {
+            SysTime time = t_ms ? from_unix_time_ns(t_ms * 1_000_000) : getSysTime();
+            _device.set_online(cast(void*)this, value.isTrue, time, _peer._remote_node_id && _peer._remote_node_id == _device.peer_id);
+        }
+        else
+            withdraw();
+    }
+
+    void withdraw()
+    {
+        _device.remove_online_source(cast(void*)this);
+    }
+
     void detach()
     {
         _device.detach_binding(_peer);
@@ -1332,6 +1371,7 @@ nothrow @nogc:
 private:
     SyncPeer _peer;
     Device _device;
+    ulong _vote_ms;
     ubyte _binding_index = ubyte.max;
 }
 
@@ -2842,4 +2882,575 @@ unittest
     Collection!Capture().table.free_pending();
     binary.tick_dirty(d);
     json.tick_dirty(d);
+}
+
+unittest
+{
+    import manager.component : Component, ComponentEvent;
+    import manager.device : OnlineStatus;
+    import manager.series : register_value_format;
+
+    static final class Peer : SyncPeer
+    {
+    nothrow @nogc:
+        this(CID id)
+        {
+            super(id);
+            _state = State.starting;
+        }
+        ~this()
+        {
+            _state = State.disabled;
+        }
+        void run()
+        {
+            _state = State.running;
+        }
+        void close(size_t cause)
+        {
+            _state = closing[cause];
+        }
+        static immutable State[4] closing = [ State.restarting, State.failure, State.stopping, State.destroying ];
+    }
+
+    DeviceTable devices;
+    enum ulong node_id = 0x7098_8998_8161_F993;
+    Device mirror = SyncModule.find_or_create_device(devices, "meter", node_id);
+    Element* power;
+    {
+        DeviceBuilder builder = mirror.edit();
+        power = builder.element(builder.component("meter"), "power", register_value_format!float());
+        builder.element(builder.component("meter"), "online", register_value_format!bool());
+        builder.commit();
+    }
+    power.value(1.5f);
+    Element* online = mirror.find_element("status.online");
+    Device other = SyncModule.find_or_create_device(devices, "inverter", node_id);
+    Element* other_online = other.find_element("status.online");
+
+    Variant yes = Variant(true), no = Variant(false), none, junk = Variant(7);
+    InboundCmd* pending = alloc!InboundCmd(1, null, null);
+    Peer first = alloc!Peer(CID(21));
+    Peer second = alloc!Peer(CID(22));
+    Peer stranger = alloc!Peer(CID(23));
+    second._remote_node_id = node_id;
+    scope (exit)
+    {
+        foreach (p; [first, second, stranger])
+        {
+            p._commands.clear();
+            p.detach_model_bindings();
+            free(p);
+        }
+        free(pending);
+    }
+
+    assert(!first.cast_vote(power, yes, 1000, true));
+    assert(!first.cast_vote(mirror.find_element("meter.online"), yes, 1000, true));
+    assert(stranger.cast_vote(online, yes, 1000, true) && mirror.online_status == OnlineStatus.unknown, "a peer that does not carry the device has no vote");
+
+    first.attach_model_element(mirror, online, Access.read);
+    second.attach_model_element(mirror, online, Access.read);
+    first.cast_vote(online, yes, 500, true);
+    assert(mirror.online_status == OnlineStatus.online, "a frame held for startup votes");
+    first.run();
+    second.run();
+    first.cast_vote(online, no, 2000, true);
+    assert(mirror.online_status == OnlineStatus.offline);
+    first.cast_vote(online, yes, 3000, false);
+    first.cast_vote(online, junk, 3000, true);
+    first.cast_vote(online, none, 0, true);
+    first.cast_vote(online, yes, ulong.max, true);
+    first.cast_vote(online, yes, 1000, true);
+    assert(mirror.online_status == OnlineStatus.offline, "a read, a non-bool, an untimed null, an unrepresentable time and an older record change nothing");
+    first.cast_vote(online, yes, 2500, true);
+    assert(mirror.online_status == OnlineStatus.online);
+    first.cast_vote(online, none, 6000, true);
+    assert(mirror.online_status == OnlineStatus.offline);
+    first.cast_vote(online, yes, 5000, true);
+    assert(mirror.online_status == OnlineStatus.offline, "a replay does not undo a withdrawal");
+
+    first.cast_vote(online, yes, 7000, true);
+    second.cast_vote(online, yes, 7000, true);
+    first._commands ~= pending;
+    foreach (cause; 0 .. Peer.closing.length)
+    {
+        first.close(cause);
+        assert(first.shutdown() == CompletionStatus.continue_ && mirror.online_status == OnlineStatus.online, "another session still carries it");
+    }
+    second._commands ~= pending;
+    foreach (cause; 0 .. Peer.closing.length)
+    {
+        second.run();
+        second.cast_vote(online, yes, 7001 + cause, true);
+        assert(mirror.online_status == OnlineStatus.online);
+        second.close(cause);
+        foreach (pass; 0 .. 2)
+        {
+            assert(second.shutdown() == CompletionStatus.continue_);
+            assert(mirror.online_status == OnlineStatus.offline && !online.value.asBool, "the vote ends as the teardown starts");
+            second.cast_vote(online, yes, 8000, true);
+            assert(mirror.online_status == OnlineStatus.offline, "a draining session casts no vote");
+        }
+    }
+    assert(power.value.asDouble == 1.5, "an offline mirror keeps its last known values");
+
+    second.detach_model_bindings();
+    assert(SyncModule.find_or_create_device(devices, "meter", node_id) is mirror);
+    second.run();
+    second.attach_model_element(mirror, online, Access.read);
+    second.attach_model_element(other, other_online, Access.read);
+    second.cast_vote(online, yes, 1000, true);
+    second.cast_vote(other_online, yes, 0, true);
+    assert(other.online_status == OnlineStatus.online, "a live bool needs no time");
+    mirror.update(getTime() + 3.seconds);
+    assert(mirror.online_status == OnlineStatus.online, "a new session with the device's own node counts whatever its age");
+
+    // first echoes what the origin told second
+    first.detach_model_bindings();
+    first.run();
+    first.attach_model_element(mirror, online, Access.read);
+    second.cast_vote(online, yes, 9000, true);
+    second.cast_vote(online, no, 9500, true);
+    second.detach_model_bindings();
+    first.cast_vote(online, yes, 9000, true);
+    assert(mirror.online_status == OnlineStatus.offline, "an echo does not undo the origin's false, though the session that brought it ended");
+    second.attach_model_element(mirror, online, Access.read);
+    second.cast_vote(online, yes, 100, true);
+    mirror.update(getTime() + 3.seconds);
+    assert(mirror.online_status == OnlineStatus.online, "a later session may bring an origin whose clock restarted");
+}
+
+// The first five traces once passed true and false round a relay loop without end, or lost the origin's false.
+unittest
+{
+    import manager.device : OnlineStatus;
+    import manager.element : SampleUpdate;
+
+    static final class Peer : SyncPeer
+    {
+    nothrow @nogc:
+        this(CID id)
+        {
+            super(id);
+            _state = State.running;
+        }
+        ~this()
+        {
+            _state = State.disabled;
+        }
+    }
+
+    static struct Sample
+    {
+        ulong t_ms;
+        bool online;
+    }
+
+    static struct Link
+    {
+        ubyte from, to;
+        Peer peer;
+        Array!Sample queue;
+    }
+
+    static struct Network
+    {
+    nothrow @nogc:
+        enum ulong home = 0xF993;
+
+        DeviceTable devices;
+        Device[6] nodes;
+        Array!Link links;
+        uint sent;
+
+        void send(ref Link link, SysTime time, bool online)
+        {
+            link.queue ~= Sample(time.unix_time_ns / 1_000_000, online);
+            ++sent;
+        }
+
+        void on_status(ref const SampleUpdate update)
+        {
+            foreach (ref link; links)
+                if (link.peer && nodes[link.from].find_element("status.online") is update.element)
+                    send(link, update.time(0), update.box(0).asBool);
+        }
+
+        void join(ref Link link)
+        {
+            link.peer = alloc!Peer(CID(31));
+            link.peer._remote_node_id = link.from ? link.from : home;
+            link.peer.attach_model_element(nodes[link.to], nodes[link.to].find_element("status.online"), Access.read);
+            Device from = nodes[link.from];
+            if (from.online_status != OnlineStatus.unknown)
+                send(link, from.find_element("status.online").last_update, from.online_status == OnlineStatus.online);
+        }
+
+        void drop(ref Link link)
+        {
+            Peer peer = link.peer;
+            link.peer = null;
+            link.queue.clear();
+            if (!peer)
+                return;
+            peer.shutdown();
+            peer.detach_model_bindings();
+            free(peer);
+        }
+
+        bool deliver(ref Link link)
+        {
+            if (link.queue.empty)
+                return false;
+            Sample s = link.queue[0];
+            link.queue.remove(0);
+            Variant v = Variant(s.online);
+            link.peer.cast_vote(nodes[link.to].find_element("status.online"), v, s.t_ms, true);
+            return true;
+        }
+    }
+
+    // node 0 is `home`, which owns the device unless the trace makes it global. '+' and '-' set a node's local source; 'd', 'x' and 'j' deliver one sample on a link, drop it or
+    // join it; 'w' waits at a node that must stay offline
+    static struct Trace
+    {
+        string links, steps, online;
+        uint waits;
+        ulong owner = Network.home;
+    }
+    static immutable Trace[12] traces = [
+        Trace("01021221", "+0d1x2-0d1j2", "000", 0),
+        Trace("01122331", "+0d0-0d0x3j3", "0000", 0),
+        Trace("0112233442", "+0d0d1x1", "11000", 0),
+        Trace("0112233442", "+0d0-0x0j0", "00000", 0),
+        Trace("0112233134455304", "+0x2-0d7d7d5d6d4d5d6j2", "000000", 0),
+        Trace("011223", "+0d0d1d2x0d1d2j0", "1111", 2),     // each relay adds its own wait
+        Trace("0121", "+2d1+0d0-0d0", "011", 1, 0),          // another node's source for a global device outlasts one node's false
+        Trace("011231", "+3d2+0d0-0d0", "0111", 2, 0),
+        Trace("010221", "+0d0d1-0d0d2w1", "000", 0),        // the relay's false is still on its way
+        Trace("010221", "+0d0d1d2x0", "111", 0),
+        Trace("010221", "+0d0d1d2x0x2", "101", 0),
+        Trace("0112233134455304", "+0x7d0d1x1-0d0", "000111", 0),   // nodes 3 to 5 lost every path while an echo was still going round
+    ];
+
+    foreach (ref trace; traces)
+    {
+        Network net;
+        int source;
+        foreach (i; 0 .. trace.online.length)
+        {
+            char id = cast(char)('a' + i);
+            net.nodes[i] = net.devices.create((&id)[0 .. 1], trace.owner).device;
+            net.nodes[i].find_element("status.online").subscribe(&net.on_status);
+        }
+        for (size_t i = 0; i < trace.links.length; i += 2)
+        {
+            net.links ~= Link(cast(ubyte)(trace.links[i] - '0'), cast(ubyte)(trace.links[i + 1] - '0'));
+            net.join(net.links[$ - 1]);
+        }
+        for (size_t i = 0; i < trace.steps.length; ++i)
+        {
+            immutable char step = trace.steps[i];
+            immutable size_t index = trace.steps[++i] - '0';
+            if (step == '+' || step == '-')
+            {
+                net.nodes[index].set_online(&source, step == '+');
+                continue;
+            }
+            if (step == 'w')
+            {
+                net.nodes[index].update(getTime() + 3.seconds);
+                assert(net.nodes[index].online_status == OnlineStatus.offline, trace.steps);
+                continue;
+            }
+            ref link = net.links[index];
+            if (step == 'd')
+                net.deliver(link);
+            else if (step == 'x')
+                net.drop(link);
+            else
+                net.join(link);
+        }
+
+        uint waits;
+        foreach (wait; 1 .. 10)
+        {
+            for (bool busy = true; busy;)
+            {
+                busy = false;
+                foreach (ref link; net.links)
+                    busy |= net.deliver(link);
+                assert(net.sent < 100, "a loop must fall silent");
+            }
+            foreach (node; net.nodes[0 .. trace.online.length])
+            {
+                OnlineStatus before = node.online_status;
+                node.update(getTime() + 3.seconds);
+                if (node.online_status != before)
+                    waits = wait;
+            }
+        }
+        assert(waits == trace.waits, trace.steps);
+        foreach (i, expected; trace.online)
+            assert((net.nodes[i].online_status == OnlineStatus.online) == (expected == '1'), trace.steps);
+
+        foreach (ref link; net.links)
+            net.drop(link);
+    }
+}
+
+version (unittest)
+package(manager) void test_mirror_votes()
+{
+    import urt.mem.temp : tconcat;
+    import manager.device : OnlineStatus;
+    import manager.series : register_value_format;
+    import manager.sync.binary_encoder : Verb;
+
+    // the binary codec's tags for these values
+    enum Sample : ubyte { null_, false_, true_ }
+
+    static final class Peer : SyncPeer
+    {
+    nothrow @nogc:
+        this(CID id, SyncEncoderKind kind)
+        {
+            super(id);
+            encoder(kind);
+            _peer_flags |= PeerFlags.in_session;
+            _state = State.running;
+        }
+        ~this()
+        {
+            _state = State.disabled;
+        }
+
+        void receive(SyncHandle h, ubyte t_ms, Sample v, ubyte seq = 0)
+        {
+            static immutable string[3] text = [ "null", "false", "true" ];
+            if (encoder == SyncEncoderKind.json)
+                deliver_frame(cast(const(ubyte)[])tconcat(`{"kind":"val","h":`, h, seq ? `,"seq":1` : "", `,"s":[[`, t_ms, ',', text[v], "]]}"));
+            else
+            {
+                ubyte[7] frame = [ Verb.val, seq, cast(ubyte)h, 0, 1, t_ms, v ];
+                deliver_frame(frame[]);
+            }
+        }
+
+        void close()
+        {
+            _state = State.stopping;
+            assert(shutdown() == CompletionStatus.complete && _model_bindings.empty);
+        }
+    }
+
+    foreach (kind; [SyncEncoderKind.json, SyncEncoderKind.binary])
+    {
+        Device mirror = SyncModule.find_or_create_device(g_app.devices, kind == SyncEncoderKind.json ? "vote-json" : "vote-binary", 0xF993);
+        Element* power;
+        {
+            DeviceBuilder builder = mirror.edit();
+            power = builder.element(builder.component("meter"), "power", register_value_format!float());
+            builder.commit();
+        }
+        Element* online = mirror.find_element("status.online");
+
+        Peer authority = alloc!Peer(CID(31), kind);
+        Peer partial = alloc!Peer(CID(32), kind);
+        scope (exit)
+        {
+            free(authority);
+            free(partial);
+        }
+        authority.adopt(0, online.ensure_eid());
+        authority.attach_model_element(mirror, online, Access.read);
+        partial.adopt(0, power.ensure_eid());
+        partial.attach_model_element(mirror, power, Access.read);
+        SyncHandle ours = partial.introduce(online.eid) | 1;
+        assert(partial.node_of(ours) == online.eid);
+
+        partial.receive(ours, 1, Sample.true_);
+        assert(mirror.online_status == OnlineStatus.unknown, "a session that did not bind status.online sets no vote");
+        authority.receive(0, 1, Sample.true_);
+        assert(mirror.online_status == OnlineStatus.online);
+        authority.receive(0, 2, Sample.false_, 1);
+        partial.receive(ours, 2, Sample.false_);
+        partial.receive(ours, 2, Sample.null_);
+        assert(mirror.online_status == OnlineStatus.online, "neither a read's answer nor another session withdraws the vote");
+        partial.receive(ours, 3, Sample.true_);
+        authority.close();
+        assert(mirror.online_status == OnlineStatus.offline && !online.value.asBool, "the binding session's end is not masked");
+        partial.close();
+
+        Peer home = alloc!Peer(CID(33), kind);
+        Peer relay = alloc!Peer(CID(34), kind);
+        scope (exit)
+        {
+            free(home);
+            free(relay);
+        }
+        home._remote_node_id = 0xF993;
+        relay._remote_node_id = 0xF994;
+        foreach (p; [home, relay])
+        {
+            p.adopt(0, online.ensure_eid());
+            p.attach_model_element(mirror, online, Access.read);
+        }
+        home.receive(0, 10, Sample.true_);
+        assert(mirror.online_status == OnlineStatus.online, "the device's own node needs no wait");
+        home.receive(0, 20, Sample.false_);
+        relay.receive(0, 10, Sample.true_);
+        mirror.update(getTime() + 3.seconds);
+        assert(mirror.online_status == OnlineStatus.offline, "a relay's late true does not undo the origin's false");
+        relay.receive(0, 20, Sample.false_);
+        home.receive(0, 30, Sample.true_);
+        relay.receive(0, 30, Sample.true_);
+        home.close();
+        assert(mirror.online_status == OnlineStatus.online, "the other path still carries it");
+        relay.close();
+        assert(mirror.online_status == OnlineStatus.offline);
+    }
+}
+
+version (unittest)
+package(manager) void test_mirror_teardown()
+{
+    import manager.component : Component, ComponentEvent;
+    import manager.device : OnlineStatus;
+
+    static final class Link : BaseInterface
+    {
+        enum type_name = "mirror-teardown-link";
+    nothrow @nogc:
+        ~this() {}
+        this(CID id, ObjectFlags flags = ObjectFlags.none)
+        {
+            super(collection_type_info!Link, id, flags);
+            _state = State.running;
+            _caps = cast(InterfaceCaps)(InterfaceCaps.reliable | InterfaceCaps.ordered);
+            set_link(true);
+        }
+        override int transmit(Packet* packet, MessageCallback, const(QueuePolicy)*)
+        {
+            packet_free(packet);
+            return 0;
+        }
+    }
+
+    static struct Destroyer
+    {
+        SyncPeer peer;
+        void on_event(Component, ComponentEvent event) nothrow @nogc
+        {
+            if (event != ComponentEvent.offline || !peer)
+                return;
+            SyncPeer target = peer;
+            peer = null;
+            target.destroy();
+        }
+    }
+
+    static void announce(SyncPeer peer, const(char)[] t_ms)
+    {
+        import urt.mem.temp : tconcat;
+
+        static immutable string[5] schema = [
+            `{"kind":"type","ft":0,"format":{"type":"bool","series":"held"}}`,
+            `{"kind":"add","h":0,"path":"device:ends-first","class":"device","peer":"f993"}`,
+            `{"kind":"add","h":2,"path":"device:ends-first.status.online","class":"element","ft":0,"peer":"f993"}`,
+            `{"kind":"add","h":4,"path":"device:ends-second","class":"device","peer":"f993"}`,
+            `{"kind":"add","h":6,"path":"device:ends-second.status.online","class":"element","ft":0,"peer":"f993"}` ];
+        foreach (frame; schema)
+            peer.deliver_frame(cast(const(ubyte)[])frame);
+        foreach (h; ["2", "6"])
+            peer.deliver_frame(cast(const(ubyte)[])tconcat(`{"kind":"val","h":`, h, `,"s":[[`, t_ms, `,true]]}`));
+    }
+
+    SyncModule* sync = get_module!SyncModule;
+    size_t sessions(SyncPeer peer)
+    {
+        size_t n;
+        foreach (p; sync.peers[])
+            n += p is peer;
+        return n;
+    }
+
+    Link link = Collection!Link().create("mirror-teardown");
+    scope (exit)
+    {
+        link.destroy();
+        Collection!Link().table.free_pending();
+    }
+
+    foreach (pending; [false, true])
+    {
+        SyncPeer peer = Collection!SyncPeer().create("mirror-teardown", ObjectFlags.none, NamedArgument("encoder", "json"));
+        peer.transport = link;
+        void settle()
+        {
+            foreach (_; 0 .. 4)
+                peer.do_update();
+            assert(peer.running && sessions(peer) == 1);
+        }
+        void hold_command()
+        {
+            if (!pending)
+                return;
+            peer.deliver_frame(cast(const(ubyte)[])`{"kind":"cmd","seq":1,"text":":wait on=every:1h"}`);
+            assert(peer._commands.length == 1 && peer._commands[0].command, "the command must still be running");
+        }
+
+        settle();
+        announce(peer, pending ? "7000" : "5000");
+        Device first = g_app.devices.find("ends-first", 0xF993);
+        Device second = g_app.devices.find("ends-second", 0xF993);
+        assert(first.online_status == OnlineStatus.online && second.online_status == OnlineStatus.online);
+
+        hold_command();
+        uint gen = peer._session_gen;
+        peer.restart();
+        assert(first.online_status == OnlineStatus.offline && second.online_status == OnlineStatus.offline);
+        if (pending)
+        {
+            peer.do_update();
+            assert(peer._session_gen == gen && sessions(peer) == 1, "the session stays attached while its command drains");
+            sync.update();
+        }
+        settle();
+        assert(peer._session_gen == gen + 1, "a restart detaches its session once");
+        announce(peer, "1000");
+        assert(first.online_status == OnlineStatus.offline && second.online_status == OnlineStatus.offline, "an older true waits, as it may be an echo");
+        peer.restart();
+        settle();
+        first.update(getTime() + 3.seconds);
+        assert(first.online_status == OnlineStatus.offline, "the wait ends with its session");
+        announce(peer, "1000");
+        first.update(getTime() + 3.seconds);
+        second.update(getTime() + 3.seconds);
+        assert(first.online_status == OnlineStatus.online && second.online_status == OnlineStatus.online, "the next session's older snapshot votes");
+        peer.do_update();
+        assert(peer.running && first.online_status == OnlineStatus.online && second.online_status == OnlineStatus.online);
+
+        peer.restart();
+        settle();
+        announce(peer, pending ? "8000" : "6000");
+        assert(first.online_status == OnlineStatus.online && second.online_status == OnlineStatus.online, "a session with newer evidence is believed at once");
+
+        hold_command();
+        gen = peer._session_gen;
+        Destroyer destroyer = Destroyer(peer);
+        first.subscribe(&destroyer.on_event);
+        peer.restart();
+        first.unsubscribe(&destroyer.on_event);
+        assert(!destroyer.peer && first.online_status == OnlineStatus.offline && second.online_status == OnlineStatus.offline);
+        if (pending)
+        {
+            assert(peer._session_gen == gen && sessions(peer) == 1);
+            sync.update();
+            peer.do_update();
+        }
+        assert(peer._session_gen == gen + 1 && sessions(peer) == 0, "a destroy nested in a withdrawal detaches the session once");
+        Collection!SyncPeer().table.free_pending();
+    }
 }
