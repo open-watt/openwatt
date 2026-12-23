@@ -767,8 +767,9 @@ private:
 
     void get_child_date(EmberStatus status, EmberChildData childData)
     {
-        if (status == EmberStatus.SUCCESS)
-            log.debugf("child {0, 04x} [{1}] {2}", childData.id, EUI64(childData.eui64), childData.type);
+        if (status != EmberStatus.SUCCESS || !running)
+            return;
+        log.debugf("child {0, 04x} [{1}] {2}", childData.id, EUI64(childData.eui64), childData.type);
 
         auto n = get_module!ZigbeeProtocolModule.attach_node(EUI64(childData.eui64), pan_id, childData.id);
         n.parent_id = _node_id;
@@ -844,4 +845,49 @@ private:
 protected:
     final override ZDOReply handle_zdo_frame(ref const APSFrame aps, const(Packet)* p)
         => super.handle_zdo_frame(aps, p);
+
+    unittest
+    {
+        import urt.mem : alloc, free;
+
+        auto clients = Collection!EZSPClient();
+        auto client = clients.create("child-lookup", ObjectFlags.disabled);
+        scope(exit) free(client);
+        scope(exit) clients.remove(client);
+        client.hold_commands_for_test(true);
+        scope(exit) client.hold_commands_for_test(false);
+        auto radio = alloc!ZigbeeInterface(CID(2));
+        scope(exit) free(radio);
+        auto result = radio.ezsp_client(client);
+        assert(result.succeeded && radio.ezsp_client is client);
+        auto coord = alloc!ZigbeeCoordinator(CID(3));
+        scope(exit) free(coord);
+        coord._interface = radio;
+        coord._network_params.pan_id = 0x1234;
+        coord._node_id = 0;
+        scope(exit) coord._state = State.disabled;
+
+        auto zb = get_module!ZigbeeProtocolModule;
+        EmberChildData child = { eui64: [1, 2, 3, 4, 5, 6, 7, 8], type: EmberNodeType.SLEEPY_END_DEVICE, id: 42 };
+        auto eui = EUI64(child.eui64);
+        auto reply = &coord.get_child_date;
+        coord._state = State.running;
+        reply(EmberStatus.NOT_JOINED, child);
+        assert(!zb.find_node(eui) && !zb.find_node(coord.pan_id, child.id));
+        assert(client.queued_count == 0);
+
+        coord._state = State.disabled;
+        reply(EmberStatus.SUCCESS, child);
+        assert(!zb.find_node(eui) && !zb.find_node(coord.pan_id, child.id));
+        assert(client.queued_count == 0);
+
+        coord._state = State.running;
+        reply(EmberStatus.SUCCESS, child);
+        scope(exit) zb.remove_node(eui);
+        auto node = zb.find_node(eui);
+        assert(node && node is zb.find_node(coord.pan_id, child.id));
+        assert(node.parent_id == 0 && node.desc.type == NodeType.sleepy_end_device);
+        assert(client.queued_count == 1 && client.first_queued_command == EZSP_SetExtendedTimeout.Command);
+        client.cancel_request(null);
+    }
 }
