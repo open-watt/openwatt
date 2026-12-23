@@ -29,6 +29,11 @@ version (zigbee_ezsp)
     import protocol.ezsp.client;
     import protocol.zigbee.ezsp;
 }
+version (zigbee_nwk)
+{
+    import protocol.zigbee.nwk;
+    import router.iface.wpan;
+}
 
 import router.iface;
 import router.iface.mac;
@@ -52,6 +57,9 @@ enum zigbee_multicast(ushort group) = zigbee_multicast_addr(group);
 
 bool is_zigbee_broadcast(EUI64 addr)
     => addr.b[0] == 0xFF && addr.b[1] == 0xFF && addr.b[2] == 0xFF && addr.b[3] == 0xFF && addr.b[4] == 0xFF && addr.b[5] == 0xFF && addr.b[6] == 0xFF && addr.b[7] >= 0xFB;
+// what a peer claims for itself must name one node before it reaches the node table
+bool is_node_address(EUI64 eui, ushort id)
+    => eui != EUI64() && !eui.is_zigbee_broadcast && id < 0xFFF8;
 bool is_zigbee_multicast(EUI64 addr)
     => addr.b[0] == 0x3 && addr.b[1] == 0 && addr.b[2] == 0 && addr.b[3] == 0 && addr.b[4] == 0 && addr.b[5] == 0;
 
@@ -93,6 +101,9 @@ nothrow @nogc:
 
     abstract void resolve_sender(ushort pan_id, ushort sender);
 
+    bool holds(const BaseObject foundation) const pure
+        => false;
+
     abstract ushort pan_id() const pure;
     abstract ushort node_id() const pure;
     abstract EUI64 eui() const pure;
@@ -111,8 +122,13 @@ final class ZigbeeInterface : BaseInterface
         private alias EzspProperties = AliasSeq!(Prop!("ezsp-client", ezsp_client));
     else
         private alias EzspProperties = AliasSeq!();
+    version (zigbee_nwk)
+        private alias NwkProperties = AliasSeq!(Prop!("wpan", wpan), Prop!("extended-pan-id", extended_pan_id));
+    else
+        private alias NwkProperties = AliasSeq!();
 
     alias Properties = AliasSeq!(EzspProperties,
+                                 NwkProperties,
                                  Prop!("max-in-flight", max_in_flight),
                                  Prop!("pan-id", pan_id));
 nothrow @nogc:
@@ -150,6 +166,34 @@ nothrow @nogc:
         }
     }
 
+    version (zigbee_nwk)
+    {
+        inout(WpanInterface) wpan() inout pure
+            => _backend ? dyn_cast!WpanInterface(_backend.foundation) : null;
+        StringResult wpan(WpanInterface value)
+        {
+            if (!value)
+                return StringResult("wpan cannot be null");
+            if (wpan is value)
+                return StringResult.success;
+            set_backend(alloc!NwkBackend(this, value));
+            mark_set!(typeof(this), "wpan")();
+            return StringResult.success;
+        }
+
+        // the network to join; any open network when unset
+        EUI64 extended_pan_id() const pure
+            => _extended_pan_id;
+        void extended_pan_id(EUI64 value)
+        {
+            if (_extended_pan_id == value)
+                return;
+            _extended_pan_id = value;
+            mark_set!(typeof(this), "extended-pan-id")();
+            restart();
+        }
+    }
+
     ubyte max_in_flight() const pure
         => _max_in_flight;
     StringResult max_in_flight(ubyte value)
@@ -183,6 +227,9 @@ nothrow @nogc:
 
     ushort power_descriptor() const pure
         => _backend ? _backend.power_descriptor : 0;
+
+    final bool holds(const BaseObject foundation) const pure
+        => _backend && _backend.holds(foundation);
 
     bool network_up() const pure
         => _network_up;
@@ -233,6 +280,22 @@ nothrow @nogc:
     package void router(ZigbeeRouter value)
     {
         _router = value;
+    }
+
+    // the node that answers at this address: the router, or without one the first node to ask
+    package bool claim_identity(ZigbeeNode node)
+    {
+        if (_router)
+            return node is _router;
+        if (!_end_device)
+            _end_device = node;
+        return _end_device is node;
+    }
+
+    package void release_identity(ZigbeeNode node)
+    {
+        if (_end_device is node)
+            _end_device = null;
     }
 
     package inout(ZigbeeCoordinator) coordinator() inout pure
@@ -479,7 +542,7 @@ package:
 
         ZigbeeProtocolModule* mod_zb = get_module!ZigbeeProtocolModule;
         NodeMap* n = mod_zb.find_node(hdr.pan_id, hdr.src);
-        bool identified = sender_eui != EUI64() && !sender_eui.is_zigbee_broadcast;
+        bool identified = is_node_address(sender_eui, hdr.src);
         if (identified && (!n || n.eui != sender_eui))
         {
             n = mod_zb.attach_node(sender_eui, hdr.pan_id, hdr.src);
@@ -540,6 +603,9 @@ private:
 
     ZigbeeBackend _backend;
     ZigbeeRouter _router;
+    ZigbeeNode _end_device;
+    version (zigbee_nwk)
+        EUI64 _extended_pan_id;
 
     bool _network_up;
     ubyte _max_in_flight = 3;
@@ -577,4 +643,26 @@ private:
             _pending.remove(t);
         }
     }
+}
+
+unittest
+{
+    auto radio = alloc!ZigbeeInterface(CID(2));
+    scope(exit) free(radio);
+    auto first = alloc!ZigbeeNode(CID(3));
+    scope(exit) free(first);
+    auto second = alloc!ZigbeeNode(CID(4));
+    scope(exit) free(second);
+    auto router = alloc!ZigbeeRouter(CID(5));
+    scope(exit) free(router);
+
+    assert(radio.claim_identity(first) && !radio.claim_identity(second));
+    radio.release_identity(second);
+    assert(radio.claim_identity(first));
+    radio.release_identity(first);
+    assert(radio.claim_identity(second) && !radio.claim_identity(first));
+
+    radio.router(router);
+    assert(radio.claim_identity(router) && !radio.claim_identity(second));
+    radio.router(null);
 }

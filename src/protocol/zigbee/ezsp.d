@@ -828,7 +828,7 @@ private:
             return;
         }
         auto identity = EUI64(eui64[]);
-        if (status == EmberStatus.SUCCESS && identity != EUI64() && !identity.is_zigbee_broadcast)
+        if (status == EmberStatus.SUCCESS && is_node_address(identity, unk.id))
             mod_zb.complete_request(*unk, identity);
         else
         {
@@ -880,6 +880,8 @@ private:
             return; // we are not handling events yet
 
         auto eui = EUI64(new_node_eui64);
+        if (!is_node_address(eui, new_node_id))
+            return;
 
         if (policy_decision == EmberJoinDecision.DENY_JOIN)
         {
@@ -926,7 +928,7 @@ private:
     void get_child_data(EmberStatus status, EmberChildData childData)
     {
         ZigbeeCoordinator coordinator = iface.coordinator;
-        if (status != EmberStatus.SUCCESS || !coordinator)
+        if (status != EmberStatus.SUCCESS || !coordinator || !is_node_address(EUI64(childData.eui64), childData.id))
             return;
         iface.log.debugf("child {0, 04x} [{1}] {2}", childData.id, EUI64(childData.eui64), childData.type);
         coordinator.child_changed(childData.id, EUI64(childData.eui64), cast(NodeType)childData.type, true);
@@ -941,6 +943,8 @@ private:
             return;
 
         auto eui = EUI64(child_eui64);
+        if (!is_node_address(eui, child_id))
+            return;
         iface.log.debugf("child {0} - {1, 04x} [{2}] {3}", joining ? "join" : "left", child_id, eui, child_type);
         coordinator.child_changed(child_id, eui, cast(NodeType)child_type, joining);
     }
