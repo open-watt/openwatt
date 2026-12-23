@@ -73,6 +73,13 @@ void mld_leave(ref IPStack stack, IPv6Addr group, BaseInterface iface)
     }
 }
 
+void mld_forget_interface(BaseInterface iface)
+{
+    for (size_t i = _memberships.length; i-- > 0; )
+        if (_memberships[i].iface.get is iface)
+            _memberships.removeSwapLast(i);
+}
+
 bool mld_accepts(IPv6Addr group, BaseInterface iface)
 {
     if (!iface || (iface.flags & ObjectFlags.slave))

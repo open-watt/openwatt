@@ -1693,6 +1693,11 @@ static if (has!"automation" || has!"mqtt") unittest
         import protocol.mqtt.ha_discovery : test_ha_discovery;
         test_ha_discovery(app);
     }
+    version (UseInternalIPStack) version (inet6)
+    {
+        import protocol.ip : test_udp6_links;
+        test_udp6_links();
+    }
 }
 
 version (unittest) version (automation)
