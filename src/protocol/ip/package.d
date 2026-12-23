@@ -2188,6 +2188,7 @@ nothrow @nogc:
             }
 
             _stack.init_resolvers();
+            register_object_lifecycle_handler(&object_lifecycle);
 
             register_frame_handler(PacketType.ethernet, &_stack.on_packet);
             // TODO: register additional frame handlers when other L3 carriers land
@@ -2210,6 +2211,7 @@ nothrow @nogc:
         version (UseInternalIPStack)
         {
             set_ether_tcp_input(null);
+            unregister_object_lifecycle_handler(&object_lifecycle);
             unregister_frame_handler(PacketType.ethernet);
         }
         else
@@ -2222,6 +2224,16 @@ nothrow @nogc:
                 l.close();
             pump_ip_endpoints();
         }
+    }
+
+    version (UseInternalIPStack)
+    void object_lifecycle(BaseObject object, ObjectLifecycleEvent event)
+    {
+        import manager.base : dyn_cast;
+        if (event != ObjectLifecycleEvent.destroyed)
+            return;
+        if (BaseInterface iface = dyn_cast!BaseInterface(object))
+            _stack.forget_interface(iface);
     }
 
     version (UseInternalIPStack)

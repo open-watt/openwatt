@@ -887,6 +887,9 @@ nothrow @nogc:
     final bool running() const pure
         => _state == State.running;
 
+    final bool destroyed() const pure
+        => (_state & _destroyed) != 0;
+
     final override ObjectFlags flags() const
     {
         return cast(ObjectFlags)(_flags |

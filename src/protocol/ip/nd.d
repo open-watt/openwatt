@@ -888,3 +888,84 @@ unittest
     assert(!valid_options(options[]));
     assert(find_option(options[], NDOption.target_link_addr) == mac.b[]);
 }
+
+unittest
+{
+    import urt.mem : free;
+
+    static class Ether : EthernetStation
+    {
+        enum type_name = "nd-test-ether";
+    nothrow @nogc:
+
+        ~this() {}
+        uint frames;
+        MACAddress last_dst;
+        Array!ubyte captured;
+        this(CID id, ObjectFlags flags = ObjectFlags.none)
+        {
+            super(collection_type_info!Ether, id, flags);
+            _state = State.running;
+        }
+        void wear(MACAddress value)
+        {
+            adopt_mac(value);
+        }
+        override void medium_tx(Packet* packet)
+        {
+            ++frames;
+            last_dst = packet.hdr!Ethernet().dst;
+            captured = cast(const(ubyte)[])packet.data;
+            packet_free(packet);
+        }
+    }
+
+    Ether ether = Collection!Ether().create("nd-test-ether");
+    IPv6Address address = Collection!IPv6Address().create("nd-test-address");
+    scope (exit)
+    {
+        Collection!IPv6Address().remove(address);
+        free(address);
+        ether.destroy();
+    }
+    MACAddress our_mac = MACAddress(2, 0, 0, 0, 0, 1);
+    MACAddress peer_mac = MACAddress(2, 0, 0, 0, 0, 2);
+    IPv6Addr local = link_local_for(our_mac);
+    IPv6Addr peer = link_local_for(peer_mac);
+    ether.wear(our_mac);
+    address.address = IPv6NetworkAddress(local, 64);
+    address.iface = ether;
+
+    IPStack stack;
+    stack.init_resolvers();
+
+    align(uint.sizeof) ubyte[IPv6Header.sizeof + 8] data;
+    auto ip = cast(IPv6Header*)data.ptr;
+    ip.ver_tc_flow[0] = 0x60;
+    storeBigEndian(cast(ushort*)ip.payload_length.ptr, ushort(8));
+    ip.next_header = IPProtocol.no_next;
+    ip.hop_limit = 64;
+    ip.src_addr = local;
+    ip.dst_addr = peer;
+    StackPacket packet;
+    packet.init!RawFrame(data[]);
+    stack.output_v6(&packet.packet, ether);
+    IPv6Addr group = solicited_node(peer);
+    assert(ether.frames == 1 && ether.last_dst == ipv6_multicast_mac(group));
+    assert(ether.captured.length == IPv6Header.sizeof + 32);
+    auto solicit = cast(const(IPv6Header)*)ether.captured.ptr;
+    assert(solicit.src_addr == local && solicit.dst_addr == group && solicit.hop_limit == 255);
+    const(ubyte)[] message = ether.captured[IPv6Header.sizeof .. $];
+    assert(message[0] == Icmp6Type.neighbour_solicit && load_ipv6_address(message.ptr + 8) == peer);
+    assert(find_option(message[24 .. $], NDOption.source_link_addr) == our_mac.b[]);
+
+    align(size_t.sizeof) ubyte[IPv6Header.sizeof + 32] advert;
+    build_ns_na(advert[], Icmp6Type.neighbour_advert, 0x6000_0000, peer, local, peer, peer_mac, NDOption.target_link_addr);
+    ref eth = packet.init!Ethernet(advert[]);
+    eth.src = peer_mac;
+    eth.dst = our_mac;
+    eth.ether_type = EtherType.ip6;
+    stack.on_packet(&packet.packet, ether);
+    assert(ether.frames == 2 && ether.last_dst == peer_mac && ether.captured[] == data[]);
+    assert(stack.neighbour_v6_cache.resolve(peer, ether) == peer_mac.b[]);
+}

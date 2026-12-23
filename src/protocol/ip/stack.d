@@ -26,6 +26,7 @@ import protocol.ip.firewall;
 import protocol.ip.icmp;
 import protocol.ip.icmp6;
 import protocol.ip.igmp;
+import protocol.ip.link6;
 import protocol.ip.mld;
 import protocol.ip.nd;
 import protocol.ip.neighbour;
@@ -95,6 +96,8 @@ nothrow @nogc:
         {
             neighbour_v6.send_request = &v6_send_request;
             neighbour_v6.drain        = &v6_drain;
+            neighbour_v6.unreachable  = &v6_unreachable;
+            neighbour_v6.policy       = &v6_policy;
         }
     }
 
@@ -356,6 +359,13 @@ nothrow @nogc:
         packet_free(pkt);
     }
 
+    void forget_interface(BaseInterface iface)
+    {
+        neighbour_v4.forget_interface(iface);
+        static if (has!"inet6")
+            neighbour_v6.forget_interface(iface);
+    }
+
     ref inout(NeighbourCache!IPAddr) neighbour_v4_cache() inout pure return
         => neighbour_v4;
     static if (has!"inet6")
@@ -587,13 +597,13 @@ private:
                 }
                 if (in_iface)
                     --ip.hop_limit;
-                egress_v6(pkt, r.out_iface, r.next_hop);
+                egress_v6(pkt, r.out_iface, r.next_hop, in_iface);
                 return;
             }
         }
     }
 
-    void egress_v6(Packet* pkt, BaseInterface out_iface, IPv6Addr next_hop)
+    void egress_v6(Packet* pkt, BaseInterface out_iface, IPv6Addr next_hop, BaseInterface in_iface = null)
     {
         if (firewall_v6.run(HookPoint.postrouting, pkt) == Verdict.drop)
             return packet_free(pkt);
@@ -604,22 +614,31 @@ private:
         version (DebugIPEgress)
             log.trace("egress6 if=", out_iface.name, " next_hop=", next_hop, " (", pkt.length, ")");
 
+        const(IPv6LinkOps)* link = ipv6_link_for(out_iface);
+        if (!link)
+            return packet_free(pkt);
         if (next_hop.is_multicast)
-        {
-            MACAddress mac = ipv6_multicast_mac(next_hop);
-            frame_and_send(pkt, out_iface, mac.b[]);
-            return;
-        }
+            return link.transmit(pkt, out_iface, next_hop, null);
 
-        const(ubyte)[] link_addr = neighbour_v6.resolve(next_hop, out_iface);
+        ubyte[16] scratch = void;
+        const(ubyte)[] link_addr = link.derive ? link.derive(out_iface, next_hop, scratch[]) : null;
+        if (out_iface.destroyed)
+            return packet_free(pkt);
         if (link_addr is null)
         {
-            version (DebugIPEgress)
-                log.trace("egress6 defer: no neighbour for ", next_hop, " (queued, awaiting resolution)");
-            return neighbour_v6.pend(next_hop, out_iface, pkt);
+            const(ubyte)[] cached = neighbour_v6.resolve(next_hop, out_iface);
+            if (cached is null)
+            {
+                version (DebugIPEgress)
+                    log.trace("egress6 defer: no neighbour for ", next_hop, " (queued, awaiting resolution)");
+                return neighbour_v6.pend(next_hop, out_iface, pkt, in_iface);
+            }
+            // copied out: transmitting may move the cache's entries
+            scratch[0 .. cached.length] = cached[];
+            link_addr = scratch[0 .. cached.length];
         }
 
-        frame_and_send(pkt, out_iface, link_addr);
+        link.transmit(pkt, out_iface, next_hop, link_addr);
     }
 
     void deliver_local_v6(Packet* pkt, BaseInterface iface)
@@ -797,21 +816,6 @@ private:
         frame_and_send(pkt, out_iface, link_addr);
     }
 
-    // TODO: when sixlowpan / ppp / raw_ip are added, dispatch by iface type
-    //       (or by a virtual on BaseInterface) to choose the framing.
-    void frame_and_send(Packet* pkt, BaseInterface out_iface, const(ubyte)[] link_addr)
-    {
-        EthernetStation station = dyn_cast!EthernetStation(out_iface);
-        if (!station || link_addr.length != 6 || pkt.data.length < 1)
-            return packet_free(pkt);
-        ubyte ver = (cast(const(ubyte)*)pkt.data.ptr)[0] >> 4;
-        ref eth = pkt.reframe!Ethernet();
-        eth.src = station.mac;
-        eth.dst.b[] = link_addr[0 .. 6];
-        eth.ether_type = ver == 6 ? EtherType.ip6 : EtherType.ip4;
-        station.forward(pkt);
-    }
-
     void deliver_local(Packet* pkt, BaseInterface iface = null)
     {
         scope (exit) packet_free(pkt);
@@ -852,22 +856,38 @@ private:
             send_arp_request(target, station);
     }
 
-    void v4_drain(Packet* pkt, BaseInterface iface, const(ubyte)[] link_addr)
+    void v4_drain(Packet* pkt, BaseInterface iface, IPAddr, const(ubyte)[] link_addr)
     {
         frame_and_send(pkt, iface, link_addr);
     }
 
     static if (has!"inet6")
     {
-        void v6_send_request(IPv6Addr target, BaseInterface iface)
+        bool v6_send_request(IPv6Addr target, BaseInterface iface)
         {
-            if (EthernetStation station = dyn_cast!EthernetStation(iface))
-                send_neighbour_solicit(this, target, station);
+            const(IPv6LinkOps)* link = ipv6_link_for(iface);
+            return link && link.solicit && link.solicit(this, iface, target);
         }
 
-        void v6_drain(Packet* pkt, BaseInterface iface, const(ubyte)[] link_addr)
+        void v6_drain(Packet* pkt, BaseInterface iface, IPv6Addr next_hop, const(ubyte)[] link_addr)
         {
-            frame_and_send(pkt, iface, link_addr);
+            if (const(IPv6LinkOps)* link = ipv6_link_for(iface))
+                return link.transmit(pkt, iface, next_hop, link_addr);
+            packet_free(pkt);
+        }
+
+        void v6_unreachable(Packet* pkt, BaseInterface out_iface, Ingress ingress)
+        {
+            BaseInterface back = ingress.forwarded ? ingress.iface : out_iface;
+            if (back && !back.destroyed && !out_iface.destroyed)
+                icmp6_send_error(this, Icmp6Type.dest_unreachable, Icmp6DestUnreachableCode.addr, pkt, back);
+            packet_free(pkt);
+        }
+
+        ResolvePolicy v6_policy(BaseInterface iface)
+        {
+            const(IPv6LinkOps)* link = ipv6_link_for(iface);
+            return link ? link.policy : ResolvePolicy();
         }
     }
 
@@ -880,6 +900,19 @@ private:
     }
     // TODO: ReassemblyTable reasm;
     // TODO: ConntrackTable conntrack;
+}
+
+void frame_and_send(Packet* pkt, BaseInterface out_iface, const(ubyte)[] link_addr)
+{
+    EthernetStation station = dyn_cast!EthernetStation(out_iface);
+    if (!station || link_addr.length != 6 || pkt.data.length < 1)
+        return packet_free(pkt);
+    ubyte ver = (cast(const(ubyte)*)pkt.data.ptr)[0] >> 4;
+    ref eth = pkt.reframe!Ethernet();
+    eth.src = station.mac;
+    eth.dst.b[] = link_addr[0 .. 6];
+    eth.ether_type = ver == 6 ? EtherType.ip6 : EtherType.ip4;
+    station.forward(pkt);
 }
 
 
@@ -1154,5 +1187,490 @@ unittest
         sequence = icmp6_echo_send(stack, link_local, ingress, &replies.reply);
         icmp6_echo_cancel(sequence);
         assert(sequence && replies.count == 2);
+    }
+}
+
+unittest
+{
+    static if (has!"inet6")
+    {
+        import urt.mem.pagepool : page_category_heap, page_pool_num_categories, page_pool_stats;
+        import manager.base : CompletionStatus, ObjectFlags;
+        import manager.expression : NamedArgument;
+
+        static final class Mesh : BaseInterface
+        {
+            enum type_name = "link6-test-mesh";
+        nothrow @nogc:
+
+            bool lingers;
+
+            ~this() {}
+            this(CID id, ObjectFlags flags = ObjectFlags.none)
+            {
+                super(collection_type_info!Mesh, id, flags);
+                _state = State.running;
+                set_link(true);
+            }
+            override int transmit(Packet* packet, MessageCallback, const(QueuePolicy)*)
+            {
+                packet_free(packet);
+                return 0;
+            }
+            override CompletionStatus shutdown()
+                => lingers ? CompletionStatus.continue_ : CompletionStatus.complete;
+            void finish()
+            {
+                set_state(State.destroyed);
+            }
+        }
+
+        enum Callout : ubyte { none, accepts, derive, solicit, transmit }
+
+        static struct Seen
+        {
+            uint solicits, sends;
+            bool allow = true;
+            IPv6Addr next_hop;
+            ubyte[16] link;
+            size_t link_length;
+            bool multicast;
+            uint flood;
+            Callout depart;
+            uint depart_after;
+            BaseInterface iface;
+            ubyte[56] head;
+        }
+        __gshared Seen seen;
+        __gshared IPStack* reentrant;
+
+        static void depart_at(Callout callout, BaseInterface iface)
+        {
+            if (seen.depart != callout || seen.depart_after-- > 0)
+                return;
+            seen.depart = Callout.none;
+            iface.destroy();
+        }
+        static bool accepts(BaseInterface iface)
+        {
+            depart_at(Callout.accepts, iface);
+            return dyn_cast!Mesh(iface) !is null;
+        }
+        static const(ubyte)[] derive(BaseInterface iface, IPv6Addr next_hop, ubyte[] scratch)
+        {
+            depart_at(Callout.derive, iface);
+            if (!next_hop.is_link_local || next_hop.s[5] != 0x00ff || next_hop.s[6] != 0xfe00)
+                return null;
+            scratch[0] = next_hop.s[7] >> 8;
+            scratch[1] = next_hop.s[7] & 0xff;
+            return scratch[0 .. 2];
+        }
+        static bool solicit(ref IPStack, BaseInterface iface, IPv6Addr)
+        {
+            ++seen.solicits;
+            depart_at(Callout.solicit, iface);
+            return seen.allow;
+        }
+        static void transmit(Packet* pkt, BaseInterface iface, IPv6Addr next_hop, const(ubyte)[] link_addr)
+        {
+            ++seen.sends;
+            seen.iface = iface;
+            seen.next_hop = next_hop;
+            seen.multicast = link_addr is null;
+            seen.link_length = link_addr.length;
+            seen.link[0 .. link_addr.length] = link_addr[];
+            size_t head = pkt.data.length < seen.head.length ? pkt.data.length : seen.head.length;
+            seen.head[0 .. head] = (cast(const(ubyte)*)pkt.data.ptr)[0 .. head];
+            packet_free(pkt);
+            depart_at(Callout.transmit, iface);
+
+            uint flood = seen.flood;
+            seen.flood = 0;
+            foreach (i; 0 .. flood)
+            {
+                align(uint.sizeof) ubyte[IPv6Header.sizeof] header;
+                auto ip = cast(IPv6Header*)header.ptr;
+                ip.ver_tc_flow[0] = 0x60;
+                ip.next_header = IPProtocol.no_next;
+                ip.dst_addr = IPv6Addr(0xfd00, 0, 0, 0, 0x1111, 0x2222, 0x7777, cast(ushort)i);
+                StackPacket reply;
+                reply.init!RawFrame(header[]);
+                reentrant.egress_v6(&reply.packet, iface, ip.dst_addr);
+            }
+        }
+
+        static immutable IPv6LinkOps ops = IPv6LinkOps(&accepts, &derive, &solicit, &transmit, ResolvePolicy(3.seconds, 1, 2));
+        assert(ipv6_link_register(&ops) && !ipv6_link_register(&ops));
+        Mesh mesh = Collection!Mesh().create("link6-test-mesh");
+        scope (exit)
+        {
+            ipv6_link_unregister(&ops);
+            mesh.destroy();
+        }
+        assert(ipv6_link_for(mesh).transmit is &transmit);
+
+        IPStack stack;
+        stack.init_resolvers();
+
+        align(uint.sizeof) ubyte[IPv6Header.sizeof + 8] data;
+        auto ip = cast(IPv6Header*)data.ptr;
+        ip.ver_tc_flow[0] = 0x60;
+        ip.next_header = IPProtocol.no_next;
+        ip.hop_limit = 64;
+        ip.src_addr = IPv6Addr(0xfd00, 0, 0, 0, 0, 0x00ff, 0xfe00, 0x0400);
+        StackPacket packet;
+        void send(IPv6Addr next_hop)
+        {
+            ip.dst_addr = next_hop;
+            packet.init!RawFrame(data[]);
+            stack.egress_v6(&packet.packet, mesh, next_hop);
+        }
+
+        IPv6Addr group = IPv6Addr(0xff03, 0, 0, 0, 0, 0, 0, 2);
+        send(group);
+        assert(seen.sends == 1 && seen.multicast && seen.next_hop == group);
+
+        send(IPv6Addr(0xfe80, 0, 0, 0, 0, 0x00ff, 0xfe00, 0x1234));
+        assert(seen.sends == 2 && !seen.multicast && seen.link_length == 2 && seen.link[0 .. 2] == [ 0x12, 0x34 ]);
+        assert(seen.solicits == 0);
+
+        IPv6Addr eid = IPv6Addr(0xfd00, 0, 0, 0, 0x1111, 0x2222, 0x3333, 0x4444);
+        foreach (i; 0 .. 3)
+            send(eid);
+        assert(seen.sends == 2 && seen.solicits == 1);
+        assert(stack.neighbour_v6.find(eid, mesh).pending_count == 2);
+
+        ubyte[2] rloc = [ 0x08, 0x01 ];
+        stack.neighbour_v6.manage(eid, mesh, rloc[]);
+        assert(seen.sends == 4 && seen.next_hop == eid && seen.link[0 .. 2] == rloc[]);
+        stack.neighbour_v6.tick(getTime() + 3600.seconds);
+        send(eid);
+        assert(seen.sends == 5 && seen.solicits == 1);
+
+        seen.allow = false;
+        IPv6Addr refused = IPv6Addr(0xfd00, 0, 0, 0, 0x1111, 0x2222, 0x3333, 0x5555);
+        send(refused);
+        assert(seen.sends == 5 && seen.solicits == 2);
+        assert(stack.neighbour_v6.find(refused, mesh).state == NeighbourState.failed);
+        assert(stack.neighbour_v6.find(refused, mesh).pending_count == 0);
+
+        seen.allow = true;
+        IPv6Addr busy = IPv6Addr(0xfd00, 0, 0, 0, 0x1111, 0x2222, 0x3333, 0x6666);
+        send(busy);
+        send(busy);
+        reentrant = &stack;
+        seen.flood = 40;
+        uint before = seen.sends;
+        ubyte[2] router = [ 0x0c, 0x00 ];
+        stack.neighbour_v6.manage(busy, mesh, router[]);
+        assert(seen.sends == before + 2 && seen.next_hop == busy && seen.link[0 .. 2] == router[]);
+        assert(stack.neighbour_v6.find(busy, mesh).pending_count == 0 && stack.neighbour_v6.entries.length > 40);
+
+        static class Ether : EthernetStation
+        {
+            enum type_name = "link6-test-ether";
+        nothrow @nogc:
+
+            ~this() {}
+            uint frames;
+            MACAddress last_dst;
+            this(CID id, ObjectFlags flags = ObjectFlags.none)
+            {
+                super(collection_type_info!Ether, id, flags);
+                _state = State.running;
+            }
+            override void medium_tx(Packet* packet)
+            {
+                ++frames;
+                last_dst = packet.hdr!Ethernet().dst;
+                packet_free(packet);
+            }
+        }
+
+        Mesh other = Collection!Mesh().create("link6-test-mesh2");
+        Ether ether = Collection!Ether().create("link6-test-ether");
+        scope (exit)
+        {
+            other.destroy();
+            ether.destroy();
+        }
+        IPv6Addr shared_hop = IPv6Addr(0xfd00, 0, 0, 0, 0x1111, 0x2222, 0x3333, 0x9999);
+        void send_on(BaseInterface iface)
+        {
+            ip.dst_addr = shared_hop;
+            packet.init!RawFrame(data[]);
+            stack.egress_v6(&packet.packet, iface, shared_hop);
+        }
+        uint sends = seen.sends, solicits = seen.solicits;
+        send_on(mesh);
+        send_on(other);
+        send_on(ether);
+        assert(seen.sends == sends && seen.solicits == solicits + 2);
+        auto on_mesh = stack.neighbour_v6.find(shared_hop, mesh);
+        auto on_other = stack.neighbour_v6.find(shared_hop, other);
+        auto on_ether = stack.neighbour_v6.find(shared_hop, ether);
+        assert(on_mesh && on_other && on_ether && on_mesh !is on_other && on_mesh !is on_ether);
+        assert(on_mesh.pending_count == 1 && on_other.pending_count == 1 && on_ether.pending_count == 1);
+
+        ubyte[2] first = [ 0x14, 0x00 ];
+        stack.neighbour_v6.manage(shared_hop, mesh, first[]);
+        assert(seen.sends == sends + 1 && seen.iface is mesh && seen.link[0 .. 2] == first[]);
+        assert(!stack.neighbour_v6.resolve(shared_hop, other) && !stack.neighbour_v6.resolve(shared_hop, ether));
+        assert(stack.neighbour_v6.find(shared_hop, other).pending_count == 1);
+        assert(stack.neighbour_v6.find(shared_hop, ether).pending_count == 1);
+
+        ubyte[2] second = [ 0x18, 0x00 ];
+        stack.neighbour_v6.manage(shared_hop, other, second[]);
+        assert(seen.sends == sends + 2 && seen.iface is other && seen.link[0 .. 2] == second[]);
+        assert(stack.neighbour_v6.resolve(shared_hop, mesh) == first[]);
+
+        ubyte[6] mac = [ 2, 0, 0, 0, 0, 0x42 ];
+        uint frames = ether.frames;
+        stack.neighbour_v6.learn(shared_hop, ether, mac[]);
+        assert(ether.frames == frames + 1 && ether.last_dst.b == mac && seen.sends == sends + 2);
+        assert(stack.neighbour_v6.resolve(shared_hop, mesh) == first[] && stack.neighbour_v6.resolve(shared_hop, other) == second[]);
+        assert(!stack.neighbour_v6.find(shared_hop, ether).managed);
+
+        static if (has!"ip_forward")
+        {
+            {
+                import urt.mem : free;
+
+                IPv6Address global = Collection!IPv6Address().create("link6-test-global");
+                IPv6Address scoped = Collection!IPv6Address().create("link6-test-scoped");
+                scope (exit)
+                {
+                    Collection!IPv6Address().remove(global);
+                    Collection!IPv6Address().remove(scoped);
+                    free(global);
+                    free(scoped);
+                }
+                IPv6Addr router_global = IPv6Addr(0xfd01, 0, 0, 0, 0, 0, 0, 1);
+                IPv6Addr router_scoped = IPv6Addr(0xfe80, 0, 0, 0, 0, 0x00ff, 0xfe00, 0x0400);
+                global.address = IPv6NetworkAddress(router_global, 64);
+                global.iface = other;
+                scoped.address = IPv6NetworkAddress(router_scoped, 64);
+                scoped.iface = other;
+
+                IPv6Addr far = IPv6Addr(0xfd02, 0, 0, 0, 0, 0, 0, 1);
+                void forward(IPv6Addr source)
+                {
+                    ip.src_addr = source;
+                    ip.dst_addr = far;
+                    ip.hop_limit = 64;
+                    packet.init!RawFrame(data[]);
+                    RouteResult6 route = RouteResult6(RouteResult6.Kind.forward, mesh, far);
+                    stack.dispatch_v6(&packet.packet, route, other);
+                }
+                bool reported(IPv6Addr source, IPv6Addr to)
+                {
+                    auto error = cast(const(IPv6Header)*)seen.head.ptr;
+                    return seen.iface is other && error.src_addr == source && error.dst_addr == to && error.next_header == IPProtocol.icmp6
+                        && seen.head[40] == Icmp6Type.dest_unreachable && seen.head[41] == Icmp6DestUnreachableCode.addr;
+                }
+
+                IPv6Addr sender = IPv6Addr(0xfd01, 0, 0, 0, 0, 0, 0, 0x99);
+                stack.neighbour_v6.manage(sender, other, second[]);
+                seen.allow = false;
+                sends = seen.sends;
+                forward(sender);
+                assert(seen.sends == sends + 1 && seen.next_hop == sender && reported(router_global, sender));
+
+                IPv6Addr ambiguous = IPv6Addr(0xfe80, 0, 0, 0, 0, 0x00ff, 0xfe00, 0x0900);
+                forward(ambiguous);
+                assert(seen.sends == sends + 2 && seen.next_hop == ambiguous && reported(router_scoped, ambiguous));
+
+                static struct Pinged
+                {
+                    uint errors;
+                    ubyte type, code;
+                    void reply(IPv6Addr, Duration) nothrow @nogc {}
+                    void error(IPv6Addr, ubyte type, ubyte code, uint) nothrow @nogc
+                    {
+                        ++errors;
+                        this.type = type;
+                        this.code = code;
+                    }
+                }
+                Pinged pinged;
+                ushort sequence = icmp6_echo_send(stack, IPv6Addr(0xfd01, 0, 0, 0, 0, 0, 0, 0x77), other, &pinged.reply, &pinged.error);
+                icmp6_echo_cancel(sequence);
+                assert(sequence && pinged.errors == 1 && seen.sends == sends + 2);
+                assert(pinged.type == Icmp6Type.dest_unreachable && pinged.code == Icmp6DestUnreachableCode.addr);
+                seen.allow = true;
+            }
+        }
+
+        static struct Departures
+        {
+            IPStack* stack;
+            void on(BaseObject object, ObjectLifecycleEvent event) nothrow @nogc
+            {
+                if (event != ObjectLifecycleEvent.destroyed)
+                    return;
+                if (BaseInterface iface = dyn_cast!BaseInterface(object))
+                    stack.forget_interface(iface);
+            }
+        }
+        Departures departures = Departures(&stack);
+        register_object_lifecycle_handler(&departures.on);
+        scope (exit)
+            unregister_object_lifecycle_handler(&departures.on);
+
+        Mesh doomed = Collection!Mesh().create("link6-test-doomed");
+        seen.allow = true;
+        IPv6Addr waiting = IPv6Addr(0xfd00, 0, 0, 0, 0x1111, 0x2222, 0x3333, 0xaaaa);
+        IPv6Addr owned = IPv6Addr(0xfd00, 0, 0, 0, 0x1111, 0x2222, 0x3333, 0xbbbb);
+        static uint pages_in_use()
+        {
+            uint n = page_pool_stats(page_category_heap).pages_in_use;
+            foreach (c; 0 .. page_pool_num_categories())
+                n += page_pool_stats(cast(ubyte)c).pages_in_use;
+            return n;
+        }
+        uint pages = pages_in_use();
+
+        Mesh fleeting = Collection!Mesh().create("link6-test-fleeting");
+        foreach (i; 0 .. 2)
+            stack.neighbour_v6.pend(waiting, fleeting, alloc_packet!RawFrame(data[]));
+        sends = seen.sends;
+        seen.depart = Callout.transmit;
+        stack.neighbour_v6.manage(waiting, fleeting, first[]);
+        assert(seen.sends == sends + 1 && !stack.neighbour_v6.find(waiting, fleeting) && pages_in_use() == pages);
+
+        IPv6Addr derivable = IPv6Addr(0xfe80, 0, 0, 0, 0, 0x00ff, 0xfe00, 0x1234);
+        void lose(Callout callout, uint after, IPv6Addr next_hop)
+        {
+            Mesh lost = Collection!Mesh().create("link6-test-lost");
+            size_t entries = stack.neighbour_v6.entries.length;
+            sends = seen.sends;
+            solicits = seen.solicits;
+            seen.depart = callout;
+            seen.depart_after = after;
+            stack.egress_v6(alloc_packet!RawFrame(data[]), lost, next_hop);
+            assert(seen.depart == Callout.none && lost.destroyed);
+            assert(seen.sends == sends && seen.solicits == solicits + (callout == Callout.solicit ? 1 : 0));
+            assert(stack.neighbour_v6.entries.length == entries && pages_in_use() == pages);
+        }
+        lose(Callout.accepts, 0, group);
+        lose(Callout.accepts, 0, derivable);
+        lose(Callout.derive, 0, derivable);
+        lose(Callout.derive, 0, waiting);
+        foreach (lookup; 0 .. 3)
+            lose(Callout.accepts, lookup, waiting);
+        lose(Callout.solicit, 0, waiting);
+
+        fleeting = Collection!Mesh().create("link6-test-fleeting");
+        stack.neighbour_v6.pend(waiting, fleeting, alloc_packet!RawFrame(data[]));
+        sends = seen.sends;
+        seen.depart = Callout.accepts;
+        seen.depart_after = 0;
+        stack.neighbour_v6.manage(waiting, fleeting, first[]);
+        assert(seen.sends == sends && !stack.neighbour_v6.find(waiting, fleeting) && pages_in_use() == pages);
+
+        foreach (i; 0 .. 2)
+            stack.neighbour_v6.pend(waiting, doomed, alloc_packet!RawFrame(data[]));
+        assert(stack.neighbour_v6.find(waiting, doomed).pending_count == 2);
+        stack.neighbour_v6.manage(owned, doomed, first[]);
+        stack.neighbour_v6.pend(shared_hop, doomed, alloc_packet!RawFrame(data[]));
+        size_t before_removal = stack.neighbour_v6.entries.length;
+        sends = seen.sends;
+        solicits = seen.solicits;
+
+        doomed.destroy();
+        foreach (ref e; stack.neighbour_v6.entries)
+            assert(e.iface !is doomed);
+        assert(stack.neighbour_v6.entries.length == before_removal - 3 && pages_in_use() == pages);
+        stack.neighbour_v6.tick(getTime() + 3600.seconds);
+        assert(seen.sends == sends && seen.solicits == solicits);
+        assert(stack.neighbour_v6.resolve(shared_hop, mesh) == first[] && stack.neighbour_v6.resolve(shared_hop, other) == second[]);
+
+        IPv6Address address = Collection!IPv6Address().create("link6-test-address");
+        scope (exit)
+        {
+            import urt.mem : free;
+            Collection!IPv6Address().remove(address);
+            free(address);
+        }
+        IPv6Addr local = IPv6Addr(0xfe80, 0, 0, 0, 0, 0x00ff, 0xfe00, 0x0400);
+        IPv6Addr peer = IPv6Addr(0xfe80, 0, 0, 0, 0, 0x00ff, 0xfe00, 0x0800);
+        address.address = IPv6NetworkAddress(local, 64);
+
+        static struct Patient
+        {
+            ResolvePolicy policy(BaseInterface) nothrow @nogc
+                => ResolvePolicy(1.seconds, 3, 2);
+        }
+        Patient patient;
+        stack.neighbour_v6.policy = &patient.policy;
+        Mesh arrival = Collection!Mesh().create("link6-test-arrival");
+        ip.src_addr = peer;
+        foreach (replaced; 0 .. 2)
+        {
+            IPv6Addr stuck = IPv6Addr(0xfd00, 0, 0, 0, 0x1111, 0x2222, 0x3333, cast(ushort)(0xcc00 + replaced));
+            ip.dst_addr = stuck;
+            seen.allow = true;
+            stack.egress_v6(alloc_packet!RawFrame(data[]), mesh, stuck, arrival);
+            assert(stack.neighbour_v6.find(stuck, mesh).pending_count == 1);
+            if (replaced)
+            {
+                uint zone = arrival.scope_id;
+                arrival.destroy();
+                arrival = Collection!Mesh().create("link6-test-arrival");
+                assert(arrival.scope_id == zone);
+            }
+            address.iface = arrival;
+            seen.allow = false;
+            sends = seen.sends;
+            stack.neighbour_v6.tick(getTime() + 2.seconds);
+            assert(stack.neighbour_v6.find(stuck, mesh).state == NeighbourState.failed);
+            assert(stack.neighbour_v6.find(stuck, mesh).pending_count == 0);
+            if (replaced)
+                assert(seen.sends == sends);
+            else
+                assert(seen.sends == sends + 1 && seen.iface is arrival && seen.next_hop == peer);
+        }
+        arrival.destroy();
+
+        IPv6Addr remote = IPv6Addr(0xfd05, 0, 0, 0, 0, 0, 0, 0x99);
+        IPv6Route back = Collection!IPv6Route().create("link6-test-back", ObjectFlags.none, NamedArgument("destination", IPv6NetworkAddress(remote, 128)), NamedArgument("out-interface", cast(BaseInterface)other));
+        scope (exit)
+            back.destroy();
+        stack.neighbour_v6.manage(remote, other, second[]);
+        address.address = IPv6NetworkAddress(IPv6Addr(0xfd05, 0, 0, 0, 0, 0, 0, 1), 64);
+        ip.src_addr = remote;
+        pages = pages_in_use();
+        foreach (closing; 0 .. 3)
+        {
+            Mesh[2] ends = [ Collection!Mesh().create("link6-test-ingress"), Collection!Mesh().create("link6-test-egress") ];
+            address.iface = ends[0];
+            IPv6Addr stuck = IPv6Addr(0xfd00, 0, 0, 0, 0x1111, 0x2222, 0x3333, 0xdddd);
+            ip.dst_addr = stuck;
+            seen.allow = true;
+            stack.egress_v6(alloc_packet!RawFrame(data[]), ends[1], stuck, ends[0]);
+            Mesh leaving = closing ? ends[closing - 1] : null;
+            if (leaving)
+            {
+                leaving.lingers = true;
+                leaving.destroy();
+            }
+            assert(stack.neighbour_v6.find(stuck, ends[1]).pending_count == 1, "teardown is not over");
+            seen.allow = false;
+            sends = seen.sends;
+            stack.neighbour_v6.tick(getTime() + 2.seconds);
+            assert(stack.neighbour_v6.find(stuck, ends[1]).pending_count == 0 && pages_in_use() == pages);
+            if (leaving)
+                assert(seen.sends == sends);
+            else
+                assert(seen.sends == sends + 1 && seen.iface is other && seen.next_hop == remote);
+            foreach (end; ends)
+            {
+                if (end is leaving)
+                    end.finish();
+                else
+                    end.destroy();
+            }
+            assert(!stack.neighbour_v6.find(stuck, ends[1]));
+        }
     }
 }

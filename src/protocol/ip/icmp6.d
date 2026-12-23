@@ -120,10 +120,7 @@ void icmp6_send_error(ref IPStack stack, ubyte type, ubyte code, const(Packet)* 
     ushort checksum = internet_checksum(message[0 .. message_length], pseudo);
     storeBigEndian(cast(ushort*)(message + 2), checksum);
 
-    if (original_source.is_link_local && ingress)
-        stack.output_v6_routed(response, ingress, original_source);
-    else
-        stack.output_v6(response);
+    stack.output_v6(response, ingress);
 }
 
 ushort icmp6_echo_send(ref IPStack stack, IPv6Addr destination, BaseInterface iface_hint, Echo6Handler handler, Echo6ErrorHandler error_handler = null)
