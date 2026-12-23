@@ -1,6 +1,6 @@
 module protocol.dns.server;
 
-version (dns):
+version (dns_server):
 
 import urt.array;
 import urt.inet;
