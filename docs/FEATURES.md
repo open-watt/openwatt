@@ -35,7 +35,7 @@ from the [README](../README.md); outstanding work is in [TODO.md](../TODO.md).
 | Android app | Beta | `openwatt-droid`, a separate repository. Same sync consumer model as the web app. |
 | HTTP JSON API | Working | `/api` for get, set, list and console execution; used by the clients and by integrations. |
 | Static file server | Working | Mounts with streamed GET and PUT, DELETE, opt-in CORS; serves the web app and edits config files in place. |
-| SNMP agent | Working | Exposes the device tree as a MIB and accepts SET on managed properties. |
+| SNMP agent | Alpha | `/protocol/snmp/agent` answers GET, GETNEXT and SET through MIB handlers that nothing installs yet, so it serves no objects; `/protocol/snmp/client` holds a v1/v2c session that code issues requests through. |
 | Telnet | Working | Console sessions, client, and a raw stream with IAC handling. |
 
 ## Networking
