@@ -31,6 +31,9 @@ struct PriorityPacketQueue
 {
 nothrow @nogc:
 
+    // beyond this, in-flight frames can take the tags a full queue needs
+    enum max_slots = ubyte.max - _max_queue_depth;
+
     void init(ubyte max_in_flight, ubyte reserved_slots = 0, PCP reserved_min_pcp = PCP.vo, BaseInterface iface = null)
     {
         set_capacity(max_in_flight, reserved_slots, reserved_min_pcp);
