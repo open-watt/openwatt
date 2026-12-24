@@ -1401,6 +1401,15 @@ These entries carry the `D` flag in `print` and expire on their advertised
 lifetimes; no configuration is required to obtain a global address on a
 network that advertises one.
 
+When a cable is unplugged, the link-local and autoconfigured addresses are
+dropped, and formed and checked again on reconnection.
+
+For a destination beyond the link, OpenWatt sends from the address of the outgoing
+interface that shares the longest prefix with the destination, and avoids
+`deprecated` ones. An interface with only a link-local address borrows one from
+another running interface, preferably one with link, so an uplink that is only
+delegated a prefix still works.
+
 `/protocol/ip/address` and `/protocol/ip/address6` properties:
 
 | Property | Values | Description |

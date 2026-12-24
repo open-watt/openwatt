@@ -245,7 +245,7 @@ void slaac_update(ref IPStack stack, MonoTime now)
 {
     foreach_ether_station((EthernetStation station) {
         SlaacIface* state = slaac_iface_state(station);
-        if (!station.running)
+        if (!station.link_up)
         {
             if (state.online)
                 retire_slaac(stack, station);
@@ -254,12 +254,13 @@ void slaac_update(ref IPStack stack, MonoTime now)
             state.ra_seen = false;
             return;
         }
-        if (!state.online || state.mac != station.mac)
+        if (!state.online || state.mac != station.mac || state.link_changed != station.last_status_change_time)
         {
             if (state.online)
                 retire_slaac(stack, station);
             state.online = true;
             state.mac = station.mac;
+            state.link_changed = station.last_status_change_time;
             state.rs_sent = 0;
             state.ra_seen = false;
         }
@@ -282,7 +283,7 @@ void slaac_update(ref IPStack stack, MonoTime now)
             remove_slaac_prefix(stack, i - 1);
             continue;
         }
-        if (iface.running && prefix.dad_in_flight && now - prefix.dad_sent >= dad_window)
+        if (iface.link_up && prefix.dad_in_flight && now - prefix.dad_sent >= dad_window)
         {
             prefix.dad_in_flight = false;
             create_slaac_address(prefix);
@@ -351,6 +352,7 @@ enum Duration valid_floor            = 7200.seconds;    // RFC 4862 5.5.3(e): un
 struct SlaacIface
 {
     ObjectRef!EthernetStation iface;
+    SysTime link_changed;
     MonoTime last_rs;
     MACAddress mac;
     ubyte rs_sent;
@@ -618,6 +620,7 @@ struct LinkLocalState
     ObjectRef!EthernetStation iface;
     ObjectRef!IPv6Address address;
     MonoTime dad_started;
+    SysTime link_changed;
     IPv6Addr candidate;
     MACAddress mac;
     LinkLocalPhase phase;
@@ -638,12 +641,12 @@ void update_link_locals(ref IPStack stack, MonoTime now)
 {
     foreach_ether_station((EthernetStation station) {
         LinkLocalState* state = link_local_state(station);
-        if (!station.running)
+        if (!station.link_up)
         {
             stop_link_local(stack, *state);
             return;
         }
-        if (state.phase == LinkLocalPhase.down || state.mac != station.mac || (state.phase == LinkLocalPhase.assigned && !state.address))
+        if (state.phase == LinkLocalPhase.down || state.mac != station.mac || state.link_changed != station.last_status_change_time || (state.phase == LinkLocalPhase.assigned && !state.address))
         {
             stop_link_local(stack, *state);
             start_link_local(stack, *state, station, now);
@@ -682,6 +685,7 @@ LinkLocalState* link_local_state(EthernetStation iface)
 void start_link_local(ref IPStack stack, ref LinkLocalState state, EthernetStation iface, MonoTime now)
 {
     state.mac = iface.mac;
+    state.link_changed = iface.last_status_change_time;
     state.candidate = link_local_for(iface.mac);
     state.phase = LinkLocalPhase.tentative;
     state.dad_started = now;
@@ -741,7 +745,7 @@ void update_address_memberships(ref IPStack stack)
         ref membership = _address_memberships[i - 1];
         IPv6Address address = membership.address.get;
         BaseInterface iface = membership.iface.get;
-        if (!address || !iface || !iface.running || (iface.flags & ObjectFlags.slave) || address.iface !is iface || solicited_node(address.address.addr) != membership.group)
+        if (!address || !iface || !iface.link_up || (iface.flags & ObjectFlags.slave) || address.iface !is iface || solicited_node(address.address.addr) != membership.group)
         {
             if (iface)
                 mld_leave(stack, membership.group, iface);
@@ -752,7 +756,7 @@ void update_address_memberships(ref IPStack stack)
     foreach (address; Collection!IPv6Address().values)
     {
         BaseInterface iface = address.iface;
-        if (!iface || !iface.running || (iface.flags & ObjectFlags.slave) || managed_link_local(address))
+        if (!iface || !iface.link_up || (iface.flags & ObjectFlags.slave) || managed_link_local(address))
             continue;
         bool found;
         foreach (ref membership; _address_memberships[])
@@ -887,4 +891,92 @@ unittest
     options[16] = NDOption.source_link_addr;
     assert(!valid_options(options[]));
     assert(find_option(options[], NDOption.target_link_addr) == mac.b[]);
+}
+
+unittest
+{
+    static class Link : EthernetStation
+    {
+        enum type_name = "nd-test-link";
+    nothrow @nogc:
+
+        ubyte[256] sent;    // ICMPv6 messages by type
+
+        ~this() {}
+        this(CID id, ObjectFlags flags = ObjectFlags.none)
+        {
+            super(collection_type_info!Link, id, flags);
+            _state = State.running;
+        }
+        void carry(bool up)
+        {
+            set_link(up);
+        }
+        override void medium_tx(Packet* packet)
+        {
+            if (packet.eth.ether_type == EtherType.ip6)
+            {
+                const ip = cast(const(ubyte)[])packet.data;
+                ++sent[ip[6] == IPProtocol.hopopt ? ip[48] : ip[40]];
+            }
+            packet_free(packet);
+        }
+    }
+
+    Link link = Collection!Link().create("nd-test-link");
+    IPStack stack;
+    MonoTime now = getTime();
+    IPv6NetworkAddress prefix = IPv6NetworkAddress(IPv6Addr(0xfd00, 0x4e44, 0, 0, 0, 0, 0, 0), 64);
+
+    void tick()
+    {
+        nd_update(stack, now);
+        slaac_update(stack, now);
+        mld_update(stack, now);
+    }
+
+    size_t addresses()
+    {
+        size_t n;
+        foreach (a; Collection!IPv6Address().values)
+            n += a.iface is link;
+        return n;
+    }
+
+    // no carrier: nothing is sent and no address forms
+    tick();
+    assert(addresses == 0 && link.sent[Icmp6Type.neighbour_solicit] == 0);
+
+    IPv6Addr group = IPv6AddrLit!"ff05::123";
+    assert(mld_join(stack, group, link));
+
+    // a replugged cable may lead to another network, so everything is checked and asked for again
+    foreach (ubyte round; 1 .. 4)
+    {
+        // the last time, it is out and back in between two updates
+        link.carry(true);
+        ubyte reports = link.sent[Icmp6Type.listener_report];
+        tick();
+        assert(link.sent[Icmp6Type.listener_report] == reports + 2);
+        assert(addresses == 0 && link.sent[Icmp6Type.neighbour_solicit] == round * 2 - 1);
+        now += dad_window;
+        tick();
+        assert(addresses == 1 && link_local_of(link) != IPv6Addr.any && link.sent[Icmp6Type.router_solicit] == round);
+
+        slaac_apply(stack, link, prefix, 3600, 1800, now);
+        now += dad_window;
+        tick();
+        assert(addresses == 2 && link.sent[Icmp6Type.neighbour_solicit] == round * 2);
+
+        link.carry(false);
+        if (round == 2)
+            continue;
+        tick();
+        assert(addresses == 0 && link_local_of(link) == IPv6Addr.any);
+    }
+    mld_leave(stack, group, link);
+
+    link.destroy();
+    tick();
+    Collection!IPv6Address().update_all();
 }
