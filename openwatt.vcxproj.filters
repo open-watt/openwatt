@@ -1177,6 +1177,9 @@
     <DCompile Include="src\router\iface\sfp.d">
       <Filter>src\router\iface</Filter>
     </DCompile>
+    <DCompile Include="src\router\iface\sixlowpan.d">
+      <Filter>src\router\iface</Filter>
+    </DCompile>
     <DCompile Include="src\router\iface\udp.d">
       <Filter>src\router\iface</Filter>
     </DCompile>
