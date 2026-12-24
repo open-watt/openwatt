@@ -1091,11 +1091,24 @@ router, coordinator, endpoint and controller collections. `ezsp-client` and `/pr
 `zigbee_ezsp` module, which brings in `zigbee` and `ezsp`. The default set has it; a custom selection that
 drives an EZSP device must name it (`MODULES="... zigbee_ezsp"`).
 
-The coprocessor stays on its network when the interface restarts, is disabled or is removed, and paired devices
-stay paired. No command makes it leave the network. Joining opens when the coprocessor starts and stays open; no
-command closes it. A change to the coordinator's `/protocol/zigbee/endpoint` items takes effect the next time the
-interface restarts, which then resets the coprocessor and resumes the same network. Endpoint ids are unique within
-a node.
+The coprocessor stays on its network when the interface restarts, is disabled or is removed, and paired devices stay
+paired. Joining opens when the coprocessor starts and stays open; no command closes it. A change to the
+coordinator's `/protocol/zigbee/endpoint` items takes effect the next time the interface restarts, which then resets
+the coprocessor and resumes the same network. Endpoint ids are unique within a node.
+
+`/protocol/zigbee/form` makes the coprocessor leave its network and form a new one, on which every device must be
+paired again. It needs a running coordinator. If the coprocessor refuses to leave, the old network carries on. If it
+has not finished leaving after five seconds it is reset, and resumes the old network if it still has it. The log says
+which happened.
+
+On a network formed this way, or by a coprocessor that had none, each device gets a link key of its own, derived from
+a secret that only the coprocessor holds. If the coprocessor is lost or erased, every device must be paired again. A
+network formed by an earlier version gives every device the same well-known link key, and logs a warning at startup;
+it keeps working until it is replaced.
+
+```text
+/protocol/zigbee/form iface=zigbee1
+```
 
 | Property | Access | Values | Default | Description |
 | --- | --- | --- | --- | --- |
