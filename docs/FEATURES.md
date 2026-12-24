@@ -56,7 +56,7 @@ from the [README](../README.md); outstanding work is in [TODO.md](../TODO.md).
 | TLS | Working | Windows/mbedTLS-backed streams, certificates, HTTPS server and client. |
 | WebSocket | Working | Server, used by the sync channel and the web app. |
 | PPP | Working | Client and server. |
-| IGMP and DHCP snooping | WIP | Bridge snooping is built on a branch; host membership is on master. |
+| IGMP and DHCP snooping | Alpha | Bridge `igmp-snooping` and `dhcp-snooping`; tested between virtual Linux hosts, not on a physical network. No querier role or fast leave, and a multicast router is found only by its queries. |
 
 ## Protocols and buses
 
