@@ -9,6 +9,7 @@ import urt.atomic;
 import urt.log;
 import urt.mem.page : Page;
 import urt.mem.pagepool : page_free;
+import urt.rand : rand;
 import urt.time;
 
 import manager;
@@ -129,6 +130,7 @@ protected:
             g_app.cancel(&deadline_event);
             _deadline_armed = false;
         }
+        g_app.cancel(&resend);
         _queue.abort_all();
         _in_flight = -1;
         return CompletionStatus.complete;
@@ -170,6 +172,7 @@ private:
     Wpan _wpan;
     bool _cca = true;
     bool _deadline_armed;
+    ubyte _resends;
 
     __gshared BuiltinWpan[num_wpan] _active_radios;
     __gshared ubyte _service_doorbell;
@@ -191,7 +194,7 @@ private:
     void send_next()
     {
         _queue.timeout_stale(getTime());
-        while (_in_flight < 0)
+        while (running && _in_flight < 0)
         {
             QueuedFrame* frame = _queue.dequeue();
             if (frame is null)
@@ -199,6 +202,7 @@ private:
             if (wpan_tx(_wpan, cast(const(ubyte)[])frame.packet.data, _cca).succeeded)
             {
                 _in_flight = frame.tag;
+                _resends = 0;
                 return;
             }
             add_tx_drop();
@@ -209,9 +213,19 @@ private:
     void on_tx_done(WpanTxError error)
     {
         int tag = _in_flight;
-        _in_flight = -1;
+        bool lost = error == WpanTxError.no_ack || error == WpanTxError.invalid_ack;
+        bool busy = error == WpanTxError.cca_busy || error == WpanTxError.coexist;
         // null when the frame was aborted while the radio held it; _in_flight gated the radio until now
-        if (const(QueuedFrame)* frame = tag < 0 ? null : _queue.find_in_flight(cast(ubyte)tag))
+        const(QueuedFrame)* frame = tag < 0 ? null : _queue.find_in_flight(cast(ubyte)tag);
+        // whatever spoiled one try has often passed a few milliseconds later
+        if (frame && running && _resends < (lost ? 3 : busy ? 4 : 0))
+        {
+            ++_resends;
+            g_app.schedule(getTime() + (1 + rand() % 8).msecs, &resend);
+            return;
+        }
+        _in_flight = -1;
+        if (frame)
         {
             if (error == WpanTxError.none)
             {
@@ -221,10 +235,20 @@ private:
             else
             {
                 add_tx_drop();
-                _queue.complete(cast(ubyte)tag, error == WpanTxError.no_ack || error == WpanTxError.invalid_ack ? MessageState.delivery_failed : MessageState.failed);
+                _queue.complete(cast(ubyte)tag, lost ? MessageState.delivery_failed : MessageState.failed);
             }
         }
         send_next();
+    }
+
+    void resend(MonoTime)
+    {
+        // disabled since: shutdown retires the frame
+        if (!running)
+            return;
+        const(QueuedFrame)* frame = _queue.find_in_flight(cast(ubyte)_in_flight);
+        if (!frame || wpan_tx(_wpan, cast(const(ubyte)[])frame.packet.data, _cca).failed)
+            on_tx_done(WpanTxError.internal);
     }
 
     void arm_deadline()
