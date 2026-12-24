@@ -231,6 +231,14 @@ nothrow @nogc:
         super.update();
 
         // TODO: any administrative activities for the coordinator?
+        bool new_identity = (_pan_eui != EUI64.broadcast && _pan_eui != _network_params.extended_pan_id) || (_pan_id != 0xFFFF && _pan_id != _network_params.pan_id) ||
+                            (_channel != 0xFF && _channel != _network_params.radio_channel);
+        if (new_identity && zigbee_iface().forms_anew)
+        {
+            log.notice("network settings changed - forming a new network");
+            zigbee_iface().restart();
+            return;
+        }
         if (_pan_eui != EUI64.broadcast && _pan_eui != _network_params.extended_pan_id)
         {
             log.notice("PAN EUI changed - re-forming network");

@@ -48,7 +48,7 @@ nothrow @nogc:
         => _network_params.pan_id == 0xFFFF ? _pan_eui : _network_params.extended_pan_id;
     final void pan_eui(EUI64 value)
     {
-        _pan_eui = value;
+        _pan_eui = value == EUI64() ? EUI64.broadcast : value;
         mark_set!(typeof(this), "pan-eui")();
     }
 

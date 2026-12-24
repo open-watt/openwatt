@@ -2,6 +2,7 @@ module protocol.zigbee.nwk.layer;
 
 version (zigbee_nwk):
 
+import urt.crypto.random;
 import urt.log;
 import urt.mem : memzero;
 import urt.rand;
@@ -9,6 +10,7 @@ import urt.time;
 
 import manager;
 
+import protocol.zigbee.iface : is_zigbee_broadcast;
 import protocol.zigbee.nwk.aps;
 import protocol.zigbee.nwk.frame;
 import protocol.zigbee.nwk.mac;
@@ -39,16 +41,20 @@ enum NwkRole : ubyte
 {
     end_device,
     router,
+    coordinator,
 }
 
 enum TxKind : ubyte
 {
     frame,
     relay,
+    beacon,
+    association_response,
     beacon_request,
     association,
     poll,
     keepalive,
+    key,
 }
 
 // what a frame is waiting for; from backoff on, only until it is due
@@ -61,6 +67,7 @@ enum Wait : ubyte
     backoff,    // another try at the air
     jitter,     // a broadcast's retransmission delay
     route,      // a route to its destination
+    poll,       // its sleepy destination's next data request
     ack,        // the APS acknowledgement
     self,       // the next turn of the loop, being addressed to us
 }
@@ -73,7 +80,7 @@ nothrow @nogc:
     uint due;
     Wait wait;
     TxKind kind;
-    ubyte tag;          // whose frame it is, to the interface; 0 is nobody's
+    ubyte tag;          // whose frame it is, to the interface; or the node it admits. 0 is nobody's
     ubyte counter;      // the APS counter
     ubyte retries;
     bool acked;
@@ -126,7 +133,7 @@ void report(Severity severity, const(char)[] fmt, uint a, uint b = 0, uint c = 0
     write_logf_from(severity, tag, fmt, a, b, c);
 }
 
-// Zigbee NWK for a device that joins by MAC association, as an end device or as a router without children
+// only the coordinator takes children; an end device and a router join by MAC association
 struct NwkLayer
 {
 nothrow @nogc:
@@ -151,10 +158,19 @@ nothrow @nogc:
         => _wpan ? _wpan.channel : 0;
     ubyte capabilities() const pure
         => MacCapability.mains_power | MacCapability.rx_on_when_idle | MacCapability.allocate_address |
-           (_role ? MacCapability.full_function : 0);
+           (_role ? MacCapability.full_function : 0) | (_role == NwkRole.coordinator ? MacCapability.alternate_coordinator : 0);
 
-    // pan names the network to join, any if it is unset
-    void start(ApsLayer* aps, WpanInterface wpan, EUI64 pan, NwkRole role)
+    version (unittest)
+    size_t children() const pure
+    {
+        size_t count;
+        foreach (ref n; _tables.nodes)
+            count += n.child || n.admission;
+        return count;
+    }
+
+    // pan names the network to join, or the one to form; a coordinator picks whatever is left unset
+    void start(ApsLayer* aps, WpanInterface wpan, EUI64 pan, ushort pan_id, NwkRole role)
     {
         assert(_state == NwkState.idle);
 
@@ -168,7 +184,10 @@ nothrow @nogc:
         _sequence = cast(ubyte)rand();
 
         wpan.subscribe(&on_frame, PacketFilter(type: PacketType.wpan));
-        scan();
+        if (role == NwkRole.coordinator)
+            form(pan == EUI64.broadcast, pan_id);
+        else
+            scan();
         arm();
     }
 
@@ -186,7 +205,7 @@ nothrow @nogc:
         {
             if (leave && _state == NwkState.up)
             {
-                // a leave of our own doing: no request, no rejoin
+                // a leave of our own doing: no request, no rejoin, no children to remove
                 static immutable ubyte[2] command = [NwkCommand.leave, 0x00];
                 Frame* f = &_frames[0];
                 f.wait = Wait.none;
@@ -248,6 +267,14 @@ nothrow @nogc:
             return send(f, _parent);
         if (is_nwk_broadcast(dst))
             return send(f, wpan_broadcast_short);
+        if (const(Node)* c = _tables.find(dst, true))
+        {
+            ubyte capability = c.child && f.kind != TxKind.key ? c.capability : c.offered;
+            if (capability & MacCapability.rx_on_when_idle)
+                return send(f, dst);
+            return hold(f, Wait.poll, indirect_timeout);
+        }
+
         ushort hop = _tables.next_hop(dst);
         if (hop == RoutingTables.none)
         {
@@ -278,6 +305,7 @@ nothrow @nogc:
     {
         f.wait = wait;
         f.due = ticks() + time | 1;
+        f.order = _tx_order++;
     }
 
     // readies a frame that has been out already to be dispatched again
@@ -334,6 +362,23 @@ nothrow @nogc:
             _active_key = cast(ubyte)(k - _keys.ptr);
     }
 
+    ref const(NetworkKey) network_key() const pure
+        => _keys[_active_key];
+
+    // a child is one, or is replaced by its new self, only once it has the key; until then what it was before stands
+    void key_sent(ref Node n, bool delivered)
+    {
+        if (n.admission != Admission.keying)
+            return;
+        n.admission = Admission.none;
+        if (!delivered)
+            return;
+        n.child = true;
+        n.capability = n.offered;
+        n.counted = false; // it counts afresh under the key
+        _aps.child(n, true);
+    }
+
     struct NetworkKey
     {
         ubyte[16] key;
@@ -359,6 +404,8 @@ package:
     enum uint duplicate_window = 9_000;
     // nwkcMaxBroadcastJitter
     enum uint broadcast_jitter = 64;
+    // macTransactionPersistenceTime as Zigbee sets it
+    enum uint indirect_timeout = 7_680;
     enum uint keepalive_interval = 300_000;
     // 32 minutes, as the end device timeout request enumerates it
     enum ubyte requested_timeout = 5;
@@ -519,6 +566,19 @@ package:
         }
     }
 
+    // a sleepy child is given one frame each time it asks, and told whether to ask again
+    void answer_poll(ushort address)
+    {
+        bool more;
+        Frame* f = oldest(Wait.poll, address, more);
+        if (!f)
+            return;
+        set_hop(f, address);
+        if (more)
+            f.data[0] |= MacControl.frame_pending;
+        queue(f);
+    }
+
     void on_deadline()
     {
         switch (_state)
@@ -563,6 +623,29 @@ package:
             poll(MacControl.poll, TxKind.keepalive);
     }
 
+
+    void form(bool any, ushort pan_id)
+    {
+        // TODO: keep the key and the key-transport counter across restarts
+        ubyte[20] entropy = void;
+        if (!crypto_random_bytes(entropy[]).succeeded)
+            return fail("no cryptographic random source for the network key");
+
+        if (_any_pan || any)
+        {
+            put32(&_extended_pan_id.b[0], rand());
+            put32(&_extended_pan_id.b[4], rand() | 1);
+        }
+        _pan_id = pan_id != wpan_broadcast_pan ? pan_id : cast(ushort)(rand() % wpan_no_short_address);
+        _wpan.pan_id = _pan_id;
+        _wpan.short_address = 0x0000;
+
+        set_network_key(entropy.ptr, 0);
+        // nothing persists yet, so a random start keeps a restart from reusing a key-transport nonce
+        _aps.become_trust_center(_eui, get32(&entropy[16]) & 0x7FFF_FFFF);
+        report(Severity.notice, "formed PAN {0,04x} on channel {1}", _pan_id, _wpan.channel);
+        come_up();
+    }
 
     void scan()
     {
@@ -636,6 +719,85 @@ package:
         enter(NwkState.awaiting_key, key_timeout);
     }
 
+    void send_beacon()
+    {
+        Frame* f = mac_frame(TxKind.beacon, MacControl.beacon, _address, 26);
+        if (!f)
+            return;
+        // no superframe, slots or pending addresses; the PAN coordinator, association permitted; depth 0 with room for
+        // routers and end devices
+        static immutable ubyte[7] start = [0xFF, 0xCF, 0x00, 0x00, 0x00, zigbee_stack_profile_pro | (nwk_protocol_version << 4), 0x84];
+        put32(put(put(&f.data[7], start.ptr, 7), _extended_pan_id.b.ptr, 8), 0x00FF_FFFF);
+        queue(f);
+    }
+
+    // the association response waits for the device's data request, as an indirect transmission must. nothing vouches for
+    // the request, so a device already known keeps its address and everything else until the key has reached it
+    void admit(EUI64 device, ubyte capability)
+    {
+        if (device == EUI64() || device.is_zigbee_broadcast || device == _eui)
+            return;
+        // TODO: answer with "PAN at capacity" instead of leaving the device to time out
+        Node* n = _tables.node(device.b.ptr, RoutingTables.none);
+        if (!n || n.admission >= Admission.responding)
+            return;
+        if (!n.known)
+        {
+            ushort address;
+            do
+                address = cast(ushort)rand();
+            while (address == 0 || address >= 0xFFF8 || _tables.taken(address));
+            n.eui = device;
+            n.address = address;
+            n.life = 0;
+        }
+        n.offered = capability;
+        n.admission = Admission.polling;
+        n.unclaimed = admission_periods;
+    }
+
+    void on_mac_command(ref const WpanFrame mhr, const(ubyte)[] payload)
+    {
+        if (payload[0] == MacCommand.beacon_request)
+        {
+            if (mhr.dst_mode == WpanAddressMode.short_ && mhr.dst.ul == wpan_broadcast_short && (mhr.dst_pan == wpan_broadcast_pan || mhr.dst_pan == _pan_id))
+                send_beacon();
+            return;
+        }
+        if (!ours(mhr))
+            return;
+        bool extended = mhr.src_mode == WpanAddressMode.extended;
+        EUI64 device = reverse_eui(mhr.src);
+        if (payload[0] == MacCommand.association_request)
+        {
+            if (payload.length >= 2 && extended)
+                admit(device, payload[1]);
+        }
+        else if (payload[0] == MacCommand.data_request)
+        {
+            if (!extended)
+            {
+                if (mhr.src_pan == _pan_id)
+                    answer_poll(cast(ushort)mhr.src.ul);
+                return;
+            }
+            Node* n = _tables.node(device.b.ptr, RoutingTables.none);
+            if (!n || n.admission != Admission.polling)
+                return;
+            Frame* f = mac_frame(TxKind.association_response, MacControl.association_response, 0, 25, index(n));
+            if (!f)
+                return;
+            n.admission = Admission.responding;
+            ubyte* p = put(put(&f.data[5], device.b.ptr, 8), _eui.b.ptr, 8);
+            *p = MacCommand.association_response;
+            *put16(p + 1, n.address) = 0;
+            queue(f);
+        }
+    }
+
+    ubyte index(const(Node)* n) const pure
+        => cast(ubyte)(n - _tables.nodes.ptr);
+
 
     Frame* find(ubyte tag)
     {
@@ -645,6 +807,21 @@ package:
                 return &f;
         }
         return null;
+    }
+
+    // the one that has waited longest for this, for an address or for any, and whether there are others
+    Frame* oldest(Wait wait, int dst, out bool more)
+    {
+        Frame* first;
+        foreach (ref f; _frames)
+        {
+            if (f.wait != wait || (dst >= 0 && f.dst != dst))
+                continue;
+            more = first !is null;
+            if (!first || cast(short)(f.order - first.order) < 0)
+                first = &f;
+        }
+        return first;
     }
 
     // traffic we only carry cannot take every slot from our own
@@ -663,9 +840,9 @@ package:
         return null;
     }
 
-    Frame* mac_frame(TxKind kind, MacControl control, ushort dst, ubyte length)
+    Frame* mac_frame(TxKind kind, MacControl control, ushort dst, ubyte length, ubyte tag = 0)
     {
-        Frame* f = take(kind, 0);
+        Frame* f = take(kind, tag);
         if (f)
         {
             f.length = length;
@@ -709,12 +886,8 @@ package:
     {
         while (!_sending)
         {
-            Frame* next;
-            foreach (ref f; _frames)
-            {
-                if (f.wait == Wait.turn && (!next || cast(short)(f.order - next.order) < 0))
-                    next = &f;
-            }
+            bool more;
+            Frame* next = oldest(Wait.turn, -1, more);
             if (!next)
                 return;
             if (!seal(next))
@@ -813,8 +986,19 @@ package:
             return _aps.sent(f, delivered);
         f.wait = Wait.none;
 
+        Node* n = &_tables.nodes[f.tag];
         switch (f.kind)
         {
+            case TxKind.association_response:
+                if (n.admission != Admission.responding)
+                    break;
+                n.admission = delivered ? Admission.keying : Admission.none;
+                if (delivered)
+                    _aps.send_network_key(*n, index(n));
+                break;
+            case TxKind.key:
+                key_sent(*n, delivered);
+                break;
             case TxKind.association:
                 if (_state != NwkState.associating)
                     break;
@@ -954,12 +1138,18 @@ package:
         }
         else if (mhr.frame_type == WpanFrameType.command && payload.length)
         {
-            if (_state >= NwkState.associating && _state <= NwkState.polling && payload.length >= 4 && payload[0] == MacCommand.association_response &&
-                mhr.dst_mode == WpanAddressMode.extended && mhr.dst_pan == _pan_id && mhr.dst == reverse_eui(_eui))
+            if (_state == NwkState.up && _role == NwkRole.coordinator)
+                on_mac_command(mhr, payload);
+            else if (_state >= NwkState.associating && _state <= NwkState.polling && payload.length >= 4 && payload[0] == MacCommand.association_response &&
+                     mhr.dst_mode == WpanAddressMode.extended && ours(mhr))
                 on_association_response(payload.ptr);
         }
         arm();
     }
+
+    bool ours(ref const WpanFrame mhr) const pure
+        => mhr.dst_pan == _pan_id && (mhr.dst_mode == WpanAddressMode.extended ? mhr.dst == reverse_eui(_eui)
+                                                                               : mhr.dst_mode == WpanAddressMode.short_ && mhr.dst.ul == _address);
 
     void on_mac_data(ref const WpanFrame mhr, const(ubyte)[] payload, ubyte lqi, byte rssi)
     {
@@ -1055,7 +1245,8 @@ package:
         n.counter = counter;
         n.key_seq = key_seq;
         n.counted = true;
-        n.address = from;
+        if (!n.child && !n.admission)
+            n.address = from;
         if (cast(byte)(key_seq - _keys[_active_key].sequence) > 0)
             switch_key(key_seq);
         r.sender = n;
@@ -1067,7 +1258,7 @@ package:
     {
         ubyte[] payload = r.payload;
         // the shortest of each that can be read, by identifier
-        static immutable ubyte[14] shortest = [0xFF, 6, 8, 4, 2, 0xFF, 1, 1, 2, 1, 1, 0xFF, 3, 1];
+        static immutable ubyte[14] shortest = [0xFF, 6, 8, 4, 2, 0xFF, 1, 1, 2, 1, 1, 1, 3, 1];
         if (!payload.length || payload[0] >= shortest.length || payload.length < shortest[payload[0]])
             return;
         ref Node sender = *r.sender;
@@ -1077,17 +1268,36 @@ package:
                 // a request tells us to go; otherwise the sender announces its own leaving
                 if (payload[1] & 0x40)
                 {
-                    if (r.dst == _address && (r.src == _parent || r.src == 0x0000))
+                    if (_role != NwkRole.coordinator && r.dst == _address && (r.src == _parent || r.src == 0x0000))
                         fail("told to leave the network");
                 }
                 else if (!_role && r.src == _parent)
                     fail("the parent left the network");
+                else if (Node* n = _tables.find(r.src, true))
+                {
+                    // only the child itself can say so, and not while a frame of its admission still refers to its place
+                    if (n !is r.sender || n.admission >= Admission.responding)
+                        break;
+                    Node gone = *n;
+                    memzero(n, Node.sizeof);
+                    _aps.child(gone, false);
+                }
+                break;
+
+            case NwkCommand.end_device_timeout_request:
+                // any timeout is accepted, since children are never aged out; a data poll keeps the child alive
+                static immutable ubyte[3] response = [NwkCommand.end_device_timeout_response, 0x00, 0x01];
+                if (_tables.find(r.src, true))
+                    send_command(r.src, 1, response[]);
                 break;
 
             case NwkCommand.route_request:
                 if (!_role)
                     break;
-                RequestAction action = _tables.on_route_request(_address, r.src, sender, r.lqi, payload, ticks());
+                // a parent answers for its end devices
+                ushort wanted = get16(&payload[3]);
+                ushort responder = _tables.find(wanted, true) ? wanted : _address;
+                RequestAction action = _tables.on_route_request(responder, r.src, sender, r.lqi, payload, ticks());
                 if (action == RequestAction.relay)
                     repeat(r);
                 else if (action == RequestAction.reply)
@@ -1095,7 +1305,7 @@ package:
                     ubyte[8] reply = void;
                     put32(reply.ptr, NwkCommand.route_reply | (payload[2] << 16) | (r.src << 24));
                     reply[4] = r.src >> 8;
-                    *put16(&reply[5], _address) = RoutingTables.path_cost(sender, r.lqi, 0);
+                    *put16(&reply[5], responder) = RoutingTables.path_cost(sender, r.lqi, 0);
                     send_reply(sender.address, nwk_max_radius, reply[]);
                 }
                 release_routes();
@@ -1120,7 +1330,7 @@ package:
 
             case NwkCommand.network_status:
                 ushort subject = get16(&payload[2]);
-                if (payload[1] == NwkStatus.address_conflict && subject == _address)
+                if (payload[1] == NwkStatus.address_conflict && subject == _address && _role != NwkRole.coordinator)
                     fail("our network address is in conflict");
                 else if (_role && r.dst == _address && payload[1] != NwkStatus.address_conflict)
                     _tables.drop(subject, false);
@@ -1195,6 +1405,9 @@ unittest
         ubyte[mac_max_frame][4] sent;
         size_t[4] sent_length;
         size_t sent_count;
+        size_t delivered;
+        size_t lost;
+        bool lose_data;
         ushort lose_to = wpan_no_short_address;
         int handles;
         int held_handle;
@@ -1220,13 +1433,25 @@ unittest
         ubyte[] last(size_t back = 0)
             => sent[(sent_count - 1 - back) % $][0 .. sent_length[(sent_count - 1 - back) % $]];
 
+        bool deliver(TestRadio to)
+        {
+            if (delivered == sent_count)
+                return false;
+            assert(sent_count - delivered <= sent.length);
+            ubyte[mac_max_frame] frame = sent[delivered % $];
+            size_t length = sent_length[delivered++ % $];
+            to.receive(frame[0 .. length]);
+            return true;
+        }
+
         override CompletionStatus startup() => CompletionStatus.complete;
         override int transmit(Packet* packet, MessageCallback callback = null, const(QueuePolicy)* queue_policy = null)
         {
             const(ubyte)[] data = cast(const(ubyte)[])packet.data;
             int handle = ++handles;
-            if (data[5 .. 7] == lose_to.nativeToLittleEndian)
+            if ((lose_data && (data[0] & 0x7) == 1) || data[5 .. 7] == lose_to.nativeToLittleEndian)
             {
+                ++lost;
                 packet_free(packet);
                 if (callback)
                     callback(handle, MessageState.delivery_failed);
@@ -1276,6 +1501,20 @@ unittest
         WpanInterface restart_radio;
         char restart_on;
         NwkState state;
+        EUI64 child_eui;
+        ushort child_address;
+        ubyte child_capability;
+        bool child_joined;
+        ubyte child_events;
+
+        void child(ushort address, EUI64 eui, ubyte capability, bool joined)
+        {
+            child_address = address;
+            child_eui = eui;
+            child_capability = capability;
+            child_joined = joined;
+            ++child_events;
+        }
 
         void receive(ref const APSFrame aps, const(ubyte)[] payload, EUI64 src_eui)
         {
@@ -1309,7 +1548,7 @@ unittest
                 return;
             restart_on = 0;
             restarts.stop(false);
-            restarts.start(restart_radio, EUI64(), NwkRole.end_device, &receive, &sent, &state_changed);
+            restarts.start(restart_radio, EUI64(), wpan_broadcast_pan, NwkRole.end_device, &receive, &sent, &state_changed, null);
         }
     }
 
@@ -1387,7 +1626,7 @@ unittest
 
     Harness h;
     ApsLayer aps;
-    aps.start(radio, EUI64(), NwkRole.end_device, &h.receive, &h.sent, &h.state_changed);
+    aps.start(radio, EUI64(), wpan_broadcast_pan, NwkRole.end_device, &h.receive, &h.sent, &h.state_changed, null);
     EUI64 self = aps.nwk.eui;
     assert(self == EUI64(0x04, 0x03, 0x02, 0x01, 0x00, 0x4B, 0x12, 0x00));
 
@@ -1697,7 +1936,7 @@ unittest
     assert(radio.aborted == 1 && !radio.held && h.tx_events == 0);
     assert(aps.nwk.state == NwkState.idle && radio.pan_id == wpan_broadcast_pan && radio.short_address == wpan_no_short_address);
     before = radio.sent_count;
-    aps.start(radio, EUI64(), NwkRole.end_device, &h.receive, &h.sent, &h.state_changed);
+    aps.start(radio, EUI64(), wpan_broadcast_pan, NwkRole.end_device, &h.receive, &h.sent, &h.state_changed, null);
     assert(radio.sent_count == before + 1);
     radio.finish(MessageState.failed);
     aps.stop(false);
@@ -1708,7 +1947,7 @@ unittest
     h.restart_radio = radio;
     foreach (i, from; "ssru")
     {
-        aps.start(radio, EUI64(), NwkRole.end_device, &h.receive, &h.sent, &h.state_changed);
+        aps.start(radio, EUI64(), wpan_broadcast_pan, NwkRole.end_device, &h.receive, &h.sent, &h.state_changed, null);
         radio.finish(MessageState.complete);
         aps.nwk._pan_id = pan;
         aps.nwk._address = assigned;
@@ -1748,7 +1987,7 @@ unittest
 
     // a router asks for router capacity, and comes up reporting its links instead of asking its parent for a timeout
     Harness r;
-    aps.start(radio, EUI64(), NwkRole.router, &r.receive, &r.sent, &r.state_changed);
+    aps.start(radio, EUI64(), wpan_broadcast_pan, NwkRole.router, &r.receive, &r.sent, &r.state_changed, null);
     frame[0 .. 7] = beacon_header;
     frame[3 .. 5] = pan.nativeToLittleEndian;
     frame[7 .. 26] = beacon;
@@ -2010,4 +2249,280 @@ unittest
     content = open_frame(radio.last, sent);
     assert(content.length == 2 && content[0] == NwkCommand.leave);
     assert(aps.nwk.state == NwkState.idle);
+
+    // a coordinator forms a network, and an end device of our own joins it over the air
+    TestRadio zc_radio = Collection!TestRadio().alloc("zigbee-nwk-test-coordinator");
+    Collection!TestRadio().add(zc_radio);
+    zc_radio.start(EUI64(0x00, 0x12, 0x4B, 0x00, 0x0A, 0x0B, 0x0C, 0x0D));
+    static void exchange(TestRadio a, TestRadio b)
+    {
+        while (a.deliver(b) || b.deliver(a)) {}
+    }
+
+    Harness zc, zed;
+    ApsLayer former, joiner;
+    former.start(zc_radio, EUI64(), pan, NwkRole.coordinator, &zc.receive, &zc.sent, &zc.state_changed, &zc.child);
+    assert(zc.state == NwkState.up && former.nwk.address == 0x0000 && former.nwk.pan_id == pan);
+    assert(zc_radio.pan_id == pan && zc_radio.short_address == 0x0000 && former.nwk.extended_pan_id != EUI64());
+
+    radio.sent_count = radio.delivered = 0;
+    joiner.start(radio, former.nwk.extended_pan_id, wpan_broadcast_pan, NwkRole.end_device, &zed.receive, &zed.sent, &zed.state_changed, null);
+    exchange(radio, zc_radio);
+    static immutable ubyte[11] our_beacon = [0x62, 0x1A, 0x00, 0x00, 0xFF, 0xCF, 0x00, 0x00, 0x00, 0x22, 0x84];
+    static immutable ubyte[4] beacon_end = [0xFF, 0xFF, 0xFF, 0x00];
+    assert(zc_radio.last.length == 26 && zc_radio.last[0] == 0x00 && zc_radio.last[1] == 0x80 && zc_radio.last[3 .. 14] == our_beacon);
+    assert(zc_radio.last[14 .. 22] == former.nwk.extended_pan_id.b && zc_radio.last[22 .. 26] == beacon_end);
+    joiner.nwk.on_deadline();
+    exchange(radio, zc_radio);
+    assert(zc.child_events == 0);
+
+    // the response waits for the data request, and the key follows its acknowledgement
+    joiner.nwk.on_deadline();
+    exchange(radio, zc_radio);
+    assert(zc.child_events == 1 && zc.child_joined && zc.child_eui == self && zc.child_capability == 0x8C);
+    assert(zed.state == NwkState.up && joiner.nwk.address == zc.child_address && joiner.nwk.pan_id == pan && joiner.nwk._parent == 0x0000);
+    assert(zc.received == 1 && zc.aps.cluster_id == 0x0013);
+
+    data.dst = 0x0000;
+    assert(joiner.send(3, data, body[]) == ZigbeeResult.success);
+    exchange(radio, zc_radio);
+    assert(zc.received == 2 && zc.aps.cluster_id == 0x0006 && zc.aps.src == zc.child_address && zc.payload[0 .. zc.payload_length] == body[]);
+
+    data.dst = zc.child_address;
+    assert(former.send(4, data, body[]) == ZigbeeResult.success);
+    exchange(radio, zc_radio);
+    assert(zed.received == 1 && zed.aps.src == 0x0000 && zed.payload[0 .. zed.payload_length] == body[]);
+
+    // one frame is on the air at a time, and the others follow in order; an acknowledgement may overtake the radio's own result
+    zc.tx_events = 0;
+    zed.received = 0;
+    zc_radio.defer = true;
+    before = zc_radio.sent_count;
+    assert(former.send(5, data, body[]) == ZigbeeResult.success && former.send(6, data, body[]) == ZigbeeResult.success);
+    assert(zc_radio.sent_count == before + 1 && zc.tx_events == 0);
+    exchange(radio, zc_radio);
+    assert(zed.received == 1 && zc.tx_events == 0);
+    zc_radio.finish(MessageState.complete);
+    assert(zc.tx_events == 2 && zc.tx_tag == 5 && zc.tx_states[1] == MessageState.complete && zc_radio.sent_count == before + 2);
+    zc_radio.defer = false;
+    zc_radio.finish(MessageState.complete);
+    exchange(radio, zc_radio);
+    assert(zed.received == 2 && zc.tx_events == 4 && zc.tx_tag == 6);
+
+    // a sleepy child is sent what waits for it when it asks
+    Node* sleepy = former.nwk._tables.find(zc.child_address, true);
+    sleepy.capability = MacCapability.allocate_address;
+    before = zc_radio.sent_count;
+    assert(former.send(7, data, body[]) == ZigbeeResult.success && zc_radio.sent_count == before);
+    joiner.nwk.poll(MacControl.poll, TxKind.keepalive);
+    exchange(radio, zc_radio);
+    assert(zed.received == 3 && zc.tx_tag == 7 && zc.tx_events == 6);
+    former.send(7, data, body[]);
+    former.cancel(7);
+    joiner.nwk.poll(MacControl.poll, TxKind.keepalive);
+    exchange(radio, zc_radio);
+    assert(zed.received == 3 && zc.tx_events == 6);
+
+    // with more than one waiting, each request brings the next and says whether to ask again
+    assert(former.send(8, data, body[]) == ZigbeeResult.success && former.send(9, data, body[]) == ZigbeeResult.success);
+    before = zc_radio.sent_count;
+    joiner.nwk.poll(MacControl.poll, TxKind.keepalive);
+    radio.deliver(zc_radio);
+    assert(zc_radio.sent_count == before + 1 && zc_radio.last[0] == 0x71 && zc.tx_tag == 8);
+    exchange(radio, zc_radio);
+    assert(zed.received == 4);
+    joiner.nwk.poll(MacControl.poll, TxKind.keepalive);
+    radio.deliver(zc_radio);
+    assert(zc_radio.last[0] == 0x61 && zc.tx_tag == 9);
+    exchange(radio, zc_radio);
+    assert(zed.received == 5);
+
+    // however much else is sent while they wait
+    former.nwk._tx_order = 0xFFC0;
+    foreach (ubyte tag; 8 .. 10)
+    {
+        assert(former.send(tag, data, body[]) == ZigbeeResult.success);
+        foreach (_; 0 .. 200)
+            former.nwk.send_link_status();
+    }
+    zc_radio.delivered = zc_radio.sent_count;
+    foreach (ubyte tag; 8 .. 10)
+    {
+        joiner.nwk.poll(MacControl.poll, TxKind.keepalive);
+        radio.deliver(zc_radio);
+        assert(zc.tx_tag == tag);
+        exchange(radio, zc_radio);
+    }
+    assert(zed.received == 7);
+    sleepy.capability = 0x8C;
+
+    // MAC commands as a stranger sends them, who may give any extended address as its own
+    static size_t request(ubyte[] buffer, ref const ubyte[8] eui, bool association, ushort pan_id = pan, ushort dst = 0x0000)
+    {
+        static immutable ubyte[3] start = [0x23, 0xC8, 0x01];
+        buffer[0 .. 3] = start;
+        put16(put16(&buffer[3], pan_id), dst);
+        ubyte* p = association ? put16(&buffer[7], wpan_broadcast_pan) : &buffer[7];
+        if (!association)
+            buffer[0] = 0x63;
+        p = put(p, eui.ptr, 8);
+        *p++ = association ? MacCommand.association_request : MacCommand.data_request;
+        if (association)
+            *p++ = 0x80;
+        return p - buffer.ptr;
+    }
+    static size_t admissions(ref ApsLayer aps)
+    {
+        size_t count;
+        foreach (ref n; aps.nwk._tables.nodes)
+            count += n.admission != Admission.none;
+        return count;
+    }
+
+    // only what is addressed to this coordinator in this PAN is heard
+    ubyte[8] stranger = 0x51;
+    zc_radio.receive(frame[0 .. request(frame[], stranger, true, pan ^ 1)]);
+    zc_radio.receive(frame[0 .. request(frame[], stranger, true, pan, 0x0001)]);
+    assert(former.nwk.children == 1 && admissions(former) == 0);
+    before = zc_radio.sent_count;
+    static immutable ubyte[3] unaddressed = [0x03, 0x08, 0x01];
+    frame[0 .. 3] = unaddressed;
+    frame[3 .. 8] = to_everyone;
+    foreach (at; [3, 5])
+    {
+        frame[at] ^= 1;
+        zc_radio.receive(frame[0 .. 8]);
+        frame[at] ^= 1;
+    }
+    assert(zc_radio.sent_count == before);
+
+    // every pending association holds an address of its own, and one that is not claimed lapses
+    foreach (i; 0 .. 30)
+    {
+        stranger = cast(ubyte)(0x60 + i);
+        zc_radio.receive(frame[0 .. request(frame[], stranger, true)]);
+        assert(former.nwk.children == (i < 23 ? 2 + i : 24));
+    }
+    foreach (i, ref a; former.nwk._tables.nodes)
+    {
+        foreach (ref b; former.nwk._tables.nodes[i + 1 .. $])
+            assert(a.address != b.address);
+    }
+    assert(sleepy.child && sleepy.address == zc.child_address && admissions(former) == 23);
+    zc_radio.receive(frame[0 .. request(frame[], stranger, false)]);
+    assert(zc_radio.sent_count == before);
+    former.nwk._tables.age();
+    assert(admissions(former) == 23);
+    former.nwk._tables.age();
+    assert(admissions(former) == 0 && former.nwk.children == 1);
+
+    // a child is not disturbed by a request in its name that goes no further
+    ubyte events = zc.child_events;
+    uint child_counter = sleepy.counter;
+    zc_radio.receive(frame[0 .. request(frame[], self.b, true)]);
+    assert(sleepy.admission == Admission.polling && sleepy.child && sleepy.counted && sleepy.counter == child_counter && sleepy.capability == 0x8C);
+    former.nwk._tables.age();
+    former.nwk._tables.age();
+    assert(sleepy.child && sleepy.admission == Admission.none && zc.child_events == events);
+
+    // nor by one whose key is not delivered
+    zc_radio.receive(frame[0 .. request(frame[], self.b, true)]);
+    zc_radio.lose_data = true;
+    zc_radio.receive(frame[0 .. request(frame[], self.b, false)]);
+    assert(sleepy.admission == Admission.keying);
+    foreach (_; 0 .. NwkLayer.mac_max_frame_retries + 1)
+        former.nwk.release(ticks() + 8000);
+    zc_radio.lose_data = false;
+    zc_radio.lost = 0;
+    assert(sleepy.child && sleepy.admission == Admission.none && sleepy.counter == child_counter && zc.child_events == events);
+
+    joiner.stop(true);
+    exchange(radio, zc_radio);
+    assert(zc.child_events == 2 && !zc.child_joined && zc.child_eui == self);
+
+    // a child whose key is not delivered was never announced, and its place is free for it to try again
+    static void join(ref ApsLayer joiner, ref ApsLayer former, ref Harness zed, TestRadio radio, TestRadio zc_radio)
+    {
+        joiner.start(radio, former.nwk.extended_pan_id, wpan_broadcast_pan, NwkRole.end_device, &zed.receive, &zed.sent, &zed.state_changed, null);
+        exchange(radio, zc_radio);
+        foreach (_; 0 .. 2)
+        {
+            joiner.nwk.on_deadline();
+            exchange(radio, zc_radio);
+        }
+    }
+    // the joiner's announcement goes out again first, so that only the key is left to retry
+    former.nwk.release(ticks() + 1000);
+    exchange(radio, zc_radio);
+    zc_radio.lose_data = true;
+    join(joiner, former, zed, radio, zc_radio);
+    foreach (i; 0 .. NwkLayer.mac_max_frame_retries)
+    {
+        assert(zc_radio.lost == 1 + i && former.nwk.children == 1);
+        former.nwk.release(ticks() + 1000);
+    }
+    assert(zc_radio.lost == 1 + NwkLayer.mac_max_frame_retries && former.nwk.children == 0);
+    assert(joiner.nwk.state == NwkState.awaiting_key && zc.child_events == 2);
+    joiner.stop(false);
+
+    zc_radio.lose_data = false;
+    join(joiner, former, zed, radio, zc_radio);
+    assert(zed.state == NwkState.up && zc.child_events == 3 && zc.child_joined && zc.child_eui == self && former.nwk.children == 1);
+
+    // started afresh it is given its old place, and counts from the beginning
+    joiner.stop(false);
+    joiner.nwk._frame_counter = 0;
+    zed.state = NwkState.idle;
+    // its random sequence could repeat one of a moment ago
+    former.nwk._recent[] = NwkLayer.Recent();
+    size_t heard = zc.received;
+    ushort place = zc.child_address;
+    join(joiner, former, zed, radio, zc_radio);
+    assert(zed.state == NwkState.up && zc.child_events == 4 && zc.child_address == place && former.nwk.children == 1 && zc.received == heard + 1);
+
+    // while it is being admitted again it is still the child it was, until the key it is sent has reached it
+    Node* back = former.nwk._tables.find(place, true);
+    data.dst = 0x0000;
+    foreach (reaches; [false, true])
+    {
+        events = zc.child_events;
+        heard = zc.received;
+        zc_radio.receive(frame[0 .. request(frame[], self.b, true)]);
+        zc_radio.receive(frame[0 .. request(frame[], self.b, false)]);
+        assert(back.admission == Admission.keying && back.offered == 0x80);
+        former.nwk._recent[] = NwkLayer.Recent();
+        assert(joiner.send(3, data, body[]) == ZigbeeResult.success);
+        exchange(radio, zc_radio);
+        assert(zc.received == heard + 1 && back.admission == Admission.keying && back.capability == 0x8C && zc.child_events == events);
+        data.dst = place;
+        before = zc_radio.sent_count;
+        assert(former.send(4, data, body[]) == ZigbeeResult.success && zc_radio.sent_count == before + 1);
+        exchange(radio, zc_radio);
+        data.dst = 0x0000;
+        // an old frame of its own is still refused
+        child_counter = back.counter;
+        uint next_counter = joiner.nwk._frame_counter;
+        joiner.nwk._frame_counter = 0;
+        assert(joiner.send(3, data, body[]) == ZigbeeResult.success);
+        exchange(radio, zc_radio);
+        assert(zc.received == heard + 1 && back.counter == child_counter);
+        if (reaches)
+        {
+            joiner.nwk.poll(MacControl.poll, TxKind.keepalive);
+            exchange(radio, zc_radio);
+            assert(back.admission == Admission.none && back.child && back.capability == 0x80 && zc.child_events == events + 1);
+            // and now it counts afresh
+            assert(joiner.send(3, data, body[]) == ZigbeeResult.success);
+            exchange(radio, zc_radio);
+            assert(zc.received == heard + 2 && back.counter < child_counter);
+        }
+        else
+        {
+            former.nwk.release(ticks() + 8000);
+            assert(back.admission == Admission.none && back.child && back.capability == 0x8C && back.counter == child_counter && zc.child_events == events);
+            joiner.nwk._frame_counter = next_counter;
+        }
+    }
+    joiner.stop(false);
+    former.stop(false);
 }
