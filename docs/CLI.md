@@ -1435,8 +1435,7 @@ own connected prefixes from the mirrored addresses.
 individual host addresses from `/64`s it reserves for itself. Best-fit
 allocation packs around existing reservations. Static host reservations accept
 any nonzero 64-bit interface ID; automatic issuance uses IDs 1..65535 per `/64`.
-These allocator APIs are available for future DHCPv6 integration; the DHCPv6
-client, server and lease collections are not implemented.
+`/protocol/dhcp/server6` and `/protocol/dhcp/lease6` draw from these pools.
 
 A pool's `prefix` is one IPv6 network, including its length. Configure a static
 pool with `prefix=fd00:12:34::/48`, or request a `/56` from a parent with
@@ -1554,9 +1553,9 @@ infers the type for well-known codes and falls back to raw hex bytes.
 
 ### DHCPv6
 
-The DHCPv6 message codec and client are present; there are no server or lease
-commands yet. DHCPv6 address and prefix configuration coexists with Router
-Advertisement discovery of default routers.
+The DHCPv6 message codec, client, server and lease records are present. DHCPv6
+address and prefix configuration coexists with Router Advertisement discovery of
+default routers.
 
 #### Client
 
@@ -1582,6 +1581,44 @@ client owns the lease.
 
 ```
 /protocol/dhcp/client6/add name=wan interface=eth0 request-prefix=true pool-name=site
+```
+
+#### Server
+
+`/protocol/dhcp/server6` leases host addresses and delegates sub-prefixes from
+one `pool6`. Dynamic `/protocol/dhcp/lease6` entries track the bindings by
+client DUID and `IAID`, and expire on their advertised lifetimes. No lease is
+granted or renewed past the pool's own lifetime; if that is shortened, a lease
+already granted keeps its lifetime until the client next renews. When the pool
+restarts, leases still inside its prefix are kept unless something else has taken
+their place, and the rest are dropped. An address a client declines is withheld
+for up to ten minutes.
+
+Add a `lease6` by hand to fix a client's address or prefix. It replaces the client's
+dynamic lease when the client next requests or renews. It is used only while nothing
+else holds that address: if another client or pool does, the server logs a warning
+and leases the client a dynamic address instead.
+
+A dynamic lease cannot be edited while a client holds it. Removing a lease, or
+editing a static one, frees the old address at once, even if the client is still
+using it.
+
+A renewal the server has no record of is given a lease; a rebind is not. Only built
+with the in-tree IP stack. Relayed messages, temporary addresses (`IA_TA`) and
+Confirm are not answered, and rapid commit is ignored.
+
+| Property | Values | Default | Description |
+| --- | --- | --- | --- |
+| `interface` | interface name | | Interface to serve on. |
+| `pool` | `pool6` name | | Pool supplying addresses and delegable prefixes. |
+| `lease-time` | duration | `1d` | Longest lifetime granted to clients. |
+| `delegation-length` | `1` to `64` | `0` (disabled) | Width of delegated sub-prefixes; unset refuses `IA_PD`. |
+| `dns` | IPv6 addresses | empty | DNS servers offered (option 23). |
+
+```
+/protocol/ip/pool6/add name=lan prefix="fd00:60::/48"
+/protocol/dhcp/server6/add name=srv interface=eth1 pool=lan delegation-length=60 dns="fd00:60::53"
+/protocol/dhcp/lease6/print
 ```
 
 ### `/protocol/ip/ra`

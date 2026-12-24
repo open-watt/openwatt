@@ -688,7 +688,7 @@ nothrow @nogc:
         {
             IPv6NetworkAddress id;
             uint preferred, valid;
-            if (decode_entry(code, option, value, id, preferred, valid) && valid)
+            if (Dhcp6Parse.decode_entry(code, option, value, id, preferred, valid) && valid)
                 hints.push_back(id);
         }
     }
@@ -720,7 +720,7 @@ private:
         {
             IPv6NetworkAddress id;
             uint preferred, valid;
-            if (!decode_entry(code, option, value, id, preferred, valid))
+            if (!Dhcp6Parse.decode_entry(code, option, value, id, preferred, valid))
                 continue;
             Binding6* b = find(state.bindings, id);
             if (valid == 0)
@@ -755,30 +755,6 @@ private:
         else
             state.t1 = state.t2 == no_expiry ? no_expiry : now + ((state.t2 - now).as!"msecs" / 2).msecs;
         return true;
-    }
-
-    // RFC 8415 21.6/21.22: an entry whose preferred lifetime exceeds its valid lifetime is discarded
-    static bool decode_entry(Dhcp6Option ia_code, Dhcp6Option option, const(ubyte)[] value, out IPv6NetworkAddress id, out uint preferred, out uint valid)
-    {
-        if (ia_code == Dhcp6Option.ia_na)
-        {
-            IaAddr a;
-            if (option != Dhcp6Option.ia_addr || !Dhcp6Parse.parse_ia_addr(value, a))
-                return false;
-            id = IPv6NetworkAddress(a.addr, 128);
-            preferred = a.preferred;
-            valid = a.valid;
-        }
-        else
-        {
-            IaPrefix pf;
-            if (option != Dhcp6Option.ia_prefix || !Dhcp6Parse.parse_ia_prefix(value, pf))
-                return false;
-            id = IPv6NetworkAddress(pf.prefix, pf.prefix_len);
-            preferred = pf.preferred;
-            valid = pf.valid;
-        }
-        return preferred <= valid;
     }
 
     static MonoTime deadline(MonoTime now, uint seconds) pure

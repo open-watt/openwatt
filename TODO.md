@@ -1464,19 +1464,14 @@ that made it, so no server reaps. What follows is still open.
 
 ## DHCPv6 features
 
-The codec from `67e83fb4` has no operational client, server or relay. The reserved
-client/lease/server collection IDs have no implementations or commands. These
-are feature follow-ups, outside the retrospective merge fixes; choose the first
-role from a concrete deployment need before implementing or advertising it.
-
 - **Client** (`/protocol/dhcp/client6`, IA_NA + IA_PD): landed. Remaining gaps: during a
   prefix renumbering overlap only the freshest delegated prefix reaches the pool, so the
   downstream `ra` withdraws the old /64 outright instead of advertising it deprecated
   alongside the new one; a NoBinding reply
   restarts from Solicit rather than sending a fresh Request; DNS servers from the ORO are
   ignored.
-- **Server and leases**: define address/prefix allocation and lease policy,
-  then implement the server and lease collections.
+- **Server** (`/protocol/dhcp/server6`): landed. Remaining gaps: Confirm goes unanswered, rapid
+  commit is ignored, and nothing limits how many leases one client can hold.
 - **Relay**: define the required relay deployment and supported message forms,
   then implement request/reply forwarding.
 - **Temporary addresses (IA_TA)**: decide whether support is needed. If so,
@@ -1753,7 +1748,7 @@ this is what remains.
 Step 5 boxed the clean modules and compiles all of `src/`; these are what it left.
 
 - **Shared files carry an OR box modlint cannot read**: `protocol/http/{package,message}.d` and
-  `protocol/dhcp/{package,message}.d` open with `version (a) version = X; version (b) version = X;
+  `protocol/dhcp/{package,message,message6}.d` open with `version (a) version = X; version (b) version = X;
   version (X):`, since both halves of their module use them. Give each codec its own key
   (`http_codec`, `dhcp_codec`) required by both halves, or teach modlint the OR form.
 - **`tcp` requires `ip_stack`**: `TCPConnection`, `TCPListener` and `IPUDPState` live in
