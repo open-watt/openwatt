@@ -1099,7 +1099,10 @@ a custom selection must name each one it uses, for example `MODULES="... zigbee_
   radio's `pan-id` and `short-address` while it runs and clears them when it stops. Nothing is
   kept across restarts, so the network must permit joining each time the interface starts.
   ZDO requests are answered by a `/protocol/zigbee/node` on the interface; without one a
-  coordinator's interview of the device fails.
+  coordinator's interview of the device fails. With a `/protocol/zigbee/router` on the interface
+  in its place, the interface joins as a router: it keeps neighbour and routing tables, discovers
+  routes, and relays other devices' unicasts and broadcasts. It takes no children. Adding or
+  removing the router restarts the interface, which rejoins in the other role.
 
 The coprocessor stays on its network when the interface restarts, is disabled or is removed, and paired devices
 stay paired. No command makes it leave the network. Joining opens when the coprocessor starts and stays open; no
@@ -1120,6 +1123,12 @@ together.
 /interface/wpan/add name=wpan1 channel=15
 /interface/zigbee/add name=zb1 wpan=wpan1
 /protocol/zigbee/node/add name=node1 interface=zb1
+```
+
+To join as a router instead of an end device:
+
+```text
+/protocol/zigbee/router/add name=router1 interface=zb1
 ```
 
 ### `/interface/wlan`

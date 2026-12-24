@@ -42,6 +42,7 @@ enum size_t mac_data_header = 9;
 enum MacControl : ushort
 {
     data = 0x8861,                  // short to short, acknowledged
+    broadcast = 0x8841,
     beacon_request = 0x0803,        // to short, from nobody
     association_request = 0xC823,   // to short, from extended in no PAN
     poll = 0x8863,                  // short to short
@@ -61,6 +62,7 @@ enum BeaconField : ubyte
     end = 15,
 }
 
+enum ubyte beacon_router_capacity = 0x04;
 enum ubyte beacon_end_device_capacity = 0x80;
 
 // Zigbee holds extended addresses in on-air order; the radio layer holds them in display order
