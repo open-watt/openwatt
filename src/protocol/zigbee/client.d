@@ -595,6 +595,8 @@ protected:
             restart();
     }
 
+    enum active_ep_capacity = 76;
+
     struct Endpoint
     {
         ubyte id;
@@ -862,10 +864,88 @@ protected:
                 buffer[10..12] = _node_id.nativeToLittleEndian!ushort;
                 return send_zdo_payload(aps, buffer[0..12]);
 
-            case node_desc_req:
-            case power_desc_req:
-            case simple_desc_req:
-            case active_ep_req:
+            case node_desc_req,
+                 power_desc_req,
+                 active_ep_req,
+                 simple_desc_req:
+                bool simple = aps.cluster_id == simple_desc_req;
+                if (req_data.length < 3)
+                    return ZDOReply.intentionally_none; // every reply must carry the address asked about
+
+                ushort addr = req_data[1..3].littleEndianToNative!ushort;
+                buffer[0] = req_data[0];
+                buffer[2..4] = addr.nativeToLittleEndian;
+                size_t len = 4;
+                ZDOStatus status = ZDOStatus.success;
+                if (addr != _node_id)
+                    status = is_router ? ZDOStatus.device_not_found : ZDOStatus.inv_requesttype;
+                else if (simple && req_data.length < 4)
+                    status = ZDOStatus.inv_requesttype;
+                else if (aps.cluster_id == node_desc_req)
+                {
+                    // 2.4GHz, manufacturer code not specified, buffers and transfers of 82 bytes, server mask holds only the stack compliance revision
+                    static immutable ubyte[13] descriptor = [ 0, 0x40, 0, 0xFF, 0xFF, 82, 82, 0, 0, 22 << 1, 82, 0, 0 ];
+                    buffer[4 .. 17] = descriptor[];
+                    buffer[4] = is_coordinator ? 0 : is_router ? 1 : 2;
+                    buffer[6] = zigbee_iface().mac_capabilities;
+                    len = 17;
+                }
+                else if (aps.cluster_id == power_desc_req)
+                {
+                    buffer[4..6] = zigbee_iface().power_descriptor.nativeToLittleEndian;
+                    len = 6;
+                }
+                else if (aps.cluster_id == active_ep_req)
+                {
+                    ++len;
+                    foreach (ref e; _endpoints[])
+                    {
+                        if (is_active(e))
+                            buffer[len++] = e.id;
+                    }
+                    buffer[4] = cast(ubyte)(len - 5);
+                }
+                else
+                {
+                    ZigbeeEndpoint ep;
+                    foreach (ref e; _endpoints[])
+                    {
+                        if (e.id == req_data[3] && is_active(e))
+                            ep = e.endpoint;
+                    }
+                    if (!ep)
+                        status = req_data[3] == 0 || req_data[3] > 0xF0 ? ZDOStatus.invalid_ep : ZDOStatus.not_active;
+                    else
+                    {
+                        buffer[5] = req_data[3];
+                        buffer[6..8] = ep.profile_id.nativeToLittleEndian;
+                        buffer[8..10] = ep.device.nativeToLittleEndian;
+                        buffer[10] = 0; // device version
+                        len = 11;
+                        const(ushort)[][2] lists = [ ep.in_clusters, ep.out_clusters ];
+                        foreach (clusters; lists)
+                        {
+                            buffer[len++] = cast(ubyte)clusters.length;
+                            foreach (c; clusters)
+                            {
+                                buffer[len .. len + 2] = c.nativeToLittleEndian;
+                                len += 2;
+                            }
+                        }
+                        buffer[4] = cast(ubyte)(len - 5);
+                    }
+                }
+
+                if (status != ZDOStatus.success)
+                {
+                    if (aps.delivery_mode != APSDeliveryMode.unicast)
+                        return ZDOReply.intentionally_none;
+                    if (aps.cluster_id == active_ep_req || simple)
+                        buffer[len++] = 0;
+                }
+                buffer[1] = status;
+                return send_zdo_payload(aps, buffer[0 .. len]);
+
             case match_desc_req,
                  parent_annce,
                  system_server_discovery_req,
@@ -893,6 +973,9 @@ protected:
 
     final ZDOReply send_zdo_status(ref const APSFrame aps, ubyte seq, ZDOStatus status)
     {
+        // a broadcast request is answered only by a node that can satisfy it
+        if (aps.delivery_mode != APSDeliveryMode.unicast)
+            return ZDOReply.intentionally_none;
         int tag = send_zdo_response(aps.src, aps.cluster_id | 0x8000, seq, status, null);
         return tag > 0 ? ZDOReply.sent : ZDOReply.impossible;
     }
@@ -1115,32 +1198,41 @@ private:
     RecentRequest[8] _recent_requests;
     ubyte _recent_request_pos;
 
-    size_t find_endpoint(ZigbeeEndpoint endpoint)
+    bool holds(ref Endpoint e)
     {
-        foreach (i; 0 .. _endpoints.length)
-            if (_endpoints[i].endpoint.get() is endpoint)
-                return i;
-        return _endpoints.length;
+        ZigbeeEndpoint ep = e.endpoint;
+        return ep && ep._node is this && ep._endpoint == e.id;
     }
+
+    bool is_active(ref Endpoint e)
+        => holds(e) && e.endpoint.running && e.endpoint.validate();
 
     const(char)[] add_endpoint(ZigbeeEndpoint endpoint)
     {
-        if (find_endpoint(endpoint) < _endpoints.length)
-            return null;
-        foreach (ref e; _endpoints)
-            if (e.endpoint && e.id == endpoint.endpoint)
-                return "node already has an endpoint with this id";
-        ref Endpoint ep = _endpoints.pushBack();
+        remove_endpoint(endpoint);
+        size_t i = 0;
+        while (i < _endpoints.length && _endpoints[i].id < endpoint.endpoint)
+            ++i;
+        if (i < _endpoints.length && _endpoints[i].id == endpoint.endpoint)
+            return "node already has an endpoint with this id";
+        if (_endpoints.length == active_ep_capacity)
+            return "node has no room for another endpoint";
+        ref Endpoint ep = _endpoints.insert_emplace(i);
         ep.id = endpoint.endpoint;
         ep.endpoint = endpoint;
         return null;
     }
 
+    // a deleted endpoint no longer resolves when its destructor runs, so take out any the node no longer holds
     void remove_endpoint(ZigbeeEndpoint endpoint)
     {
-        size_t i = find_endpoint(endpoint);
-        if (i < _endpoints.length)
-            _endpoints.remove(i);
+        for (size_t i = 0; i < _endpoints.length; )
+        {
+            if (_endpoints[i].endpoint.get is endpoint || !holds(_endpoints[i]))
+                _endpoints.remove(i);
+            else
+                ++i;
+        }
     }
 }
 
@@ -1264,28 +1356,24 @@ nothrow @nogc:
 
     final const(ushort)[] in_clusters() inout pure
         => _in_clusters[];
-    final void in_clusters(const(ushort)[] value)
+    final const(char)[] in_clusters(const(ushort)[] value)
     {
+        if (const(char)[] error = check_clusters(value.length + _out_clusters.length))
+            return error;
         _in_clusters = value;
         mark_set!(typeof(this), "in-clusters")();
-    }
-    final void in_clusters(Array!ushort value)
-    {
-        _in_clusters = value.move;
-        mark_set!(typeof(this), "in-clusters")();
+        return null;
     }
 
     final const(ushort)[] out_clusters() inout pure
         => _out_clusters[];
-    final void out_clusters(const(ushort)[] value)
+    final const(char)[] out_clusters(const(ushort)[] value)
     {
+        if (const(char)[] error = check_clusters(value.length + _in_clusters.length))
+            return error;
         _out_clusters = value;
         mark_set!(typeof(this), "out-clusters")();
-    }
-    final void out_clusters(Array!ushort value)
-    {
-        _out_clusters = value.move;
-        mark_set!(typeof(this), "out-clusters")();
+        return null;
     }
 
 
@@ -1353,7 +1441,15 @@ protected:
         // nothing to do here maybe? I think it's all event driven...
     }
 
+    version (unittest)
+    final void set_test_running(bool up)
+    {
+        _state = up ? State.running : State.disabled;
+    }
+
 private:
+
+    enum max_clusters = 34; // as many as a simple descriptor reply holds in one frame
 
     ZigbeeNode _node;
     ubyte _endpoint;
@@ -1363,6 +1459,9 @@ private:
 
     ZigbeeMessageHandler _message_handler;
 
+    static const(char)[] check_clusters(size_t count) pure
+        => count > max_clusters ? "an endpoint takes at most 34 in and out clusters together" : null;
+
     void incoming_packet(const(Packet)* p, ZigbeeNode iface, PacketDirection dir)
     {
         // TODO: this seems inefficient!
@@ -1371,6 +1470,69 @@ private:
     }
 }
 
+
+version (unittest)
+private final class TestBackend : ZigbeeBackend
+{
+    import manager.base : BaseObject;
+
+nothrow @nogc:
+    uint cancels;
+    ushort power = 0xC110;
+    bool released;
+    ZigbeeResult outcome = ZigbeeResult.pending;
+    ushort sent_cluster;
+    size_t sent_length;
+    ubyte[128] sent;
+
+    this(ZigbeeInterface iface)
+    {
+        super(iface);
+    }
+
+    void answered(ZigbeeResult result, ZDOStatus, const(ubyte)[], void*)
+    {
+        outcome = result;
+    }
+
+    override void release()
+    {
+        released = true;
+    }
+
+    override inout(BaseObject) foundation() inout pure
+        => null;
+    override CompletionStatus startup()
+        => CompletionStatus.continue_;
+    override CompletionStatus shutdown()
+        => CompletionStatus.complete;
+    override void detach() {}
+    override ZigbeeResult send(ubyte, ref const APSFrame aps, const(ubyte)[] message, ubyte)
+    {
+        sent_cluster = aps.cluster_id;
+        sent_length = message.length;
+        sent[0 .. message.length] = message[];
+        return ZigbeeResult.success;
+    }
+    override void cancel(ubyte)
+    {
+        assert(!released);
+        ++cancels;
+    }
+    override void resolve_sender(ushort, ushort) {}
+    override ushort pan_id() const pure
+        => 0x1234;
+    override ushort node_id() const pure
+        => 0;
+    override EUI64 eui() const pure
+        => EUI64(2, 1, 2, 3, 4, 5, 6, 1);
+    override ubyte channel() const pure
+        => 15;
+    override ubyte mac_capabilities() const pure
+        => 0x8E;
+    override ushort power_descriptor() const pure
+        => power;
+}
 
 unittest
 {
@@ -1474,55 +1636,7 @@ unittest
 unittest
 {
     import urt.mem : alloc, free;
-    import manager.base : BaseObject;
     import protocol.zigbee.coordinator : ZigbeeCoordinator;
-
-    static final class TestBackend : ZigbeeBackend
-    {
-    nothrow @nogc:
-        uint cancels;
-        bool released;
-        ZigbeeResult outcome = ZigbeeResult.pending;
-
-        this(ZigbeeInterface iface)
-        {
-            super(iface);
-        }
-
-        void answered(ZigbeeResult result, ZDOStatus, const(ubyte)[], void*)
-        {
-            outcome = result;
-        }
-
-        override void release()
-        {
-            released = true;
-        }
-
-        override inout(BaseObject) foundation() inout pure
-            => null;
-        override CompletionStatus startup()
-            => CompletionStatus.continue_;
-        override CompletionStatus shutdown()
-            => CompletionStatus.complete;
-        override void detach() {}
-        override ZigbeeResult send(ubyte, ref const APSFrame, const(ubyte)[], ubyte)
-            => ZigbeeResult.success;
-        override void cancel(ubyte)
-        {
-            assert(!released);
-            ++cancels;
-        }
-        override void resolve_sender(ushort, ushort) {}
-        override ushort pan_id() const pure
-            => 0x1234;
-        override ushort node_id() const pure
-            => 0;
-        override EUI64 eui() const pure
-            => EUI64(2, 1, 2, 3, 4, 5, 6, 1);
-        override ubyte channel() const pure
-            => 15;
-    }
 
     // the radio releases its backend when freed
     TestBackend first, second;
@@ -1558,4 +1672,176 @@ unittest
     radio.set_backend(second);
     assert(first.released && first.outcome == ZigbeeResult.aborted);
     assert(first.cancels + second.cancels > 0);
+}
+
+unittest
+{
+    import urt.mem : alloc, free;
+    import protocol.zigbee.coordinator : ZigbeeCoordinator;
+
+    TestBackend backend;
+    scope(exit) free(backend);
+    auto radios = Collection!ZigbeeInterface();
+    auto radio = radios.create("zdo-descriptors", ObjectFlags.disabled);
+    scope(exit) free(radio);
+    scope(exit) radios.remove(radio);
+    auto coord = alloc!ZigbeeCoordinator(CID(3));
+    scope(exit) free(coord);
+    backend = alloc!TestBackend(radio);
+    radio.set_backend(backend);
+    assert(coord.iface(radio).succeeded);
+    coord.set_test_pan(0x1234);
+    scope(exit) coord.set_test_pan(0xFFFF);
+    radio.max_in_flight = 64;
+    radio.set_test_running(true);
+    scope(exit) radio.set_test_running(false);
+    radio.router(coord);
+    scope(exit) radio.router(null);
+    ZigbeeNode node = coord;
+    assert(node.startup() == CompletionStatus.complete);
+    scope(exit) node.release_interface();
+    node.set_test_running(true);
+    scope(exit) node.set_test_running(false);
+
+    auto endpoints = Collection!ZigbeeEndpoint();
+    ZigbeeEndpoint[ZigbeeNode.active_ep_capacity + 1] eps;
+    scope(exit)
+    {
+        foreach (ep; eps)
+        {
+            if (!ep)
+                continue;
+            ep.set_test_running(false);
+            endpoints.remove(ep);
+            free(ep);
+        }
+    }
+
+    auto peer = EUI64(2, 1, 2, 3, 4, 5, 6, 2);
+    scope(exit) get_module!ZigbeeProtocolModule.remove_node(peer);
+
+    const(ubyte)[] reply(ushort cluster, const(ubyte)[] request, APSDeliveryMode mode = APSDeliveryMode.unicast, APSFlags flags = APSFlags.zdo_response_required)
+    {
+        backend.sent_length = 0;
+        StackPacket p;
+        ref hdr = p.init!APSFrame(request);
+        hdr.type = APSFrameType.data;
+        hdr.delivery_mode = mode;
+        hdr.pan_id = 0x1234;
+        hdr.src = 42;
+        hdr.dst = 0;
+        hdr.cluster_id = cluster;
+        hdr.flags = flags;
+        radio.receive(p, peer);
+        assert(!backend.sent_length || backend.sent_cluster == (cluster | 0x8000));
+        return backend.sent[0 .. backend.sent_length];
+    }
+
+    static immutable ubyte[3] ours = [ 9, 0, 0 ];
+    static immutable ubyte[3] other = [ 9, 0x34, 0x12 ];
+    static immutable ubyte[17] node_desc = [ 9, 0, 0, 0, 0, 0x40, 0x8E, 0xFF, 0xFF, 82, 82, 0, 0, 0x2C, 82, 0, 0 ];
+    static immutable ubyte[6] power_desc = [ 9, 0, 0, 0, 0x10, 0xC1 ];
+    static immutable ubyte[4] not_found = [ 9, ZDOStatus.device_not_found, 0x34, 0x12 ];
+    static immutable ubyte[5] not_found_list = [ 9, ZDOStatus.device_not_found, 0x34, 0x12, 0 ];
+    static immutable ubyte[5] truncated = [ 9, ZDOStatus.inv_requesttype, 0, 0, 0 ];
+    static immutable ubyte[6] battery = [ 9, 0, 0, 0, 0x22, 0x42 ];
+    with (ZDOCluster)
+    {
+        assert(reply(node_desc_req, ours[]) == node_desc[]);
+        assert(reply(power_desc_req, ours[]) == power_desc[]);
+        assert(reply(node_desc_req, other[]) == not_found[]);
+        assert(reply(active_ep_req, other[]) == not_found_list[]);
+        assert(reply(node_desc_req, other[], APSDeliveryMode.broadcast).length == 0);
+
+        // a request with no address in it cannot be answered, nor is one the NCP has already answered
+        foreach (cluster; [ node_desc_req, power_desc_req, active_ep_req, simple_desc_req ])
+        {
+            assert(reply(cluster, ours[0 .. 2]).length == 0);
+            assert(reply(cluster, ours[], APSDeliveryMode.unicast, APSFlags.none).length == 0);
+        }
+        assert(reply(simple_desc_req, ours[]) == truncated[]);
+
+        // the power descriptor is the backend's own: here a rechargeable battery at a third, woken by a button
+        backend.power = 0x4222;
+        assert(reply(power_desc_req, ours[]) == battery[]);
+        backend.power = 0xC110;
+    }
+
+    // the list comes back in id order whatever order the endpoints were added in
+    foreach (i, ref ep; eps)
+    {
+        ep = endpoints.create(tconcat("zdo-ep-", i), ObjectFlags.disabled);
+        assert(!ep.endpoint(cast(ubyte)(eps.length - i)));
+        if (i < eps.length - 1)
+            assert(!ep.node(coord));
+        assert(!ep.profile("ha"));
+        ep.set_test_running(true);
+    }
+    assert(eps[$ - 1].node(coord) && !eps[$ - 1].node);
+    const(ubyte)[] list = reply(ZDOCluster.active_ep_req, ours[]);
+    assert(list.length == 5 + ZigbeeNode.active_ep_capacity && list[1] == ZDOStatus.success);
+    assert(list[4] == ZigbeeNode.active_ep_capacity);
+    foreach (i, id; list[5 .. $])
+        assert(id == i + 2);
+
+    // an endpoint that is stopped, or running with a profile no longer valid, is neither listed nor described
+    static immutable ubyte[5] not_active = [ 9, ZDOStatus.not_active, 0, 0, 0 ];
+    static immutable ubyte[4] third = [ 9, 0, 0, 3 ];
+    void assert_third_unlisted()
+    {
+        list = reply(ZDOCluster.active_ep_req, ours[]);
+        assert(list[4] == ZigbeeNode.active_ep_capacity - 1 && list[5] == 2 && list[6] == 4);
+        assert(reply(ZDOCluster.simple_desc_req, third[]) == not_active[]);
+    }
+    eps[$ - 3].set_test_running(false);
+    assert_third_unlisted();
+    eps[$ - 3].set_test_running(true);
+    assert(!eps[$ - 3].profile("zdo") && eps[$ - 3].running);
+    assert_third_unlisted();
+
+    // a full node still lets an endpoint change its id
+    assert(!eps[0].endpoint(ubyte(200)));
+
+    static immutable ushort[2] inputs = [ 0x0000, 0x0402 ];
+    static immutable ushort[1] outputs = [ 0x0019 ];
+    eps[0].device = 0x0302;
+    assert(!eps[0].in_clusters(inputs[]) && !eps[0].out_clusters(outputs[]));
+    static immutable ubyte[4] simple = [ 9, 0, 0, 200 ];
+    static immutable ubyte[19] simple_desc = [ 9, 0, 0, 0, 14, 200, 0x04, 0x01, 0x02, 0x03, 0, 2, 0x00, 0x00, 0x02, 0x04, 1, 0x19, 0x00 ];
+    static immutable ubyte[4] absent = [ 9, 0, 0, 201 ];
+    static immutable ubyte[4] zero = [ 9, 0, 0, 0 ];
+    static immutable ubyte[5] invalid_ep = [ 9, ZDOStatus.invalid_ep, 0, 0, 0 ];
+    assert(reply(ZDOCluster.simple_desc_req, simple[]) == simple_desc[]);
+    assert(reply(ZDOCluster.simple_desc_req, absent[]) == not_active[]);
+    assert(reply(ZDOCluster.simple_desc_req, zero[]) == invalid_ep[]);
+
+    // the most clusters an endpoint takes still fits the reply
+    ushort[34] clusters = 0x0B04;
+    assert(eps[0].in_clusters(clusters[]) && eps[0].in_clusters.length == 2);
+    assert(!eps[0].in_clusters(clusters[0 .. 33]));
+    list = reply(ZDOCluster.simple_desc_req, simple[]);
+    assert(list.length == 81 && list[1] == ZDOStatus.success && list[4] == 76);
+
+    // a deleted endpoint is not listed, and makes room for another
+    endpoints.remove(eps[0]);
+    assert(reply(ZDOCluster.simple_desc_req, simple[])[1] == ZDOStatus.not_active);
+    assert(!eps[$ - 1].node(coord));
+    list = reply(ZDOCluster.active_ep_req, ours[]);
+    assert(list[4] == ZigbeeNode.active_ep_capacity - 1 && list[5] == 1 && list[$ - 1] == 76);
+
+    // an end device refuses a request for another address differently
+    node.shutdown();
+    radio.router(null);
+    radio.set_test_running(true);
+    auto device = alloc!ZigbeeNode(CID(4));
+    scope(exit) free(device);
+    assert(device.iface(radio).succeeded);
+    assert(device.startup() == CompletionStatus.complete);
+    scope(exit) device.shutdown();
+    device.set_test_running(true);
+    scope(exit) device.set_test_running(false);
+    device.set_node_id(0);
+    static immutable ubyte[4] inv_requesttype = [ 9, ZDOStatus.inv_requesttype, 0x34, 0x12 ];
+    assert(reply(ZDOCluster.node_desc_req, other[]) == inv_requesttype[]);
+    assert(reply(ZDOCluster.node_desc_req, ours[])[4] == 2);
 }
