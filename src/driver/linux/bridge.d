@@ -138,8 +138,10 @@ private:
                 engage(bridge);
                 break;
             case StateSignal.offline:
-            case StateSignal.destroyed:
                 disengage(bridge);
+                break;
+            case StateSignal.destroyed:
+                disengage(bridge, true);
                 break;
             case StateSignal.link_up:
             case StateSignal.link_down:
@@ -174,7 +176,7 @@ private:
             else if (dyn_cast!EthernetInterface(member))
                 software_ethernet = true;
         }
-        if (count < 2 || software_ethernet || bridge.vlan_filtering)
+        if (count < 2 || software_ethernet || bridge.software_only)
         {
             disengage(bridge);
             return;
@@ -219,9 +221,9 @@ private:
         if (!bridge.running || find(bridge))
             return;     // already engaged
 
-        if (bridge.vlan_filtering)
+        if (bridge.software_only)
         {
-            log_info(ModuleName, "bridge '", bridge.name[], "': VLAN-filtering bridges are not offloaded yet");
+            log_info(ModuleName, "bridge '", bridge.name[], "': not offloaded, as VLAN filtering and DHCP snooping are done in software");
             return;
         }
 
@@ -299,7 +301,7 @@ private:
         log_info(ModuleName, "bridge '", bridge.name[], "' offloaded to kernel ", brname, " (", netdev_members, " ports)");
     }
 
-    void disengage(BridgeInterface bridge)
+    void disengage(BridgeInterface bridge, bool force = false)
     {
         size_t idx = size_t.max;
         Offload* o;
@@ -315,23 +317,26 @@ private:
         if (!o)
             return;
 
+        // deleting the bridge releases every port at once, with its addresses and routes
+        int r = netlink_del_link(o.br_ifindex);
+        if (r != 0 && r != -19 /* -ENODEV */)
+        {
+            log_error(ModuleName, "bridge '", bridge.name[], "': failed to delete its kernel bridge (", r, ")");
+            if (!force)
+                return;
+        }
+
         bridge.detach_cpu_port();
         bridge.set_kernel_ifindex(0);
         o.cpu.close();
 
         foreach (eth; o.netdevs[])
         {
-            int mi = netlink_ifindex(eth.adapter);
-            if (mi != 0)
-                netlink_set_master(mi, 0);
+            if (r != 0)
+                netlink_set_master(netlink_ifindex(eth.adapter), 0);
             bridge.set_member_offloaded(eth, false);
             eth.set_enslaved(false);
         }
-
-        // Deleting the bridge netdev reaps its kernel addresses/routes, so no
-        // explicit mirror withdraw is needed; set_kernel_ifindex(0) above means a
-        // later edit (or re-engage) resolves correctly.
-        netlink_del_link(o.br_ifindex);
 
         o.netdevs.clear();
         _offloads.removeSwapLast(idx);
