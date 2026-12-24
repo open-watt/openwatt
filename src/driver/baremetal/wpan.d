@@ -129,6 +129,8 @@ protected:
             g_app.cancel(&deadline_event);
             _deadline_armed = false;
         }
+        g_app.cancel(&tx_overdue);
+        _overdue = false;
         _queue.abort_all();
         _in_flight = -1;
         return CompletionStatus.complete;
@@ -165,11 +167,14 @@ protected:
     }
 
 private:
+    enum tx_result_limit = 1.seconds;
+
     PriorityPacketQueue _queue;
     int _in_flight = -1;
     Wpan _wpan;
     bool _cca = true;
     bool _deadline_armed;
+    bool _overdue;
 
     __gshared BuiltinWpan[num_wpan] _active_radios;
     __gshared ubyte _service_doorbell;
@@ -199,6 +204,7 @@ private:
             if (wpan_tx(_wpan, cast(const(ubyte)[])frame.packet.data, _cca).succeeded)
             {
                 _in_flight = frame.tag;
+                g_app.schedule(getTime() + tx_result_limit, &tx_overdue);
                 return;
             }
             add_tx_drop();
@@ -210,6 +216,8 @@ private:
     {
         int tag = _in_flight;
         _in_flight = -1;
+        _overdue = false;
+        g_app.cancel(&tx_overdue);
         // null when the frame was aborted while the radio held it; _in_flight gated the radio until now
         if (const(QueuedFrame)* frame = tag < 0 ? null : _queue.find_in_flight(cast(ubyte)tag))
         {
@@ -225,6 +233,18 @@ private:
             }
         }
         send_next();
+    }
+
+    // the radio takes one frame at a time, so a result that never comes would hold up every other until it is reopened
+    void tx_overdue(MonoTime)
+    {
+        _overdue = true;
+        // the result may be there already, behind a main loop that stalled
+        service();
+        if (!_overdue)
+            return;
+        log.warning("the radio never reported a transmit; restarting it");
+        restart();
     }
 
     void arm_deadline()

@@ -173,9 +173,9 @@ protected:
                 EUI64 eui = EUI64(req_data[3..11]);
                 ubyte caps = req_data[11];
 
-                if (eui == EUI64.broadcast)
+                if (!is_node_address(eui, id))
                 {
-                    log.warningf("device announce from {0,04x} has invalid broadcast EUI", aps.src);
+                    log.warningf("device announce from {0,04x} names no node: {1} {2,04x}", aps.src, eui, id);
                     return ZDOReply.intentionally_none;
                 }
 

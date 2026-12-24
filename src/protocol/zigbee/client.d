@@ -584,7 +584,7 @@ protected:
     final void adopt_identity()
     {
         ZigbeeInterface i = zigbee_iface();
-        bool owner = i && i.router is this;
+        bool owner = i && i.claim_identity(this);
         set_eui(owner ? i.eui : EUI64.broadcast);
         set_node_id(owner ? i.node_id : 0xFFFE);
     }
@@ -748,6 +748,9 @@ protected:
                 return;
             }
 
+            // the node that held the identity may have gone since this one started
+            if (_node_id == 0xFFFE && !is_coordinator)
+                adopt_identity();
             if (_node_id == 0xFFFE)
                 return;
 
@@ -996,6 +999,8 @@ private:
         // a destroyed interface has already dropped its subscribers
         if (BaseInterface i = _interface)
         {
+            if (ZigbeeInterface zi = zigbee_iface())
+                zi.release_identity(this);
             i.unsubscribe(&interface_state_change);
             i.unsubscribe(&incoming_packet);
         }

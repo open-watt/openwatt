@@ -1086,10 +1086,20 @@ identity, so only broadcast frames and `promiscuous` capture reach the interface
 
 ### `/interface/zigbee`
 
-A Zigbee network interface over an EZSP network coprocessor. The `zigbee` module builds the interface, node,
-router, coordinator, endpoint and controller collections. `ezsp-client` and `/protocol/zigbee/scan` need the
-`zigbee_ezsp` module, which brings in `zigbee` and `ezsp`. The default set has it; a custom selection that
-drives an EZSP device must name it (`MODULES="... zigbee_ezsp"`).
+A Zigbee network membership, delivering and accepting APS frames as `zigbee_aps` packets. It runs
+over one of two foundations, and setting either replaces the other. The default set has both modules;
+a custom selection must name each one it uses, for example `MODULES="... zigbee_ezsp"`:
+
+- `ezsp-client` (module `zigbee_ezsp`): an EmberZNet NCP runs the network and APS layers. This is
+  the only foundation `/protocol/zigbee/coordinator` and `/protocol/zigbee/scan` work with.
+- `wpan` (module `zigbee_nwk`): the network and APS layers run in OpenWatt over a raw 802.15.4
+  radio. The interface joins an existing network as an end device that keeps its receiver on: it
+  asks for beacons on the radio's configured `channel`, associates with the best parent that
+  permits joining, and comes up once the trust center has sent the network key. It takes over the
+  radio's `pan-id` and `short-address` while it runs and clears them when it stops. Nothing is
+  kept across restarts, so the network must permit joining each time the interface starts.
+  ZDO requests are answered by a `/protocol/zigbee/node` on the interface; without one a
+  coordinator's interview of the device fails.
 
 The coprocessor stays on its network when the interface restarts, is disabled or is removed, and paired devices
 stay paired. No command makes it leave the network. Joining opens when the coprocessor starts and stays open; no
@@ -1100,9 +1110,17 @@ together.
 
 | Property | Access | Values | Default | Description |
 | --- | --- | --- | --- | --- |
-| `ezsp-client` | read/write | EZSP client name | required | Client for the network coprocessor. |
-| `max-in-flight` | read/write | `1` to `255` | `3` | Messages handed to the coprocessor awaiting a delivery report. |
-| `pan-id` | read-only | `0x0000` to `0xFFFF` | `0` | PAN the interface is on. |
+| `ezsp-client` | read/write | EZSP client name | none | NCP foundation. Present when `zigbee_ezsp` is built. |
+| `wpan` | read/write | wpan interface name | none | Raw radio foundation. Present when `zigbee_nwk` is built, which on embedded boards takes a chip with the radio: ESP32-C5, C6, H2 or S31. |
+| `extended-pan-id` | read/write | EUI-64 | none | Network to join over `wpan`; unset joins any network that permits it. |
+| `max-in-flight` | read/write | integer | | Limit on APS messages awaiting completion. |
+| `pan-id` | read-only | `0x0000` to `0xFFFF` | | PAN of the joined network. |
+
+```text
+/interface/wpan/add name=wpan1 channel=15
+/interface/zigbee/add name=zb1 wpan=wpan1
+/protocol/zigbee/node/add name=node1 interface=zb1
+```
 
 ### `/interface/wlan`
 
