@@ -232,7 +232,10 @@ private:
             BridgePort[max_ports] members;
             foreach (bridge; Collection!BridgeInterface().values)
             {
-                immutable offloadable = offload && bridge.running && !bridge.vlan_filtering;
+                bool offloadable = offload && bridge.running && !bridge.software_only;
+                // The chip floods reports, and a host that hears another's withholds its own
+                version (bridge_snooping)
+                    offloadable = offloadable && !bridge.igmp_snooping;
                 ubyte group;
                 foreach (i; 0 .. bridge.member_count)
                 {
