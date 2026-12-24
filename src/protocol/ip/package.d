@@ -437,9 +437,9 @@ TCPConnection* tcp_connect(InetAddress remote, TCPRecvHandler on_recv, TCPEventH
     }
     else version (Windows)
     {
-        if (remote.family != AddressFamily.ipv4)
-            return null;     // IOCP path is v4-only for now
-        IOCP_SOCKET s = ws_socket(WSA_AF_INET, WSA_SOCK_STREAM, WSA_IPPROTO_TCP, null, 0, WSA_FLAG_OVERLAPPED);
+        if (remote.family != AddressFamily.ipv4 && remote.family != AddressFamily.ipv6)
+            return null;
+        IOCP_SOCKET s = ws_socket(ws_family(remote.family), WSA_SOCK_STREAM, WSA_IPPROTO_TCP, null, 0, WSA_FLAG_OVERLAPPED);
         if (s == INVALID_SOCKET)
             return null;
         if (!g_app.reactor.associate(cast(HANDLE)s))
@@ -535,15 +535,16 @@ TCPListener* tcp_listen(InetAddress local, TCPAcceptHandler on_accept)
     }
     else version (Windows)
     {
-        if (local.family != AddressFamily.ipv4)
-            return null;     // IOCP path is v4-only for now
-        IOCP_SOCKET s = ws_socket(WSA_AF_INET, WSA_SOCK_STREAM, WSA_IPPROTO_TCP, null, 0, WSA_FLAG_OVERLAPPED);
+        if (local.family != AddressFamily.ipv4 && local.family != AddressFamily.ipv6)
+            return null;
+        IOCP_SOCKET s = ws_socket(ws_family(local.family), WSA_SOCK_STREAM, WSA_IPPROTO_TCP, null, 0, WSA_FLAG_OVERLAPPED);
         if (s == INVALID_SOCKET)
             return null;
         int yes = 1;
         ws_setsockopt(s, SOL_SOCKET_, SO_REUSEADDR_, &yes, cast(int)yes.sizeof);
-        sockaddr_in la = to_sockaddr_in(local);
-        if (ws_bind(s, &la, cast(int)sockaddr_in.sizeof) != 0 || ws_listen(s, 128) != 0)
+        SockAddrBuf la;
+        int length = to_sockaddr(local, la);
+        if (length == 0 || ws_bind(s, &la, length) != 0 || ws_listen(s, 128) != 0)
         {
             ws_closesocket(s);
             return null;
@@ -1149,16 +1150,20 @@ private:
         {
             if (g_connect_ex is null)
                 return false;
-            sockaddr_in local_;     // ConnectEx requires an already-bound socket
-            local_.sin_family = cast(short)WSA_AF_INET;
-            ws_bind(_handle, &local_, cast(int)sockaddr_in.sizeof);
+            SockAddrBuf ra;
+            int length = to_sockaddr(_remote, ra);
+            if (length == 0)
+                return false;
+            SockAddrBuf local_;     // ConnectEx requires an already-bound socket
+            local_.v6 = sockaddr_in6.init;
+            local_.v6.sin6_family = cast(short)ws_family(_remote.family);
+            ws_bind(_handle, &local_, length);
 
-            sockaddr_in ra = to_sockaddr_in(_remote);
             _connect_op.ov = OVERLAPPED.init;
             _connect_op.on_complete = &connect_complete;
             uint sent;
             ++_outstanding;
-            if (!g_connect_ex(_handle, &ra, cast(int)sockaddr_in.sizeof, null, 0, &sent, &_connect_op.ov) && ws_lasterror() != WSA_IO_PENDING)
+            if (!g_connect_ex(_handle, &ra, length, null, 0, &sent, &_connect_op.ov) && ws_lasterror() != WSA_IO_PENDING)
             {
                 --_outstanding;
                 return false;
@@ -1484,7 +1489,7 @@ private:
         {
             IoOp io;
             IOCP_SOCKET child = INVALID_SOCKET;
-            ubyte[(sockaddr_in.sizeof + 16) * 2] addrs;
+            ubyte[(SockAddrBuf.sizeof + 16) * 2] addrs;
         }
 
         IOCP_SOCKET _handle = INVALID_SOCKET;
@@ -1498,10 +1503,10 @@ private:
         {
             if (_closing || g_accept_ex is null)
                 return false;
-            IOCP_SOCKET child = ws_socket(WSA_AF_INET, WSA_SOCK_STREAM, WSA_IPPROTO_TCP, null, 0, WSA_FLAG_OVERLAPPED);
+            IOCP_SOCKET child = ws_socket(ws_family(_local.family), WSA_SOCK_STREAM, WSA_IPPROTO_TCP, null, 0, WSA_FLAG_OVERLAPPED);
             if (child == INVALID_SOCKET)
                 return false;
-            enum uint addr_len = cast(uint)sockaddr_in.sizeof + 16;
+            enum uint addr_len = cast(uint)SockAddrBuf.sizeof + 16;
             _accept.io.ov = OVERLAPPED.init;
             _accept.io.on_complete = &accept_complete;
             _accept.child = child;
@@ -1536,8 +1541,8 @@ private:
                 return;
             }
             ws_setsockopt(child, SOL_SOCKET_, SO_UPDATE_ACCEPT_CONTEXT, cast(void*)&_handle, cast(int)IOCP_SOCKET.sizeof);
-            sockaddr_in ra;
-            int ralen = cast(int)sockaddr_in.sizeof;
+            SockAddrBuf ra;
+            int ralen = cast(int)SockAddrBuf.sizeof;
             ws_getpeername(child, &ra, &ralen);
             if (!g_app.reactor.associate(cast(HANDLE)child))
             {
@@ -1545,7 +1550,7 @@ private:
                 post_accept();
                 return;
             }
-            TCPConnection* c = register_tcp_conn(child, from_sockaddr_in(ra));
+            TCPConnection* c = register_tcp_conn(child, from_sockaddr(ra));
             c._phase = TCPConnection.Phase.open;
             if (!c.post_recv())
             {
@@ -3136,6 +3141,9 @@ else version (Windows)
         return InetAddress(ip, loadBigEndian(&sa.sin_port));
     }
 
+    int ws_family(AddressFamily family) pure nothrow @nogc
+        => family == AddressFamily.ipv6 ? WSA_AF_INET6 : WSA_AF_INET;
+
     // Returns the sockaddr length, 0 when a zone has no host interface.
     int to_sockaddr(ref const InetAddress a, ref SockAddrBuf sa) nothrow @nogc
     {
@@ -3629,4 +3637,82 @@ public void test_udp6_links()
     a.destroy();
     foreach (address; addresses)
         address.destroy();
+}
+
+version (unittest) static if (has!"inet6")
+public void test_tcp6_loopback()
+{
+    static struct Peer
+    {
+    nothrow @nogc:
+        TCPConnection* conn;
+        char[4] text;
+        char[4] received;
+        size_t length;
+        bool sent;
+
+        Page* produce(ref const TxRequest, out TxStatus status)
+        {
+            if (sent)
+            {
+                status = TxStatus.idle;
+                return null;
+            }
+            sent = true;
+            Page* page = page_alloc(text.length);
+            (cast(char[])page.data)[] = text[];
+            return page;
+        }
+        void open(TCPConnection* c)
+        {
+            conn = c;
+            c.recv_handler(&receive);
+            c.tx_handler(&produce);
+        }
+        void accept(TCPListener*, TCPConnection* c, MonoTime)
+            => open(c);
+        void event(TCPConnection* c, IPEvent event)
+        {
+            if (event == IPEvent.connected)
+                open(c);
+        }
+        void receive(TCPConnection*, const(void)[] data, MonoTime)
+        {
+            assert(length + data.length <= received.length);
+            received[length .. length + data.length] = cast(const(char)[])data;
+            length += data.length;
+        }
+    }
+
+    static void run_until(scope bool delegate() nothrow @nogc done)
+    {
+        for (MonoTime deadline = getTime() + 5.seconds; !done() && getTime() < deadline; )
+        {
+            static if (has_reactor_io)
+                g_app.reactor.wait(1.msecs);
+            g_app.process_events();
+            pump_ip_endpoints();
+        }
+        assert(done());
+    }
+
+    Peer client = Peer(null, "ping"), server = Peer(null, "pong");
+    InetAddress address = InetAddress(IPv6Addr.loopback, 49_160);
+    TCPListener* listener;
+    while (!listener && address.port < 49_170)
+    {
+        address = InetAddress(IPv6Addr.loopback, cast(ushort)(address.port + 1));
+        listener = tcp_listen(address, &server.accept);
+    }
+    assert(listener);
+    TCPConnection* conn = tcp_connect(address, null, &client.event);
+    assert(conn);
+    run_until(() => client.length == 4 && server.length == 4);
+    assert(client.received == "pong" && server.received == "ping");
+    assert(server.conn.remote.family == AddressFamily.ipv6 && server.conn.remote._a.ipv6.addr == IPv6Addr.loopback);
+
+    conn.close();
+    server.conn.close();
+    listener.close();
+    run_until(() => _tcp_conns.length == 0 && _tcp_listeners.length == 0);
 }

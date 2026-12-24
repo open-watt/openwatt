@@ -777,7 +777,6 @@ one primitive (most belong in urt) and its copies deleted:
   one default interface. Decide whether a routed default is wanted instead, and whether the DNS
   server should join per link explicitly. `SocketOption.multicast` (IPv4) now also joins on the
   internal stack; before this it was a silent no-op.
-- **[P3, IPv6 UDP] TCPv6 on Windows**: IOCP TCP is IPv4-only.
 - **[P3, IPv6 SLAAC] Source selection is first-fit, not RFC 6724**: `preferred_source_v6` honours
   only rule 3 (skip deprecated addresses); no longest-matching-prefix, scope or ULA-versus-global
   ordering, and `source_for_target` in nd.d ignores deprecation. Renumbering (a `preferred=0` RA
