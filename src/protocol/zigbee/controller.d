@@ -422,7 +422,7 @@ private:
     {
         ulong[2] r;
         r[0] = eui.ul;
-        r[1] = (ulong(endpoint) << 48) | (ulong(manufacturer) << 32) | (cluster << 16) | attribute;
+        r[1] = (ulong(endpoint) << 48) | (ulong(manufacturer) << 32) | (ulong(cluster) << 16) | attribute;
         return r;
     }
 
@@ -492,11 +492,31 @@ private:
                         apply_zone_status(node.eui, ep.endpoint, c.cluster_id, zone_status.value.as!ushort, zone_status.last_updated);
                 }
 
-                foreach (ref NodeMap.Attribute a; c.attributes.values)
+                foreach (key; c.attributes.keys)
                 {
+                    ref a = c.attributes[key];
                     if (a.last_updated == SysTime() || a.value.isNull)
                         continue;
-                    if (SampleElement* e = find_sample_element(node.eui, ep.endpoint, c.cluster_id, a.attribute_id))
+                    SampleElement* e = find_sample_element(node.eui, ep.endpoint, c.cluster_id, a.attribute_id, cast(ushort)(key >> 16));
+                    if (!e)
+                        continue;
+
+                    // back to wire form, so the profile scales it like a live report
+                    if (e.desc.valid && a.data_type >= ZCLDataType.bitmap8 && a.data_type <= ZCLDataType.enum16 && (a.value.isLong || a.value.isUlong))
+                    {
+                        ulong bits = a.value.isLong ? cast(ulong)a.value.asLong : a.value.asUlong;
+                        auto wire = bits.nativeToLittleEndian;
+                        size_t width = (a.data_type & 7) + 1;
+                        write_decoded_sample(*e, a.value, wire[0 .. width], a.last_updated);
+                    }
+                    else if (e.desc.valid && (a.data_type == ZCLDataType.single_prec_float || a.data_type == ZCLDataType.double_prec_float))
+                    {
+                        ubyte[8] wire = void;
+                        ptrdiff_t width = set_zcl_value(a.data_type, a.value, wire);
+                        if (width > 0)
+                            write_decoded_sample(*e, a.value, wire[0 .. width], a.last_updated);
+                    }
+                    else
                         e.element.value(a.value, a.last_updated, &on_samples);
                 }
             }
@@ -532,6 +552,38 @@ private:
         addr_req_msg[3] = 0; // request type: single device response
         addr_req_msg[4] = 0; // start index
         return _endpoint.send_zdo_message(dst, ZDOCluster.ieee_addr_req, addr_req_msg[], pcp, response_hander, user_data);
+    }
+
+    ZCLStatus apply_reports(ref NodeMap node, ref const APSFrame aps, ushort manufacturer, const(ubyte)[] payload, SysTime timestamp)
+    {
+        ref ep = node.get_endpoint(aps.src_endpoint);
+        if (!ep.profile_id)
+            ep.profile_id = aps.profile_id;
+        ref cluster = ep.get_cluster(aps.cluster_id);
+
+        while (payload.length)
+        {
+            if (payload.length < 3)
+                return ZCLStatus.malformed_command;
+            ushort id = payload[0 .. 2].littleEndianToNative!ushort;
+            auto type = cast(ZCLDataType)payload[2];
+            Variant value;
+            ptrdiff_t taken = get_zcl_value(type, payload[3 .. $], value);
+            if (taken < 0)
+                return ZCLStatus.malformed_command;
+
+            ref attr = cluster.get_attribute(id, manufacturer);
+            attr.data_type = type;
+            attr.value = value.move;
+            attr.last_updated = timestamp;
+            if (SampleElement* e = find_sample_element(node.eui, aps.src_endpoint, aps.cluster_id, id, manufacturer))
+                write_decoded_sample(*e, attr.value, payload[3 .. 3 + taken], timestamp);
+
+            version (DebugZigbeeController)
+                log.debugf("{0,04x}:{1,02x} report {2}:{3,04x}:{4,04x} = {5}", aps.src, aps.src_endpoint, aps.profile_id.profile_name, aps.cluster_id, id, attr.value);
+            payload = payload[3 + taken .. $];
+        }
+        return ZCLStatus.success;
     }
 
     void message_handler(ref const APSFrame aps, const(void)[] message, MonoTime timestamp)
@@ -758,40 +810,7 @@ private:
                     if (!nm)
                         break;
 
-                    ref NodeMap.Endpoint ep = nm.get_endpoint(aps.src_endpoint);
-                    if (ep.profile_id == 0)
-                        ep.profile_id = aps.profile_id;
-                    ref NodeMap.Cluster cluster = ep.get_cluster(aps.cluster_id);
-                    SysTime now = getSysTime();
-
-                    while (payload.length > 0)
-                    {
-                        ushort attr_id = payload[0..2].littleEndianToNative!ushort;
-                        ref NodeMap.Attribute attr = cluster.get_attribute(attr_id);
-
-                        attr.data_type = cast(ZCLDataType)payload[2];
-                        ptrdiff_t taken = get_zcl_value(attr.data_type, payload[3 .. $], attr.value);
-                        if (taken < 0)
-                        {
-                            attr.data_type = ZCLDataType.no_data;
-                            status = ZCLStatus.malformed_command;
-                            break;
-                        }
-                        attr.last_updated = now; // TODO: this timestamp should come from the packet! but we lost that here...
-
-                        // update runtime element
-                        if (SampleElement* e = find_sample_element(nm.eui, aps.src_endpoint, aps.cluster_id, attr_id, zcl.manufacturer_code))
-                        {
-                            Variant v = attr.value;
-                            write_decoded_sample(*e, v, payload[3 .. 3 + taken], cast(SysTime)timestamp);
-                        }
-
-                        payload = payload[3 + taken .. $];
-
-                        version (DebugZigbeeController)
-                            log.debugf("{0,04x}:{1,02x} report {2}:{3,04x}:{4,04x} = {5}", aps.src, aps.src_endpoint, aps.profile_id.profile_name, aps.cluster_id, attr_id, attr.value);
-                    }
-
+                    status = apply_reports(*nm, aps, zcl.manufacturer_code, payload, cast(SysTime)timestamp);
                     return;
 
                 case default_response:
@@ -1784,6 +1803,75 @@ unittest
     assert(version_element.has_value);
     assert(version_element.record_value().asLong == 0);
     assert(version_element.record_update() == attribute.last_updated);
+
+    import manager.sample.spec : stream_le_context;
+    import urt.si.unit : Percent;
+
+    SampleDesc battery_desc;
+    assert(compile_spec("u8:0.5%", stream_le_context, ScaledUnit(), 1, null, null, battery_desc));
+    Element battery;
+    battery.format = battery_desc.format;
+    ElementDesc_Zigbee battery_map = ElementDesc_Zigbee(cluster_id: 1, attribute_id: 0x21, desc: register_desc(battery_desc));
+    controller.add_sample_element(&battery, node.eui, element_desc, battery_map, 1);
+    ref level = node.get_attribute(1, 1, 0x21);
+    level.data_type = ZCLDataType.uint8;
+    level.value = Variant(140);
+    level.last_updated = from_unix_time_ns(4_000_000);
+
+    SampleDesc scaled;
+    assert(compile_spec("s16", stream_le_context, ScaledUnit(), 0.5f, null, null, scaled));
+    Element reading;
+    reading.format = scaled.format;
+    ElementDesc_Zigbee custom = ElementDesc_Zigbee(cluster_id: 0xFC01, attribute_id: 4, manufacturer_code: 0x1490, desc: register_desc(scaled));
+    controller.add_sample_element(&reading, node.eui, element_desc, custom, 1);
+    assert(!controller.find_sample_element(node.eui, 1, 0xFC01, 4));
+    assert(!controller.find_sample_element(node.eui, 1, 0xFC01, 4, 0x1491));
+    assert(!controller.find_sample_element(node.eui, 2, 0xFC01, 4, 0x1490));
+    ref cluster = node.get_endpoint(1).get_cluster(0xFC01);
+    ref measurement = cluster.get_attribute(4, 0x1490);
+    measurement.data_type = ZCLDataType.int16;
+    measurement.value = Variant(-23);
+    measurement.last_updated = from_unix_time_ns(5_000_000);
+    ref other = cluster.get_attribute(4);
+    other.data_type = ZCLDataType.int16;
+    other.value = Variant(42);
+    other.last_updated = from_unix_time_ns(6_000_000);
+
+    controller.replay_known_attributes(node);
+    assert(battery.scaled_value(Percent) == 70);
+    assert(reading.record_value().asDouble == -11.5);
+    assert(reading.record_update() == from_unix_time_ns(5_000_000));
+
+    APSFrame aps;
+    aps.src_endpoint = 1;
+    aps.cluster_id = 0x000C;
+    static immutable ubyte[] floats = [
+        1, 0, 0x39, 0, 0, 0x80, 0x40,
+        2, 0, 0x3A, 0, 0, 0, 0, 0, 0, 0x12, 0x40
+    ];
+    static immutable ubyte[] truncated = [1, 0, 0x21, 0xff];
+    SysTime first = from_unix_time_ns(7_000_000);
+    SysTime next = from_unix_time_ns(8_000_000);
+    assert(controller.apply_reports(node, aps, 0, floats, first) == ZCLStatus.success);
+    assert(controller.apply_reports(node, aps, 0, truncated, next) == ZCLStatus.malformed_command);
+    ref saved = node.get_attribute(1, aps.cluster_id, 1);
+    assert(saved.data_type == ZCLDataType.single_prec_float && saved.value.asDouble == 4 && saved.last_updated == first);
+
+    Element[2] readings;
+    foreach (i, spec; ["f32", "f64"])
+    {
+        SampleDesc d;
+        assert(compile_spec(spec, stream_le_context, ScaledUnit(), 0.5f, null, null, d));
+        readings[i].format = d.format;
+        ElementDesc_Zigbee mapping = ElementDesc_Zigbee(cluster_id: aps.cluster_id, attribute_id: cast(ushort)(i + 1), desc: register_desc(d));
+        controller.add_sample_element(&readings[i], node.eui, element_desc, mapping, 1);
+    }
+    controller.replay_known_attributes(node);
+    assert(readings[0].record_value().asDouble == 2 && readings[1].record_value().asDouble == 2.25);
+    assert(readings[0].record_update() == first && readings[1].record_update() == first);
+    assert(controller.apply_reports(node, aps, 0, floats, next) == ZCLStatus.success);
+    assert(readings[0].record_value().asDouble == 2 && readings[1].record_value().asDouble == 2.25);
+    assert(readings[0].record_update() == next && readings[1].record_update() == next);
 
     struct ReplayObserver
     {

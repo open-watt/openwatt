@@ -76,7 +76,7 @@ aa55: 6, 26, u8, %,        desc: data_soc, , high, "State of Charge"
 
 **Element Syntax**:
 ```
-zb: cluster, attribute, type[/access], [units,] desc: id, display_units, sample_frequency, "description"
+zb: cluster, attribute[(manufacturer)], type[/access], [units,] desc: id, display_units, sample_frequency, "description"
 ```
 
 **Examples**:
