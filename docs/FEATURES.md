@@ -48,7 +48,7 @@ from the [README](../README.md); outstanding work is in [TODO.md](../TODO.md).
 | 802.1ag CFM | Working | Unicast loopback ping against third-party gear and a broadcast discovery sweep of OpenWatt stations. |
 | UDP packet interface | Working | Unicast and multi-drop, over IP or a bare MAC (`[mac]:port`), so IP-less builds carry sync and discovery. |
 | IP stack (IPv4 and IPv6) | Working | In-tree stack: addresses, routes, ARP and ND, ICMP and ICMPv6, IGMP and MLD membership, address pools, firewall, transit forwarding (`ip_forward`), Linux mirroring. `WITHOUT=inet6` builds without the v6 half. |
-| TCP and UDP streams | Working | Client and server endpoints on the in-tree stack. |
+| TCP and UDP streams | Working | Client and server endpoints on the in-tree stack, over IPv4 and IPv6. |
 | DHCP | Working | IPv4 client and server with a lease store. DHCPv6 message codec is built; the v6 client and server are WIP. |
 | DNS | Alpha | Listeners and message codec on master; the server, resolver, cache and DNS-over-HTTPS endpoint are built on the `ow/dns` branch, unmerged. |
 | mDNS responder | Alpha | `mdns` module: an API for protocols to publish hosts and DNS-SD services on one link over IPv6, with probing, conflict reporting, announcements and goodbyes. Configured at `/protocol/mdns/server`; unverified against other responders. |
