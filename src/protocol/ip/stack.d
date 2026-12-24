@@ -643,7 +643,7 @@ private:
                 .icmp6_input(this, pkt, l4_offset, iface);
                 break;
             case IPProtocol.tcp:
-                // TODO: v6 TCP delivery into the transport engine
+                .tcp_input6(this, pkt, l4_offset, iface);
                 break;
             case IPProtocol.udp:
                 .udp_input6(this, pkt, l4_offset, iface);
