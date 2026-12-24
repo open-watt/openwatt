@@ -55,11 +55,7 @@ nothrow @nogc:
     {
         if (_iface is value)
             return;
-        if (_subscribed)
-        {
-            _iface.unsubscribe(&iface_state_change);
-            _subscribed = false;
-        }
+        release_link();
         _iface = value;
         mark_set!(typeof(this), "interface")();
         restart();
@@ -71,6 +67,7 @@ nothrow @nogc:
     {
         if (_peer == value)
             return;
+        release_link();
         _peer = value;
         mark_set!(typeof(this), "peer")();
         restart();
@@ -268,16 +265,23 @@ protected:
 
     override CompletionStatus shutdown()
     {
+        release_link();
+        return CompletionStatus.complete;
+    }
+
+    final void release_link()
+    {
         att_reset();
 
-        if (_connect_handle >= 0)
-        {
+        // the radio may have opened the link before startup() saw the result
+        bool linked = _connected || _connect_result == MessageState.complete;
+
+        if (_connect_handle >= 0 && _connect_result < MessageState.complete)
             _iface.abort(_connect_handle);
-            _connect_handle = -1;
-        }
+        _connect_handle = -1;
         _connect_result = MessageState.queued; // after the abort; its completion records a result
 
-        if (_connected)
+        if (linked)
         {
             // send disconnect to the interface
             StackPacket p;
@@ -295,8 +299,6 @@ protected:
             _iface.unsubscribe(&iface_state_change);
             _subscribed = false;
         }
-
-        return CompletionStatus.complete;
     }
 
     override void update()
@@ -1138,4 +1140,131 @@ unittest
     c.att_on_pdu(write_rsp[]);
     assert(c.writes_done == 3 && c.writes_failed == 3);
     assert(c._user_ops.empty && c._pending_req == 0 && !c.discovery_complete);
+}
+
+unittest
+{
+    import router.iface.priority_queue : QueuedFrame;
+
+    static final class TestRadio : BLEInterface
+    {
+        enum type_name = "ble-client-test-radio";
+    nothrow @nogc:
+
+        ~this() {}
+
+        int connecting = -1;
+        uint disconnects;
+        MACAddress target;
+        MACAddress disconnected;
+
+        this(CID id, ObjectFlags flags = ObjectFlags.none)
+        {
+            super(collection_type_info!TestRadio, id, flags);
+            startup();
+            _state = State.running;
+        }
+
+        void open_link()
+        {
+            ubyte tag = cast(ubyte)connecting;
+            connecting = -1;
+            _queue.complete(tag, MessageState.complete);
+        }
+
+    protected:
+        override bool submit_frame(QueuedFrame* frame)
+        {
+            ref f = frame.packet.hdr!BLEFrame;
+            if (f.kind == BLEFrameKind.advert)
+            {
+                if (connecting >= 0)
+                    return false;
+                connecting = frame.tag;
+                target = f.dst;
+                return true;
+            }
+            if (f.kind == BLEFrameKind.control)
+            {
+                disconnected = f.dst;
+                ++disconnects;
+            }
+            _queue.complete(frame.tag, MessageState.complete);
+            return true;
+        }
+
+        override void abort_frame(ubyte tag)
+        {
+            if (connecting == tag)
+                connecting = -1;
+        }
+    }
+
+    static MACAddress station(ubyte n)
+        => MACAddress(0x02, 0, 0, 0, 0, n);
+
+    TestRadio radio = Collection!TestRadio().create("ble-client-test-radio");
+    TestRadio other = Collection!TestRadio().create("ble-client-other-radio");
+    BLEClient c = Collection!BLEClient().create("ble-client-test");
+    scope (exit)
+    {
+        c.destroy();
+        radio.destroy();
+        other.destroy();
+        Collection!BLEClient().update_all();
+        Collection!BaseInterface().update_all();
+    }
+
+    void update()
+    {
+        Collection!BLEClient().update_all();
+    }
+    void open(bool seen)
+    {
+        update();
+        assert(radio.connecting >= 0);
+        radio.disconnects = other.disconnects = 0;
+        radio.open_link();
+        if (seen)
+            update();
+        assert(c._connected == seen);
+    }
+    void closed_once(MACAddress peer)
+    {
+        update();
+        assert(radio.disconnects == 1 && radio.disconnected == peer && other.disconnects == 0);
+    }
+
+    // a pending attempt is cancelled on the radio that holds it
+    c.iface = radio;
+    c.peer = station(1);
+    update();
+    assert(radio.connecting >= 0 && radio.target == station(1));
+    c.iface = other;
+    update();
+    assert(radio.connecting < 0 && other.connecting >= 0 && other.target == station(1));
+    c.iface = radio;
+    update();
+    assert(radio.connecting >= 0 && other.connecting < 0);
+
+    // an open link is closed once, on its own radio and peer, whether or not startup() has seen it
+    static immutable bool[2] cases = [true, false];
+    foreach (seen; cases)
+    {
+        open(seen);
+        c.peer = station(2);
+        closed_once(station(1));
+
+        open(seen);
+        c.iface = other;
+        closed_once(station(2));
+
+        c.iface = radio;
+        open(seen);
+        c.disabled = true;
+        closed_once(station(2));
+
+        c.disabled = false;
+        c.peer = station(1);
+    }
 }
