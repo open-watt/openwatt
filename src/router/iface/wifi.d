@@ -170,7 +170,7 @@ private:
 }
 
 
-abstract class WiFiInterface : BaseInterface
+abstract class WiFiInterface : RadioInterface
 {
     alias Properties = AliasSeq!(Prop!("mode", mode, "radio"),
                                  Prop!("band", band, "radio"),
@@ -306,6 +306,55 @@ nothrow @nogc:
     bool scanning() const { return false; }
 
 protected:
+
+    static if (has_radio_scan)
+    {
+        // a WifiScanConfig asks for one channel or all of them
+        override bool begin_radio_scan(bool energy, scope const(ushort)[] channels, Duration dwell)
+        {
+            WifiScanConfig cfg;
+            cfg.band = _band;
+            if (channels.length)
+            {
+                if (channels.length > 1 || channels[0] == 0 || channels[0] > ubyte.max)
+                    return false;
+                cfg.channel = cast(ubyte)channels[0];
+            }
+            cfg.dwell_ms = cast(ushort)min(dwell.as!"msecs", ushort.max);
+            return start_scan(cfg, energy ? &energy_scan_done : &network_scan_done);
+        }
+
+        // a scan already handing over its results ends itself
+        override void stop_radio_scan()
+        {
+            if (!scanning)
+                return;
+            cancel_scan();
+            end_radio_scan(false);
+        }
+
+        // for a radio that cannot measure a channel
+        void energy_scan_done(scope const(WifiScanResult)[] results, bool ok)
+        {
+            outer: foreach (i, ref r; results)
+            {
+                foreach (j, ref other; results)
+                {
+                    if (other.channel == r.channel && (other.rssi > r.rssi || (other.rssi == r.rssi && j < i)))
+                        continue outer;
+                }
+                report_scan(ScanResult.Kind.strongest_ap, r.channel, r.rssi);
+            }
+            end_radio_scan(ok);
+        }
+
+        private final void network_scan_done(scope const(WifiScanResult)[] results, bool ok)
+        {
+            foreach (ref r; results)
+                report_scan(ScanResult.Kind.wifi, r.channel, r.rssi, &r);
+            end_radio_scan(ok);
+        }
+    }
 
     override bool validate() const
         => band_channel_conflict() is null && super.validate();
@@ -607,4 +656,103 @@ unittest
     assert(format_phy_mode(buffer[], WifiPhyMode.ac) == "VHT");
 
     assert(format_phy_mode(buffer[], WifiPhyMode.ac, WifiBandwidth.bw_160mhz, 8, true) == "VHT160 8SS SGI");
+}
+
+static if (has_radio_scan)
+unittest
+{
+    static final class TestRadio : WiFiInterface
+    {
+        enum type_name = "radio-scan-test";
+    nothrow @nogc:
+
+        ~this() {}
+        this(CID id, ObjectFlags flags = ObjectFlags.none)
+        {
+            super(collection_type_info!TestRadio, id, flags);
+            _state = State.running;
+        }
+        override bool start_scan(ref const WifiScanConfig cfg, ScanHandler done)
+        {
+            asked_channel = cfg.channel;
+            _done = done;
+            return true;
+        }
+        override void cancel_scan()
+        {
+            _done = null;
+        }
+        override bool scanning() const
+            => _done !is null;
+        void complete(scope const(WifiScanResult)[] results)
+        {
+            ScanHandler done = _done;
+            _done = null;
+            done(results, true);
+        }
+        void go_down()
+        {
+            _state = State.disabled;
+            offline();
+        }
+        ubyte asked_channel;
+        ScanHandler _done;
+    }
+
+    static struct Heard
+    {
+    nothrow @nogc:
+        TestRadio radio;
+        uint results, completed, failed;
+        int sum;
+        bool cancel;
+        void on(const(ScanResult)* r, bool ok)
+        {
+            if (r)
+            {
+                ++results;
+                sum += r.dbm;
+                if (cancel)
+                    radio.cancel_radio_scan();
+            }
+            else if (ok)
+                ++completed;
+            else
+                ++failed;
+        }
+    }
+
+    TestRadio radio = alloc!TestRadio(CID(1));
+    scope(exit) free(radio);
+    WifiScanResult[3] aps;
+    aps[0].channel = 6;
+    aps[0].rssi = -70;
+    aps[1].channel = 1;
+    aps[1].rssi = -50;
+    aps[2].channel = 6;
+    aps[2].rssi = -40;
+
+    Heard heard = Heard(radio);
+    ushort[2] channels = [6, 11];
+    assert(!radio.start_radio_scan(false, channels[], Duration.zero, &heard.on));
+    assert(radio.start_radio_scan(false, channels[0 .. 1], Duration.zero, &heard.on) && radio.asked_channel == 6);
+    radio.complete(aps[]);
+    assert(heard.results == 3 && heard.completed == 1);
+
+    assert(radio.start_radio_scan(true, null, Duration.zero, &heard.on));
+    radio.complete(aps[]);
+    assert(heard.results == 5 && heard.sum == -160 - 90 && heard.completed == 2);
+
+    // cancelled while it hands over its results
+    heard.cancel = true;
+    assert(radio.start_radio_scan(false, null, Duration.zero, &heard.on));
+    radio.complete(aps[]);
+    assert(heard.results == 6 && heard.completed == 2 && heard.failed == 0);
+
+    assert(radio.start_radio_scan(false, null, Duration.zero, &heard.on));
+    radio.cancel_radio_scan();
+    assert(!radio.scanning);
+    assert(radio.start_radio_scan(false, null, Duration.zero, &heard.on));
+    radio.go_down();
+    assert(!radio.scanning && heard.results == 6 && heard.failed == 1);
 }
