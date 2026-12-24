@@ -157,6 +157,11 @@ package template CollectionTypeInfoOf(Type)
         else
             enum bool _syncable = true;
 
+        static if (is(typeof(Type.singleton) : bool))
+            enum bool _singleton = Type.singleton;
+        else
+            enum bool _singleton = false;
+
         alias Super = BaseClassOf!Type;
         static if (is(Super == BaseObject))
             enum const(void)* dyn_parent = null;
@@ -165,7 +170,7 @@ package template CollectionTypeInfoOf(Type)
         else
             enum const(void)* dyn_parent = &DynTypeOf!Super.info;
 
-        __gshared immutable CollectionTypeInfo info = cast(immutable)CollectionTypeInfo(DynTypeInfo(StringLit!(Type.type_name), dyn_parent), StringLit!_path, Type.collection_id, PropertyList(property_strip!Type), create_instance, collection_root, _syncable);
+        __gshared immutable CollectionTypeInfo info = cast(immutable)CollectionTypeInfo(DynTypeInfo(StringLit!(Type.type_name), dyn_parent), StringLit!_path, Type.collection_id, PropertyList(property_strip!Type), create_instance, collection_root, _syncable, _singleton);
     }
 }
 
@@ -198,6 +203,7 @@ struct CollectionTypeInfo
     CreateFun create;
     bool collection_root;
     bool syncable = true;
+    bool singleton;
 
     bool is_abstract() const pure nothrow @nogc
         => create is null;
@@ -292,6 +298,8 @@ nothrow @nogc:
     BaseObject alloc(const(char)[] name, ObjectFlags flags = ObjectFlags.none)
     {
         assert(type_info, "Can't create into a base collection!");
+        if (type_info.singleton && !(flags & ObjectFlags.remote) && has_local())
+            return null;
         if (!name)
             name = generate_name(type_info.type[]);
         CID id = allocate_id(name);
@@ -304,6 +312,7 @@ nothrow @nogc:
     void add(BaseObject item)
     {
         assert(cast(bool)item._id, "item must have a valid CID");
+        debug assert(!type_info.singleton || item.is_remote || !has_local(), "A local singleton was added since allocation");
         table.bind(item._id, item);
         signal_object_lifecycle(item, ObjectLifecycleEvent.created);
         table.notify(item, CollectionEvent.added);
@@ -357,6 +366,16 @@ nothrow @nogc:
                 return name;
         }
         return null;
+    }
+
+private:
+
+    bool has_local()
+    {
+        foreach (item; values())
+            if (!item.is_remote)
+                return true;
+        return false;
     }
 }
 
