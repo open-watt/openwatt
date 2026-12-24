@@ -16,6 +16,7 @@ import urt.string;
 import urt.time;
 import urt.util : is_aligned;
 
+import manager.base : BaseObject;
 import manager.collection;
 import manager.console;
 import manager.console.session : Session;
@@ -1613,6 +1614,29 @@ private:
 }
 
 
+bool link_send_zone(uint bound, uint outbound, bool pinned, bool zone_joined, ref uint zone) pure
+{
+    if (bound)
+    {
+        if (zone && zone != bound)
+            return false;
+        zone = bound;
+        return true;
+    }
+    if (!zone)
+        zone = outbound;
+    if (pinned)
+        return zone && zone == outbound;
+    return !outbound || zone == outbound || zone_joined;
+}
+
+struct Membership6
+{
+    IPv6Addr group;
+    uint scope_;
+    uint index;     // the interface may lose this index before the group is left
+}
+
 struct IPUDPState
 {
 nothrow @nogc:
@@ -1764,11 +1788,9 @@ nothrow @nogc:
             {
                 if (_stack_ptr && remote.family == AddressFamily.ipv6)
                 {
-                    BaseInterface hint = interface_for_scope(remote._a.ipv6.scope_id);
-                    if (!hint)
-                        hint = _pcb.outbound_iface6.get;
-                    if (!hint)
-                        hint = interface_for_scope(_pcb.local_scope6);
+                    BaseInterface hint;
+                    if (!udp_send_link(_pcb, remote._a.ipv6.scope_id, hint))
+                        return null;
                     RouteResult6 route = _stack_ptr.route_lookup_v6_dst(remote._a.ipv6.addr, hint);
                     if (route.kind == RouteResult6.Kind.forward)
                         return route.out_iface;
@@ -1806,58 +1828,36 @@ nothrow @nogc:
 
     static if (has!"inet6")
     {
-        // The first membership also pins the outbound interface, so replies and further sends stay on that link.
         bool join(IPv6Addr group, BaseInterface iface)
         {
             if (!group.is_multicast || !iface)
                 return false;
             version (UseInternalIPStack)
                 return udp_join6(*_stack_ptr, _pcb, group, iface);
-            else version (Windows)
-            {
-                IPv6Membership membership;
-                store_ipv6_address(membership.group.ptr, group);
-                membership.interface_index = cast(uint)iface.kernel_ifindex6;
-                if (_handle == INVALID_SOCKET || membership.interface_index == 0)
-                    return false;
-                if (ws_setsockopt(_handle, WSA_IPPROTO_IPV6, WSA_IPV6_ADD_MEMBERSHIP, &membership, cast(int)membership.sizeof) != 0)
-                    return false;
-                return _scope6 != 0 || outbound_interface(iface);
-            }
             else
-            {
-                MulticastGroup6 membership = MulticastGroup6(group, iface.scope_id);
-                if (!_socket || _socket.set_socket_option(SocketOption.multicast6, membership).failed)
-                    return false;
-                return _scope6 != 0 || outbound_interface(iface);
-            }
+                return add_membership(group, iface);
+        }
+
+        void leave(IPv6Addr group, BaseInterface iface)
+        {
+            if (!iface)
+                return;
+            version (UseInternalIPStack)
+                udp_leave6(*_stack_ptr, _pcb, group, iface);
+            else
+                drop_membership(group, iface.scope_id);
         }
 
         // Pins the link for link-scoped and multicast sends.
         bool outbound_interface(BaseInterface iface)
         {
-            if (!iface)
-                return false;
             version (UseInternalIPStack)
-            {
-                _pcb.outbound_iface6 = iface;
-                return true;
-            }
-            else version (Windows)
-            {
-                uint index = cast(uint)iface.kernel_ifindex6;
-                if (_handle == INVALID_SOCKET || index == 0)
-                    return false;
-                if (ws_setsockopt(_handle, WSA_IPPROTO_IPV6, WSA_IPV6_MULTICAST_IF, &index, cast(int)index.sizeof) != 0)
-                    return false;
-                _scope6 = iface.scope_id;
-                return true;
-            }
+                return udp_pin6(_pcb, iface);
             else
             {
-                if (!_socket || _socket.set_socket_option(SocketOption.multicast_interface6, cast(int)iface.scope_id).failed)
+                if (!iface || (bound_scope6 && iface.scope_id != bound_scope6) || !select_link(iface))
                     return false;
-                _scope6 = iface.scope_id;
+                _pinned6 = true;
                 return true;
             }
         }
@@ -1909,7 +1909,7 @@ nothrow @nogc:
             if (_handle == INVALID_SOCKET || data.length == 0)
                 return 0;
             SockAddrBuf to;
-            int length = with_zone(dst) ? to_sockaddr(dst, to) : 0;
+            int length = with_zone(dst) && aim_multicast(dst) ? to_sockaddr(dst, to) : 0;
             if (length == 0)
                 return 0;
             int sent = ws_sendto(_handle, data.ptr, cast(int)data.length, 0, &to, length);
@@ -1921,6 +1921,56 @@ nothrow @nogc:
             if (!with_zone(dst) || _socket.sendto(&dst, &sent, data).failed)
                 return 0;
             return sent;
+        }
+    }
+
+    static if (has!"inet6")
+    {
+        ptrdiff_t sendto(scope const(void)[] data, InetAddress dst, BaseInterface link, PCP pcp)
+        {
+            version (UseInternalIPStack)
+                return udp_send_on(*_stack_ptr, _pcb, dst, link, cast(const(ubyte)[])data, pcp) ? data.length : 0;
+            else
+            {
+                uint zone = link.scope_id;
+                if ((dst._a.ipv6.scope_id && dst._a.ipv6.scope_id != zone) || !link_send_zone(bound_scope6, _scope6, _pinned6, joined_scope6(zone), zone))
+                    return 0;
+                if (dst._a.ipv6.addr.is_link_scoped)
+                {
+                    dst._a.ipv6.scope_id = zone;
+                    return sendto(data, dst, pcp);
+                }
+                uint index;
+                if (dst._a.ipv6.addr.is_multicast || !inet_scope_to_native(AddressFamily.ipv6, zone, index) || !route_unicast(index))
+                    return 0;
+                scope (exit)
+                    route_unicast(0);
+                return sendto(data, dst, pcp);
+            }
+        }
+
+        void forget_interface(BaseInterface iface)
+        {
+            version (UseInternalIPStack) {} else
+            {
+                uint zone = iface.scope_id;
+                for (size_t i = 0; i < _groups6.length; )
+                {
+                    if (_groups6[i].scope_ != zone)
+                    {
+                        ++i;
+                        continue;
+                    }
+                    membership_op(false, _groups6[i].group, _groups6[i].index, zone);
+                    _groups6.remove(i);
+                }
+                if (_scope6 != zone)
+                    return;
+                if (_pinned6)
+                    _scope6 = 0;
+                else
+                    select_next_link();
+            }
         }
     }
 
@@ -1995,16 +2045,157 @@ private:
     else
     {
         InetAddress _local;
-        uint _scope6;   // zone of the pinned outbound interface, stamped on link-scoped sends
+        uint _scope6;
+        bool _pinned6;
+        Array!Membership6 _groups6;
 
-        // A link-scoped destination without a zone takes the pinned outbound interface's; one naming another is refused.
         bool with_zone(ref InetAddress dst)
         {
             if (dst.family != AddressFamily.ipv6 || !dst._a.ipv6.addr.is_link_scoped)
                 return true;
-            if (!dst._a.ipv6.scope_id)
-                dst._a.ipv6.scope_id = _scope6;
-            return !_scope6 || dst._a.ipv6.scope_id == _scope6;
+            uint zone = dst._a.ipv6.scope_id;
+            if (!link_send_zone(bound_scope6, _scope6, _pinned6, joined_scope6(zone), zone))
+                return false;
+            dst._a.ipv6.scope_id = zone;
+            return true;
+        }
+
+        uint bound_scope6() const
+            => _local.family == AddressFamily.ipv6 && _local._a.ipv6.addr.is_link_scoped ? _local._a.ipv6.scope_id : 0;
+
+        bool joined_scope6(uint zone) const
+        {
+            foreach (ref m; _groups6[])
+                if (m.scope_ == zone)
+                    return true;
+            return false;
+        }
+
+        void release_memberships()
+        {
+            Array!Membership6 released = _groups6.move;
+        }
+
+        static if (has!"inet6")
+        {
+            bool select_link(BaseInterface iface)
+            {
+                version (Windows)
+                {
+                    uint index = cast(uint)iface.kernel_ifindex6;
+                    if (index == 0 || !set_multicast_index(index))
+                        return false;
+                }
+                else
+                {
+                    if (!_socket || _socket.set_socket_option(SocketOption.multicast_interface6, cast(int)iface.scope_id).failed)
+                        return false;
+                }
+                _scope6 = iface.scope_id;
+                return true;
+            }
+
+            bool add_membership(IPv6Addr group, BaseInterface iface)
+            {
+                uint index;
+                version (Windows)
+                    index = cast(uint)iface.kernel_ifindex6;
+                else
+                    inet_scope_to_native(AddressFamily.ipv6, iface.scope_id, index);
+                if (index == 0)
+                    return false;
+                foreach (ref m; _groups6[])
+                {
+                    if (m.group != group || m.scope_ != iface.scope_id)
+                        continue;
+                    if (m.index == index)
+                        return true;
+                    drop_membership(group, iface.scope_id);
+                    break;
+                }
+                if (!membership_op(true, group, index, iface.scope_id))
+                    return false;
+                if (!_scope6 && !_pinned6 && !bound_scope6 && !select_link(iface))
+                {
+                    membership_op(false, group, index, iface.scope_id);
+                    return false;
+                }
+                _groups6 ~= Membership6(group, iface.scope_id, index);
+                return true;
+            }
+
+            void drop_membership(IPv6Addr group, uint zone)
+            {
+                foreach (i, ref m; _groups6[])
+                {
+                    if (m.group != group || m.scope_ != zone)
+                        continue;
+                    membership_op(false, group, m.index, zone);
+                    _groups6.remove(i);
+                    break;
+                }
+                if (!_pinned6 && _scope6 == zone && !joined_scope6(zone))
+                    select_next_link();
+            }
+
+            void select_next_link()
+            {
+                _scope6 = 0;
+                foreach (ref m; _groups6[])
+                    if (BaseInterface next = interface_for_scope(m.scope_))
+                        if (select_link(next))
+                            break;
+            }
+
+            bool route_unicast(uint index)
+            {
+                version (Windows)
+                {
+                    enum int WSA_IPV6_UNICAST_IF = 31;
+                    return ws_setsockopt(_handle, WSA_IPPROTO_IPV6, WSA_IPV6_UNICAST_IF, &index, cast(int)index.sizeof) == 0;
+                }
+                else version (linux)
+                {
+                    enum int IPPROTO_IPV6_ = 41, IPV6_UNICAST_IF_ = 76;
+                    ubyte[4] value = nativeToBigEndian(index);
+                    return os_setsockopt(_socket.handle, IPPROTO_IPV6_, IPV6_UNICAST_IF_, value.ptr, cast(uint)value.sizeof) == 0;
+                }
+                else
+                    return false;
+            }
+
+            bool membership_op(bool add, IPv6Addr group, uint index, uint zone)
+            {
+                version (Windows)
+                {
+                    enum int WSA_IPV6_DROP_MEMBERSHIP = 13;
+                    IPv6Membership membership;
+                    store_ipv6_address(membership.group.ptr, group);
+                    membership.interface_index = index;
+                    return _handle != INVALID_SOCKET && ws_setsockopt(_handle, WSA_IPPROTO_IPV6, add ? WSA_IPV6_ADD_MEMBERSHIP : WSA_IPV6_DROP_MEMBERSHIP, &membership, cast(int)membership.sizeof) == 0;
+                }
+                else
+                {
+                    if (!_socket)
+                        return false;
+                    if (add)
+                        return _socket.set_socket_option(SocketOption.multicast6, MulticastGroup6(group, zone)).succeeded;
+                    enum int IPPROTO_IPV6_ = 41;
+                    version (linux)
+                        enum int IPV6_LEAVE_GROUP_ = 21;
+                    else
+                        enum int IPV6_LEAVE_GROUP_ = 13;
+                    static struct Request
+                    {
+                        ubyte[16] group;
+                        uint index;
+                    }
+                    Request request;
+                    store_ipv6_address(request.group.ptr, group);
+                    request.index = index;
+                    return os_setsockopt(_socket.handle, IPPROTO_IPV6_, IPV6_LEAVE_GROUP_, &request, cast(uint)request.sizeof) == 0;
+                }
+            }
         }
     }
 
@@ -2026,10 +2217,33 @@ private:
         int  _outstanding;
         RecvFromOp _recv;
 
-        void backend_release() {}
+        uint _multicast_index;
+
+        void backend_release()
+            => release_memberships();
 
         bool backend_reclaimable() const
             => _outstanding == 0;
+
+        bool aim_multicast(ref const InetAddress dst)
+        {
+            if (!_multicast_index || dst.family != AddressFamily.ipv6 || !dst._a.ipv6.addr.is_multicast)
+                return true;
+            // Winsock refuses a multicast send whose zone is not the socket's multicast interface.
+            uint zone = dst._a.ipv6.scope_id ? dst._a.ipv6.scope_id : _scope6;
+            uint index;
+            return inet_scope_to_native(AddressFamily.ipv6, zone, index) && set_multicast_index(index);
+        }
+
+        bool set_multicast_index(uint index)
+        {
+            if (index == _multicast_index)
+                return true;
+            if (_handle == INVALID_SOCKET || ws_setsockopt(_handle, WSA_IPPROTO_IPV6, WSA_IPV6_MULTICAST_IF, &index, cast(int)index.sizeof) != 0)
+                return false;
+            _multicast_index = index;
+            return true;
+        }
 
         bool post_recv()
         {
@@ -2098,7 +2312,8 @@ private:
         Socket _socket;
         bool _watched;
 
-        void backend_release() {}
+        void backend_release()
+            => release_memberships();
 
         bool backend_reclaimable() const
             => true;
@@ -2172,6 +2387,7 @@ nothrow @nogc:
         }
         g_app.console.register_collection!TCPStream();
         g_app.console.register_collection!TCPServer();
+        register_object_lifecycle_handler(&object_lifecycle);
 
         version (KernelMirror)
         {
@@ -2188,7 +2404,6 @@ nothrow @nogc:
             }
 
             _stack.init_resolvers();
-            register_object_lifecycle_handler(&object_lifecycle);
 
             register_frame_handler(PacketType.ethernet, &_stack.on_packet);
             // TODO: register additional frame handlers when other L3 carriers land
@@ -2208,10 +2423,10 @@ nothrow @nogc:
 
     void deinit()
     {
+        unregister_object_lifecycle_handler(&object_lifecycle);
         version (UseInternalIPStack)
         {
             set_ether_tcp_input(null);
-            unregister_object_lifecycle_handler(&object_lifecycle);
             unregister_frame_handler(PacketType.ethernet);
         }
         else
@@ -2226,15 +2441,24 @@ nothrow @nogc:
         }
     }
 
-    version (UseInternalIPStack)
     void object_lifecycle(BaseObject object, ObjectLifecycleEvent event)
     {
         import manager.base : dyn_cast;
 
         if (event != ObjectLifecycleEvent.destroyed)
             return;
-        if (BaseInterface iface = dyn_cast!BaseInterface(object))
+        BaseInterface iface = dyn_cast!BaseInterface(object);
+        if (!iface)
+            return;
+        version (UseInternalIPStack)
             _stack.forget_interface(iface);
+        static if (has!"inet6")
+        {
+            version (UseInternalIPStack)
+                udp_forget_interface(iface);
+            else
+                udp_endpoints_forget(iface);
+        }
     }
 
     version (UseInternalIPStack)
@@ -2984,6 +3208,20 @@ else
 }
 
 
+unittest
+{
+    uint zone = 0;
+    assert(link_send_zone(0, 0, false, false, zone) && zone == 0);
+    assert(link_send_zone(0, 3, false, false, zone) && zone == 3);
+    zone = 5;
+    assert(link_send_zone(0, 3, false, true, zone) && zone == 5);
+    assert(!link_send_zone(0, 3, true, true, zone));
+    assert(!link_send_zone(0, 3, false, false, zone));
+    assert(link_send_zone(4, 3, false, true, zone = 0) && zone == 4);
+    assert(!link_send_zone(4, 3, false, true, zone = 3));
+    assert(!link_send_zone(0, 0, true, false, zone = 0) && !link_send_zone(0, 0, true, true, zone = 5));
+}
+
 version (UseInternalIPStack) {} else version (linux)
 {
     private extern (C) int socketpair(int domain, int type, int protocol, int* sockets) nothrow @nogc;
@@ -3270,4 +3508,122 @@ unittest
     check(ip._stack.neighbour_v4_cache, IPAddr(192, 0, 2, 1), IPAddr(192, 0, 2, 2));
     static if (has!"inet6")
         check(ip._stack.neighbour_v6_cache, IPv6Addr(0xfe80, 0, 0, 0, 0, 0, 0, 1), IPv6Addr(0xfe80, 0, 0, 0, 0, 0, 0, 2));
+}
+
+// Called from the manager's unittest because it needs a running application.
+version (unittest) version (UseInternalIPStack) static if (has!"inet6")
+public void test_udp6_links()
+{
+    import manager.base : CID, ObjectFlags;
+    import manager.expression : NamedArgument;
+
+    static class Link : EthernetStation
+    {
+        enum type_name = "udp6-endpoint-test-link";
+    nothrow @nogc:
+
+        uint frames;
+
+        ~this() {}
+        this(CID id, ObjectFlags flags = ObjectFlags.none)
+        {
+            super(collection_type_info!Link, id, flags);
+            _state = State.running;
+        }
+        override void medium_tx(Packet* packet)
+        {
+            ++frames;
+            packet_free(packet);
+        }
+    }
+
+    static struct Sink
+    {
+        void recv(UDPEndpoint*, const(void)[], ref UDPReceiveInfo) nothrow @nogc {}
+    }
+
+    enum IPv6Addr group = IPv6AddrLit!"ff02::4f57";
+    enum IPv6Addr link_local = IPv6AddrLit!"fe80::1";
+    InetAddress any = InetAddress(IPv6Addr.any, 0);
+    Link[2] links;
+    Sink sink;
+
+    Link create_link(size_t i)
+        => links[i] = Collection!Link().create(i ? "udp6-endpoint-b" : "udp6-endpoint-a");
+
+    Link sent(UDPEndpoint* ep, uint zone, BaseInterface via = null)
+    {
+        foreach (l; links)
+            if (l)
+                l.frames = 0;
+        ubyte[1] data;
+        InetAddress to = InetAddress(group, 5353, 0, zone);
+        bool accepted = (via ? ep.sendto(data[], to, via) : ep.sendto(data[], to)) == 1;
+        Link seen;
+        foreach (l; links)
+        {
+            if (!l || !l.frames)
+                continue;
+            assert(!seen && l.frames == 1);
+            seen = l;
+        }
+        assert(accepted == (seen !is null));
+        return seen;
+    }
+
+    Link a = create_link(0), b = create_link(1);
+    uint zone_a = a.scope_id, zone_b = b.scope_id;
+    IPv6Address[2] addresses;
+    foreach (i; 0 .. 2)
+    {
+        addresses[i] = Collection!IPv6Address().create(i ? "udp6-endpoint-b" : "udp6-endpoint-a", ObjectFlags.none, NamedArgument("address", IPv6NetworkAddress(link_local, 64)), NamedArgument("interface", cast(BaseInterface)links[i]));
+        assert(addresses[i]);
+    }
+
+    UDPEndpoint* multi = udp_open(&any, null, &sink.recv);
+    assert(multi.join(group, a) && multi.join(group, b));
+    foreach (_; 0 .. 2)
+    {
+        assert(sent(multi, zone_a) is a);
+        assert(sent(multi, zone_b) is b);
+        assert(sent(multi, 0) is a);
+        assert(sent(multi, 0, b) is b);
+        assert(sent(multi, zone_a, b) is null);
+    }
+
+    UDPEndpoint* pinned = udp_open(&any, null, &sink.recv);
+    assert(pinned.join(group, a) && pinned.join(group, b) && pinned.outbound_interface(b));
+    assert(sent(pinned, 0) is b && sent(pinned, zone_b) is b);
+    assert(sent(pinned, zone_a) is null && sent(pinned, 0, a) is null);
+
+    InetAddress on_a = InetAddress(link_local, 0, 0, zone_a);
+    UDPEndpoint* bound = udp_open(&on_a, null, &sink.recv);
+    assert(bound);
+    assert(bound.join(group, b) && !bound.outbound_interface(b));
+    assert(sent(bound, 0) is a && sent(bound, zone_a) is a);
+    assert(sent(bound, zone_b) is null && sent(bound, 0, b) is null);
+    bound.close();
+
+    a.destroy();
+    links[0] = null;
+    assert(sent(multi, 0) is b && sent(multi, zone_a) is null);
+    a = create_link(0);
+    assert(a.scope_id == zone_a && sent(multi, zone_a) is null);
+    assert(multi.join(group, a));
+    assert(sent(multi, zone_a) is a && sent(multi, 0) is b);
+    multi.leave(group, b);
+    assert(sent(multi, 0) is a && sent(multi, zone_b) is null);
+    b.destroy();
+    links[1] = null;
+    assert(sent(pinned, 0) is null && sent(pinned, zone_a) is null);
+    assert(pinned.join(group, a));
+    assert(sent(pinned, 0) is null && sent(pinned, zone_a) is null && sent(pinned, 0, a) is null, "a join does not replace a pin");
+    assert(pinned.outbound_interface(a));
+    assert(sent(pinned, 0) is a && sent(pinned, zone_a) is a);
+
+    multi.close();
+    pinned.close();
+    a.destroy();
+    foreach (address; addresses)
+        address.destroy();
 }

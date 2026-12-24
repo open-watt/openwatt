@@ -838,6 +838,9 @@
     <DCompile Include="src\protocol\dns\message.d">
       <Filter>src\protocol\dns</Filter>
     </DCompile>
+    <DCompile Include="src\protocol\dns\mdns.d">
+      <Filter>src\protocol\dns</Filter>
+    </DCompile>
     <DCompile Include="src\protocol\dns\package.d">
       <Filter>src\protocol\dns</Filter>
     </DCompile>

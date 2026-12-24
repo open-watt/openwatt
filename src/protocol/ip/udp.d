@@ -27,7 +27,7 @@ static if (has!"inet6")
 {
     import protocol.ip : IPv6Header, pseudo_header_checksum_v6;
     import protocol.ip.icmp6;
-    import protocol.ip.mld : mld_join, mld_leave;
+    import protocol.ip.mld : mld_forget_interface, mld_join, mld_leave;
 }
 
 nothrow @nogc:
@@ -71,6 +71,7 @@ struct UdpPcb
         uint local_scope6;      // zone of a link-scoped local_addr6, else 0
         uint remote_scope6;
         ObjectRef!BaseInterface outbound_iface6;
+        bool outbound_pinned6;
         Array!UdpGroup6 groups6;
     }
 
@@ -264,8 +265,6 @@ void udp_leave_all(ref IPStack stack, UdpPcb* pcb)
     }
 }
 
-// An explicit destination zone must agree with a pinned outbound interface; without one, the pinned interface,
-// then the bound address's zone, pins the link.
 bool udp_send(ref IPStack stack, UdpPcb* pcb, ref const InetAddress dst, const(ubyte)[] payload, PCP pcp = PCP.be)
 {
     if (dst.family != pcb.family)
@@ -274,16 +273,9 @@ bool udp_send(ref IPStack stack, UdpPcb* pcb, ref const InetAddress dst, const(u
     {
         if (pcb.family == AddressFamily.ipv6)
         {
-            BaseInterface iface = pcb.outbound_iface6.get;
-            if (!iface)
-                iface = interface_for_scope(pcb.local_scope6);
-            if (dst._a.ipv6.scope_id)
-            {
-                BaseInterface zone = interface_for_scope(dst._a.ipv6.scope_id);
-                if (!zone || (iface && iface !is zone))
-                    return false;
-                iface = zone;
-            }
+            BaseInterface iface;
+            if (!udp_send_link(pcb, dst._a.ipv6.scope_id, iface))
+                return false;
             return udp_output6(stack, pcb.local_addr6, pcb.local_port, dst._a.ipv6.addr, dst.port, iface, payload, pcp);
         }
     }
@@ -306,9 +298,89 @@ static if (has!"inet6")
         if (!mld_join(stack, group, iface))
             return false;
         pcb.groups6 ~= UdpGroup6(group, ObjectRef!BaseInterface(iface));
-        if (!pcb.outbound_iface6)
+        if (!pcb.outbound_iface6 && !pcb.outbound_pinned6 && !pcb.local_scope6)
             pcb.outbound_iface6 = iface;
         return true;
+    }
+
+    void udp_leave6(ref IPStack stack, UdpPcb* pcb, IPv6Addr group, BaseInterface iface)
+    {
+        foreach (i, ref membership; pcb.groups6[])
+        {
+            if (membership.group != group || membership.iface.get !is iface)
+                continue;
+            mld_leave(stack, group, iface);
+            pcb.groups6.remove(i);
+            break;
+        }
+        if (pcb.outbound_pinned6 || pcb.outbound_iface6.get !is iface || udp_joined_on(pcb, iface))
+            return;
+        pcb.outbound_iface6 = pcb.groups6.length ? pcb.groups6[0].iface.get : null;
+    }
+
+    void udp_forget_interface(BaseInterface iface)
+    {
+        foreach (pcb; _pcbs[])
+        {
+            for (size_t i = 0; i < pcb.groups6.length; )
+            {
+                if (pcb.groups6[i].iface.get is iface)
+                    pcb.groups6.remove(i);
+                else
+                    ++i;
+            }
+            if (pcb.outbound_iface6.get is iface)
+                pcb.outbound_iface6 = pcb.groups6.length && !pcb.outbound_pinned6 ? pcb.groups6[0].iface.get : null;
+        }
+        mld_forget_interface(iface);
+    }
+
+    bool udp_pin6(UdpPcb* pcb, BaseInterface iface)
+    {
+        if (!iface || (pcb.local_scope6 && iface.scope_id != pcb.local_scope6))
+            return false;
+        pcb.outbound_iface6 = iface;
+        pcb.outbound_pinned6 = true;
+        return true;
+    }
+
+    bool udp_send_on(ref IPStack stack, UdpPcb* pcb, ref const InetAddress dst, BaseInterface link, const(ubyte)[] payload, PCP pcp = PCP.be)
+    {
+        if (!link || dst.family != AddressFamily.ipv6 || pcb.family != AddressFamily.ipv6)
+            return false;
+        if (dst._a.ipv6.scope_id && dst._a.ipv6.scope_id != link.scope_id)
+            return false;
+        BaseInterface iface;
+        if (!udp_send_link(pcb, link.scope_id, iface))
+            return false;
+        return udp_output6(stack, pcb.local_addr6, pcb.local_port, dst._a.ipv6.addr, dst.port, iface, payload, pcp, true);
+    }
+
+    bool udp_send_link(const UdpPcb* pcb, uint zone, out BaseInterface iface)
+    {
+        BaseInterface named = interface_for_scope(zone);
+        if (zone && !named)
+            return false;
+        if (pcb.local_scope6)
+        {
+            iface = interface_for_scope(pcb.local_scope6);
+            return iface && (!named || named is iface);
+        }
+        iface = cast(BaseInterface)pcb.outbound_iface6.get;
+        if (!named)
+            return true;
+        if (named !is iface && (pcb.outbound_pinned6 || (iface && !udp_joined_on(pcb, named))))
+            return false;
+        iface = named;
+        return true;
+    }
+
+    bool udp_joined_on(const UdpPcb* pcb, BaseInterface iface)
+    {
+        foreach (ref membership; pcb.groups6[])
+            if (membership.iface.get is iface)
+                return true;
+        return false;
     }
 
     bool udp_joined(const UdpPcb* pcb, IPv6Addr group, BaseInterface iface)
@@ -487,9 +559,7 @@ bool udp_output(ref IPStack stack, IPAddr src_addr, ushort src_port, IPAddr dst_
 
 static if (has!"inet6")
 {
-    // `iface` pins the link for link-local and multicast destinations; it is derived from
-    // `src_addr` when null, and global destinations are routed normally.
-    bool udp_output6(ref IPStack stack, IPv6Addr src_addr, ushort src_port, IPv6Addr dst_addr, ushort dst_port, BaseInterface iface, const(ubyte)[] payload, PCP pcp = PCP.be)
+    bool udp_output6(ref IPStack stack, IPv6Addr src_addr, ushort src_port, IPv6Addr dst_addr, ushort dst_port, BaseInterface iface, const(ubyte)[] payload, PCP pcp = PCP.be, bool on_link = false)
     {
         enum size_t max_size = 1500;
         if (IPv6Header.sizeof + UdpHeader.sizeof + payload.length > max_size || dst_addr == IPv6Addr.any)
@@ -497,13 +567,13 @@ static if (has!"inet6")
 
         if (!iface && src_addr != IPv6Addr.any)
             iface = interface_for_address6(src_addr);
-        if (src_addr == IPv6Addr.any)
-            src_addr = stack.select_source_v6(dst_addr, iface);
-        if (src_addr == IPv6Addr.any)
-            return false;
-
         bool scoped = dst_addr.is_link_local || dst_addr.is_multicast;
-        if (scoped && !iface)
+        bool direct = scoped || (on_link && !stack.owns_address_v6(dst_addr));
+        if (direct && !iface)
+            return false;
+        if (src_addr == IPv6Addr.any)
+            src_addr = direct && !scoped ? stack.select_source_v6_on_iface(dst_addr, iface) : stack.select_source_v6(dst_addr, iface);
+        if (src_addr == IPv6Addr.any)
             return false;
 
         Packet* pkt = alloc_datagram(IPv6Header.sizeof + UdpHeader.sizeof + payload.length);
@@ -513,7 +583,7 @@ static if (has!"inet6")
 
         pkt.pcp = pcp;
         pkt.checksum_pending = true;
-        if (scoped)
+        if (direct)
             stack.output_v6_routed(pkt, iface, dst_addr);
         else
             stack.output_v6(pkt);
@@ -697,13 +767,20 @@ unittest
         assert(buffer[0] == 0x6B && buffer[1] == 0x80, "voice carries EF in the traffic class");
 
         import manager.base : CID, ObjectFlags;
-        import manager.collection : Collection, collection_type_info;
-        import router.iface.packet : QueuePolicy;
+        import manager.collection : Collection, collection_type_info, register_object_lifecycle_handler, unregister_object_lifecycle_handler;
+        import manager.expression : NamedArgument;
+        import protocol.ip : IPModule;
+        import protocol.ip.mld : mld_accepts;
+        import protocol.ip.route : IPv6Route;
+        import router.iface.ethernet : EthernetStation;
 
-        static class Link : BaseInterface
+        static class Link : EthernetStation
         {
             enum type_name = "udp6-test-link";
         nothrow @nogc:
+
+            uint frames;
+            Array!ubyte frame;
 
             ~this() {}
             this(CID id, ObjectFlags flags = ObjectFlags.none)
@@ -711,15 +788,22 @@ unittest
                 super(collection_type_info!Link, id, flags);
                 _state = State.running;
             }
-            override int transmit(Packet* packet, MessageCallback callback, const(QueuePolicy)* policy) { packet_free(packet); return 0; }
+            override void medium_tx(Packet* packet)
+            {
+                ++frames;
+                frame = cast(const(ubyte)[])packet.data;
+                packet_free(packet);
+            }
         }
 
         Link link_a = Collection!Link().create("udp6-test-a");
         Link link_b = Collection!Link().create("udp6-test-b");
+        Link link_c = Collection!Link().create("udp6-test-c");
         scope(exit)
         {
             link_a.destroy();
             link_b.destroy();
+            link_c.destroy();
         }
         uint zone_a = link_a.scope_id, zone_b = link_b.scope_id;
 
@@ -789,6 +873,118 @@ unittest
             udp_input6(stack, &pkt.packet, IPv6Header.sizeof, link_a);
         }
         assert(on_a.recv_queue.length == UdpPcb.max_queued);
+
+        Link[4] links = [ link_a, link_b, link_c, null ];
+        void clear_frames()
+        {
+            foreach (l; links)
+                if (l)
+                    l.frames = 0;
+        }
+        Link transmitted(bool sent)
+        {
+            Link seen;
+            foreach (l; links)
+            {
+                if (!l || !l.frames)
+                    continue;
+                assert(sent && !seen && l.frames == 1);
+                assert(l.frame[l.frame.length - payload.length .. l.frame.length] == payload[]);
+                seen = l;
+            }
+            assert(sent == (seen !is null));
+            return seen;
+        }
+        Link sent_on(UdpPcb* pcb, uint zone)
+        {
+            clear_frames();
+            return transmitted(udp_send(stack, pcb, InetAddress(dst, 5353, 0, zone), payload[]));
+        }
+
+        UdpPcb bound;
+        bound.family = AddressFamily.ipv6;
+        assert(udp_bind(&bound, InetAddress(local, 5560, 0, zone_a)));
+        assert(udp_join6(stack, &bound, dst, link_b));
+        assert(sent_on(&bound, 0) is link_a && sent_on(&bound, zone_a) is link_a);
+        assert(sent_on(&bound, zone_b) is null);
+        assert(!udp_pin6(&bound, link_b) && udp_pin6(&bound, link_a));
+        assert(sent_on(&bound, 0) is link_a && sent_on(&bound, zone_b) is null);
+        udp_leave_all(stack, &bound);
+
+        UdpPcb multi;
+        multi.family = AddressFamily.ipv6;
+        assert(udp_bind(&multi, InetAddress(IPv6AddrLit!"2001:db8::2", 5561)));
+        assert(udp_join6(stack, &multi, dst, link_a) && udp_join6(stack, &multi, dst, link_b));
+        assert(sent_on(&multi, 0) is link_a && sent_on(&multi, zone_b) is link_b);
+        assert(sent_on(&multi, link_c.scope_id) is null);
+        udp_leave6(stack, &multi, dst, link_a);
+        assert(sent_on(&multi, 0) is link_b && sent_on(&multi, zone_a) is null);
+        assert(udp_join6(stack, &multi, dst, link_a) && udp_pin6(&multi, link_b));
+        assert(sent_on(&multi, 0) is link_b && sent_on(&multi, zone_a) is null);
+        udp_leave_all(stack, &multi);
+
+        IPv6Addr peer = IPv6AddrLit!"2001:db8:9::99";
+        IPv6Addr[2] own = [ IPv6AddrLit!"2001:db8:9::1", IPv6AddrLit!"2001:db8:9::2" ];
+        IPv6Address[2] addresses;
+        IPv6Route[2] routes;
+        ubyte[6] mac = [ 2, 0, 0, 0, 0, 0x99 ];
+        foreach (i; 0 .. 2)
+        {
+            BaseInterface link = links[i];
+            addresses[i] = Collection!IPv6Address().create(i ? "udp6-test-b" : "udp6-test-a", ObjectFlags.none, NamedArgument("address", IPv6NetworkAddress(own[i], 64)), NamedArgument("interface", link));
+            routes[i] = Collection!IPv6Route().create(i ? "udp6-test-b" : "udp6-test-a", ObjectFlags.none, NamedArgument("destination", IPv6NetworkAddress(IPv6AddrLit!"2001:db8:9::", 64)), NamedArgument("out-interface", link));
+            assert(addresses[i] && routes[i]);
+            stack.neighbour_v6_cache.learn(peer, link, mac[]);
+        }
+        UdpPcb reply;
+        reply.family = AddressFamily.ipv6;
+        assert(udp_bind(&reply, InetAddress(IPv6Addr.any, 5562)));
+        assert(udp_join6(stack, &reply, dst, link_a) && udp_join6(stack, &reply, dst, link_b));
+        foreach (i; [ 0, 1, 0, 1 ])
+        {
+            clear_frames();
+            assert(transmitted(udp_send_on(stack, &reply, InetAddress(peer, 5353), links[i], payload[])) is links[i]);
+            assert((cast(const(IPv6Header)*)links[i].frame.ptr).src_addr == own[i]);
+        }
+        clear_frames();
+        assert(transmitted(udp_send_on(stack, &reply, InetAddress(peer, 5353), link_c, payload[])) is null);
+        assert(udp_pin6(&reply, link_b));
+        clear_frames();
+        assert(transmitted(udp_send_on(stack, &reply, InetAddress(peer, 5353), link_a, payload[])) is null);
+        udp_leave_all(stack, &reply);
+        foreach (i; 0 .. 2)
+        {
+            routes[i].destroy();
+            addresses[i].destroy();
+        }
+
+        register_object_lifecycle_handler(&IPModule.module_state.object_lifecycle);
+        scope(exit)
+            unregister_object_lifecycle_handler(&IPModule.module_state.object_lifecycle);
+        UdpPcb moving;
+        moving.family = AddressFamily.ipv6;
+        assert(udp_bind(&moving, InetAddress(IPv6AddrLit!"2001:db8::2", 5563)));
+        udp_register(&moving);
+        links[3] = Collection!Link().create("udp6-test-d");
+        uint zone_d = links[3].scope_id;
+        assert(udp_join6(stack, &moving, dst, links[3]) && udp_join6(stack, &moving, dst, link_b));
+        assert(sent_on(&moving, 0) is links[3]);
+        links[3].destroy();
+        links[3] = null;
+        assert(moving.groups6.length == 1 && sent_on(&moving, 0) is link_b && sent_on(&moving, zone_d) is null);
+        links[3] = Collection!Link().create("udp6-test-d");
+        assert(links[3].scope_id == zone_d && !mld_accepts(dst, links[3]) && sent_on(&moving, zone_d) is null);
+        assert(udp_join6(stack, &moving, dst, links[3]) && mld_accepts(dst, links[3]));
+        assert(sent_on(&moving, zone_d) is links[3] && sent_on(&moving, 0) is link_b);
+        assert(udp_pin6(&moving, links[3]));
+        links[3].destroy();
+        links[3] = null;
+        assert(sent_on(&moving, 0) is null && sent_on(&moving, zone_b) is null);
+        assert(udp_join6(stack, &moving, IPv6AddrLit!"ff02::4f58", link_b));
+        assert(sent_on(&moving, 0) is null && sent_on(&moving, zone_b) is null, "a join does not replace a pin");
+        assert(udp_pin6(&moving, link_b) && sent_on(&moving, 0) is link_b);
+        udp_leave_all(stack, &moving);
+        udp_unregister(&moving);
 
         foreach (pcb; [&on_a, &on_b, &probe])
         {

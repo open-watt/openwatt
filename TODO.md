@@ -773,7 +773,7 @@ one primitive (most belong in urt) and its copies deleted:
   there either. Either grow the FreeRTOS reactor and finish that backend, or delete the opt-in.
 - **[P2, IPv6 UDP] IPv6 multicast without a zone on the internal stack joins every link**:
   `c_set_option(multicast6)` with `scope_id == 0` joins the group on each interface holding an
-  IPv6 address (the DNS server's mDNS/LLMNR listeners rely on this), where a native stack picks
+  IPv6 address (the DNS server's LLMNR listener relies on this), where a native stack picks
   one default interface. Decide whether a routed default is wanted instead, and whether the DNS
   server should join per link explicitly. `SocketOption.multicast` (IPv4) now also joins on the
   internal stack; before this it was a silent no-op.
@@ -1774,7 +1774,7 @@ Step 5 boxed the clean modules and compiles all of `src/`; these are what it lef
   `tesla_vehicle` build without `tesla_twc` still carries TWC, as master does. Drop the exclusions
   when they land. `tools/protobuf` (used by esphome and tesla_vehicle) has no key and builds
   everywhere; give it one with the tesla split.
-- **DNS listeners**: the v6, mDNS and LLMNR listeners in `protocol/dns/server.d` have no `inet6`
+- **DNS listeners**: the v6 and LLMNR listeners in `protocol/dns/server.d` have no `inet6`
   gate. DoT and DoH adapt to `tls` and `http_server`.
 - **Registry rows still loose**: `http_files` should require `fs`; `ppp` requires `inet` but IPCP is
   a TODO; `goodwe` opens a UDP socket and polls it every frame; `telnet` should require `shell`; `tcp` should carry `ethernet`,

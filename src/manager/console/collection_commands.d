@@ -112,6 +112,14 @@ CommandState collection_add_exec(ref Command, Session session, Scope* _scope, co
 
     // create an instance
     BaseObject item = collection.alloc(name);
+    if (!item)
+    {
+        if (collection.type_info.singleton)
+            session.write_line("Only one local ", collection.type_info.type[], " is allowed");
+        else
+            session.write_line("Cannot allocate item");
+        return null;
+    }
     if (const(char)[] error = BaseObject.check_name(item.name[]))
     {
         session.write_line(error);

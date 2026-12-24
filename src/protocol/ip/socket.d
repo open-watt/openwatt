@@ -487,10 +487,8 @@ SocketResult c_set_option(Socket socket, SocketOption opt, const(void)* value, s
             {
                 if (!s.udp || size != uint.sizeof)
                     return SocketResult.invalid_argument;
-                BaseInterface iface = interface_for_scope(*cast(const(uint)*)value);
-                if (!iface)
+                if (!udp_pin6(s.udp, interface_for_scope(*cast(const(uint)*)value)))
                     return SocketResult.invalid_argument;
-                s.udp.outbound_iface6 = iface;
                 return SocketResult.success;
             }
         }

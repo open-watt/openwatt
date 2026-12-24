@@ -298,7 +298,12 @@ nothrow @nogc:
         bool join(IPv6Addr group, BaseInterface iface)
             => _family == AddressFamily.ipv6 && _ip.join(group, iface);
 
-        // Pins the link for link-local and multicast sends; join() sets it on first membership.
+        void leave(IPv6Addr group, BaseInterface iface)
+        {
+            if (_family == AddressFamily.ipv6)
+                _ip.leave(group, iface);
+        }
+
         bool outbound_interface(BaseInterface iface)
             => _family == AddressFamily.ipv6 && _ip.outbound_interface(iface);
     }
@@ -325,6 +330,16 @@ nothrow @nogc:
         if (_closing || dst.family != _family || (_connected && dst != _remote))
             return 0;
         return sendto_backend(data, dst, pcp);
+    }
+
+    static if (has!"inet6")
+    {
+        ptrdiff_t sendto(scope const(void)[] data, InetAddress dst, BaseInterface link, PCP pcp = PCP.be)
+        {
+            if (_closing || !link || _family != AddressFamily.ipv6 || dst.family != _family || (_connected && dst != _remote))
+                return 0;
+            return _ip.sendto(data, dst, link, pcp);
+        }
     }
 
     // A destination with no egress interface to ask (a flood, or a kernel socket) is always ready.
@@ -607,6 +622,15 @@ void udp_deliver(UDPEndpoint* endpoint, const(void)[] data, ref UDPReceiveInfo i
     if (!endpoint || endpoint._closing || (endpoint._connected && info.source != endpoint._remote))
         return;
     endpoint._on_recv(endpoint, data, info);
+}
+
+
+static if (has!"ip_stack" && has!"inet6")
+void udp_endpoints_forget(BaseInterface iface)
+{
+    foreach (ep; _udp_eps[])
+        if (ep._family == AddressFamily.ipv6 && !ep._closing)
+            ep._ip.forget_interface(iface);
 }
 
 

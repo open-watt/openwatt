@@ -37,21 +37,17 @@ version = DebugDNSMessageFlow;
 nothrow @nogc:
 
 
-enum IPAddr mDNSMulticastAddress = IPAddrLit!"224.0.0.251";
 enum IPAddr LLMNRMulticastAddress = IPAddrLit!"224.0.0.252";
-enum IPv6Addr mDNSv6MulticastAddress = IPv6AddrLit!"ff02::fb";
 enum IPv6Addr LLMNRv6MulticastAddress = IPv6AddrLit!"ff02::1:3";
 
 enum ushort DNSPort = 53;
 enum ushort DoTPort = 853;
-enum ushort mDNSPort = 5353;
 enum ushort LLMNRPort = 5355;
 enum ushort NBNSPort = 137;
 
 enum NSProtocol : ubyte
 {
     dns,
-    mdns,
     dot,
     doh,
     llmnr,
@@ -227,35 +223,6 @@ protected:
             }
         }
 
-        // mDNS
-        if ((_protocols & (1 << NSProtocol.mdns)) && !((_active | _failed) & (1 << NSProtocol.mdns)))
-        {
-            _mdns4_socket = create_listener(AddressFamily.ipv4, mDNSPort, ipv4_group: mDNSMulticastAddress);
-            _mdns6_socket = create_listener(AddressFamily.ipv6, mDNSPort, ipv6_group: mDNSv6MulticastAddress);
-
-            if (_mdns4_socket) // we can tolerate no ipv6 listener (?)
-            {
-                // TODO: send initial mDNS probe...
-                _mdns_probe_count = 1;
-
-                _active |= 1 << NSProtocol.mdns;
-            }
-            else
-            {
-                if (_mdns4_socket)
-                {
-                    _mdns4_socket.close();
-                    _mdns4_socket = null;
-                }
-                if (_mdns6_socket)
-                {
-                    _mdns6_socket.close();
-                    _mdns6_socket = null;
-                }
-                _failed |= 1 << NSProtocol.dns;
-            }
-        }
-
         if (_protocols & (1 << NSProtocol.dot) && !((_active | _failed) & (1 << NSProtocol.dot)))
         {
             version (tls)
@@ -360,20 +327,6 @@ protected:
             _udp6_socket.close();
             _udp6_socket = null;
         }
-        if (_mdns4_socket)
-        {
-            // TODO: send goodbye TTL 0
-
-            _mdns4_socket.close();
-            _mdns4_socket = null;
-        }
-        if (_mdns6_socket)
-        {
-            // TODO: send goodbye TTL 0
-
-            _mdns6_socket.close();
-            _mdns6_socket = null;
-        }
         if (_llmnr4_socket)
         {
             _llmnr4_socket.close();
@@ -426,98 +379,6 @@ protected:
         if (_udp6_socket && _udp6_socket.recvfrom(buffer, MsgFlags.none, &sender, &bytes))
             incoming_request(buffer[0 .. bytes], sender, NSProtocol.dns);
 
-        // poll mDNS
-        if (_mdns4_socket && _mdns4_socket.recvfrom(buffer, MsgFlags.none, &sender, &bytes))
-            incoming_request(buffer[0 .. bytes], sender, NSProtocol.mdns);
-        if (_mdns6_socket && _mdns6_socket.recvfrom(buffer, MsgFlags.none, &sender, &bytes))
-            incoming_request(buffer[0 .. bytes], sender, NSProtocol.mdns);
-
-        // update mDNS probes and claims
-        // TODO: uncomment this when we have a record of our local IP addresses, so we have something to advertise!
-/+
-        if (ubyte(_mdns_probe_count) < 5 && now - _last_mdns_probe > (_mdns_probe_count < 4 ? 250.msecs : 1.seconds))
-        {
-            import manager.system : hostname;
-
-            // TODO: for each ipv4/v6 on each subnet...
-
-            DNSMessage probe;
-            probe.id = 0;
-            probe.flags = _mdns_probe_count < 3 ? 0 : (DNSFlags.QR | DNSFlags.AA);
-
-            String local_name = tconcat(hostname[], ".local").make_string();
-            String rev4_name = tconcat(v4_addr, ".in-addr.arpa").make_string();
-            String rev6_name = tconcat(v6_addr, ".ip6.arpa").make_string();
-
-            if (_mdns_probe_count < 3)
-            {
-                ref DNSQuestion name = probe.questions.pushBack();
-                name.name = local_name;
-                name.type = DNSType.ANY;
-                name.class_ = DNSClass.IN;
-
-                ref DNSQuestion rev4 = probe.questions.pushBack();
-                rev4.name = rev4_name;
-                rev4.type = DNSType.ANY;
-                rev4.class_ = DNSClass.IN;
-
-                ref DNSQuestion rev6 = probe.questions.pushBack();
-                rev6.name = rev6_name;
-                rev6.type = DNSType.ANY;
-                rev6.class_ = DNSClass.IN;
-            }
-
-            ref DNSRecord r1 = probe.authorities.pushBack();
-            r1.name = local_name;
-            r1.type = DNSType.A;
-            r1.class_ = DNSClass.IN;
-            r1.flush_cache = true;
-            r1.ttl = 120.seconds;
-//            r1.data = IPAddr.any; // TODO: actual ip address...
-
-            ref DNSRecord r2 = probe.authorities.pushBack();
-            r2.name = local_name;
-            r2.type = DNSType.AAAA;
-            r2.class_ = DNSClass.IN;
-            r2.flush_cache = true;
-            r2.ttl = 120.seconds;
-//            r2.data = IPv6Addr.any; // TODO: actual ipv6 address...
-
-            ref DNSRecord r3 = probe.authorities.pushBack();
-            r3.name = rev4_name;
-            r3.type = DNSType.PTR;
-            r3.class_ = DNSClass.IN;
-            r3.flush_cache = true;
-            r3.ttl = 120.seconds;
-            r3.data.resize(local_name.length + 2); // reserve for name encoding
-            assert(writeName(local_name[], r3.data[]), "Encoding error?");
-
-            ref DNSRecord r4 = probe.authorities.pushBack();
-            r4.name = rev6_name;
-            r4.type = DNSType.PTR;
-            r4.class_ = DNSClass.IN;
-            r4.flush_cache = true;
-            r4.ttl = 120.seconds;
-            r4.data = r3.data;
-
-            ubyte[512] msg;
-            size_t len = formDNSMessage(probe, msg[], false);
-
-            size_t sent;
-            if (_mdns4_socket)
-            {
-                auto addr = InetAddress(mDNSMulticastAddress, mDNSPort);
-                _mdns4_socket.sendto(msg[0 .. len], MsgFlags.none, &addr, &sent);
-            }
-            if (_mdns6_socket)
-            {
-                auto addr = InetAddress(mDNSv6MulticastAddress, mDNSPort);
-                _mdns6_socket.sendto(msg[0 .. len], MsgFlags.none, &addr, &sent);
-            }
-
-            ++_mdns_probe_count;
-        }
-+/
         // poll LLMNR
         if (_llmnr4_socket && _llmnr4_socket.recvfrom(buffer, MsgFlags.none, &sender, &bytes))
             incoming_request(buffer[0 .. bytes], sender, NSProtocol.llmnr);
@@ -562,13 +423,8 @@ private:
     ubyte _active;
     ubyte _failed;
 
-    byte _mdns_probe_count;
-    MonoTime _last_mdns_probe;
-
     Socket _udp4_socket;
     Socket _udp6_socket;
-    Socket _mdns4_socket;
-    Socket _mdns6_socket;
     Socket _llmnr4_socket;
     Socket _llmnr6_socket;
     Socket _nbns_socket;
@@ -587,55 +443,36 @@ private:
 
     ptrdiff_t incoming_request(const(void)[] msg, ref InetAddress sender, NSProtocol protocol)
     {
-        DNSMessage message;
-        ptrdiff_t r = msg.parse_dns_message(message);
+        DNSReader rd;
+        if (!rd.open(cast(const(ubyte)[])msg))
+            return -1;
+        DNSReader check = rd;
+        ptrdiff_t r = check.validate();
         if (r <= 0)
             return r;
 
-        if (protocol == NSProtocol.nbns)
-        {
-            foreach (ref q; message.questions)
-                q.name = decode_nbns_name(q.name[], q.netbios_type);
-            foreach (ref a; message.answers)
-                a.name = decode_nbns_name(a.name[], a.netbios_type);
-            foreach (ref a; message.authorities)
-                a.name = decode_nbns_name(a.name[], a.netbios_type);
-            foreach (ref a; message.additional)
-                a.name = decode_nbns_name(a.name[], a.netbios_type);
-            if (message.flags & 0x10)
-                protocol = NSProtocol.wins;
-        }
-
-//        if (state == State.Negotiating && message.id == 0 && (message.flags & DNSFlags.QR))
-//        {
-//            foreach (a; message.answers)
-//            {
-//                const(char)[] host;
-//                if (numericSuffix > 0)
-//                    host = tconcat(hostname, '-', numericSuffix, ".local");
-//                else
-//                    host = tconcat(hostname, ".local");
-//
-//                if ((a.type == DNSType.A || a.type == DNSType.AAAA) && a.name[] == host[])
-//                {
-//                    writeInfo("mDNS: hostname '", host, "' already claimed...");
-//                    ++numericSuffix;
-//                    probeCount = 0;
-//                    lastAction = now - 250.msecs;
-//                    goto continue_negotiation;
-//                }
-//            }
-//        }
+        if (protocol == NSProtocol.nbns && (rd.flags & 0x10))
+            protocol = NSProtocol.wins;
 
         // TODO: we got a normal message
         // handle requests, collect responses...
         version (DebugDNSMessageFlow)
         {
-            writeDebug(protocol, ": received message from ", sender, ": ID=", message.id);
-            foreach (q; message.questions)
-                writeDebugf("    question {0}, type={1,04x}, class={2,04x}", q.name, q.type, q.class_);
-            foreach (a; message.answers)
-                writeDebugf("    answer {0}, type={1,04x}, class={2,04x}, ttl={3} - {4}", a.name, a.type, a.class_, a.ttl, cast(void[])a.data[]);
+            writeDebug(protocol, ": received message from ", sender, ": ID=", rd.id);
+            foreach (i; 0 .. rd.count[DNSSection.question])
+            {
+                DNSQuestion q;
+                rd.question(q);
+                writeDebugf("    question {0}, type={1,04x}, class={2,04x}", request_name(rd, q.name, protocol), q.type, q.class_);
+            }
+            while (rd.more())
+            {
+                DNSRecord a;
+                rd.record(a);
+                if (a.section != DNSSection.answer)
+                    break;
+                writeDebugf("    answer {0}, type={1,04x}, class={2,04x}, ttl={3} - {4}", request_name(rd, a.name, protocol), a.type, a.class_, a.ttl, cast(const(void)[])rd.message[a.data .. a.data + a.length]);
+            }
         }
 
         return r;
@@ -723,11 +560,7 @@ private:
                 return;
             ref UDPHeader udp = *cast(UDPHeader*)(p.data.ptr + (ip4.version_ihl & 0x0F) * 4);
 
-            if (ip4.dst_addr == mDNSMulticastAddress)
-            {
-                // incoming mDNS request...
-            }
-            else if (ip4.dst_addr != LLMNRMulticastAddress)
+            if (ip4.dst_addr != LLMNRMulticastAddress)
             {
                 // incoming LLMNR request...
             }
@@ -749,10 +582,7 @@ private:
                 return;
             ref UDPHeader udp = *cast(UDPHeader*)(p.data.ptr + IPv6Header.sizeof);
 
-            if (ip6.dst_addr == mDNSv6MulticastAddress)
-            {
-            }
-            else if (ip6.dst_addr != LLMNRv6MulticastAddress)
+            if (ip6.dst_addr != LLMNRv6MulticastAddress)
             {
             }
         }
@@ -762,6 +592,15 @@ private:
     }
 }
 
+
+String request_name(ref const DNSReader rd, uint at, NSProtocol protocol)
+{
+    ubyte[max_name] wire = void;
+    MutableString!0 text;
+    name_text(wire[0 .. name_at(rd.message, at, wire[])], text);
+    NBNSType type;
+    return protocol == NSProtocol.nbns || protocol == NSProtocol.wins ? decode_nbns_name(text[], type) : text[].make_string();
+}
 
 String decode_nbns_name(const(char)[] name, out NBNSType type)
 {

@@ -228,6 +228,7 @@
     <DCompile Include="src\protocol\dhcp\package.d" />
     <DCompile Include="src\protocol\dhcp\server.d" />
     <DCompile Include="src\protocol\dns\message.d" />
+    <DCompile Include="src\protocol\dns\mdns.d" />
     <DCompile Include="src\protocol\dns\package.d" />
     <DCompile Include="src\protocol\dns\server.d" />
     <DCompile Include="src\protocol\esphome\binding.d" />

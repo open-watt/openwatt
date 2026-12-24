@@ -1,13 +1,10 @@
 module protocol.dns.message;
 
-version (dns):
+version (dns_message):
 
-import urt.array;
-import urt.endian;
-import urt.lifetime;
-import urt.mem;
+import urt.endian : bigEndianToNative, nativeToBigEndian;
 import urt.string;
-import urt.time;
+import urt.traits : is_trivial;
 
 nothrow @nogc:
 
@@ -118,213 +115,594 @@ enum NBNSType : ubyte
     unknown = 0xFF
 }
 
-struct DNSMessage
+enum DNSSection : ubyte
 {
-    ushort id;
-    ushort flags;
-    Array!DNSQuestion questions;
-    Array!DNSRecord answers;
-    Array!DNSRecord authorities;
-    Array!DNSRecord additional;
+    question,
+    answer,
+    authority,
+    additional
 }
+
+enum size_t max_name = 255;
+enum size_t max_rdata = 6 + max_name;
 
 struct DNSQuestion
 {
-    this(this) @disable;
-
-    String name;
+    uint name;
     DNSType type;
     DNSClass class_;
-    NBNSType netbios_type = NBNSType.unknown;
-    bool prefer_unicast_response;
+    bool unicast;
 }
 
 struct DNSRecord
 {
-    this(this) @disable;
-
-    String name;
+    uint name;
+    uint data;
+    uint ttl;
+    ushort length;
     DNSType type;
     DNSClass class_;
-    NBNSType netbios_type = NBNSType.unknown;
-    bool flush_cache;
-    Duration ttl;
-    Array!ubyte data;
+    DNSSection section;
+    bool flush;
 }
 
-size_t formDNSMessage(ref DNSMessage message, ubyte[] buffer, bool response)
+static assert(is_trivial!DNSQuestion && is_trivial!DNSRecord);
+
+// `pos` and `length` never pass the end, and running out moves them there, so whatever follows fails too.
+struct ByteReader
 {
-    if (buffer.length < DNSHeader.sizeof)
-        return 0;
+nothrow @nogc:
 
-    assert(message.questions.length <= ushort.max);
-    assert(message.answers.length <= ushort.max);
+    const(ubyte)[] buf;
+    size_t pos;
+    bool fail;
 
-    ubyte[] msg = buffer;
-
-    DNSHeader hdr;
-    hdr.id = message.id;
-    hdr.flags = message.flags | (response ? 0x80 : 0);
-    hdr.qdcount = cast(ushort)message.questions.length;
-    hdr.ancount = cast(ushort)message.answers.length;
-    hdr.nscount = 0;
-    hdr.arcount = 0;
-
-    msg.takeFront!(DNSHeader.sizeof) = nativeToBigEndian(hdr);
-
-    foreach (q; message.questions)
+    const(ubyte)[] bytes(size_t n)
     {
-        q.name[].writeName(msg);
-        msg.takeFront!2 = nativeToBigEndian(q.type);
-        msg.takeFront!2 = nativeToBigEndian!ushort(q.class_ | (q.prefer_unicast_response ? 0x8000 : 0));
+        if (buf.length - pos < n)
+        {
+            overrun();
+            return null;
+        }
+        const(ubyte)[] b = buf.ptr[pos .. pos + n];
+        pos += n;
+        return b;
     }
 
-    foreach (a; message.answers)
+    void overrun()
     {
-        a.name[].writeName(msg);
-        msg.takeFront!2 = nativeToBigEndian(a.type);
-        msg.takeFront!2 = nativeToBigEndian!ushort(a.class_ | (a.flush_cache ? 0x8000 : 0));
-        msg.takeFront!4 = nativeToBigEndian(cast(uint)a.ttl.as!"seconds");
-        assert(a.data.length <= ushort.max);
-        msg.takeFront!2 = nativeToBigEndian(cast(ushort)a.data.length);
-        msg[0 .. a.data.length] = a.data[];
-        msg = msg[a.data.length .. $];
+        fail = true;
+        pos = buf.length;
     }
-
-    return msg.ptr - buffer.ptr;
 }
 
-ptrdiff_t parse_dns_message(const(void)[] data, out DNSMessage message)
+struct ByteWriter
 {
-    auto msg = cast(const(ubyte)[])data;
-    const ubyte* start = msg.ptr;
+nothrow @nogc:
 
-    if (msg.length < DNSHeader.sizeof)
-        return -1;
-    DNSHeader header = msg.takeFront!(DNSHeader.sizeof).bigEndianToNative!DNSHeader;
+    ubyte[] buf;
+    size_t length;
+    bool fail;
 
-    // check this DNS header looks valid
-    // TODO:...?
+    const(ubyte)[] data() const pure
+        => buf[0 .. length];
 
-    message.id = header.id;
-    message.flags = header.flags;
-
-    char* ptr = cast(char*)msg.ptr;
-    size_t nameEnd = 0;
-    foreach (i; 0 .. header.qdcount)
+    ubyte[] reserve(size_t n)
     {
-        MutableString!0 qname;
-        ptrdiff_t taken = parse_name(qname, msg, data);
-        if (taken < 0 || msg.length < taken + 4)
-            return -1;
-        msg = msg[taken .. $];
-
-        DNSType qtype = msg.takeFront!2.bigEndianToNative!DNSType;
-        DNSClass qclass = msg.takeFront!2.bigEndianToNative!DNSClass;
-        bool prefer_unicast_response = (qclass & 0x8000) != 0;
-        qclass &= 0x7FFF;
-
-        message.questions.emplaceBack(qname[].make_string(), qtype, qclass, NBNSType.unknown, prefer_unicast_response);
+        if (buf.length - length < n)
+        {
+            overrun();
+            return null;
+        }
+        ubyte[] b = buf.ptr[length .. length + n];
+        length += n;
+        return b;
     }
 
-    foreach (i; 0 .. header.ancount)
+    void put(ubyte value)
     {
-        MutableString!0 name;
-        ptrdiff_t taken = parse_name(name, msg, data);
-        if (taken < 0 || msg.length < taken + 10)
-            return -1;
-        msg = msg[taken .. $];
-
-        DNSType type = msg.takeFront!2.bigEndianToNative!DNSType;
-        DNSClass cls = msg.takeFront!2.bigEndianToNative!DNSClass;
-        bool flush_cache = (cls & 0x8000) != 0;
-        cls &= 0x7FFF;
-
-        uint ttl = msg.takeFront!4.bigEndianToNative!uint;
-        ushort rdlen = msg.takeFront!2.bigEndianToNative!ushort;
-
-        if (msg.length < rdlen)
-            return 0;
-        Array!ubyte rdata = msg.takeFront(rdlen);
-
-        message.answers.emplaceBack(name[].make_string(), type, cls, NBNSType.unknown, flush_cache, ttl.seconds, rdata.move);
+        ubyte[] b = reserve(1);
+        if (b.length)
+            b[0] = value;
     }
 
-    foreach (i; 0 .. header.nscount)
+    void bytes(scope const(ubyte)[] data)
     {
+        ubyte[] b = reserve(data.length);
+        if (b.length)
+            b[] = data[];
     }
 
-    foreach (i; 0 .. header.arcount)
+    void overrun()
     {
-        // additional stuff
-
+        fail = true;
+        length = buf.length;
     }
-
-    return msg.ptr - start;
 }
 
-
-package:
-
-struct DNSHeader
+struct DNSReader
 {
+nothrow @nogc:
+
+    ByteReader r;
     ushort id;
     ushort flags;
-    ushort qdcount;
-    ushort ancount;
-    ushort nscount;
-    ushort arcount;
-}
+    ushort[4] count;
+    uint records;
 
-ptrdiff_t parse_name(ref MutableString!0 name, const(ubyte)[] msg, const(void)[] buffer)
-{
-    size_t offset = 0;
-    while (true)
+    bool open(const(ubyte)[] message)
     {
-        if (msg.length == 0)
+        r = ByteReader(message);
+        records = 0;
+        const(ubyte)[] b = r.bytes(12);
+        if (!b.length)
+            return false;
+        id = b[0 .. 2].bigEndianToNative!ushort;
+        flags = b[2 .. 4].bigEndianToNative!ushort;
+        foreach (i, ref c; count)
+            c = b[4 + i * 2 .. 6 + i * 2][0 .. 2].bigEndianToNative!ushort;
+        return true;
+    }
+
+    const(ubyte)[] message() const pure
+        => r.buf;
+
+    bool question(out DNSQuestion q)
+    {
+        q.name = cast(uint)r.pos;
+        skip_name(r);
+        const(ubyte)[] b = r.bytes(4);
+        if (!b.length)
+            return false;
+        q.type = cast(DNSType)b[0 .. 2].bigEndianToNative!ushort;
+        ushort class_ = b[2 .. 4].bigEndianToNative!ushort;
+        q.class_ = cast(DNSClass)(class_ & 0x7FFF);
+        q.unicast = (class_ & 0x8000) != 0;
+        return true;
+    }
+
+    bool skip_questions()
+    {
+        DNSQuestion q;
+        foreach (i; 0 .. count[DNSSection.question])
+            if (!question(q))
+                return false;
+        return true;
+    }
+
+    bool more() const pure
+        => records < count[DNSSection.answer] + count[DNSSection.authority] + count[DNSSection.additional];
+
+    bool record(out DNSRecord rec)
+    {
+        uint n = records++;
+        rec.section = n < count[DNSSection.answer] ? DNSSection.answer : n < count[DNSSection.answer] + count[DNSSection.authority] ? DNSSection.authority : DNSSection.additional;
+        rec.name = cast(uint)r.pos;
+        skip_name(r);
+        const(ubyte)[] b = r.bytes(10);
+        if (!b.length)
+            return false;
+        rec.type = cast(DNSType)b[0 .. 2].bigEndianToNative!ushort;
+        ushort class_ = b[2 .. 4].bigEndianToNative!ushort;
+        rec.class_ = cast(DNSClass)(class_ & 0x7FFF);
+        rec.flush = (class_ & 0x8000) != 0;
+        rec.ttl = b[4 .. 8].bigEndianToNative!uint;
+        rec.length = b[8 .. 10].bigEndianToNative!ushort;
+        rec.data = cast(uint)r.pos;
+        r.bytes(rec.length);
+        return !r.fail && (rec.type != DNSType.AAAA || rec.length == 16);
+    }
+
+    ptrdiff_t validate()
+    {
+        if (!skip_questions())
             return -1;
-        ubyte qname_len = msg[offset++];
-        if (qname_len == 0)
-            return offset;
-
-        if (name.length > 0)
-            name ~= '.';
-
-        if ((qname_len & 0xC0) == 0xC0)
+        while (more())
         {
-            if (msg.length == 0)
+            DNSRecord rec;
+            size_t at = r.pos;
+            if (!record(rec))
+            {
+                if (!r.fail)
+                    return -1;
+                r = ByteReader(r.buf, at);
+                return skip_name(r) ? 0 : -1;
+            }
+            ubyte[max_rdata] data = void;
+            if (record_data(r.buf, rec, data).ptr is null)
                 return -1;
-            size_t indirect = ((qname_len & 0x3F) << 8) | msg[offset++];
-            if (parse_name(name, cast(ubyte[])buffer[indirect .. $], buffer) < 0)
-                return -1;
-            return offset;
         }
-
-        if (msg.length <= qname_len)
-            return -1;
-        name ~= cast(char[])msg[offset .. offset + qname_len];
-        offset += qname_len;
+        return r.pos;
     }
 }
 
-bool writeName(const(char)[] name, ref ubyte[] buffer)
+struct DNSWriter
 {
+nothrow @nogc:
+
+    ByteWriter w;
+    alias w this;
+
+    ushort[4] count;
+    ubyte labels;
+    ushort[63] offsets;
+
+    struct Mark
+    {
+        size_t length;
+        ubyte labels;
+    }
+
+    this(ubyte[] buffer, ushort id, ushort flags)
+    {
+        w = ByteWriter(buffer);
+        ubyte[] b = w.reserve(12);
+        if (!b.length)
+            return;
+        b[0 .. 2] = nativeToBigEndian(id);
+        b[2 .. 4] = nativeToBigEndian(flags);
+        b[4 .. 12] = 0;
+    }
+
+    Mark mark() const pure
+        => Mark(w.length, labels);
+
+    void rollback(ref const Mark m)
+    {
+        w.length = m.length;
+        w.fail = false;
+        labels = m.labels;
+    }
+
+    void question(const(ubyte)[] name, DNSType type, ushort class_)
+    {
+        put_name(name);
+        ubyte[] b = w.reserve(4);
+        if (!b.length)
+            return;
+        b[0 .. 2] = nativeToBigEndian(ushort(type));
+        b[2 .. 4] = nativeToBigEndian(class_);
+        ++count[DNSSection.question];
+    }
+
+    size_t record(const(ubyte)[] name, DNSType type, ushort class_, uint ttl)
+    {
+        put_name(name);
+        ubyte[] b = w.reserve(10);
+        if (b.length)
+        {
+            b[0 .. 2] = nativeToBigEndian(ushort(type));
+            b[2 .. 4] = nativeToBigEndian(class_);
+            b[4 .. 8] = nativeToBigEndian(ttl);
+        }
+        return w.length;
+    }
+
+    void end_record(DNSSection section, size_t data)
+    {
+        if (w.fail || w.length - data > ushort.max)
+            return w.overrun();
+        w.buf.ptr[data - 2 .. data][0 .. 2] = nativeToBigEndian(cast(ushort)(w.length - data));
+        ++count[section];
+    }
+
+    void put_name(const(ubyte)[] wire, bool compress = true)
+    {
+        for (size_t i = 0; i < wire.length && wire[i] != 0; i += 1 + wire[i])
+        {
+            if (w.fail)
+                return;
+            if (compress)
+            {
+                foreach (at; offsets[0 .. labels])
+                {
+                    if (name_equal(w.data, at, wire[i .. $]))
+                    {
+                        ubyte[] b = w.reserve(2);
+                        if (b.length)
+                            b[0 .. 2] = nativeToBigEndian(cast(ushort)(0xC000 | at));
+                        return;
+                    }
+                }
+            }
+            if (w.length < 0x4000 && labels < offsets.length)
+                offsets[labels++] = cast(ushort)w.length;
+            w.bytes(wire[i .. i + 1 + wire[i]]);
+        }
+        w.put(0);
+    }
+
+    const(ubyte)[] message()
+    {
+        if (w.fail || w.length < 12)
+            return null;
+        foreach (i, c; count)
+            w.buf.ptr[4 + i * 2 .. 6 + i * 2][0 .. 2] = nativeToBigEndian(c);
+        return w.data;
+    }
+}
+
+size_t read_name(ref ByteReader r, ubyte[] wire)
+{
+    const(ubyte)[] msg = r.buf;
+    size_t at = r.pos;
+    size_t end = 0;
     size_t length = 0;
+    size_t limit = wire.length < max_name ? wire.length : max_name;
     while (true)
     {
-        if (!buffer.length)
-            return false;
-        const(char)[] part = name.split!'.';
-        if (!part.length)
+        if (at >= msg.length)
+            break;
+        ubyte len = msg[at];
+        if ((len & 0xC0) == 0xC0)
         {
-            buffer.popFront = 0;
-            return true;
+            if (at + 1 >= msg.length)
+                break;
+            size_t target = ((len & 0x3F) << 8) | msg[at + 1];
+            if (!end)
+                end = at + 2;
+            // RFC 1035 section 4.1.4: a pointer refers to a prior name, which also bounds the walk.
+            if (target >= at)
+                break;
+            at = target;
+            continue;
         }
-        assert(part.length < 64);
-        buffer.popFront = cast(ubyte)part.length;
-        if (buffer.length < part.length)
-            return false;
-        buffer[0 .. part.length] = cast(ubyte[])part;
-        buffer = buffer[part.length .. $];
+        if ((len & 0xC0) || len + 1 > msg.length - at || len + 1 > limit - length)
+            break;
+        wire[length .. length + len + 1] = msg[at .. at + len + 1];
+        length += len + 1;
+        at += len + 1;
+        if (len == 0)
+        {
+            r.pos = end ? end : at;
+            return length;
+        }
     }
+    r.overrun();
+    return 0;
+}
+
+bool skip_name(ref ByteReader r)
+{
+    ubyte[max_name] wire = void;
+    return read_name(r, wire[]) != 0;
+}
+
+size_t name_at(const(ubyte)[] msg, size_t at, ubyte[] wire)
+{
+    ByteReader r = ByteReader(msg, at);
+    return read_name(r, wire);
+}
+
+bool name_equal(const(ubyte)[] msg, size_t at, const(ubyte)[] wire)
+{
+    ubyte[max_name] name = void;
+    size_t n = name_at(msg, at, name[]);
+    return n && wire_equal(name[0 .. n], wire);
+}
+
+bool wire_equal(const(ubyte)[] a, const(ubyte)[] b) pure
+{
+    if (a.length != b.length)
+        return false;
+    foreach (i; 0 .. a.length)
+        if (a[i] != b[i] && ((a[i] | 0x20) != (b[i] | 0x20) || !is_alpha(a[i])))
+            return false;
+    return true;
+}
+
+const(ubyte)[] record_data(const(ubyte)[] msg, ref const DNSRecord rec, ref ubyte[max_rdata] buf)
+{
+    size_t fixed;
+    switch (rec.type)
+    {
+        case DNSType.PTR, DNSType.CNAME, DNSType.NS, DNSType.DNAME:
+            break;
+        case DNSType.SRV:
+            if (rec.length < 7)
+                return null;
+            fixed = 6;
+            break;
+        default:
+            return msg[rec.data .. rec.data + rec.length];
+    }
+    buf[0 .. fixed] = msg[rec.data .. rec.data + fixed];
+    ByteReader r = ByteReader(msg, rec.data + fixed);
+    size_t n = read_name(r, buf[fixed .. $]);
+    if (!n || r.pos != rec.data + rec.length)
+        return null;
+    return buf[0 .. fixed + n];
+}
+
+bool put_label(ref ByteWriter w, const(char)[] label)
+{
+    if (!label.length || label.length > 63)
+        return false;
+    w.put(cast(ubyte)label.length);
+    w.bytes(cast(const(ubyte)[])label);
+    return !w.fail;
+}
+
+bool put_labels(ref ByteWriter w, const(char)[] name)
+{
+    size_t start = 0;
+    foreach (i; 0 .. name.length + 1)
+    {
+        if (i < name.length && name[i] != '.')
+            continue;
+        if (!put_label(w, name[start .. i]))
+            return false;
+        start = i + 1;
+    }
+    return true;
+}
+
+void name_text(const(ubyte)[] wire, ref MutableString!0 text)
+{
+    for (size_t i = 0; i < wire.length && wire[i] != 0; i += 1 + wire[i])
+    {
+        if (text.length)
+            text ~= '.';
+        foreach (c; cast(const(char)[])wire[i + 1 .. i + 1 + wire[i]])
+        {
+            if (c == '.' || c == '\\')
+                text ~= '\\';
+            text ~= c;
+        }
+    }
+}
+
+
+private:
+
+bool is_alpha(ubyte c) pure
+    => (c | 0x20) >= 'a' && (c | 0x20) <= 'z';
+
+
+static assert(is_trivial!ByteReader && is_trivial!ByteWriter);
+static assert(is_trivial!DNSReader && is_trivial!DNSWriter && is_trivial!(DNSWriter.Mark));
+
+unittest
+{
+    ubyte[4] room;
+    ByteWriter w = ByteWriter(room[]);
+    w.put(1);
+    w.reserve(2)[0 .. 2] = nativeToBigEndian(ushort(0x0203));
+    assert(!w.reserve(2).length && w.fail);
+    w.put(0xFF);
+    assert(w.fail && room == [ 1, 2, 3, 0 ], "a smaller write cannot follow a failed one");
+
+    ByteReader r = ByteReader(room[]);
+    assert(r.bytes(3) == [ 1, 2, 3 ] && r.bytes(0).ptr && !r.fail);
+    assert(!r.bytes(2).length && r.fail);
+    assert(!r.bytes(1).length, "a smaller read cannot follow a failed one");
+}
+
+unittest
+{
+    static immutable ubyte[] host = cast(immutable(ubyte)[])"\x06host-1\x05local\x00";
+    static immutable ubyte[] host_upper = cast(immutable(ubyte)[])"\x06HOST-1\x05LOCAL\x00";
+    static immutable ubyte[] type = cast(immutable(ubyte)[])"\x08_matterc\x04_udp\x05local\x00";
+    static immutable ubyte[] instance = cast(immutable(ubyte)[])"\x09ABCD.1234\x08_matterc\x04_udp\x05local\x00";
+
+    ubyte[512] buffer;
+    DNSWriter w = DNSWriter(buffer[], 0x1234, DNSFlags.AA | DNSFlags.QR);
+    w.question(type, DNSType.PTR, DNSClass.IN | 0x8000);
+    size_t at = w.record(type, DNSType.PTR, DNSClass.IN, 120);
+    w.put_name(instance);
+    w.end_record(DNSSection.answer, at);
+    at = w.record(instance, DNSType.SRV, DNSClass.IN, 120);
+    w.bytes(cast(const(ubyte)[])"\x00\x00\x00\x00\x15\xA4");
+    w.put_name(host);
+    w.end_record(DNSSection.authority, at);
+    at = w.record(host_upper, DNSType.AAAA, DNSClass.IN | 0x8000, 120);
+    static immutable ubyte[16] address = [ 0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 ];
+    w.bytes(address[]);
+    w.end_record(DNSSection.additional, at);
+    const(ubyte)[] m = w.message();
+    assert(m.length == 116);
+
+    DNSReader rd;
+    assert(rd.open(m) && rd.id == 0x1234 && rd.flags == (DNSFlags.AA | DNSFlags.QR));
+    assert(rd.validate() == m.length);
+    assert(rd.open(m));
+    DNSQuestion q;
+    assert(rd.question(q) && q.type == DNSType.PTR && q.unicast && name_equal(m, q.name, type));
+    DNSRecord rec;
+    ubyte[max_rdata] data;
+    assert(rd.record(rec) && rec.section == DNSSection.answer && rec.ttl == 120 && record_data(m, rec, data) == instance);
+    assert(rd.record(rec) && rec.section == DNSSection.authority && name_equal(m, rec.name, instance));
+    const(ubyte)[] srv = record_data(m, rec, data);
+    assert(srv.length == 6 + host.length && srv[4 .. 6] == [ 0x15, 0xa4 ] && srv[6 .. $] == host);
+    assert(rd.record(rec) && rec.section == DNSSection.additional && rec.flush && record_data(m, rec, data) == address[]);
+    assert(name_equal(m, rec.name, host) && !rd.more());
+
+    assert(rd.open(m[0 .. $ - 4]) && rd.validate() == 0);
+    foreach (end; at - 10 .. at)
+        assert(rd.open(m[0 .. end]) && rd.validate() == 0, "cut inside the fixed header");
+    ubyte pointer = buffer[at - 11];
+    buffer[at - 11] = cast(ubyte)(at - 12);
+    foreach (end; at - 10 .. at)
+        assert(rd.open(m[0 .. end]) && rd.validate() == -1, "the owner points at itself");
+    buffer[at - 11] = pointer;
+    buffer[at - 2 .. at] = nativeToBigEndian(ushort(15));
+    assert(rd.open(m[0 .. $ - 1]) && rd.validate() == -1, "AAAA must contain a complete IPv6 address");
+    buffer[at - 2 .. at] = nativeToBigEndian(ushort(17));
+    assert(rd.open(buffer[0 .. m.length + 1]) && rd.validate() == -1);
+    w = DNSWriter(buffer[], 0, 0);
+    at = w.record(host, cast(DNSType)65280, DNSClass.IN, 120);
+    w.bytes(address[0 .. 15]);
+    w.end_record(DNSSection.answer, at);
+    m = w.message();
+    assert(rd.open(m) && rd.validate() == m.length && rd.open(m));
+    assert(rd.record(rec) && record_data(m, rec, data) == address[0 .. 15]);
+
+    DNSWriter tiny = DNSWriter(buffer[0 .. 35], 0, 0);
+    DNSWriter.Mark mark = tiny.mark();
+    at = tiny.record(instance, DNSType.TXT, DNSClass.IN, 1);
+    tiny.bytes(address[]);
+    tiny.end_record(DNSSection.answer, at);
+    assert(tiny.fail && !tiny.message().length);
+    tiny.rollback(mark);
+    assert(tiny.message().length == 12);
+    at = tiny.record(instance[$ - 7 .. $], cast(DNSType)65280, DNSClass.IN, 120);
+    tiny.bytes(address[0 .. 4]);
+    tiny.end_record(DNSSection.answer, at);
+    m = tiny.message();
+    assert(rd.open(m) && rd.validate() == m.length && rd.open(m) && rd.record(rec));
+    assert(name_at(m, rec.name, data[]) == 7 && data[0 .. 7] == instance[$ - 7 .. $] && record_data(m, rec, data) == address[0 .. 4]);
+
+    static immutable ubyte[] target = cast(immutable(ubyte)[])"\x03new\x04zone\x04test\x00";
+    static immutable ubyte[] owner = cast(immutable(ubyte)[])"\x03old\x04zone\x04test\x00";
+    w = DNSWriter(buffer[], 0, 0);
+    at = w.record(owner, DNSType.DNAME, DNSClass.IN, 120);
+    w.put_name(target, false);
+    w.end_record(DNSSection.answer, at);
+    at = w.record(target, DNSType.CNAME, DNSClass.IN, 120);
+    w.put_name(target);
+    w.end_record(DNSSection.answer, at);
+    m = w.message();
+    assert(m.length == 12 + 15 + 10 + 15 + 2 + 10 + 2);
+    assert(m[37 .. 52] == target);
+    assert(rd.open(m) && rd.validate() == m.length && rd.open(m));
+    while (rd.more())
+        assert(rd.record(rec) && record_data(m, rec, data) == target);
+
+    w = DNSWriter(buffer[], 0, 0);
+    foreach (i; 0 .. 40)
+    {
+        ubyte[max_name] nested;
+        ByteWriter n = ByteWriter(nested[]);
+        foreach_reverse (j; 0 .. i + 1)
+        {
+            char[1] label = cast(char)('a' + j % 26);
+            put_label(n, label[]);
+        }
+        put_labels(n, "local");
+        n.put(0);
+        w.question(n.data, DNSType.AAAA, DNSClass.IN);
+    }
+    m = w.message();
+    assert(m.length && rd.open(m) && rd.validate() == m.length && rd.count[DNSSection.question] == 40);
+
+    static immutable ubyte[17] looped = [ 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0xC0, 12, 0, 1, 0 ];
+    static immutable ubyte[21] forward = [ 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0xC0, 14, 1, 'a', 0, 0, 1, 0, 1 ];
+    static immutable ubyte[18] beyond = [ 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0xC0, 40, 0, 1, 0, 1 ];
+    static immutable ubyte[19] cycle = [ 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 'a', 0xC0, 12, 0, 1, 0 ];
+    foreach (bad; [ looped[], forward[], beyond[], cycle[] ])
+        assert(rd.open(bad) && rd.validate() == -1);
+
+    assert(wire_equal(host, host_upper) && !wire_equal(host, type));
+    static immutable ubyte[] at_sign = cast(immutable(ubyte)[])"\x01@\x00";
+    static immutable ubyte[] backtick = cast(immutable(ubyte)[])"\x01`\x00";
+    assert(!wire_equal(at_sign, backtick));
+
+    ubyte[64] room;
+    ByteWriter b = ByteWriter(room[]);
+    assert(!put_labels(b, "a..b"));
+    b = ByteWriter(room[]);
+    assert(put_label(b, "AB.CD") && put_labels(b, "_x._udp") && b.data == cast(const(ubyte)[])"\x05AB.CD\x02_x\x04_udp");
+    MutableString!0 text;
+    name_text(instance, text);
+    assert(text[] == "ABCD\\.1234._matterc._udp.local");
 }
