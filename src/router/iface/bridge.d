@@ -16,6 +16,8 @@ import router.iface;
 import router.iface.address_table;
 import router.iface.ethernet;
 import router.iface.vlan;
+version (bridge_snooping)
+    import router.iface.bridge_snooping;
 
 nothrow @nogc:
 
@@ -47,10 +49,17 @@ void register_bridge_offload_hooks(PortsChangedHook ports_changed, CpuPromiscHoo
 // The attachment appears in both: it is where the domains meet.
 class BridgeInterface : EthernetStation
 {
+    version (bridge_snooping)
+        private alias SnoopingProperties = AliasSeq!(Prop!("igmp-snooping", igmp_snooping),
+                                                     Prop!("dhcp-snooping", dhcp_snooping));
+    else
+        private alias SnoopingProperties = AliasSeq!();
+
     alias Properties = AliasSeq!(Prop!("vlan-filtering", vlan_filtering),
                                  Prop!("pvid", pvid),
                                  Prop!("ingress-filtering", ingress_filtering),
-                                 Prop!("untagged-egress", untagged_egress));
+                                 Prop!("untagged-egress", untagged_egress),
+                                 SnoopingProperties);
 nothrow @nogc:
 
     enum type_name = "bridge";
@@ -140,9 +149,50 @@ nothrow @nogc:
         mark_set!(typeof(this), "untagged-egress")();
     }
 
+    version (bridge_snooping)
+    {
+        final bool igmp_snooping() const pure
+            => _igmp_snooping;
+        final void igmp_snooping(bool value)
+        {
+            _igmp_snooping = value;
+            _snoop.clear();
+            mark_set!(typeof(this), "igmp-snooping")();
+        }
+
+        final bool dhcp_snooping() const pure
+            => _dhcp_snooping;
+        final const(char)[] dhcp_snooping(bool value)
+        {
+            _dhcp_snooping = value;
+            ports_changed();
+            foreach (ref m; _members)
+            {
+                if (value && m.offloaded)
+                {
+                    _dhcp_snooping = false;
+                    return "the kernel did not release the bridge's ports";
+                }
+            }
+            mark_set!(typeof(this), "dhcp-snooping")();
+            return null;
+        }
+    }
+
     // API...
 
     // --- kernel-bridge offload seam (driver.linux.bridge drives this) ---
+
+    // the kernel would forward these frames without our checks
+    final bool software_only() const pure
+    {
+        version (bridge_snooping)
+        {
+            if (_dhcp_snooping)
+                return true;
+        }
+        return _vlan_filtering;
+    }
 
     final size_t member_count() const
         => _members.length;
@@ -154,6 +204,8 @@ nothrow @nogc:
     // member stays in _members, keeping port indices and the address table stable).
     final void set_member_offloaded(BaseInterface iface, bool offloaded)
     {
+        version (bridge_snooping)
+            _snoop.clear();     // reports the kernel forwards don't all reach us
         foreach (ref m; _members)
         {
             if (m.iface is iface)
@@ -409,6 +461,19 @@ protected:
                 goto drop_packet;
         }
 
+        version (bridge_snooping)
+        {
+            if (_dhcp_snooping && !port.trusted && may_be_dhcp_server(packet))
+            {
+                if (packet.creation_time >= _next_dhcp_warning)
+                {
+                    log.warning("dropping DHCP server traffic from untrusted port ", port.interface_name);
+                    _next_dhcp_warning = packet.creation_time + 10.seconds;
+                }
+                goto drop_packet;
+            }
+        }
+
         src_address = source_address(packet);
         if (!src_address.is_multicast_address)
             _address_table.insert(src_address, src_port);
@@ -483,6 +548,14 @@ private:
                 continue;
             _members.remove(i);
             _address_table.remove_port(cast(ubyte)i, _cpu_port);
+            version (bridge_snooping)
+            {
+                // the first port past the limit has just come within it, with its listeners unknown
+                if (_members.length >= _snoop.max_ports)
+                    _snoop.clear();
+                else
+                    _snoop.remove_port(cast(ubyte)i);
+            }
             foreach (j; i .. _members.length)
                 if (auto iface = _members[j].iface)
                     iface.set_master(ObjectRef!BaseInterface(this), cast(byte)j);
@@ -603,6 +676,13 @@ private:
     BridgePortConfig _bridge_port = BridgePortConfig(1, false, true);
     Array!(ObjectRef!BridgePort) _members;
     AddressTable _address_table;
+    version (bridge_snooping)
+    {
+        bool _igmp_snooping;
+        bool _dhcp_snooping;
+        MonoTime _next_dhcp_warning;
+        MulticastSnoop _snoop;
+    }
 
     TagTracking* _tracking_free;
     TagTracking* _tracking_active;
@@ -691,6 +771,19 @@ private:
         packet_free(packet);    // not a member of this vlan
     }
 
+    ulong flood_ports(const(Packet)* packet, ubyte src_port, ulong address)
+    {
+        version (bridge_snooping)
+        {
+            if (_igmp_snooping && packet.type == PacketType.ethernet && address.is_multicast_address)
+                return _snoop.flood_ports(packet, src_port, address);
+        }
+        return ulong.max;
+    }
+
+    static bool floods_to(ulong ports, size_t port) pure
+        => port >= 64 || (ports >> port) & 1;
+
     void send(Packet* packet, ubyte src_port) nothrow @nogc
     {
         if (!running)
@@ -740,9 +833,10 @@ private:
         }
 
         // broadcast, or unknown destination: flood within the packet's switching domain
+        ulong ports = flood_ports(packet, src_port, address);
         foreach (i, ref member; _members)
         {
-            if (i == src_port || member.offloaded || !member.iface.running)
+            if (i == src_port || !floods_to(ports, i) || member.offloaded || !member.iface.running)
                 continue;
             bool eth_member = (member.iface.caps & InterfaceCaps.ethernet) != 0;
             if (eth_member != is_eth)
@@ -847,6 +941,7 @@ private:
 
         TagTracking* tracking = alloc_tracking();
         bool any_succeeded = false;
+        ulong ports;
 
         ulong address = destination_address(packet);
         if (!address.is_multicast_address)
@@ -913,10 +1008,11 @@ private:
         }
 
         // broadcast / unknown destination: flood within the packet's switching domain
+        ports = flood_ports(packet, _local_port, address);
         foreach (i, ref member; _members)
         {
             bool eth_member = (member.iface.caps & InterfaceCaps.ethernet) != 0;
-            if (!member.iface.running || member.offloaded || eth_member != is_eth)
+            if (!floods_to(ports, i) || !member.iface.running || member.offloaded || eth_member != is_eth)
                 continue;
 
             StackPacket outgoing;
@@ -991,11 +1087,17 @@ private struct BridgePortConfig
 
 final class BridgePort : BaseObject
 {
+    version (bridge_snooping)
+        private alias SnoopingProperties = AliasSeq!(Prop!("trusted", trusted));
+    else
+        private alias SnoopingProperties = AliasSeq!();
+
     alias Properties = AliasSeq!(Prop!("bridge", bridge),
                                  Prop!("interface", interface_name),
                                  Prop!("pvid", pvid),
                                  Prop!("ingress-filtering", ingress_filtering),
-                                 Prop!("untagged-egress", untagged_egress));
+                                 Prop!("untagged-egress", untagged_egress),
+                                 SnoopingProperties);
 nothrow @nogc:
 
     ~this() {}
@@ -1105,6 +1207,17 @@ nothrow @nogc:
         changed();
     }
 
+    version (bridge_snooping)
+    {
+        bool trusted() const pure
+            => _trusted;
+        void trusted(bool value)
+        {
+            _trusted = value;
+            mark_set!(typeof(this), "trusted")();
+        }
+    }
+
 protected:
     override bool validate() const
         => bridge.length && interface_name.length;
@@ -1115,6 +1228,8 @@ private:
     ObjectRef!BaseInterface _iface;
     BridgePortConfig _config;
     bool offloaded;
+    version (bridge_snooping)
+        bool _trusted;
 
     BaseInterface iface()
         => _iface;
@@ -1202,6 +1317,8 @@ nothrow @nogc:
     {
         g_app.console.register_collection!BridgeInterface();
         g_app.console.register_collection!BridgePort();
+        version (bridge_snooping)
+            g_app.console.register_command!(mdb_print, "print")("/interface/bridge/mdb", &this);
         Collection!BridgePort().subscribe(&ports_changed);
         register_object_lifecycle_handler(&endpoint_changed);
     }
@@ -1217,6 +1334,41 @@ nothrow @nogc:
             port.unsubscribe(&port_changed);
         Collection!BridgePort().unsubscribe(&ports_changed);
         unregister_object_lifecycle_handler(&endpoint_changed);
+    }
+
+    version (bridge_snooping)
+    CommandState mdb_print(Session session)
+    {
+        import manager.console.table;
+        import urt.mem.temp : tconcat;
+
+        Table t;
+        t.add_column("bridge");
+        t.add_column("group");
+        t.add_column("vid", Table.TextAlign.right);
+        t.add_column("port");
+        t.add_column("expires", Table.TextAlign.right);
+
+        MonoTime now = getTime();
+        foreach (bridge; Collection!BridgeInterface().values)
+        {
+            foreach (ref g; bridge._snoop.groups)
+            {
+                ushort vid = (g.address & network_address_vid_mask) >> 48;
+                foreach (ref m; g.members)
+                {
+                    if (now >= m.expiry)
+                        continue;
+                    t.add_row();
+                    t.cell(bridge.name[]);
+                    t.cell(tconcat(MACAddress.from_ul(g.address)));
+                    t.cell(vid ? tconcat(vid) : "");
+                    t.cell(bridge._members[m.port].interface_name);
+                    t.cell(tconcat((m.expiry - now).as!"seconds", "s"));
+                }
+            }
+        }
+        return print_table(session, t);
     }
 
 private:
@@ -1580,6 +1732,82 @@ unittest
             second_port.destroy();
             second.destroy();
         }
+    }
+
+    version (bridge_snooping)
+    {
+        import urt.hash : internet_checksum;
+
+        static immutable string[4] host_names = ["bridge-test-snoop-a", "bridge-test-snoop-b", "bridge-test-snoop-c", "bridge-test-snoop-d"];
+        static immutable string[4] port_names = ["bridge-test-snoop-pa", "bridge-test-snoop-pb", "bridge-test-snoop-pc", "bridge-test-snoop-pd"];
+        master = Collection!BridgeInterface().create("bridge-test-snoop");
+        master.igmp_snooping = true;
+        master.dhcp_snooping = true;
+        TestPort[4] hosts;
+        BridgePort[4] ports;
+        foreach (i; 0 .. 4)
+        {
+            hosts[i] = Collection!TestPort().create(host_names[i]);
+            ports[i] = Collection!BridgePort().alloc(port_names[i]);
+            assert(ports[i].bridge(master.name[]) is null);
+            assert(ports[i].interface_name(hosts[i].name[]) is null);
+            Collection!BridgePort().add(ports[i]);
+            hosts[i].start();
+        }
+
+        static immutable ubyte[4] group = [239, 1, 2, 3];
+        MonoTime now = getTime();
+        uint carry(uint host, ubyte protocol, ubyte type, ubyte port, MACAddress dst)
+        {
+            ubyte[28] ip;
+            ip[0] = 0x45;
+            ip[3] = ip.length;
+            ip[9] = protocol;
+            ip[20] = type;
+            ip[21] = port;
+            if (type != 0x11)
+                ip[24 .. 28] = group[];
+            ushort sum = internet_checksum(ip[20 .. 28]);
+            ip[22] = cast(ubyte)(sum >> 8);
+            ip[23] = cast(ubyte)sum;
+            StackPacket sent;
+            ref eth = sent.init!Ethernet(ip[], now);
+            eth.dst = dst;
+            eth.src = MACAddress(2, 0, 0, 0, 0, cast(ubyte)host);
+            eth.ether_type = EtherType.ip4;
+            uint[4] earlier;
+            foreach (i, h; hosts)
+                earlier[i] = h.sends;
+            hosts[host].receive(&sent.packet);
+            uint reached;
+            foreach (i, h; hosts)
+                reached |= (h.sends - earlier[i]) << i;
+            return reached;
+        }
+
+        MACAddress group_mac = MACAddress(0x01, 0x00, 0x5E, 1, 2, 3);
+        assert(carry(1, 2, 0x11, 0, group_mac) == 0b1101);
+        assert(carry(2, 2, 0x16, 0, group_mac) == 0b0010);
+        now = now + 10.seconds;
+        assert(carry(1, 17, 0, 0, group_mac) == 0b0100);
+        assert(carry(3, 17, 0, 0, group_mac) == 0b0110);
+        assert(carry(1, 17, 0, 0, MACAddress.broadcast) == 0b1101);
+
+        assert(carry(3, 17, 0, 67, MACAddress.broadcast) == 0);
+        ports[3].trusted = true;
+        assert(carry(3, 17, 0, 67, MACAddress.broadcast) == 0b0111);
+
+        ports[0].destroy();
+        assert(carry(1, 17, 0, 0, group_mac) == 0b0100);
+        assert(carry(3, 17, 0, 0, group_mac) == 0b0110);
+        assert(master._members[master._snoop.groups[0].members[0].port].interface_name == host_names[2]);
+
+        ports[1].destroy();
+        ports[2].destroy();
+        ports[3].destroy();
+        foreach (h; hosts)
+            h.destroy();
+        master.destroy();
     }
     member.destroy();
 }
