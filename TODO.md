@@ -1073,10 +1073,9 @@ one primitive (most belong in urt) and its copies deleted:
   carry the backend's status into `tx_complete` so the warning names it.
 
 - **EZSP coordinator follow-ups** (review of the role split, 2026-12-10): a `zb-router` on an EZSP
-  interface still fails with "router mode is not implemented". Nothing makes the NCP leave its
-  network; a command to do it needs LeaveNetwork, ClearKeyTable, ClearTransientLinkKeys,
-  TokenFactoryReset and ResetNode in turn, and must hold off a router that would claim the interface
-  meanwhile. An NCP joined by another interface since this one registered its
+  interface still fails with "router mode is not implemented". The network key and the secret behind
+  the link keys can be neither backed up nor supplied, so replacing the NCP means pairing every
+  device again. An NCP joined by another interface since this one registered its
   endpoints is taken as holding this one's. The coordinator subscribes to APS packets at its own startup, so frames
   between the interface coming up and the coordinator starting are missed. `get_child_data` now needs
   a running coordinator, and the NETWORK UP log lost the stack type. Bring-up opens joining with
@@ -1088,8 +1087,7 @@ one primitive (most belong in urt) and its copies deleted:
   coordinator is set. Every interface bounce makes
   the router release and reclaim it, and in between the interface can fail once with the router
   firmware error. The extended timeout sync yields inside `foreach` over `nodes_by_eui`, so a node
-  added or removed meanwhile corrupts the iteration, and `remove_all_nodes` frees the node it is
-  iterating (reached when `network_formed` sees a new extended PAN id).
+  added or removed meanwhile corrupts the iteration.
 
 - **Expose scheduling validation metrics**: queue wait by PCP, deadline promotions and
   expiries, queue rejection and DEI eviction counts, reserved-slot dispatches,

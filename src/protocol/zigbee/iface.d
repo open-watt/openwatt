@@ -91,6 +91,10 @@ nothrow @nogc:
 
     void extend_timeout(EUI64 eui) {}
 
+    // leaves the network it is on and forms another
+    bool form_network()
+        => false;
+
     abstract void resolve_sender(ushort pan_id, ushort sender);
 
     abstract ushort pan_id() const pure;
@@ -226,6 +230,9 @@ nothrow @nogc:
     {
         _router = value;
     }
+
+    bool form_network()
+        => running && _backend && _backend.form_network();
 
     package inout(ZigbeeCoordinator) coordinator() inout pure
         => dyn_cast!ZigbeeCoordinator(_router);
