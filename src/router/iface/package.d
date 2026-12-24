@@ -2,6 +2,7 @@ module router.iface;
 
 import urt.array;
 import urt.conv;
+import urt.driver.wifi : WifiScanResult;
 import urt.inet : AddressFamily, InetAddress, InetScopeProvider, register_inet_scope_provider;
 import urt.lifetime;
 import urt.map;
@@ -91,6 +92,40 @@ alias MessageCallback = void delegate(int msg_handle, MessageState state) nothro
 alias IncomingPacketHandler = void delegate(Packet* p, BaseInterface i) nothrow @nogc;
 // Submit a frame through forward() if tx_ready admits its class; a turn admits one. Return true to be invited again.
 alias TxHandler = bool delegate(BaseInterface sink) nothrow @nogc;
+
+struct WpanNetwork
+{
+    ubyte[8] extended_pan_id;
+    ushort pan_id;
+    ubyte lqi;
+    bool allow_join;
+}
+
+struct ScanResult
+{
+    enum Kind : ubyte
+    {
+        wifi,
+        wpan,
+        peak,
+        noise_floor,
+        strongest_ap,
+    }
+
+    Kind kind;
+    byte dbm;
+    ushort channel;
+    union
+    {
+        const(WifiScanResult)* wifi;
+        const(WpanNetwork)* wpan;
+    }
+}
+
+// Told of each result as it is heard, then of a null one as the scan ends, ok telling whether it ran to completion.
+alias ScanResultHandler = void delegate(const(ScanResult)* result, bool ok) nothrow @nogc;
+
+enum has_radio_scan = has!"zigbee" || (has!"wifi_radio" && has!"shell");
 
 // Embedded in its producer, which must not move while it waits.
 struct TxWaiter
@@ -1216,6 +1251,87 @@ private:
     }
 }
 
+abstract class RadioInterface : BaseInterface
+{
+nothrow @nogc:
+
+    ~this() {}
+
+    static if (has_radio_scan)
+    {
+        // No channels asks for all of them, and no dwell for the radio's own.
+        final bool start_radio_scan(bool energy, scope const(ushort)[] channels, Duration dwell, ScanResultHandler handler)
+        {
+            if (!running || _scan_active)
+                return false;
+            _scan_active = true;
+            _scan_handler = handler;
+            if (begin_radio_scan(energy, channels, dwell))
+                return true;
+            _scan_active = false;
+            _scan_handler = null;
+            return false;
+        }
+
+        // The handler hears no more. The radio may take a while to be free for another scan.
+        final void cancel_radio_scan()
+        {
+            _scan_handler = null;
+            if (_scan_active)
+                stop_radio_scan();
+        }
+    }
+
+protected:
+    this(const CollectionTypeInfo* type_info, CID id, ObjectFlags flags = ObjectFlags.none)
+    {
+        super(type_info, id, flags);
+    }
+
+    static if (has_radio_scan)
+    {
+        abstract bool begin_radio_scan(bool energy, scope const(ushort)[] channels, Duration dwell);
+
+        // end_radio_scan follows once the radio is free
+        abstract void stop_radio_scan();
+
+        final void report_scan(ScanResult.Kind kind, ushort channel, byte dbm, const(void)* network = null)
+        {
+            if (!_scan_handler)
+                return;
+            ScanResult r;
+            r.kind = kind;
+            r.dbm = dbm;
+            r.channel = channel;
+            r.wifi = cast(const(WifiScanResult)*)network;
+            _scan_handler(&r, true);
+        }
+
+        final void end_radio_scan(bool ok)
+        {
+            ScanResultHandler handler = _scan_handler;
+            _scan_active = false;
+            _scan_handler = null;
+            if (handler)
+                handler(null, ok);
+        }
+
+        override void offline()
+        {
+            super.offline();
+            if (_scan_active)
+            {
+                stop_radio_scan();
+                end_radio_scan(false);
+            }
+        }
+
+    private:
+        ScanResultHandler _scan_handler;
+        bool _scan_active;
+    }
+}
+
 // Zone ids (InetAddress.scope_id): an OpenWatt interface's collection slot, or foreign_scope | host
 // index for a link OpenWatt does not manage. Contract: docs/wip/NETWORKING.draft.md, "Interface scope ids".
 enum uint foreign_scope = 0x8000_0000;
@@ -1324,6 +1440,8 @@ nothrow @nogc:
         g_app.console.register_command!(ping, "ping")("/", &this);
         g_app.console.register_command!(mac_discover, "discover")("/interface/ethernet", &this);
         g_app.console.register_command!locate("/interface", &this);
+        static if (has_radio_scan)
+            g_app.console.register_command!scan("/interface", &this);
     }
 
     void deinit()
@@ -1487,6 +1605,84 @@ nothrow @nogc:
             return;
         }
         iface.locate(duration ? duration.value : Duration.max);
+    }
+
+    static if (has_radio_scan)
+    {
+        RadioScanState scan(Session session, RadioInterface iface, Nullable!(ushort[]) channels, Nullable!Duration dwell, Nullable!bool energy)
+        {
+            RadioScanState state = alloc!RadioScanState(session, iface);
+            if (!iface.start_radio_scan(energy ? energy.value : false, channels ? channels.value : null, dwell ? dwell.value : Duration.zero, &state.on_result))
+                state.on_result(null, false);
+            return state;
+        }
+
+        static final class RadioScanState : CommandState
+        {
+        nothrow @nogc:
+
+            this(Session session, RadioInterface iface)
+            {
+                super(session, null);
+                _iface = iface;
+            }
+
+            ~this()
+            {
+                stop(CommandCompletionState.cancelled);
+            }
+
+            override CommandCompletionState update()
+                => _state;
+
+            override void request_cancel()
+            {
+                stop(CommandCompletionState.cancelled);
+            }
+
+        private:
+            ObjectRef!RadioInterface _iface;
+            CommandCompletionState _state = CommandCompletionState.in_progress;
+
+            void stop(CommandCompletionState state)
+            {
+                if (_state != CommandCompletionState.in_progress)
+                    return;
+                _state = state;
+                if (RadioInterface i = _iface.get)
+                    i.cancel_radio_scan();
+            }
+
+            void on_result(const(ScanResult)* r, bool ok)
+            {
+                if (!r)
+                {
+                    if (!ok)
+                        session.write_line("scan failed");
+                    _state = ok ? CommandCompletionState.finished : CommandCompletionState.error;
+                    return;
+                }
+                session.writef("channel {0}: {1}dBm ", r.channel, r.dbm);
+                final switch (r.kind)
+                {
+                    case ScanResult.Kind.wifi:
+                        session.write_line(MACAddress(r.wifi.bssid), " '", r.wifi.ssid, '\'');
+                        break;
+                    case ScanResult.Kind.wpan:
+                        session.writef("PAN {0,04x} ({1, 0}) lqi {2}{' allow-join', ?3}\n", r.wpan.pan_id, cast(void[])r.wpan.extended_pan_id[], r.wpan.lqi, r.wpan.allow_join);
+                        break;
+                    case ScanResult.Kind.peak:
+                        session.write_line("peak");
+                        break;
+                    case ScanResult.Kind.noise_floor:
+                        session.write_line("noise floor");
+                        break;
+                    case ScanResult.Kind.strongest_ap:
+                        session.write_line("strongest AP");
+                        break;
+                }
+            }
+        }
     }
 
     void led_created(Element* e, ElementLifecycleEvent event)
