@@ -572,7 +572,8 @@ private:
 
     void radio_state_change(ActiveObject, StateSignal signal)
     {
-        if (signal == StateSignal.offline && running)
+        // The radio forgets what was asked of it, so an interface that is still starting has to ask again.
+        if (signal == StateSignal.offline)
             restart();
     }
 }
@@ -648,6 +649,32 @@ unittest
 
         override int wire_send(const(ubyte)[] frame)
             => -1;
+
+        override CompletionStatus startup()
+        {
+            auto result = super.startup();
+            if (result != CompletionStatus.complete)
+                return result;
+            if (!asked)
+                ++requests;
+            asked = true;
+            return joins ? CompletionStatus.complete : CompletionStatus.continue_;
+        }
+
+        override CompletionStatus shutdown()
+        {
+            asked = false;
+            return super.shutdown();
+        }
+
+        bool asked, joins;
+        uint requests;
+    }
+
+    static void settle()
+    {
+        foreach (i; 0 .. 8)
+            Collection!BaseInterface().update_all();
     }
 
     auto radio = Collection!TestRadio().create("wifi-test-radio");
@@ -672,6 +699,16 @@ unittest
     String[1] services = [StringLit!"wifi"];
     secret.services = services[];
     assert(station.validate());
+
+    // A radio that restarts makes a station that is still joining start again.
+    settle();
+    assert(radio.running && !station.running && station.requests == 1);
+    radio.restart();
+    settle();
+    assert(radio.running && !station.running && station.requests == 2);
+    station.joins = true;
+    settle();
+    assert(station.running && station.requests == 2);
 
     secret.destroy();
     assert(!station.validate() && station.status_message() == "secret does not exist");
