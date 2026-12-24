@@ -390,8 +390,8 @@ TCPConnection* tcp_connect(InetAddress remote, TCPRecvHandler on_recv, TCPEventH
 {
     version (UseInternalIPStack)
     {
-        if (remote.family != AddressFamily.ipv4 && remote.family != AddressFamily.ether)
-            return null;     // TODO: ipv6
+        if (!stack_carries_tcp(remote.family))
+            return null;
         if (remote.family == AddressFamily.ether)
         {
             if (local && local.family == AddressFamily.ether && !local.addr_any)
@@ -409,6 +409,8 @@ TCPConnection* tcp_connect(InetAddress remote, TCPRecvHandler on_recv, TCPEventH
             pcb.local = *local;
         else if (remote.family == AddressFamily.ether)
             pcb.local = InetAddress(zero_mac, 0);
+        else if (remote.family == AddressFamily.ipv6)
+            pcb.local = InetAddress(IPv6Addr.any, 0);
         else
             pcb.local = InetAddress(IPAddr.any, 0);
         if (pcb.local.port == 0)
@@ -503,8 +505,8 @@ TCPListener* tcp_listen(InetAddress local, TCPAcceptHandler on_accept)
 {
     version (UseInternalIPStack)
     {
-        if (local.family != AddressFamily.ipv4 && local.family != AddressFamily.ether)
-            return null;     // TODO: ipv6
+        if (!stack_carries_tcp(local.family))
+            return null;
         if (local.family == AddressFamily.ether)
         {
             if (!local.addr_any)
@@ -2993,6 +2995,9 @@ version (UseInternalIPStack)
 
     __gshared IPStack* _stack_ptr;
     __gshared ushort _next_tcp_port = 49_152;
+
+    bool stack_carries_tcp(AddressFamily family) pure
+        => family == AddressFamily.ipv4 || family == AddressFamily.ether || (has!"inet6" && family == AddressFamily.ipv6);
 
     ushort allocate_tcp_port()
     {
