@@ -46,6 +46,30 @@ enum MDNSEvent : ubyte
 // A failed set's handles are freed when the handler returns; a withdrawn host or service stays valid until it is removed.
 alias MDNSEventHandler = void delegate(MDNSAdvert* advert, MDNSEvent event, MDNSHost* host, MDNSService* service) nothrow @nogc;
 
+// Names and PTR/SRV targets are expanded wire names. Copy retained bytes before returning.
+// A null result ends the request. Its handle is already invalid at that point, and its link may have been destroyed.
+// A handler may make and cancel requests. A new request starts with the next packet.
+alias MDNSHandler = void delegate(const(MDNSResult)*) nothrow @nogc;
+
+struct MDNSResult
+{
+    BaseInterface link;
+    const(ubyte)[] name;
+    const(ubyte)[] data;
+    uint ttl;
+    DNSType type;
+    DNSSection section;
+}
+
+struct MDNSRequest
+{
+private:
+    MDNSRequest* next;
+    Question* question;
+    MDNSHandler handler;
+    ulong deadline;
+}
+
 struct MDNSAdvert
 {
 private:
@@ -96,6 +120,20 @@ nothrow @nogc:
     void update()
     {
         Collection!MDNSServer().update_all();
+    }
+
+private:
+
+    void wake(MonoTime when)
+    {
+        g_app.cancel(&timer);
+        if (when)
+            g_app.schedule(when, &timer);
+    }
+
+    void timer(MonoTime)
+    {
+        mdns.tick(getTime());
     }
 }
 
@@ -176,7 +214,6 @@ protected:
         {
             mdns.stop();
             Collection!IPv6Address().unsubscribe(&address_event);
-            g_app.cancel(&timer);
             ep.close();
             ep = null;
         }
@@ -217,9 +254,7 @@ protected:
 
     void wake(MonoTime when)
     {
-        g_app.cancel(&timer);
-        if (when)
-            g_app.schedule(when, &timer);
+        MDNSModule.module_state.wake(when);
     }
 
     MonoTime clock()
@@ -232,11 +267,6 @@ private:
     String active_name;
     const(char)[] failure;
     UDPEndpoint* ep;
-
-    void timer(MonoTime)
-    {
-        mdns.tick(getTime());
-    }
 
     void recv(UDPEndpoint*, const(void)[] data, ref UDPReceiveInfo info)
     {
@@ -365,36 +395,149 @@ nothrow @nogc:
     MDNSHost device;
     uint deferred_due;
     uint zone;
-    uint adverts;
+    uint users;
     uint device_users;
     bool deferred;
     bool joined;
+}
+
+struct KnownAnswer
+{
+    KnownAnswer* next;
+    Array!ubyte data;
+    ulong received;
+    uint ttl;
+    DNSType type;
+}
+
+struct Question
+{
+nothrow @nogc:
+
+    LinkState* link;
+    Array!ubyte name;
+    KnownAnswer* known;
+    uint users;
+    uint due;
+    uint interval;
+    uint size;
+    DNSType type;
+    bool answered;
+
+    bool matches(ref const DNSReader rd, ref const DNSRecord rec) const
+        => (type == DNSType.ANY || type == rec.type) && name_equal(rd.message, rec.name, name[]);
+
+    void reset(uint now)
+    {
+        while (known)
+            forget(&known);
+        due = jitter(now, 20, 101);
+        interval = 1000;
+    }
+
+    void forget(KnownAnswer** slot)
+    {
+        KnownAnswer* a = *slot;
+        *slot = a.next;
+        size -= 12 + a.data.length;
+        free(a);
+    }
+
+    void remember(DNSType type, const(ubyte)[] data, uint ttl, ulong ticks)
+    {
+        KnownAnswer** slot = &known;
+        while (*slot && ((*slot).type != type || (*slot).data[] != data))
+            slot = &(*slot).next;
+        if (!ttl)
+        {
+            if (*slot)
+                forget(slot);
+            return;
+        }
+        if (!*slot)
+        {
+            // Bound retained data by what can fit in one known-answer section.
+            if (size + 12 + data.length > max_message)
+                return;
+            *slot = alloc!KnownAnswer();
+            (*slot).type = type;
+            (*slot).data ~= data;
+            size += 12 + data.length;
+        }
+        (*slot).ttl = ttl;
+        (*slot).received = ticks;
+    }
 }
 
 struct Responder
 {
 nothrow @nogc:
 
+    // Zero timeout watches until cancelled. The caller owns expiry, including any TTL refresh.
+    // A new listener needs a fresh query even if another listener has already seen the answer.
+    MDNSRequest* request(const(ubyte)[] name, DNSType type, BaseInterface link, Duration timeout, MDNSHandler handler)
+    {
+        if (!link || !handler || !type || timeout.ticks < 0 || name.length < 2 || name.length > max_name)
+            return null;
+        size_t i;
+        while (i < name.length && name[i] && name[i] <= 63)
+            i += 1 + name[i];
+        if (i + 1 != name.length || name[i])
+            return null;
+
+        sync_time();
+        MDNSRequest* r = requests;
+        while (r && (r.question.link.object !is link || r.question.type != type || !wire_equal(r.question.name[], name)))
+            r = r.next;
+        Question* q = r ? r.question : alloc!Question();
+        if (!r)
+        {
+            q.link = acquire(link);
+            q.name ~= name;
+            q.type = type;
+        }
+        q.reset(now);
+        ++q.users;
+        r = alloc!MDNSRequest();
+        r.question = q;
+        r.handler = handler;
+        r.deadline = timeout ? ticks + timeout.ticks : 0;
+        r.next = requests;
+        requests = r;
+        rearm();
+        return r;
+    }
+
+    void cancel(MDNSRequest* r)
+    {
+        if (!r)
+            return;
+        MDNSRequest** slot = &requests;
+        while (*slot !is r)
+            slot = &(*slot).next;
+        *slot = r.next;
+        if (following is r)
+            following = r.next;
+        if (current is r)
+            current = null;
+        Question* q = r.question;
+        free(r);
+        if (!--q.users)
+        {
+            release(q.link);
+            while (q.known)
+                q.forget(&q.known);
+            free(q);
+        }
+        sync_time();
+        rearm();
+    }
+
     MDNSAdvert* open(BaseInterface link, MDNSEventHandler on_event)
     {
         if (!link || !on_event)
             return null;
-        LinkState* ls = links;
-        while (ls && ls.object !is link)
-            ls = ls.next;
-        if (!ls)
-        {
-            ls = alloc!LinkState();
-            ls.object = link;
-            ls.zone = link.scope_id;
-            ls.items = &ls.device.item;
-            ls.device.item.ttl = device_ttl;
-            configure(ls);
-            link.subscribe(&link_signal);
-            ls.next = links;
-            links = ls;
-        }
-        ++ls.adverts;
+        LinkState* ls = acquire(link);
         MDNSAdvert* p = alloc!MDNSAdvert();
         p.link = ls;
         p.on_event = on_event;
@@ -424,24 +567,7 @@ nothrow @nogc:
                 break;
             }
         }
-        if (--ls.adverts == 0)
-        {
-            for (LinkState** lp = &links; *lp; lp = &(*lp).next)
-            {
-                if (*lp is ls)
-                {
-                    *lp = ls.next;
-                    break;
-                }
-            }
-            if (BaseInterface link = ls.object)
-            {
-                link.unsubscribe(&link_signal);
-                if (ls.joined)
-                    transport.leave(link);
-            }
-            free(ls);
-        }
+        release(ls);
         free(p);
         rearm();
     }
@@ -610,12 +736,58 @@ private:
     MDNSServer transport;
     LinkState* links;
     MDNSAdvert* adverts;
+    MDNSRequest* requests;
+    MDNSRequest* current;
+    MDNSRequest* following;
     ulong ticks;
     uint now;
     uint armed;
     bool scheduled;
     bool refresh;
     bool reports;
+
+    LinkState* acquire(BaseInterface link)
+    {
+        LinkState* ls = links;
+        while (ls && ls.object !is link)
+            ls = ls.next;
+        if (!ls)
+        {
+            ls = alloc!LinkState();
+            ls.object = link;
+            ls.zone = link.scope_id;
+            ls.items = &ls.device.item;
+            ls.device.item.ttl = device_ttl;
+            configure(ls);
+            link.subscribe(&link_signal);
+            ls.next = links;
+            links = ls;
+        }
+        ++ls.users;
+        return ls;
+    }
+
+    void release(LinkState* ls)
+    {
+        if (--ls.users == 0)
+        {
+            for (LinkState** lp = &links; *lp; lp = &(*lp).next)
+            {
+                if (*lp is ls)
+                {
+                    *lp = ls.next;
+                    break;
+                }
+            }
+            if (BaseInterface link = ls.object)
+            {
+                link.unsubscribe(&link_signal);
+                if (ls.joined)
+                    transport.leave(link);
+            }
+            free(ls);
+        }
+    }
 
     void resume_prior(MDNSAdvert* p)
     {
@@ -683,6 +855,7 @@ private:
 
     void start(MDNSServer server)
     {
+        scheduled = false;
         transport = server;
         set_time(server.clock());
         for (LinkState* ls = links; ls; ls = ls.next)
@@ -697,6 +870,8 @@ private:
         transport.wake(MonoTime());
         transport = null;
         scheduled = false;
+        sync_time();
+        rearm();
     }
 
     void configure(LinkState* ls)
@@ -719,6 +894,9 @@ private:
                 return;
             ls.zone = ls.object.scope_id;
             ls.joined = true;
+            for (MDNSRequest* r = requests; r; r = r.next)
+                if (r.question.link is ls)
+                    r.question.reset(now);
         }
         for (MDNSAdvert* p = adverts; p; p = p.next)
             if (p.link is ls && p.phase == Phase.waiting)
@@ -769,9 +947,9 @@ private:
             return;
         if (signal == StateSignal.destroyed)
             ls.object = null;
+        sync_time();
         if (!transport)
-            return;
-        set_time(transport.clock());
+            return rearm();
         if (!ls.object || signal == StateSignal.offline || signal == StateSignal.link_down)
             suspend_link(ls);
         if (!ls.object || (!ls.joined && (signal == StateSignal.online || signal == StateSignal.link_up)))
@@ -803,7 +981,9 @@ private:
         {
             DNSReader rd = start;
             rd.skip_questions();
+            DNSReader answers = rd;
             scan(ls, rd, Match.response);
+            deliver(ls, answers);
         }
         rearm();
     }
@@ -819,6 +999,27 @@ private:
     {
         set_time(time);
         scheduled = false;
+        MDNSRequest* r = requests;
+        while (r)
+        {
+            if (!r.question.link.object || (r.deadline && r.deadline <= ticks))
+            {
+                MDNSHandler handler = r.handler;
+                cancel(r);
+                handler(null);
+                r = requests;
+                continue;
+            }
+            r = r.next;
+        }
+        if (!transport)
+            return rearm();
+        for (r = requests; r; r = r.next)
+        {
+            Question* q = r.question;
+            if (q.link.joined && q.interval && !before(now, q.due))
+                ask(q);
+        }
         if (refresh)
         {
             refresh = false;
@@ -896,8 +1097,7 @@ private:
 
     void sync_time()
     {
-        if (transport)
-            set_time(transport.clock());
+        set_time(transport ? transport.clock() : getTime());
     }
 
     void set_time(MonoTime time)
@@ -908,10 +1108,24 @@ private:
 
     void rearm()
     {
-        if (!transport)
-            return;
         int delay = int.max;
-        if (reports || refresh)
+        for (MDNSRequest* r = requests; r; r = r.next)
+        {
+            Question* q = r.question;
+            if (!q.link.object || (r.deadline && r.deadline <= ticks))
+                delay = 0;
+            else if (r.deadline)
+            {
+                long remaining = Duration(r.deadline - ticks).as!"msecs" + 1;
+                if (remaining < delay)
+                    delay = cast(int)remaining;
+                else if (delay == int.max)
+                    --delay;
+            }
+            if (q.link.joined && q.interval)
+                sooner(delay, now, q.due);
+        }
+        if (transport && (reports || refresh))
             delay = 0;
         for (MDNSAdvert* p = adverts; p; p = p.next)
             if (p.phase == Phase.probing)
@@ -930,7 +1144,11 @@ private:
             return;
         scheduled = pending;
         armed = next;
-        transport.wake(pending ? MonoTime(ticks) + delay.msecs : MonoTime());
+        MonoTime when = pending ? MonoTime(ticks) + delay.msecs : MonoTime();
+        if (transport)
+            transport.wake(when);
+        else if (g_app)
+            MDNSModule.module_state.wake(when);
     }
 
     void report(MDNSAdvert* p, MDNSEvent event)
@@ -1043,6 +1261,92 @@ private:
                 return false;
         }
         return true;
+    }
+
+    void ask(Question* q)
+    {
+        ubyte[max_message] buffer = void;
+        DNSWriter w = DNSWriter(buffer[], 0, 0);
+        w.question(q.name[], q.type, DNSClass.IN);
+        KnownAnswer** slot = &q.known;
+        while (*slot)
+        {
+            KnownAnswer* a = *slot;
+            long age = Duration(ticks - a.received).as!"seconds";
+            if (age * 2 >= a.ttl)
+            {
+                q.forget(slot);
+                continue;
+            }
+            auto mark = w.mark();
+            size_t at = w.record(q.name[], a.type, DNSClass.IN, a.ttl - cast(uint)age);
+            w.bytes(a.data[]);
+            w.end_record(DNSSection.answer, at);
+            if (w.fail)
+            {
+                w.rollback(mark);
+                break;
+            }
+            slot = &a.next;
+        }
+        InetAddress group = mdns_group(q.link);
+        transport.send(q.link.object, group, w.message());
+        q.due = now + q.interval;
+        if (q.interval < 1800000)
+            q.interval *= 2;
+        else
+            q.interval = 3600000;
+    }
+
+    void deliver(LinkState* ls, ref const DNSReader answers)
+    {
+        // Questions take the whole packet before any handler runs, so one that joins a question gets a query without these answers.
+        for (MDNSRequest* r = requests; r; r = r.next)
+            if (r.question.link is ls)
+                learn(r.question, answers);
+
+        // Both the current listener and its successor can disappear inside a handler.
+        for (current = requests; current; current = following)
+        {
+            following = current.next;
+            Question* q = current.question;
+            if (q.link !is ls || !q.answered)
+                continue;
+            DNSReader rd = answers;
+            while (current && ls.object && rd.more())
+            {
+                DNSRecord rec;
+                rd.record(rec);
+                if (rec.class_ != DNSClass.IN || rec.section == DNSSection.authority)
+                    continue;
+                if (rec.section != DNSSection.additional && !q.matches(rd, rec))
+                    continue;
+                ubyte[max_name] name = void;
+                ubyte[max_rdata] buffer = void;
+                MDNSResult result = MDNSResult(ls.object, name[0 .. name_at(rd.message, rec.name, name[])], record_data(rd.message, rec, buffer), rec.ttl, rec.type, rec.section);
+                current.handler(&result);
+            }
+        }
+    }
+
+    void learn(Question* q, ref const DNSReader answers)
+    {
+        q.answered = false;
+        DNSReader rd = answers;
+        while (rd.more())
+        {
+            DNSRecord rec;
+            rd.record(rec);
+            if (rec.class_ != DNSClass.IN || rec.section == DNSSection.authority || !q.matches(rd, rec))
+                continue;
+            q.answered = true;
+            ubyte[max_rdata] buffer = void;
+            // A flushed record completes its own type, but ANY may have others to come.
+            if (rec.flush && rec.ttl && q.type != DNSType.ANY)
+                q.interval = 0;
+            else if (q.interval && rec.section == DNSSection.answer)
+                q.remember(rec.type, record_data(rd.message, rec, buffer), rec.ttl, ticks);
+        }
     }
 
     bool send_probe(MDNSAdvert* p)
@@ -2111,6 +2415,264 @@ unittest
         w.bytes(b[0 .. length]);
         w.end_record(DNSSection.answer, at);
         r.receive(w.message(), from, InetAddress(to, mdns_port, 0, link.scope_id), link, t);
+    }
+
+    struct Listener
+    {
+    nothrow @nogc:
+
+        Responder* responder;
+        MDNSRequest* other;
+        Listener* follow;
+        Link destroy;
+        BaseInterface link;
+        Array!ubyte data;
+        DNSType type;
+        uint ttl;
+        uint records;
+        uint finished;
+
+        void result(const(MDNSResult)* value)
+        {
+            if (!value)
+            {
+                ++finished;
+                if (follow)
+                    responder.request(data[], DNSType.SRV, link, Duration(), &follow.result);
+                follow = null;
+                return;
+            }
+            ++records;
+            if (other)
+            {
+                responder.cancel(other);
+                other = null;
+            }
+            if (follow)
+            {
+                responder.request(value.data, DNSType.SRV, cast(BaseInterface)value.link, Duration(), &follow.result);
+                responder.request(value.name, value.type, cast(BaseInterface)value.link, Duration(), &follow.result);
+                follow = null;
+            }
+            link = cast(BaseInterface)value.link;
+            type = value.type;
+            ttl = value.ttl;
+            data.clear();
+            data ~= value.data;
+            if (destroy)
+            {
+                destroy.destroy();
+                destroy = null;
+            }
+        }
+    }
+
+    {
+        MonoTime time = t;
+        Harness net = create_harness("mdns-browse", time);
+        scope(exit) free(net);
+        Responder browser = Responder(net);
+        Listener a, b;
+        b.responder = &browser;
+        enum subtype = "_L123._sub._matterc._udp.local";
+        ubyte[max_name] owner, instance, host;
+        auto name = wire(subtype, owner);
+        auto target = wire("lamp._matterc._udp.local", instance);
+        auto device = wire("lamp.local", host);
+        auto pub = browser.open(link_a, &net.event);
+        assert(browser.add_service(pub, "ours", "_matterc._udp", null, 5540, null, null, 120.seconds));
+        assert(browser.publish(pub));
+        run(browser, time, 3.seconds);
+        assert(net.seen.length == 1);
+        net.sent.clear();
+        assert(!browser.request(name[0 .. $ - 1], DNSType.PTR, link_a, Duration(), &a.result));
+        auto watch = browser.request(name, DNSType.PTR, link_a, Duration(), &a.result);
+        auto second = browser.request(name, DNSType.PTR, link_b, 4.seconds, &b.result);
+        assert(watch && second && net.joined.length == 2);
+        watch.question.due = second.question.due = browser.now + 150;
+        run(browser, time, 150.msecs);
+        assert(net.sent.length == 2 && net.sent[0].link is link_b && net.sent[1].link is link_a);
+        query(browser, net, link_a, time, subtype, DNSType.PTR, mdns_port, "lamp._matterc._udp.local", 120);
+        assert(!a.records && !b.records);
+
+        InetAddress from = InetAddress(IPv6AddrLit!"fe80::99", mdns_port);
+        InetAddress group = InetAddress(mdns_address, mdns_port);
+        ubyte[512] buf;
+        DNSWriter w = DNSWriter(buf[], 0, DNSFlags.QR);
+        size_t at = w.record(name, DNSType.PTR, DNSClass.IN, 6);
+        w.put_name(target);
+        assert(w.length - at < target.length);
+        w.end_record(DNSSection.answer, at);
+        browser.receive(w.message(), from, group, link_a, time);
+        assert(a.records == 1 && a.link is link_a && a.data[] == target && !b.records);
+        run(browser, time, 1.seconds);
+        uint ttl;
+        assert(net.has(3, subtype, DNSType.PTR, DNSSection.answer, &ttl) && ttl == 5);
+        run(browser, time, 2.seconds);
+        assert(net.sent.length == 6 && !net.has(5, subtype, DNSType.PTR));
+        browser.cancel(second);
+        browser.receive(w.message(), from, group, link_a, time);
+        auto late = browser.request(name, DNSType.PTR, link_a, 1.seconds, &b.result);
+        run(browser, time, 150.msecs);
+        assert(net.sent.length == 7 && !net.has(6, subtype, DNSType.PTR));
+        browser.receive(w.message(), from, group, link_a, time);
+        assert(a.records == 3 && b.records == 1 && b.data[] == target);
+        b.other = watch;
+        w = DNSWriter(buf[], 0, DNSFlags.QR);
+        at = w.record(name, DNSType.PTR, DNSClass.IN, 0);
+        w.put_name(target);
+        w.end_record(DNSSection.answer, at);
+        at = w.record(name, DNSType.PTR, DNSClass.IN, 15);
+        w.put_name(target);
+        w.end_record(DNSSection.authority, at);
+        browser.receive(w.message(), from, group, link_a, time);
+        assert(!b.ttl && b.records == 2 && a.records == 3);
+        run(browser, time, 1.seconds);
+        assert(b.finished == 1 && !a.finished && !browser.requests && net.left.length == 1);
+
+        auto srv = browser.request(target, DNSType.SRV, link_a, Duration(), &a.result);
+        auto txt = browser.request(target, DNSType.TXT, link_a, Duration(), &a.result);
+        auto addr = browser.request(device, DNSType.AAAA, link_a, Duration(), &a.result);
+        browser.close(pub);
+        assert(net.left.length == 1);
+        run(browser, time, 150.msecs);
+        size_t sent = net.sent.length;
+        w = DNSWriter(buf[], 0, DNSFlags.QR);
+        at = w.record(target, DNSType.SRV, DNSClass.IN | 0x8000, 120);
+        w.bytes([0, 0, 0, 0, 21, 164]);
+        w.put_name(device);
+        w.end_record(DNSSection.answer, at);
+        browser.receive(w.message(), from, group, link_a, time);
+        assert(a.type == DNSType.SRV && a.data[6 .. $] == device);
+        static immutable ubyte[] binary = [3, 0, 255, 1];
+        w = DNSWriter(buf[], 0, DNSFlags.QR);
+        at = w.record(target, DNSType.TXT, DNSClass.IN | 0x8000, 120);
+        w.bytes(binary);
+        w.end_record(DNSSection.answer, at);
+        browser.receive(w.message(), from, group, link_a, time);
+        assert(a.type == DNSType.TXT && a.data[] == binary);
+        respond(browser, link_a, time, "lamp.local", IPv6AddrLit!"fe80::99", from);
+        assert(a.type == DNSType.AAAA && a.link is link_a && a.data.length == 16);
+        run(browser, time, 3.seconds);
+        assert(net.sent.length == sent);
+        browser.cancel(srv);
+        browser.cancel(txt);
+        browser.cancel(addr);
+        assert(!browser.links && net.left.length == 2);
+
+        {
+            Listener first, peer, joined;
+            first.responder = &browser;
+            browser.request(name, DNSType.PTR, link_a, Duration(), &peer.result);
+            browser.request(name, DNSType.PTR, link_a, 1.seconds, &first.result);
+            run(browser, time, 150.msecs);
+            sent = net.sent.length;
+            first.follow = &joined;
+            ubyte[512] burst;
+            DNSWriter answers = DNSWriter(burst[], 0, DNSFlags.QR);
+            foreach (label; [ target, device ])
+            {
+                at = answers.record(name, DNSType.PTR, DNSClass.IN | 0x8000, 120);
+                answers.put_name(label);
+                answers.end_record(DNSSection.answer, at);
+            }
+            browser.receive(answers.message(), from, group, link_a, time);
+            assert(first.records == 2 && peer.records == 2 && !joined.records);
+            run(browser, time, 150.msecs);
+            assert(net.sent.length == sent + 2, "requests made in a handler send their own queries");
+            foreach (i; sent .. sent + 2)
+            {
+                DNSReader rd;
+                DNSQuestion asked;
+                assert(rd.open(net.sent[i].message[]) && !rd.count[DNSSection.answer] && rd.question(asked));
+                assert(name_equal(rd.message, asked.name, asked.type == DNSType.SRV ? target : name));
+            }
+            browser.receive(answers.message(), from, group, link_a, time);
+            assert(joined.records == 2);
+            while (browser.requests.deadline == 0 && browser.requests.next)
+                browser.cancel(browser.requests);
+            first.follow = &joined;
+            run(browser, time, 1.seconds);
+            assert(first.finished == 1 && browser.requests && browser.requests.question.type == DNSType.SRV, "a handler can retry from its final result");
+            while (browser.requests)
+                browser.cancel(browser.requests);
+
+            {
+                Listener quitter, before, after, next;
+                quitter.responder = &browser;
+                browser.request(name, DNSType.PTR, link_a, Duration(), &before.result);
+                quitter.other = browser.request(name, DNSType.PTR, link_a, Duration(), &quitter.result);
+                browser.request(name, DNSType.PTR, link_a, Duration(), &after.result);
+                quitter.follow = &next;
+                browser.receive(answers.message(), from, group, link_a, time);
+                assert(quitter.records == 1 && before.records == 2 && after.records == 2 && !next.records);
+                browser.receive(answers.message(), from, group, link_a, time);
+                assert(quitter.records == 1 && !quitter.finished && before.records == 4 && next.records == 2);
+                while (browser.requests)
+                    browser.cancel(browser.requests);
+
+                foreach (replace; 0 .. 2)
+                {
+                    quitter = Listener(&browser);
+                    next = Listener();
+                    quitter.other = browser.request(name, DNSType.PTR, link_a, Duration(), &quitter.result);
+                    quitter.follow = replace ? &next : null;
+                    size_t left = net.left.length;
+                    browser.receive(answers.message(), from, group, link_a, time);
+                    assert(quitter.records == 1 && !quitter.finished && !next.records);
+                    assert(net.left.length == left + 1 && !browser.links == !replace, "cancelling the last request releases its link");
+                }
+                browser.receive(answers.message(), from, group, link_a, time);
+                assert(quitter.records == 1 && next.records == 2);
+                while (browser.requests)
+                    browser.cancel(browser.requests);
+            }
+
+            {
+                Listener any;
+                MDNSRequest* every = browser.request(device, DNSType.ANY, link_a, Duration(), &any.result);
+                run(browser, time, 150.msecs);
+                respond(browser, link_a, time, "lamp.local", IPv6AddrLit!"fe80::99", from);
+                assert(any.records == 1 && any.type == DNSType.AAAA);
+                sent = net.sent.length;
+                run(browser, time, 3.seconds);
+                assert(net.sent.length > sent && net.has(net.sent.length - 1, "lamp.local", DNSType.AAAA), "one type does not complete ANY");
+                DNSWriter v4 = DNSWriter(burst[], 0, DNSFlags.QR);
+                at = v4.record(device, DNSType.A, DNSClass.IN | 0x8000, 120);
+                v4.bytes([10, 0, 0, 1]);
+                v4.end_record(DNSSection.answer, at);
+                browser.receive(v4.message(), from, group, link_a, time);
+                assert(any.records == 2 && any.type == DNSType.A);
+                browser.cancel(every);
+            }
+
+            MDNSRequest* distant = browser.request(name, DNSType.PTR, link_a, 8640000.seconds, &first.result);
+            distant.question.interval = 0;
+            browser.rearm();
+            assert(browser.scheduled, "a deadline past the millisecond range still has a timer");
+            browser.cancel(distant);
+            assert(!browser.links);
+        }
+
+        Link temp = Collection!Link().create("mdns-destroy");
+        a.destroy = temp;
+        browser.request(target, DNSType.TXT, temp, Duration(), &a.result);
+        at = w.record(device, DNSType.AAAA, DNSClass.IN, 120);
+        w.bytes(address_bytes(IPv6AddrLit!"fe80::99")[]);
+        w.end_record(DNSSection.additional, at);
+        browser.receive(w.message(), from, group, temp, time);
+        run(browser, time, 50.msecs);
+        assert(a.finished == 1 && !browser.links && !browser.requests);
+        browser.stop();
+        temp = Collection!Link().create("mdns-wait");
+        browser.request(name, DNSType.PTR, temp, Duration(), &a.result);
+        browser.request(name, DNSType.PTR, link_b, 1.seconds, &b.result);
+        assert(browser.scheduled);
+        temp.destroy();
+        browser.tick(getTime());
+        assert(a.finished == 2 && b.finished == 1);
+        browser.tick(getTime() + 2.seconds);
+        assert(b.finished == 2 && !browser.links && !browser.scheduled);
     }
 
     InetAddress[1] addrs = [ InetAddress(IPv6AddrLit!"fe80::1", 0) ];
