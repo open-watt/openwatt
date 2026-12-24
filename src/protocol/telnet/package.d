@@ -34,4 +34,9 @@ nothrow @nogc:
         g_app.console.register_collection!TelnetServer();
         g_app.console.register_command!telnet("/tools", &this);
     }
+
+    void update()
+    {
+        Collection!TelnetServer().update_all();
+    }
 }
