@@ -648,22 +648,44 @@ public:
         size_t nest = b.nest_start(NL80211_ATTR_SCAN_SSIDS);
         b.put_bytes(1, cast(const(ubyte)[])cfg.ssid);
         b.nest_end(nest);
-        if (restrict_band)
+        if (restrict_band || cfg.channel)
         {
             size_t fnest = b.nest_start(NL80211_ATTR_SCAN_FREQUENCIES);
             ushort i = 0;
             foreach (f; _phy_caps.freqs[0 .. _phy_caps.nfreqs])
             {
-                if (band_for_freq(f) == cfg.band)
+                if ((!restrict_band || band_for_freq(f) == cfg.band) && (!cfg.channel || freq_to_channel(f) == cfg.channel))
                     b.put_u32(++i, f);
             }
             b.nest_end(fnest);
+            if (i == 0)
+                return false;
         }
         if (!nl_ack(_scan_cmd_fd, b, "TRIGGER_SCAN"))
             return false;
         _scan_handler = done;
+        _scan_channel = cfg.channel;
         _scanning = true;
         return true;
+    }
+
+    static if (has_radio_scan)
+    {
+        // the scan makes the driver survey its channels
+        protected override void energy_scan_done(scope const(WifiScanResult)[], bool ok)
+        {
+            end_radio_scan(ok && nl_dump(NL80211_CMD_GET_SURVEY, (const(ubyte)[] attrs) {
+                const(ubyte)[] info = find_attr(attrs, NL80211_ATTR_SURVEY_INFO);
+                const(ubyte)[] fr = find_attr(info, NL80211_SURVEY_INFO_FREQUENCY);
+                const(ubyte)[] noise = find_attr(info, NL80211_SURVEY_INFO_NOISE);
+                if (fr.length < 4 || noise.length < 1)
+                    return;
+                uint freq = *cast(const(uint)*)fr.ptr;
+                ubyte ch = freq_to_channel(freq);
+                if (ch && (band == WifiBand.any || band_for_freq(freq) == band) && (!_scan_channel || ch == _scan_channel))
+                    report_scan(ScanResult.Kind.noise_floor, ch, cast(byte)noise[0]);
+            }));
+        }
     }
 
 private:
@@ -673,6 +695,7 @@ private:
     ushort _nl_family;
     uint _scan_seq;
     ScanHandler _scan_handler;
+    ubyte _scan_channel;
     bool _scanning;
     bool _scan_fdwatch_registered;
     RawAdapter _monitor_raw;
@@ -1019,33 +1042,45 @@ private:
         if (!_scanning)
             return;
         WifiScanResult[32] results = void;
-        size_t n = dump_scan_results(results[]);
-        finish_scan(results[0 .. n], true);
+        size_t n;
+        bool ok = dump_scan_results(results[], n);
+        finish_scan(results[0 .. n], ok);
     }
 
     // Synchronous GET_SCAN dump of the kernel's cached BSS table -- fast (no
     // trigger). Used by the scan-completion path and by the CLI scan command.
-    size_t dump_scan_results(WifiScanResult[] buf)
+    bool dump_scan_results(WifiScanResult[] buf, out size_t n)
+    {
+        size_t count = 0;
+        bool ok = nl_dump(NL80211_CMD_GET_SCAN, (const(ubyte)[] attrs) {
+            if (count < buf.length && parse_bss(attrs, buf[count]))
+                ++count;
+        });
+        n = ok ? count : 0;
+        return ok;
+    }
+
+    // false unless the kernel sent the whole dump
+    bool nl_dump(ubyte cmd, scope void delegate(const(ubyte)[] attrs) nothrow @nogc entry)
     {
         if (_scan_cmd_fd < 0 || _nl_family == 0)
-            return 0;
+            return false;
         NlBuilder b;
-        b.start(_nl_family, NLM_F_REQUEST | NLM_F_DUMP, ++_scan_seq, NL80211_CMD_GET_SCAN);
+        b.start(_nl_family, NLM_F_REQUEST | NLM_F_DUMP, ++_scan_seq, cmd);
         b.put_u32(NL80211_ATTR_IFINDEX, _ifindex);
         const(void)[] msg = b.finish();
         sockaddr_nl k;
         k.nl_family = AF_NETLINK;
         if (sendto(_scan_cmd_fd, msg.ptr, msg.length, 0, &k, sockaddr_nl.sizeof) != cast(ptrdiff_t)msg.length)
-            return 0;
+            return false;
 
-        size_t count = 0;
-        bool done = false;
-        while (!done)
+        bool interrupted;
+        while (true)
         {
             ubyte[16_384] reply = void;
             ptrdiff_t n = recv(_scan_cmd_fd, reply.ptr, reply.length, 0);
             if (n <= 0)
-                break;
+                return false;
             const(ubyte)[] data = reply[0 .. cast(size_t)n];
             while (data.length >= nlmsghdr.sizeof)
             {
@@ -1053,23 +1088,21 @@ private:
                 uint len = mh.nlmsg_len;
                 if (len < nlmsghdr.sizeof || len > data.length)
                     break;
-                if (mh.nlmsg_type == NLMSG_DONE || mh.nlmsg_type == NLMSG_ERROR)
-                {
-                    done = true;
-                    break;
-                }
-                if (mh.nlmsg_type == _nl_family && len >= nlmsghdr.sizeof + genlmsghdr.sizeof && count < buf.length)
-                {
-                    if (parse_bss(data[nlmsghdr.sizeof + genlmsghdr.sizeof .. len], buf[count]))
-                        ++count;
-                }
+                // Drain an interrupted dump before the next request uses this socket.
+                interrupted |= (mh.nlmsg_flags & NLM_F_DUMP_INTR) != 0;
+                if (mh.nlmsg_type == NLMSG_ERROR)
+                    return false;
+                if (mh.nlmsg_type == NLMSG_DONE)
+                    return !interrupted && (len == nlmsghdr.sizeof ||
+                        (len >= nlmsghdr.sizeof + int.sizeof && *cast(const(int)*)(mh + 1) == 0));
+                if (mh.nlmsg_type == _nl_family && len >= nlmsghdr.sizeof + genlmsghdr.sizeof)
+                    entry(data[nlmsghdr.sizeof + genlmsghdr.sizeof .. len]);
                 uint aligned = (len + 3) & ~3u;
                 if (aligned >= data.length)
                     break;
                 data = data[aligned .. $];
             }
         }
-        return count;
     }
 
     // Kick a fresh broadcast scan without a completion handler; results land in
@@ -1272,9 +1305,11 @@ private:
 
     void refresh()
     {
-        _count = _radio.dump_scan_results(_results[]);
-        _radio.trigger_scan();
         _last_refresh = getSysTime();
+        if (_radio.scanning)
+            return;
+        _radio.dump_scan_results(_results[], _count);
+        _radio.trigger_scan();
     }
 }
 
@@ -1440,7 +1475,24 @@ unittest
         Collection!Session().update_all();
     }
     auto radio = Collection!LinuxWifiRadio().create("scan-test-radio", cast(ObjectFlags)(ObjectFlags.dynamic | ObjectFlags.disabled));
+    static struct Scan
+    {
+        bool failed;
+
+        void done(scope const(WifiScanResult)[] results, bool ok) nothrow @nogc
+        {
+            failed = !ok && !results.length;
+        }
+    }
+    Scan scan;
     auto view = alloc!WifiScanView(session, radio);
+    view._count = 1;
+    radio._scanning = true;
+    radio._scan_handler = &scan.done;
+    view.refresh();
+    assert(view.content_height == 1);
+    radio.deliver_scan_results();
+    assert(scan.failed && !radio.scanning && radio._scan_handler is null);
     radio.destroy();
     assert(view._radio is null);
     radio = Collection!LinuxWifiRadio().create("scan-test-radio", cast(ObjectFlags)(ObjectFlags.dynamic | ObjectFlags.disabled));

@@ -669,6 +669,12 @@ managed-item properties above:
 port can be found: for `duration`, or until it is run again with `duration=0`. It needs a running
 interface with an `led`.
 
+`/interface/scan iface=<interface> [channels=<list>] [dwell=<duration>] [energy=yes]` lists the
+networks a running WiFi or Zigbee radio can hear, on every channel or on those listed. A WiFi radio
+takes one listed channel at most. `dwell` is the time spent on each channel, where the radio lets
+OpenWatt choose. With `energy=yes` it reports a level for each channel instead: the peak heard by a
+Zigbee radio, the noise floor on Linux WiFi, or the strongest access point on other WiFi radios.
+
 `/interface/capture iface=<interface>` prints live packet headers and hex payloads.
 Use `type=` to select the kind of frame or datagram the interface passes to
 OpenWatt, such as `type=ethernet`, `type=can`, `type=udp`, or `type=raw`.

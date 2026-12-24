@@ -59,7 +59,7 @@ enum uint queue_timeout = 10_000; // milliseconds - safety net only; message_sen
 enum ieee802154_phy_bitrate = 250_000;
 
 
-final class ZigbeeInterface : BaseInterface
+final class ZigbeeInterface : RadioInterface
 {
     alias Properties = AliasSeq!(Prop!("ezsp-client", ezsp_client),
                                  Prop!("max-in-flight", max_in_flight),
@@ -89,6 +89,7 @@ nothrow @nogc:
             return StringResult.success;
         if (_subscribed)
         {
+            drop_scan();
             _ezsp_client.unsubscribe(&ezsp_state_change);
             set_ezsp_callbacks(false);
             if (is_coordinator)
@@ -249,6 +250,7 @@ protected:
 
         if (_subscribed)
         {
+            drop_scan();
             _ezsp_client.unsubscribe(&ezsp_state_change);
             if (is_coordinator)
                 _coordinator.subscribe_client(_ezsp_client, false);
@@ -273,6 +275,38 @@ protected:
             _network_status = EmberStatus.NETWORK_DOWN;
 
         return CompletionStatus.complete;
+    }
+
+    override bool begin_radio_scan(bool energy, scope const(ushort)[] channels, Duration dwell)
+    {
+        uint mask = channels.length ? 0 : 0x07FFF800;
+        foreach (c; channels)
+        {
+            if (c < 11 || c > 26)
+                return false;
+            mask |= 1u << c;
+        }
+        // the NCP listens for 2^n + 1 scan periods of 960 symbols
+        ubyte exponent = 3;
+        if (dwell > Duration.zero)
+        {
+            for (exponent = 0; exponent < 14 && ((1 << exponent) + 1) * 15_360 < dwell.as!"usecs"; ++exponent) {}
+        }
+        // set before the send, which can fail the request on the spot
+        _scan_wait = ScanWait.start | ScanWait.finish;
+        if (_ezsp_client.send_command!EZSP_StartScan(&scan_started, energy ? EzspNetworkScanType.ENERGY_SCAN : EzspNetworkScanType.ACTIVE_SCAN, mask, exponent, &_scan_wait))
+            return true;
+        _scan_wait = 0;
+        return false;
+    }
+
+    override void stop_radio_scan()
+    {
+        if (!(_scan_wait & ScanWait.finish) || (_scan_wait & ScanWait.stop))
+            return;
+        _scan_wait |= ScanWait.stop;
+        if (!_ezsp_client.send_command!EZSP_StopScan(&scan_stopped, &_scan_wait))
+            scan_step(ScanWait.stop, false);
     }
 
     override void update()
@@ -443,6 +477,14 @@ private:
     bool _counter_pending;
     ubyte _max_in_flight = 3;
 
+    enum ScanWait : ubyte
+    {
+        start  = 1,
+        finish = 2,
+        stop   = 4,
+    }
+    ubyte _scan_wait;
+
     MonoTime _last_ping;
 
     PriorityPacketQueue _queue;
@@ -604,6 +646,52 @@ private:
         }
     }
 
+    // The next scan must wait for every answer the last one is owed, or it could take one for its own.
+    void scan_step(ubyte done, bool ok)
+    {
+        if (!_scan_wait)
+            return;
+        _scan_wait &= ~done;
+        if (!_scan_wait)
+            end_radio_scan(ok);
+    }
+
+    void scan_started(void*, sl_status status)
+    {
+        bool ok = status == sl_status.OK;
+        scan_step(ok ? ScanWait.start : ScanWait.start | ScanWait.finish, ok);
+    }
+
+    // a stop the NCP refused leaves its scan to run out
+    void scan_stopped(void*, EmberStatus status)
+    {
+        scan_step(status == EmberStatus.SUCCESS ? ScanWait.stop | ScanWait.finish : ScanWait.stop, false);
+    }
+
+    void scan_complete(ubyte, EmberStatus status)
+    {
+        scan_step(ScanWait.finish, status == EmberStatus.SUCCESS);
+    }
+
+    void energy_scan_result(ubyte channel, int8s rssi)
+    {
+        report_scan(ScanResult.Kind.peak, channel, rssi);
+    }
+
+    void network_found(EmberZigbeeNetwork network, ubyte lqi, int8s rssi)
+    {
+        WpanNetwork n = WpanNetwork(network.extendedPanId, network.panId, lqi, network.allowingJoin);
+        report_scan(ScanResult.Kind.wpan, network.channel, rssi, &n);
+    }
+
+    // the start and the stop may both be queued; their failures find nothing left to wait for
+    void drop_scan()
+    {
+        _scan_wait = 0;
+        _ezsp_client.cancel_request(&_scan_wait);
+        _ezsp_client.cancel_request(&_scan_wait);
+    }
+
     void set_ezsp_callbacks(bool enable) nothrow
     {
         _sender_eui = EUI64();
@@ -613,6 +701,9 @@ private:
         _ezsp_client.set_callback_handler!EZSP_MacPassthroughMessageHandler(enable ? &mac_passthrough_handler : null);
         _ezsp_client.set_callback_handler!EZSP_CustomFrameHandler(enable ? &custom_frame_handler : null);
         _ezsp_client.set_callback_handler!EZSP_CounterRolloverHandler(enable ? &counter_rollover_handler : null);
+        _ezsp_client.set_callback_handler!EZSP_EnergyScanResultHandler(enable ? &energy_scan_result : null);
+        _ezsp_client.set_callback_handler!EZSP_NetworkFoundHandler(enable ? &network_found : null);
+        _ezsp_client.set_callback_handler!EZSP_ScanCompleteHandler(enable ? &scan_complete : null);
     }
 
     void ezsp_state_change(ActiveObject, StateSignal signal) nothrow
@@ -876,6 +967,82 @@ private:
         }
     }
 
+    unittest
+    {
+        import urt.mem : alloc, free;
+
+        auto clients = Collection!EZSPClient();
+        auto client = clients.create("scanner", ObjectFlags.disabled);
+        scope(exit) free(client);
+        scope(exit) clients.remove(client);
+        client.hold_commands_for_test(true);
+        scope(exit) client.hold_commands_for_test(false);
+        auto radio = alloc!ZigbeeInterface(CID(3));
+        scope(exit) free(radio);
+        radio._ezsp_client = client;
+        radio._state = State.running;
+        scope(exit) radio._state = State.disabled;
+
+        static struct Heard
+        {
+        nothrow @nogc:
+            uint results, completed, failed;
+            void on(const(ScanResult)* r, bool ok)
+            {
+                if (r)
+                {
+                    assert(r.kind == ScanResult.Kind.peak && r.channel == 15 && r.dbm == -70);
+                    ++results;
+                }
+                else if (ok)
+                    ++completed;
+                else
+                    ++failed;
+            }
+        }
+        Heard heard;
+        ushort[1] channel = [27];
+        assert(!radio.start_radio_scan(true, channel[], 100.msecs, &heard.on));
+        channel[0] = 15;
+
+        bool start()
+            => radio.start_radio_scan(true, channel[], 100.msecs, &heard.on);
+
+        assert(start() && client.queued_count == 1 && !start());
+        radio.scan_started(null, sl_status.OK);
+        radio.energy_scan_result(15, -70);
+        radio.scan_complete(0, EmberStatus.SUCCESS);
+        assert(heard == Heard(1, 1, 0));
+
+        assert(start());
+        client.cancel_request(&radio._scan_wait);
+        assert(heard == Heard(1, 1, 1));
+
+        // cancelled, the owner hears no more, and the next scan waits for the stop's answer
+        assert(start());
+        radio.scan_started(null, sl_status.OK);
+        radio.cancel_radio_scan();
+        radio.energy_scan_result(15, -70);
+        radio.scan_complete(0, EmberStatus.SUCCESS);
+        assert(!start());
+        radio.scan_stopped(null, EmberStatus.INVALID_CALL);
+
+        // or, the stop refused, for the scan to run out
+        assert(start());
+        radio.scan_started(null, sl_status.OK);
+        radio.cancel_radio_scan();
+        radio.scan_stopped(null, EmberStatus.INVALID_CALL);
+        assert(!start());
+        radio.scan_complete(0, EmberStatus.SUCCESS);
+        assert(heard == Heard(1, 1, 1));
+
+        assert(start());
+        radio.offline();
+        assert(heard == Heard(1, 1, 2));
+        radio.drop_scan();
+        radio.scan_complete(0, EmberStatus.SUCCESS);
+        assert(heard == Heard(1, 1, 2));
+    }
 }
 
 unittest
