@@ -311,6 +311,16 @@ nothrow @nogc:
     bool router(out IPAddr a) { return addr_option(DhcpOption.router, a); }
     bool requested_address(out IPAddr a) { return addr_option(DhcpOption.requested_address, a); }
 
+    ubyte dns_servers(ref IPAddr[2] servers)
+    {
+        const(ubyte)[] v;
+        ubyte n;
+        if (find(DhcpOption.dns, v))
+            for (; n < servers.length && v.length >= 4; v = v[4 .. $])
+                servers[n++].b = v[0 .. 4];
+        return n;
+    }
+
     bool uint_option(DhcpOption opt, out uint value)
     {
         const(ubyte)[] v;
@@ -462,4 +472,14 @@ unittest
     assert(!parse() && parse(true));
     f[IPv4Header.sizeof + 6 .. IPv4Header.sizeof + 8] = 0;
     assert(parse() && dhcp.length == 300);
+}
+
+unittest
+{
+    static immutable ubyte[] options = [ 1, 4, 255, 255, 255, 0, 6, 12, 192, 0, 2, 1, 192, 0, 2, 2, 192, 0, 2, 3, 255 ];
+    IPAddr[2] servers;
+    assert(DhcpParse(options).dns_servers(servers) == 2 && servers == [ IPAddr(192, 0, 2, 1), IPAddr(192, 0, 2, 2) ]);
+    assert(DhcpParse(options[0 .. 6]).dns_servers(servers) == 0);
+    static immutable ubyte[] odd = [ 6, 5, 192, 0, 2, 9, 1, 255 ];
+    assert(DhcpParse(odd).dns_servers(servers) == 1 && servers[0] == IPAddr(192, 0, 2, 9));
 }
