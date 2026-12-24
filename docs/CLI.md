@@ -90,6 +90,11 @@ recoverable plaintext. Missing secrets must be re-entered.
   Restart the server after changing the system hostname. The server currently advertises
   IPv6 addresses only. Modules can register adverts before the server starts. When the server
   or link returns, it probes the names again before announcing them.
+- The DNS server ignores protocols unavailable in the build. UDP serves DNS and LLMNR on each
+  enabled IP family. NBNS and WINS require IPv4 and UDP. Multicast DNS requires IPv6 and UDP.
+  DNS over TCP, DoT and DoH use an IPv4 listener when IPv4 is enabled. In IPv6-only builds they
+  use IPv6 on native socket backends that support it. Windows and the internal stack support only
+  IPv4 TCP listeners. DoT also requires TLS and DoH requires the HTTP server.
 - TCP-client `remote` returns the configured hostname or the live typed network address.
 - TLS-stream `remote` returns and exports the configured hostname or numeric endpoint, including its port.
 - HTTP-server, MQTT-broker and TLS `certificates` getters return arrays of certificate names.
