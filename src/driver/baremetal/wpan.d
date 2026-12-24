@@ -29,7 +29,9 @@ nothrow @nogc:
 
 final class BuiltinWpan : WpanInterface
 {
-    alias Properties = AliasSeq!(Prop!("cca", cca, "radio"));
+    alias Properties = AliasSeq!(Prop!("cca", cca, "radio"),
+                                 Prop!("ok", c0), Prop!("busy", c1), Prop!("noack", c3), Prop!("badack", c4), Prop!("coex", c5), Prop!("other", c7),
+                                 Prop!("saved", c8), Prop!("lost", c9));
 nothrow @nogc:
 
     ~this() {}
@@ -41,6 +43,16 @@ nothrow @nogc:
     {
         super(collection_type_info!BuiltinWpan, id, flags);
     }
+
+    uint[10] _c;
+    uint c0() const pure => _c[0];
+    uint c1() const pure => _c[1];
+    uint c3() const pure => _c[3];
+    uint c4() const pure => _c[4];
+    uint c5() const pure => _c[5];
+    uint c7() const pure => _c[7] + _c[2] + _c[6];
+    uint c8() const pure => _c[8];
+    uint c9() const pure => _c[9];
 
     final bool cca() const pure
         => _cca;
@@ -213,6 +225,7 @@ private:
     void on_tx_done(WpanTxError error)
     {
         int tag = _in_flight;
+        ++_c[error];
         bool lost = error == WpanTxError.no_ack || error == WpanTxError.invalid_ack;
         bool busy = error == WpanTxError.cca_busy || error == WpanTxError.coexist;
         // null when the frame was aborted while the radio held it; _in_flight gated the radio until now
@@ -230,11 +243,14 @@ private:
             if (error == WpanTxError.none)
             {
                 add_tx_frame(frame.packet.length);
+                if (_resends)
+                    ++_c[8];
                 _queue.complete(cast(ubyte)tag, MessageState.complete);
             }
             else
             {
                 add_tx_drop();
+                ++_c[9];
                 _queue.complete(cast(ubyte)tag, lost ? MessageState.delivery_failed : MessageState.failed);
             }
         }
