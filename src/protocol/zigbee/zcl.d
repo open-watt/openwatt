@@ -307,6 +307,18 @@ unittest
     assert(bytes[2] == ZCLCommand.default_response);
 }
 
+// ZCL reserves one value of each integer type to mean "no reading"
+bool is_non_value(ZCLDataType type, const(ubyte)[] wire) pure nothrow @nogc
+{
+    if (type < ZCLDataType.uint8 || type > ZCLDataType.int64)
+        return false;
+    bool signed = type >= ZCLDataType.int8;
+    foreach (b; wire[0 .. $-1])
+        if (b != (signed ? 0 : 0xFF))
+            return false;
+    return wire[$-1] == (signed ? 0x80 : 0xFF);
+}
+
 ptrdiff_t get_zcl_value(ZCLDataType type, const(ubyte)[] data, out Variant r) nothrow @nogc
 {
     import urt.array;
@@ -724,4 +736,25 @@ ptrdiff_t set_zcl_value(ZCLDataType type, Variant value, ubyte[] buffer) nothrow
         default:
             return -1;
     }
+}
+
+unittest
+{
+    static immutable ubyte[] ones = [0xFF, 0xFF, 0xFF, 0xFF];
+    static immutable ubyte[] near = [0xFE, 0xFF, 0xFF, 0xFF];
+    static immutable ubyte[] zero = [0, 0, 0, 0];
+    static immutable ubyte[] lowest = [0, 0, 0, 0x80];
+    static immutable ubyte[] above_lowest = [1, 0, 0, 0x80];
+    foreach (n; 1 .. 5)
+    {
+        auto u = cast(ZCLDataType)(ZCLDataType.uint8 + n - 1);
+        auto s = cast(ZCLDataType)(ZCLDataType.int8 + n - 1);
+        auto bits = cast(ZCLDataType)(ZCLDataType.bitmap8 + n - 1);
+        assert(is_non_value(u, ones[0 .. n]) && is_non_value(s, lowest[$-n .. $]));
+        assert(!is_non_value(u, near[0 .. n]) && !is_non_value(u, zero[0 .. n]) && !is_non_value(u, lowest[$-n .. $]));
+        assert(!is_non_value(s, ones[0 .. n]) && !is_non_value(s, zero[0 .. n]));
+        assert(!is_non_value(bits, ones[0 .. n]));
+    }
+    assert(!is_non_value(ZCLDataType.int32, above_lowest));
+    assert(!is_non_value(ZCLDataType.enum8, ones[0 .. 1]) && !is_non_value(ZCLDataType.boolean, ones[0 .. 1]));
 }
