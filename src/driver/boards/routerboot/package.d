@@ -6,7 +6,7 @@ else version (unittest) version = RouterBootBuild;
 version (RouterBootBuild):
 
 import urt.endian : littleEndianToNative, nativeToLittleEndian;
-import driver.flash : FlashRegion;
+import driver.flash : FlashRegion, flash_sleep;
 import urt.hash : fnv1a64;
 
 version (MT7621) version = RouterBootSpiNor;
@@ -14,10 +14,10 @@ else version (HapAc2) version = RouterBootBusNor;
 else version (HapAx2) version = RouterBootBusNor;
 version (RouterBootBusNor) version = RouterBootSpiNor;
 
-version (RouterBootSpiNor)
+version (RouterBootBusNor)
 {
-    import urt.driver.spi : SpiBus, SpiBusConfig, SpiOperation, SpiOperationState, SpiTransfer, spi_open, spi_submit;
-    import driver.flash.nor : SpiNor, spi_nor_erase_size;
+    import urt.driver.spi : SpiBus, SpiBusConfig, SpiOperation, SpiOperationState, SpiTransfer, is_open, spi_open, spi_submit;
+    import driver.flash.nor : SpiNor;
 }
 
 nothrow @nogc:
@@ -77,6 +77,16 @@ version (RouterBootSpiNor)
             session.write_line("RouterBOOT settings operation in progress");
             return null;
         }
+        version (fs_yaffs)
+        {
+            import driver.fs : yaffs_request_active;
+            import driver.ota_routerboot : ota_flash_busy;
+            if (yaffs_request_active() || ota_flash_busy())
+            {
+                session.write_line("RouterBOOT flash operation in progress");
+                return null;
+            }
+        }
         auto command = alloc!BootSettingsCommand(session, mode, netboot);
         if (command && command.start())
             return command;
@@ -109,13 +119,16 @@ version (RouterBootSpiNor)
         {
             if (!init_boot_worker(_worker))
                 return false;
-            return _worker.start(&access, cast(void*)this, null, null);
+            updating = true;
+            if (_worker.start(&access, cast(void*)this, null, null))
+                return true;
+            updating = false;
+            return false;
         }
 
         static void access(void* context)
         {
             auto command = cast(BootSettingsCommand)context;
-            updating = true;
             BootDevice mode;
             if (command._mode)
                 mode = command._mode.value;
@@ -129,6 +142,11 @@ version (RouterBootSpiNor)
             if (_worker.pending())
                 return _cancelled ? CommandCompletionState.cancel_pending : CommandCompletionState.in_progress;
             updating = false;
+            version (fs_yaffs)
+            {
+                import driver.fs : resume_yaffs_requests;
+                resume_yaffs_requests();
+            }
             if (_netboot && _success)
             {
                 import driver.system : system_reboot;
@@ -329,6 +347,21 @@ else version (routerboot)
     align(4) __gshared Copy _copy;
     __gshared bool _loaded;
 
+    bool load_hard_config(ref Copy copy)
+    {
+        auto region = routerboot_flash();
+        if (!region.sync())
+            return false;
+        for (uint offset; offset + copy.length <= region.size; offset += sector_size)
+        {
+            if (!region.read(offset, copy[0 .. 4]))
+                return false;
+            if (littleEndianToNative!uint(copy[0 .. 4]) == hard_config_magic)
+                return region.read(offset, copy[]);
+        }
+        return false;
+    }
+
     const(ubyte)[] hard_config()
     {
         if (!_loaded)
@@ -339,124 +372,83 @@ else version (routerboot)
 
 version (MT7621)
 {
-    import urt.driver.mt7621 : mmio_read;
-    import urt.driver.spi : is_open;
+    import urt.driver.flash : FlashUse;
+    import driver.flash.rb760igs : board_flash_region;
 
-    enum uint nor_window = 0xBFC0_0000;
-    enum uint routerboot_size = 0x4_0000;
+    FlashRegion routerboot_flash() => board_flash_region(FlashUse.bootloader);
+}
+else version (RouterBootBusNor)
+{
+    // Only RouterBOOT's own configuration range is needed. The position of a sector within it can vary.
+    version (HapAx2)
+        enum uint search_start = 0x2c_0000, search_end = 0x34_0000, nor_size = search_end;
+    else
+        enum uint search_start = 0x8_0000, search_end = 0x10_0000, nor_size = 0x100_0000;
 
     __gshared SpiBus _nor_bus;
     __gshared SpiNor _nor;
 
-    FlashRegion routerboot_flash()
+    bool open_nor()
     {
-        if (!_nor_bus.is_open)
-        {
-            SpiBusConfig config;
-            config.frequency = 20_000_000;
-            config.cs_line = 0;
-            if (!spi_open(_nor_bus, 0, config))
-                return FlashRegion();
-            _nor = SpiNor(&_nor_bus, &nor_transfer, 0, routerboot_size);
-        }
-        return _nor.region();
-    }
-
-
-    bool load_hard_config(ref Sector s) => load(hard_config_magic, s) != 0;
-
-    // RouterBOOT's own partition is the first 256K of the NOR; both configs sit on 4K sectors inside it.
-    uint load(uint magic, ref Sector s)
-    {
-        if (!_nor.sync())
-            return 0;
-        for (uint sector = nor_window; sector < nor_window + routerboot_size; sector += sector_size)
-        {
-            if (mmio_read(sector) != magic)
-                continue;
-            foreach (i; 0 .. sector_size / 4)
-                s[i * 4 .. i * 4 + 4] = nativeToLittleEndian(mmio_read(sector + i * 4));
-            return sector;
-        }
-        return 0;
-    }
-
-
-}
-else version (RouterBootBusNor)
-{
-    import urt.driver.spi : spi_close;
-
-    // Only RouterBOOT's own configuration range is needed. The position of a sector within it can vary.
-    version (HapAx2)
-        enum uint search_start = 0x2c_0000, search_end = 0x34_0000;
-    else
-        enum uint search_start = 0x8_0000, search_end = 0x10_0000;
-
-    bool sfdp_read(SpiBus* bus, uint address, ubyte[] data)
-    {
-        const ubyte[5] cmd = [0x5a, cast(ubyte)(address >> 16), cast(ubyte)(address >> 8), cast(ubyte)address, 0];
-        return nor_transfer(bus, cmd[], data);
-    }
-
-    bool read_bfpt(SpiBus* bus, uint offset, ubyte[] data)
-    {
-        ubyte[8] header;
-        if (!sfdp_read(bus, 0, header[]) || header[0 .. 4] != cast(const(ubyte)[])"SFDP" || header[5] != 1)
-            return false;
-        const count = header[6] + 1;
-        foreach (i; 0 .. count)
-        {
-            if (!sfdp_read(bus, 8 + 8 * i, header[]))
-                return false;
-            if (header[0] != 0 || header[7] != 0xff || header[2] != 1 || header[3] * 4 < offset + data.length)
-                continue;
-            const base = header[4] | header[5] << 8 | header[6] << 16;
-            return sfdp_read(bus, base + offset, data);
-        }
-        return false;
-    }
-
-    bool supports_sector_erase(SpiBus* bus)
-    {
-        ubyte[44] table;
-        // BFPT DWORD 11 gives the page size, DWORDs 8 and 9 the erase types.
-        if (!read_bfpt(bus, 0, table[]) || (table[40] >> 4) != 8 || (table[0] & 3) != 1 || table[1] != 0x20)
-            return false;
-        foreach (j; 0 .. 4)
-            if (table[28 + 2*j] == 12 && table[29 + 2*j] == 0x20)
-                return true;
-        return false;
-    }
-
-    bool open_nor(ref SpiBus bus)
-    {
+        if (_nor_bus.is_open)
+            return true;
         SpiBusConfig config;
-        config.frequency = 12_000_000;
+        config.frequency = 24_000_000;
         version (HapAx2)
             config.cs_line = 0;
         else
             config.cs_gpio = 54;
-        return spi_open(bus, 0, config).succeeded;
+        if (!spi_open(_nor_bus, 0, config))
+            return false;
+        _nor = SpiNor(&_nor_bus, &nor_transfer, 0, nor_size, supports_erase(16, 0xd8));
+        return true;
     }
 
-    version (HapAc2)
-    bool load_hard_config(ref Copy copy)
-    {
-        SpiBus bus;
-        if (!open_nor(bus))
-            return false;
-        scope (exit) spi_close(bus);
+    FlashRegion routerboot_flash()
+        => open_nor() ? _nor.region().slice(search_start, search_end - search_start) : FlashRegion();
 
-        SpiNor nor = SpiNor(&bus, &nor_transfer, search_start, search_end - search_start);
-        auto region = nor.region!false();
-        for (uint offset = 0; offset + copy.length <= region.size; offset += spi_nor_erase_size)
+    version (HapAc2) version (fs_yaffs)
+    package(driver) FlashRegion board_volume(const(char)[])
+    {
+        ubyte[4] density;
+        if (!open_nor() || !read_bfpt(4, density[]) || littleEndianToNative!uint(density) != nor_size * 8 - 1 || !supports_erase(12, 0x20))
+            return FlashRegion();
+        return _nor.region().slice(search_end, nor_size - search_end);
+    }
+
+    bool sfdp_read(uint address, ubyte[] data)
+    {
+        const ubyte[5] cmd = [0x5a, cast(ubyte)(address >> 16), cast(ubyte)(address >> 8), cast(ubyte)address, 0];
+        return nor_transfer(&_nor_bus, cmd[], data);
+    }
+
+    bool read_bfpt(uint offset, ubyte[] data)
+    {
+        ubyte[8] header;
+        if (!sfdp_read(0, header[]) || header[0 .. 4] != cast(const(ubyte)[])"SFDP" || header[5] != 1)
+            return false;
+        const count = header[6] + 1;
+        foreach (i; 0 .. count)
         {
-            if (!region.read(offset, copy[0 .. 4]))
+            if (!sfdp_read(8 + 8 * i, header[]))
                 return false;
-            if (littleEndianToNative!uint(copy[0 .. 4]) == hard_config_magic)
-                return region.read(offset, copy[]);
+            if (header[0] != 0 || header[7] != 0xff || header[2] != 1 || header[3] * 4 < offset + data.length)
+                continue;
+            const base = header[4] | header[5] << 8 | header[6] << 16;
+            return sfdp_read(base + offset, data);
         }
+        return false;
+    }
+
+    bool supports_erase(uint size_log2, ubyte command)
+    {
+        ubyte[44] table;
+        // BFPT DWORD 11 gives the page size, DWORDs 8 and 9 the erase types.
+        if (!read_bfpt(0, table[]) || (table[40] >> 4) != 8 || (table[0] & 3) != 1 || table[1] != 0x20)
+            return false;
+        foreach (j; 0 .. 4)
+            if (table[28 + 2*j] == size_log2 && table[29 + 2*j] == command)
+                return true;
         return false;
     }
 }
@@ -469,20 +461,8 @@ version (RouterBootSpiNor)
 {
     __gshared bool updating;
 
-    bool access_boot_device(out BootDevice current, const(BootDevice)* requested, bool for_reboot = false)
-    {
-        version (RouterBootBusNor)
-        {
-            SpiBus bus;
-            if (!open_nor(bus))
-                return false;
-            scope (exit) spi_close(bus);
-            SpiNor nor = SpiNor(&bus, &nor_transfer, search_start, search_end - search_start);
-            return access_region(nor.region(), current, requested, for_reboot, &bus);
-        }
-        else
-            return access_region(routerboot_flash(), current, requested, for_reboot, null);
-    }
+    package(driver) bool access_boot_device(out BootDevice current, const(BootDevice)* requested, bool for_reboot = false)
+        => access_region(routerboot_flash(), current, requested, for_reboot);
 }
 
 version (RouterBootSpiNor) version = TestableBootRegion;
@@ -530,9 +510,7 @@ version (RouterBootFibreWorker)
 
 version (TestableBootRegion)
 {
-    import urt.driver.spi : SpiBus;
-
-    bool access_region(FlashRegion region, out BootDevice current, const(BootDevice)* requested, bool for_reboot, SpiBus* bus)
+    bool access_region(FlashRegion region, out BootDevice current, const(BootDevice)* requested, bool for_reboot)
     {
         import urt.mem.alloc : alloc, free;
         if (region.size < sector_size || region.size % sector_size)
@@ -572,7 +550,7 @@ version (TestableBootRegion)
         if (!requested || *requested == current || (for_reboot && current == BootDevice.ethernet))
             return true;
         version (RouterBootBusNor)
-            if (!supports_sector_erase(bus))
+            if (!supports_erase(12, 0x20))
                 return false;
         tag[0 .. 4] = nativeToLittleEndian(cast(uint)*requested);
         (*s)[4 .. 8] = nativeToLittleEndian(crc((*s)[]));
@@ -595,7 +573,6 @@ version (TestableBootRegion)
 // A failed transfer can leave an accepted erase/program running in the chip.
 version (TestableBootRegion) bool await_ready(ref FlashRegion region)
 {
-    import urt.fibre : sleep;
     import urt.time : get_time, msecs;
 
     immutable deadline = get_time() + 1000.msecs;
@@ -603,7 +580,7 @@ version (TestableBootRegion) bool await_ready(ref FlashRegion region)
     {
         if (get_time() >= deadline)
             return false;
-        sleep(1.msecs);
+        flash_sleep(1.msecs);
     }
     return true;
 }
@@ -628,11 +605,11 @@ version (TestableBootRegion) bool sector_matches(ref FlashRegion region, uint of
     return true;
 }
 
-version (RouterBootSpiNor)
+version (RouterBootBusNor)
 {
     bool nor_transfer(void* context, const(ubyte)[] command, ubyte[] response)
     {
-        import urt.fibre : is_in_fibre, sleep;
+        import urt.fibre : is_in_fibre;
         import urt.time : get_time, usecs;
 
         auto bus = cast(SpiBus*)context;
@@ -647,7 +624,7 @@ version (RouterBootSpiNor)
         while (operation.is_pending)
         {
             if (is_in_fibre() && get_time() >= spin_until)
-                sleep(200.usecs);
+                flash_sleep(200.usecs);
         }
         return operation.state == SpiOperationState.complete;
     }
@@ -748,7 +725,7 @@ unittest
         auto region = FlashRegion(&flash, &ops, sector_size, sector_size, 1);
         BootDevice current;
         immutable mode = BootDevice.ethernet;
-        assert(access_region(region, current, null, false, null));
+        assert(access_region(region, current, null, false));
         assert(current == BootDevice.flash_then_ethernet && flash.writes == 0);
         if (flash.delayed_program)
         {
@@ -757,7 +734,7 @@ unittest
             import urt.time : msecs;
             static bool update_mode(FlashRegion region, BootDevice* current, const(BootDevice)* mode) nothrow @nogc
             {
-                return access_region(region, *current, mode, false, null);
+                return access_region(region, *current, mode, false);
             }
             auto work = async(&update_mode, region, &current, &mode);
             assert(!work.finished(), "rollback must yield while the NOR is busy");
@@ -771,13 +748,13 @@ unittest
             free_promise(work);
         }
         else
-            assert(access_region(region, current, &mode, false, null) == (failure == 0));
+            assert(access_region(region, current, &mode, false) == (failure == 0));
         if (failure)
             assert(flash.writes == 2 && flash.data == original);
         else
         {
             immutable once = BootDevice.ethernet_once;
-            assert(access_region(region, current, &once, true, null));
+            assert(access_region(region, current, &once, true));
             assert(current == BootDevice.ethernet && flash.writes == 1);
         }
     }

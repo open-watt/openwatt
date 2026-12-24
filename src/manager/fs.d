@@ -170,6 +170,18 @@ void delete_file(ref FileRequest request, const(char)[] path)
     submit(request);
 }
 
+void hard_link(ref FileRequest request, const(char)[] source, const(char)[] destination)
+{
+    stage(request, CommandKind.hard_link, null, source).destination = destination;
+    submit(request);
+}
+
+void sync_namespace(ref FileRequest request, const(char)[] directory)
+{
+    stage(request, CommandKind.sync_namespace, null, directory);
+    submit(request);
+}
+
 void create_directory(ref FileRequest request, const(char)[] path)
 {
     stage(request, CommandKind.create_directory, null, path);
@@ -455,7 +467,7 @@ enum CommandKind : ubyte
     open, close, read, read_at, write, write_at, get_size, set_size, get_pos, set_pos, flush,
     stat, rename, remove, create_directory, remove_directory,
     open_directory, open_directory_for_create, read_directory, close_directory,
-    format, volume_info,
+    format, volume_info, hard_link, sync_namespace,
 }
 
 struct Command
@@ -609,7 +621,7 @@ Result route(ref Command command, out Mount* mount)
         return submitted;
     if (command.kind == CommandKind.format && command.path.length)
         return InternalResult.invalid_parameter;
-    if (command.kind == CommandKind.rename)
+    if (command.kind == CommandKind.rename || command.kind == CommandKind.hard_link)
     {
         Mount* destination;
         submitted = resolve(command.destination, destination);
@@ -672,6 +684,8 @@ FileCaps required_caps(CommandKind kind)
     switch (kind)
     {
         case CommandKind.rename: return FileCaps.rename;
+        case CommandKind.hard_link: return FileCaps.hard_link;
+        case CommandKind.sync_namespace: return FileCaps.namespace_sync;
         case CommandKind.format: return FileCaps.format;
         case CommandKind.volume_info: return FileCaps.volume_info;
         default: return FileCaps.none;
@@ -945,6 +959,12 @@ unittest
     rename_file(request, "a", "data/b");
     assert(settled(request) == InternalResult.unsupported);
     rename_file(request, "data/a", "data/b");
+    assert(settled(request) == InternalResult.unsupported);
+    hard_link(request, "a", "data/b");
+    assert(settled(request) == InternalResult.unsupported);
+    hard_link(request, "data/a", "data/b");
+    assert(settled(request) == InternalResult.unsupported);
+    sync_namespace(request, "/data");
     assert(settled(request) == InternalResult.unsupported);
     format_filesystem(request, "data/x");
     assert(settled(request) == InternalResult.invalid_parameter);

@@ -2640,15 +2640,23 @@ Hanging improvements to the three RouterBOOT boards: the hEX S (RB760iGS, MT7621
 
 #### Every board
 
-- **Flash installation.** The bench hEX S boots an installed OpenWatt image. Qualify an
-  OpenWatt installer and update path. Cold boot from an installed hAP ac² or ax² image
-  remains unverified.
+- **RouterBOOT installation.** Verify both restore targets on the hEX S and hAP ac². Wire an owned
+  configuration directory on them and verify persistence.
+  Published images leave out YAFFS, and with it this updater, because its GPL v2 licence appears
+  to conflict with ours. Shipping it needs a commercial YAFFS licence or our own implementation.
+  Qualify the module set and worst-case space budget for the release artifact.
+- **RouterBOOT boot links.** While an update runs, the boot file is a hard link to the RouterOS image. The hAP ax²
+  boots through one. Verify it on the hEX S and hAP ac² before relying on their low-space update.
+- **hAP ax² recovery.** Cut power during an install and boot RouterOS through its link; only reboots are verified.
+- **hAP ac² OTA.** Repeated installs keep RouterOS intact. Verify low-space replacement on hardware, including
+  booting RouterOS after an interrupted replacement, retrying from an OpenWatt RAM boot and both restore targets.
 - **hAP ac² boot-mode writes.** The shell read `ethernet` and returned from
   `/system/reboot netboot=1` with that setting intact. Verify a changed setting on
   hardware and read it back after reset.
-
-- **Mount the hAP ax² NAND.** uRT identifies, reads, programs and erases the 128 MB device. RouterOS keeps its
-  kernel in a YAFFS volume over the first 8 MB and everything else in a second volume after it.
+- **Worn NAND blocks are not marked bad.** YAFFS stops using a block that fails, but only its own marker records
+  that, and only if the block still erases. Write the bad-block marker on the hAP ax².
+- **Interrupted NOR writes can go unnoticed.** The hEX S and hAP ac² flash has no ECC. The YAFFS glue rejects
+  tags whose second half is blank, but other partly programmed tags would be believed.
 - **Node IDs come from the serial: a hex serial parses, any other hashes.** MikroTik serials are
   11-12 characters of digits and capitals (older ones hex, newer ones not), so reading every serial
   as base 36 would give each a collision-free ID by one rule, at the cost of every hEX S's ID.
@@ -2747,7 +2755,7 @@ also broadcasts console output as UDP.
 #### hAP ac2
 
 `make BOARD=hap-ac2` builds a RouterBOOT RAM image for the MikroTik hAP ac2 (IPQ4018): a
-position-independent ELF that copies the runtime to `0x80208000`. It completes DHCP, serves the
+position-independent ELF that unpacks the runtime to `0x80208000`. It completes DHCP, serves the
 telnet console and passes Ethernet loopback on hardware.
 
 - **The KPSS watchdog's cause bit does not survive to the next boot** on the ac2 or the ax2, so a

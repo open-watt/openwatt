@@ -112,6 +112,7 @@ network access and services for first boot.
 - **Waveshare ESP32-S3-RS485-CAN**: Connect to the `OpenWatt-Waveshare` setup network with password `openwatt-setup` for console access over Telnet.
 - **Wireless-Tag WT99P4C5-S1**: Use Ethernet with DHCP or the serial console on `USB_UART`. Wireless networking is unavailable.
 - **DevEBox STM32H7XX_M**: Hold K1 through reset or run `/system/reboot bootloader=1`, then flash over USB with `make BOARD=devebox-h7xx-m CONFIG=release stm32-flash`. Use the USART1 console on PA9/PA10.
+- **MikroTik boards**: Add `FS_BACKEND=yaffs` to use the RouterOS flash volumes and install updates; see `/system/update` in [CLI.md](CLI.md). The build then fetches YAFFS, which is GPL v2. Published images leave it out, and you should not distribute an image that contains it.
 - **JZ-F407VET6**: The current image exceeds the available flash.
 
 ## Espressif reference profiles

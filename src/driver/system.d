@@ -26,11 +26,26 @@ else                     public import driver.baremetal.system;
 
 version (linux)
     enum bool has_ota = true;
+else version (fs_yaffs)
+{
+    public import driver.ota_routerboot : has_ota, ota_supported, ota_partition_size, ota_begin, ota_write, ota_finish, ota_abort;
+
+    void ota_push_policy(uint commit_secs, uint watchdog_ms, uint max_fail) nothrow @nogc {}
+}
 else
 {
     public import urt.driver.ota : has_ota, ota_supported, ota_partition_size, ota_begin, ota_write, ota_end, ota_abort;
 
     void ota_push_policy(uint commit_secs, uint watchdog_ms, uint max_fail) nothrow @nogc {}
+}
+
+alias OtaComplete = void delegate(int result) nothrow @nogc;
+
+// Installs the received image and releases the handle. It may complete before returning or later.
+version (fs_yaffs) {} else static if (has_ota)
+void ota_finish(uint handle, OtaComplete complete) nothrow @nogc
+{
+    complete(ota_end(handle));
 }
 
 version (Windows) {}
