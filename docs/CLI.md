@@ -1380,6 +1380,23 @@ service 0000FFF0-0000-1000-8000-00805F9B34FB  handles 0x0008-0xFFFF
   0x000D  0x000C  -       --CW----  0000FFF2-0000-1000-8000-00805F9B34FB
 ```
 
+### `/protocol/mdns/browse`
+
+`/protocol/mdns/browse type=<service> interface=<interface> [timeout=<duration>]` lists the instances
+of a DNS-SD service type, given without `.local`.
+
+Each record prints as it arrives, with its name, remaining lifetime in seconds, type and value. A
+lifetime of `0` means the record is being withdrawn. Records a device adds to its reply are shown as
+well, so one browse often gives the host, port and addresses too. Repeated answers print again.
+
+The command ends after `timeout`, which defaults to `3s`. `timeout=0s` keeps listening until Ctrl+C.
+It needs a running `/protocol/mdns/server` that covers the interface, and waits until the timeout if
+there is none. This device's own services are not shown.
+
+```
+/protocol/mdns/browse type=_matterc._udp interface=eth0
+```
+
 ### `/protocol/ip/*`
 
 IP configuration for the in-tree network stack. On desktop hosts the kernel's
