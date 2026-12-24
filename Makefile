@@ -913,11 +913,14 @@ ifdef ESP_PROJECT_DIR
     endif
 endif
 
-ifeq ($(XTENSA_TWO_STAGE),1)
+ifneq ($(ESP_IDF_TARGET)$(XTENSA_TWO_STAGE),)
 ifeq ($(CONFIG),release)
-    # ESP-IDF's GNU linker cannot fold identical functions.
+    # Espressif's GNU linkers cannot fold identical functions.
     DFLAGS += --enable-merge-functions
 endif
+endif
+
+ifeq ($(XTENSA_TWO_STAGE),1)
 ESP_LINK_OBJ := $(TARGET).o
 # IDF backtraces on Xtensa use the window-ABI walker, so the DWARF tables have no
 # reader once exceptions are off; llc emits them for the whole app if asked.
