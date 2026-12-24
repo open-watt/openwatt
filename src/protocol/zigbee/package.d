@@ -387,6 +387,7 @@ nothrow @nogc:
 
         version (zigbee_ezsp)
             g_app.console.register_command!scan("/protocol/zigbee", &this);
+        g_app.console.register_command!form("/protocol/zigbee", &this);
         g_app.console.register_command!(nodes_print, "nodes")("/protocol/zigbee", &this);
         g_app.console.register_command!(zcl_read, "read")("/protocol/zigbee", &this);
         g_app.console.register_command!(zcl_write, "write")("/protocol/zigbee", &this);
@@ -597,19 +598,6 @@ nothrow @nogc:
         }
     }
 
-    void remove_all_nodes(BaseInterface iface)
-    {
-        foreach (kvp; nodes_by_eui)
-        {
-            if (kvp.value.via is iface)
-            {
-                if (kvp.value.pan_id != 0xFFFF && kvp.value.id != 0xFFFE)
-                    detach_node(kvp.value.pan_id, kvp.value.id);
-                nodes_by_eui.remove(kvp.key);
-            }
-        }
-    }
-
     NodeMap* find_node(EUI64 eui)
         => eui in nodes_by_eui;
 
@@ -794,6 +782,17 @@ nothrow @nogc:
             }
         }
         return t.num_cols ? print_table(session, t, u) : print_table(session, u);
+    }
+
+    // /protocol/zigbee/form command
+    void form(Session session, ZigbeeInterface iface)
+    {
+        if (!iface.running || !iface.coordinator || !iface.coordinator.running)
+            session.write_line("No coordinator is running on ", iface.name);
+        else if (!iface.form_network())
+            session.write_line("The network is unchanged; no new one can be formed on ", iface.name);
+        else
+            session.write_line("Leaving the network and forming a new one; pair every device again once the log shows it is up");
     }
 
     // /protocol/zigbee/read command

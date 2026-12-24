@@ -114,11 +114,11 @@ nothrow @nogc:
 
         ZigbeeProtocolModule* mod_zb = get_module!ZigbeeProtocolModule;
 
-        // if the network identity changed, purge old node data
+        // the devices outlive the network, and take their nodes up again if they join the new one
         if (_previous_extended_pan_id != EUI64() && _previous_extended_pan_id != _network_params.extended_pan_id)
         {
-            log.notice("network identity changed, clearing old node data");
-            mod_zb.remove_all_nodes(_interface);
+            log.notice("network identity changed, detaching the nodes of the old one");
+            mod_zb.detach_all_nodes(_interface);
         }
 
         // create or reuse the node for this coordinator...
@@ -172,7 +172,7 @@ nothrow @nogc:
         NodeMap* n = get_module!ZigbeeProtocolModule.attach_node(eui, pan_id, id);
         n.parent_id = parent; // TODO: should we be concerned if we don't know who the parent is?
         n.seen();
-//        n.via = _interface; // TODO: should we set `via` for a local node?
+        n.via = _interface;
         return n;
     }
 
@@ -201,7 +201,7 @@ nothrow @nogc:
         NodeMap* n = mod_zb.attach_node(eui, pan_id, id);
         n.desc.type = type;
         n.seen();
-//        n.via = _interface; // TODO: should we set `via` for a local node?
+        n.via = _interface;
         n.parent_id = _node_id;
         arm_extended_timeout(*n);
     }
@@ -219,9 +219,7 @@ nothrow @nogc:
 
     override CompletionStatus shutdown()
     {
-        if (_network_params.extended_pan_id != EUI64())
-            _previous_extended_pan_id = _network_params.extended_pan_id;
-        _network_params = NetworkParams();
+        forget_network();
         set_node_id(0xFFFE);
         return super.shutdown();
     }
@@ -279,6 +277,14 @@ private:
             message.parse_node_desc(n);
     }
 
+package:
+    void forget_network()
+    {
+        if (_network_params.extended_pan_id != EUI64())
+            _previous_extended_pan_id = _network_params.extended_pan_id;
+        _network_params = NetworkParams();
+    }
+
 protected:
     final override ZDOReply handle_zdo_frame(ref const APSFrame aps, const(Packet)* p)
         => super.handle_zdo_frame(aps, p);
@@ -332,6 +338,28 @@ protected:
         assert(node.parent_id == 0 && node.desc.type == NodeType.sleepy_end_device);
         assert(client.queued_count == 1 && client.first_queued_command == EZSP_SetExtendedTimeout.Command);
         client.cancel_request(null);
+
+        // a device that joins again after the network was replaced is not created twice
+        auto other_radio = radios.create("child-lookup-other", ObjectFlags.disabled);
+        scope(exit) free(other_radio);
+        scope(exit) radios.remove(other_radio);
+        auto other_eui = EUI64([1, 2, 3, 4, 5, 6, 7, 9]);
+        auto other = zb.attach_node(other_eui, 0x5678, 42);
+        scope(exit) zb.remove_node(other_eui);
+        other.via = other_radio;
+        node.device_created = true;
+        zb.unknown_nodes ~= ZigbeeProtocolModule.UnknownNode(radio, 0x1234, 44);
+        zb.unknown_nodes ~= ZigbeeProtocolModule.UnknownNode(other_radio, 0x5678, 44);
+        scope(exit) zb.forget_pending(0x5678, 44);
+        auto self = EUI64([8, 7, 6, 5, 4, 3, 2, 1]);
+        coord._previous_extended_pan_id = EUI64([1, 1, 1, 1, 1, 1, 1, 1]);
+        assert(coord.network_formed(self, 0, EUI64([2, 2, 2, 2, 2, 2, 2, 2]), 0x4321, 15, 0));
+        scope(exit) zb.remove_node(self);
+        assert(zb.find_node(eui) is node && !node.available && !zb.find_node(0x1234, 42));
+        assert(zb.find_node(0x5678, 42) is other && other.available);
+        assert(zb.unknown_nodes.length == 1 && zb.unknown_nodes[0].via is other_radio);
+        assert(coord.device_joined(43, eui, 0) is node);
+        assert(node.available && node.device_created && zb.find_node(0x4321, 43) is node);
     }
 
 }

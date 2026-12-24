@@ -268,6 +268,12 @@ protected:
         arm_timer(next);
     }
 
+    version (unittest)
+    void set_test_running(bool up)
+    {
+        _state = up ? State.running : State.disabled;
+    }
+
     void arm_timer(MonoTime when)
     {
         if (when == MonoTime() || !running)
@@ -2010,4 +2016,96 @@ ptrdiff_t write_attribute(T)(ubyte[] buffer, const T attribute, ZCLDataType type
     }
     else
         static assert(false, "unsupported attribute type");
+}
+
+// a device that joins again after its network was replaced takes its own Device up again
+version (unittest)
+public void test_rejoin()
+{
+    import protocol.zigbee.coordinator : ZigbeeCoordinator;
+    import protocol.zigbee.iface : ZigbeeInterface;
+
+    auto radios = Collection!ZigbeeInterface();
+    auto radio = radios.create("rejoin", ObjectFlags.disabled);
+    scope(exit) free(radio);
+    scope(exit) radios.remove(radio);
+    auto coord = alloc!ZigbeeCoordinator(CID(3));
+    scope(exit) free(coord);
+    assert(coord.iface(radio).succeeded);
+    radio.router(coord);
+    scope(exit) radio.router(null);
+    scope(exit) coord.set_test_pan(0xFFFF);
+    auto endpoints = Collection!ZigbeeEndpoint();
+    auto endpoint = endpoints.create("rejoin", ObjectFlags.disabled);
+    scope(exit) free(endpoint);
+    scope(exit) endpoints.remove(endpoint);
+    assert(!endpoint.endpoint(ubyte(1)) && !endpoint.node(coord));
+
+    // never freed: the device borrows its strings
+    Profile* profile = parse_profile("elements:\n" ~
+        "\tzb: 6, 0, bool, RW\tdesc: onoff, , report\n" ~
+        "device-template:\n\tmodel: \"Test:Switch:*\"\n\tcomponent:\n\t\tid: gang\n" ~
+        "\t\telement-map: switch, @1$onoff\n", "zigbee-rejoin");
+    assert(profile);
+    auto controller = alloc!ZigbeeController(CID(4));
+    scope(exit) free(controller);
+    controller._endpoint = endpoint;
+    controller._zigbee_profile = profile;
+    controller._auto_create_devices = true;
+    controller.set_test_running(true);
+    scope(exit)
+    {
+        controller._zigbee_profile = null;
+        controller.shutdown();
+        controller.set_test_running(false);
+    }
+
+    auto zb = get_module!ZigbeeProtocolModule;
+    auto self = EUI64(1, 1, 1, 1, 1, 1, 1, 1);
+    auto eui = EUI64(2, 1, 2, 3, 4, 5, 6, 11);
+    scope(exit) zb.remove_node(self);
+    scope(exit) zb.remove_node(eui);
+
+    void form(ubyte network, ushort pan)
+    {
+        EUI64 extended;
+        extended.b[] = network;
+        assert(coord.network_formed(self, 0, extended, pan, 15, 0));
+        coord.set_test_pan(pan);
+        radio.set_network_up(true);
+    }
+
+    void report(ushort pan, ushort id, bool on)
+    {
+        APSFrame aps;
+        aps.pan_id = pan;
+        aps.src = id;
+        aps.src_endpoint = 1;
+        aps.profile_id = 0x0104;
+        aps.cluster_id = 6;
+        ubyte[7] message = [ 0x18, 1, 0x0A, 0, 0, 0x10, on ];
+        controller.message_handler(aps, message[], getTime());
+    }
+
+    form(1, 0x1234);
+    NodeMap* node = coord.device_joined(42, eui, 0);
+    node.desc.type = NodeType.router;
+    node.basic_info.mfg_name = StringLit!"Test";
+    node.basic_info.model_name = StringLit!"Switch";
+    node.initialised = 0xFF;
+    controller.pump();
+    Device device = node.device;
+    assert(device && device.id[] in g_app.devices);
+    Element* element = device.find_element("gang.switch");
+    report(0x1234, 42, true);
+    assert(element && element.record_value().isTrue);
+
+    coord.forget_network();
+    form(2, 0x4321);
+    assert(!node.available);
+    assert(coord.device_joined(43, eui, 0) is node);
+    controller.pump();
+    assert(node.device is device && device.find_element("gang.switch") is element);
+    report(0x4321, 43, false);
+    assert(element.record_value().isFalse);
 }

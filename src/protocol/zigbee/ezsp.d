@@ -3,6 +3,7 @@ module protocol.zigbee.ezsp;
 version (zigbee_ezsp):
 
 import urt.async;
+import urt.crypto.random;
 import urt.endian;
 import urt.hash : fnv1_initial, fnv1a;
 import urt.log;
@@ -110,8 +111,19 @@ nothrow @nogc:
             free_promise(_init_promise);
         }
         _counter_pending = false;
+        _join_key_pending = false;
         _last_ping = MonoTime();
         release_client();
+    }
+
+    override bool form_network()
+    {
+        // drawn while the old network still stands, which it goes on doing if this fails
+        if (_replace_network || !draw_keys())
+            return false;
+        _replace_network = true;
+        iface.restart();
+        return true;
     }
 
     override void update()
@@ -128,6 +140,10 @@ nothrow @nogc:
                     &counter_response_handler, null, pcp_priority_map[PCP.bk], true);
             }
         }
+
+        // the NCP forgets the key devices join with, and joining is always open
+        if (_derived_keys && _joining_opened && !_join_key_pending && now >= _join_key_due)
+            give_join_key(_client);
 
         // TODO: should we poll EZSP_NetworkState? or expect the state change callback to inform us?
     }
@@ -251,12 +267,25 @@ private:
 
     Promise!bool* _init_promise;
     EUI64 _ncp_eui;
-    ubyte[16] _network_key;
     uint _endpoint_digest;
 
     bool _hooked;
     bool _counter_pending;
     bool _joining_opened;
+    bool _derived_keys;
+    bool _join_key_pending;
+    bool _replace_network;
+    bool _keys_drawn;
+    MonoTime _join_key_due;
+
+    // for the next network: the secret that link keys derive from, then the network key
+    ubyte[32] _new_keys;
+
+    // what a device joins with, until it is given its own
+    enum ubyte[16] _default_link_key = cast(ubyte[16])"ZigBeeAlliance09";
+    enum EmberEUI64 _any_device = [ 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF ];
+    enum ushort _join_key_lifetime = 300; // seconds
+    enum Duration _join_key_retry = 30.seconds;
 
     struct Configuration
     {
@@ -270,7 +299,7 @@ private:
         EzspDecisionId decision;
     }
 
-    static immutable Configuration[10] _ncp_configuration = [
+    static immutable Configuration[11] _ncp_configuration = [
         Configuration(EzspConfigId.SUPPORTED_NETWORKS, 1),
         Configuration(EzspConfigId.STACK_PROFILE, 2),
         Configuration(EzspConfigId.SECURITY_LEVEL, 5),
@@ -282,6 +311,7 @@ private:
         Configuration(EzspConfigId.INDIRECT_TRANSMISSION_TIMEOUT, 7680),
         Configuration(EzspConfigId.MAX_END_DEVICE_CHILDREN, 32), // >= 16
         Configuration(EzspConfigId.KEY_TABLE_SIZE, 8),
+        Configuration(EzspConfigId.TRANSIENT_KEY_TIMEOUT_S, _join_key_lifetime),
         Configuration(EzspConfigId.ADDRESS_TABLE_SIZE, 16),
         Configuration(EzspConfigId.SOURCE_ROUTE_TABLE_SIZE, 32),
 //        Configuration(EzspConfigId.APS_ACK_TIMEOUT, 0x2000),
@@ -297,7 +327,16 @@ private:
         Policy(EzspPolicyId.UNICAST_REPLIES, EzspDecisionId.HOST_WILL_NOT_SUPPLY_REPLY)
     ];
 
-    enum ubyte[16] _tc_link_key = cast(ubyte[16])"ZigBeeAlliance09";
+    version (unittest)
+    {
+        Duration _leave_timeout = 5.seconds;
+        typeof(&crypto_random_bytes) _random_bytes = &crypto_random_bytes;
+    }
+    else
+    {
+        enum Duration _leave_timeout = 5.seconds;
+        alias _random_bytes = crypto_random_bytes;
+    }
 
     bool init()
     {
@@ -322,6 +361,8 @@ private:
                     ZigbeeCoordinator coordinator = iface.coordinator;
                     if (!coordinator)
                         return false;
+                    if (_replace_network)
+                        return leave_network(ezsp);
                     // the NCP keeps registered endpoints until it resets, and takes none while joined
                     if (endpoint_digest(coordinator) != _endpoint_digest)
                     {
@@ -435,48 +476,31 @@ private:
         {
             iface.log.info("network init failed: ", status);
 
-            // TODO: better keygen?
-            // TODO: also, allow user to supply one
-            import urt.rand;
-            debug
-            {
-                _network_key = [ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 ];
-            }
-            else
-            {
-                (cast(uint[])_network_key)[0] = rand();
-                (cast(uint[])_network_key)[1] = rand();
-                (cast(uint[])_network_key)[2] = rand();
-                (cast(uint[])_network_key)[3] = rand();
-            }
+            if (!_keys_drawn && !draw_keys())
+                return false;
 
-            // configure the security state...
+            // the preconfigured key is a secret of ours: the NCP derives each device's link key from it and the device's EUI
+            // TODO: let the user supply or back up the keys
             EmberInitialSecurityState sec;
             sec.bitmask = cast(EmberInitialSecurityBitmask)(EmberInitialSecurityBitmask.HAVE_PRECONFIGURED_KEY |
                                                             EmberInitialSecurityBitmask.HAVE_NETWORK_KEY |
-                                                            EmberInitialSecurityBitmask.TRUST_CENTER_GLOBAL_LINK_KEY
-//                                                            EmberInitialSecurityBitmask.TRUST_CENTER_USES_HASHED_LINK_KEY
-                                                            // Depending on your stack/version you may also need flags such as:
-                                                            // - REQUIRE_ENCRYPTED_KEY
-                                                            // Add only if your headers define them and you know you need them.
-                                                            );
-            sec.preconfiguredKey.contents = _tc_link_key; // == "ZigBeeAlliance09"
-            sec.networkKey.contents = _network_key;
+                                                            EmberInitialSecurityBitmask.REQUIRE_ENCRYPTED_KEY |
+                                                            EmberInitialSecurityBitmask.TRUST_CENTER_USES_HASHED_LINK_KEY);
+            sec.preconfiguredKey.contents = _new_keys[0 .. 16];
+            sec.networkKey.contents = _new_keys[16 .. 32];
             sec.networkKeySequenceNumber = 0;
-
-            // If your SDK expects you to explicitly set the NWK key here, do it like this
-            // (ONLY if you have the correct bitmask flag, e.g. HAVE_NETWORK_KEY):
-            //
-            // sec.networkKey.contents[] = _network_key[];
-            // sec.bitmask |= EmberInitialSecurityBitmask.HAVE_NETWORK_KEY;
 
             auto sec_status = ezsp.request!EZSP_SetInitialSecurityState(sec);
             if (!sec_status.ok)
                 return false;
             if (sec_status.value != EmberStatus.SUCCESS)
-                iface.log.warning("SetInitialSecurityState failed: ", sec_status.value);
+            {
+                iface.log.error("SetInitialSecurityState failed: ", sec_status.value);
+                return false;
+            }
 
             // we should form a network here...
+            import urt.rand;
             uint[2] id = [ rand(), rand() ];
             while (id[1] == 0xFFFFFFFF)
                 id[1] = rand();
@@ -501,6 +525,9 @@ private:
                 iface.log.error("form network FAILED: ", formed.value);
                 return false;
             }
+            _replace_network = false;
+            _keys_drawn = false;
+            _new_keys[] = 0;
         }
 
         while (!iface.network_up)
@@ -509,7 +536,66 @@ private:
                 return false;
         }
 
+        // the NCP leaves only a network it has resumed
+        if (_replace_network)
+            return leave_network(ezsp);
         return sync_network_state(ezsp);
+    }
+
+    void give_join_key(EZSPClient ezsp)
+    {
+        _join_key_due = getTime() + _join_key_retry;
+        _join_key_pending = true;
+        if (!ezsp.send_command!EZSP_ImportTransientKey(&join_key_imported, _any_device, sl_zb_sec_man_key(_default_link_key), sl_zigbee_sec_man_flags.NONE))
+            _join_key_pending = false;
+    }
+
+    bool draw_keys()
+    {
+        _keys_drawn = _random_bytes(_new_keys[]).succeeded;
+        if (!_keys_drawn)
+            iface.log.error("no cryptographic random source for the network and link keys");
+        return _keys_drawn;
+    }
+
+    // always fails the bring-up: the next one finds an NCP with no network, and forms one.
+    // Leaving is tried once, so if the NCP will not, the next one resumes the old network.
+    bool leave_network(EZSPClient ezsp)
+    {
+        _replace_network = false;
+        iface.log.notice("leaving the network to form a new one");
+        auto left = ezsp.request!EZSP_LeaveNetwork();
+        if (!left.ok || left.value != EmberStatus.SUCCESS)
+        {
+            iface.log.error("the NCP did not leave its network, so no new one is formed: ", left.ok ? left.value : EmberStatus.ERR_FATAL);
+            return false;
+        }
+        MonoTime deadline = getTime() + _leave_timeout;
+        while (true)
+        {
+            auto state = ezsp.request!EZSP_NetworkState();
+            if (!state.ok)
+                return false;
+            if (state.value == EmberNetworkStatus.NO_NETWORK)
+            {
+                // the old network may need its keys until it is gone
+                auto cleared = ezsp.request!EZSP_ClearKeyTable();
+                if (!cleared.ok)
+                    return false;
+                if (cleared.value != EmberStatus.SUCCESS)
+                    iface.log.warning("ClearKeyTable failed: ", cleared.value);
+                break;
+            }
+            if (getTime() >= deadline)
+            {
+                iface.log.error("the NCP has not finished leaving its network; resetting it");
+                break;
+            }
+            if (sleep(100.msecs) == YieldResult.aborted)
+                return false;
+        }
+        reset_ncp(ezsp);
+        return false;
     }
 
     static uint endpoint_digest(ZigbeeCoordinator coordinator)
@@ -564,6 +650,16 @@ private:
         //       if this is for new clients to join, then we don't need to do this here...
         if (!_joining_opened)
         {
+            auto security = ezsp.request!EZSP_GetCurrentSecurityState();
+            if (!security.ok)
+                return false;
+            enum derived = EmberCurrentSecurityBitmask.TRUST_CENTER_USES_HASHED_LINK_KEY;
+            _derived_keys = security.value.status == EmberStatus.SUCCESS && (security.value.state.bitmask & derived) == derived;
+            if (_derived_keys)
+                give_join_key(ezsp);
+            else
+                iface.log.warning("this network gives every device the same link key; '/protocol/zigbee/form' replaces it with one that does not");
+
             auto permit = ezsp.request!EZSP_PermitJoining(0xFF);
             if (!permit.ok)
                 return false;
@@ -615,6 +711,7 @@ private:
                 if (!eui.ok)
                     return false;
                 nm = mod_zb.attach_node(EUI64(eui.value), pan_id, node.value);
+                nm.via = iface;
 //                nm.parent_id = _node_id; // TODO: is the coordinator the parent, or it's preferred router?
             }
         }
@@ -904,6 +1001,15 @@ private:
             return;
         iface.log.debugf("child {0} - {1, 04x} [{2}] {3}", joining ? "join" : "left", child_id, eui, cast(NodeType)child_type);
         coordinator.child_changed(child_id, eui, cast(NodeType)child_type, joining);
+    }
+
+    void join_key_imported(sl_status status) nothrow
+    {
+        _join_key_pending = false;
+        if (status == sl_status.OK)
+            _join_key_due = getTime() + seconds(_join_key_lifetime / 2);
+        else
+            iface.log.warningf("ImportTransientKey failed, so no new device can join until it is tried again: x{0,04x}", uint(status));
     }
 
     void counter_response_handler(ushort[EmberCounterType.TYPE_COUNT] counters) nothrow
@@ -1254,6 +1360,7 @@ unittest
 {
     import urt.async : async, async_update, free_promise;
     import urt.mem : alloc, free;
+    import urt.result : InternalResult, Result;
 
     auto clients = Collection!EZSPClient();
     auto client = clients.create("bringup", ObjectFlags.disabled);
@@ -1298,12 +1405,16 @@ unittest
     }
 
     ubyte[8] registered;
-    size_t num_registered, permits;
-    bool joined, remove_on_register;
+    size_t num_registered, permits, imports, leaves, clears, forms;
+    bool joined, remove_on_register, refuse_leave, stall_leave;
+    bool stored = true;
+    ushort security_bitmask;
+    ubyte[34] formed_with;
+    ubyte[24] imported;
 
     bool bring_up()
     {
-        num_registered = permits = 0;
+        num_registered = permits = imports = leaves = clears = forms = 0;
         auto promise = async(&backend.init);
         foreach (step; 0 .. 200)
         {
@@ -1331,8 +1442,42 @@ unittest
                     }
                     break;
                 case EZSP_NetworkInit.Command:
+                    if (!stored)
+                    {
+                        reply[0] = EmberStatus.NOT_JOINED;
+                        break;
+                    }
                     joined = true;
                     radio.set_network_up(true);
+                    break;
+                case EZSP_SetInitialSecurityState.Command:
+                    formed_with[] = client.first_queued_data[0 .. 34];
+                    security_bitmask = 0x0084;
+                    break;
+                case EZSP_FormNetwork.Command:
+                    ++forms;
+                    joined = stored = true;
+                    radio.set_network_up(true);
+                    break;
+                case EZSP_LeaveNetwork.Command:
+                    ++leaves;
+                    if (refuse_leave)
+                    {
+                        reply[0] = EmberStatus.INVALID_CALL;
+                        break;
+                    }
+                    if (stall_leave)
+                        break;
+                    joined = stored = false;
+                    radio.set_network_up(false);
+                    break;
+                case EZSP_ClearKeyTable.Command:
+                    ++clears;
+                    break;
+                case EZSP_ImportTransientKey.Command:
+                    ++imports;
+                    imported[] = client.first_queued_data[0 .. 24];
+                    length = 4;
                     break;
                 case EZSP_PermitJoining.Command:
                     ++permits;
@@ -1343,6 +1488,7 @@ unittest
                     length = 22;
                     break;
                 case EZSP_GetCurrentSecurityState.Command:
+                    reply[1 .. 3] = security_bitmask.nativeToLittleEndian;
                     length = 11;
                     break;
                 case EZSP_GetConfigurationValue.Command:
@@ -1406,5 +1552,79 @@ unittest
     radio.set_network_up(false);
     assert(bring_up());
     assert(registered[0 .. num_registered] == [ ubyte(3), ubyte(4) ]);
+    assert(permits == 1 && imports == 0);
+
+    // without random keys the network is left alone
+    backend._random_bytes = function Result(ubyte[]) => InternalResult.failed;
+    assert(!backend.form_network() && client.running && client.queued_count == 0);
+    backend._random_bytes = &crypto_random_bytes;
+
+    // asked for a new network, the NCP leaves the one it is on, or the one it resumes, before it forms another
+    foreach (resumed; 0 .. 2)
+    {
+        assert(backend.form_network() && !backend.form_network());
+        if (resumed)
+        {
+            joined = false;
+            radio.set_network_up(false);
+        }
+        client.hold_commands_for_test(true);
+        assert(!bring_up() && !client.running);
+        assert(leaves == 1 && clears == 1 && forms == 0 && !stored);
+
+        client.hold_commands_for_test(true);
+        assert(bring_up());
+        assert(leaves == 0 && forms == 1 && permits == 1 && imports == 1);
+    }
+
+    // an NCP that will not leave, or never finishes, is asked once and stays on its network
+    foreach (stall; 0 .. 2)
+    {
+        refuse_leave = !stall;
+        stall_leave = stall != 0;
+        backend._leave_timeout = Duration();
+        assert(backend.form_network());
+        client.hold_commands_for_test(true);
+        assert(!bring_up() && leaves == 1 && clears == 0 && client.running == !stall);
+        client.hold_commands_for_test(true);
+        assert(bring_up() && leaves == 0 && forms == 0);
+    }
+
+    // each device's link key is derived from a secret, and the default key only lets it in
+    static immutable ubyte[8] anyone = 0xFF;
+    assert(formed_with[0 .. 2] == ushort(0x0B84).nativeToLittleEndian);
+    assert(formed_with[2 .. 18] != EzspBackend._default_link_key && formed_with[2 .. 18] != formed_with[18 .. 34]);
+    assert(imported[0 .. 8] == anyone && imported[8 .. 24] == EzspBackend._default_link_key);
+
+    // the NCP forgets the default key, so it is given again while joining is open
+    backend._last_ping = getTime();
+    backend.update();
+    assert(client.queued_count == 0);
+    void refresh_due()
+    {
+        backend._last_ping = getTime();
+        backend._join_key_due = getTime();
+        backend.update();
+    }
+    refresh_due();
+    assert(client.queued_count == 1 && client.first_queued_command == EZSP_ImportTransientKey.Command);
+    refresh_due();
+    assert(client.queued_count == 1);
+
+    // refused by the NCP, dropped by the client or never queued, it is tried again before the key expires
+    ubyte[4] result = [ sl_status.FAIL, 0, 0, 0 ];
+    client.answer_for_test(result[]);
+    assert(backend._join_key_due - getTime() <= EzspBackend._join_key_retry);
+    refresh_due();
+    client.cancel_request(null);
+    assert(client.queued_count == 0 && backend._join_key_due - getTime() <= EzspBackend._join_key_retry);
+    client.hold_commands_for_test(false);
+    refresh_due();
+    assert(client.queued_count == 0 && backend._join_key_due - getTime() <= EzspBackend._join_key_retry);
+    client.hold_commands_for_test(true);
+    refresh_due();
+    result[] = 0;
+    client.answer_for_test(result[]);
+    assert(backend._join_key_due - getTime() > EzspBackend._join_key_retry);
     backend.detach();
 }

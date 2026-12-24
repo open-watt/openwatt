@@ -103,6 +103,10 @@ nothrow @nogc:
     bool forms_anew() const pure
         => false;
 
+    // leaves the network it is on and forms another
+    bool form_network()
+        => false;
+
     abstract void resolve_sender(ushort pan_id, ushort sender);
 
     bool holds(const BaseObject foundation) const pure
@@ -304,6 +308,9 @@ nothrow @nogc:
         if (_end_device is node)
             _end_device = null;
     }
+
+    bool form_network()
+        => running && _backend && _backend.form_network();
 
     package inout(ZigbeeCoordinator) coordinator() inout pure
         => dyn_cast!ZigbeeCoordinator(_router);
