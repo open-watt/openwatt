@@ -94,26 +94,29 @@ nothrow @nogc:
 
     final ref Wifi wifi() pure { return _wifi; }
 
-    override bool scanning() const
-        => _scanning;
-
-    override void cancel_scan()
+    static if (has_radio_scan)
     {
-        if (_wifi.is_open)
-            wifi_scan_stop(_wifi);
-        _scan_handler = null;
-        _scanning = false;
-    }
+        override bool scanning() const
+            => _scanning;
 
-    override bool start_scan(ref const WifiScanConfig cfg, ScanHandler done)
-    {
-        if (_scanning || !_wifi.is_open)
-            return false;
-        if (!wifi_scan_start(_wifi, cfg))
-            return false;
-        _scan_handler = done;
-        _scanning = true;
-        return true;
+        override void cancel_scan()
+        {
+            if (_wifi.is_open)
+                wifi_scan_stop(_wifi);
+            _scan_handler = null;
+            _scanning = false;
+        }
+
+        override bool start_scan(ref const WifiScanConfig cfg, ScanHandler done)
+        {
+            if (_scanning || !_wifi.is_open)
+                return false;
+            if (!wifi_scan_start(_wifi, cfg))
+                return false;
+            _scan_handler = done;
+            _scanning = true;
+            return true;
+        }
     }
 
     final const(char)[] would_accept(const(WLANBaseInterface) candidate) const pure
@@ -328,8 +331,11 @@ private:
     bool _mode_update_warned;
     bool _mode_retry_scheduled;
     bool _service_deadline_scheduled;
-    ScanHandler _scan_handler;
-    bool _scanning;
+    static if (has_radio_scan)
+    {
+        ScanHandler _scan_handler;
+        bool _scanning;
+    }
 
     __gshared BuiltinWiFi[num_wifi] _active_radios;
     __gshared ubyte _pump_doorbell;
@@ -557,16 +563,21 @@ private:
                     log.info("STA left AP");
                 break;
             case WifiEvent.scan_done:
-                if (_scanning)
+                static if (has_radio_scan)
                 {
-                    _scanning = false;
-                    ScanHandler h = _scan_handler;
-                    _scan_handler = null;
-                    if (h !is null)
+                    if (_scanning)
                     {
-                        WifiScanResult[32] buf = void;
-                        size_t n = wifi_scan_get_results(_wifi, buf[]);
-                        h(buf[0 .. n], true);
+                        _scanning = false;
+                        ScanHandler h = _scan_handler;
+                        _scan_handler = null;
+                        if (h !is null && data)
+                            h(null, false);
+                        else if (h !is null)
+                        {
+                            WifiScanResult[32] buf = void;
+                            size_t n = wifi_scan_get_results(_wifi, buf[]);
+                            h(buf[0 .. n], true);
+                        }
                     }
                 }
                 break;
