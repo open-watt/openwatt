@@ -546,11 +546,26 @@ $(TARGETDIR)/km4_image2.bin: $(TARGET) $(URT_DIR)/tools/pack_amebad.py $(BOARD_M
 endif
 
 ifeq ($(PLATFORM),ipq4018)
-IPQ4018_DIR := platforms/ipq4018
+$(TARGET): $(IPQ4018_LD) $(BOARD_MAKEFILES)
+
+NETBOOT_CFLAGS := -mno-unaligned-access
+NETBOOT_LAYOUT := --defsym=runtime_base=$(BOARD_RUNTIME_BASE) --defsym=runtime_end='$(BOARD_RUNTIME_BASE)+$(BOARD_RUNTIME_RAM_SIZE)'
+NETBOOT_ADDRESS := 0
+endif
+
+ifeq ($(PLATFORM),ipq6010)
+$(TARGET): $(IPQ6010_LD) $(BOARD_MAKEFILES)
+
+NETBOOT_CFLAGS := -mgeneral-regs-only -mstrict-align
+NETBOOT_LAYOUT := --defsym=runtime_load_address=$(ROUTERBOOT_LOAD_ADDRESS) --defsym=runtime_load_bias=$(ROUTERBOOT_LOAD_BIAS)
+NETBOOT_ADDRESS := $(ROUTERBOOT_LOAD_ADDRESS)
+endif
+
+# RouterBOOT loads a small stub that carries the runtime deflated and unpacks it to its own address.
+ifdef NETBOOT_LAYOUT
+NETBOOT_DIR := platforms/$(PLATFORM)
 .PHONY: check
 check: build
-
-$(TARGET): $(IPQ4018_LD) $(BOARD_MAKEFILES)
 
 $(OBJDIR)/runtime.bin: $(TARGET)
 	$(BAREMETAL_GCC:-gcc=-objcopy) -O binary $< $@
@@ -558,27 +573,16 @@ $(OBJDIR)/runtime.bin: $(TARGET)
 $(OBJDIR)/runtime.deflate: $(OBJDIR)/runtime.bin tools/deflate.py
 	python3 tools/deflate.py $< $@
 
-$(OBJDIR)/netboot.o: $(IPQ4018_DIR)/netboot.S $(OBJDIR)/runtime.deflate
+$(OBJDIR)/netboot.o: $(NETBOOT_DIR)/netboot.S $(OBJDIR)/runtime.deflate
 	$(BAREMETAL_GCC) $(BAREMETAL_CFLAGS) -DPAYLOAD='"$(OBJDIR)/runtime.deflate"' -c -o $@ $<
 
 $(OBJDIR)/inflate.o: platforms/routerboot-common/inflate.c
 	@mkdir -p $(@D)
-	$(BAREMETAL_GCC) $(BAREMETAL_CFLAGS) -fPIC -fvisibility=hidden -fno-stack-protector -fno-tree-loop-distribute-patterns -mno-unaligned-access -c -o $@ $<
+	$(BAREMETAL_GCC) $(BAREMETAL_CFLAGS) $(NETBOOT_CFLAGS) -fPIC -fvisibility=hidden -fno-stack-protector -fno-tree-loop-distribute-patterns -c -o $@ $<
 
-$(TARGETDIR)/kernel: $(OBJDIR)/netboot.o $(OBJDIR)/inflate.o $(IPQ4018_DIR)/routerboot.ld $(ROUTERBOOT_ELF_CHECK)
-	$(BAREMETAL_GCC:-gcc=-ld) --build-id=none --no-warn-rwx-segments -s -z noexecstack -z max-page-size=4096 --defsym=runtime_base=$(BOARD_RUNTIME_BASE) --defsym=runtime_end='$(BOARD_RUNTIME_BASE)+$(BOARD_RUNTIME_RAM_SIZE)' -T $(IPQ4018_DIR)/routerboot.ld -o $@ $(filter %.o,$^)
-	python3 $(ROUTERBOOT_ELF_CHECK) $@ 0
-endif
-
-ifeq ($(PLATFORM),ipq6010)
-.PHONY: check
-check: build
-
-$(TARGET): $(IPQ6010_LD) $(BOARD_MAKEFILES)
-
-$(TARGETDIR)/kernel: $(TARGET) $(ROUTERBOOT_ELF_CHECK)
-	$(BAREMETAL_GCC:-gcc=-objcopy) --strip-all $< $@
-	python3 $(ROUTERBOOT_ELF_CHECK) $@ $(ROUTERBOOT_LOAD_ADDRESS)
+$(TARGETDIR)/kernel: $(OBJDIR)/netboot.o $(OBJDIR)/inflate.o $(NETBOOT_DIR)/routerboot.ld $(ROUTERBOOT_ELF_CHECK)
+	$(BAREMETAL_GCC:-gcc=-ld) --build-id=none --no-warn-rwx-segments -s -z noexecstack -z max-page-size=4096 $(NETBOOT_LAYOUT) -T $(NETBOOT_DIR)/routerboot.ld -o $@ $(filter %.o,$^)
+	python3 $(ROUTERBOOT_ELF_CHECK) $@ $(NETBOOT_ADDRESS)
 endif
 
 ifeq ($(PLATFORM),bl618)
