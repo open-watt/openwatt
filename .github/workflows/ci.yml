@@ -18,7 +18,7 @@ jobs:
         - name: esp32-c5
           arch: riscv
         boot:
-        - wpan
+        - old
       fail-fast: false
     env:
       IDF_REF: v6.1
