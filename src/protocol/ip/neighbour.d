@@ -164,6 +164,17 @@ nothrow @nogc:
         return true;
     }
 
+    void forget_interface(BaseInterface iface)
+    {
+        for (size_t i = _entries.length; i > 0; --i)
+        {
+            if (_entries[i - 1].iface !is iface)
+                continue;
+            free_pending(_entries[i - 1]);
+            _entries.removeSwapLast(i - 1);
+        }
+    }
+
     NeighbourEntry!IP* find(IP ip, BaseInterface iface)
     {
         foreach (ref e; _entries[])
@@ -207,8 +218,10 @@ nothrow @nogc:
 
     void tick(MonoTime now)
     {
-        foreach (ref e; _entries[])
+        // sending may add or remove entries
+        for (size_t i = 0; i < _entries.length; ++i)
         {
+            ref e = _entries[i];
             final switch (e.state) with (NeighbourState)
             {
                 case incomplete:
@@ -311,9 +324,11 @@ private:
             free_pending(e);
             return;
         }
-        foreach (i; 0 .. e.pending_count)
-            drain(e.pending[i], e.iface, e.link_addr[0 .. e.link_addr_len]);
+        // sending may add or remove entries, `e` included
+        NeighbourEntry!IP sending = e;
         e.pending_count = 0;
+        foreach (pkt; sending.pending[0 .. sending.pending_count])
+            drain(pkt, sending.iface, sending.link_addr[0 .. sending.link_addr_len]);
     }
 
     Array!(NeighbourEntry!IP) _entries;
