@@ -164,8 +164,11 @@ nothrow @nogc:
 
     final void reboot_ncp()
     {
-        send_command!EZSP_ResetNode(null);
-        restart();
+        // the RST that reconnects ASH resets the NCP; a queued ResetNode would die with our own restart
+        if (_ash)
+            _ash.restart();
+        else
+            restart();
     }
 
     EZSPReply!R request(R)(auto ref EZSPArgs!R args)
@@ -208,16 +211,16 @@ nothrow @nogc:
             r.e.finished = true;
         }
 
+        EZSPReply!R reply;
         if (!aborting())
         {
             if (!send_command!R(&response, forward!args, cast(void*)&r, 1, false, &on_fail))
-                return EZSPReply!R();
-            if (yield(ev) == YieldResult.aborted && !ev.finished)
+                return reply;
+            bool aborted = yield(ev) == YieldResult.aborted;
+            if (aborted && !ev.finished)
                 cancel_request(cast(void*)&r);
+            reply.ok = !aborted && ev.finished && !r.failed;
         }
-
-        EZSPReply!R reply;
-        reply.ok = ev.finished && !r.failed;
         static if (!is(EZSPResult!R == void))
         {
             if (reply.ok)
@@ -959,21 +962,29 @@ private:
             dispatch_command(0, 2, command, data);
         }
 
-        package(protocol) void complete_lookup_for_test(ubyte[8] eui, EmberStatus status = EmberStatus.SUCCESS)
+        package(protocol) const(ubyte)[] first_queued_data() const
+            => cast(const(ubyte)[])_queued_requests[0].request.data;
+
+        package(protocol) void answer_for_test(const(ubyte)[] response)
         {
-            assert(!_in_flight && queued_count == 1);
+            assert(!_in_flight && queued_count);
             ref req = _queued_requests[0];
-            assert(req.cmd == EZSP_LookupEui64ByNodeId.Command);
-            assert(req.user_data);
             // Model ASH taking ownership. Dispatch the reply through the actual queue.
             packet_free(req.request);
             req.request = null;
             req.sequence_number = 1;
             _in_flight = 1;
+            dispatch_command(1, 0, req.cmd, response);
+        }
+
+        package(protocol) void complete_lookup_for_test(ubyte[8] eui, EmberStatus status = EmberStatus.SUCCESS)
+        {
+            assert(queued_count == 1 && first_queued_command == EZSP_LookupEui64ByNodeId.Command);
+            assert(_queued_requests[0].user_data);
             ubyte[9] response;
             response[0] = status;
             response[1..$] = eui[];
-            dispatch_command(1, 0, EZSP_LookupEui64ByNodeId.Command, response[]);
+            answer_for_test(response[]);
             assert(!queued_count);
         }
     }
