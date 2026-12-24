@@ -478,7 +478,7 @@ in #482, #483 or #484 has run on hardware.
 - MT7621 completes inside `spi_submit`, so a callback that resubmits recurses unbounded; `spi_hw_open`
   divides by zero before `cpu_hz` is set.
 - Only the ESP32 backend rejects an interrupt caller, which the contract claims for all.
-- IPQ6010 QUP has no recovery from a state-change timeout (no `QUP_SW_RESET` path).
+- IPQ6010 QUP has no recovery from a state-change timeout (only opening the bus issues `QUP_SW_RESET`).
 - ESP32: the bus is held from open to close, which blocks DFS and light sleep under
   `CONFIG_PM_ENABLE`; the P4 refuses reads whose length is not a cache-line multiple; the shim
   mirrors IDF internals and `#error`s on any IDF other than v6.1.0; a refused buffer surfaces as
@@ -2646,16 +2646,9 @@ Hanging improvements to the three RouterBOOT boards: the hEX S (RB760iGS, MT7621
 - **hAP ac² boot-mode writes.** The shell read `ethernet` and returned from
   `/system/reboot netboot=1` with that setting intact. Verify a changed setting on
   hardware and read it back after reset.
-- **hAP ax² boot-mode support.** Identify the boot NOR, verify its erase geometry and
-  match physical `hard_config` against the RAM snapshot before enabling `soft_config` writes.
 
-- **Bring up the hAP ax2 NAND through uRT.** The main storage is 128 MB NAND. The
-  IPQ6018 device tree describes QPIC and BAM DMA. A RAM image booted and answered
-  over Ethernet, then a read-only probe of the TLMM mux, GCC clocks, and QPIC
-  registers stalled before returning any values. Isolate one register group per
-  trial and capture a serial trace or exception registers to locate the failing
-  access. Confirm the chip ID, geometry, ECC and spare layout before adding page
-  reads, and check the partition layout before exposing storage in OpenWatt.
+- **Mount the hAP ax² NAND.** uRT identifies, reads, programs and erases the 128 MB device. RouterOS keeps its
+  kernel in a YAFFS volume over the first 8 MB and everything else in a second volume after it.
 - **Node IDs come from the serial: a hex serial parses, any other hashes.** MikroTik serials are
   11-12 characters of digits and capitals (older ones hex, newer ones not), so reading every serial
   as base 36 would give each a collision-free ID by one rule, at the cost of every hEX S's ID.
