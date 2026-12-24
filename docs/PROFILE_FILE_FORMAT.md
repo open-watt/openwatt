@@ -76,7 +76,7 @@ aa55: 6, 26, u8, %,        desc: data_soc, , high, "State of Charge"
 
 **Element Syntax**:
 ```
-zb: cluster, attribute, type[/access], [units,] desc: id, display_units, sample_frequency, "description"
+zb: cluster, attribute[(manufacturer)], type[/access], [units or skip-max,] desc: id, display_units, sample_frequency, "description"
 ```
 
 **Examples**:
@@ -86,10 +86,48 @@ zb: 6, 0x0000, u8/R,        desc: onoff, , report, "On/Off"
 zb: 1, 0x0021, u8/R, 0.5%,  desc: batt_percentage_remaining, %, low, "Battery Remaining"
 ```
 
-**Note**: Zigbee elements in device templates use endpoint prefix:
+For unsigned ZCL attributes that reserve the maximum value, use inline units and
+`skip-max` in the next column, for example `zb: 0xFC01, 7(0x1490), u16:0.1m/s, skip-max`.
+An all-ones report or prime read of the declared width leaves the last valid value
+and timestamp intact. This rule applies to the cluster, manufacturer and attribute
+across the catalogue, including reports received before device creation. While the
+catalogue loads, the controller holds the latest unsigned maximum separately from
+the last reading and applies the rule when loading completes. Leave the option
+out for full-range values. Tuya datapoints do not use this option.
+
+The frequency in `desc:` applies only to attributes mapped by the selected device
+template. A frequency in the map's nested `desc:` overrides it. An omitted
+frequency adds no periodic reads or reporting setup. Existing explicit rates
+and `report` now request traffic. Tuya datapoints and derived IAS Zone status
+fields retain their own event handling.
+
+- `realtime` and `high` request a read every second, `medium` every 10 seconds,
+  and `low` every 60 seconds. Due reads share a request for the same endpoint,
+  cluster and manufacturer. Sleeping devices wait for natural activity and
+  missed intervals collapse into one read.
+- `report` requests binding and Configure Reporting. The defaults are a 10 second
+  minimum, a 15 minute maximum and a change of one raw unit for integers
+  and single or double precision values.
+  Boolean, bitmap and enum values omit the change field.
+- `report(10s 15m 5)` overrides the intervals and raw integer change. For a
+  temperature in hundredths of a degree, 5 means 0.05 degrees. Use
+  `report(0s 15m)` for a switch. Separate arguments with spaces. Use whole
+  seconds, minutes or hours (`s`, `m`, `h`), at most 65534 seconds. The maximum
+  must be positive and at least the minimum. An explicit change must be
+  positive, at most 4294967295 and fit the wire type. Malformed settings do not schedule work.
+
+The controller waits for a known attribute type before configuring reports.
+When reporting access is unknown it tries once per attachment. For known
+reportable attributes it retries after the maximum interval plus 10 seconds,
+stopping after three attempts without a report. Reattachment resets the limit.
+A sleepy device gets one scheduled request group per wake. Unsupported
+attributes do not switch to polling. These intervals are requests to the device
+and delivery depends on device support and availability.
+
+Zigbee elements in device templates use an endpoint prefix:
 ```
-element-map: switch, @1:onoff      # Endpoint 1, attribute onoff
-element-map: manufacturer, @1:mfg_name
+element-map: switch, @1$onoff      # Endpoint 1, attribute onoff
+element-map: manufacturer, @1$mfg_name
 ```
 
 ## Data Types
@@ -135,7 +173,7 @@ Units specify how raw values should be interpreted:
 
 ## Sample Frequencies
 
-Indicates how often elements should be sampled:
+Bindings interpret these frequency classes. See the Zigbee section for its intervals.
 
 - **`realtime`** - Sub-second to seconds (high-speed measurements)
 - **`high`** - Seconds to minutes (frequently changing values)
@@ -226,8 +264,8 @@ element-map: temp, @data_c_inverter_temp
 
 **3. Zigbee Endpoint Mapping**:
 ```
-element-map: switch, @1:onoff           # Endpoint 1
-element-map: manufacturer, @1:mfg_name
+element-map: switch, @1$onoff           # Endpoint 1
+element-map: manufacturer, @1$mfg_name
 element-map: switch2, @2:onoff          # Endpoint 2
 ```
 

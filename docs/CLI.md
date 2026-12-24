@@ -1397,6 +1397,22 @@ service 0000FFF0-0000-1000-8000-00805F9B34FB  handles 0x0008-0xFFFF
   0x000D  0x000C  -       --CW----  0000FFF2-0000-1000-8000-00805F9B34FB
 ```
 
+### `/protocol/zigbee`
+
+| Command | Syntax | Description |
+| --- | --- | --- |
+| `nodes` | `/protocol/zigbee/nodes` | One row per known node: address, type, signal, and how far its interview has got. |
+| `describe` | `/protocol/zigbee/describe <node>` | Everything discovered about one node, named by EUI-64, node name or 16-bit address. |
+
+`describe` works on a node that is offline or whose interview has not finished, and shows why the last attempt
+failed. It prints what the node says about itself, its endpoints, then a table of attributes by cluster. `ACCESS`
+is `r` read, `w` write and `p` reported, or `?` where the node does not say. `VALUE` is the last value heard and
+`AGE` how long ago; both are blank or `-` for an attribute that has not been read. Tuya datapoints follow in a
+table of their own.
+
+The interview stages are `n` node descriptor, `p` power descriptor, `e` endpoint list, `c` clusters, `a`
+attributes, and `b` or `B` for basic information asked for or received.
+
 ### `/protocol/ip/*`
 
 IP configuration for the in-tree network stack. On desktop hosts the kernel's

@@ -912,7 +912,14 @@ Device create_device_from_profile(ref Profile profile, const(char)[] model, cons
                             e.display_unit = alias_units.make_string();
                         if (!(el.explicit & ElementTemplate.Explicit.frequency))
                             e.sampling_mode = alias_desc.update_frequency.freq_to_element_mode;
-                        mapped_format = create_element_handler(device, e, alias_desc, el.index);
+                        const(ElementDesc)* mapped = &alias_desc;
+                        version (zigbee)
+                        {
+                            ElementDesc effective;
+                            if (el.override_schedule(alias_desc, effective))
+                                mapped = &effective;
+                        }
+                        mapped_format = create_element_handler(device, e, *mapped, el.index);
                         if (mapped_format.valid)
                             break;
                     }

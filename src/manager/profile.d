@@ -27,6 +27,9 @@ nothrow @nogc:
 
 alias ModelMask = ushort;
 
+version (zigbee)
+    import protocol.zigbee.sampling : ReportSettings, parse_report;
+
 enum Access : ubyte
 {
     none = 0,
@@ -81,6 +84,8 @@ struct ElementDesc
 pure nothrow @nogc:
     Access access = Access.read;
     Frequency update_frequency = Frequency.medium;
+    version (zigbee)
+        ubyte schedule;
 
     uint kind() const
         => _kind;
@@ -289,6 +294,8 @@ pure nothrow @nogc:
 
     Access access = Access.read;
     Frequency update_frequency = Frequency.medium;
+    version (zigbee)
+        ubyte schedule;
 
     const(char)[] get_id(ref const(Profile) profile) const
         => _id.cache_string(profile.id_strings);
@@ -318,6 +325,17 @@ pure nothrow @nogc:
     {
         assert(type == Type.map, "ElementTemplate is not of type `map`");
         return profile.elements[_value];
+    }
+
+    version (zigbee)
+    bool override_schedule(ref const ElementDesc base, out ElementDesc effective) const
+    {
+        if (!(explicit & Explicit.frequency) || !(schedule || base.schedule))
+            return false;
+        effective = base;
+        effective.update_frequency = update_frequency;
+        effective.schedule = schedule;
+        return true;
     }
 
     ushort element_index() const pure
@@ -427,6 +445,33 @@ private:
 struct Profile
 {
 nothrow @nogc:
+
+    version (zigbee)
+    {
+        // Only explicit Zigbee frequencies allocate a schedule. Index zero stays passive.
+        struct Schedule
+        {
+            Frequency rate;
+            ReportSettings settings;
+        }
+
+        Array!Schedule schedules;
+
+        ubyte add_schedule(Frequency rate, ReportSettings settings)
+        {
+            Schedule schedule = Schedule(rate, settings);
+            foreach (i, ref entry; schedules)
+                if (entry == schedule)
+                    return cast(ubyte)(i + 1);
+            if (schedules.length == ubyte.max)
+            {
+                writeWarning("Too many distinct Zigbee schedules");
+                return 0;
+            }
+            schedules ~= schedule;
+            return cast(ubyte)schedules.length;
+        }
+    }
 
     this(this) @disable;
     this(ref Profile rh) @disable;
@@ -615,6 +660,19 @@ nothrow @nogc:
             }
         }
         return -1;
+    }
+
+    const(T)[] section_entries(T)(uint kind) const pure
+    {
+        foreach (ref b; section_blocks)
+        {
+            if (b.kind == kind)
+            {
+                assert(T.sizeof == b.esize);
+                return (cast(const(T)*)b.data.ptr)[0 .. b.count];
+            }
+        }
+        return null;
     }
 
     ref const(T) get_section(T)(uint kind, size_t i) const pure
@@ -823,7 +881,7 @@ unittest
             "troot: alpha, beta\n" ~
             "\n" ~
             "registers:\n" ~
-            "\ttsec: 1, u16, 0.1V\tdesc: chargeVoltage\n" ~
+            "\ttsec: 1, u16, 0.1V\tdesc: chargeVoltage, , low\n" ~
             "\ttsec: 2, enum8, Mode\tdesc: mode\n" ~
             "\ttsec: 3, u16:0.1V\tdesc: singleTokenVolts\n" ~
             "\ttsec: 4, str8, W\tdesc: name\n" ~
@@ -831,6 +889,10 @@ unittest
             "\ttsec: 6, enum8, Features\tdesc: features\n";
         Profile* prof = parse_profile(conf_text, "tprof");
         assert(prof !is null);
+        assert(prof.element_desc(0).update_frequency == Frequency.low);
+        assert(prof.element_desc(1).update_frequency == Frequency.medium);
+        version (zigbee)
+            assert(prof.schedules.empty);
 
         import manager.sample : desc_by_index, parse_record;
 
@@ -903,6 +965,40 @@ Profile* parse_profile(const(char)[] conf, const(char)[] profile_name = null)
 Profile* parse_profile(ConfItem conf, const(char)[] profile_name = null)
 {
     Profile* profile = alloc!Profile();
+
+    Frequency frequency_for(T)(ref T e, const(char)[] freq, bool mapped, bool is_zigbee)
+    {
+        Frequency rate;
+        if (freq.ieq("realtime")) rate = Frequency.realtime;
+        else if (freq.ieq("high")) rate = Frequency.high;
+        else if (freq.ieq("medium")) rate = Frequency.medium;
+        else if (freq.ieq("low")) rate = Frequency.low;
+        else if (freq.ieq("const")) return Frequency.constant;
+        else if (freq.ieq("ondemand") || (mapped && freq.ieq("on_demand"))) return Frequency.on_demand;
+        else if (freq.ieq("config")) return Frequency.configuration;
+        else if (freq.ieq("report")) rate = Frequency.report;
+        else
+        {
+            version (zigbee)
+            {
+                if (is_zigbee && freq.startsWith("report("))
+                {
+                    ReportSettings settings;
+                    if (parse_report(freq, settings))
+                    {
+                        e.schedule = profile.add_schedule(Frequency.report, settings);
+                        return Frequency.report;
+                    }
+                }
+            }
+            writeWarning("Invalid frequency value: ", freq);
+            return Frequency.medium;
+        }
+        version (zigbee)
+            if (is_zigbee)
+                e.schedule = profile.add_schedule(rate, ReportSettings.init);
+        return rate;
+    }
 
     // first we need to count up all the memory...
     size_t item_count = 0;
@@ -1316,20 +1412,8 @@ Profile* parse_profile(ConfItem conf, const(char)[] profile_name = null)
                     e._description = desc_cache.add_string(desc);
                 }
 
-                Frequency frequency = Frequency.medium;
-                if (!freq.empty)
-                {
-                    if (freq.ieq("realtime")) frequency = Frequency.realtime;
-                    else if (freq.ieq("high")) frequency = Frequency.high;
-                    else if (freq.ieq("medium")) frequency = Frequency.medium;
-                    else if (freq.ieq("low")) frequency = Frequency.low;
-                    else if (freq.ieq("const")) frequency = Frequency.constant;
-                    else if (freq.ieq("ondemand")) frequency = Frequency.on_demand;
-                    else if (freq.ieq("report")) frequency = Frequency.report;
-                    else if (freq.ieq("config")) frequency = Frequency.configuration;
-                    else writeWarning("Invalid frequency value: ", freq);
-                }
-                e.update_frequency = frequency;
+                e.update_frequency = freq.empty ? Frequency.medium :
+                    frequency_for(e, freq, false, reg_item.name[] == "zb");
                 e._display_units = section_string_cache.add_string(display_units);
 
                 if (ProfileSectionReg* s = find_profile_section(reg_item.name))
@@ -1592,16 +1676,11 @@ Profile* parse_profile(ConfItem conf, const(char)[] profile_name = null)
                             if (!freq.empty)
                             {
                                 e.explicit |= ElementTemplate.Explicit.frequency;
-                                if (freq.ieq("realtime")) e.update_frequency = Frequency.realtime;
-                                else if (freq.ieq("high")) e.update_frequency = Frequency.high;
-                                else if (freq.ieq("medium")) e.update_frequency = Frequency.medium;
-                                else if (freq.ieq("low")) e.update_frequency = Frequency.low;
-                                else if (freq.ieq("const")) e.update_frequency = Frequency.constant;
-                                else if (freq.ieq("ondemand")) e.update_frequency = Frequency.on_demand;
-                                else if (freq.ieq("on_demand")) e.update_frequency = Frequency.on_demand;
-                                else if (freq.ieq("report")) e.update_frequency = Frequency.report;
-                                else if (freq.ieq("config")) e.update_frequency = Frequency.configuration;
-                                else writeWarning("Invalid frequency value: ", freq);
+                                bool zb;
+                                version (zigbee)
+                                    if (elem_desc && elem_desc.kind >= first_section_kind)
+                                        zb = g_profile_sections[elem_desc.kind - first_section_kind].name == "zb";
+                                e.update_frequency = frequency_for(e, freq, true, zb);
                             }
                             else if (elem_desc)
                                 e.update_frequency = elem_desc.update_frequency;
