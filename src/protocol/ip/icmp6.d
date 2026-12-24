@@ -473,6 +473,23 @@ unittest
         data[40] = type;
         assert(!icmp6_error_allowed(stack, Icmp6Type.packet_too_big, 0, &packet.packet));
     }
+
+    align(uint.sizeof) ubyte[56] fragment = 0;
+    fragment[0 .. 40] = data[0 .. 40];
+    (cast(IPv6Header*)fragment.ptr).next_header = IPProtocol.ipv6_frag;
+    fragment[40] = IPProtocol.icmp6;
+    packet.init!Ethernet(fragment[]);
+    foreach (ubyte more; 0 .. 2)
+    {
+        fragment[43] = more;
+        foreach (ubyte type; [Icmp6Type.dest_unreachable, Icmp6Type.redirect, Icmp6Type.echo_request])
+        {
+            fragment[48] = type;
+            assert(icmp6_error_allowed(stack, Icmp6Type.packet_too_big, 0, &packet.packet) == (type == Icmp6Type.echo_request));
+        }
+    }
+    packet.init!Ethernet(data[]);
+
     data[40] = Icmp6Type.echo_request;
     ip.dst_addr = IPv6Addr(0xff02, 0, 0, 0, 0, 0, 0, 1);
     assert(!icmp6_error_allowed(stack, Icmp6Type.time_exceeded, 0, &packet.packet));
