@@ -405,6 +405,17 @@ protected:
         sink(data);
     }
 
+package:
+    version (unittest)
+    void set_test_running(bool up)
+    {
+        if (up)
+            _queue.init(_max_in_flight, _max_in_flight > 1 ? 1 : 0, PCP.vo, this);
+        else
+            _queue.abort_all();
+        _state = up ? State.running : State.disabled;
+    }
+
 private:
 
     // the 127-byte PSDU less FCS 2, intra-PAN MAC header 9, NWK header 8, and NWK security 18
