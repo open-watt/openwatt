@@ -520,7 +520,7 @@ ifeq ($(ROUTEROS_BUILD),1)
     EXTRA_ARTEFACTS := $(TARGETDIR)/openwatt.tar
 endif
 
-ifneq ($(filter ipq4018 ipq6010,$(PLATFORM)),)
+ifneq ($(filter mt7621 ipq4018 ipq6010,$(PLATFORM)),)
     EXTRA_ARTEFACTS := $(TARGETDIR)/kernel
 endif
 
@@ -528,8 +528,8 @@ endif
 ifneq ($(and $(filter rb760igs hap-ac2,$(BOARD)),$(filter fs_yaffs,$(MOD_SET))),)
     EXTRA_ARTEFACTS += $(TARGETDIR)/bootimage
 
-$(TARGETDIR)/bootimage: $(if $(filter mt7621,$(PLATFORM)),$(TARGET),$(TARGETDIR)/kernel) tools/pack-routerboot-npk.py
-	python3 tools/pack-routerboot-npk.py $(TARGETDIR)/kernel $@
+$(TARGETDIR)/bootimage: $(TARGETDIR)/kernel tools/pack-routerboot-npk.py
+	python3 tools/pack-routerboot-npk.py $< $@
 endif
 
 build: $(TARGET) $(EXTRA_ARTEFACTS)
@@ -548,17 +548,23 @@ endif
 ifeq ($(PLATFORM),ipq4018)
 $(TARGET): $(IPQ4018_LD) $(BOARD_MAKEFILES)
 
-NETBOOT_CFLAGS := -mno-unaligned-access
-NETBOOT_LAYOUT := --defsym=runtime_base=$(BOARD_RUNTIME_BASE) --defsym=runtime_end='$(BOARD_RUNTIME_BASE)+$(BOARD_RUNTIME_RAM_SIZE)'
+NETBOOT_CFLAGS := -fPIC -mno-unaligned-access
+NETBOOT_LAYOUT = --defsym=runtime_base=$(BOARD_RUNTIME_BASE) --defsym=runtime_end='$(BOARD_RUNTIME_BASE)+$(BOARD_RUNTIME_RAM_SIZE)'
 NETBOOT_ADDRESS := 0
 endif
 
 ifeq ($(PLATFORM),ipq6010)
 $(TARGET): $(IPQ6010_LD) $(BOARD_MAKEFILES)
 
-NETBOOT_CFLAGS := -mgeneral-regs-only -mstrict-align
-NETBOOT_LAYOUT := --defsym=runtime_load_address=$(ROUTERBOOT_LOAD_ADDRESS) --defsym=runtime_load_bias=$(ROUTERBOOT_LOAD_BIAS)
+NETBOOT_CFLAGS := -fPIC -mgeneral-regs-only -mstrict-align
+NETBOOT_LAYOUT = --defsym=runtime_load_address=$(ROUTERBOOT_LOAD_ADDRESS) --defsym=runtime_load_bias=$(ROUTERBOOT_LOAD_BIAS)
 NETBOOT_ADDRESS := $(ROUTERBOOT_LOAD_ADDRESS)
+endif
+
+ifeq ($(PLATFORM),mt7621)
+# The exception vectors come first, so the entry point is not the start of the image.
+NETBOOT_LAYOUT = --defsym=runtime_entry=0x$$($(BAREMETAL_NM) $(TARGET) | sed -n 's/ T _start$$//p')
+NETBOOT_ADDRESS := 0x80c00000
 endif
 
 # RouterBOOT loads a small stub that carries the runtime deflated and unpacks it to its own address.
@@ -578,7 +584,7 @@ $(OBJDIR)/netboot.o: $(NETBOOT_DIR)/netboot.S $(OBJDIR)/runtime.deflate
 
 $(OBJDIR)/inflate.o: platforms/routerboot-common/inflate.c
 	@mkdir -p $(@D)
-	$(BAREMETAL_GCC) $(BAREMETAL_CFLAGS) $(NETBOOT_CFLAGS) -fPIC -fvisibility=hidden -fno-stack-protector -fno-tree-loop-distribute-patterns -c -o $@ $<
+	$(BAREMETAL_GCC) $(BAREMETAL_CFLAGS) $(NETBOOT_CFLAGS) -fvisibility=hidden -fno-stack-protector -fno-tree-loop-distribute-patterns -c -o $@ $<
 
 $(TARGETDIR)/kernel: $(OBJDIR)/netboot.o $(OBJDIR)/inflate.o $(NETBOOT_DIR)/routerboot.ld $(ROUTERBOOT_ELF_CHECK)
 	$(BAREMETAL_GCC:-gcc=-ld) --build-id=none --no-warn-rwx-segments -s -z noexecstack -z max-page-size=4096 $(NETBOOT_LAYOUT) -T $(NETBOOT_DIR)/routerboot.ld -o $@ $(filter %.o,$^)
@@ -709,16 +715,13 @@ else ifeq ($(PLATFORM),ipq6010)
 	$(BAREMETAL_GCC) -nostartfiles -specs=nosys.specs -Wl,--gc-sections,--build-id=none,--no-warn-rwx-segments \
 	    $(IPQ6010_LAYOUT) -Wl,-T,$(IPQ6010_LD) \
 	    -o $@ $(BAREMETAL_OBJS) $(D_OUTPUT) $(VENDOR_OBJS) $(IPQ_YAFFS_LIB) -lm
-else ifeq ($(PLATFORM),mt7621)
-	@# RouterBOOT loads an ELF, over TFTP or as the `kernel` file in flash.
-	$(BAREMETAL_GCC:-gcc=-strip) -o $(TARGETDIR)/kernel $(TARGET)
 endif
 ifneq ($(filter esp%,$(PLATFORM)),)
 	@echo ""
 	@echo "=== D object ready: $(TARGET) ==="
 	@echo "To build flashable firmware:  make esp-idf-build PLATFORM=$(PLATFORM)$(if $(BOARD), BOARD=$(BOARD)) CONFIG=$(CONFIG)"
 	@echo "To flash:                     make esp-flash PLATFORM=$(PLATFORM)$(if $(BOARD), BOARD=$(BOARD))"
-else ifeq ($(filter bl808 bk7231n ipq4018 ipq6010 rtl8720,$(PLATFORM)),)
+else ifeq ($(filter bl808 bk7231n mt7621 ipq4018 ipq6010 rtl8720,$(PLATFORM)),)
 	-@$(BINSTATS) $(TARGET) $(if $(BINSTATS_IMAGE),--image $(TARGETDIR)/$(BINSTATS_IMAGE)) $(BINSTATS_LEDGER)
 endif
 	@tmp=$$(mktemp "$(BUILD_STAMP).XXXXXX") && printf 'STAMPED_FLAGS := |%s|\nSTAMPED_SOURCES := %s\n' "$$OW_STAMP_FLAGS" "$$OW_STAMP_SOURCES" > "$$tmp" && $(call publish_tmp,$(BUILD_STAMP))

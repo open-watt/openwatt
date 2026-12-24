@@ -2689,7 +2689,7 @@ Hanging improvements to the three RouterBOOT boards: the hEX S (RB760iGS, MT7621
 #### hEX S
 
 `make BOARD=rb760igs` builds an image that RouterBOOT netboots on the MikroTik hEX S (RB760iGS): an
-ELF linked at `0x80001000`, running from RAM. The unittest image passes on the hardware, and a
+ELF that unpacks the runtime to `0x80001000`. The unittest image passes on the hardware, and a
 4-minute soak answers every ping and HTTP request. The hEX S has no serial header, so the platform
 also broadcasts console output as UDP.
 
