@@ -29,6 +29,7 @@ import protocol.ip.igmp;
 import protocol.ip.mld;
 import protocol.ip.nd;
 import protocol.ip.neighbour;
+import protocol.ip.reassembly;
 import protocol.ip.route;
 import protocol.ip.tcp;
 import protocol.ip.udp;
@@ -148,6 +149,7 @@ nothrow @nogc:
         {
             nd_update(this, now);
             neighbour_v6.tick(now);
+            reassembly_v6.tick(this, now);
             mld_update(this, now);
             slaac_update(this, now);
         }
@@ -331,7 +333,7 @@ nothrow @nogc:
     }
 
     bool upper_protocol_v6(const(void)[] data, out size_t offset, out size_t next_header_offset, out IPProtocol protocol)
-        => walk_ext_headers_v6(data, offset, next_header_offset, protocol);
+        => walk_ext_headers_v6(data, offset, next_header_offset, protocol, true);
 
     }
 
@@ -360,7 +362,10 @@ nothrow @nogc:
     {
         neighbour_v4.forget_interface(iface);
         static if (has!"inet6")
+        {
             neighbour_v6.forget_interface(iface);
+            reassembly_v6.forget_interface(iface);
+        }
     }
 
     ref inout(NeighbourCache!IPAddr) neighbour_v4_cache() inout pure return
@@ -457,7 +462,6 @@ private:
             return packet_free(pkt);
         pkt.truncate(total);
 
-        // TODO: reassembly via fragment extension header
         // TODO: conntrack lookup for stateful firewall
 
         if (firewall_v6.run(HookPoint.prerouting, pkt) == Verdict.drop)
@@ -629,7 +633,7 @@ private:
         frame_and_send(pkt, out_iface, link_addr);
     }
 
-    void deliver_local_v6(Packet* pkt, BaseInterface iface)
+    void deliver_local_v6(Packet* pkt, BaseInterface iface, bool reassembled = false)
     {
         scope (exit) packet_free(pkt);
         size_t l4_offset, nh_offset;
@@ -639,7 +643,18 @@ private:
 
         switch (proto)
         {
+            case IPProtocol.ipv6_frag:
+                if (Packet* whole = reassembly_v6.add(this, pkt, l4_offset, nh_offset, iface))
+                    deliver_local_v6(whole, iface, true);
+                break;
             case IPProtocol.icmp6:
+                // RFC 6980: neighbour discovery is never fragmented
+                if (reassembled)
+                {
+                    ubyte type = (cast(const(ubyte)*)pkt.data.ptr)[l4_offset];
+                    if (type >= Icmp6Type.router_solicit && type <= Icmp6Type.redirect)
+                        break;
+                }
                 .icmp6_input(this, pkt, l4_offset, iface);
                 break;
             case IPProtocol.tcp:
@@ -656,10 +671,11 @@ private:
         }
     }
 
-    // Walk v6 extension headers to the upper-layer protocol. Returns false for
-    // malformed chains and fragments (no reassembly yet). nh_offset is the
-    // offset of the field that named the resulting protocol.
-    bool walk_ext_headers_v6(const(void)[] data, out size_t l4_offset, out size_t nh_offset, out IPProtocol proto)
+    // Walk v6 extension headers to the upper-layer protocol, or to a fragment
+    // header that hides it. Returns false for malformed chains. nh_offset is
+    // the offset of the field that named the resulting protocol.
+    pragma(inline, false)
+    bool walk_ext_headers_v6(const(void)[] data, out size_t l4_offset, out size_t nh_offset, out IPProtocol proto, bool into_fragment = false)
     {
         if (data.length < IPv6Header.sizeof)
             return false;
@@ -695,7 +711,15 @@ private:
                         return false;
                     break;
                 case IPProtocol.ipv6_frag:
-                    return false;   // TODO: reassembly
+                    if (data.length < offset + 8)
+                        return false;
+                    if (!into_fragment || loadBigEndian(cast(const(ushort)*)(bytes + offset + 2)) >= 8)
+                        goto default;
+                    into_fragment = false;
+                    next = cast(IPProtocol)bytes[offset];
+                    nh_offset = offset;
+                    offset += 8;
+                    break;
                 default:
                     l4_offset = offset;
                     proto = next;
@@ -884,8 +908,8 @@ private:
     {
         NeighbourCache!IPv6Addr neighbour_v6;
         FirewallChains firewall_v6;
+        Reassembly reassembly_v6;
     }
-    // TODO: ReassemblyTable reasm;
     // TODO: ConntrackTable conntrack;
 }
 
@@ -1097,12 +1121,13 @@ unittest
         ip.ver_tc_flow[0] = 0x60;
         ip.src_addr = source;
         ip.dst_addr = destination;
-        ip.next_header = IPProtocol.udp;
+        data[40] = IPProtocol.udp;
         StackPacket packet;
         RouteResult6 route = RouteResult6(RouteResult6.Kind.forward, egress, destination);
         foreach (length; [1279, 1280, 1281, 1500])
         {
             ip.hop_limit = 64;
+            ip.next_header = length == 1500 ? IPProtocol.ipv6_frag : IPProtocol.udp;
             storeBigEndian(cast(ushort*)ip.payload_length.ptr, cast(ushort)(length - 40));
             packet.init!Ethernet(data[0 .. length]);
             uint before = egress.transmissions;
@@ -1146,6 +1171,97 @@ unittest
             assert(ingress.transmissions == (length == 8 ? 3 : 2));
         }
         assert(ingress.captured[40] == Icmp6Type.echo_reply);
+
+        uint replies_before;
+        void deliver(BaseInterface link, IPProtocol next_header, const(ubyte)[] content, ubyte hop_limit = 64)
+        {
+            ip.next_header = next_header;
+            ip.hop_limit = hop_limit;
+            storeBigEndian(cast(ushort*)ip.payload_length.ptr, cast(ushort)content.length);
+            data[40 .. 40 + content.length] = content[];
+            packet.init!Ethernet(data[0 .. 40 + content.length]);
+            replies_before = ingress.transmissions;
+            stack.deliver_local_v6(&packet.packet, link);
+        }
+        static ubyte[8] fragment_header(ubyte next_header, ubyte position)
+            => [next_header, 0, 0, position, 0, 0, 0, 7];
+
+        ubyte[24] nested;
+        nested[0 .. 8] = fragment_header(IPProtocol.icmp6, 0);
+        nested[8 .. 16] = echo[];
+        ushort sum = internet_checksum(echo[], pseudo_header_checksum_v6(ip.src, ip.dst, 8, IPProtocol.icmp6));
+        storeBigEndian(cast(ushort*)(nested.ptr + 10), sum);
+        deliver(ingress, IPProtocol.ipv6_frag, nested[0 .. 16]);
+        assert(ingress.transmissions == replies_before + 1);
+        nested[16 .. 24] = nested[8 .. 16];
+        nested[8 .. 16] = nested[0 .. 8];
+        nested[0] = IPProtocol.ipv6_frag;
+        deliver(ingress, IPProtocol.ipv6_frag, nested[]);
+        assert(ingress.transmissions == replies_before, "a nested fragment header delivers nothing");
+
+        ubyte[24] whole = 0;
+        whole[0 .. 8] = echo[];
+        sum = internet_checksum(whole[], pseudo_header_checksum_v6(ip.src, ip.dst, 24, IPProtocol.icmp6));
+        storeBigEndian(cast(ushort*)(whole.ptr + 2), sum);
+        ubyte[24] head = void, tail = void;
+        head[0 .. 8] = fragment_header(IPProtocol.icmp6, 1);
+        head[8 .. 24] = whole[0 .. 16];
+        tail[0 .. 8] = fragment_header(IPProtocol.icmp6, 16);
+        tail[8 .. 16] = whole[16 .. 24];
+        foreach (replaced; 0 .. 2)
+        {
+            Link link = Collection!Link().create("icmp6-test-reused");
+            uint zone = link.scope_id;
+            deliver(link, IPProtocol.ipv6_frag, head[]);
+            if (replaced)
+            {
+                stack.forget_interface(link);
+                link.destroy();
+                link = Collection!Link().create("icmp6-test-reused");
+                assert(link.scope_id == zone);
+            }
+            deliver(link, IPProtocol.ipv6_frag, tail[0 .. 16]);
+            assert(ingress.transmissions == replies_before + !replaced, "pieces do not outlive their link");
+            stack.forget_interface(link);
+            link.destroy();
+        }
+
+        ubyte[40] advert = 0;
+        advert[0 .. 8] = fragment_header(IPProtocol.icmp6, 0);
+        advert[8] = Icmp6Type.neighbour_advert;
+        advert[12] = 0x60;
+        advert[16 .. 32] = ip.src[];
+        static immutable ubyte[8] link_address = [2, 1, 2, 0, 0, 0, 0, 9];
+        advert[32 .. 40] = link_address[];
+        sum = internet_checksum(advert[8 .. 40], pseudo_header_checksum_v6(ip.src, ip.dst, 32, IPProtocol.icmp6));
+        storeBigEndian(cast(ushort*)(advert.ptr + 10), sum);
+        deliver(ingress, IPProtocol.ipv6_frag, advert[], 255);
+        assert(stack.neighbour_v6.resolve(source, ingress) == mac[]);
+        deliver(ingress, IPProtocol.icmp6, advert[8 .. 40], 255);
+        assert(stack.neighbour_v6.resolve(source, ingress) == advert[34 .. 40]);
+
+        IPv6Addr group = IPv6Addr(0xff02, 0, 0, 0, 0, 0, 0, 0xfb);
+        ip.src_addr = IPv6Addr(0xfe80, 0, 0, 0, 0, 0, 0, 2);
+        ip.dst_addr = group;
+        whole[] = 0;
+        whole[0] = Icmp6Type.listener_report;
+        whole[8 .. 24] = ip.dst[];
+        sum = internet_checksum(whole[], pseudo_header_checksum_v6(ip.src, ip.dst, 24, IPProtocol.icmp6));
+        storeBigEndian(cast(ushort*)(whole.ptr + 2), sum);
+        head[8 .. 24] = whole[0 .. 16];
+        tail[8 .. 16] = whole[16 .. 24];
+        foreach (heard; 0 .. 2)
+        {
+            assert(mld_join(stack, group, ingress));
+            if (heard)
+            {
+                deliver(ingress, IPProtocol.ipv6_frag, head[], 1);
+                deliver(ingress, IPProtocol.ipv6_frag, tail[0 .. 16], 1);
+            }
+            uint before = ingress.transmissions;
+            mld_leave(stack, group, ingress);
+            assert(ingress.transmissions == before + !heard, "another listener's fragmented report makes our Done unnecessary");
+        }
 
         struct Replies
         {
