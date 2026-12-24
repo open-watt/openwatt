@@ -759,7 +759,9 @@ configuration starts `OpenWatt-BK9231N` at `192.168.4.1` with DHCP. Build with
 
 A BLE interface is one Bluetooth LE radio. It scans continuously while running,
 feeding discovered advertisements to `/protocol/ble/device/print`, and carries
-connections opened by `/protocol/ble/client` entries.
+connections opened by `/protocol/ble/client` entries. On Linux, scanning pauses
+while connecting, and an attempt that times out after about 10 seconds is
+followed by about 10 seconds of scanning before the next one.
 
 | Property | Access | Values | Default | Description |
 | --- | --- | --- | --- | --- |
