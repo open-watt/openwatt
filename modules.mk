@@ -34,6 +34,7 @@ $(call module, aes_gcm,       )
 $(call module, ecdsa,         )
 
 $(call module, bridge,        )
+$(call module, bridge_snooping, bridge)
 $(call module, vlan,          )
 $(call module, rdp,           udp)
 $(call module, pcap_binary,   )

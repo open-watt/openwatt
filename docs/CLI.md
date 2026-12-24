@@ -701,6 +701,44 @@ reconnection scan can still disrupt clients of the running AP. A bridge generate
 an address from the node id, while a VLAN follows its parent interface's address
 and cannot be assigned independently.
 
+### `/interface/bridge`
+
+A bridge switches frames among the members listed under `/interface/bridge/port`,
+learning source addresses and flooding broadcast and unknown traffic.
+
+| Property | Default | Description |
+| --- | --- | --- |
+| `vlan-filtering` | `false` | Enable 802.1Q processing on member ports. |
+| `pvid` | `1` | VLAN ID of the bridge's own port. |
+| `ingress-filtering` | `false` | Drop tagged frames for VLANs the bridge's own port does not belong to. |
+| `untagged-egress` | `true` | Strip the VLAN tag from frames delivered to the bridge's own port. |
+| `igmp-snooping` | `false` | Send IPv4 and IPv6 multicast only to the ports that asked for it and to multicast routers. |
+| `dhcp-snooping` | `false` | Drop DHCP and DHCPv6 server traffic from member ports that are not `trusted`. |
+
+Multicast snooping needs a querier on the network, usually the multicast router;
+the bridge sends no queries itself. Until a VLAN has heard one, separately for IPv4
+and IPv6, its multicast floods as if snooping were off. Groups nobody asked for, and
+those sharing an address with `224.0.0.0/24` or the IPv6 all-nodes group, always
+flood.
+
+DHCP snooping also drops IP packets from ports that are not `trusted` when they are
+too damaged or cut short to tell whether they carry server traffic.
+
+`/interface/bridge/mdb/print` lists the learned groups: bridge, group MAC, VLAN,
+port, and the time left before the entry expires.
+
+On Linux, a bridge with `dhcp-snooping` on is switched by OpenWatt rather than the
+kernel, which is slower. If the kernel will not hand the ports back, setting it
+fails and the bridge carries on as it was. Otherwise the kernel may do the switching,
+with its own multicast snooping, and `mdb/print` does not show what it has learned.
+
+```text
+/interface/bridge/add name=lan igmp-snooping=true dhcp-snooping=true
+/interface/bridge/port/add bridge=lan interface=ether1 trusted=true
+/interface/bridge/port/add bridge=lan interface=wlan1
+/interface/bridge/mdb/print
+```
+
 ### `/interface/bridge/port`
 
 A persistent membership collection with the standard `add`, `set`, `get`,
@@ -713,6 +751,7 @@ A persistent membership collection with the standard `add`, `set`, `get`,
 | `pvid` | `1` | Port VLAN ID, `1` through `4094`. |
 | `ingress-filtering` | `true` | Apply ingress VLAN filtering when the bridge has VLAN filtering enabled. |
 | `untagged-egress` | `true` | Strip the port's VLAN tag on egress. |
+| `trusted` | `false` | Accept DHCP server traffic from this port when the bridge has `dhcp-snooping` on. Set it on the port facing the real server. |
 | `disabled` | `false` | Release the association while retaining its configuration. |
 
 An enabled, fully configured row immediately reserves the member for its bridge.
