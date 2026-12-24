@@ -10,8 +10,11 @@ import urt.inet;
 import urt.log;
 import urt.mem;
 import urt.time;
+import urt.util : min;
 
+import manager : EventPriority, g_app;
 import manager.base : ActiveObject, StateSignal, dyn_cast;
+import manager.features : has;
 
 import router.iface;
 import router.iface.endpoint;
@@ -21,6 +24,9 @@ import router.iface.packet;
 import protocol.ip : IPv4Header, IPProtocol, TCPConnection, TCPListener, pseudo_header_checksum_v4;
 import protocol.ip.icmp;
 import protocol.ip.stack;
+
+static if (has!"inet6")
+    import protocol.ip : IPv6Header, pseudo_header_checksum_v6;
 
 //version = DebugTCP;       // buffering / transmission characteristics
 //version = DebugTCPProto;  // every segment in/out, state transitions, options
@@ -92,6 +98,7 @@ enum TcpOptionKind : ubyte
 }
 
 enum size_t TcpDefaultMss     = 536;        // RFC 1122 minimum
+enum size_t TcpDefaultMss6    = 1220;       // RFC 9293: the 1280 byte minimum IPv6 MTU less headers
 enum size_t TcpEthernetMss    = 1460;       // 1500 - 20 IP - 20 TCP
 enum size_t ow_transport_overhead = ow_transport_header_size;
 enum size_t TcpSendBufSize    = 8192;
@@ -178,7 +185,12 @@ struct TcpPcb
     // Cached route. Refreshed when route_generation() ticks; lets transmit
     // skip per-segment route lookup and lets MSS track the egress MTU.
     BaseInterface route_egress;
-    IPAddr   route_next_hop;
+    union
+    {
+        IPAddr route_next_hop;
+        static if (has!"inet6")
+            IPv6Addr route_next_hop6;
+    }
     uint     route_gen;
     bool     local_delivery;    // dst is one of our IPs; bypass egress, deliver up
 
@@ -372,6 +384,69 @@ void set_pcb_egress(TcpPcb* pcb, BaseInterface new_iface)
 }
 
 
+private struct HeldSegment
+{
+    HeldSegment* next;
+    InetAddress src;
+    InetAddress dst;
+    MonoTime rx_time;
+    size_t length;      // the segment follows
+}
+
+// a segment to one of our own addresses arrives inside the send that emitted it, before the sender's state has advanced
+private struct HeldSegments
+{
+nothrow @nogc:
+
+    bool sending;
+
+    void hold(ref IPStack stack, ref const InetAddress src, ref const InetAddress dst, const(ubyte)[] segment, MonoTime rx_time)
+    {
+        void[] memory = alloc(HeldSegment.sizeof + segment.length);
+        if (!memory)
+            return;
+        auto s = cast(HeldSegment*)memory.ptr;
+        s.next = null;
+        s.src = src;
+        s.dst = dst;
+        s.rx_time = rx_time;
+        s.length = segment.length;
+        (cast(ubyte*)(s + 1))[0 .. segment.length] = segment[];
+        *(_last ? &_last.next : &_first) = s;
+        _last = s;
+        _stack = &stack;
+        if (!_scheduled && g_app)
+            _scheduled = g_app.post_event(&wake, getTime(), EventPriority.control);
+    }
+
+    void deliver()
+    {
+        HeldSegment* s = _first;
+        _first = _last = null;
+        while (s)
+        {
+            tcp_segment_input(*_stack, s.src, s.dst, (cast(ubyte*)(s + 1))[0 .. s.length], s.rx_time, true);
+            HeldSegment* next = s.next;
+            free((cast(void*)s)[0 .. HeldSegment.sizeof + s.length]);
+            s = next;
+        }
+    }
+
+private:
+    HeldSegment* _first, _last;
+    IPStack* _stack;
+    bool _scheduled;
+
+    void wake(MonoTime)
+    {
+        _scheduled = false;
+        deliver();
+    }
+}
+
+__gshared HeldSegments _held;
+
+
 // -------------------------------------------------------------------------
 // Public API
 
@@ -399,6 +474,25 @@ bool tcp_connect(ref IPStack stack, TcpPcb* pcb)
         if (src == IPAddr.any)
             return false;
         pcb.local = InetAddress(src, pcb.local.port);
+    }
+    static if (has!"inet6")
+    {
+        if (pcb.remote.family == AddressFamily.ipv6)
+        {
+            IPv6Addr remote = pcb.remote._a.ipv6.addr;
+            if (remote.is_multicast)
+                return false;
+            if (pcb.local.addr_any)
+            {
+                uint zone = pcb.remote._a.ipv6.scope_id;
+                IPv6Addr src = stack.select_source_v6(remote, interface_for_scope(zone));
+                if (src == IPv6Addr.any)
+                    return false;
+                if (pcb.route_egress)
+                    zone = pcb.route_egress.scope_id;
+                pcb.local = InetAddress(src, pcb.local.port, 0, src.is_link_local ? zone : 0);
+            }
+        }
     }
 
     pcb.snd_iss   = generate_iss();
@@ -590,8 +684,25 @@ void tcp_input(ref IPStack stack, const(Packet)* pkt)
     tcp_segment_input(stack, InetAddress(IPAddr(ip.src), 0), InetAddress(IPAddr(ip.dst), 0), tcp_seg, pkt.creation_time, pkt.checksum_pending || pkt.checksum_verified);
 }
 
+static if (has!"inet6")
+void tcp_input6(ref IPStack stack, const(Packet)* pkt, size_t l4_offset, BaseInterface iface)
+{
+    const ip = cast(const IPv6Header*)pkt.data.ptr;
+    IPv6Addr src = ip.src_addr, dst = ip.dst_addr;
+    if (dst.is_multicast)
+        return;
+
+    const(ubyte)[] segment = (cast(const(ubyte)[])pkt.data)[l4_offset .. $];
+    if (!pkt.checksum_pending && !pkt.checksum_verified &&
+        internet_checksum(segment, pseudo_header_checksum_v6(ip.src, ip.dst, cast(uint)segment.length, IPProtocol.tcp)) != 0)
+        return;
+
+    uint zone = iface ? iface.scope_id : 0;
+    tcp_segment_input(stack, InetAddress(src, 0, 0, src.is_link_local ? zone : 0), InetAddress(dst, 0, 0, dst.is_link_local ? zone : 0), segment, pkt.creation_time, true);
+}
+
 // src/dst ports arrive zero here; they are filled in from the TCP header
-void tcp_segment_input(ref IPStack stack, InetAddress src, InetAddress dst, const(ubyte)[] tcp_seg, MonoTime rx_time, bool checksum_trusted = false)
+void tcp_segment_input(ref IPStack stack, ref InetAddress src, ref InetAddress dst, const(ubyte)[] tcp_seg, MonoTime rx_time, bool checksum_trusted = false)
 {
     if (tcp_seg.length < TcpHeader.sizeof)
         return;
@@ -603,6 +714,9 @@ void tcp_segment_input(ref IPStack stack, InetAddress src, InetAddress dst, cons
 
     if (!checksum_trusted && internet_checksum(tcp_seg, transport_pseudo_checksum(src, dst, IPProtocol.tcp, cast(ushort)tcp_seg.length)) != 0)
         return;
+
+    if (_held.sending)
+        return _held.hold(stack, src, dst, tcp_seg, rx_time);
 
     src.port = t.src_port.bigEndianToNative!ushort;
     dst.port = t.dst_port.bigEndianToNative!ushort;
@@ -636,6 +750,8 @@ void tcp_segment_input(ref IPStack stack, InetAddress src, InetAddress dst, cons
 
 void tcp_tick(ref IPStack stack, MonoTime now)
 {
+    _held.deliver();
+
     Array!(TcpPcb*) doomed;
 
     foreach (pcb; _pcbs[])
@@ -767,44 +883,34 @@ void tcp_tick(ref IPStack stack, MonoTime now)
 
 // -------------------------------------------------------------------------
 // PMTU Discovery: drop our send_mss when an upstream router signals that our
-// DF=1 segment couldn't fit. RFC 1191. `code_data` carries the next-hop MTU
-// in its low 16 bits (RFC 1191 §3); 0 means a legacy router that didn't
-// supply it -- step down to a conservative floor.
+// segment couldn't fit. RFC 1191, RFC 8201. A legacy IPv4 router supplies no
+// next-hop MTU (0) -- step down to a conservative floor.
 
-void tcp_handle_unreachable(ref IPStack stack, ubyte code, uint code_data,
-                            IPAddr local, ushort local_port,
-                            IPAddr remote, ushort remote_port)
+void tcp_packet_too_big(ref IPStack stack, ref const InetAddress local, ref const InetAddress remote, uint next_hop_mtu)
 {
-    TcpPcb* pcb = find_pcb_4tuple(InetAddress(local, local_port), InetAddress(remote, remote_port));
+    TcpPcb* pcb = find_pcb_4tuple(local, remote);
     if (!pcb)
         return;
 
-    if (code != IcmpDestUnreachableCode.frag_needed)
-        return;
-
-    ushort next_hop_mtu = code_data & 0xFFFF;
-    ushort new_mss;
-    if (next_hop_mtu >= IPv4Header.sizeof + TcpHeader.sizeof + 8)   // sanity floor
-        new_mss = cast(ushort)(next_hop_mtu - IPv4Header.sizeof - TcpHeader.sizeof);
-    else
-        new_mss = TcpDefaultMss;
-
-    if (new_mss < TcpDefaultMss)
-        new_mss = TcpDefaultMss;
-    if (new_mss >= pcb.send_mss)
+    uint floor = local.family == AddressFamily.ipv6 ? cast(uint)TcpDefaultMss6 : cast(uint)TcpDefaultMss;
+    uint headers = tcp_ip_headers(local.family);
+    if (next_hop_mtu < headers + floor)
+        next_hop_mtu = headers + floor;
+    if (next_hop_mtu - headers >= pcb.send_mss)
         return;             // ICMP suggests the same or larger MSS; ignore
 
     version (DebugTCP)
-        log.info("c", pcb.id, " PMTU mss ", pcb.send_mss, " -> ", new_mss, " (next-hop MTU=", next_hop_mtu, ")");
+        log.info("c", pcb.id, " PMTU mss ", pcb.send_mss, " -> ", next_hop_mtu - headers, " (next-hop MTU=", next_hop_mtu, ")");
 
-    pcb.send_mss = new_mss;
+    pcb.send_mss = cast(ushort)(next_hop_mtu - headers);
 
-    // Re-send any unacked data immediately with the new MSS clamp.
-    if (pcb.snd_una != pcb.snd_nxt)
-    {
-        retransmit(stack, pcb);
-        pcb.last_send = getTime();
-    }
+    if (pcb.state < TcpState.established || pcb.snd_una == pcb.snd_nxt)
+        return;
+
+    // everything in flight at the old size was lost, so all of it goes again
+    invalidate_rtt_sample(pcb);
+    resend(stack, pcb, true);
+    pcb.last_send = getTime();
 }
 
 
@@ -1092,9 +1198,12 @@ void process_segment(ref IPStack stack, TcpPcb* pcb, ref const InetAddress src, 
 
     if (pcb.state == TcpState.time_wait)
     {
-        // ACK any retransmissions, restart 2MSL.
-        send_segment_at(stack, pcb, TcpFlag.ack, pcb.snd_nxt, null);
-        pcb.time_wait_start = getTime();
+        // ACK any retransmissions, restart 2MSL. A bare ACK gets no answer, or two ends in TIME_WAIT never stop.
+        if (payload.length || (flags & TcpFlag.fin))
+        {
+            send_segment_at(stack, pcb, TcpFlag.ack, pcb.snd_nxt, null);
+            pcb.time_wait_start = getTime();
+        }
         return;
     }
 
@@ -1284,8 +1393,7 @@ void send_segment_at(ref IPStack stack, TcpPcb* pcb, ubyte flags, uint seq, cons
         log.trace("c", pcb.id, " >> ", flags_str(flags), " seq=", seq, " ack=", ack_val, " len=", data.length, " wnd=", window);
 
     send_segment_raw(stack, pcb.local, pcb.remote,
-                     seq, ack_val, flags, window, data, advertise_mss,
-                     pcb.route_egress, pcb.route_next_hop);
+                     seq, ack_val, flags, window, data, advertise_mss, pcb);
 
     // This segment carried an ACK -> our delayed-ACK debt is paid.
     if (flags & TcpFlag.ack)
@@ -1298,11 +1406,11 @@ void send_segment_at(ref IPStack stack, TcpPcb* pcb, ubyte flags, uint seq, cons
 // `advertise_mss` is the value to put in the option (caller's responsibility).
 void send_segment_raw(ref IPStack stack, ref const InetAddress src, ref const InetAddress dst,
                       uint seq, uint ack_val, ubyte flags, ushort window, const(ubyte)[] data,
-                      ushort advertise_mss = 0, BaseInterface egress = null, IPAddr next_hop = IPAddr.any)
+                      ushort advertise_mss = 0, TcpPcb* route = null)
 {
     enum size_t max_packet = 1500;      // segment must already be sized to MSS
-    enum size_t reserve = IPv4Header.sizeof;    // network-header space; enough for any family we emit
-                                                // TODO: ipv6 needs a 40-byte reserve when it lands here
+    size_t reserve = tcp_ip_headers(src.family) - TcpHeader.sizeof;
+    BaseInterface egress = route ? route.route_egress : null;
 
     bool include_mss = (flags & TcpFlag.syn) != 0;
     size_t opt_len = include_mss ? 4 : 0;
@@ -1341,6 +1449,9 @@ void send_segment_raw(ref IPStack stack, ref const InetAddress src, ref const In
     if (data.length > 0)
         buf[reserve + TcpHeader.sizeof + opt_len .. total] = data[];
 
+    _held.sending = true;
+    scope (exit) _held.sending = false;
+
     switch (src.family)
     {
         case AddressFamily.ipv4:
@@ -1363,10 +1474,32 @@ void send_segment_raw(ref IPStack stack, ref const InetAddress src, ref const In
 
             pkt.checksum_pending = true;
             if (egress)
-                stack.output_v4_routed(pkt, egress, next_hop);
+                stack.output_v4_routed(pkt, egress, route.route_next_hop);
             else
                 stack.output_v4(pkt);
             break;
+        }
+
+        static if (has!"inet6")
+        {
+            case AddressFamily.ipv6:
+            {
+                auto ip = cast(IPv6Header*)buf.ptr;
+                ip.ver_tc_flow[] = 0;
+                ip.ver_tc_flow[0] = 0x60;
+                ip.payload_length = nativeToBigEndian(cast(ushort)tcp_total);
+                ip.next_header = IPProtocol.tcp;
+                ip.hop_limit = 64;
+                ip.src_addr = src._a.ipv6.addr;
+                ip.dst_addr = dst._a.ipv6.addr;
+
+                pkt.checksum_pending = true;
+                if (egress)
+                    stack.output_v6_routed(pkt, egress, route.route_next_hop6);
+                else
+                    stack.output_v6(pkt, interface_for_scope(dst._a.ipv6.scope_id));
+                break;
+            }
         }
 
         case AddressFamily.ether:
@@ -1414,7 +1547,6 @@ void send_segment_raw(ref IPStack stack, ref const InetAddress src, ref const In
         }
 
         default:
-            // TODO: ipv6 header build + output_v6 lands here
             packet_free(pkt);
             break;
     }
@@ -1590,25 +1722,28 @@ void retransmit(ref IPStack stack, TcpPcb* pcb)
         case close_wait:
         case closing:
         case last_ack:
-            // Resend up to MSS bytes from snd_una.
-            if (pcb.send_buf.length > 0)
-            {
-                size_t n = pcb.send_buf.length < pcb.send_mss ? pcb.send_buf.length : pcb.send_mss;
-                send_segment_at(stack, pcb, TcpFlag.psh, pcb.snd_una, pcb.send_buf[0 .. n]);
-                return;
-            }
-            // Otherwise it's our FIN that's unacked.
-            if (pcb.fin_sent && pcb.snd_una < pcb.snd_nxt)
-            {
-                send_segment_at(stack, pcb, TcpFlag.fin | TcpFlag.ack, pcb.snd_nxt - 1, null);
-                return;
-            }
+            resend(stack, pcb, false);
             return;
         case closed:
         case listen:
         case time_wait:
             return;     // nothing to retransmit
     }
+}
+
+// the first segment in flight, or everything
+void resend(ref IPStack stack, TcpPcb* pcb, bool all)
+{
+    uint in_flight = pcb.snd_nxt - pcb.snd_una - pcb.fin_sent;
+    for (uint offset = 0; offset < in_flight; offset += pcb.send_mss)
+    {
+        uint n = min(in_flight - offset, pcb.send_mss);
+        send_segment_at(stack, pcb, TcpFlag.psh, pcb.snd_una + offset, pcb.send_buf[offset .. offset + n]);
+        if (!all)
+            return;
+    }
+    if (pcb.fin_sent)
+        send_segment_at(stack, pcb, TcpFlag.fin, pcb.snd_nxt - 1, null);
 }
 
 
@@ -1846,47 +1981,45 @@ void refresh_route(ref IPStack stack, TcpPcb* pcb)
         return;
     }
 
-    // TODO: ipv6 route lookup plugs in here alongside v4
-
     uint cur_gen = route_generation();
     if (pcb.route_gen == cur_gen && (pcb.route_egress || pcb.local_delivery))
         return;
 
-    RouteResult r = stack.route_lookup_v4_dst(pcb.remote._a.ipv4.addr);
-    if (r.kind == RouteResult.Kind.local)
+    void adopt(R)(R r)
     {
-        set_pcb_egress(pcb, null);
-        pcb.local_delivery = true;
-        pcb.route_gen      = cur_gen;
-        if (pcb.send_mss == 0 || TcpEthernetMss < pcb.send_mss)
-            pcb.send_mss = TcpEthernetMss;
-        return;
-    }
-    pcb.local_delivery = false;
-    if (r.kind != RouteResult.Kind.forward || !r.out_iface)
-    {
-        set_pcb_egress(pcb, null);
-        pcb.route_gen = cur_gen;
-        return;
+        pcb.local_delivery = r.kind == R.Kind.local;
+        set_pcb_egress(pcb, r.kind == R.Kind.forward ? r.out_iface : null);
+        static if (is(R == RouteResult))
+            pcb.route_next_hop = r.next_hop;
+        else
+            pcb.route_next_hop6 = r.next_hop;
     }
 
-    set_pcb_egress(pcb, r.out_iface);
-    pcb.route_next_hop = r.next_hop;
-    pcb.route_gen      = cur_gen;
+    pcb.route_gen = cur_gen;
+    if (pcb.remote.family == AddressFamily.ipv4)
+        adopt(stack.route_lookup_v4_dst(pcb.remote._a.ipv4.addr));
+    else static if (has!"inet6")
+        adopt(stack.route_lookup_v6_dst(pcb.remote._a.ipv6.addr, interface_for_scope(pcb.remote._a.ipv6.scope_id)));
+    if (!pcb.route_egress && !pcb.local_delivery)
+        return;
 
     // Derive local-side MSS from egress MTU. The smaller of this, peer's
     // advertised MSS, and the prior value wins (peer MSS is applied via
     // parse_options separately).
-    ushort link_mss = TcpEthernetMss;
-    uint mtu = pcb.route_egress.actual_mtu;
-    if (mtu > 40)
-    {
-        uint cap = mtu - 40;            // 20 IP + 20 TCP
-        if (cap < link_mss)
-            link_mss = cast(ushort)cap;
-    }
-    if (pcb.send_mss == 0 || link_mss < pcb.send_mss)
-        pcb.send_mss = link_mss;
+    uint headers = tcp_ip_headers(pcb.remote.family);
+    uint mtu = pcb.route_egress ? pcb.route_egress.actual_mtu : 0;
+    if (mtu <= headers || mtu > 1500)
+        mtu = 1500;
+    if (pcb.send_mss == 0 || mtu - headers < pcb.send_mss)
+        pcb.send_mss = cast(ushort)(mtu - headers);
+}
+
+uint tcp_ip_headers(AddressFamily family) pure
+{
+    static if (has!"inet6")
+        if (family == AddressFamily.ipv6)
+            return IPv6Header.sizeof + TcpHeader.sizeof;
+    return IPv4Header.sizeof + TcpHeader.sizeof;
 }
 
 
@@ -1954,8 +2087,8 @@ TcpPcb* find_pcb_4tuple(ref const InetAddress local, ref const InetAddress remot
         if (p.local.family != local.family) continue;
         if (p.local.port  != local.port) continue;
         if (p.remote.port != remote.port) continue;
-        if (!p.remote.same_addr(remote)) continue;
-        if (!p.local.addr_any && !p.local.same_addr(local)) continue;
+        if (!admits(p.remote, remote)) continue;
+        if (!p.local.addr_any && !admits(p.local, local)) continue;
         return p;
     }
     return null;
@@ -1968,10 +2101,20 @@ TcpPcb* find_listener(ref const InetAddress local)
         if (!p.is_listener) continue;
         if (p.local.family != local.family) continue;
         if (p.local.port != local.port) continue;
-        if (!p.local.addr_any && !p.local.same_addr(local)) continue;
+        if (!p.local.addr_any && !admits(p.local, local)) continue;
         return p;
     }
     return null;
+}
+
+bool admits(ref const InetAddress bound, ref const InetAddress address) pure
+{
+    if (!bound.same_addr(address))
+        return false;
+    static if (has!"inet6")
+        if (address.family == AddressFamily.ipv6 && address._a.ipv6.addr.is_link_local)
+            return bound._a.ipv6.scope_id == 0 || bound._a.ipv6.scope_id == address._a.ipv6.scope_id;
+    return true;
 }
 
 
@@ -2031,7 +2174,340 @@ ushort transport_pseudo_checksum(ref const InetAddress src, ref const InetAddres
             return pseudo_header_checksum_ether(MACAddress(src._a.ether.addr), MACAddress(dst._a.ether.addr), protocol, transport_length);
 
         default:
-            // TODO: ipv6 40-byte pseudo-header (RFC 2460)
             return 0;
     }
+}
+
+
+unittest
+{
+    static immutable ubyte[] request = ['p', 'i', 'n', 'g'];
+
+    IPStack stack;
+    InetAddress[2] addresses = [InetAddress(IPAddr.loopback, 80), InetAddress(IPv6Addr.loopback, 80)];
+    foreach (address; addresses[0 .. 1 + has!"inet6"])
+    foreach (simultaneous; 0 .. 2)
+    {
+        TcpPcb*[3] pcbs;
+        foreach (ref pcb; pcbs[0 .. 2])
+        {
+            pcb = alloc!TcpPcb();
+            pcb.handle = 1;
+        }
+        scope (exit)
+        {
+            foreach (pcb; pcbs)
+            {
+                tcp_unregister(pcb);
+                free_pcb(pcb);
+            }
+        }
+        void exchange()
+        {
+            foreach (_; 0 .. 8)
+                _held.deliver();
+        }
+
+        TcpPcb* listener = pcbs[0], client = pcbs[1];
+        listener.local = address;
+        tcp_listen(listener);
+        client.local = address;
+        client.local.port = 5000;
+        client.remote = address;
+        assert(tcp_connect(stack, client) && client.state == TcpState.syn_sent);
+        exchange();
+        assert(client.state == TcpState.established && tcp_accept(listener, pcbs[2]));
+        TcpPcb* server = pcbs[2];
+        server.handle = 1;
+        assert(server.remote == client.local);
+
+        ubyte[8] buffer;
+        assert(tcp_send_data(stack, client, request) == 4);
+        exchange();
+        assert(tcp_recv_data(server, buffer) == 4 && buffer[0 .. 4] == request);
+        tcp_close(stack, client);
+        if (!simultaneous)
+        {
+            exchange();
+            assert(server.state == TcpState.close_wait && client.state == TcpState.fin_wait_2);
+        }
+        tcp_close(stack, server);
+        exchange();
+        assert(client.state == TcpState.time_wait && server.state == (simultaneous ? TcpState.time_wait : TcpState.closed));
+        assert(!_held._first, "both ends go quiet");
+    }
+}
+
+version (unittest) private
+{
+    import manager.base : ObjectFlags;
+    import manager.collection : CID, Collection, collection_type_info;
+    import manager.expression : NamedArgument;
+    import urt.array : Array;
+
+    struct SentSegment
+    {
+        uint seq;
+        ushort length;
+        ubyte flags;
+    }
+
+    class TcpTestLink : EthernetStation
+    {
+        enum type_name = "tcp-test-link";
+    nothrow @nogc:
+
+        Array!ubyte sent;
+        Array!SentSegment log;
+
+        ~this() {}
+        this(CID id, ObjectFlags flags = ObjectFlags.none)
+        {
+            super(collection_type_info!TcpTestLink, id, flags);
+            _state = State.running;
+        }
+        override void medium_tx(Packet* packet)
+        {
+            sent = cast(const(ubyte)[])packet.data;
+            packet_free(packet);
+            size_t header = sent[0] >> 4 == 6 ? 40 : 20;
+            const t = cast(const(TcpHeader)*)(sent.ptr + header);
+            log ~= SentSegment(bigEndianToNative!uint(t.seq), cast(ushort)(sent.length - header - t.data_offset * 4), t.flags);
+        }
+    }
+}
+
+unittest
+{
+    import protocol.ip.address : IPAddress;
+    import protocol.ip.route : IPRoute;
+
+    enum IPAddr own = IPAddr(192, 0, 2, 1);
+    enum IPAddr peer = IPAddr(192, 0, 2, 2);
+
+    IPStack stack;
+    ubyte[6] mac = [2, 0, 0, 0, 0, 2];
+    TcpTestLink link = Collection!TcpTestLink().create("tcp4-test");
+    IPAddress address = Collection!IPAddress().create("tcp4-test", ObjectFlags.none, NamedArgument("address", IPNetworkAddress(own, 24)), NamedArgument("interface", cast(BaseInterface)link));
+    IPRoute route = Collection!IPRoute().create("tcp4-test", ObjectFlags.none, NamedArgument("destination", IPNetworkAddress(peer, 32)), NamedArgument("out-interface", cast(BaseInterface)link));
+    stack.neighbour_v4_cache.learn(peer, link, mac[]);
+    TcpPcb* pcb = alloc!TcpPcb();
+    scope (exit)
+    {
+        tcp_unregister(pcb);
+        free_pcb(pcb);
+        route.destroy();
+        address.destroy();
+        link.destroy();
+    }
+
+    void receive(ubyte flags, uint ack, ushort window)
+    {
+        TcpHeader t;
+        t.src_port = nativeToBigEndian(ushort(80));
+        t.dst_port = nativeToBigEndian(ushort(5001));
+        t.seq = nativeToBigEndian(flags & TcpFlag.syn ? 0 : 1);
+        t.ack = nativeToBigEndian(ack);
+        t.data_offset = 5;
+        t.flags = flags;
+        t.window = nativeToBigEndian(window);
+        link.log.clear();
+        tcp_segment_input(stack, InetAddress(peer, 0), InetAddress(own, 0), (cast(const(ubyte)*)&t)[0 .. TcpHeader.sizeof], getTime(), true);
+    }
+    void fragmentation_needed(ushort mtu)
+    {
+        align(uint.sizeof) ubyte[IPv4Header.sizeof + 8 + IPv4Header.sizeof + 8] error;
+        auto outer = cast(IPv4Header*)error.ptr;
+        outer.ver_ihl = 0x45;
+        outer.total_length = nativeToBigEndian(cast(ushort)error.length);
+        outer.protocol = IPProtocol.icmp;
+        outer.src = IPAddr(192, 0, 2, 254).b;
+        outer.dst = own.b;
+        ubyte[] message = error[IPv4Header.sizeof .. $];
+        message[0] = IcmpType.dest_unreachable;
+        message[1] = IcmpDestUnreachableCode.frag_needed;
+        message[6 .. 8] = nativeToBigEndian(mtu);
+        message[8 .. $] = link.sent[0 .. IPv4Header.sizeof + 8];
+        message[2 .. 4] = nativeToBigEndian(internet_checksum(message));
+        StackPacket packet;
+        packet.init!Ethernet(error[]);
+        link.log.clear();
+        icmp_input(stack, &packet.packet, link);
+    }
+
+    pcb.local = InetAddress(IPAddr.any, 5001);
+    pcb.remote = InetAddress(peer, 80);
+    assert(tcp_connect(stack, pcb));
+    receive(TcpFlag.syn | TcpFlag.ack, pcb.snd_nxt, 8192);
+    assert(pcb.state == TcpState.established);
+
+    static immutable ubyte[4000] bulk;
+    uint start = pcb.snd_nxt;
+    receive(TcpFlag.ack, start, 1000);
+    assert(tcp_send_data(stack, pcb, bulk) == 4000);
+    retransmit(stack, pcb);
+    assert(link.log.length == 2 && link.log[0].length == 1000 && link.log[1] == link.log[0], "a resend never runs into data not sent yet");
+    receive(TcpFlag.ack, start, 8192);
+    assert(link.log.length == 3 && link.log[0] == SentSegment(start + 1000, 1460, TcpFlag.psh | TcpFlag.ack));
+
+    receive(TcpFlag.ack, start, 0);
+    fragmentation_needed(1400);
+    assert(link.log.length == 3 && pcb.snd_una == start && pcb.snd_nxt == start + 4000 && pcb.rtt_send_time == MonoTime());
+    foreach (i, ref segment; link.log[])
+        assert(segment.seq == start + i * 1360 && segment.length == (i < 2 ? 1360 : 1280), "resent whole at the new size, window or not");
+
+    receive(TcpFlag.ack, start + 2920, 0);
+    assert(pcb.snd_una == start + 2920 && pcb.send_buf.length == 1080, "data sent before the change can still be acknowledged");
+
+    receive(TcpFlag.ack, start + 2920, 8192);
+    link.log.clear();
+    tcp_close(stack, pcb);
+    assert(pcb.state == TcpState.fin_wait_1 && link.log.length == 1);
+    fragmentation_needed(1040);
+    assert(link.log.length == 3 && link.log[0] == SentSegment(start + 2920, 1000, TcpFlag.psh | TcpFlag.ack) && link.log[1].length == 80);
+    assert(link.log[2] == SentSegment(start + 4000, 0, TcpFlag.fin | TcpFlag.ack));
+    receive(TcpFlag.ack, start + 4001, 8192);
+    assert(pcb.state == TcpState.fin_wait_2 && pcb.send_buf.length == 0);
+    fragmentation_needed(900);
+    assert(link.log.length == 0);
+}
+
+static if (has!"inet6") unittest
+{
+    import protocol.ip.address : IPv6Address;
+    import protocol.ip.icmp6 : Icmp6Type, icmp6_input;
+
+    enum IPv6Addr own = IPv6AddrLit!"fe80::1";
+    enum IPv6Addr peer = IPv6AddrLit!"fe80::2";
+
+    IPStack stack;
+    ubyte[6] mac = [2, 0, 0, 0, 0, 2];
+    TcpTestLink[2] links;
+    IPv6Address[2] addresses;
+    foreach (i; 0 .. 2)
+    {
+        const(char)[] name = i ? "tcp6-test-b" : "tcp6-test-a";
+        links[i] = Collection!TcpTestLink().create(name);
+        addresses[i] = Collection!IPv6Address().create(name, ObjectFlags.none, NamedArgument("address", IPv6NetworkAddress(own, 64)), NamedArgument("interface", cast(BaseInterface)links[i]));
+        stack.neighbour_v6_cache.learn(peer, links[i], mac[]);
+    }
+    TcpPcb*[3] pcbs;
+    foreach (ref pcb; pcbs[0 .. 2])
+    {
+        pcb = alloc!TcpPcb();
+        pcb.handle = 1;
+    }
+    TcpPcb* scoped = pcbs[0], listener = pcbs[1];
+    scope (exit)
+    {
+        foreach (pcb; pcbs)
+        {
+            tcp_unregister(pcb);
+            free_pcb(pcb);
+        }
+        foreach (i; 0 .. 2)
+        {
+            addresses[i].destroy();
+            links[i].destroy();
+        }
+    }
+
+    void receive(TcpTestLink link, ushort from, ushort to, ubyte flags, uint seq, uint ack, const(ubyte)[] payload = null, bool spoil = false)
+    {
+        align(uint.sizeof) ubyte[IPv6Header.sizeof + TcpHeader.sizeof + 8] data;
+        ubyte[] bytes = data[0 .. IPv6Header.sizeof + TcpHeader.sizeof + payload.length], segment = bytes[IPv6Header.sizeof .. $];
+        auto ip = cast(IPv6Header*)bytes.ptr;
+        ip.ver_tc_flow[0] = 0x60;
+        ip.payload_length = nativeToBigEndian(cast(ushort)segment.length);
+        ip.next_header = IPProtocol.tcp;
+        ip.src_addr = peer;
+        ip.dst_addr = own;
+        auto t = cast(TcpHeader*)segment.ptr;
+        t.src_port = nativeToBigEndian(from);
+        t.dst_port = nativeToBigEndian(to);
+        t.seq = nativeToBigEndian(seq);
+        t.ack = nativeToBigEndian(ack);
+        t.data_offset = 5;
+        t.flags = flags;
+        t.window = nativeToBigEndian(ushort(8192));
+        segment[TcpHeader.sizeof .. $] = payload[];
+        t.checksum = nativeToBigEndian(cast(ushort)(internet_checksum(segment, pseudo_header_checksum_v6(ip.src, ip.dst, cast(uint)segment.length, IPProtocol.tcp)) ^ spoil));
+        StackPacket packet;
+        packet.init!Ethernet(bytes);
+        foreach (l; links)
+            l.log.clear();
+        tcp_input6(stack, &packet.packet, IPv6Header.sizeof, link);
+    }
+
+    scoped.local = InetAddress(IPv6Addr.any, 5001);
+    scoped.remote = InetAddress(peer, 80);
+    assert(!tcp_connect(stack, scoped), "a link-local peer needs a zone");
+    scoped.remote = InetAddress(IPv6AddrLit!"ff02::1", 80, 0, links[1].scope_id);
+    assert(!tcp_connect(stack, scoped));
+    scoped.remote = InetAddress(peer, 80, 0, links[1].scope_id);
+    assert(tcp_connect(stack, scoped));
+    assert(links[0].log.length == 0 && links[1].log.length == 1 && links[1].log[0].flags == TcpFlag.syn);
+    const syn = cast(const(IPv6Header)*)links[1].sent.ptr;
+    assert(syn.src_addr == own && syn.dst_addr == peer);
+    assert(scoped.local == InetAddress(own, 5001, 0, links[1].scope_id));
+
+    receive(links[0], 80, 5001, TcpFlag.syn | TcpFlag.ack, 0, scoped.snd_nxt);
+    assert(scoped.state == TcpState.syn_sent && (links[0].log[0].flags & TcpFlag.rst), "the same address on another link is another host");
+    receive(links[1], 80, 5001, TcpFlag.syn | TcpFlag.ack, 0, scoped.snd_nxt, null, true);
+    assert(scoped.state == TcpState.syn_sent, "bad checksum");
+    receive(links[1], 80, 5001, TcpFlag.syn | TcpFlag.ack, 0, scoped.snd_nxt);
+    assert(scoped.state == TcpState.established);
+
+    static immutable ubyte[1440] bulk;
+    assert(tcp_send_data(stack, scoped, bulk) == 1440 && links[1].sent.length == 1500);
+
+    void too_big(TcpTestLink link, uint mtu)
+    {
+        align(uint.sizeof) ubyte[IPv6Header.sizeof + 8 + IPv6Header.sizeof + 8] error;
+        auto outer = cast(IPv6Header*)error.ptr;
+        outer.ver_tc_flow[0] = 0x60;
+        outer.payload_length = nativeToBigEndian(ushort(error.length - IPv6Header.sizeof));
+        outer.next_header = IPProtocol.icmp6;
+        outer.src_addr = peer;
+        outer.dst_addr = own;
+        ubyte[] message = error[IPv6Header.sizeof .. $];
+        message[0] = Icmp6Type.packet_too_big;
+        message[4 .. 8] = nativeToBigEndian(mtu);
+        message[8 .. $] = links[1].sent[0 .. IPv6Header.sizeof + 8];
+        message[2 .. 4] = nativeToBigEndian(internet_checksum(message, pseudo_header_checksum_v6(outer.src, outer.dst, cast(uint)message.length, IPProtocol.icmp6)));
+        StackPacket packet;
+        packet.init!Ethernet(error[]);
+        links[1].log.clear();
+        icmp6_input(stack, &packet.packet, IPv6Header.sizeof, link);
+    }
+    too_big(links[0], 1400);
+    assert(scoped.send_mss == 1440 && links[1].log.length == 0, "an error on another link is about another connection");
+    too_big(links[1], 1400);
+    assert(scoped.send_mss == 1340 && links[1].log.length == 2 && links[1].log[1].length == 100);
+    too_big(links[1], 600);
+    assert(scoped.send_mss == 1220 && links[1].log.length == 2 && links[1].log[1].length == 220, "never below the minimum IPv6 MTU");
+
+    static immutable ubyte[] request = ['p', 'i', 'n', 'g'], reply = ['p', 'o', 'n', 'g'];
+    listener.local = InetAddress(IPv6Addr.any, 80);
+    tcp_listen(listener);
+    receive(links[1], 6000, 80, TcpFlag.syn, 100, 0);
+    assert(links[0].log.length == 0 && links[1].log[0].flags == (TcpFlag.syn | TcpFlag.ack));
+    uint ours = links[1].log[0].seq + 1;
+    receive(links[0], 6000, 80, TcpFlag.ack, 101, ours);
+    assert(!tcp_accept(listener, pcbs[2]), "the handshake stays on its link");
+    receive(links[1], 6000, 80, TcpFlag.ack, 101, ours);
+    assert(tcp_accept(listener, pcbs[2]));
+    TcpPcb* accepted = pcbs[2];
+    accepted.handle = 1;
+    assert(accepted.local == InetAddress(own, 80, 0, links[1].scope_id) && accepted.remote == InetAddress(peer, 6000, 0, links[1].scope_id));
+
+    ubyte[8] buffer;
+    receive(links[1], 6000, 80, TcpFlag.ack, 101, ours, request);
+    assert(tcp_recv_data(accepted, buffer) == 4 && buffer[0 .. 4] == request);
+    assert(tcp_send_data(stack, accepted, reply) == 4 && links[1].sent[$ - 4 .. $] == reply);
+    receive(links[1], 6000, 80, TcpFlag.ack | TcpFlag.fin, 105, ours + 4);
+    assert(accepted.state == TcpState.close_wait);
+    tcp_close(stack, accepted);
+    receive(links[1], 6000, 80, TcpFlag.ack, 106, ours + 5);
+    assert(accepted.state == TcpState.closed);
 }

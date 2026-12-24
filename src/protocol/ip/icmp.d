@@ -279,7 +279,7 @@ void icmp_input(ref IPStack stack, const(Packet)* pkt, BaseInterface iface = nul
 
 void handle_dest_unreachable(ref IPStack stack, const(ubyte)[] icmp)
 {
-    import protocol.ip.tcp : tcp_handle_unreachable;
+    import protocol.ip.tcp : tcp_packet_too_big;
 
     // ICMP body: 1B type, 1B code, 2B checksum, 4B rest-of-header,
     // then quoted original IP header + first 8B of original payload.
@@ -297,13 +297,13 @@ void handle_dest_unreachable(ref IPStack stack, const(ubyte)[] icmp)
     if (inner_hdr_len < IPv4Header.sizeof || inner.length < inner_hdr_len + 8)
         return;
 
-    if (inner_ip.protocol == IPProtocol.tcp)
+    if (inner_ip.protocol == IPProtocol.tcp && code == IcmpDestUnreachableCode.frag_needed)
     {
         const(ubyte)[] tcp8 = inner[inner_hdr_len .. inner_hdr_len + 8];
         ushort src_port = tcp8[0..2].bigEndianToNative!ushort;
         ushort dst_port = tcp8[2..4].bigEndianToNative!ushort;
         // inner_ip.src is *us* (the original sender), inner_ip.dst is the peer.
-        tcp_handle_unreachable(stack, code, code_data, IPAddr(inner_ip.src), src_port, IPAddr(inner_ip.dst), dst_port);
+        tcp_packet_too_big(stack, InetAddress(IPAddr(inner_ip.src), src_port), InetAddress(IPAddr(inner_ip.dst), dst_port), code_data & 0xFFFF);
     }
     // TODO: UDP unreachables -> notify socket layer
 }
