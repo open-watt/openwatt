@@ -23,13 +23,6 @@ nothrow @nogc:
     enum gap = 2;
     enum max_cols = 32;
 
-    struct ColumnStats
-    {
-        size_t[max_cols] natural;
-        size_t[max_cols] total;
-        uint rows;
-    }
-
     uint num_rows() const pure
         => _num_rows;
 
@@ -132,20 +125,21 @@ nothrow @nogc:
 
         assert(num_cols <= max_cols);
 
-        size_t[max_cols] alloc = void;
-        compute_column_widths(session, alloc[0 .. num_cols]);
+        clear_measurements();
+        measure();
+        fit_widths(session.width);
 
         if (sticky_widths.length >= num_cols)
         {
-            foreach (col; 0 .. num_cols)
+            foreach (col, ref c; _columns[])
             {
-                if (alloc[col] < sticky_widths[col])
-                    alloc[col] = sticky_widths[col];
-                sticky_widths[col] = alloc[col];
+                if (c.width < sticky_widths[col])
+                    c.width = cast(uint)sticky_widths[col];
+                sticky_widths[col] = c.width;
             }
         }
 
-        write_row(session, alloc[0 .. num_cols], uint.max);
+        write_row(session, uint.max);
 
         uint end = offset + viewport_h;
         if (end > _num_rows)
@@ -153,7 +147,7 @@ nothrow @nogc:
         foreach (row; offset .. end)
         {
             session.write_output("\x1b[2K", false);
-            write_row(session, alloc[0 .. num_cols], row);
+            write_row(session, row);
         }
     }
 
@@ -172,10 +166,10 @@ nothrow @nogc:
         _num_rows = 0;
     }
 
-    void measure(ref ColumnStats stats)
+    // accumulates until clear_measurements(), so a table can be measured a few rows at a time
+    void measure()
     {
         immutable num_cols = _columns.length;
-        assert(num_cols <= max_cols);
         pad_incomplete_row();
         foreach (row; 0 .. _num_rows)
         {
@@ -186,45 +180,50 @@ nothrow @nogc:
                 ubyte span = _cell_spans[idx];
                 if (span == 1)
                 {
-                    size_t cell_w = visible_width(get_cell_text(row, col));
-                    if (cell_w > stats.natural[col])
-                        stats.natural[col] = cell_w;
-                    stats.total[col] += cell_w;
+                    uint cell_w = cast(uint)visible_width(get_cell_text(row, col));
+                    if (cell_w > _columns[col].natural)
+                        _columns[col].natural = cell_w;
+                    _columns[col].total += cell_w;
                     ++col;
                 }
                 else
                     col += (span == 0) ? cast(uint)num_cols - col : span;
             }
         }
-        stats.rows += _num_rows;
+        _measured_rows += _num_rows;
     }
 
-    // the header widths fold into stats.natural, which format_row then takes
-    void fit_widths(ref ColumnStats stats, size_t term_width, size_t[] alloc)
+    void clear_measurements()
+    {
+        foreach (ref c; _columns[])
+            c.natural = c.total = 0;
+        _measured_rows = 0;
+    }
+
+    void fit_widths(size_t term_width)
     {
         immutable num_cols = _columns.length;
         assert(num_cols <= max_cols);
 
-        size_t[] natural = stats.natural[];
         size_t[max_cols] avg = void;
 
         foreach (col; 0 .. num_cols)
         {
-            size_t header = visible_width(_columns[col].header);
-            if (natural[col] < header)
-                natural[col] = header;
-            avg[col] = stats.rows > 0 ? (stats.total[col] + stats.rows - 1) / stats.rows : 0;
+            ref c = _columns[col];
+            uint header = cast(uint)visible_width(c.header);
+            if (c.natural < header)
+                c.natural = header;
+            c.width = c.natural;
+            avg[col] = _measured_rows > 0 ? (c.total + _measured_rows - 1) / _measured_rows : 0;
         }
 
-        foreach (col; 0 .. num_cols)
-            alloc[col] = natural[col];
         immutable size_t gap_total = (num_cols > 1) ? (num_cols - 1) * gap : 0;
         if (term_width == 0)
             term_width = 80;
 
         size_t content_width = gap_total;
         foreach (col; 0 .. num_cols)
-            content_width += alloc[col];
+            content_width += _columns[col].width;
 
         if (content_width > term_width)
         {
@@ -233,13 +232,13 @@ nothrow @nogc:
             size_t flex_shrinkable = 0;
             foreach (col; 0 .. num_cols)
             {
-                if (natural[col] > avg[col] + 2)
+                if (_columns[col].natural > avg[col] + 2)
                 {
                     size_t floor = visible_width(_columns[col].header);
                     if (avg[col] > floor)
                         floor = avg[col];
-                    if (alloc[col] > floor)
-                        flex_shrinkable += alloc[col] - floor;
+                    if (_columns[col].width > floor)
+                        flex_shrinkable += _columns[col].width - floor;
                 }
             }
 
@@ -252,16 +251,16 @@ nothrow @nogc:
                 size_t shrunk = 0;
                 foreach (col; 0 .. num_cols)
                 {
-                    if (natural[col] > avg[col] + 2)
+                    if (_columns[col].natural > avg[col] + 2)
                     {
                         size_t floor = visible_width(_columns[col].header);
                         if (avg[col] > floor)
                             floor = avg[col];
-                        if (alloc[col] > floor)
+                        if (_columns[col].width > floor)
                         {
-                            size_t headroom = alloc[col] - floor;
+                            size_t headroom = _columns[col].width - floor;
                             size_t share = headroom * to_shrink / flex_shrinkable;
-                            alloc[col] -= share;
+                            _columns[col].width -= cast(uint)share;
                             shrunk += share;
                         }
                     }
@@ -272,14 +271,14 @@ nothrow @nogc:
                 {
                     if (remainder == 0)
                         break;
-                    if (natural[col] > avg[col] + 2)
+                    if (_columns[col].natural > avg[col] + 2)
                     {
                         size_t floor = visible_width(_columns[col].header);
                         if (avg[col] > floor)
                             floor = avg[col];
-                        if (alloc[col] > floor)
+                        if (_columns[col].width > floor)
                         {
-                            --alloc[col];
+                            --_columns[col].width;
                             --remainder;
                         }
                     }
@@ -296,8 +295,8 @@ nothrow @nogc:
                     size_t floor = visible_width(_columns[col].header);
                     if (floor == 0)
                         floor = 1;
-                    if (alloc[col] > floor)
-                        total_shrinkable += alloc[col] - floor;
+                    if (_columns[col].width > floor)
+                        total_shrinkable += _columns[col].width - floor;
                 }
 
                 if (total_shrinkable > 0)
@@ -312,11 +311,11 @@ nothrow @nogc:
                         size_t floor = visible_width(_columns[col].header);
                         if (floor == 0)
                             floor = 1;
-                        if (alloc[col] > floor)
+                        if (_columns[col].width > floor)
                         {
-                            size_t headroom = alloc[col] - floor;
+                            size_t headroom = _columns[col].width - floor;
                             size_t share = headroom * to_shrink / total_shrinkable;
-                            alloc[col] -= share;
+                            _columns[col].width -= cast(uint)share;
                             shrunk += share;
                         }
                     }
@@ -329,9 +328,9 @@ nothrow @nogc:
                         size_t floor = visible_width(_columns[col].header);
                         if (floor == 0)
                             floor = 1;
-                        if (alloc[col] > floor)
+                        if (_columns[col].width > floor)
                         {
-                            --alloc[col];
+                            --_columns[col].width;
                             --remainder;
                         }
                     }
@@ -342,7 +341,7 @@ nothrow @nogc:
         // Final safety clamp: ensure total never exceeds terminal width
         content_width = gap_total;
         foreach (col; 0 .. num_cols)
-            content_width += alloc[col];
+            content_width += _columns[col].width;
         while (content_width > term_width)
         {
             // Remove 1 char from the widest column that's above floor
@@ -353,21 +352,21 @@ nothrow @nogc:
                 size_t floor = visible_width(_columns[col].header);
                 if (floor == 0)
                     floor = 1;
-                if (alloc[col] > floor && alloc[col] > widest)
+                if (_columns[col].width > floor && _columns[col].width > widest)
                 {
-                    widest = alloc[col];
+                    widest = _columns[col].width;
                     widest_col = col;
                 }
             }
             if (widest_col >= num_cols)
                 break;
-            --alloc[widest_col];
+            --_columns[widest_col].width;
             --content_width;
         }
     }
 
-    // A cell wider than its column truncates only where the column was fitted below `natural`.
-    size_t format_row(char[] buf, const size_t[] widths, int row, const(size_t)[] natural = null)
+    // A row may be wider than those measured; without `clip_all` it only truncates where fitting shrank the column.
+    size_t format_row(char[] buf, int row, bool clip_all = true)
     {
         import urt.string.ascii : to_upper;
 
@@ -415,7 +414,7 @@ nothrow @nogc:
             uint span_cols = (span == 0) ? cast(uint)num_cols - col : span;
             size_t w = 0;
             foreach (c; col .. col + span_cols)
-                w += widths[c];
+                w += _columns[c].width;
             if (span_cols > 1)
                 w += (span_cols - 1) * gap;
 
@@ -433,7 +432,7 @@ nothrow @nogc:
             // TODO: truncation with visible_width needs byte-level truncation
             // that respects UTF-8/ANSI boundaries. For now, only truncate if
             // the visible width exceeds the column width.
-            if (vis_w > w && w >= 3 && (natural.length == 0 || w < natural[col]))
+            if (vis_w > w && w >= 3 && (clip_all || w < _columns[col].natural))
             {
                 vis_w = w - 2;
                 truncated = true;
@@ -469,6 +468,9 @@ private:
     {
         const(char)[] header;
         TextAlign alignment;
+        uint natural;
+        uint total;
+        uint width;
     }
 
     Array!ColumnDef _columns;
@@ -479,13 +481,7 @@ private:
     const(char)[] _highlight_suffix;
     uint _highlight_row = uint.max;
     uint _num_rows;
-
-    void compute_column_widths(Session session, size_t[] alloc)
-    {
-        ColumnStats stats;
-        measure(stats);
-        fit_widths(stats, session.width, alloc);
-    }
+    uint _measured_rows;
 
     const(char)[] get_cell_text(uint row, uint col)
     {
@@ -507,10 +503,10 @@ private:
         }
     }
 
-    void write_row(Session session, const size_t[] widths, int row)
+    void write_row(Session session, int row)
     {
         char[512] buf = void;
-        session.write_output(buf[0 .. format_row(buf[], widths, row)], true);
+        session.write_output(buf[0 .. format_row(buf[], row)], true);
     }
 }
 
@@ -549,6 +545,7 @@ protected:
     // the columns are measured over the first pulls, then the rows are printed from the resume point
     final void start()
     {
+        table.clear_measurements();
         _measuring = true;
         _feed = FillProducer(&produce, max_tx_page);
         session.feed_output(&_feed.produce);
@@ -587,7 +584,7 @@ protected:
     {
         if (_measuring)
         {
-            table.measure(_stats);
+            table.measure();
             return;
         }
         emit(0);
@@ -643,8 +640,6 @@ private:
     }
 
     FillProducer _feed;
-    Table.ColumnStats _stats;
-    size_t[Table.max_cols] _widths;
     char[] _chunk;
     size_t _len;
     Mark _mark;
@@ -672,7 +667,7 @@ private:
                 return 0;
             }
             _measuring = false;
-            table.fit_widths(_stats, session.width, _widths[0 .. table.num_cols]);
+            table.fit_widths(session.width);
             _resume_key = 0;
         }
 
@@ -723,7 +718,7 @@ private:
     {
         char[max_row] line = void;
         size_t room = _chunk.length < line.length ? _chunk.length : line.length;
-        size_t n = table.format_row(line[0 .. room - 1], _widths[0 .. table.num_cols], row, _stats.natural[]);
+        size_t n = table.format_row(line[0 .. room - 1], row, false);
         line[n++] = '\n';
         if (_len + n > _chunk.length)
         {
@@ -770,7 +765,6 @@ nothrow @nogc:
         session.write_line();
         _built = _next.move;
         table.clear();
-        _stats = Table.ColumnStats();
         _resume_key = 0;
         _resume_rows = 0;
         _header_sent = false;
@@ -1070,5 +1064,40 @@ unittest
         assert(built.update() == CommandCompletionState.finished);
         free(built);
         assert(session.getOutput() == "KEY   VALUE\x1b[K\nrow0      0\x1b[K\nrow1    100\x1b[K\nrow2    200\x1b[K\n\nOTHER\x1b[K\nlast\x1b[K\n");
+
+        // a table already shown in a viewport prints with widths for the rows it holds now
+        Table reused, fresh;
+        reused.add_column("key");
+        reused.add_column("value");
+        reused.add_row();
+        reused.cell("a much longer key");
+        reused.cell("a much longer value");
+        reused.render_viewport(session, 0, 4);
+        reused.clear_rows();
+        fresh.add_column("key");
+        fresh.add_column("value");
+        foreach (t; [&reused, &fresh])
+        {
+            t.add_row();
+            t.cell("k");
+            t.cell("v");
+        }
+        char[128] expected_buf = void;
+        size_t expected_len;
+        foreach (i, t; [&fresh, &reused])
+        {
+            session.clearOutput();
+            built = print_table(session, *t);
+            while (built.update() != CommandCompletionState.finished) {}
+            free(built);
+            const(char)[] output = session.getOutput();
+            if (i == 0)
+            {
+                expected_len = output.length;
+                expected_buf[0 .. expected_len] = output[];
+            }
+            else
+                assert(output == expected_buf[0 .. expected_len]);
+        }
     }
 }

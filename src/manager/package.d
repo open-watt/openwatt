@@ -1693,10 +1693,15 @@ static if (has!"automation" || has!"mqtt") unittest
         import protocol.mqtt.ha_discovery : test_ha_discovery;
         test_ha_discovery(app);
     }
-    version (UseInternalIPStack) version (inet6)
+    version (UseInternalIPStack)
     {
-        import protocol.ip : test_udp6_links;
-        test_udp6_links();
+        import protocol.ip : test_unbound_tcp_sockets;
+        test_unbound_tcp_sockets();
+        version (inet6)
+        {
+            import protocol.ip : test_udp6_links;
+            test_udp6_links();
+        }
     }
 }
 
@@ -1758,8 +1763,9 @@ unittest
         table.add_column("value");
         table.add_row();
         table.cell(device_display_value(&e));
-        size_t[1] widths = [32];
-        auto len = table.format_row(buf, widths[], 0);
+        table.measure();
+        table.fit_widths(32);
+        auto len = table.format_row(buf, 0);
         enum clear_line = "\x1b[K";
         assert(len >= clear_line.length && buf[len - clear_line.length .. len] == clear_line);
         return buf[0 .. len - clear_line.length];
