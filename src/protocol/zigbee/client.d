@@ -18,8 +18,11 @@ import urt.util : InPlace, Default;
 import manager;
 import manager.collection;
 
-import protocol.ezsp.client;
-import protocol.ezsp.commands;
+version (zigbee_ezsp)
+{
+    import protocol.ezsp.client;
+    import protocol.ezsp.commands;
+}
 import protocol.zigbee;
 import protocol.zigbee.aps;
 import protocol.zigbee.zcl;
@@ -94,15 +97,19 @@ nothrow @nogc:
     {
         if (!value)
             return StringResult("interface cannot be null");
+        if (_interface is value)
+            return StringResult.success;
         if (_interface)
-        {
-            if (_interface is value)
-                return StringResult.success;
             _interface.unsubscribe(&incoming_packet);
+        if (_subscribed)
+        {
+            _interface.unsubscribe(&interface_state_change);
+            _subscribed = false;
         }
         _interface = value;
         _interface.subscribe(&incoming_packet, PacketFilter(type: PacketType.zigbee_aps));
         mark_set!(typeof(this), "interface")();
+        restart();
         return StringResult.success;
     }
 
@@ -555,16 +562,19 @@ nothrow @nogc:
     }
 
     final bool is_network_up() const pure
-        => zigbee_iface()._network_status == EmberStatus.NETWORK_UP;
+        => zigbee_iface().network_up;
 
     final void arm_extended_timeout(ref NodeMap node)
     {
-        if (node.desc.type != NodeType.sleepy_end_device)
-            return;
-        ZigbeeInterface i = zigbee_iface();
-        if (!i || !i.ezsp_client)
-            return;
-        i.ezsp_client.send_command!EZSP_SetExtendedTimeout(null, node.eui.b, true);
+        version (zigbee_ezsp)
+        {
+            if (node.desc.type != NodeType.sleepy_end_device)
+                return;
+            ZigbeeInterface i = zigbee_iface();
+            if (!i || !i.ezsp_client)
+                return;
+            i.ezsp_client.send_command!EZSP_SetExtendedTimeout(null, node.eui.b, true);
+        }
     }
 
 protected:
@@ -581,6 +591,18 @@ protected:
         mark_set!(typeof(this), "node-id")();
     }
 
+    version (unittest)
+    final void set_test_running(bool up)
+    {
+        _state = up ? State.running : State.disabled;
+    }
+
+    final void interface_state_change(ActiveObject, StateSignal signal)
+    {
+        if (signal == StateSignal.offline)
+            restart();
+    }
+
     struct Endpoint
     {
         ubyte id;
@@ -593,6 +615,7 @@ protected:
     EUI64 _eui = EUI64.broadcast;
     ushort _node_id = 0xFFFE;
     ubyte _seq = 8;
+    bool _subscribed;
 
     this(const(CollectionTypeInfo)* type_info, CID id, ObjectFlags flags)
     {
@@ -606,10 +629,26 @@ protected:
         => _interface !is null;
 
     override CompletionStatus startup()
-        => _interface.running ? CompletionStatus.complete : CompletionStatus.continue_;
+    {
+        if (!_interface.running)
+            return CompletionStatus.continue_;
+
+        if (!is_coordinator)
+        {
+            _interface.subscribe(&interface_state_change);
+            _subscribed = true;
+        }
+        return CompletionStatus.complete;
+    }
 
     override CompletionStatus shutdown()
     {
+        if (_subscribed)
+        {
+            _interface.unsubscribe(&interface_state_change);
+            _subscribed = false;
+        }
+
         while (!_zdo_requests.empty)
             abort_zdo_request_at(_zdo_requests.length - 1, ZigbeeResult.aborted);
         while (!_zcl_requests.empty)
@@ -717,6 +756,10 @@ protected:
                     log.warningf("received unexpected ZDO response {0, 04x} from {1, 04x} with seq {2}", aps.cluster_id, aps.src, seq);
                 return;
             }
+
+            // a guest on another node's interface has no address to answer for
+            if (_node_id == 0xFFFE)
+                return;
 
             ZDOReply reply = handle_zdo_frame(aps, p);
 
@@ -1333,4 +1376,73 @@ unittest
     state.progress_callback(7, MessageState.failed);
     assert(state.expiry_result == ZigbeeResult.failed);
     assert(state.deadline >= before);
+}
+
+version (zigbee_ezsp)
+unittest
+{
+    import urt.mem : alloc, free;
+    import protocol.zigbee.coordinator : ZigbeeCoordinator;
+    import protocol.zigbee.ezsp : EzspBackend;
+
+    auto clients = Collection!EZSPClient();
+    auto client = clients.create("zdo-owner", ObjectFlags.disabled);
+    scope(exit) free(client);
+    scope(exit) clients.remove(client);
+    client.hold_commands_for_test(true);
+    scope(exit) client.hold_commands_for_test(false);
+    auto radio = alloc!ZigbeeInterface(CID(2));
+    scope(exit) free(radio);
+    auto coord = alloc!ZigbeeCoordinator(CID(3));
+    scope(exit) free(coord);
+    auto node = alloc!ZigbeeNode(CID(4));
+    scope(exit) free(node);
+
+    auto backend = alloc!EzspBackend(radio, client);
+    radio.set_backend(backend);
+    assert(coord.iface(radio).succeeded);
+    assert(node.iface(radio).succeeded);
+    coord.set_test_pan(0x1234);
+    scope(exit) coord.set_test_pan(0xFFFF);
+    coord._eui = EUI64(2, 1, 2, 3, 4, 5, 6, 1);
+    radio.max_in_flight = 16;
+    radio.set_test_running(true);
+    scope(exit) radio.set_test_running(false);
+    assert(node.startup() == CompletionStatus.complete);
+    node.set_test_running(true);
+    scope(exit)
+    {
+        node.shutdown();
+        node.set_test_running(false);
+    }
+
+    auto zb = get_module!ZigbeeProtocolModule;
+    zb.attach_node(coord._eui, 0x1234, 0);
+    scope(exit) zb.remove_node(coord._eui);
+    auto peer = EUI64(2, 1, 2, 3, 4, 5, 6, 2);
+    scope(exit) zb.remove_node(peer);
+
+    size_t replies(ushort cluster, const(ubyte)[] request)
+    {
+        StackPacket p;
+        ref hdr = p.init!APSFrame(request);
+        hdr.type = APSFrameType.data;
+        hdr.pan_id = 0x1234;
+        hdr.src = 42;
+        hdr.dst = 0;
+        hdr.cluster_id = cluster;
+        hdr.flags = APSFlags.zdo_response_required;
+        radio.receive(p, peer);
+        size_t sent = client.queued_count;
+        assert(!sent || client.first_queued_command == EZSP_SendUnicast.Command);
+        client.cancel_requests_for(cast(void*)backend);
+        return sent;
+    }
+
+    ubyte[11] by_eui;
+    by_eui[1..9] = coord._eui.b[];
+    ubyte[5] by_id;
+    assert(replies(ZDOCluster.nwk_addr_req, by_eui[]) == 1);
+    assert(replies(ZDOCluster.ieee_addr_req, by_id[]) == 1);
+    assert(replies(ZDOCluster.mgmt_lqi_req, by_id[]) == 1);
 }

@@ -1084,6 +1084,19 @@ identity, so only broadcast frames and `promiscuous` capture reach the interface
 /interface/wpan/add name=wpan1 channel=15 promiscuous=yes
 ```
 
+### `/interface/zigbee`
+
+A Zigbee network interface over an EZSP network coprocessor. The `zigbee` module builds the interface, node,
+router, endpoint and controller collections. `ezsp-client`, `/protocol/zigbee/coordinator` and
+`/protocol/zigbee/scan` need the `zigbee_ezsp` module, which brings in `zigbee` and `ezsp`. The default set
+has it; a custom selection that drives an EZSP device must name it (`MODULES="... zigbee_ezsp"`).
+
+| Property | Access | Values | Default | Description |
+| --- | --- | --- | --- | --- |
+| `ezsp-client` | read/write | EZSP client name | required | Client for the network coprocessor. |
+| `max-in-flight` | read/write | `1` to `255` | `3` | Messages handed to the coprocessor awaiting a delivery report. |
+| `pan-id` | read-only | `0x0000` to `0xFFFF` | `0` | PAN the interface is on. |
+
 ### `/interface/wlan`
 
 A WLAN interface is one station association bound to a WiFi radio. Built with the `wifi_sta` module.

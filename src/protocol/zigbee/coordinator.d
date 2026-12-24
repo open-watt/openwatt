@@ -1,6 +1,6 @@
 module protocol.zigbee.coordinator;
 
-version (zigbee):
+version (zigbee_ezsp):
 
 import urt.async;
 import urt.endian;
@@ -61,8 +61,6 @@ nothrow @nogc:
             _interface.unsubscribe(&state_change);
             _interface.unsubscribe(&incoming_packet);
             zigbee_iface.attach_coordiantor(null);
-            if (auto ezsp = get_ezsp())
-                subscribe_client(ezsp, false);
         }
         if (zi.is_coordinator)
             return StringResult("interface is already a coordinator");
@@ -70,8 +68,6 @@ nothrow @nogc:
         _interface.subscribe(&state_change);
         _interface.subscribe(&incoming_packet, PacketFilter(type: PacketType.zigbee_aps));
         zigbee_iface.attach_coordiantor(this);
-        if (auto ezsp = get_ezsp())
-            subscribe_client(ezsp, true);
         mark_set!(typeof(this), "interface")();
         return StringResult.success;
     }
@@ -134,7 +130,7 @@ nothrow @nogc:
     }
 
     override bool validate() const
-        => super.validate();
+        => super.validate() && get_ezsp() !is null;
 
     override CompletionStatus startup()
     {
@@ -493,7 +489,7 @@ private:
             }
         }
 
-        while (zigbee_iface._network_status != EmberStatus.NETWORK_UP)
+        while (!zigbee_iface.network_up)
         {
             if (sleep(100.msecs) == YieldResult.aborted)
                 return false;
@@ -895,5 +891,85 @@ protected:
         assert(node.parent_id == 0 && node.desc.type == NodeType.sleepy_end_device);
         assert(client.queued_count == 1 && client.first_queued_command == EZSP_SetExtendedTimeout.Command);
         client.cancel_request(null);
+    }
+
+    // the client is replaced, then lost, while the coordinator is still initialising
+    unittest
+    {
+        import urt.mem : alloc, free;
+        import protocol.zigbee.ezsp : EzspBackend;
+
+        auto clients = Collection!EZSPClient();
+        auto first = clients.create("startup-first", ObjectFlags.disabled);
+        scope(exit) free(first);
+        scope(exit) clients.remove(first);
+        auto second = clients.create("startup-second", ObjectFlags.disabled);
+        scope(exit) free(second);
+        scope(exit) clients.remove(second);
+        first.hold_commands_for_test(true);
+        scope(exit) first.hold_commands_for_test(false);
+        second.hold_commands_for_test(true);
+        scope(exit) second.hold_commands_for_test(false);
+        auto radio = alloc!ZigbeeInterface(CID(2));
+        scope(exit) free(radio);
+        auto coord = alloc!ZigbeeCoordinator(CID(3));
+        scope(exit) free(coord);
+        scope(exit) coord._state = State.disabled;
+
+        auto backend = alloc!EzspBackend(radio, first);
+        radio.set_backend(backend);
+        assert(coord.iface(radio).succeeded);
+
+        auto zb = get_module!ZigbeeProtocolModule;
+        enum ushort pan = 0x1234;
+        auto eui = EUI64(2, 1, 2, 3, 4, 5, 6, 9);
+        scope(exit) zb.remove_node(eui);
+
+        // a child joining is reported to a running coordinator, and arms its timeout on the client
+        bool reaches_coordinator(EZSPClient client)
+        {
+            coord._state = State.running;
+            coord._network_params.pan_id = pan;
+            ubyte[13] child;
+            child[1] = 1;
+            child[2..4] = ushort(42).nativeToLittleEndian;
+            child[4..12] = eui.b[];
+            child[12] = EmberNodeType.SLEEPY_END_DEVICE;
+            client.inject_callback_for_test(EZSP_ChildJoinHandler.Command, child[]);
+            coord._state = State.starting;
+            bool reached = zb.find_node(eui) !is null;
+            zb.remove_node(eui);
+            return reached;
+        }
+
+        assert(!reaches_coordinator(first));
+        assert(backend.startup() == CompletionStatus.continue_);
+        assert(reaches_coordinator(first));
+        first.cancel_request(null);
+
+        coord._state = State.starting;
+        assert(coord.startup() == CompletionStatus.continue_);
+        assert(coord._init_promise && first.queued_count == 1);
+        first.send_command!EZSP_Id(&coord.get_child_index, 42);
+        backend.resolve_sender(pan, 42);
+        scope(exit) zb.forget_pending(pan, 42);
+        assert(first.queued_count == 3);
+
+        backend = alloc!EzspBackend(radio, second);
+        radio.set_backend(backend);
+        assert(!coord._init_promise && first.queued_count == 0);
+        assert(!reaches_coordinator(first));
+
+        assert(backend.startup() == CompletionStatus.continue_);
+        assert(!reaches_coordinator(first) && reaches_coordinator(second));
+        second.cancel_request(null);
+
+        coord._state = State.starting;
+        assert(coord.startup() == CompletionStatus.continue_);
+        assert(coord._init_promise && second.queued_count == 1);
+        second.send_command!EZSP_Id(&coord.get_child_index, 42);
+        second.restart();
+        assert(!coord._init_promise && coord._state != State.starting);
+        assert(second.queued_count == 0 && !reaches_coordinator(second));
     }
 }
