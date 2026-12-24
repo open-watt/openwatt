@@ -7,13 +7,14 @@ import manager.features : has;
 static if (has!"inet6"):
 
 import urt.array;
-import urt.endian : nativeToBigEndian;
+import urt.endian : bigEndianToNative, nativeToBigEndian;
 import urt.inet;
 import urt.lifetime : move;
 import urt.log : Log;
 import urt.mem;
 import urt.meta : AliasSeq;
-import urt.string : String;
+import urt.meta.nullable : Nullable;
+import urt.string : MutableString, String;
 import urt.rand : rand;
 import urt.time;
 import urt.traits : is_trivial;
@@ -21,6 +22,8 @@ import urt.traits : is_trivial;
 import manager : g_app;
 import manager.base;
 import manager.collection : Collection, CollectionEvent, CollectionType, collection_type_info;
+import manager.console.command : CommandCompletionState, CommandState;
+import manager.console.session : Session;
 import manager.plugin;
 import manager.system : system_hostname = hostname;
 
@@ -115,11 +118,29 @@ nothrow @nogc:
     void init()
     {
         g_app.console.register_collection!MDNSServer();
+        g_app.console.register_command!(browse, "browse")("/protocol/mdns", &this);
     }
 
     void update()
     {
         Collection!MDNSServer().update_all();
+    }
+
+    CommandState browse(Session session, const(char)[] type, BaseInterface _interface, Nullable!Duration timeout)
+    {
+        ubyte[max_name] name = void;
+        ByteWriter w = ByteWriter(name[]);
+        BrowseState state = alloc!BrowseState(session);
+        if (put_labels(w, type) && put_label(w, "local"))
+        {
+            w.put(0);
+            state.request = mdns.request(w.data, DNSType.PTR, _interface, timeout ? timeout.value : browse_timeout, &state.result);
+        }
+        if (state.request)
+            return state;
+        free(state);
+        session.write_line("Invalid service type or timeout");
+        return null;
     }
 
 private:
@@ -283,6 +304,7 @@ private:
 
 alias log = Log!"mdns";
 
+enum Duration browse_timeout = 3.seconds;
 enum uint probe_interval = 250;
 enum Duration rate_limit = 1.seconds;
 enum uint device_ttl = 120;
@@ -466,6 +488,85 @@ nothrow @nogc:
         }
         (*slot).ttl = ttl;
         (*slot).received = ticks;
+    }
+}
+
+final class BrowseState : CommandState
+{
+nothrow @nogc:
+
+    MDNSRequest* request;
+    CommandCompletionState state = CommandCompletionState.in_progress;
+
+    this(Session session)
+    {
+        super(session, null);
+    }
+
+    ~this()
+    {
+        mdns.cancel(request);
+    }
+
+    override CommandCompletionState update()
+        => state;
+
+    override void request_cancel()
+    {
+        mdns.cancel(request);
+        request = null;
+        state = CommandCompletionState.cancelled;
+    }
+
+    void result(const(MDNSResult)* r)
+    {
+        if (!r)
+        {
+            request = null;
+            state = CommandCompletionState.finished;
+            return;
+        }
+        MutableString!0 line, target;
+        name_text(r.name, line);
+        const(ubyte)[] data = r.data;
+        line.append(' ', r.ttl);
+        switch (r.type)
+        {
+            case DNSType.PTR:
+                name_text(data, target);
+                line.append(" PTR ", target[]);
+                break;
+            case DNSType.SRV:
+                name_text(data[6 .. $], target);
+                line.append(" SRV ", target[], ':', data[4 .. 6][0 .. 2].bigEndianToNative!ushort);
+                break;
+            case DNSType.A:
+                if (data.length == 4)
+                    line.append(" A ", IPAddr(data[0], data[1], data[2], data[3]));
+                break;
+            case DNSType.AAAA:
+                IPv6Addr a;
+                foreach (i, ref word; a.s)
+                    word = data[i * 2 .. i * 2 + 2][0 .. 2].bigEndianToNative!ushort;
+                line.append(" AAAA ", a);
+                break;
+            case DNSType.TXT:
+                line ~= " TXT";
+                while (data.length && data.length > data[0])
+                {
+                    line.append(" \"", cast(const(char)[])data[1 .. 1 + data[0]], '"');
+                    data = data[1 + data[0] .. $];
+                }
+                break;
+            default:
+                line.append(" type ", ushort(r.type));
+                break;
+        }
+        // Peers choose this text, and it must not drive the terminal.
+        foreach (ref c; line)
+            if (c < ' ' || c == 0x7F)
+                c = '?';
+        session.write_line(line[]);
     }
 }
 
@@ -2652,6 +2753,73 @@ unittest
             assert(browser.scheduled, "a deadline past the millisecond range still has a timer");
             browser.cancel(distant);
             assert(!browser.links);
+        }
+
+        {
+            import manager.console : Console, StringSession;
+            import urt.string : contains;
+            import urt.variant : Variant;
+
+            Console* console = alloc!Console(null, StringLit!"test.mdns.browse");
+            scope(exit) free(console);
+            MDNSModule commands;
+            console.register_command!(MDNSModule.browse, "browse")("/protocol/mdns", &commands);
+            auto session = console.createSession!StringSession();
+            mdns.start(net);
+            Variant value;
+            assert(!console.execute(session, "/protocol/mdns/browse type=_matterc.._udp interface=mdns-test-a", value));
+            assert(session.getOutput().contains("Invalid service type") && !mdns.links);
+
+            CommandState command = console.execute(session, "/protocol/mdns/browse type=_matterc._udp interface=mdns-test-a timeout=1s", value);
+            assert(command && mdns.requests && !mdns.requests.next);
+            ubyte[max_name] service;
+            ubyte[512] reply;
+            DNSWriter answers = DNSWriter(reply[], 0, DNSFlags.QR);
+            at = answers.record(wire("_matterc._udp.local", service), DNSType.PTR, DNSClass.IN, 120);
+            answers.put_name(target);
+            answers.end_record(DNSSection.answer, at);
+            at = answers.record(target, DNSType.SRV, DNSClass.IN, 120);
+            answers.bytes([0, 0, 0, 0, 21, 164]);
+            answers.put_name(device);
+            answers.end_record(DNSSection.additional, at);
+            at = answers.record(target, DNSType.TXT, DNSClass.IN, 120);
+            answers.bytes(cast(const(ubyte)[])"\x04D=\x1b1\x00\x09bad");
+            answers.end_record(DNSSection.additional, at);
+            foreach (text; [ "\x00", "\x01a\x00" ])
+            {
+                at = answers.record(target, DNSType.TXT, DNSClass.IN, 120);
+                answers.bytes(cast(const(ubyte)[])text);
+                answers.end_record(DNSSection.additional, at);
+            }
+            at = answers.record(device, DNSType.AAAA, DNSClass.IN, 0);
+            answers.bytes(address_bytes(IPv6AddrLit!"fe80::99")[]);
+            answers.end_record(DNSSection.additional, at);
+            at = answers.record(target, DNSType.NSEC, DNSClass.IN, 120);
+            answers.bytes([0]);
+            answers.end_record(DNSSection.additional, at);
+            session.clearOutput();
+            mdns.receive(answers.message(), from, group, link_a, time);
+            assert(session.getOutput() ==
+                "_matterc._udp.local 120 PTR lamp._matterc._udp.local\n" ~
+                "lamp._matterc._udp.local 120 SRV lamp.local:5540\n" ~
+                "lamp._matterc._udp.local 120 TXT \"D=?1\" \"\"\n" ~
+                "lamp._matterc._udp.local 120 TXT \"\"\n" ~
+                "lamp._matterc._udp.local 120 TXT \"a\" \"\"\n" ~
+                "lamp.local 0 AAAA fe80::99\n" ~
+                "lamp._matterc._udp.local 120 type 47\n");
+            assert(command.update() == CommandCompletionState.in_progress);
+            run(mdns, time, 1050.msecs);
+            assert(command.update() == CommandCompletionState.finished && !mdns.requests);
+            free(command);
+
+            command = console.execute(session, "/protocol/mdns/browse type=_matterc._udp interface=mdns-test-a timeout=0s", value);
+            assert(command && mdns.requests && !mdns.requests.deadline);
+            command.request_cancel();
+            assert(command.update() == CommandCompletionState.finished && !mdns.links);
+            free(command);
+            mdns.stop();
+            console.destroy_session(session);
+            Collection!Session().update_all();
         }
 
         Link temp = Collection!Link().create("mdns-destroy");
