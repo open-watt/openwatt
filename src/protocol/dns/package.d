@@ -1,12 +1,12 @@
 module protocol.dns;
 
-version (dns_server):
+version (dns_client) version = DNS;
+version (dns_server) version = DNS;
+version (DNS):
 
-import urt.lifetime;
-import urt.log;
-import urt.map;
+import urt.inet;
 import urt.mem;
-import urt.string;
+import urt.meta.nullable;
 
 import manager;
 import manager.collection;
@@ -14,17 +14,11 @@ import manager.console.command;
 import manager.console.session;
 import manager.plugin;
 
-import protocol.dns;
+import protocol.dns.client;
 import protocol.dns.server;
 
 nothrow @nogc:
 
-
-struct NSLookupResult
-{
-    bool ready;
-    // TODO: details...
-}
 
 struct DNSModule
 {
@@ -32,61 +26,82 @@ struct DNSModule
     static __gshared DNSModule module_state;
 nothrow @nogc:
 
-    // TODO - DNS/name cache
-
     void init()
     {
-        g_app.console.register_collection!DNSServer();
-
-        g_app.console.register_command!(request, "lookup")("/protocol/dns", &this);
+        version (dns_server)
+            g_app.console.register_collection!DNSServer();
+        version (dns_client)
+        {
+            g_app.console.register_command!(set, "set")("/protocol/dns", &this);
+            g_app.console.register_command!(lookup, "lookup")("/protocol/dns", &this);
+        }
     }
 
     void update()
     {
-        Collection!DNSServer().update_all();
+        version (dns_server)
+            Collection!DNSServer().update_all();
     }
 
+    version (dns_client):
 
-    static final class DNSRequestState : CommandState
+    static final class LookupState : CommandState
     {
     nothrow @nogc:
-
-        CommandCompletionState state = CommandCompletionState.in_progress;
 
         this(Session session)
         {
             super(session, null);
         }
 
-        ~this()
-        {
-        }
+        ~this() {}
 
         override CommandCompletionState update()
-        {
-            // TODO: how to handle request cancellation? if we bail, then the client will try and call a dead delegate...
-
-            return state;
-        }
+            => _state;
 
         override void request_cancel()
         {
-            // TODO: how to handle request cancellation? if we bail, then the client will try and call a dead delegate...
+            if (!_request)
+                return;
+            dns_cancel(_request);
+            _request = null;
+            _state = CommandCompletionState.cancelled;
+        }
+
+    private:
+        DNSRequest* _request;
+        CommandCompletionState _state = CommandCompletionState.in_progress;
+
+        void resolved(const(InetAddress)[] addresses)
+        {
+            _request = null;
+            _state = addresses.length ? CommandCompletionState.finished : CommandCompletionState.error;
+            if (!addresses.length)
+                session.write_line("No address found");
+            foreach (ref a; addresses)
+            {
+                if (a.family == AddressFamily.ipv6)
+                    session.write_line(a._a.ipv6.addr);
+                else
+                    session.write_line(a._a.ipv4.addr);
+            }
         }
     }
 
-    DNSRequestState request(Session session, const(char)[] hostname)
+    void set(Session session, InetAddress[] servers)
     {
-        // try:
-        // Local DNS/hostname cache
-        // Hosts file
-        // DNS servers (or mDNS for .local)
-        // LLMNR (if enabled)
-        // NBNS broadcast (if NetBIOS over TCP/IP is enabled)
-        // WINS (if configured)
+        if (!set_dns_servers(servers))
+            session.write_line("At most ", max_dns_servers, " servers");
+    }
 
-        DNSRequestState state = alloc!DNSRequestState(session);
-//        c.request(method, uri, &state.response_handler);
-        return state;
+    LookupState lookup(Session session, const(char)[] hostname, Nullable!bool ipv6)
+    {
+        LookupState state = alloc!LookupState(session);
+        state._request = dns_resolve(hostname, ipv6 && ipv6.value ? AddressFamily.ipv6 : AddressFamily.ipv4, &state.resolved);
+        if (state._request)
+            return state;
+        session.write_line("Invalid name, or no DNS server is known");
+        free(state);
+        return null;
     }
 }

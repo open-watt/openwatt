@@ -1475,6 +1475,27 @@ and retries. Retaining local configuration does not establish upstream reachabil
 /protocol/ip/pool6/add name=site pool=upstream prefix=::/56
 ```
 
+### `/protocol/dns`
+
+Resolves host names. Built with `dns_client`, which needs IPv4. On the in-tree IP stack, TCP
+clients such as MQTT, HTTP and Modbus TCP use it when their remote is a name;
+desktop hosts use the operating system's resolver for those.
+
+- `set servers=<address>[,<address>...]` names up to four DNS servers, IPv4 or
+  IPv6, each with an optional port. They replace any learned from DHCPv4, which
+  keeps the first two of each lease. Put it
+  in the startup configuration to keep it.
+- `lookup <hostname> [ipv6=yes]` prints the addresses of a name. It asks each
+  server in turn, twice, waiting 2 seconds for a reply the first time and 4 the
+  second.
+
+`.local` names are not looked up over multicast.
+
+```
+/protocol/dns/set servers=192.168.1.1,1.1.1.1
+/protocol/dns/lookup example.com
+```
+
 ### DHCPv4
 
 #### `/protocol/dhcp/client`

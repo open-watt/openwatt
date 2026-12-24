@@ -178,8 +178,8 @@ nothrow @nogc:
 //     work around with smaller writes)
 //
 // Sockets (protocol/ip/socket.d)
-//   - DNS / get_address_info stubbed. Apps must use literal IPs.
-//     (low — explicit choice; we resolve via /protocol/dns module instead)
+//   - get_address_info stubbed; it would block. Use protocol.dns.client.
+//     (low — TCPStream does; the UDP interface and AA55 still need literal IPs)
 //   - No SO_ERROR readback for non-blocking connect completion. Apps poll
 //     PollEvents.write to detect connect. [small] (low — current apps cope)
 //   - Most SocketOption values accepted but no-op (SO_KEEPALIVE, SO_LINGER,
