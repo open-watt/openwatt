@@ -219,14 +219,15 @@ struct NodeMap
         bool dynamic; // true when the cluster was reported but not listed in the zdo...
         ubyte initialised;
         bool scan_in_progress;
-        Map!(ushort, Attribute) attributes;
+        Map!(uint, Attribute) attributes;
 
     nothrow @nogc:
-        ref Attribute get_attribute(ushort attribute_id)
+        ref Attribute get_attribute(ushort attribute_id, ushort manufacturer = 0)
         {
-            Attribute* attr = attribute_id in attributes;
+            uint key = (uint(manufacturer) << 16) | attribute_id;
+            Attribute* attr = key in attributes;
             if (!attr)
-                attr = attributes.insert(attribute_id, Attribute(attribute_id: attribute_id, data_type: ZCLDataType.no_data));
+                attr = attributes.insert(key, Attribute(attribute_id: attribute_id, data_type: ZCLDataType.no_data));
             return *attr;
         }
     }
