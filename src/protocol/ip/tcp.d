@@ -11,6 +11,7 @@ import urt.log;
 import urt.mem;
 import urt.time;
 
+import manager : EventPriority, g_app;
 import manager.base : ActiveObject, StateSignal, dyn_cast;
 
 import router.iface;
@@ -372,6 +373,69 @@ void set_pcb_egress(TcpPcb* pcb, BaseInterface new_iface)
 }
 
 
+private struct HeldSegment
+{
+    HeldSegment* next;
+    InetAddress src;
+    InetAddress dst;
+    MonoTime rx_time;
+    size_t length;      // the segment follows
+}
+
+// a segment to one of our own addresses arrives inside the send that emitted it, before the sender's state has advanced
+private struct HeldSegments
+{
+nothrow @nogc:
+
+    bool sending;
+
+    void hold(ref IPStack stack, ref const InetAddress src, ref const InetAddress dst, const(ubyte)[] segment, MonoTime rx_time)
+    {
+        void[] memory = alloc(HeldSegment.sizeof + segment.length);
+        if (!memory)
+            return;
+        auto s = cast(HeldSegment*)memory.ptr;
+        s.next = null;
+        s.src = src;
+        s.dst = dst;
+        s.rx_time = rx_time;
+        s.length = segment.length;
+        (cast(ubyte*)(s + 1))[0 .. segment.length] = segment[];
+        *(_last ? &_last.next : &_first) = s;
+        _last = s;
+        _stack = &stack;
+        if (!_scheduled && g_app)
+            _scheduled = g_app.post_event(&wake, getTime(), EventPriority.control);
+    }
+
+    void deliver()
+    {
+        HeldSegment* s = _first;
+        _first = _last = null;
+        while (s)
+        {
+            tcp_segment_input(*_stack, s.src, s.dst, (cast(ubyte*)(s + 1))[0 .. s.length], s.rx_time, true);
+            HeldSegment* next = s.next;
+            free((cast(void*)s)[0 .. HeldSegment.sizeof + s.length]);
+            s = next;
+        }
+    }
+
+private:
+    HeldSegment* _first, _last;
+    IPStack* _stack;
+    bool _scheduled;
+
+    void wake(MonoTime)
+    {
+        _scheduled = false;
+        deliver();
+    }
+}
+
+__gshared HeldSegments _held;
+
+
 // -------------------------------------------------------------------------
 // Public API
 
@@ -591,7 +655,7 @@ void tcp_input(ref IPStack stack, const(Packet)* pkt)
 }
 
 // src/dst ports arrive zero here; they are filled in from the TCP header
-void tcp_segment_input(ref IPStack stack, InetAddress src, InetAddress dst, const(ubyte)[] tcp_seg, MonoTime rx_time, bool checksum_trusted = false)
+void tcp_segment_input(ref IPStack stack, ref InetAddress src, ref InetAddress dst, const(ubyte)[] tcp_seg, MonoTime rx_time, bool checksum_trusted = false)
 {
     if (tcp_seg.length < TcpHeader.sizeof)
         return;
@@ -603,6 +667,9 @@ void tcp_segment_input(ref IPStack stack, InetAddress src, InetAddress dst, cons
 
     if (!checksum_trusted && internet_checksum(tcp_seg, transport_pseudo_checksum(src, dst, IPProtocol.tcp, cast(ushort)tcp_seg.length)) != 0)
         return;
+
+    if (_held.sending)
+        return _held.hold(stack, src, dst, tcp_seg, rx_time);
 
     src.port = t.src_port.bigEndianToNative!ushort;
     dst.port = t.dst_port.bigEndianToNative!ushort;
@@ -636,6 +703,8 @@ void tcp_segment_input(ref IPStack stack, InetAddress src, InetAddress dst, cons
 
 void tcp_tick(ref IPStack stack, MonoTime now)
 {
+    _held.deliver();
+
     Array!(TcpPcb*) doomed;
 
     foreach (pcb; _pcbs[])
@@ -1092,9 +1161,12 @@ void process_segment(ref IPStack stack, TcpPcb* pcb, ref const InetAddress src, 
 
     if (pcb.state == TcpState.time_wait)
     {
-        // ACK any retransmissions, restart 2MSL.
-        send_segment_at(stack, pcb, TcpFlag.ack, pcb.snd_nxt, null);
-        pcb.time_wait_start = getTime();
+        // ACK any retransmissions, restart 2MSL. A bare ACK gets no answer, or two ends in TIME_WAIT never stop.
+        if (payload.length || (flags & TcpFlag.fin))
+        {
+            send_segment_at(stack, pcb, TcpFlag.ack, pcb.snd_nxt, null);
+            pcb.time_wait_start = getTime();
+        }
         return;
     }
 
@@ -1340,6 +1412,9 @@ void send_segment_raw(ref IPStack stack, ref const InetAddress src, ref const In
 
     if (data.length > 0)
         buf[reserve + TcpHeader.sizeof + opt_len .. total] = data[];
+
+    _held.sending = true;
+    scope (exit) _held.sending = false;
 
     switch (src.family)
     {
@@ -2033,5 +2108,65 @@ ushort transport_pseudo_checksum(ref const InetAddress src, ref const InetAddres
         default:
             // TODO: ipv6 40-byte pseudo-header (RFC 2460)
             return 0;
+    }
+}
+
+
+unittest
+{
+    static immutable ubyte[] request = ['p', 'i', 'n', 'g'];
+
+    IPStack stack;
+    InetAddress[1] addresses = [InetAddress(IPAddr.loopback, 80)];
+    foreach (address; addresses)
+    foreach (simultaneous; 0 .. 2)
+    {
+        TcpPcb*[3] pcbs;
+        foreach (ref pcb; pcbs[0 .. 2])
+        {
+            pcb = alloc!TcpPcb();
+            pcb.handle = 1;
+        }
+        scope (exit)
+        {
+            foreach (pcb; pcbs)
+            {
+                tcp_unregister(pcb);
+                free_pcb(pcb);
+            }
+        }
+        void exchange()
+        {
+            foreach (_; 0 .. 8)
+                _held.deliver();
+        }
+
+        TcpPcb* listener = pcbs[0], client = pcbs[1];
+        listener.local = address;
+        tcp_listen(listener);
+        client.local = address;
+        client.local.port = 5000;
+        client.remote = address;
+        assert(tcp_connect(stack, client) && client.state == TcpState.syn_sent);
+        exchange();
+        assert(client.state == TcpState.established && tcp_accept(listener, pcbs[2]));
+        TcpPcb* server = pcbs[2];
+        server.handle = 1;
+        assert(server.remote == client.local);
+
+        ubyte[8] buffer;
+        assert(tcp_send_data(stack, client, request) == 4);
+        exchange();
+        assert(tcp_recv_data(server, buffer) == 4 && buffer[0 .. 4] == request);
+        tcp_close(stack, client);
+        if (!simultaneous)
+        {
+            exchange();
+            assert(server.state == TcpState.close_wait && client.state == TcpState.fin_wait_2);
+        }
+        tcp_close(stack, server);
+        exchange();
+        assert(client.state == TcpState.time_wait && server.state == (simultaneous ? TcpState.time_wait : TcpState.closed));
+        assert(!_held._first, "both ends go quiet");
     }
 }
