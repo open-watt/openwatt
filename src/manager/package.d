@@ -1703,10 +1703,18 @@ static if (has!"automation" || has!"mqtt") unittest
         import protocol.dns.server : test_dns_server;
         test_dns_server();
     }
-    version (UseInternalIPStack) version (inet6)
+    version (UseInternalIPStack)
     {
-        import protocol.ip : test_udp6_links;
-        test_udp6_links();
+        version (inet6)
+        {
+            import protocol.ip : test_udp6_links;
+            test_udp6_links();
+        }
+    }
+    else static if (has!"ip_stack")
+    {
+        import protocol.ip : test_udp_sharing;
+        test_udp_sharing();
     }
 }
 

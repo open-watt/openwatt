@@ -8,6 +8,7 @@ static if (has!"inet6"):
 
 import urt.array;
 import urt.endian : bigEndianToNative, nativeToBigEndian;
+import urt.hash : fnv1a64;
 import urt.inet;
 import urt.lifetime : move;
 import urt.log : Log;
@@ -217,7 +218,7 @@ protected:
             return CompletionStatus.error;
         }
         InetAddress local = InetAddress(IPv6Addr.any, mdns_port);
-        ep = udp_open(&local, null, &recv);
+        ep = udp_open(&local, null, &recv, shared_port: true);
         if (!ep)
         {
             failure = "Cannot bind UDP port 5353";
@@ -314,6 +315,12 @@ enum size_t max_message = 1440;
 enum size_t max_addresses = 32;
 enum size_t max_own_addresses = 16;
 enum size_t max_subtypes = 32 - UnitIndex.subtype;
+
+// Probes ask for unicast replies, except on a host: a program sharing the port could receive them instead.
+version (UseInternalIPStack)
+    enum ushort probe_class = DNSClass.IN | 0x8000;
+else
+    enum ushort probe_class = DNSClass.IN;
 
 static immutable ubyte[] services_name = cast(immutable(ubyte)[])"\x09_services\x07_dns-sd\x04_udp\x05local\x00";
 static immutable ubyte[] subtype_infix = cast(immutable(ubyte)[])"\x04_sub";
@@ -847,6 +854,19 @@ private:
     bool refresh;
     bool reports;
 
+    version (UseInternalIPStack) {} else
+    {
+        static struct Echo
+        {
+            ulong hash;
+            ulong sent;
+            int adapter;
+        }
+
+        Echo[32] echoes;
+        uint next_echo;
+    }
+
     LinkState* acquire(BaseInterface link)
     {
         LinkState* ls = links;
@@ -971,6 +991,8 @@ private:
         transport.wake(MonoTime());
         transport = null;
         scheduled = false;
+        version (UseInternalIPStack) {} else
+            echoes[] = Echo();
         sync_time();
         rearm();
     }
@@ -1078,7 +1100,7 @@ private:
             return;
         if (!(start.flags & DNSFlags.QR))
             incoming_query(ls, start, source);
-        else if (source._a.ipv6.port == mdns_port && !owns(ls, source._a.ipv6.addr, true))
+        else if (source._a.ipv6.port == mdns_port && !echoed(ls, source._a.ipv6.addr, data, multicast))
         {
             DNSReader rd = start;
             rd.skip_questions();
@@ -1087,6 +1109,28 @@ private:
             deliver(ls, answers);
         }
         rearm();
+    }
+
+    bool echoed(LinkState* ls, ref const IPv6Addr source, const(ubyte)[] message, bool multicast)
+    {
+        version (UseInternalIPStack)
+            return owns(ls, source, true);
+        else
+        {
+            // Other mDNS programs on the host send from our address too. Each multicast we send comes back once, on its own adapter.
+            if (!multicast)
+                return false;
+            ulong hash = fnv1a64(message);
+            foreach (ref e; echoes)
+            {
+                if (e.hash == hash && e.adapter == ls.object.kernel_ifindex6 && recent(e.sent, ticks))
+                {
+                    e = Echo();
+                    return true;
+                }
+            }
+            return false;
+        }
     }
 
     void addresses_changed(MonoTime time)
@@ -1488,7 +1532,7 @@ private:
                 if (i >= first && i < first + count)
                 {
                     if (!pass)
-                        w.question(it.name[], DNSType.ANY, DNSClass.IN | 0x8000);
+                        w.question(it.name[], DNSType.ANY, probe_class);
                     else
                         foreach (k; 0 .. units(it))
                             if (unique(it, k))
@@ -1798,6 +1842,11 @@ private:
     void send_packet(LinkState* ls, BaseInterface link, ref const InetAddress dst, ref DNSWriter w, Send mode)
     {
         bool sent = transport.send(link, dst, w.message());
+        version (UseInternalIPStack) {} else
+        {
+            if (sent && dst._a.ipv6.addr.is_multicast)
+                echoes[next_echo++ % $] = Echo(fnv1a64(w.message()), ticks, link.kernel_ifindex6);
+        }
         if (mode != Send.multicast)
             return;
         for (Item* it = ls.items; it; it = it.next)
@@ -3215,6 +3264,107 @@ unittest
     assert(h.has(at + 1, "OpenWatt.local", DNSType.AAAA, DNSSection.answer, &ttl) && ttl == 0, "the device host leaves with its last service");
     run(r, t, 200.msecs);
     assert(h.sent.length == at + 2, "the deferred answer went with its service");
+    version (UseInternalIPStack) {} else
+    {
+        Harness net = create_harness("mdns-shared-host", t);
+        scope(exit) free(net);
+        Responder shared_host = Responder(net);
+        InetAddress self = InetAddress(own.address.addr, mdns_port, 0, link_a.scope_id);
+        InetAddress group = InetAddress(mdns_address, mdns_port, 0, link_a.scope_id);
+        MDNSAdvert* contender = shared_host.open(link_a, &net.event);
+        assert(shared_host.add_host(contender, "rival", addrs[], 120.seconds) && shared_host.publish(contender));
+        run(shared_host, t, 300.msecs);
+        assert(contender.phase == Phase.probing && contender.probes_sent);
+        respond(shared_host, link_a, t, "rival.local", IPv6AddrLit!"fe80::66", self);
+        run(shared_host, t, 100.msecs);
+        assert(net.seen.length == 1 && net.seen[0].pub is contender && net.seen[0].event == MDNSEvent.conflict, "a program on this host defends its name");
+
+        MDNSAdvert* taken = shared_host.open(link_a, &net.event);
+        assert(shared_host.add_host(taken, "taken", addrs[], 120.seconds) && shared_host.publish(taken));
+        run(shared_host, t, 1500.msecs);
+        assert(net.seen.length == 2 && net.seen[1].event == MDNSEvent.established);
+        respond(shared_host, link_a, t, "taken.local", IPv6AddrLit!"fe80::66", self);
+        run(shared_host, t, 100.msecs);
+        assert(net.seen.length == 3 && net.seen[2].pub is taken && net.seen[2].event == MDNSEvent.conflict);
+        shared_host.close(taken);
+        shared_host.close(contender);
+
+        enum Replay { echo, rejoined, repeated, other_link, unicast, late, restarted, replaced }
+        foreach (replay; Replay.echo .. cast(Replay)(Replay.max + 1))
+        {
+            net.sent.clear();
+            net.seen.clear();
+            Responder sender = Responder(net);
+            MDNSAdvert*[2] adverts;
+            MDNSService*[2] lamps;
+            Link swapped = Collection!Link().create("mdns-swapped");
+            swapped.set_kernel_ifindex(11, 11);
+            link_b.set_kernel_ifindex(12, 12);
+            foreach (i, link; [ swapped, link_b ])
+            {
+                adverts[i] = sender.open(link, &net.event);
+                MDNSHost* stand = sender.add_host(adverts[i], "stand", addrs[], 120.seconds);
+                lamps[i] = sender.add_service(adverts[i], "lamp", "_matter._tcp", stand, cast(ushort)(5540 + i), null, null, 120.seconds);
+                assert(sender.publish(adverts[i]));
+            }
+            size_t announced = size_t.max;
+            foreach (_; 0 .. 60)
+            {
+                foreach (i, ref sent; net.sent[])
+                    if (announced == size_t.max && sent.link is swapped && net.has(i, "lamp._matter._tcp.local", DNSType.SRV))
+                        announced = i;
+                if (announced != size_t.max)
+                    break;
+                run(sender, t, 50.msecs);
+            }
+            assert(announced != size_t.max, "the service was never announced");
+            assert(sender.update_service(lamps[0], 5542, null, 120.seconds));
+            net.seen.clear();
+
+            if (replay == Replay.late)
+                run(sender, t, 1100.msecs);
+            else if (replay == Replay.restarted)
+            {
+                sender.stop();
+                sender.start(net);
+            }
+            else if (replay == Replay.replaced || replay == Replay.rejoined)
+            {
+                uint zone = swapped.scope_id;
+                sender.close(adverts[0]);
+                swapped.destroy();
+                swapped = Collection!Link().create("mdns-swapped");
+                assert(swapped.scope_id == zone);
+                InetAddress[1] elsewhere = [ InetAddress(IPv6AddrLit!"fe80::2", 0) ];
+                int adapter = replay == Replay.replaced ? 13 : 11;
+                swapped.set_kernel_ifindex(adapter, adapter);
+                adverts[0] = sender.open(swapped, &net.event);
+                assert(sender.add_host(adverts[0], "stand", elsewhere[], 120.seconds) && sender.publish(adverts[0]));
+            }
+            const(ubyte)[] packet = net.sent[announced].message[];
+            if (replay == Replay.repeated)
+                sender.receive(packet, self, group, swapped, t);
+            sender.receive(packet, self, replay == Replay.unicast ? self : group, replay == Replay.other_link ? link_b : swapped, t);
+            run(sender, t, 50.msecs);
+
+            size_t conflicts;
+            foreach (ref seen; net.seen)
+            {
+                if (seen.event == MDNSEvent.conflict)
+                {
+                    ++conflicts;
+                    assert(seen.pub is adverts[replay == Replay.other_link]);
+                }
+            }
+            assert((conflicts != 0) == (replay > Replay.rejoined), "only the echo of a recent multicast is ours");
+            sender.close(adverts[0]);
+            sender.close(adverts[1]);
+            sender.stop();
+            swapped.destroy();
+            link_b.set_kernel_ifindex(0);
+        }
+    }
+
     Collection!IPv6Address().remove(own);
     free(own);
     r.close(window);

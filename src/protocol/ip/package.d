@@ -1686,7 +1686,7 @@ struct Membership6
 struct IPUDPState
 {
 nothrow @nogc:
-    bool open(UDPEndpoint* owner, const(InetAddress)* local, const(InetAddress)* remote)
+    bool open(UDPEndpoint* owner, const(InetAddress)* local, const(InetAddress)* remote, bool shared_port)
     {
         AddressFamily family = local ? local.family : remote ? remote.family : AddressFamily.ipv4;
         if (family != AddressFamily.ipv4 && family != AddressFamily.ipv6)
@@ -1724,6 +1724,8 @@ nothrow @nogc:
             IOCP_SOCKET socket = datagram.handle;
             int yes = 1;
             bool configured = g_recv_msg !is null;
+            if (shared_port)
+                configured = configured && ws_setsockopt(socket, SOL_SOCKET_, SO_REUSEADDR_, &yes, int.sizeof) == 0;
             if (v6)
                 configured = configured && set_ipv6_only(datagram) && ws_setsockopt(socket, WSA_IPPROTO_IPV6, WSA_IPV6_PKTINFO, &yes, int.sizeof) == 0;
             else
@@ -1770,6 +1772,11 @@ nothrow @nogc:
             if (create_socket(family, SocketType.datagram, Protocol.udp, socket).failed)
                 return false;
             socket.set_socket_option(SocketOption.non_blocking, true);
+            if (shared_port && socket.set_socket_option(SocketOption.reuse_address, true).failed)
+            {
+                socket.close();
+                return false;
+            }
             version (linux)
             {
                 SocketOption receive_info = family == AddressFamily.ipv6 ? SocketOption.ipv6_pktinfo : SocketOption.ip_pktinfo;
@@ -3547,7 +3554,30 @@ unittest
         check(ip._stack.neighbour_v6_cache, IPv6Addr(0xfe80, 0, 0, 0, 0, 0, 0, 1), IPv6Addr(0xfe80, 0, 0, 0, 0, 0, 0, 2));
 }
 
-// Called from the manager's unittest because it needs a running application.
+// The manager's unittest calls these because they need a running application.
+version (UseInternalIPStack) {} else version (unittest)
+public void test_udp_sharing()
+{
+    static struct Sink
+    {
+        void recv(UDPEndpoint*, const(void)[], ref UDPReceiveInfo) nothrow @nogc {}
+    }
+
+    Sink sink;
+    InetAddress[2] hosts = [ InetAddress(IPAddr.loopback, 0), InetAddress(IPv6Addr.loopback, 0) ];
+    foreach (ref any; hosts)
+    {
+        UDPEndpoint* first = udp_open(&any, null, &sink.recv, shared_port: true);
+        assert(first);
+        InetAddress local = first.local;
+        UDPEndpoint* second = udp_open(&local, null, &sink.recv, shared_port: true);
+        assert(second && second.local == local);
+        assert(!udp_open(&local, null, &sink.recv));
+        first.close();
+        second.close();
+    }
+}
+
 version (unittest) version (UseInternalIPStack) static if (has!"inet6")
 public void test_udp6_links()
 {
