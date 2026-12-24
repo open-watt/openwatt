@@ -9,6 +9,7 @@ import urt.hash;
 import urt.inet;
 import urt.log;
 import urt.time;
+import urt.util : clz;
 
 import manager.collection;
 import manager.features : has;
@@ -225,7 +226,7 @@ nothrow @nogc:
 
     IPv6Addr select_source_v6(IPv6Addr dst, BaseInterface iface_hint)
     {
-        if (dst.is_link_local || dst.is_multicast)
+        if (dst.is_link_scoped)
         {
             if (iface_hint)
                 return link_local_of(iface_hint);
@@ -237,16 +238,16 @@ nothrow @nogc:
             return dst;
         if (r.kind != RouteResult6.Kind.forward || !r.out_iface)
             return IPv6Addr.any;
-        return preferred_source_v6(r.out_iface);
+        return best_source_v6(dst, r.out_iface, true);
     }
 
     IPv6Addr select_source_v6_on_iface(IPv6Addr destination, BaseInterface iface)
     {
         if (!iface)
             return IPv6Addr.any;
-        if (destination.is_link_local)
+        if (destination.is_link_scoped)
             return link_local_of(iface);
-        return preferred_source_v6(iface);
+        return best_source_v6(destination, iface, false);
     }
 
     bool owns_address_v6(IPv6Addr address)
@@ -892,20 +893,34 @@ private:
 
 static if (has!"inet6")
 {
-    // RFC 6724 rules 2 and 3: a deprecated global address still outranks link-local for a global destination
-    private IPv6Addr preferred_source_v6(BaseInterface iface)
+    // RFC 6724; the longest matching prefix also keeps unique local and global addresses apart
+    private IPv6Addr best_source_v6(IPv6Addr destination, BaseInterface iface, bool borrow)
     {
-        IPv6Addr fallback = IPv6Addr.any;
+        IPv6Addr best = IPv6Addr.any;
+        uint best_score;
         foreach (a; Collection!IPv6Address().values)
         {
-            if (a.iface !is iface || a.address.addr.is_link_local)
+            IPv6Addr address = a.address.addr;
+            BaseInterface owner = a.iface;
+            bool own = owner is iface;
+            if (address.is_link_local || !(own || (borrow && owner && owner.running)))
                 continue;
-            if (!a.deprecated_)
-                return a.address.addr;
-            if (fallback == IPv6Addr.any)
-                fallback = a.address.addr;
+            // what an unplugged interface lends still gets replies here, but one with a link is a safer bet
+            uint score = 1 + own * 1024 + !a.deprecated_ * 512 + (own || owner.link_up) * 256;
+            foreach (i; 0 .. 8)
+            {
+                ushort difference = address.s[i] ^ destination.s[i];
+                score += clz(difference);
+                if (difference)
+                    break;
+            }
+            if (score > best_score)
+            {
+                best = address;
+                best_score = score;
+            }
         }
-        return fallback != IPv6Addr.any ? fallback : link_local_of(iface);
+        return best_score ? best : link_local_of(iface);
     }
 }
 
@@ -1162,4 +1177,111 @@ unittest
         icmp6_echo_cancel(sequence);
         assert(sequence && replies.count == 2);
     }
+}
+
+static if (has!"inet6")
+unittest
+{
+    import manager.base : ObjectFlags;
+    import manager.expression : NamedArgument;
+
+    static class Link : BaseInterface
+    {
+        enum type_name = "source-test-link";
+    nothrow @nogc:
+
+        ~this() {}
+        this(CID id, ObjectFlags flags = ObjectFlags.none)
+        {
+            super(collection_type_info!Link, id, flags);
+            _state = State.running;
+        }
+        void carry(bool up)
+        {
+            set_link(up);
+        }
+        void fail()
+        {
+            _state = State.disabled;
+        }
+        override int transmit(Packet* packet, MessageCallback callback, const(QueuePolicy)* policy) { packet_free(packet); return 0; }
+    }
+
+    Link wan = Collection!Link().create("source-test-wan");
+    Link lan = Collection!Link().create("source-test-lan");
+    auto addresses = Collection!IPv6Address();
+
+    IPv6Address assign(const(char)[] name, const(char)[] address, Link link)
+        => addresses.create(name, ObjectFlags.none, NamedArgument("address", address), NamedArgument("interface", cast(BaseInterface)link));
+
+    enum internet = IPv6AddrLit!"2a00:1450::1";
+    enum private_ = IPv6AddrLit!"fd00:1:2::1";
+    enum site_group = IPv6AddrLit!"ff05::1";
+    enum link_group = IPv6AddrLit!"ff02::1";
+
+    IPStack stack;
+    IPv6Address wan_ll = assign("source-test-wan-ll", "fe80::1/64", wan);
+    IPv6Address lan_ll = assign("source-test-lan-ll", "fe80::2/64", lan);
+    assert(best_source_v6(internet, wan, true) == wan_ll.address.addr);
+
+    // the prefix nearest the destination's, whichever was added first
+    IPv6Address local = assign("source-test-local", "fd00:1:1::1/64", lan);
+    IPv6Address global = assign("source-test-global", "2001:db8:1::1/64", lan);
+    IPv6Address near = assign("source-test-near", "fd00:1:2::9/64", lan);
+    assert(stack.select_source_v6_on_iface(internet, lan) == global.address.addr);
+    assert(stack.select_source_v6_on_iface(private_, lan) == near.address.addr);
+    near.deprecated_ = true;
+    assert(stack.select_source_v6_on_iface(private_, lan) == local.address.addr);
+
+    // an uplink with no address of its own borrows one, but never to solicit neighbours
+    assert(best_source_v6(internet, wan, true) == global.address.addr);
+    assert(stack.select_source_v6_on_iface(internet, wan) == wan_ll.address.addr);
+
+    // from an interface that has link if it can, and never one that has stopped
+    Link spare = Collection!Link().create("source-test-spare");
+    IPv6Address lent = assign("source-test-lent", "3fff::1/64", spare);
+    assert(best_source_v6(internet, wan, true) == global.address.addr);
+    spare.carry(true);
+    assert(best_source_v6(internet, wan, true) == lent.address.addr);
+
+    auto route = Collection!IPv6Route().create("source-test-route", ObjectFlags.none, NamedArgument("destination", "::/0"),
+        NamedArgument("gateway", "fe80::9"), NamedArgument("out-interface", cast(BaseInterface)wan));
+    assert(stack.select_source_v6(internet, null) == lent.address.addr);
+    assert(stack.route_lookup_v6_dst(lent.address.addr, wan).kind == RouteResult6.Kind.local);
+    spare.carry(false);
+    assert(stack.select_source_v6(internet, null) == global.address.addr);
+    lan.fail();
+    assert(stack.select_source_v6(internet, null) == lent.address.addr);
+    spare.fail();
+    assert(stack.select_source_v6(internet, null) == wan_ll.address.addr);
+    route.destroy();
+    lent.destroy();
+
+    // the last bit counts as much as the first
+    enum neighbour = IPv6AddrLit!"2001:db8:3::1:8";
+    IPv6Address far = assign("source-test-far", "2001:db8:3::2:1/64", wan);
+    IPv6Address close = assign("source-test-close", "2001:db8:3::1:1/64", wan);
+    assert(stack.select_source_v6_on_iface(neighbour, wan) == close.address.addr);
+    far.address = IPv6NetworkAddress(IPv6AddrLit!"2001:db8:3::1:9", 64);
+    assert(stack.select_source_v6_on_iface(neighbour, wan) == far.address.addr);
+    far.destroy();
+    close.destroy();
+
+    // its own address wins, even a deprecated one
+    IPv6Address old = assign("source-test-old", "2001:db8:2::1/64", wan);
+    old.deprecated_ = true;
+    assert(best_source_v6(internet, wan, true) == old.address.addr);
+
+    assert(stack.select_source_v6(link_group, lan) == lan_ll.address.addr);
+    assert(stack.select_source_v6(site_group, lan) != lan_ll.address.addr);
+    assert(stack.select_source_v6(site_group, null) == IPv6Addr.any);
+
+    IPv6Address[6] all = [wan_ll, lan_ll, local, global, near, old];
+    foreach (a; all)
+        a.destroy();
+    addresses.update_all();
+    Collection!IPv6Route().update_all();
+    wan.destroy();
+    lan.destroy();
+    spare.destroy();
 }

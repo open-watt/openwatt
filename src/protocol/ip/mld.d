@@ -48,7 +48,8 @@ bool mld_join(ref IPStack stack, IPv6Addr group, BaseInterface iface)
     membership.group = group;
     membership.iface = iface;
     membership.references = 1;
-    membership.online = iface.running;
+    membership.online = iface.link_up;
+    membership.link_changed = iface.last_status_change_time;
     if (requires_report(group))
     {
         bool sent = send_report(stack, membership);
@@ -104,10 +105,12 @@ void mld_update(ref IPStack stack, MonoTime now)
             continue;
         }
 
-        bool online = iface.running && !(iface.flags & ObjectFlags.slave);
-        if (online != membership.online)
+        bool online = iface.link_up && !(iface.flags & ObjectFlags.slave);
+        SysTime changed = iface.last_status_change_time;
+        if (online != membership.online || changed != membership.link_changed)
         {
             membership.online = online;
+            membership.link_changed = changed;
             if (online && requires_report(membership.group))
                 membership.report_due = now;
         }
@@ -193,6 +196,7 @@ struct Membership
     ObjectRef!BaseInterface iface;
     IPv6Addr report_source;
     MonoTime report_due;
+    SysTime link_changed;
     uint references;
     bool last_reporter;
     bool online;
@@ -272,7 +276,7 @@ bool send_report(ref IPStack stack, ref Membership membership)
 bool send_message(ref IPStack stack, Icmp6Type type, ref Membership membership, IPv6Addr destination)
 {
     BaseInterface iface = membership.iface.get;
-    if (!iface || !iface.running || (iface.flags & ObjectFlags.slave))
+    if (!iface || !iface.link_up || (iface.flags & ObjectFlags.slave))
         return false;
 
     IPv6Addr source = link_local_source(iface);
