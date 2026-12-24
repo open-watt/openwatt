@@ -82,6 +82,7 @@ enum ATTOpcode : ubyte
     notification            = 0x1B,
     indication              = 0x1D,
     confirmation            = 0x1E,
+    read_multiple_variable_req = 0x20,
 }
 
 enum BLEFrameKind : ubyte
