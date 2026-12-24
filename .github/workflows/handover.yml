@@ -1,0 +1,28 @@
+name: Bridge handover check
+on:
+  push:
+    branches: [ "ipv6/bridge-handover-check" ]
+permissions:
+  contents: read
+jobs:
+  handover:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          fetch-depth: 1
+      - uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: dmd-2.114.0
+      - uses: ./.github/actions/apt-install
+        with:
+          key: mbedtls
+          packages: libmbedtls-dev
+      - if: always()
+        run: make ARCH=x86_64 CONFIG=debug OS=linux COMPILER=dmd
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openwatt-handover
+          path: bin/x86_64_linux_debug/openwatt
+          retention-days: 1
