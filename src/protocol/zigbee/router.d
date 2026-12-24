@@ -182,6 +182,7 @@ protected:
                 ZigbeeProtocolModule* mod_zb = get_module!ZigbeeProtocolModule;
 
                 auto n = mod_zb.attach_node(eui, _network_params.pan_id, id);
+                n.via = _interface;
 
                 n.desc.mac_capabilities = caps;
                 NodeType type;
