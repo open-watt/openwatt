@@ -13,8 +13,10 @@ import manager.plugin;
 import protocol.dhcp.client;
 import protocol.dhcp.client6;
 import protocol.dhcp.lease;
+import protocol.dhcp.lease6;
 import protocol.dhcp.option;
 import protocol.dhcp.server;
+import protocol.dhcp.server6;
 
 nothrow @nogc:
 
@@ -39,6 +41,12 @@ nothrow @nogc:
             g_app.console.register_collection!DHCPOption();
             g_app.console.register_collection!DHCPLease();
             g_app.console.register_collection!DHCPServer();
+            version (UseInternalIPStack)
+            static if (has!"inet6")
+            {
+                g_app.console.register_collection!DHCP6Lease();
+                g_app.console.register_collection!DHCP6Server();
+            }
         }
     }
 
@@ -52,6 +60,15 @@ nothrow @nogc:
                 Collection!DHCP6Client().update_all();
         }
         version (dhcp_server)
+        {
             Collection!DHCPServer().update_all();
+            Collection!DHCPLease().update_all();    // frees destroyed leases
+            version (UseInternalIPStack)
+            static if (has!"inet6")
+            {
+                Collection!DHCP6Server().update_all();
+                Collection!DHCP6Lease().update_all();
+            }
+        }
     }
 }

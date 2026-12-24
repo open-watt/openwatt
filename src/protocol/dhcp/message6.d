@@ -1,6 +1,8 @@
 module protocol.dhcp.message6;
 
-version (dhcp_client):
+version (dhcp_client) version = DHCP;
+version (dhcp_server) version = DHCP;
+version (DHCP):
 version (inet6):
 
 import urt.endian;
@@ -110,6 +112,8 @@ struct Dhcp6Build
 nothrow @nogc:
     bool complete() const pure => !failed && open_option == 0;
     const(ubyte)[] payload() const pure => complete ? buf[0 .. offset] : null;
+
+    size_t room() const pure => failed ? 0 : buf.length - offset;
 
     void start(Dhcp6MsgType type, uint txid)
     {
@@ -408,6 +412,30 @@ nothrow @nogc:
         foreach (i; 0 .. 8)
             r.prefix.s[i] = v[9 + i * 2 .. 11 + i * 2][0 .. 2].bigEndianToNative!ushort;
         return true;
+    }
+
+    // RFC 8415 21.6/21.22: an entry whose preferred lifetime exceeds its valid lifetime is discarded
+    static bool decode_entry(Dhcp6Option ia_code, Dhcp6Option option, const(ubyte)[] value, out IPv6NetworkAddress id, out uint preferred, out uint valid)
+    {
+        if (ia_code == Dhcp6Option.ia_na)
+        {
+            IaAddr a;
+            if (option != Dhcp6Option.ia_addr || !parse_ia_addr(value, a))
+                return false;
+            id = IPv6NetworkAddress(a.addr, 128);
+            preferred = a.preferred;
+            valid = a.valid;
+        }
+        else
+        {
+            IaPrefix pf;
+            if (option != Dhcp6Option.ia_prefix || !parse_ia_prefix(value, pf))
+                return false;
+            id = IPv6NetworkAddress(pf.prefix, pf.prefix_len);
+            preferred = pf.preferred;
+            valid = pf.valid;
+        }
+        return preferred <= valid;
     }
 
     static bool status_of(const(ubyte)[] opts, out Dhcp6Status status)
