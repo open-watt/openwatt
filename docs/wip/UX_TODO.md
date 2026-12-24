@@ -3,6 +3,13 @@
 Client-visible changes land here as dated task sections; UX clients (sync consumers) work
 through them and remove sections as they are absorbed.
 
+## 2026-12-23: mirrored devices go offline when their peer's session ends
+
+- A mirrored device's `status.online` goes false when its last true vote turns false, is withdrawn or
+  ends with its session. Votes come from sessions that bound that element and from local sources; a
+  session carrying only other elements of the device does not keep it online. Other values keep their
+  last value and time, so views that show them as current gate on `status.online`.
+
 ## 2026-12-12 IPv4 connected routes
 
 - Show dynamic connected rows in the IPv4 route table for manual and DHCP
