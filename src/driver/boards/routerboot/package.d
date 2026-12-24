@@ -10,7 +10,9 @@ import driver.flash : FlashRegion;
 import urt.hash : fnv1a64;
 
 version (MT7621) version = RouterBootSpiNor;
-else version (HapAc2) version = RouterBootSpiNor;
+else version (HapAc2) version = RouterBootBusNor;
+else version (HapAx2) version = RouterBootBusNor;
+version (RouterBootBusNor) version = RouterBootSpiNor;
 
 version (RouterBootSpiNor)
 {
@@ -381,12 +383,15 @@ version (MT7621)
 
 
 }
-else version (HapAc2)
+else version (RouterBootBusNor)
 {
     import urt.driver.spi : spi_close;
 
-    // Only the known hard_config search range is needed. Its absolute position can vary.
-    enum uint search_start = 0x8_0000, search_end = 0x10_0000;
+    // Only RouterBOOT's own configuration range is needed. The position of a sector within it can vary.
+    version (HapAx2)
+        enum uint search_start = 0x2c_0000, search_end = 0x34_0000;
+    else
+        enum uint search_start = 0x8_0000, search_end = 0x10_0000;
 
     bool sfdp_read(SpiBus* bus, uint address, ubyte[] data)
     {
@@ -428,10 +433,14 @@ else version (HapAc2)
     {
         SpiBusConfig config;
         config.frequency = 12_000_000;
-        config.cs_gpio = 54;
+        version (HapAx2)
+            config.cs_line = 0;
+        else
+            config.cs_gpio = 54;
         return spi_open(bus, 0, config).succeeded;
     }
 
+    version (HapAc2)
     bool load_hard_config(ref Copy copy)
     {
         SpiBus bus;
@@ -462,7 +471,7 @@ version (RouterBootSpiNor)
 
     bool access_boot_device(out BootDevice current, const(BootDevice)* requested, bool for_reboot = false)
     {
-        version (HapAc2)
+        version (RouterBootBusNor)
         {
             SpiBus bus;
             if (!open_nor(bus))
@@ -562,7 +571,7 @@ version (TestableBootRegion)
         current = cast(BootDevice)littleEndianToNative!uint(tag[0 .. 4]);
         if (!requested || *requested == current || (for_reboot && current == BootDevice.ethernet))
             return true;
-        version (HapAc2)
+        version (RouterBootBusNor)
             if (!supports_sector_erase(bus))
                 return false;
         tag[0 .. 4] = nativeToLittleEndian(cast(uint)*requested);
@@ -623,12 +632,24 @@ version (RouterBootSpiNor)
 {
     bool nor_transfer(void* context, const(ubyte)[] command, ubyte[] response)
     {
+        import urt.fibre : is_in_fibre, sleep;
+        import urt.time : get_time, usecs;
+
         auto bus = cast(SpiBus*)context;
         SpiTransfer transfer;
         transfer.write_data = command;
         transfer.read_data = response;
         SpiOperation operation;
-        return spi_submit(*bus, operation, transfer) && operation.state == SpiOperationState.complete;
+        if (!spi_submit(*bus, operation, transfer))
+            return false;
+        // The controller holds this frame's buffers and cannot cancel, so there is no timeout. Short commands end within the spin.
+        immutable spin_until = get_time() + 250.usecs;
+        while (operation.is_pending)
+        {
+            if (is_in_fibre() && get_time() >= spin_until)
+                sleep(200.usecs);
+        }
+        return operation.state == SpiOperationState.complete;
     }
 }
 
