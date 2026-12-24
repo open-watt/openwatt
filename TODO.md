@@ -1474,7 +1474,7 @@ role from a concrete deployment need before implementing or advertising it.
   downstream `ra` withdraws the old /64 outright instead of advertising it deprecated
   alongside the new one; a NoBinding reply
   restarts from Solicit rather than sending a fresh Request; DNS servers from the ORO are
-  ignored; replies are not checked against the interface's own link-local destination.
+  ignored.
 - **Server and leases**: define address/prefix allocation and lease policy,
   then implement the server and lease collections.
 - **Relay**: define the required relay deployment and supported message forms,
