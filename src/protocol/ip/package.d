@@ -2188,6 +2188,7 @@ nothrow @nogc:
             }
 
             _stack.init_resolvers();
+            register_object_lifecycle_handler(&object_lifecycle);
 
             register_frame_handler(PacketType.ethernet, &_stack.on_packet);
             // TODO: register additional frame handlers when other L3 carriers land
@@ -2210,6 +2211,7 @@ nothrow @nogc:
         version (UseInternalIPStack)
         {
             set_ether_tcp_input(null);
+            unregister_object_lifecycle_handler(&object_lifecycle);
             unregister_frame_handler(PacketType.ethernet);
         }
         else
@@ -2222,6 +2224,17 @@ nothrow @nogc:
                 l.close();
             pump_ip_endpoints();
         }
+    }
+
+    version (UseInternalIPStack)
+    void object_lifecycle(BaseObject object, ObjectLifecycleEvent event)
+    {
+        import manager.base : dyn_cast;
+
+        if (event != ObjectLifecycleEvent.destroyed)
+            return;
+        if (BaseInterface iface = dyn_cast!BaseInterface(object))
+            _stack.forget_interface(iface);
     }
 
     version (UseInternalIPStack)
@@ -3152,4 +3165,109 @@ else version (Windows)
         assert(result.complete && result.succeeded && result.bytes == data.length);
         assert(cast(const(char)[])data[] == "live");
     }
+}
+
+
+version (UseInternalIPStack)
+unittest
+{
+    import manager.base : ObjectFlags;
+    import protocol.ip.neighbour : NeighbourCache;
+    import router.iface.packet : alloc_packet, Packet, packet_free, QueuePolicy, RawFrame;
+
+    static class Link : BaseInterface
+    {
+        enum type_name = "neighbour-test-link";
+    nothrow @nogc:
+
+        ~this() {}
+        this(CID id, ObjectFlags flags = ObjectFlags.none)
+        {
+            super(collection_type_info!Link, id, flags);
+        }
+        override int transmit(Packet* packet, MessageCallback, const(QueuePolicy)*)
+        {
+            packet_free(packet);
+            return 0;
+        }
+    }
+
+    static uint pages_in_use()
+    {
+        uint n = page_pool_stats(page_category_heap).pages_in_use;
+        foreach (c; 0 .. page_pool_num_categories())
+            n += page_pool_stats(cast(ubyte)c).pages_in_use;
+        return n;
+    }
+
+    static void check(IP)(ref NeighbourCache!IP cache, IP known, IP waiting)
+    {
+        Link removed = Collection!Link().create("neighbour-test-removed");
+        Link kept = Collection!Link().create("neighbour-test-kept");
+        ubyte[6] mac = [ 2, 0, 0, 0, 0, 1 ];
+        ubyte[8] data;
+        cache.learn(known, removed, mac[]);
+        cache.learn(known, kept, mac[]);
+        cache.pend(waiting, removed, alloc_packet!RawFrame(data[]));
+        assert(cache.find(waiting, removed).pending_count == 1);
+        removed.destroy();
+        assert(!cache.find(known, removed) && !cache.find(waiting, removed));
+        assert(cache.resolve(known, kept) == mac[]);
+
+        static struct Teardown
+        {
+        nothrow @nogc:
+            NeighbourCache!IP cache;
+            BaseInterface victim;
+            uint requests, drained;
+
+            void request(IP, BaseInterface)
+            {
+                ++requests;
+                cache.forget_interface(victim);
+            }
+            void drain(Packet* packet, BaseInterface, const(ubyte)[])
+            {
+                ++drained;
+                cache.forget_interface(victim);
+                packet_free(packet);
+            }
+        }
+
+        uint pages = pages_in_use();
+        Teardown teardown;
+        teardown.cache.send_request = &teardown.request;
+        teardown.cache.drain = &teardown.drain;
+        foreach (i; 0 .. 2)
+            teardown.cache.pend(waiting, removed, alloc_packet!RawFrame(data[]));
+        teardown.cache.pend(waiting, kept, alloc_packet!RawFrame(data[]));
+        teardown.victim = removed;
+        teardown.cache.learn(waiting, removed, mac[]);
+        assert(teardown.drained == 2 && !teardown.cache.find(waiting, removed));
+        assert(teardown.cache.find(waiting, kept).pending_count == 1);
+
+        teardown.cache.forget_interface(kept);
+
+        teardown.victim = null;
+        teardown.cache.pend(known, removed, alloc_packet!RawFrame(data[]));
+        teardown.cache.pend(waiting, removed, alloc_packet!RawFrame(data[]));
+        teardown.cache.pend(waiting, kept, alloc_packet!RawFrame(data[]));
+        teardown.victim = removed;
+        teardown.requests = 0;
+        teardown.cache.tick(getTime() + 2.seconds);
+        assert(teardown.requests == 1);
+        assert(teardown.cache.entries.length == 1 && teardown.cache.find(waiting, kept).pending_count == 1);
+        teardown.cache.forget_interface(kept);
+        assert(pages_in_use() == pages);
+
+        kept.destroy();
+        assert(!cache.find(known, kept));
+    }
+
+    IPModule* ip = &IPModule.module_state;
+    register_object_lifecycle_handler(&ip.object_lifecycle);
+    scope (exit) unregister_object_lifecycle_handler(&ip.object_lifecycle);
+    check(ip._stack.neighbour_v4_cache, IPAddr(192, 0, 2, 1), IPAddr(192, 0, 2, 2));
+    static if (has!"inet6")
+        check(ip._stack.neighbour_v6_cache, IPv6Addr(0xfe80, 0, 0, 0, 0, 0, 0, 1), IPv6Addr(0xfe80, 0, 0, 0, 0, 0, 0, 2));
 }

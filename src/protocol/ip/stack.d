@@ -356,6 +356,13 @@ nothrow @nogc:
         packet_free(pkt);
     }
 
+    void forget_interface(BaseInterface iface)
+    {
+        neighbour_v4.forget_interface(iface);
+        static if (has!"inet6")
+            neighbour_v6.forget_interface(iface);
+    }
+
     ref inout(NeighbourCache!IPAddr) neighbour_v4_cache() inout pure return
         => neighbour_v4;
     static if (has!"inet6")
