@@ -203,8 +203,6 @@ nothrow @nogc:
 //     work via /interface/vlan; verify before claiming a TODO.
 //
 // Stack-wide
-//   - No loopback interface. Apps can't connect to themselves over IP
-//     (127.0.0.1). [small] (med — many libs assume loopback exists)
 //   - No IP options handling on receive (record-route, source routing).
 //     We silently strip / ignore. [small] (low — modern internet drops
 //     these anyway)
