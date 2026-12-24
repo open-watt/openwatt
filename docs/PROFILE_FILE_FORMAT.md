@@ -92,6 +92,10 @@ element-map: switch, @1:onoff      # Endpoint 1, attribute onoff
 element-map: manufacturer, @1:mfg_name
 ```
 
+ZCL reserves one value of each integer type to mean "no reading": all ones when
+unsigned, the lowest value when signed. These never update an element or its
+timestamp, and need nothing in the profile.
+
 ## Data Types
 
 ### Numeric Types

@@ -572,16 +572,20 @@ private:
             if (taken < 0)
                 return ZCLStatus.malformed_command;
 
+            auto wire = payload[3 .. 3 + taken];
+            payload = payload[3 + taken .. $];
+            if (is_non_value(type, wire))
+                continue;
+
             ref attr = cluster.get_attribute(id, manufacturer);
             attr.data_type = type;
             attr.value = value.move;
             attr.last_updated = timestamp;
             if (SampleElement* e = find_sample_element(node.eui, aps.src_endpoint, aps.cluster_id, id, manufacturer))
-                write_decoded_sample(*e, attr.value, payload[3 .. 3 + taken], timestamp);
+                write_decoded_sample(*e, attr.value, wire, timestamp);
 
             version (DebugZigbeeController)
                 log.debugf("{0,04x}:{1,02x} report {2}:{3,04x}:{4,04x} = {5}", aps.src, aps.src_endpoint, aps.profile_id.profile_name, aps.cluster_id, id, attr.value);
-            payload = payload[3 + taken .. $];
         }
         return ZCLStatus.success;
     }
@@ -1199,26 +1203,32 @@ private:
             if (r != ZigbeeResult.success || res.hdr.command != ZCLCommand.read_attributes_response)
                 continue;
 
-            SysTime now = getSysTime();
-            const(ubyte)[] msg = res.message[];
-            while (msg.length >= 3)
-            {
-                ushort attr_id = msg[0..2].littleEndianToNative!ushort;
-                ubyte status = msg[2];
-                msg = msg[3 .. $];
-                if (status != ZCLStatus.success)
-                    continue;
-                if (msg.length == 0)
-                    break;
-                ZCLDataType type = cast(ZCLDataType)msg[0];
-                Variant value;
-                ptrdiff_t taken = get_zcl_value(type, msg[1 .. $], value);
-                if (taken < 0)
-                    break;
-                if (SampleElement* e = find_sample_element(node.eui, probe.endpoint, probe.cluster, attr_id))
-                    write_decoded_sample(*e, value, msg[1 .. 1 + taken], now);
-                msg = msg[1 + taken .. $];
-            }
+            apply_read_response(*node, probe.endpoint, probe.cluster, res.message[], getSysTime());
+        }
+    }
+
+    void apply_read_response(ref NodeMap node, ubyte endpoint, ushort cluster, const(ubyte)[] msg, SysTime now)
+    {
+        while (msg.length >= 3)
+        {
+            ushort attr_id = msg[0..2].littleEndianToNative!ushort;
+            ubyte status = msg[2];
+            msg = msg[3 .. $];
+            if (status != ZCLStatus.success)
+                continue;
+            if (msg.length == 0)
+                break;
+            ZCLDataType type = cast(ZCLDataType)msg[0];
+            Variant value;
+            ptrdiff_t taken = get_zcl_value(type, msg[1 .. $], value);
+            if (taken < 0)
+                break;
+            auto wire = msg[1 .. 1 + taken];
+            msg = msg[1 + taken .. $];
+            if (is_non_value(type, wire))
+                continue;
+            if (SampleElement* e = find_sample_element(node.eui, endpoint, cluster, attr_id))
+                write_decoded_sample(*e, value, wire, now);
         }
     }
 
@@ -1706,10 +1716,11 @@ private:
         const(ubyte)[] msg = zcl_res.message[];
         if (msg.length < basic_attributes.length*3)
             return BasicReadResult.malformed;
+        return apply_basic_info(basic, msg, getSysTime(), result);
+    }
 
-        SysTime now = getSysTime();
-
-        // parse the results
+    BasicReadResult apply_basic_info(ref NodeMap.Cluster basic, const(ubyte)[] msg, SysTime now, out NodeMap.BasicInfo result)
+    {
         for (size_t i = 0; i + 3 <= msg.length; )
         {
             ushort attr_id = msg[i .. i + 2][0..2].littleEndianToNative!ushort;
@@ -1720,22 +1731,28 @@ private:
 
             if (i == msg.length)
                 return BasicReadResult.malformed;
-            ref NodeMap.Attribute attr = basic.get_attribute(attr_id);
-
             ZCLDataType data_type = cast(ZCLDataType)msg[i++];
+            Variant value;
+            ptrdiff_t taken = get_zcl_value(data_type, msg[i .. $], value);
+            if (taken < 0)
+                return BasicReadResult.malformed;
+            auto wire = msg[i .. i + taken];
+            i += taken;
+
+            ref NodeMap.Attribute attr = basic.get_attribute(attr_id);
             version (DebugZigbeeController)
             {
                 if (attr.data_type != data_type)
                     log.warningf("basic attribute {0,04x} data type mismatch (expected {1}, got {2})", attr_id, attr.data_type, data_type);
             }
-            attr.data_type = data_type;
-
-            ptrdiff_t taken = get_zcl_value(attr.data_type, msg[i .. $], attr.value);
-            if (taken < 0)
-                return BasicReadResult.malformed;
-            attr.last_updated = now;
-            i += taken;
-            if (taken > 0)
+            if (!is_non_value(data_type, wire))
+            {
+                attr.data_type = data_type;
+                attr.value = value.move;
+                attr.last_updated = now;
+            }
+            // the fingerprint selects a profile by version, so the last valid one still counts
+            if (taken > 0 && !attr.value.isNull)
             {
                 switch (attr_id)
                 {
@@ -1872,6 +1889,43 @@ unittest
     assert(controller.apply_reports(node, aps, 0, floats, next) == ZCLStatus.success);
     assert(readings[0].record_value().asDouble == 2 && readings[1].record_value().asDouble == 2.25);
     assert(readings[0].record_update() == next && readings[1].record_update() == next);
+
+    // "no reading" keeps the last value, and the reports after it still apply
+    static immutable ubyte[] invalid = [4, 0, 0x29, 0x00, 0x80, 5, 0, 0x21, 0xff, 0xff, 6, 0, 0x21, 7, 0];
+    aps.cluster_id = 0xFC01;
+    assert(controller.apply_reports(node, aps, 0x1490, invalid, next) == ZCLStatus.success);
+    assert(measurement.value.asInt == -23 && reading.record_update() == from_unix_time_ns(5_000_000));
+    assert(cluster.get_attribute(5, 0x1490).value.isNull && cluster.get_attribute(6, 0x1490).value.asUint == 7);
+
+    static immutable ubyte[] invalid_read = [0x21, 0, 0, 0x20, 0xff, 1, 0, 0x86, 4, 0, 0, 0x29, 10, 0];
+    controller.add_sample_element(&reading, node.eui, element_desc, ElementDesc_Zigbee(cluster_id: 1, attribute_id: 4, desc: custom.desc), 1);
+    controller.apply_read_response(node, 1, 1, invalid_read, next);
+    assert(battery.scaled_value(Percent) == 70 && battery.record_update() == level.last_updated);
+    assert(reading.record_value().asDouble == 5 && reading.record_update() == next);
+
+    // the version read as "no reading" keeps the cached one, and the name after it still applies
+    static immutable ubyte[] basic_read = [0, 0, 0, 0x20, 0xff, 1, 0, 0, 0x20, 3, 4, 0, 0, 0x42, 2, 'W', 'S'];
+    NodeMap.BasicInfo info;
+    ref basic = node.get_endpoint(1).get_cluster(0);
+    assert(controller.apply_basic_info(basic, basic_read, next, info) == ZigbeeController.BasicReadResult.success);
+    assert(attribute.value.asUint == 0 && attribute.last_updated == from_unix_time_ns(1_000_000));
+    assert(info.app_ver == 3 && info.mfg_name[] == "WS" && basic.get_attribute(1).last_updated == next);
+
+    // without a build ID the versions select the profile: a reserved one keeps the last, a zero replaces it
+    static immutable ubyte[] versions = [1, 0, 0, 0x20, 70, 3, 0, 0, 0x20, 1, 4, 0, 0, 0x42, 1, 'M', 5, 0, 0, 0x42, 1, 'T'];
+    void read_versions(ubyte app, ubyte hw, const(char)[] fingerprint)
+    {
+        ubyte[versions.length] msg = versions;
+        msg[4] = app;
+        msg[9] = hw;
+        assert(controller.apply_basic_info(basic, msg, next, node.basic_info) == ZigbeeController.BasicReadResult.success);
+        assert(node.get_fingerprint()[] == fingerprint);
+    }
+    read_versions(70, 1, "M:T:1.70");
+    read_versions(80, 0xff, "M:T:1.80");
+    read_versions(0xff, 2, "M:T:2.80");
+    read_versions(80, 0, "M:T:0.80");
+    read_versions(0, 0xff, "M:T:0.0");
 
     struct ReplayObserver
     {
