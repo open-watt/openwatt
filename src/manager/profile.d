@@ -112,6 +112,21 @@ struct ProfileSize
     }
 }
 
+// A slash inside a unit (m/s) is part of the descriptor.
+const(char)[] split_access(ref const(char)[] type) pure
+{
+    size_t n;
+    if (urt.string.endsWith(type, "/RW"))
+        n = 3;
+    else if (urt.string.endsWith(type, "/R") || urt.string.endsWith(type, "/W"))
+        n = 2;
+    else
+        return null;
+    const(char)[] access = type[$-n+1 .. $];
+    type = type[0 .. $-n].trimBack;
+    return access;
+}
+
 struct ProfileBuilder
 {
 nothrow @nogc:
@@ -123,8 +138,8 @@ nothrow @nogc:
                        out ushort desc_index, out ubyte span)
     {
         const(char)[] units = following;
-        const(char)[] value_type = type.split!('/', false);
-        Access access = type.parse_access();
+        const(char)[] suffix = type.split_access();
+        Access access = suffix.parse_access();
         // The following column is access in normalized profiles; other values are the
         // legacy units/enum column until the profile sweep is complete.
         if (units == "R" || units == "W" || units == "RW")
@@ -134,7 +149,6 @@ nothrow @nogc:
         }
         if (_element)
             _element.access = access;
-        type = value_type;
 
         const(VoidEnumInfo)* resolve(const(char)[] name)
             => profile.find_enum_template(name);
@@ -618,13 +632,17 @@ nothrow @nogc:
     }
 
     ref const(T) get_section(T)(uint kind, size_t i) const pure
+        => *cast(const(T)*)section_item(kind, i, T.sizeof);
+
+    pragma(inline, false)
+    private const(void)* section_item(uint kind, size_t i, size_t size) const pure
     {
         foreach (ref b; section_blocks)
         {
             if (b.kind == kind)
             {
-                assert(T.sizeof <= b.esize && i < b.count);
-                return *cast(const(T)*)(b.data.ptr + i*b.esize);
+                assert(size <= b.esize && i < b.count);
+                return b.data.ptr + i*b.esize;
             }
         }
         assert(false, "no such profile section");
@@ -828,7 +846,9 @@ unittest
             "\ttsec: 3, u16:0.1V\tdesc: singleTokenVolts\n" ~
             "\ttsec: 4, str8, W\tdesc: name\n" ~
             "\ttsec: 5, str8/W\tdesc: legacyName\n" ~
-            "\ttsec: 6, enum8, Features\tdesc: features\n";
+            "\ttsec: 6, enum8, Features\tdesc: features\n" ~
+            "\ttsec: 7, u16:0.01m/s\tdesc: speed\n" ~
+            "\ttsec: 8, u16:0.01m/s/RW\tdesc: target\n";
         Profile* prof = parse_profile(conf_text, "tprof");
         assert(prof !is null);
 
@@ -883,7 +903,12 @@ unittest
         assert(prof.get_section!TDesc(tsec, 4).desc == nm.desc);
         assert(prof.elements[4].access == Access.write);
 
-        assert(prof.elements.length == 6);
+        import urt.si.unit : Metre, Second;
+        ref const TDesc speed = prof.get_section!TDesc(tsec, 6);
+        assert(speed.desc != ushort.max && desc_by_index(speed.desc).fmt.unit == ScaledUnit(Metre / Second, -2));
+        assert(prof.get_section!TDesc(tsec, 7).desc == speed.desc);
+        assert(prof.elements[6].access == Access.read && prof.elements[7].access == Access.read_write);
+        assert(prof.elements.length == 8);
         assert(prof.elements[0].kind == tsec && prof.elements[1].element == 1);
 
         const(void)[] root_data = prof.get_root_section(troot);

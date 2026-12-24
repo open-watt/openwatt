@@ -3,6 +3,24 @@
 Client-visible changes land here as dated task sections; UX clients (sync consumers) work
 through them and remove sections as they are absorbed.
 
+## 2026-12-22: one `/binding/ble` replaces `/binding/ble/client`
+
+- The `ble-client-binding` type at `/binding/ble/client` is replaced by `ble-binding` at
+  `/binding/ble`. It has `peer` (MAC address) and `interface` (BLE interface) instead of
+  `client`; `profile` and `model` are unchanged. Forms that created a client and then a
+  binding now create the binding only.
+- The binding creates its own `/protocol/ble/client`, named after the binding, while it has
+  GATT work. That client is dynamic and temporary: hide it from saved-configuration views and
+  do not offer edits that would outlive it. It disappears after the initial reads unless the
+  profile has notifying characteristics.
+- GATT elements are read-only, whatever access the profile declares. Do not offer write
+  controls for them.
+- Every BLE device publishes `status.network` [Network] with mode `bluetooth` and a
+  `bluetooth` [Bluetooth] component: `mac_address`, `rssi` of the last advertisement, and
+  `status` (`connected` while a GATT session is open, otherwise `disconnected`). `rssi`
+  is unset after the binding restarts until the peer advertises again.
+- Profiles can mix `bthome:` advertisement objects with `ble:` characteristics.
+
 ## 2026-12-12 IPv4 connected routes
 
 - Show dynamic connected rows in the IPv4 route table for manual and DHCP

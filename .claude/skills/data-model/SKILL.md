@@ -464,7 +464,7 @@ binary/text record gateway, and `src/manager/binding.d` holds the binding hierar
 | **SunSpec** | `SunspecBinding` | `ProfileBinding` | Active polling | `SampleDesc` | No | `modbus_profiles/` |
 | **CAN** | `CANBinding` | `ProfileBinding` | Event-driven | `SampleDesc` | No | `can_profiles/` |
 | **Zigbee** | (`ZigbeeController`) | `ActiveObject + Subscriber` | Event-driven | `SampleDesc` | Yes | `zigbee_profiles/` |
-| **BLE** | `BLEClientBinding` | `ProfileBinding` | Hybrid (notify + poll) | `SampleDesc` | Characteristic write | `ble_profiles/` |
+| **BLE** | `BLEBinding` | `ProfileBinding` | Event-driven (adverts, notify, one read at startup) | `SampleDesc` | No | `ble_profiles/` |
 | **HTTP** | `HTTPClientBinding` | `ProfileBinding` | Active polling | `SampleDesc` | Yes | `rest_profiles/` |
 | **MQTT** | `MQTTBinding` | `ProfileBinding` | Event-driven | `SampleDesc` | Yes | `mqtt_profiles/` |
 | **ESPHome** | `ESPHomeBinding` | `ProfileBinding` | Event-driven | Direct (typed proto) | Yes | `ha_profiles/` |
@@ -486,7 +486,7 @@ Zigbee is the one exception that doesn't subclass `ProtocolBinding` — it uses 
 | `src/protocol/modbus/client.d` | **ModbusClient** -- request/response via interface |
 | `src/protocol/can/binding.d` | **CANBinding** -- event-driven packet handler |
 | `src/protocol/zigbee/controller.d` | **ZigbeeController** -- attribute report handler, inline device materialisation |
-| `src/protocol/ble/binding.d` | **BLEClientBinding** -- GATT notify + read, characteristic write |
+| `src/protocol/ble/binding.d` | **BLEBinding** -- BTHome advertisements plus GATT read and notify for one peer |
 | `src/protocol/http/binding.d` | **HTTPClientBinding** -- request/response, JSON/regex parsing |
 | `src/protocol/mqtt/binding.d` | **MQTTBinding** -- topic subscription, bidirectional |
 | `src/protocol/esphome/binding.d` | **ESPHomeBinding** -- native ESPHome API |
@@ -952,7 +952,7 @@ Add to `src/manager/plugin.d` module list.
 ### What Exists
 - `BLEInterface` -- GATT session management, WinRT backend, packet routing
 - `BLEClient` -- connection initiator, `read_characteristic(handle)`
-- `BLEClientBinding` (`src/protocol/ble/binding.d`) -- the `ProfileBinding` subclass that wires GATT characteristics to elements
+- `BLEBinding` (`src/protocol/ble/binding.d`) -- the `ProfileBinding` subclass that wires a peer's advertisement objects and GATT characteristics to elements, creating a dynamic `BLEClient` only for GATT elements
 - GATT discovery: services -> characteristics with handles, UUIDs, properties
 - Notifications auto-subscribed for notify/indicate characteristics
 - WinRT: `submit_read()`, `submit_write()`, `poll_gatt()` functional
@@ -971,4 +971,4 @@ struct GattCharacteristic {
 ```
 
 ### Tesla Vehicle BLE
-The Tesla vehicle BLE flow (separate from TWC charging) is implemented as a session model in `protocol/ble/` — see [[tesla_ble_architecture]] in memory. It doesn't go through `BLEClientBinding` because vehicle sessions are server-spawned, ephemeral, and identified by VIN rather than configured by a binding.
+The Tesla vehicle BLE flow (separate from TWC charging) is implemented as a session model in `protocol/ble/` — see [[tesla_ble_architecture]] in memory. It doesn't go through `BLEBinding` because vehicle sessions are server-spawned, ephemeral, and identified by VIN rather than configured by a binding.

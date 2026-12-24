@@ -20,11 +20,41 @@ import manager.profile;
 import manager.sample;
 import manager.series;
 
+import protocol.ble.att : ATTError, GattProps;
 import protocol.ble.client;
+import router.iface;
+import router.iface.mac;
 
 
 nothrow @nogc:
 
+
+private void write_sample(Element* el, ref const SampleDesc desc, const(void)[] wire)
+{
+    const(DataFormat)* fmt = desc.fmt;
+    if (fmt.is_scalar)
+    {
+        Scalar s;
+        s.u = 0;
+        if (!sample_record(wire, desc, s.raw[0 .. fmt.stride]))
+            return;
+        if (el.format == desc.format)
+            el.write_record(s.raw[0 .. fmt.stride]);
+        else
+            el.value(box_record(s.raw.ptr, *fmt));
+    }
+    else if (fmt.type == ValueType.char_)
+    {
+        char[256] buf = void;
+        el.value(Variant(sample_text(wire, desc, buf)));
+    }
+    else
+    {
+        ubyte[256] record = void;
+        if (fmt.stride <= record.length && sample_record(wire, desc, record[0 .. fmt.stride]))
+            el.value(box_record(record.ptr, *fmt));
+    }
+}
 
 struct ElementDesc_BLE
 {
@@ -35,37 +65,63 @@ struct ElementDesc_BLE
     ushort desc = 0xFFFF;
 }
 
-final class BLEClientBinding : ProfileBinding
+// Fixed-width BTHome v2 objects used by the WS90. Unknown IDs cannot be
+// skipped because the wire format does not include an object length.
+package ubyte bthome_width(ubyte id)
 {
-    alias Properties = AliasSeq!(Prop!("client", client),
+    static immutable ubyte[0x60] widths = [
+        0x00: 1, 0x01: 1, 0x20: 1, 0x2E: 1, 0x46: 1,
+        0x08: 2, 0x0C: 2, 0x44: 2, 0x45: 2, 0x5E: 2, 0x5F: 2,
+        0x04: 3, 0x05: 3];
+    return id < widths.length ? widths[id] : 0;
+}
+
+struct ElementDesc_BTHome
+{
+    ubyte id;
+    ubyte occurrence;
+    ushort desc = ushort.max;
+}
+
+// A connected peripheral usually stops advertising, so the binding connects only
+// to read each characteristic once, and stays connected only for notifications.
+final class BLEBinding : ProfileBinding
+{
+    alias Properties = AliasSeq!(Prop!("peer", peer),
+                                 Prop!("interface", iface),
                                  Prop!("profile", profile),
                                  Prop!("model", model));
 nothrow @nogc:
 
     ~this() {}
 
-    enum type_name = "ble-client-binding";
-    enum path = "/binding/ble/client";
+    enum type_name = "ble-binding";
+    enum path = "/binding/ble";
 
     this(CID id, ObjectFlags flags = ObjectFlags.none)
     {
-        super(collection_type_info!BLEClientBinding, id, flags);
+        super(collection_type_info!BLEBinding, id, flags);
     }
 
-    final inout(BLEClient) client() inout pure
-        => _client.get;
-    final void client(BLEClient value)
+    final MACAddress peer() const pure
+        => _peer;
+    final void peer(MACAddress value)
     {
-        if (_client.get is value)
+        if (_peer == value)
             return;
-        if (_subscribed)
-        {
-            _client.unsubscribe(&state_change);
-            clear_subscriptions();
-            _subscribed = false;
-        }
-        _client = value;
-        mark_set!(typeof(this), "client")();
+        _peer = value;
+        mark_set!(typeof(this), "peer")();
+        restart();
+    }
+
+    final inout(BaseInterface) iface() inout pure
+        => _iface;
+    final void iface(BaseInterface value)
+    {
+        if (_iface is value)
+            return;
+        _iface = value;
+        mark_set!(typeof(this), "interface")();
         restart();
     }
 
@@ -92,39 +148,95 @@ nothrow @nogc:
     }
 
     final override bool validate() const pure
-    {
-        return _client.get !is null && !_profile_name.empty && !_device.empty;
-    }
+        => cast(bool)_peer && !_profile_name.empty && !_device.empty;
 
     override CompletionStatus startup()
     {
-        CompletionStatus materialised = materialise();
-        if (materialised != CompletionStatus.complete)
-            return materialised;
+        CompletionStatus status = materialise();
+        if (status != CompletionStatus.complete)
+            return status;
+        if (!_gatt.length && !_adverts.length)
+        {
+            _fail_reason = "Profile has no usable BLE mappings";
+            return CompletionStatus.error;
+        }
+        if (!_adverts.length && !_iface)
+        {
+            _fail_reason = "GATT elements need an interface";
+            return CompletionStatus.error;
+        }
 
-        BLEClient c = _client.get;
-        if (!c || !c.running)
-            return CompletionStatus.continue_;
-
-        c.subscribe(&state_change);
-        c.on_discovery_done(&resolve_handles);
-        _subscribed = true;
-
-        resolve_handles();
+        // broadcasts arrive on a fixed interval, so their silence is meaningful;
+        // GATT values may only arrive on change
+        if (!(_props_set & (1UL << prop_index!(BLEBinding, "offline-timeout"))))
+            _quiet_limit = _adverts.length ? 60.seconds : Duration.zero;
+        publish_network();
+        if (_iface)
+            step(MonoTime.init);
         return CompletionStatus.complete;
     }
 
     override CompletionStatus shutdown()
     {
-        if (_subscribed)
-        {
-            _client.unsubscribe(&state_change);
-            clear_subscriptions();
-            _subscribed = false;
-        }
-        _handles_resolved = false;
-        elements.clear();
+        if (_step_armed)
+            g_app.cancel(&step);
+        _step_armed = false;
+        close_client();
+        _gatt.clear();
+        _adverts.clear();
+        _packet_id = ushort.max;
+        if (_rssi)
+            _rssi.invalidate();     // the next peer reports its own
+        _rssi = _link = null;
         return super.shutdown();
+    }
+
+    package void on_advert(const(ubyte)[] data, short rssi)
+    {
+        byte dbm = cast(byte)rssi;
+        if (_rssi)
+            _rssi.value = dbm;
+        if (!_adverts.length || data.length < 3 || (data[0] & 0xF7) != 0x40)
+            return;
+        data = data[1 .. $];
+        ushort packet_id = ushort.max;
+        if (data[0] == 0)
+        {
+            packet_id = data[1];
+            if (packet_id == _packet_id && getTime() - _last_activity < 5.seconds)
+                return;
+            data = data[2 .. $];
+        }
+
+        // the first pass validates the sorted object stream, the second publishes it
+        bool matched;
+        foreach (publish; 0 .. 2)
+        {
+            ubyte previous;
+            uint occurrence;
+            for (size_t i = 0; i < data.length; )
+            {
+                ubyte id = data[i++];
+                ubyte width = bthome_width(id);
+                if (!id || id < previous || !width || i + width > data.length)
+                    return;
+                occurrence = id == previous ? occurrence + 1 : 0;
+                previous = id;
+                foreach (ref e; _adverts[])
+                {
+                    if (!publish || e.obj.id != id || e.obj.occurrence != occurrence)
+                        continue;
+                    write_sample(e.element, e.desc, data[i .. i + width]);
+                    matched = true;
+                }
+                i += width;
+            }
+        }
+        if (matched)
+        {
+            _packet_id = packet_id;
+            note_activity();
+        }
     }
 
 protected:
@@ -135,182 +247,576 @@ protected:
 
     final override FormatId add_handler(Device device, Element* e, ref const ElementDesc desc, ubyte)
     {
-        import protocol.ble : ble_section_kind;
+        import protocol.ble : ble_section_kind, bthome_section_kind;
 
-        if (desc.kind != ble_section_kind)
-            return FormatId.invalid;
-        ref const ElementDesc_BLE ble = _profile_data.get_section!ElementDesc_BLE(ble_section_kind, desc.element);
-        if (ble.desc == 0xFFFF)
+        SampleDesc sd;
+        if (desc.kind == ble_section_kind)
+        {
+            ref const ElementDesc_BLE ble = _profile_data.get_section!ElementDesc_BLE(desc.kind, desc.element);
+            if (ble.desc == ushort.max)
+                return FormatId.invalid;
+            sd = desc_by_index(ble.desc);
+            _gatt ~= GattElement(e, ble, sd);
+        }
+        else if (desc.kind == bthome_section_kind)
+        {
+            auto obj = _profile_data.get_section!ElementDesc_BTHome(desc.kind, desc.element);
+            if (obj.desc == ushort.max)
+                return FormatId.invalid;
+            sd = desc_by_index(obj.desc);
+            _adverts ~= AdvertElement(e, obj, sd);
+        }
+        else
             return FormatId.invalid;
 
-        SampleDesc sd = desc_by_index(ble.desc);
         if (!e.format.valid)
             e.format = sd.format;
-
-        SampleElement* se = &elements.pushBack();
-        se.element = e;
-        se.service_uuid = ble.service_uuid;
-        se.char_uuid = ble.char_uuid;
-        se.handle = ushort.max;
-        se.offset = ble.offset;
-        se.length = ble.length;
-        se.desc = sd;
-
         return sd.format;
     }
 
 private:
+    enum Duration resume_delay = 5.seconds;
 
-    ObjectRef!BLEClient _client;
-    String _profile_name;
-    String _model_name;
-
-    bool _subscribed;
-    bool _handles_resolved;
-
-    Array!SampleElement elements;
-    Array!ushort _subscribed_handles;
-
-    struct SampleElement
+    struct GattElement
     {
         Element* element;
-        GUID service_uuid;
-        GUID char_uuid;
+        ElementDesc_BLE ble;
+        SampleDesc desc;
         ushort handle;
-        ubyte offset;
-        ubyte length;
+        bool need_read = true;
+        bool notifies;
+    }
+
+    struct AdvertElement
+    {
+        Element* element;
+        ElementDesc_BTHome obj;
         SampleDesc desc;
     }
 
-    void state_change(ActiveObject obj, StateSignal signal)
+    MACAddress _peer;
+    ObjectRef!BaseInterface _iface;
+    String _profile_name;
+    String _model_name;
+
+    BLEClient _client;
+    Element* _rssi;
+    Element* _link;
+    ushort _packet_id = ushort.max;
+    ushort _reading;    // handle of the outstanding read
+    bool _step_armed;
+
+    Array!GattElement _gatt;
+    Array!AdvertElement _adverts;
+
+    bool has_work() const pure
     {
-        if (signal == StateSignal.offline)
+        foreach (ref e; _gatt[])
         {
+            if (e.need_read || e.notifies)
+                return true;
+        }
+        return false;
+    }
+
+    void schedule_step(Duration delay)
+    {
+        if (_step_armed || !g_app)
+            return;
+        g_app.schedule(getTime() + delay, &step);
+        _step_armed = true;
+    }
+
+    void step(MonoTime)
+    {
+        _step_armed = false;
+        if (!has_work())
+            return close_client();
+        if (_client)
+            return;
+        auto clients = Collection!BLEClient();
+        BLEClient c = clients.alloc(clients.generate_name(name[]), cast(ObjectFlags)(ObjectFlags.dynamic | ObjectFlags.temporary));
+        if (!c)
+            return schedule_step(resume_delay);
+        c.iface = _iface.get;
+        c.peer = _peer;
+        clients.add(c);
+        adopt_client(c);
+    }
+
+    void publish_network()
+    {
+        if (!_bound_device)
+            return;
+        DeviceBuilder b = _bound_device.edit();
+        b.constant("status.network.mode", StringLit!"bluetooth");
+        b.constant("status.network.bluetooth.mac_address", _peer);
+        _rssi = b.element("status.network.bluetooth.rssi", register_value_format!byte());
+        _link = b.element("status.network.bluetooth.status", register_value_format!(const(char)[])());
+        set_link("disconnected");
+        b.component("status.network", "Network");
+        b.component("status.network.bluetooth", "Bluetooth");
+        b.commit();
+    }
+
+    void set_link(const(char)[] status)
+    {
+        if (_link)
+            _link.value = status;
+    }
+
+    void adopt_client(BLEClient c)
+    {
+        _client = c;
+        c.subscribe(&client_state);
+        c.on_discovery_done(&run_session);
+    }
+
+    BLEClient release_client()
+    {
+        BLEClient c = _client;
+        if (c)
+        {
+            c.unsubscribe(&client_state);
+            _client = null;
+            set_link("disconnected");
+        }
+        return c;
+    }
+
+    void close_client()
+    {
+        if (BLEClient c = release_client())
+            c.destroy();
+    }
+
+    // a temporary client destroys itself after leaving Running
+    void client_state(ActiveObject, StateSignal signal)
+    {
+        if (signal != StateSignal.offline && signal != StateSignal.destroyed)
+            return;
+        release_client();
+        if (!_adverts.length)
             set_device_online(false);
-            restart();
-        }
+        schedule_step(resume_delay);
     }
 
-    void clear_subscriptions()
+    void run_session()
     {
-        if (BLEClient c = _client.get)
+        set_link("connected");
+        foreach (i, ref e; _gatt[])
         {
-            c.clear_discovery_done(&resolve_handles);
-            foreach (h; _subscribed_handles[])
-                c.clear_notify(h);
+            ubyte props;
+            e.handle = _client.find_characteristic(e.ble.service_uuid, e.ble.char_uuid, &props);
+            if (!e.handle)
+                log.warning(e.element.id, ": characteristic not found");
+            if (!(props & GattProps.read))
+                e.need_read = false;
+            e.notifies = (props & (GattProps.notify | GattProps.indicate)) != 0;
+
+            bool subscribed = !e.notifies;
+            foreach (ref prior; _gatt[0 .. i])
+                subscribed |= prior.handle == e.handle;
+            if (!subscribed)
+                _client.on_notify(e.handle, &on_value);
         }
-        _subscribed_handles.clear();
+        read_next();
     }
 
-    void resolve_handles()
+    void read_next()
     {
-        if (_handles_resolved)
-            return;
-
-        BLEClient c = _client.get;
-        if (c is null || !c.discovery_complete())
-            return;
-
-        bool all_resolved = true;
-        foreach (ref e; elements)
+        foreach (ref e; _gatt[])
         {
-            if (e.handle != ushort.max)
+            if (!e.need_read)
                 continue;
-
-            ushort h = c.find_characteristic(e.service_uuid, e.char_uuid);
-            if (h == 0)
-            {
-                all_resolved = false;
-                continue;
-            }
-            e.handle = h;
-        }
-
-        if (!all_resolved)
+            _reading = e.handle;
+            _client.read(e.handle, &read_done);
             return;
-
-        foreach (ref e; elements)
-        {
-            bool already = false;
-            foreach (h; _subscribed_handles[])
-            {
-                if (h == e.handle)
-                {
-                    already = true;
-                    break;
-                }
-            }
-            if (!already)
-            {
-                c.on_notify(e.handle, &on_value);
-                _subscribed_handles ~= e.handle;
-            }
         }
+        // the client is mid-dispatch here; destroying it must wait for the event loop
+        if (!has_work())
+            schedule_step(Duration.zero);
+    }
 
-        _handles_resolved = true;
+    void read_done(const(ubyte)[] value, ATTError error)
+    {
+        if (error == ATTError.send_failed)
+            return;     // the link is lost; the next connection reads again
+        foreach (ref e; _gatt[])
+        {
+            if (e.handle != _reading)
+                continue;
+            e.need_read = false;
+            if (error != ATTError.none)
+                log.warning(e.element.id, ": read failed: error=", error);
+        }
+        on_value(_reading, value);
+        read_next();
     }
 
     void on_value(ushort handle, const(ubyte)[] value)
     {
-        note_activity();
-        foreach (ref e; elements)
+        foreach (ref e; _gatt[])
         {
-            if (e.handle != handle)
+            if (e.handle != handle || value.length < e.ble.offset + e.ble.length)
                 continue;
-            if (value.length < e.offset + e.length)
-                continue;
-            const(void)[] wire = value[e.offset .. e.offset + e.length];
-            // HACK: Element.value defaults timestamp to getSysTime(); packet creation_time
-            // no longer accessible here (BLEClient delivers value-only callbacks).
-            // TODO: make the packet creation time available here?!
-            Element* el = e.element;
-            const(DataFormat)* fmt = e.desc.fmt;
-            if (fmt.is_scalar)
-            {
-                Scalar s;
-                s.u = 0;
-                if (!sample_record(wire, e.desc, s.raw[0 .. fmt.stride]))
-                    continue;
-                if (el.format == e.desc.format)
-                    el.write_record(s.raw[0 .. fmt.stride]);
-                else
-                    el.value(box_record(s.raw.ptr, *fmt));
-            }
-            else if (fmt.type == ValueType.char_)
-            {
-                char[256] buf = void;
-                el.value(Variant(sample_text(wire, e.desc, buf)));
-            }
-            else
-            {
-                ubyte[256] record = void;
-                if (fmt.stride <= record.length && sample_record(wire, e.desc, record[0 .. fmt.stride]))
-                    el.value(box_record(record.ptr, *fmt));
-            }
+            write_sample(e.element, e.desc, value[e.ble.offset .. e.ble.offset + e.ble.length]);
+            note_activity();
         }
     }
+
     unittest
     {
         import urt.mem : alloc, free;
-        import protocol.ble : BLEModule, ble_section_kind;
+        import protocol.ble : BLEModule, ble_section_kind, bthome_section_kind;
+        import protocol.ble.att;
+        import protocol.ble.iface : ATTOpcode;
+        import protocol.ble.device : BLEAdvEntry;
 
         if (!ble_section_kind)
             ble_section_kind = register_profile_section("ble", alloc!BLEModule());
-        Profile* profile = parse_profile("elements:\n\tble: 180F, 2A19, u8\tdesc: level\n", "ble-first-sample");
-        assert(profile);
-        scope(exit) free(profile);
-        BLEClientBinding binding = alloc!BLEClientBinding(CID(1));
-        scope(exit) free(binding);
-        binding._profile_data = profile;
+        if (!bthome_section_kind)
+            bthome_section_kind = register_profile_section("bthome", alloc!BLEModule());
+
+        // A scripted peer: service 0x180F with a readable setting at 0x0012, a notifying
+        // characteristic at 0x0015 (CCCD 0x0016) and a readable one mapped by slice at 0x0018.
+        // tail_only: the peer has since lost all but the sliced characteristic
+        static void answer_discovery(BLEClient peer, bool tail_only = false)
+        {
+            static immutable ubyte[3] mtu = [ATTOpcode.exchange_mtu_rsp, 64, 0];
+            peer.test_receive(mtu[]);
+            static immutable ubyte[8] svc = [ATTOpcode.read_by_group_type_rsp, 6, 0x10, 0, 0xFF, 0xFF, 0x0F, 0x18];
+            peer.test_receive(svc[]);
+            static immutable ubyte[23] chars = [ATTOpcode.read_by_type_rsp, 7,
+                0x11, 0, GattProps.read | GattProps.write, 0x12, 0, 0x1C, 0x2A,
+                0x14, 0, GattProps.read | GattProps.notify, 0x15, 0, 0x19, 0x2A,
+                0x17, 0, GattProps.read | GattProps.write, 0x18, 0, 0x1B, 0x2A];
+            static immutable ubyte[9] tail = [ATTOpcode.read_by_type_rsp, 7,
+                0x17, 0, GattProps.read | GattProps.write, 0x18, 0, 0x1B, 0x2A];
+            peer.test_receive(tail_only ? tail[] : chars[]);
+            static immutable ubyte[5] no_chars = [ATTOpcode.error_rsp, ATTOpcode.read_by_type_req, 0x18, 0, ATTError.attribute_not_found];
+            peer.test_receive(no_chars[]);
+            if (!tail_only)
+            {
+                static immutable ubyte[6] cccd = [ATTOpcode.find_information_rsp, 1, 0x16, 0, 0x02, 0x29];
+                peer.test_receive(cccd[]);
+            }
+            static immutable ubyte[5] no_descs = [ATTOpcode.error_rsp, ATTOpcode.find_information_req, 0x17, 0, ATTError.attribute_not_found];
+            peer.test_receive(no_descs[]);
+        }
+
+        static class Peer : BLEClient
+        {
+        nothrow @nogc:
+            ubyte[32] last;
+            size_t last_len;
+
+            this() { super(CID(1)); }
+            ~this() {}
+
+            override int att_send(const(ubyte)[] pdu, MessageCallback sent = null)
+            {
+                last[0 .. pdu.length] = pdu[];
+                last_len = pdu.length;
+                return 1;
+            }
+
+            const(ubyte)[] sent() => last[0 .. last_len];
+
+            void discover(bool tail_only = false)
+            {
+                test_connect(64);
+                answer_discovery(this, tail_only);
+            }
+        }
+
+        Profile* gatt = parse_profile("elements:\n" ~
+            "\tble: 180F, 2A1C, u8/RW\tdesc: mode\n" ~
+            "\tble: 180F, 2A19, u8\tdesc: level\n" ~
+            "\tble: 180F, 2A19, str24\tdesc: label\n" ~
+            "\tble: 180F, 2A1B(1), u8/RW\tdesc: tail\n", "ble-session");
+        assert(gatt);
+        scope(exit) free(gatt);
+        DeviceTable devices;
+        DeviceBuilder db = devices.create("ble-session-device");
+        Device device = db.device;
+        scope(exit) free(device);
+        Element* mode = db.element("mode");
+        Element* level = db.element("level");
+        Element* label = db.element("label");
+        Element* tail = db.element("tail");
+        db.commit();
+        BLEBinding binding = alloc!BLEBinding(CID(1));
+        binding._profile_data = gatt;
         binding._quiet_limit = Duration.zero;
 
-        Element level;
-        assert(binding.add_handler(null, &level, profile.element_desc(0), 0).valid);
-        assert(!level.has_value && level.record_update() == SysTime());
+        assert(binding.attach_element(device, mode, gatt.element_desc(0), 0).valid);
+        assert(binding.attach_element(device, level, gatt.element_desc(1), 0).valid);
+        assert(binding.attach_element(device, label, gatt.element_desc(2), 0).valid);
+        assert(binding.attach_element(device, tail, gatt.element_desc(3), 0).valid);
+        // the binding cannot write, whatever the profile declares
+        assert(mode.access == manager.element.Access.read);
+        assert(binding.startup() == CompletionStatus.error);
+        assert(binding._fail_reason == "GATT elements need an interface");
 
-        binding.elements[0].handle = 1;
-        ubyte[1] zero;
-        binding.on_value(1, zero[]);
-        assert(level.has_value && level.record_value().asLong == 0);
+        static immutable ubyte[3] read_mode = [ATTOpcode.read_req, 0x12, 0];
+        static immutable ubyte[3] read_level = [ATTOpcode.read_req, 0x15, 0];
+        static immutable ubyte[5] subscribe = [ATTOpcode.write_req, 0x16, 0, 1, 0];
+        static immutable ubyte[1] write_rsp = [ATTOpcode.write_rsp];
+
+        // discovery subscribes the notifier once, then reads each characteristic once
+        Peer peer = alloc!Peer();
+        scope(exit) free(peer);
+        binding.adopt_client(peer);
+        peer.discover();
+        assert(peer.sent() == subscribe[]);
+        peer.test_receive(write_rsp[]);
+        assert(peer.sent() == read_mode[]);
+        static immutable ubyte[2] mode_rsp = [ATTOpcode.read_rsp, 4];
+        peer.test_receive(mode_rsp[]);
+        assert(mode.record_value().asLong == 4);
+
+        // the link drops during a read: the next connection resumes it
+        assert(peer.sent() == read_level[]);
+        binding.client_state(peer, StateSignal.offline);
+        assert(!binding._client && !level.has_value && !binding._gatt[0].need_read && binding._gatt[1].need_read);
+        Peer second = alloc!Peer();
+        scope(exit) free(second);
+        binding.adopt_client(second);
+        second.discover();
+        assert(second.sent() == subscribe[]);
+        second.test_receive(write_rsp[]);
+        assert(second.sent() == read_level[]);
+
+        // one read serves every element of the characteristic
+        ubyte[26] long_rsp = 'a';
+        long_rsp[0] = ATTOpcode.read_rsp;
+        long_rsp[1] = 50;
+        second.test_receive(long_rsp[]);
+        assert(level.record_value().asLong == 50 && label.has_value);
+        static immutable ubyte[3] read_tail = [ATTOpcode.read_req, 0x18, 0];
+        assert(second.sent() == read_tail[]);
+        static immutable ubyte[3] tail_rsp = [ATTOpcode.read_rsp, 1, 9];
+        second.test_receive(tail_rsp[]);
+        assert(tail.record_value().asLong == 9);
+
+        // the notifier keeps the link
+        assert(binding.has_work());
+        ubyte[28] notify = 'b';
+        notify[0] = ATTOpcode.notification;
+        notify[1] = 0x15;
+        notify[2] = 0;
+        notify[3] = 49;
+        second.test_receive(notify[]);
+        assert(level.record_value().asLong == 49 && label.value.asString[1] == 'b');
+        assert(binding.release_client() is second);
+
+        // a notifier the peer no longer has stops holding the link, and a refused read is final
+        binding._gatt[3].need_read = true;
+        Peer third = alloc!Peer();
+        scope(exit) free(third);
+        binding.adopt_client(third);
+        third.discover(true);
+        assert(third.sent() == read_tail[]);
+        static immutable ubyte[5] unreadable = [ATTOpcode.error_rsp, ATTOpcode.read_req, 0x18, 0, ATTError.insufficient_authn];
+        third.test_receive(unreadable[]);
+        assert(!binding.has_work() && tail.record_value().asLong == 9);
+        assert(binding.release_client() is third);
+
+        // network status belongs to the peer and profile that reported it
+        binding._peer = MACAddress(0x02, 0, 0, 0, 0, 1);
+        binding.publish_network();
+        Element* rssi = device.find_element("status.network.bluetooth.rssi");
+        Element* link = device.find_element("status.network.bluetooth.status");
+        assert(rssi && link && !rssi.has_value && link.value.asString == "disconnected");
+        binding.on_advert(null, -60);
+        binding.set_link("connected");
+        assert(rssi.record_value().asLong == -60 && link.value.asString == "connected");
+        binding._profile_data = null;   // owned by this test, not the registry
+        binding.shutdown();
+        assert(!rssi.has_value);
+
+        // another peer with no GATT mappings starts without the old readings
+        binding._bound_device = device;
+        binding._peer = MACAddress(0x02, 0, 0, 0, 0, 2);
+        binding.publish_network();
+        assert(!rssi.has_value && link.value.asString == "disconnected");
+        binding.shutdown();
+        free(binding);
+
+        Profile* prof = parse_profile("elements:\n" ~
+            "\tbthome: 0x44, 0, u16/W\tdesc: wind\n" ~
+            "\tbthome: 0x44, 1, u16/RW\tdesc: gust\n" ~
+            "\tbthome: 0x04, 0, u24:Pa\tdesc: pressure\n" ~
+            "\tbthome: 0x45, 0, s16\tdesc: temperature\n" ~
+            "\tble: 180F, 2A19, u8\tdesc: level\n", "weather");
+        assert(prof);
+        scope(exit) free(prof);
+        assert(prof.element_desc(0).access == manager.profile.Access.read);
+        assert(prof.element_desc(1).access == manager.profile.Access.read);
+        binding = alloc!BLEBinding(CID(1));
+        scope(exit) free(binding);
+        binding._profile_data = prof;
+        assert(binding.startup() == CompletionStatus.error);
+        assert(binding._fail_reason == "Profile has no usable BLE mappings");
+
+        // one profile mixes broadcast objects and a GATT characteristic
+        Element[5] readings;
+        foreach (i, ref e; readings)
+            assert(binding.add_handler(null, &e, prof.element_desc(i), 0).valid);
+        assert(binding._adverts.length == 4 && binding._gatt.length == 1);
+        assert(binding.startup() == CompletionStatus.complete);  // broadcasts need no interface
+        assert(binding._quiet_limit == 60.seconds);
+
+        // Captured WS90 advertisements, including Flags and Service Data.
+        static immutable ubyte[27] wind = [2, 1, 6, 23, 0x16, 0xD2, 0xFC,
+            0x40, 0, 22, 5, 0xE8, 3, 0, 0x20, 0, 0x44, 0, 0, 0x44, 60, 0, 0x46, 0, 0x5E, 0xEC, 0x13];
+        static immutable ubyte[30] air = [2, 1, 6, 26, 0x16, 0xD2, 0xFC,
+            0x40, 0, 23, 1, 70, 4, 0xA6, 0x85, 1, 8, 0x3D, 7, 0x0C, 100, 0,
+            0x2E, 76, 0x45, 230, 0, 0x5F, 0, 0];
+        BLEAdvEntry dev;
+        auto data = dev.parse_ad_payload(wind[]);
+        assert(!dev.parse_ad_payload(wind[0 .. $-1]).length);
+        ubyte[28] trailing;
+        trailing[0 .. wind.length] = wind[];
+        assert(dev.parse_ad_payload(trailing[]) == data);
+        trailing[$-1] = 2;
+        assert(!dev.parse_ad_payload(trailing[]).length);
+        binding.on_advert(data[0 .. $-1], -60);
+        ubyte[20] encrypted;
+        encrypted[] = data[];
+        encrypted[0] = 0x41;
+        binding.on_advert(encrypted[], -60);
+        assert(!readings[0].has_value && !readings[1].has_value);
+        binding.on_advert(data, -60);
+        assert(readings[0].has_value && readings[0].record_value().asLong == 0);
+        assert(readings[1].record_value().asLong == 60 && !readings[2].has_value);
+        auto stamp = readings[1].record_update();
+        binding.on_advert(data, -60);
+        binding.on_advert(dev.parse_ad_payload(air[]), -60);
+        assert(readings[1].record_update() == stamp);
+        assert(readings[2].record_value().asLong == 99750);
+        assert(readings[3].record_value().asLong == 230);
+        assert(!readings[4].has_value);
+
+        // a second application cannot start on Windows
+        version (linux)
+            test_lifecycle(&answer_discovery);
+    }
+
+    version (unittest) version (linux)
+    static void test_lifecycle(void function(BLEClient, bool) nothrow @nogc answer_discovery)
+    {
+        import protocol.ble.iface;
+        import router.iface.priority_queue : QueuedFrame;
+        import urt.mem : alloc, free;
+
+        static final class Radio : BLEInterface
+        {
+            enum type_name = "ble-binding-test-radio";
+        nothrow @nogc:
+
+            ubyte[3] last;
+            uint connects, disconnects;
+
+            this(CID id, ObjectFlags flags = ObjectFlags.none)
+            {
+                super(collection_type_info!Radio, id, flags);
+                startup();
+                _state = State.running;
+            }
+            ~this() {}
+
+        protected:
+            override bool submit_frame(QueuedFrame* frame)
+            {
+                ref f = frame.packet.hdr!BLEFrame;
+                connects += f.kind == BLEFrameKind.advert;
+                disconnects += f.kind == BLEFrameKind.control;
+                if (f.kind == BLEFrameKind.att && frame.packet.data.length == last.length)
+                    last[] = cast(const(ubyte)[])frame.packet.data;
+                _queue.complete(frame.tag, MessageState.complete);
+                return true;
+            }
+        }
+
+        auto app = create_application();
+        scope(exit) shutdown_application();
+        auto clients = Collection!BLEClient();
+        Radio radio = Collection!Radio().create("ble-binding-test-radio");
+        Profile* gatt = parse_profile("elements:\n" ~
+            "\tble: 180F, 2A1C, u8\tdesc: mode\n" ~
+            "\tble: 180F, 2A1B(1), u8\tdesc: tail\n", "ble-lifecycle");
+        assert(gatt);
+        DeviceTable devices;
+        DeviceBuilder db = devices.create("ble-lifecycle-device");
+        Device device = db.device;
+        Element* mode = db.element("mode");
+        Element* tail = db.element("tail");
+        db.commit();
+        BLEBinding binding = alloc!BLEBinding(CID(1));
+        scope(exit)
+        {
+            binding._profile_data = null;
+            binding.shutdown();
+            free(binding);
+            free(device);
+            free(gatt);
+            radio.destroy();
+            clients.update_all();
+            Collection!BaseInterface().update_all();
+        }
+        binding._profile_data = gatt;
+        binding._iface = radio;
+        binding._peer = MACAddress(0x02, 0, 0, 0, 0, 1);
+        assert(binding.attach_element(device, mode, gatt.element_desc(0), 0).valid);
+        assert(binding.attach_element(device, tail, gatt.element_desc(1), 0).valid);
+        assert(binding.startup() == CompletionStatus.complete);
+
+        BLEClient connect()
+        {
+            BLEClient c = binding._client;
+            assert(c);
+            clients.update_all();
+            clients.update_all();
+            answer_discovery(c, false);
+            clients.update_all();
+            assert(c.running);
+            return c;
+        }
+
+        static immutable ubyte[3] read_mode = [ATTOpcode.read_req, 0x12, 0];
+        static immutable ubyte[3] read_tail = [ATTOpcode.read_req, 0x18, 0];
+        static immutable ubyte[2] mode_rsp = [ATTOpcode.read_rsp, 4];
+        static immutable ubyte[3] tail_rsp = [ATTOpcode.read_rsp, 1, 9];
+
+        // the link drops during the second read, and the client goes with it
+        BLEClient first = connect();
+        assert(radio.connects == 1 && radio.last == read_mode);
+        first.test_receive(mode_rsp[]);
+        assert(mode.record_value().asLong == 4 && radio.last == read_tail);
+        StackPacket p;
+        ref f = p.init!BLEFrame(null);
+        f.kind = BLEFrameKind.control;
+        f.code = BLEControl.disconnected;
+        first.incoming_frame(&p.packet, radio);
+        assert(!binding._client);
+
+        // the reconnect is scheduled, but not due yet
+        app.process_due();
+        assert(!binding._client && app.cancel(&binding.step) == 1);
+        binding.step(getTime());
+
+        // the new client reads only what is outstanding, then the event loop closes it
+        radio.last = 0;
+        BLEClient second = connect();
+        assert(radio.connects == 2 && radio.last == read_tail);
+        second.test_receive(tail_rsp[]);
+        assert(tail.record_value().asLong == 9 && binding._client is second && !radio.disconnects);
+        app.process_due();
+        assert(!binding._client && radio.disconnects == 1);
+        app.process_due();
+        clients.update_all();
+        assert(!binding._client && radio.connects == 2);
     }
 }

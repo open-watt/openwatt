@@ -104,8 +104,8 @@ nothrow @nogc:
             break;
         }
 
-        const(char)[] access = type;
-        const(char)[] value_type = access.split!('/', false);
+        const(char)[] value_type = type;
+        const(char)[] access = value_type.split_access();
         switch (value_type)
         {
             case "num":      value_type = "f64"; break;
@@ -338,6 +338,9 @@ unittest
         "elements:\n" ~
         "\tmqtt: {device_id}/state/get, bool, RW\tdesc: state\n" ~
         "\t\twrite: {device_id}/state/set\n" ~
+        "\tmqtt: {device_id}/wind, u16:0.01m/s\tdesc: wind\n" ~
+        "\tmqtt: {device_id}/target, num/W, V\tdesc: target\n" ~
+        "\t\twrite: {device_id}/target/set\n" ~
         "device-template:\n" ~
         "\tcomponent:\n" ~
         "\t\tid: status\n" ~
@@ -360,6 +363,17 @@ unittest
     assert(mqtt.get_read_topic(*profile) == "{device_id}/state/get");
     assert(mqtt.get_write_topic(*profile) == "{device_id}/state/set");
     assert(desc_by_index(mqtt.desc).fmt.type == ValueType.bool_);
+
+    import urt.si.unit : Metre, ScaledUnit, Second, Volt;
+
+    ref const ElementDesc_MQTT wind = profile.get_section!ElementDesc_MQTT(mqtt_section_kind, 1);
+    assert(desc_by_index(wind.desc).fmt.unit == ScaledUnit(Metre / Second, -2));
+    assert(profile.element_desc(1).access == manager.profile.Access.read);
+
+    ref const ElementDesc_MQTT target = profile.get_section!ElementDesc_MQTT(mqtt_section_kind, 2);
+    auto fmt = desc_by_index(target.desc).fmt;
+    assert(fmt.type == ValueType.f64 && fmt.unit == ScaledUnit(Volt));
+    assert(profile.element_desc(2).access == manager.profile.Access.write);
 
     const(void)[] root = profile.get_root_section(mqtt_subscribe_kind);
     assert(root.length == ushort.sizeof * 3);
