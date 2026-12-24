@@ -297,6 +297,10 @@ jobs:
           uf-sha256: ${{ matrix.uf_sha256 }}
           packer-version: ${{ matrix.packer_version }}
 
+      - name: Fetch AmebaD SDK files
+        if: matrix.platform == 'rtl8720'
+        run: sh third_party/urt/tools/fetch_ameba_sdk.sh third_party/urt/.ameba-sdk
+
       - name: Build and measure image
         id: measure
         shell: bash
@@ -331,6 +335,10 @@ jobs:
           if [ "$build_failed" = false ]; then
             echo "packed=true" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Check the image for RTOS code
+        if: matrix.platform == 'rtl8720'
+        run: python3 third_party/urt/tools/tests/rtl8720_wlan_symbols.py "bin/${{ matrix.build_name }}_release/openwatt"
 
       - name: Upload firmware
         if: ${{ github.event_name == 'push' && steps.measure.outputs.packed == 'true' }}
