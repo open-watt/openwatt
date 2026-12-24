@@ -91,7 +91,7 @@ override PLATFORM_WITHOUT += $(filter-out $(BOARD_MODULES),routerboot) $(if $(fi
     $(if $(filter windows,$(OS))$(filter bk7231t,$(PLATFORM)),wifi_ap) \
     $(if $(MULTI_PORT),,eth_switch) \
     $(if $(filter windows,$(OS))$(filter rtl8720 esp32%,$(PLATFORM)),wifi_scan) \
-    $(if $(filter windows linux ubuntu,$(OS))$(filter esp32-c5 esp32-c6 esp32-h2 esp32-s31,$(PLATFORM)),,sixlowpan)
+    $(if $(filter windows linux ubuntu,$(OS))$(filter esp32-c5 esp32-c6 esp32-h2 esp32-s31,$(PLATFORM)),,sixlowpan thread)
 
 include modules.mk
 
