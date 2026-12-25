@@ -29,6 +29,7 @@ import manager.plugin;
 import manager.sample.spec : stream_le_context;
 import manager.series;
 
+import protocol.http.capture;
 import protocol.http.client;
 import protocol.http.message : HTTPMessage, HTTPMethod, HTTPParam;
 
@@ -366,6 +367,8 @@ struct RequestState
     String resolved_body_template;
     String success_text;        // the expression refers to its characters
     Expression* success_expr;
+    Array!(const(char)[]) success_names;    // the variables in it
+    JsonCapture* capture;                   // made for the first response, and kept for the rest
     String resolved_root_path;
     String resolved_parse_template;
     ushort request_index;
@@ -614,6 +617,7 @@ private:
 
     Array!HTTPSampleElement _elements;
     Array!RequestState _request_states;
+    uint _generation;   // of the elements and requests
     Array!(Element*) _lost_values; // across a restart
 
     void state_change(ActiveObject obj, StateSignal signal)
@@ -627,6 +631,7 @@ private:
 
     void clear_elements()
     {
+        ++_generation;
         HTTPClient c = _client.get;
         foreach (ref rs; _request_states[])
         {
@@ -659,6 +664,8 @@ private:
         {
             if (rs.success_expr)
                 free_expression(rs.success_expr);
+            if (rs.capture)
+                free(rs.capture);
         }
         _request_states.clear();
         _in_flight_head = 0;
@@ -804,7 +811,9 @@ private:
         rs.success_expr = parse_expression(remaining);
         if (!rs.success_expr)
             return false;
-        if (remaining.trim.empty)
+        bool has_index;
+        rs.success_names = rs.success_expr.get_variable_refs(has_index);
+        if (!has_index && remaining.trim.empty)
             return true;
         free_expression(rs.success_expr);
         return false;
@@ -1077,7 +1086,9 @@ private:
                 body.length > 0 ? " [body: " : "", body.length > 0 ? body : "", body.length > 0 ? "]" : "");
         }
 
-        HTTPMessage* request = _client.request(method, path, &on_response, cast(const(void)[])body, null, body.length > 0 ? ct_header[] : null);
+        // a pattern may match anywhere in the text, so only a regex response is held whole
+        bool buffer = get_http_request(*_profile_data, req_idx).parse_mode == HTTPRequestDesc.ParseMode.regex;
+        HTTPMessage* request = _client.request(method, path, &on_response, cast(const(void)[])body, null, body.length > 0 ? ct_header[] : null, String(), String(), buffer ? null : &on_body);
         if (!request)
             return null;
 
@@ -1119,6 +1130,22 @@ private:
         return length >= 0 ? buffer[0 .. length] : null;
     }
 
+    int on_body(ref const HTTPMessage response, const(ubyte)[] chunk)
+    {
+        if (_in_flight_count == 0 || response.status_code < 200 || response.status_code >= 300)
+            return 0;
+        RequestState* rs = find_request_state(_in_flight_queue[_in_flight_head]);
+        if (!rs || get_http_request(*_profile_data, rs.request_index).parse_mode != HTTPRequestDesc.ParseMode.json)
+            return 0;
+        if (!rs.capture)
+            rs.capture = compile_capture(*rs);
+        if (!rs.capture.active)
+            rs.capture.begin();
+        // a malformed body is still read to its end, which keeps the connection usable
+        rs.capture.feed(cast(const(char)[])chunk);
+        return 0;
+    }
+
     int on_response(ref const HTTPMessage response)
     {
         if (_in_flight_count == 0)
@@ -1134,14 +1161,33 @@ private:
         --_in_flight_count;
 
         version (DebugHTTPClientBinding)
-            log.debug_("HTTP response: status ", response.status_code, " (", response.content.length, " bytes)");
+            log.debug_("HTTP response: status ", response.status_code, " (", response.contentLength, " bytes)");
 
+        // An element's subscriber may restart the binding or its client, which clears the elements and requests.
+        // The capture is held here until then, and nothing more is applied.
+        uint generation = _generation;
         RequestState* rs = find_request_state(req_idx);
+        JsonCapture* json;
         if (rs)
+        {
             rs.request = null;
+            if (rs.capture && rs.capture.active)
+            {
+                json = rs.capture;
+                rs.capture = null;
+            }
+        }
 
         scope(exit)
         {
+            if (json && _generation == generation)
+            {
+                json.end();
+                rs.capture = json;
+            }
+            else if (json)
+                free(json);
+
             // a write that waited for a value cannot be sent if this did not supply it
             foreach (ref se; _elements[])
             {
@@ -1210,17 +1256,17 @@ private:
             return 0;
         }
 
-        if (response.content.length == 0)
-        {
-            log.warning("response is empty");
-            report_poll(false);
-            return 0;
-        }
-
         ref const HTTPRequestDesc req = get_http_request(*_profile_data, req_idx);
 
         if (req.parse_mode == HTTPRequestDesc.ParseMode.regex)
         {
+            if (response.content.length == 0)
+            {
+                log.warning("response is empty");
+                report_poll(false);
+                return 0;
+            }
+
             bool matched;
             foreach (ref se; _elements[])
             {
@@ -1238,7 +1284,10 @@ private:
                     continue;
 
                 const(char)[] capture = rmatch.num_captures > 0 ? rmatch.captures[0] : rmatch.full;
-                if (apply_text_value(se.element, capture, se.desc, response.timestamp, se.holds_write))
+                bool applied = apply_text_value(se.element, capture, se.desc, response.timestamp, se.holds_write);
+                if (_generation != generation)
+                    return 0;
+                if (applied)
                 {
                     se.last_sample = getTime();
                     se.sampled = true;
@@ -1250,19 +1299,25 @@ private:
             return 0;
         }
 
-        Variant json = parse_json(cast(const(char)[])response.content[]);
-        if (json.isNull)
+        if (!json || !json.finish())
         {
             log.warning("response is not a JSON document");
             report_poll(false);
             return 0;
         }
 
+        // the root, the elements, and then the success variables, as compile_capture added them
+        const(JsonCapture.Value)[] values = json.values;
+
         if (rs.success_expr)
         {
-            if (!evaluate_success(json, rs.success_expr))
+            const(char)[] unusable;
+            if (!evaluate_success(values[$ - rs.success_names.length .. $], rs.success_names[], rs.success_expr, unusable))
             {
-                log.warning("success check failed for request");
+                if (unusable)
+                    log.warning("success check failed for request: '$", unusable, "' is an object, an array or too long");
+                else
+                    log.warning("success check failed for request");
                 report_poll(false);
                 return 0;
             }
@@ -1273,52 +1328,27 @@ private:
             return 0;
         }
 
-        Variant* data = &json;
-        const(char)[] root_path = rs.resolved_root_path ? rs.resolved_root_path[] : req.get_root_path(*_profile_data);
-        if (!root_path.empty)
+        if (values[0].type == JsonEvent.none)
         {
-            data = walk_json_path(json, root_path);
-            if (data is null)
-            {
-                log.warning("root path '", root_path, "' not found in response");
-                report_poll(false);
-                return 0;
-            }
+            log.warning("root path '", get_response_root(*rs), "' not found in response");
+            report_poll(false);
+            return 0;
         }
 
         bool sampled;
-        const(char)[] parse_tmpl = rs.resolved_parse_template ? rs.resolved_parse_template[] : req.get_parse_template(*_profile_data);
-
+        size_t next = 1;
         foreach (ref se; _elements[])
         {
-            ref const HTTPElementDesc http = _profile_data.get_section!HTTPElementDesc(http_section_kind, se.http_index);
-            if (http.request_index != req_idx)
+            if (get_response_identifier(se, req_idx).empty)
                 continue;
-
-            const(char)[] identifier = http.get_identifier(*_profile_data);
-            if (identifier.empty)
-                continue;
-
-            const(char)[] resp_path = http.get_response_path(*_profile_data);
-            if (!resp_path.empty)
-                identifier = resp_path;
-
-            Variant* val;
-
-            if (!parse_tmpl.empty)
-                val = resolve_parse_template(*data, parse_tmpl, identifier, http.identifier_quoted);
-            else if (http.identifier_quoted)
-            {
-                if (data.isObject)
-                    val = data.getMember(identifier);
-            }
-            else
-                val = walk_json_path(*data, identifier);
-
-            if (val is null)
-                continue;
-
-            if (!apply_value(se.element, *val, se.desc, response.timestamp, se.holds_write))
+            ref const JsonCapture.Value value = values[next++];
+            bool hold = se.holds_write;
+            if (value.truncated && !hold)
+                log.warning("value for '", se.element.id, "' is too long", se.desc.fmt.is_text ? "; it was cut short" : "");
+            bool applied = apply_value(se.element, value, se.desc, response.timestamp, hold);
+            if (_generation != generation)
+                return 0;
+            if (!applied)
                 continue;
             se.last_sample = getTime();
             se.sampled = true;
@@ -1333,53 +1363,53 @@ private:
         return 0;
     }
 
-    Variant* resolve_parse_template(ref Variant data, const(char)[] tmpl, const(char)[] key, bool key_quoted)
+    const(char)[] get_response_root(ref const RequestState rs) const
+        => rs.resolved_root_path ? rs.resolved_root_path[] : get_http_request(*_profile_data, rs.request_index).get_root_path(*_profile_data);
+
+    // null for an element that does not read from this request
+    const(char)[] get_response_identifier(ref const HTTPSampleElement se, ushort req_idx) const
     {
-        size_t key_start = tmpl.findFirst("{key}");
-        if (key_start >= tmpl.length)
-            return walk_json_path(data, tmpl);
-
-        const(char)[] prefix = tmpl[0 .. key_start];
-        const(char)[] suffix = tmpl[key_start + 5 .. $];
-
-        Variant* current = &data;
-        if (!prefix.empty)
-        {
-            if (prefix[$ - 1] == '.')
-                prefix = prefix[0 .. $ - 1];
-            if (!prefix.empty)
-            {
-                current = walk_json_path(*current, prefix);
-                if (current is null)
-                    return null;
-            }
-        }
-
-        // Quoted = flat member lookup; unquoted = dot-walk
-        if (key_quoted)
-        {
-            if (!current.isObject)
-                return null;
-            current = current.getMember(key);
-        }
-        else
-            current = walk_json_path(*current, key);
-        if (current is null)
+        ref const HTTPElementDesc http = _profile_data.get_section!HTTPElementDesc(http_section_kind, se.http_index);
+        const(char)[] identifier = http.get_identifier(*_profile_data);
+        if (http.request_index != req_idx || identifier.empty)
             return null;
+        const(char)[] response_path = http.get_response_path(*_profile_data);
+        return response_path.empty ? identifier : response_path;
+    }
 
-        if (!suffix.empty)
+    JsonCapture* compile_capture(ref const RequestState rs)
+    {
+        const(char)[] tmpl = rs.resolved_parse_template ? rs.resolved_parse_template[] : get_http_request(*_profile_data, rs.request_index).get_parse_template(*_profile_data);
+        const(char)[] prefix, suffix;
+        size_t key = tmpl.findFirst("{key}");
+        bool has_key = tmpl.empty || key < tmpl.length;
+        prefix = tmpl[0 .. key];
+        if (key < tmpl.length)
+            suffix = tmpl[key + 5 .. $];
+
+        JsonCapture* capture = alloc!JsonCapture();
+        capture.add(0);
+        capture.path(get_response_root(rs));
+
+        foreach (ref se; _elements[])
         {
-            if (suffix[0] == '.')
-                suffix = suffix[1 .. $];
-            if (!suffix.empty)
+            const(char)[] identifier = get_response_identifier(se, rs.request_index);
+            if (identifier.empty)
+                continue;
+            capture.add(se.desc.fmt.is_text ? Element.max_text_length : max_token);
+            capture.path(get_response_root(rs));
+            capture.path(prefix);
+            if (has_key)
             {
-                current = walk_json_path(*current, suffix);
-                if (current is null)
-                    return null;
+                if (_profile_data.get_section!HTTPElementDesc(http_section_kind, se.http_index).identifier_quoted)
+                    capture.member(identifier);
+                else
+                    capture.path(identifier);
             }
+            capture.path(suffix);
         }
-
-        return current;
+        capture_variables(*capture, rs.success_names[]);
+        return capture;
     }
 
     version (unittest)
@@ -1752,6 +1782,34 @@ private:
             settle();
             assert(e[0].value.asLong == 1);
 
+            // a subscriber may restart the binding or its client while a response is being applied
+            static struct Restarter
+            {
+            nothrow @nogc:
+                ActiveObject target;
+                void changed(ref const SampleUpdate)
+                {
+                    target.restart();
+                }
+            }
+            foreach (ActiveObject target; [cast(ActiveObject)binding, cast(ActiveObject)client])
+                foreach (request; 0 .. 2)
+                {
+                    Restarter restarter = Restarter(target);
+                    Element* sampled = request ? e[4] : e[0];
+                    poll();
+                    assert(sent() == "GET /status");
+                    if (request)
+                        reply(status);
+                    sampled.subscribe(&restarter.changed);
+                    reply(request ? "e=6" : `{"a": 6, "b": 6, "c": 6, "d": 6}`);
+                    sampled.unsubscribe(&restarter.changed);
+                    assert(!binding.running && sampled.value.asLong == 6);
+                    assert(e[1].value.asLong == 2 && e[2].value.asLong == 3 && e[3].value.asLong == 4);
+                    settle();
+                    assert(binding.running && e[0].value.asLong == 1 && e[4].value.asLong == 5);
+                }
+
             binding.destroy();
             Collection!ProtocolBinding().update_all();
             old_client.destroy();
@@ -1851,8 +1909,11 @@ private:
                 binding._in_flight_count = 1;
                 HTTPMessage response;
                 response.status_code = status;
-                response.content = cast(ubyte[])body;
                 response.timestamp = getSysTime();
+                if (request == 4 || request == 10)
+                    response.content = cast(const(ubyte)[])body;
+                else if (body.length)
+                    binding.on_body(response, cast(const(ubyte)[])body);
                 binding.on_response(response);
             }
             return device.online_status == OnlineStatus.online;
@@ -1867,94 +1928,141 @@ private:
         assert(online(2, `{"ok": 1}`) && !online(2, `{"ok": 0}`) && !online(2, "OK") && !online(2, ""));
         assert(online(5, "OK") && online(5, "") && !online(5, "", 500));
     }
+
+    unittest
+    {
+        http_section_kind = register_profile_section("http", &HTTPBindingModule.module_state);
+        http_requests_kind = register_profile_root_section("requests", &HTTPBindingModule.module_state);
+        static immutable string conf =
+            "elements:\n" ~
+            "\thttp: status, meter.volts, u16\tdesc: volts\n" ~
+            "\thttp: status, label, str\tdesc: label\n" ~
+            "requests:\n" ~
+            "\trequest: status, GET, /status\n" ~
+            "\t\troot: data\n" ~
+            "\t\tsuccess: $code == 0 && !($state == \"idle\")\n" ~
+            "\trequest: spaced, GET, /status\n" ~
+            "\t\tsuccess: $list [0] == 5\n" ~
+            "\trequest: joined, GET, /status\n" ~
+            "\t\tsuccess: $list[0] == 5\n" ~
+            "\trequest: grouped, GET, /status\n" ~
+            "\t\tsuccess: ($list)[0] == 5\n";
+        Profile* profile = parse_profile(conf, "http-response-test");
+
+        HTTPClientBinding binding = Collection!HTTPClientBinding().alloc("http-response-test");
+        binding._profile_data = profile;
+        scope(exit)
+        {
+            binding.clear_elements();
+            binding._profile_data = null;
+            free(binding);
+        }
+
+        Element volts, label;
+        foreach (i, e; [&volts, &label])
+        {
+            HTTPSampleElement* se = &binding._elements.pushBack();
+            se.element = e;
+            se.http_index = cast(ushort)i;
+            se.desc = desc_by_index(profile.get_section!HTTPElementDesc(http_section_kind, i).desc);
+            e.format = se.desc.format;
+        }
+        binding.build_request_state(0, 1000, true, null, null);
+        assert(binding._request_states.length == 1 && binding._request_states[0].success_expr);
+        // a request whose check could never be made is refused
+        foreach (ushort i; 1 .. 4)
+            binding.build_request_state(i, 1000, true, null, null);
+        assert(binding._request_states.length == 1);
+
+        void respond(const(char)[] doc, size_t cut, ushort status = 200)
+        {
+            binding._in_flight_queue[binding._in_flight_head] = 0;
+            binding._in_flight_count = 1;
+            HTTPMessage response;
+            response.status_code = status;
+            foreach (chunk; [doc[0 .. cut], doc[cut .. $]])
+                if (chunk.length)
+                    binding.on_body(response, cast(const(ubyte)[])chunk);
+            response.timestamp = getSysTime();
+            binding.on_response(response);
+            assert(binding._in_flight_count == 0 && !(binding._request_states[0].capture && binding._request_states[0].capture.active));
+        }
+
+        enum good = `{"data": {"meter": {"volts": 230}, "label": "a\u00e9"}, "code": 0}`;
+        enum long_text = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0";
+        foreach (bad; [good[0 .. $ - 1], `{"data": {"meter": {"volts": 230}, "label": "a"}, "code": 1}`, `{"data": {"meter": {"volts": 230}, "label": "a"}}`,
+                       `{"data": {"meter": {"volts": 230}, "label": "a"}, "code": 0} x`, `{"code": 0}`, `{"data": {"meter": {"volts": 230}, "x": "\q"}, "code": 0}`])
+            foreach (cut; 0 .. bad.length + 1)
+            {
+                respond(bad, cut);
+                assert(!volts.has_value && !label.has_value, bad);
+            }
+        // nor does one whose check cannot be made: the whole of the value would have to be held
+        foreach (bad; [`"` ~ long_text ~ `"`, `[1]`, `{}`])
+        {
+            respond(tconcat(`{"data": {"meter": {"volts": 230}, "label": "a"}, "code": 0, "state": `, bad, "}"), 20);
+            assert(!volts.has_value && !label.has_value, bad);
+        }
+        respond(good, 9, 500);
+        assert(!volts.has_value && !label.has_value);
+
+        foreach (cut; 0 .. good.length + 1)
+        {
+            volts.value(ushort(0));
+            label.value("");
+            respond(good, cut);
+            assert(volts.value.asLong == 230 && label.value == "a\xC3\xA9");
+        }
+    }
 }
 
-bool evaluate_success(ref Variant json, Expression* expr)
+void capture_variables(ref JsonCapture capture, const(char[])[] names)
+{
+    foreach (name; names)
+    {
+        capture.add(max_token);
+        capture.path(name);
+    }
+}
+
+// fails, and names the variable, if one is not held exactly
+bool evaluate_success(const(JsonCapture.Value)[] values, const(char[])[] names, const(Expression)* expr, out const(char)[] unusable)
 {
     import urt.map : Map;
 
-    if (!expr)
-        return true;
-
     Map!(String, Variant) locals;
-    if (json.isObject)
+    foreach (i, name; names)
     {
-        foreach (key, ref val; json)
-            locals[make_string(key)] = val;
+        ref const JsonCapture.Value value = values[i];
+        Variant v;
+        switch (value.type)
+        {
+            case JsonEvent.none:
+                continue;
+            case JsonEvent.null_:
+                break;
+            case JsonEvent.number:
+            case JsonEvent.boolean:
+                v = parse_json(value.text[]);
+                break;
+            case JsonEvent.text:
+                if (!value.truncated)
+                {
+                    v = Variant(value.text[]);
+                    break;
+                }
+                goto default;
+            default:
+                unusable = name;
+                return false;
+        }
+        locals[make_string(name)] = v.move;
     }
 
     EvalContext ctx;
     ctx.locals = &locals;
     Variant result = expr.evaluate(ctx);
-    if (!result.isBool)
-        return false; // a success expression that yields a non-bool is a profile error; treat as failure
-    return result.asBool;
-}
-
-Variant* walk_json_path(ref Variant root, const(char)[] path)
-{
-    Variant* current = &root;
-
-    while (!path.empty)
-    {
-        if (current.isNull)
-            return null;
-
-        const(char)[] segment;
-        size_t dot = path.findFirst('.');
-        if (dot < path.length)
-        {
-            segment = path[0 .. dot];
-            path = path[dot + 1 .. $];
-        }
-        else
-        {
-            segment = path;
-            path = null;
-        }
-        if (segment.empty)
-            continue;
-
-        // check for array index: "name[0]"
-        size_t bracket = segment.findFirst('[');
-        if (bracket < segment.length)
-        {
-            const(char)[] name = segment[0 .. bracket];
-            const(char)[] idx_str = segment[bracket + 1 .. $];
-
-            if (!name.empty)
-            {
-                if (!current.isObject)
-                    return null;
-                current = current.getMember(name);
-                if (current is null)
-                    return null;
-            }
-
-            size_t close = idx_str.findFirst(']');
-            if (close < idx_str.length)
-                idx_str = idx_str[0 .. close];
-
-            size_t taken;
-            ulong idx = parse_uint_with_base(idx_str, &taken);
-            if (taken == 0 || !current.isArray)
-                return null;
-            if (idx >= current.length)
-                return null;
-
-            current = &(*current)[cast(size_t)idx];
-        }
-        else
-        {
-            if (!current.isObject)
-                return null;
-            current = current.getMember(segment);
-            if (current is null)
-                return null;
-        }
-    }
-
-    return current;
+    return result.isBool && result.asBool; // a success expression that yields a non-bool is a profile error
 }
 
 // merge `source` into `target`:
@@ -1995,7 +2103,7 @@ bool apply_text_value(Element* element, const(char)[] token, ref const SampleDes
         if (element.format == desc.format)
             element.write_sample(token, timestamp);
         else
-            element.value(token, timestamp);
+            return element.try_write(token, timestamp) is null;
         return true;
     }
 
@@ -2011,32 +2119,25 @@ bool apply_text_value(Element* element, const(char)[] token, ref const SampleDes
     return true;
 }
 
-bool apply_value(Element* element, ref const Variant val, ref const SampleDesc desc, SysTime timestamp, bool hold = false)
+bool apply_value(Element* element, ref const JsonCapture.Value value, ref const SampleDesc desc, SysTime timestamp, bool hold = false)
 {
-    if (val.isNull)
+    switch (value.type)
     {
-        // clear the element value; is this the correct thing to do?
-        if (!hold)
-            element.value(Variant(), timestamp);
-        return true;
-    }
-
-    if (val.isString)
-        return apply_text_value(element, val.asString(), desc, timestamp, hold);
-
-    const(DataFormat)* fmt = desc.fmt;
-    char[128] token_buffer = void;
-    const(char)[] token;
-    if (val.isBool && fmt.type != ValueType.bool_)
-        token = val.asBool ? "1" : "0";
-    else
-    {
-        ptrdiff_t length = write_json(val, token_buffer[], true);
-        if (length <= 0)
+        case JsonEvent.null_:
+            // clear the element value; is this the correct thing to do?
+            if (!hold)
+                element.value(Variant(), timestamp);
+            return true;
+        case JsonEvent.boolean:
+            return apply_text_value(element, value.text[] == "true" ? "1" : "0", desc, timestamp, hold);
+        case JsonEvent.text:
+        case JsonEvent.number:
+            if (value.truncated && !desc.fmt.is_text)
+                return false;
+            return apply_text_value(element, value.text[], desc, timestamp, hold);
+        default:
             return false;
-        token = token_buffer[0 .. length];
     }
-    return apply_text_value(element, token, desc, timestamp, hold);
 }
 
 
@@ -2061,38 +2162,9 @@ ushort find_request_index(ref const Profile profile, const(char)[] name)
 
 unittest
 {
-    import urt.format.json : parse_json;
     import urt.meta.enuminfo : enum_info, VoidEnumInfo;
     import urt.si.unit : Ampere, ScaledUnit;
     import manager.sample.spec : compile_spec, stream_le_context;
-
-    // walk_json_path
-
-    Variant json = parse_json(`{"a": {"b": {"c": 42}}, "arr": [10, 20, 30], "x": 1}`);
-
-    // simple dotted path
-    assert(*walk_json_path(json, "a.b.c") == 42);
-
-    // single key
-    assert(*walk_json_path(json, "x") == 1);
-
-    // array indexing
-    assert(*walk_json_path(json, "arr[0]") == 10);
-    assert(*walk_json_path(json, "arr[2]") == 30);
-
-    // array out of bounds
-    assert(walk_json_path(json, "arr[5]") is null);
-
-    // missing key
-    assert(walk_json_path(json, "a.missing") is null);
-    assert(walk_json_path(json, "nonexistent") is null);
-
-    // nested path through object then array
-    Variant json2 = parse_json(`{"data": {"items": [{"id": 1}, {"id": 2}]}}`);
-    assert(*walk_json_path(json2, "data.items[1].id") == 2);
-
-    // empty path returns root
-    assert(walk_json_path(json, "") !is null);
 
     // deep_merge
 
@@ -2142,11 +2214,13 @@ unittest
     current.format = amps.format;
     assert(!current.has_value && current.record_update == SysTime());
     SysTime first = getSysTime();
-    Variant raw_current = parse_json("0");
-    assert(apply_value(&current, raw_current, amps, first));
+    JsonCapture raw_current;
+    read(raw_current, "0");
+    assert(apply_value(&current, raw_current.values[0], amps, first));
     assert(current.has_value && current.record_update == first && current.normalised_value == 0);
-    raw_current = Variant(123);
-    assert(apply_value(&current, raw_current, amps, first + msecs(1)));
+    JsonCapture raw_next;
+    read(raw_next, "123");
+    assert(apply_value(&current, raw_next.values[0], amps, first + msecs(1)));
     double current_amps = current.scaled_value(ScaledUnit(Ampere));
     assert(current_amps > 12.299 && current_amps < 12.301);
 
@@ -2167,45 +2241,61 @@ unittest
     assert(compile_spec("enum8:TestMode", stream_le_context, ScaledUnit(), 1, null, &resolve_mode, mode_desc));
     Element mode;
     mode.format = mode_desc.format;
-    Variant raw_mode = Variant(2);
-    assert(apply_value(&mode, raw_mode, mode_desc, getSysTime()));
+    JsonCapture raw_mode;
+    read(raw_mode, "2");
+    assert(apply_value(&mode, raw_mode.values[0], mode_desc, getSysTime()));
     assert(mode.value.is_enum && mode.value.asLong == 2);
 
     SampleDesc text_desc;
     assert(compile_spec("str", stream_le_context, ScaledUnit(), 1, null, null, text_desc));
     Element text;
     text.format = text_desc.format;
-    Variant raw_text = Variant("native");
-    assert(apply_value(&text, raw_text, text_desc, getSysTime()));
+    JsonCapture raw_text;
+    read(raw_text, `"native"`);
+    assert(apply_value(&text, raw_text.values[0], text_desc, getSysTime()));
     assert(text.value == "native");
 
     // evaluate_success
+    static bool check(const(char)[] doc, const(char)[] program)
+    {
+        Expression* expr = parse_expression(program);
+        scope(exit) free_expression(expr);
+        bool has_index;
+        Array!(const(char)[]) names = expr.get_variable_refs(has_index);
+        assert(!has_index);
+        JsonCapture capture;
+        capture_variables(capture, names[]);
+        bool result;
+        foreach (i; 0 .. 2)
+        {
+            read(capture, doc);
+            const(char)[] unusable;
+            result = evaluate_success(capture.values[0 .. names.length], names[], expr, unusable);
+            assert(!(result && unusable));
+        }
+        return result;
+    }
+    enum max_text = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    static assert(max_text.length == max_token);
+    enum ok_doc = `{"result": "OK", "count": 5, "data": {"code": 0, "done": true}, "list": [5], "error": null, "text": "` ~ max_text ~ `", "long": "` ~ max_text ~ `x"}`;
+    foreach (program; [`$result == "OK"`, `$count > 0`, `$count == 5`, `$data.code == 0`, `$data.done`, `$error == null`, `$missing == null`, `$result == "OK" && $data.code < $count`, "$text == \"" ~ max_text ~ "\""])
+        assert(check(ok_doc, program), program);
+    foreach (program; [`$result == "FAIL"`, `$count > 5`, `$data.code == 1`, `$missing == 1`, `$count`,
+                       "$long == \"" ~ max_text ~ "\"", `!($long == "x")`, `$data == null`, `!($data == null)`, `!($list == null)`, `$list == true`])
+        assert(!check(ok_doc, program), program);
+    assert(!check("42", `$result == "OK"`));
+}
 
-    Variant ok_json = parse_json(`{"result": "OK", "count": 5}`);
-    Variant fail_json = parse_json(`{"result": "FAIL", "count": 0}`);
-
-    // null expression - defaults to true
-    assert(evaluate_success(ok_json, null));
-
-    // string equality via $var
-    const(char)[] program = `$result == "OK"`;
-    auto expr1 = parse_expression(program);
-    assert(evaluate_success(ok_json, expr1));
-    assert(!evaluate_success(fail_json, expr1));
-
-    // numeric comparison
-    program = "$count > 0";
-    auto expr2 = parse_expression(program);
-    assert(evaluate_success(ok_json, expr2));
-    assert(!evaluate_success(fail_json, expr2));
-    program = "$count == 5";
-    auto expr3 = parse_expression(program);
-    assert(evaluate_success(ok_json, expr3));
-    assert(!evaluate_success(fail_json, expr3));
-
-    // non-object JSON - locals empty
-    Variant scalar = parse_json(`42`);
-    assert(evaluate_success(scalar, null));
+version (unittest)
+{
+    // reads the whole of a document, with its root as the value if nothing else is wanted
+    void read(ref JsonCapture capture, const(char)[] doc)
+    {
+        if (capture.values.empty)
+            capture.add(max_token);
+        capture.begin();
+        assert(capture.feed(doc) && capture.finish());
+    }
 }
 
 unittest

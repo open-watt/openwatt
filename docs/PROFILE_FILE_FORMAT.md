@@ -33,29 +33,55 @@ reg: 41000, f32le/RW, kWh,  desc: EnergySum, kWh, medium, "Total net energy"
 **Source Sections**:
 ```
 requests:
-    req: id, method, path, format
+    request: name, METHOD, path
+        [format: json | form, template]
+        [parse: json[, template] | regex | none]
+        [root: path]
+        [success: expression]
+
+elements:
+    http: request, identifier, type    desc: id, display_units, sample_frequency
+        [write: request[, key]]
+        [response: path]
 ```
 
-**Element Syntax** (in device template):
-```
-element-sampler: name, scale, json_path[, write_path]
-```
+- `path` and the body template in `format` may contain `{key}` and `{value}`, which send one element per request, or `{keys}` and `{values}`, which send them all together.
+- An unquoted `identifier` is a path into the response, such as `meter.phase[0].volts`. A quoted one is a single literal name.
+- `root` is a path that every identifier starts from. A `parse` template such as `{key}.value` extends each one. `response` replaces the identifier when reading.
+- `write` names the request that sends the element, and optionally the `{key}` to send instead of the identifier.
+- With `parse: regex`, the identifier is a pattern and its first group is the value.
 
 **Examples**:
 ```conf
 requests:
-    req: settings, GET, "/settings", json
-    req: settings_set, POST, "/settings", query
+    request: status, GET, "/status"
+        root: data
+        success: $code == 0
+    request: set, POST, "/set?{key}={value}"
+
+elements:
+    http: status, meter.volts, f32:V    desc: voltage, V, high
+    http: status, limit, u16:A         desc: limit, A, medium
+        write: set, limit
 
 device-template:
     component:
-        id: info
-        template: DeviceInfo
-        element-sampler: serialNumber, , settings@serialnr
-        element-sampler: batteryCurrent, -100mA, settings@home_battery.current, currents_set@battery_current
+        id: meter
+        template: EnergyMeter
+        element-map: voltage, @voltage
+        element-map: limit, @limit
 ```
 
-A request can have a `success` expression, such as `success: $code == 0`, which its response must satisfy. It needs JSON parsing, which is the default. If it is combined with `parse: regex` or `parse: none`, or is empty or invalid, the request is not used and a warning is logged.
+**JSON responses** are read as they arrive, so their size does not matter. Nothing is stored unless the whole document is valid and `success` holds.
+
+- Text longer than the element can hold (about 32 KB, or 8 KB on small boards) is cut short with a warning. Any other value may be up to 128 bytes long, and an element whose value is longer is not updated.
+- A number longer than 128 characters anywhere in the response, used or not, makes the whole response invalid.
+- An object or array is not a value. An element whose identifier names one is not updated.
+- Numbers read into a text element keep the form the device sent, such as `1.50`.
+
+**`success`** refers to values in the response, from its top level, as `$name` or `$name.member`. Each must be a number, a boolean, null, missing (which equals null), or text of up to 128 bytes. The check fails if one is longer text, an object or an array. It needs JSON parsing, which is the default. If it is combined with `parse: regex` or `parse: none`, is empty or invalid, or uses an index such as `$list[0]`, the request is not used and a warning is logged.
+
+**Regex responses** are held in memory, up to the client's `max-response-body`.
 
 ### GoodWe AA55 Protocol
 

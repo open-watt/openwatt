@@ -298,8 +298,17 @@ nothrow @nogc:
 
     Array!(const(char)[]) get_element_refs(ref bool has_var_refs) const
     {
-        Array!(const(char)[]) r;
-        gather_elements(r, has_var_refs);
+        Array!(const(char)[]) r, variables;
+        bool has_index;
+        gather_refs(r, variables, has_index);
+        has_var_refs |= !variables.empty;
+        return r;
+    }
+
+    Array!(const(char)[]) get_variable_refs(out bool has_index) const
+    {
+        Array!(const(char)[]) elements, r;
+        gather_refs(elements, r, has_index);
         return r;
     }
 
@@ -437,6 +446,8 @@ nothrow @nogc:
                 if (ctx.locals !is null)
                 {
                     const(char)[] path = get_str();
+                    if (Variant* val = path in *ctx.locals)
+                        return *val; // the caller resolved the whole path
                     const(char)[] first = path.split!'.';
                     if (Variant* val = first in *ctx.locals)
                     {
@@ -655,7 +666,7 @@ private:
         size_t[3] _reserve;
     }
 
-    void gather_elements(ref Array!(const(char)[]) elements, ref bool has_var_ref) const
+    void gather_refs(ref Array!(const(char)[]) elements, ref Array!(const(char)[]) variables, ref bool has_index) const
     {
         switch (ty)
         {
@@ -665,21 +676,24 @@ private:
                     elements ~= e;
                 break;
             case Type.var:
-                has_var_ref = true;
+                const(char)[] v = get_str();
+                if (!variables[].contains(v))
+                    variables ~= v;
                 break;
             case Type.arr:
                 foreach (e; arr)
-                    e.gather_elements(elements, has_var_ref);
+                    e.gather_refs(elements, variables, has_index);
                 break;
             case Type.call:
-                right.gather_elements(elements, has_var_ref);
+                right.gather_refs(elements, variables, has_index);
                 break;
             case Type.neg, Type.not:
-                left.gather_elements(elements, has_var_ref);
+                left.gather_refs(elements, variables, has_index);
                 break;
             case Type.exp_list, Type.idx, Type.cat, Type.or, Type.and, Type.eq, Type.ne, Type.lt, Type.le, Type.add, Type.sub, Type.mul, Type.div:
-                left.gather_elements(elements, has_var_ref);
-                right.gather_elements(elements, has_var_ref);
+                has_index |= ty == Type.idx;
+                left.gather_refs(elements, variables, has_index);
+                right.gather_refs(elements, variables, has_index);
                 break;
             default:
                 break;
