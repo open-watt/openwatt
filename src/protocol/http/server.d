@@ -648,6 +648,7 @@ private:
             parser.headers_ready_handler = &headers_ready_callback;
             parser.max_buffered_body = server._max_request_body;
             stream.rx_handler(&on_data);
+            _last_progress = getTime();
         }
 
         void close()
@@ -665,23 +666,14 @@ private:
         {
             if (_finished || _deferred || !stream)
                 return;
-            int result = parser.feed(cast(const(ubyte)[])data, s);
-            if (result < 0)
-                _finished = true;
-            else if (!stream)
-            {
-                // stream claimed (e.g. ws upgrade): drop our hooks so the new owner reads it
-                s.release_rx_handler(&on_data);
-                unsubscribe_signal(s);
-                _finished = true;
-            }
+            parsed(s, parser.feed(cast(const(ubyte)[])data, s));
         }
 
         int update()
         {
             if (!stream)
                 return -1;
-            if (_finished)
+            if (_finished || (!_deferred && getTime() - _last_progress > max_idle))
             {
                 close();
                 return -1;
@@ -744,7 +736,10 @@ private:
         RequestHandler redirect_handler;
 
     private:
+        enum Duration max_idle = 120.seconds;   // longer than the slowest interval an HTTP binding polls at
+
         HTTPParser parser;
+        MonoTime _last_progress;
         StreamingChunkHandler _chunks;
         Page* _out;
         SendHandler _body;
@@ -767,17 +762,23 @@ private:
             _deferred = false;
 
             Stream s = stream;
-            int result = parser.resume(s);
+            parsed(s, parser.resume(s));
+            if (!_finished && !_deferred && stream)
+                s.rx_handler(&on_data);
+        }
+
+        void parsed(Stream s, int result)
+        {
+            _last_progress = getTime();
             if (result < 0)
                 _finished = true;
             else if (!stream)
             {
+                // stream claimed (e.g. ws upgrade): drop our hooks so the new owner reads it
                 s.release_rx_handler(&on_data);
                 unsubscribe_signal(s);
                 _finished = true;
             }
-            if (!_finished && !_deferred && stream)
-                s.rx_handler(&on_data);
         }
 
         void unsubscribe_signal(Stream s)
@@ -1149,4 +1150,52 @@ unittest
         server.remove_uri_handler(HTTPMethod.PUT, &upload.begin);
     }
     line.deactivate();
+}
+
+// a session that receives nothing for too long is closed, wherever its request had got to, unless it owes the response
+unittest
+{
+    HTTPServer server = alloc!HTTPServer(CID(1));
+    scope (exit) free(server);
+
+    enum quiet = HTTPServer.Session.max_idle + 1.seconds;
+    enum upload = "PUT /a HTTP/1.1\r\nContent-Length: 10\r\n\r\nabc";
+    foreach (const(char)[] sent; ["", "GET /a HTTP/1.1\r\nHost:", upload, "GET /a HTTP/1.1\r\n\r\n"])
+    {
+        Line line = Collection!Line().alloc("http-idle-line");
+        Collection!Line().add(line);
+        line.activate();
+        server.accept_http_connection(line, InetAddress(), null);
+        HTTPServer.Session* session = server._sessions[$ - 1];
+
+        void survives(bool expected)
+        {
+            server.update();
+            assert(server._sessions.length == expected, sent);
+        }
+
+        if (sent.length)
+            session.on_data(line, sent, MonoTime());
+        survives(true);
+        if (sent is upload)
+        {
+            foreach (_; 0 .. 6)
+            {
+                session._last_progress = getTime() - quiet;
+                session.on_data(line, "d", MonoTime());
+                survives(true);
+            }
+        }
+
+        session.defer_response();
+        session._last_progress = getTime() - quiet;
+        survives(true);
+        session.resume_response();
+        survives(true);
+
+        session._last_progress = getTime() - quiet;
+        survives(false);
+        Collection!Stream().update_all();
+        assert(Collection!Line().item_count == 0);
+    }
 }

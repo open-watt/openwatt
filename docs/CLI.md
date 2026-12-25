@@ -1660,7 +1660,8 @@ with its connection, queued or sent, completes with an empty response.
 ### `/protocol/http/server`
 
 An HTTP server provides the listener and shared policy for its registered
-handlers.
+handlers. A connection that receives nothing for two minutes is closed, unless a
+response is still being prepared or sent. WebSocket sessions are exempt.
 
 | Property | Values | Default | Description |
 | --- | --- | --- | --- |
