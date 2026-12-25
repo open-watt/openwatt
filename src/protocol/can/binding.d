@@ -199,7 +199,8 @@ private:
                 continue;
             matched = true;
 
-            assert(e.offset + e.length <= p.length, "message too small for element data?!");
+            if (e.offset + e.length > p.length)
+                continue;
             const(void)[] wire = p.data[e.offset .. e.offset + e.length];
             SysTime t = cast(SysTime)p.creation_time;
 
@@ -244,7 +245,7 @@ private:
 
         if (!can_section_kind)
             can_section_kind = register_profile_section("can", alloc!CANProtocolModule());
-        Profile* profile = parse_profile("elements:\n\tcan: 42, 0, u8\tdesc: level\n", "can-first-sample");
+        Profile* profile = parse_profile("elements:\n\tcan: 42, 0, u8\tdesc: level\n\tcan: 42, 1, u8\tdesc: second\n", "can-first-sample");
         assert(profile);
         scope(exit) free(profile);
         CANBinding binding = alloc!CANBinding(CID(1));
@@ -252,14 +253,28 @@ private:
         binding._profile_data = profile;
         binding._quiet_limit = Duration.zero;
 
-        Element level;
+        Element level, second;
         assert(binding.add_handler(null, &level, profile.element_desc(0), 0).valid);
+        assert(binding.add_handler(null, &second, profile.element_desc(1), 0).valid);
         assert(level.format.valid && level.record_update() == SysTime() && level.record_value().isNull);
 
-        ubyte[1] zero;
-        StackPacket frame;
-        frame.init!CANFrame(zero[]).id = 42;
-        binding.packet_handler(&frame.packet, null, PacketDirection.incoming, null);
-        assert(level.record_update() != SysTime() && level.record_value().asLong == 0);
+        // the sender decides how long a frame is
+        ubyte[2] payload = [0, 7];
+        void receive(size_t length)
+        {
+            StackPacket frame;
+            frame.init!CANFrame(payload[0 .. length]).id = 42;
+            binding.packet_handler(&frame.packet, null, PacketDirection.incoming, null);
+        }
+        receive(1);
+        assert(level.record_update() != SysTime() && level.record_value().asLong == 0 && !second.has_value);
+        receive(2);
+        SysTime arrived = second.record_update();
+        assert(second.record_value().asLong == 7);
+        payload = [3, 9];
+        receive(1);
+        assert(level.record_value().asLong == 3 && second.record_value().asLong == 7 && second.record_update() == arrived);
+        receive(0);
+        assert(level.record_value().asLong == 3);
     }
 }
