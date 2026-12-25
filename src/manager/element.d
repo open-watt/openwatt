@@ -1726,6 +1726,9 @@ void submit(ref SampleUpdate update, bool batch)
     if (!update.element.has_subscribers)
         return;
     update.element.origin = ++g_last_origin & int.max;
+    Subscription* s = update.element._subs;
+    if (s && !s.next && s.callback == update.who && !update.element.has_property_owner)
+        return;
     if (g_commit_depth)
     {
         if (!batch)
@@ -2846,6 +2849,12 @@ unittest
     }
     end_commit();
     assert(counter.calls == commit_limit * 2 - 1);
+
+    // a write only its own writer watches is never queued
+    begin_commit();
+    counted.write_sample(0.0, from_unix_time_ns(1_000_000_000), &counter.receive);
+    assert(g_pending_updates.empty);
+    end_commit();
     counted.teardown();
 
     static struct RemovingObserver
