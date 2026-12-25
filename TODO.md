@@ -1353,6 +1353,10 @@ decisions are in [docs/wip/SYSTEM_IO.draft.md](docs/wip/SYSTEM_IO.draft.md). The
   format is still moving; once it settles, an older file must migrate (with a commit boundary,
   such as writing a converted copy before switching) or be refused, never silently lost.
 
+- **Time searches miss records in old recordings after a clock step back**: `.ows` blocks written
+  before the end became the latest record's time store the last record's (`last_tick`), and
+  `index_for_time` trusts it. Take the end from the time plane on adoption.
+
 - **Minimise `Bucket`'s layout**: it is held per bucket of every stored element. `capacity` only
   means anything while a bucket is open (a sealed one has `capacity == count`), `_bits` has a spare
   bit and the struct four bytes of tail padding, and the residency pointers (`samples`, `offsets`,
@@ -1569,15 +1573,6 @@ role from a concrete deployment need before implementing or advertising it.
   kept-bundle refusal path and its flush points.
 - **Lossless, untorn sync streams**: the plan and its phases are in
   [docs/wip/SYNC_STREAMS.md](docs/wip/SYNC_STREAMS.md).
-- **Unsubscribing re-walks every remaining pattern**: `rebuild_live_nodes` walks the device tree once
-  per pattern the peer still holds and builds a map of everything matched, to find what one removed
-  pattern released. UIs hold many small overlapping patterns (one per widget), so with ~200
-  patterns over ~7,000 elements an unsubscribe visits ~1.4M elements. Count per node how many of
-  the peer's patterns match it (`LiveNode.refs`): a subscribe walk increments, an unsubscribe walks
-  only the removed pattern's matches and decrements, and a node created later or re-armed by the
-  overflow rescan sets its count from the peer's patterns rather than adding to it. An
-  unsubscribe that arrives while the same pattern's resumable subscribe walk is still pending must
-  cancel the walk and decrement only what it reached. A future `move` recounts the moved node.
 
 The built surface is documented in [docs/SYNC.md](docs/SYNC.md) and [docs/PEERING.md](docs/PEERING.md);
 this is what remains.
