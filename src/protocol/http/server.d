@@ -1202,6 +1202,16 @@ public void test_ws_upgrade()
         assert(refused.startsWith("HTTP/1.1 426 ") && refused.contains("Sec-WebSocket-Version: 13\r\n"));
     }
 
+    // a body the parser cannot decode, or one that would outgrow the limit, closes the connection
+    foreach (const(char)[] encoding; ["deflate", "br", "x-unknown"])
+        assert(request(http, tconcat(upgrade, key, version_13, "Content-Encoding: ", encoding, "\r\n\r\n"), answer).empty);
+    enum zeros_1000 = "\x1F\x8B\x08\x00\x00\x00\x00\x00\x02\x0A\x63\x60\x18\x05\xA3\x60\x14\x0C\x77\x00\x00\x80\x17\x0B\x06\xE8\x03\x00\x00";
+    http.max_request_body = 100;
+    assert(request(http, tconcat(upgrade, key, version_13, "Content-Encoding: gzip\r\nContent-Length: 29\r\n\r\n", zeros_1000), answer).empty);
+    http.max_request_body = 1000;
+    assert(request(http, tconcat(upgrade, key, version_13, "Content-Encoding: gzip\r\nContent-Length: 29\r\n\r\n", zeros_1000), answer).startsWith("HTTP/1.1 101 "));
+    assert(request(http, tconcat(upgrade, key, version_13, "Transfer-Encoding: chunked\r\n\r\n1\r\nx\r\n", size_t.sizeof == 8 ? "FFFFFFFFFFFFFFFF" : "FFFFFFFF", "\r\n"), answer).empty);
+
     ws_server.destroy();
     http.destroy();
     Collection!WebSocketServer().update_all();

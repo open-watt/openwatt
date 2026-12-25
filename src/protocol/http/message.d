@@ -360,7 +360,7 @@ nothrow @nogc:
                     }
 
                     if (_chunk_handler is null && max_buffered_body != 0
-                        && message.contentLength + chunk_size > max_buffered_body)
+                        && (chunk_size > max_buffered_body || message.contentLength > max_buffered_body - chunk_size))
                         return -1;
 
                     chunk_data_remaining = chunk_size;
@@ -587,6 +587,8 @@ private:
 
                 if (!gzip_uncompressed_length(message.content[], uncompressedLen))
                     return -1;
+                if (max_buffered_body != 0 && uncompressedLen > max_buffered_body)
+                    return -1;
                 uncompressed.resize(uncompressedLen);
                 if (!gzip_uncompress(message.content[], uncompressed[], uncompressedLen))
                     return -1;
@@ -598,20 +600,9 @@ private:
                 message.contentLength = message.content.length;
                 break;
 
-            case "deflate":
-                // trouble with deflate, is we don't know how big the uncompressed buffer should be!
-                assert(false, "TODO");
-                break;
-
-            case "compress":    // LZW
-            case "x-compress":  //  "
-            case "br":          // Brotli compression
-            case "zstd":        // Zstandard
-                // we don't have decompression for these...
-                assert(false, "Not supported!");
-
             default:
-                assert(false, "Unknown encoding!");
+                // TODO: deflate does not say how big the uncompressed buffer should be
+                return -1;
         }
 
         return 0;
