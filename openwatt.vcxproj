@@ -269,6 +269,14 @@
     <DCompile Include="src\protocol\ip\tcp.d" />
     <DCompile Include="src\protocol\ip\tcp_stream.d" />
     <DCompile Include="src\protocol\ip\udp.d" />
+    <DCompile Include="src\protocol\matter\case_.d" />
+    <DCompile Include="src\protocol\matter\channel.d" />
+    <DCompile Include="src\protocol\matter\fabric.d" />
+    <DCompile Include="src\protocol\matter\im.d" />
+    <DCompile Include="src\protocol\matter\onboarding.d" />
+    <DCompile Include="src\protocol\matter\pase.d" />
+    <DCompile Include="src\protocol\matter\test_device.d" />
+    <DCompile Include="src\protocol\matter\tlv.d" />
     <DCompile Include="src\protocol\modbus\binding.d" />
     <DCompile Include="src\protocol\modbus\iface.d" />
     <DCompile Include="src\protocol\modbus\message.d" />

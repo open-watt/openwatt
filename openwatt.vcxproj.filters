@@ -89,6 +89,9 @@
     <Filter Include="src\protocol\gpio">
       <UniqueIdentifier>{8d1f7c1a-433e-4b2e-9a76-5b0c2f9d5a21}</UniqueIdentifier>
     </Filter>
+    <Filter Include="src\protocol\matter">
+      <UniqueIdentifier>{df3a0528-6149-5c10-ab7f-4416228cf60b}</UniqueIdentifier>
+    </Filter>
     <Filter Include="src\protocol\modbus">
       <UniqueIdentifier>{aba64285-47d8-4af3-a4bf-5284dbbeea44}</UniqueIdentifier>
     </Filter>
@@ -960,6 +963,30 @@
     </DCompile>
     <DCompile Include="src\protocol\ip\udp.d">
       <Filter>src\protocol\ip</Filter>
+    </DCompile>
+    <DCompile Include="src\protocol\matter\case_.d">
+      <Filter>src\protocol\matter</Filter>
+    </DCompile>
+    <DCompile Include="src\protocol\matter\channel.d">
+      <Filter>src\protocol\matter</Filter>
+    </DCompile>
+    <DCompile Include="src\protocol\matter\fabric.d">
+      <Filter>src\protocol\matter</Filter>
+    </DCompile>
+    <DCompile Include="src\protocol\matter\im.d">
+      <Filter>src\protocol\matter</Filter>
+    </DCompile>
+    <DCompile Include="src\protocol\matter\onboarding.d">
+      <Filter>src\protocol\matter</Filter>
+    </DCompile>
+    <DCompile Include="src\protocol\matter\pase.d">
+      <Filter>src\protocol\matter</Filter>
+    </DCompile>
+    <DCompile Include="src\protocol\matter\test_device.d">
+      <Filter>src\protocol\matter</Filter>
+    </DCompile>
+    <DCompile Include="src\protocol\matter\tlv.d">
+      <Filter>src\protocol\matter</Filter>
     </DCompile>
     <DCompile Include="src\protocol\modbus\binding.d">
       <Filter>src\protocol\modbus</Filter>
