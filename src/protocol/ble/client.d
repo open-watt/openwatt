@@ -60,6 +60,7 @@ nothrow @nogc:
             _iface.unsubscribe(&iface_state_change);
             _subscribed = false;
         }
+        listen(false);
         _iface = value;
         mark_set!(typeof(this), "interface")();
         restart();
@@ -188,6 +189,8 @@ nothrow @nogc:
             return "Waiting for BLE interface";
         if (_connect_handle >= 0)
             return "Connecting to peer";
+        if (_listening)
+            return "Listening for peer";
 
         switch (_att_phase)
         {
@@ -246,6 +249,23 @@ protected:
             return CompletionStatus.continue_;
         }
 
+        if (radio.scan_paused)
+        {
+            listen(false);
+            return CompletionStatus.continue_;
+        }
+        if (!_listening && !radio.has_heard(_peer))
+        {
+            listen(true);
+            _listen_until = getTime() + listen_time;
+        }
+        if (_listening)
+        {
+            if (!radio.has_heard(_peer) && getTime() < _listen_until)
+                return CompletionStatus.continue_;
+            listen(false);
+        }
+
         // send connect_ind to the interface
         StackPacket p;
         ref f = p.init!BLEFrame(null);
@@ -269,6 +289,7 @@ protected:
     override CompletionStatus shutdown()
     {
         att_reset();
+        listen(false);
 
         if (_connect_handle >= 0)
         {
@@ -329,6 +350,8 @@ private:
         NotifyDelegate callback;
     }
 
+    enum listen_time = 10.seconds;
+
     ObjectRef!BaseInterface _iface;
     MACAddress _peer;
     MACAddress _local_mac;
@@ -336,8 +359,22 @@ private:
     MessageState _connect_result;   // queued = no result yet
     bool _subscribed;
     bool _connected;
+    bool _listening;                // for the peer, before connecting to it
+    MonoTime _listen_until;
     Array!NotifyHandler _notify_handlers;
     Array!DiscoveryDoneDelegate _discovery_handlers;
+
+    inout(BLEInterface) radio() inout pure
+        => dyn_cast!BLEInterface(_iface.get);
+
+    void listen(bool on)
+    {
+        if (_listening == on)
+            return;
+        _listening = on;
+        if (auto r = radio)
+            r.want_scan(cast(void*)this, on);
+    }
 
     final package MACAddress local_mac()
     {

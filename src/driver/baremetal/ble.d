@@ -141,8 +141,7 @@ protected:
         if (ble_starting(_ble))
             return CompletionStatus.continue_;
 
-        BLEScanConfig scan_cfg;
-        ble_scan_start(_ble, scan_cfg);
+        allow_scan();
 
         log.info("BLE started on interface '", name, "'");
         return CompletionStatus.complete;
@@ -152,6 +151,7 @@ protected:
     {
         if (_ble.is_open)
         {
+            forbid_scan();
             if (!ble_stop(_ble))
                 return CompletionStatus.continue_;
             if (_deadline_scheduled)
@@ -165,13 +165,25 @@ protected:
         _num_pending_ops = 0;
         clear_pending_connect();
         _adv_handles.clear();
-        _addr_types.clear();
 
         foreach (p; _emu_responses[])
             packet_free(p);
         _emu_responses.clear();
 
         return super.shutdown();
+    }
+
+    override bool start_scan()
+    {
+        if (_pending_connect_tag >= 0)
+            return false;       // the radio can't start both
+        BLEScanConfig cfg;
+        return ble_scan_start(_ble, cfg).succeeded;
+    }
+
+    override void stop_scan()
+    {
+        ble_scan_stop(_ble);
     }
 
     override bool submit_capacity()
@@ -235,7 +247,6 @@ private:
     ubyte _num_pending_ops;
 
     Map!(MACAddress, BLEAdv) _adv_handles;
-    Map!(MACAddress, BLEAddrType) _addr_types; // LE address type by device, learnt from adverts
     Array!(Packet*) _emu_responses;
 
     void schedule_deadline()
@@ -334,10 +345,8 @@ private:
                     return false;
                 }
 
-                BLEAddrType* peer_type = f.dst in _addr_types;
-
                 BLEConnConfig conn_cfg;
-                auto r = ble_connect(_ble, f.dst.b, peer_type ? *peer_type : BLEAddrType.public_, conn_cfg);
+                auto r = ble_connect(_ble, f.dst.b, cast(BLEAddrType)peer_type(f.dst, BLEAddrType.public_), conn_cfg);
                 if (!r)
                 {
                     log.error("driver refused connect to ", f.dst);
@@ -790,13 +799,8 @@ private:
     {
         MACAddress addr = MACAddress(report.addr);
 
-        // remember the LE address type for connectable devices; connecting needs it
         if (report.adv_type == BLEAdvType.connectable)
-        {
-            if (_addr_types.length >= 256)
-                _addr_types.clear(); // crude bound; re-learnt from live adverts
-            _addr_types[addr] = report.addr_type;
-        }
+            remember_peer(addr, report.addr_type);
 
         StackPacket p;
         ref f = p.init!BLEFrame(report.data);
