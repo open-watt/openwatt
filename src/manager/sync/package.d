@@ -317,21 +317,21 @@ nothrow @nogc:
             if (!e)
                 continue;
             ulong head = live.position;
-            live.ended = false;
+            bool ended;
             if (e.has_history)
             {
                 SysTime gap;
                 head = e.record_count;
-                live.ended = e.gap_before(head, gap);
+                ended = e.gap_before(head, gap);
             }
             else if (sends_register(e))
             {
                 head = e.has_value;
-                live.ended = !head;
+                ended = !head;
             }
             live.due = cast(uint)(head - live.position);
-            uint n = live.due + (live.ended && !live.told_gap);
-            live.sending = n != 0;
+            uint n = live.due + (ended && !live.told_gap);
+            live.sending = n ? 1 + ended : 0;
             samples += n;
         }
         p._increment_seq = samples > 1 ? increment_seq : 0;
@@ -356,12 +356,12 @@ nothrow @nogc:
                     continue;
                 if (p.increment_full())
                 {
-                    live.sending = false;
+                    live.sending = 0;
                     mark_pending_val(p, node);
                     continue;
                 }
                 Element* e = resolve_element(node);
-                SyncHandle h = p.handle_of(node);
+                SyncHandle h = p.handle_of(node, *live);
                 if (!e || h == SyncPeer.invalid_handle)
                     continue;
                 if (p.bundle_kept())
@@ -392,7 +392,9 @@ nothrow @nogc:
         if (!live)
             return true;
         SyncPeer.LiveNode next = *live;
-        next.sending = !send_records(p, enc, e, h, next, SysTime(ulong.max), p._increment_seq, gen);
+        bool done = send_records(p, enc, e, h, next, SysTime(ulong.max), p._increment_seq, gen);
+        if (done)
+            next.sending = 0;
         // Sending can detach the session and invalidate the map entry.
         live = node.raw in p._live_nodes;
         if (live)
@@ -400,7 +402,7 @@ nothrow @nogc:
             next.pending = live.pending;
             *live = next;
         }
-        return !next.sending;
+        return done;
     }
 
     // a store-less held element's only record is its register: position 0 until sent, then 1,
@@ -413,10 +415,7 @@ nothrow @nogc:
     static bool send_records(SyncPeer p, SyncEncoder enc, Element* e, SyncHandle h, ref SyncPeer.LiveNode at, SysTime to, uint seq, uint gen)
     {
         if (!at.sending)
-        {
             at.due = uint.max;
-            at.ended = true;
-        }
         if (!e.has_history)
         {
             if (at.position || at.told_gap || !sends_register(e) || e.last_update > to)
@@ -437,7 +436,7 @@ nothrow @nogc:
             RecordBlock blk = c.next(256);
             // a gap sits at a bucket boundary, and blocks never span one; at head it is an ended tail
             SysTime gap;
-            if (!at.told_gap && (at.due || at.ended) && e.gap_before(at.position, gap) && gap <= to)
+            if (!at.told_gap && (at.due || at.sending != 1) && e.gap_before(at.position, gap) && gap <= to)
             {
                 Variant unknown;
                 if (!enc.encode_val(p, h, unknown, gap, seq))

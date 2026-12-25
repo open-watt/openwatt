@@ -352,6 +352,17 @@ nothrow @nogc:
     final SyncHandle handle_of(CID cid)
         => handle_of(EID(cid));
 
+    // an armed node's, searched for once
+    final SyncHandle handle_of(EID node, ref LiveNode live)
+    {
+        if (live.handle)
+            return live.handle - 1;
+        SyncHandle h = handle_of(node);
+        if (h < LiveNode.max_handle)
+            live.handle = cast(ushort)(h + 1);
+        return h;
+    }
+
     final SyncHandle handle_of(EID node)
     {
         foreach (i, n; _adopted[])
@@ -666,11 +677,13 @@ package:
     struct LiveNode
     {
         ulong position;
-        uint due;       // while sending, the open increment's records from position
-        bool pending;   // listed in _pending_vals or _starting
-        bool sending;   // the open increment has yet to send all it holds of this node
-        bool ended;     // while sending, whether the increment holds a gap behind them
-        bool told_gap;  // the peer has the value as unknown since the gap before position
+        uint due;               // while sending, the open increment's records from position
+        ushort handle : 15;     // its session handle + 1; 0 until the node first sends, or when it does not fit
+        ushort pending : 1;     // listed in _pending_vals or _starting
+        ubyte sending;          // the open increment has yet to send all it holds of this node: 1 records, 2 a gap behind them too
+        bool told_gap;          // the peer has the value as unknown since the gap before position
+
+        enum ushort max_handle = (1 << 15) - 1;
     }
 
     // the remote holds an increment in memory, so one closes at the size of the largest message the remote takes
@@ -1720,6 +1733,14 @@ unittest
     peer.flush_bundle();
     assert(link.delivered == 3 && flow_live.position == 2 && !flow_live.told_gap);
     peer.disarm(flow, flow_node);
+
+    // an increment holding a record but not the gap behind it stops short of the gap
+    SyncPeer.LiveNode held;
+    held.due = 1;
+    held.sending = 1;
+    assert(SyncModule.send_records(peer, enc, flow, flow_handle, held, SysTime(ulong.max), 1, gen));
+    assert(held.position == 1 && !held.told_gap);
+    peer.flush_bundle();
 
     // already unknown when armed: the peer is told so without the position moving, and the first value is record 0
     Element* idle = make_meter("valve");
@@ -3274,6 +3295,163 @@ package(manager) void test_increments(ref DeviceTable devices)
         {
             e.unsubscribe(&mirror.receive);
             e.unsubscribe(&far.receive);
+        }
+
+        // subscriptions come, overlap and go: a covered element's values reach its own mirror, and nothing else's move
+        {
+            Peer tx = near.tx, rx = near.rx;
+            Element*[3] src, dst;
+            foreach (i, id; ["x.a", "x.b", "y.c"])
+            {
+                foreach (side, list; [&src, &dst])
+                {
+                    DeviceBuilder builder = devices.open(tconcat(side ? "handles-mirror" : "handles-source", cast(uint)kind));
+                    (*list)[i] = builder.element(id, register_value_format!double());
+                    builder.commit();
+                }
+                src[i].retention(1000);
+                write(src[i], 1.0, 20, 1_000_000);
+            }
+            now += 20_000_000;
+
+            const(char)[] pattern(const(char)[] elements)
+                => tconcat("device:handles-source", cast(uint)kind, elements);
+            void subscribe(const(char)[] elements, ulong from_ms = 0)
+            {
+                const(char)[][1] patterns = [pattern(elements)];
+                sync.inbound_model_sub(tx, 31, patterns[], false, from_ms);
+                tx.flush_bundle();
+                sync.produce(tx);
+            }
+            void unsubscribe(const(char)[] elements)
+            {
+                const(char)[][1] patterns = [pattern(elements)];
+                sync.inbound_model_unsub(tx, patterns[]);
+            }
+            SyncPeer.LiveNode* live(size_t i)
+                => src[i].eid.raw in tx._live_nodes;
+            // the frames that introduce would bind the mirrors to rx as their authority, so its handles are set by hand
+            void adopt()
+            {
+                rx._adopted.clear();
+                foreach (h, node; tx._introduced[])
+                {
+                    EID local;
+                    foreach (i, e; src)
+                        if (e.eid == node)
+                            local = dst[i].ensure_eid();
+                    rx.adopt(SyncHandle(h) << 1, local);
+                }
+                near.link.frames.clear();
+            }
+            void settle()
+            {
+                near.feed();
+                near.deliver();
+                assert(tx._increment.empty && tx._pending_vals.empty && !rx._stage.bytes);
+            }
+            double value = 100;
+            void check(bool[3] covered)
+            {
+                adopt();
+                double[3] before;
+                foreach (i, e; dst)
+                    before[i] = e.has_value ? e.latest_record.f64_ : 0;
+                foreach (i, e; src)
+                    write(e, value + i, 1);
+                now += 1_000_000;
+                settle();
+                foreach (i, e; dst)
+                {
+                    assert((live(i) !is null) == covered[i] && src[i].sync_peers == covered[i]);
+                    assert(((src[i].eid.raw in sync.sync_pins) !is null) == covered[i]);
+                    assert((e.has_value ? e.latest_record.f64_ : 0) == (covered[i] ? value + i : before[i]));
+                    assert(!covered[i] || live(i).handle == tx.handle_of(src[i].eid) + 1);
+                }
+                value += 10;
+            }
+
+            sync.peers ~= tx;
+            subscribe(".x.*");
+            check([true, true, false]);
+            subscribe(".**");
+            check([true, true, true]);
+
+            // the overlapped subscription goes with values unsent: they still arrive, and once
+            foreach (e; src)
+                write(e, 50, 3);
+            now += 1_000_000;
+            ulong unsent = live(0).position;
+            unsubscribe(".x.*");
+            assert(live(0) && live(1) && live(0).position == unsent);
+            settle();
+            assert(live(0).position == src[0].record_count && dst[0].latest_record.f64_ == 52);
+            check([true, true, true]);
+
+            subscribe(".y.c");
+            unsubscribe(".**");
+            check([false, false, true]);
+            // subscribed again under the handles of before
+            size_t introduced = tx._introduced.length;
+            subscribe(".x.*");
+            assert(tx._introduced.length == introduced);
+            check([true, true, true]);
+
+            // the open increment sends no more of a withdrawn element, all of the others, and closes
+            foreach (e; src)
+                write(e, value, 40);
+            now += 1_000_000;
+            near.link.room = 1;
+            near.feed();
+            near.link.room = size_t.max;
+            assert(!tx._increment.empty && live(2).sending);
+            unsubscribe(".x.*");
+            settle();
+            assert(dst[2].latest_record.f64_ == value + 39 && dst[1].latest_record.f64_ != value + 39);
+            check([false, false, true]);
+            subscribe(".x.*");
+            foreach (e; src)
+                write(e, value, 40);
+            now += 1_000_000;
+            adopt();
+            near.link.room = 1;
+            near.feed();
+            near.link.room = size_t.max;
+            assert(!tx._increment.empty);
+            unsubscribe(".x.*");
+            subscribe(".x.*");
+            assert(!live(0).sending && !live(0).handle);
+            settle();
+            foreach (i, e; dst)
+                assert(e.latest_record.f64_ == value + 39);
+            check([true, true, true]);
+
+            // a new session numbers its handles afresh
+            near.reset();
+            sync.peers ~= tx;
+            subscribe(".y.c");
+            check([false, false, true]);
+
+            subscribe(".x.*");
+            unsubscribe(".y.c");
+            check([true, true, false]);
+
+            // a destroyed element leaves with its subscription, and one created at its path has its own handle
+            SyncHandle old = tx.handle_of(src[1].eid);
+            EID dead = src[1].eid;
+            destroy(devices, sync, src[1]);
+            src[1].id = StringLit!"gone";
+            {
+                DeviceBuilder builder = devices.open(tconcat("handles-source", cast(uint)kind));
+                src[1] = builder.element("x.b", register_value_format!double());
+                builder.commit();
+            }
+            sync.produce(tx);
+            assert(src[1].eid != dead && tx.handle_of(src[1].eid) != old);
+            check([true, true, false]);
+            unsubscribe(".x.*");
+            assert(tx._live_nodes.empty);
+            near.reset();
         }
     }
 }
