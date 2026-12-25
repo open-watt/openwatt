@@ -216,6 +216,7 @@ nothrow @nogc:
     String desc;
     String display_unit;
 
+    package uint origin;    // orders values stored at one timestamp; the top bit marks one computed elsewhere
     SysTime last_update;
 
     ref const(String) id() const pure
@@ -1699,6 +1700,7 @@ __gshared Array!ElementLifecycleHandler _on_element_lifecycle;
 __gshared Array!(Element*) g_historical_elements;
 __gshared uint g_commit_depth;
 __gshared Array!SampleUpdate g_pending_updates;
+__gshared uint g_last_origin;
 __gshared Delivery* g_delivery;
 
 struct Delivery
@@ -1714,6 +1716,7 @@ void submit(ref SampleUpdate update, bool batch)
 {
     if (!update.element.has_subscribers)
         return;
+    update.element.origin = ++g_last_origin & int.max;
     if (g_commit_depth)
     {
         if (!batch)

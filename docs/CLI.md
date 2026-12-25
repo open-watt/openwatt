@@ -1299,8 +1299,13 @@ when it or anything below it matches. Name it explicitly: `/device/print filter=
 ### `/element/link`
 
 A link keeps two elements' values in step: whichever updates, the other takes its value, and the
-newer of the two wins when the link resolves. Linking two components links every element they
-have in common, as elements appear.
+newer of the two wins when the link resolves. A change at only one end crosses whichever end it is.
+When one device response changes both ends to different values, the last one stored wins (in a Modbus
+response, the higher register) and the other is overwritten. A computed element always wins. The
+overwritten value is written to the device too if it is writable. If the device keeps another value,
+the next poll sees that as a change at one end and carries it back across the link; a device that
+refuses writes to both ends is therefore written on every poll while they differ. Linking two
+components links every element they have in common, as elements appear.
 
 | Command | Syntax | Description |
 | --- | --- | --- |
