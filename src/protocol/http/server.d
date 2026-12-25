@@ -1151,7 +1151,7 @@ unittest
     {
     nothrow @nogc:
         uint heads, messages;
-        size_t length;
+        size_t length, fields;
         bool credentials;
 
         int head(ref const HTTPMessage, out StreamingChunkHandler)
@@ -1163,6 +1163,7 @@ unittest
         {
             ++messages;
             length = message.content.length;
+            fields = message.headers.length;
             credentials = message.username == "a" && message.password == "b";
             return 0;
         }
@@ -1191,6 +1192,66 @@ unittest
 
     // header names match in any case, as do the coding and the auth scheme
     assert(parse("POST / HTTP/1.1\r\ncontent-length: 3\r\nAUTHORIZATION: basic YTpi\r\n\r\nabc") == 0 && sink.messages == 1 && sink.length == 3 && sink.credentials);
+
+    // a body has one length or the request is refused, before a handler hears of it
+    enum post = "POST / HTTP/1.1\r\n";
+    enum chunked = "Transfer-Encoding: chunked\r\n";
+    foreach (const(char)[] bad; ["Content-Length: -1\r\n", "Content-Length: +3\r\n", "Content-Length: 3x\r\n", "Content-Length: 0x3\r\n", "Content-Length:\r\n",
+                                 "Content-Length: 18446744073709551616\r\n", "Content-Length: 3, 3\r\n", "Content-Length: 3\r\nContent-Length: 4\r\n",
+                                 "Content-Length: 3\r\n" ~ chunked, chunked ~ "content-length: 3\r\n", chunked ~ chunked,
+                                 "Transfer-Encoding: gzip, chunked\r\n", "Transfer-Encoding: identity\r\n", "Transfer-Encoding: xchunked\r\n",
+                                 "Content-Length : 3\r\n", "X: a\nContent-Length: 3\r\n"])
+        assert(parse(post, bad, "\r\n", "abc") < 0 && sink.heads == 0 && sink.messages == 0, bad);
+    static if (size_t.sizeof == 4)
+        assert(parse(post, "Content-Length: 4294967299\r\n\r\nabc") < 0);
+    assert(parse("POST / HTTP/1.0\r\n", chunked, "\r\n") < 0 && sink.heads == 0);
+    assert(parse("HEAD / HTTP/1.1\r\nContent-Length: 3\r\n\r\nabc") < 0 && parse("HEAD / HTTP/1.1\r\n", chunked, "\r\n") < 0);
+    assert(parse("HEAD / HTTP/1.1\r\nContent-Length: 0\r\n\r\n") == 0 && sink.messages == 1);
+    assert(parse(post, "Content-Length: 3\r\nContent-Length: 3\r\n\r\nabc") == 0 && sink.length == 3);
+
+    foreach (const(char)[] bad; ["-1", "+3", "", "3;x", "10000000000000003"])
+        assert(parse(post, chunked, "\r\n", bad, "\r\nabc\r\n") < 0 && sink.messages == 0, bad);
+    static if (size_t.sizeof == 4)
+        assert(parse(post, chunked, "\r\n100000003\r\nabc\r\n") < 0);
+
+    // a request's field name is a token, and its value holds no control character but a tab
+    enum chunk = "\r\n3\r\nabc\r\n0\r\n";
+    foreach (const(char)[] bad; [": a\r\n", " : a\r\n", "X : a\r\n", "X\t: a\r\n", "X Y: a\r\n", "X\x01: a\r\n", "X\x7F: a\r\n", "X\x80: a\r\n", "X\r\n",
+                                 "X: a\0b\r\n", "X: \x01\r\n", "X: a\x0B\r\n", "X: a\x1F\r\n", "X: a\x7Fb\r\n", "X: a\rb\r\n", "X: a\r\r\n", "X:\n a\r\n"])
+    {
+        assert(parse(post, bad, "\r\n") < 0 && sink.heads == 0 && sink.messages == 0, bad);
+        assert(parse(post, chunked, chunk, bad, "\r\n") < 0 && sink.messages == 0, bad);
+    }
+    foreach (c; `"(),/;<=>?@[\]{}`)
+        assert(parse(post, "X", (&c)[0 .. 1], ": a\r\n\r\n") < 0 && sink.heads == 0);
+    assert(parse(post, "!#$%&'*+-.^_`|~09azAZ: a\tb\x80\xFF\r\nX:\r\n\r\n") == 0 && sink.messages == 1 && sink.fields == 2);
+
+    // a trailer never joins the headers, nor alters what they said
+    foreach (const(char)[] late; ["Authorization: Basic YTpi\r\n", "Host: b\r\n", "Origin: b\r\n", "Content-Encoding: gzip\r\n", "Content-Encoding: x-unknown\r\n", "Content-Type: text/html\r\n",
+                                  "Content-Length: 9\r\n", "Transfer-Encoding: gzip\r\n", "Host: b\r\nContent-Length: 0\r\n"])
+    {
+        assert(parse(post, "transfer-encoding: Chunked\r\n", chunk, late, "\r\n") == 0 && sink.messages == 1, late);
+        assert(sink.length == 3 && sink.fields == 1 && !sink.credentials, late);
+        assert(parse("HTTP/1.1 200 OK\r\n", chunked, chunk, late, "\r\n") == 0 && sink.messages == 1 && sink.length == 3 && sink.fields == 1, late);
+    }
+
+    // but it counts toward the same limits
+    Array!char half;
+    foreach (_; 0 .. 64)
+        half ~= "X: a\r\n";
+    assert(parse(post, chunked, chunk, half[], half[0 .. $ - 6], "\r\n") == 0 && sink.messages == 1 && sink.fields == 1);
+    assert(parse(post, chunked, chunk, half[], half[], "\r\n") < 0 && sink.messages == 0);
+    char[8192] wide = 'x';
+    assert(parse(post, chunked, chunk, "X:", wide[], "\r\n\r\n") < 0 && sink.messages == 0);
+
+    // a response is read more loosely: chunked may repeat and wins over any length, identity says nothing, and a name may be padded
+    enum abc = "\r\n3\r\nabc\r\n0\r\n\r\n";
+    foreach (const(char)[] odd; ["Content-Length : 9\r\n", "Content-Length: -1\r\n", "Content-Length: 3\r\nContent-Length: 4\r\n", chunked, "Transfer-Encoding: identity\r\n", "X Y: \x01\r\n"])
+        assert(parse("HTTP/1.1 200 OK\r\n", odd, chunked, abc) == 0 && sink.messages == 1 && sink.length == 3, odd);
+    assert(parse("HTTP/1.0 200 OK\r\n", chunked, abc) == 0 && sink.length == 3);
+    assert(parse("HTTP/1.1 200 OK\r\nTransfer-Encoding: identity\r\nContent-Length: 3\r\n\r\nabc") == 0 && sink.messages == 1 && sink.length == 3);
+    foreach (const(char)[] bad; ["Content-Length: -1\r\n", "Content-Length: 3\r\nContent-Length: 4\r\n", "Transfer-Encoding: gzip, chunked\r\n"])
+        assert(parse("HTTP/1.1 200 OK\r\n", bad, "\r\nabc") < 0 && sink.messages == 0, bad);
 }
 
 // an upgrade is answered whatever the client offers with it, and nothing it sends reaches an assert
