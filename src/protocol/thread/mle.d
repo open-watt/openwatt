@@ -8,6 +8,7 @@ import urt.digest.sha;
 import urt.endian;
 
 import router.iface.sixlowpan : LowpanContexts;
+import router.iface.wpan : wpan_no_short_address;
 
 nothrow @nogc:
 
@@ -129,6 +130,14 @@ ubyte[8] thread_routable_prefix(ref const ubyte[16] network_key)
     return prefix;
 }
 
+// What a device's addresses end in on this network. It stays the same over a restart, so a device can tell what it left behind.
+ubyte[8] thread_mesh_iid(ref const ubyte[16] network_key, ulong device)
+{
+    ubyte[8] message = device.nativeToBigEndian;
+    ubyte[32] digest = hmac!SHA256Context(network_key[], message[]);
+    return digest[0 .. 8];
+}
+
 // Network data (Thread 1.1, 5.18) tells the devices of a network of the way out of it: a prefix to take addresses in,
 // what number stands for it in compressed headers, and the router to it, and to all else where that is a gateway.
 ubyte[22] thread_network_data(ref const ubyte[8] prefix, ubyte context, ushort rloc16, bool gateway) pure
@@ -147,37 +156,64 @@ ubyte[22] thread_network_data(ref const ubyte[8] prefix, ubyte context, ushort r
 // where devices register their services
 ubyte[27] thread_srp_service(ushort rloc16, ref const ubyte[16] address, ushort port) pure
 {
-    ubyte[27] data = [NetworkDataTlv.service << 1 | 1, 25, 0x80, 1, 0x5D, NetworkDataTlv.server << 1 | 1, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    ubyte[27] data = [NetworkDataTlv.service << 1 | 1, 25, 0x80, srp_service[0], srp_service[1], NetworkDataTlv.server << 1 | 1, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     data[7 .. 9] = rloc16.nativeToBigEndian;
     data[9 .. 25] = address;
     data[25 .. 27] = port.nativeToBigEndian;
     return data;
 }
 
-// Returns the prefix to take an address in, or null.
-const(ubyte)[] thread_read_network_data(const(ubyte)[] data, ref LowpanContexts contexts, out bool gateway) pure
+// what network data says of the ways out of the network
+struct NetworkWays
 {
-    const(ubyte)[] found;
+    const(ubyte)[] prefix;      // to take an address in, the least where there are more, or null
+    bool gateway;
+    ubyte flags;                // of the entry for the device that asks, or none
+    ushort srp_port;            // where that device takes registrations, or 0
+    ushort former = wpan_no_short_address;  // where it took them before a restart
+}
+
+NetworkWays thread_read_network_data(const(ubyte)[] data, ushort rloc16, ref const ubyte[8] mesh_iid, ref LowpanContexts contexts) pure
+{
+    NetworkWays ways;
     while (data.length >= 2 && data.length - 2 >= data[1])
     {
-        const(ubyte)[] prefix = data[2 .. 2 + data[1]];
-        bool is_prefix = data[0] >> 1 == NetworkDataTlv.prefix;
+        const(ubyte)[] prefix = data[2 .. 2 + data[1]], about;
+        uint kind = data[0] >> 1;
         data = data[2 + prefix.length .. $];
-        if (!is_prefix || prefix.length < 10 || prefix[1] != 64)
-            continue;
-        const(ubyte)[] about = prefix[10 .. $];
-        prefix = prefix[2 .. 10];
+        if (kind == NetworkDataTlv.prefix && prefix.length >= 10 && prefix[1] == 64)
+        {
+            about = prefix[10 .. $];
+            prefix = prefix[2 .. 10];
+        }
+        else if (kind == NetworkDataTlv.service && prefix.length >= 3 && prefix[0] & 0x80 && prefix[1 .. 3] == srp_service[])
+            about = prefix[3 .. $];
         while (about.length >= 2 && about.length - 2 >= about[1])
         {
             const(ubyte)[] value = about[2 .. 2 + about[1]];
             uint type = about[0] >> 1;
             about = about[2 + value.length .. $];
-            if (type == NetworkDataTlv.border_router && value.length >= 4)
+            if (type == NetworkDataTlv.server)
             {
-                if (value[2] & BorderRouter.gateway)
-                    gateway = true;
-                if (value[2] & BorderRouter.slaac && value[2] & BorderRouter.on_mesh && !found)
-                    found = prefix;
+                if (value.length != 20)
+                    continue;
+                if (value[0 .. 2] == rloc16.nativeToBigEndian)
+                    ways.srp_port = value[18 .. 20].bigEndianToNative!ushort;
+                else if (value[10 .. 18] == mesh_iid)
+                    ways.former = value[0 .. 2].bigEndianToNative!ushort;
+            }
+            else if (type == NetworkDataTlv.border_router)
+            {
+                for (; value.length >= 4; value = value[4 .. $])
+                {
+                    if (value[0 .. 2] == rloc16.nativeToBigEndian)
+                        ways.flags = value[2];
+                    if (value[2] & BorderRouter.gateway)
+                        ways.gateway = true;
+                    if (value[2] & BorderRouter.slaac && value[2] & BorderRouter.on_mesh &&
+                        (!ways.prefix || prefix[0 .. 8].bigEndianToNative!ulong < ways.prefix[0 .. 8].bigEndianToNative!ulong))
+                        ways.prefix = prefix;
+                }
             }
             else if (type == NetworkDataTlv.context && value.length >= 1)
             {
@@ -186,7 +222,7 @@ const(ubyte)[] thread_read_network_data(const(ubyte)[] data, ref LowpanContexts 
             }
         }
     }
-    return found;
+    return ways;
 }
 
 // null where the TLV is absent or the list is malformed before it
@@ -222,6 +258,8 @@ enum NetworkDataTlv : ubyte
     service = 5,
     server = 6,
 }
+
+static immutable ubyte[2] srp_service = [1, 0x5D];      // its length and number
 
 enum BorderRouter : ubyte
 {
@@ -269,12 +307,22 @@ unittest
     foreach (length; 0 .. data.length + 1)
     {
         LowpanContexts contexts;
-        bool gateway;
-        const(ubyte)[] found = thread_read_network_data(data[0 .. length], contexts, gateway);
+        NetworkWays ways = thread_read_network_data(data[0 .. length], 0x2C00, server[8 .. 16], contexts);
         bool whole = length == data.length;
-        assert((found == prefix[]) == whole && gateway == whole && contexts.valid == (whole ? 2 : 0));
+        assert((ways.prefix == prefix[]) == whole && ways.gateway == whole && contexts.valid == (whole ? 2 : 0));
+        assert(ways.srp_port == (length >= 27 ? 53535 : 0) && ways.flags == (whole ? data[27 + 16] : 0));
         assert(!whole || contexts.prefix[1] == prefix);
+        assert(ways.former == wpan_no_short_address);
+        ways = thread_read_network_data(data[0 .. length], 0x2C01, server[8 .. 16], contexts);
+        assert(ways.former == (length >= 27 ? 0x2C00 : wpan_no_short_address) && !ways.srp_port);
     }
+
+    // several devices can be the way to one prefix
+    static immutable ubyte[22] shared_ = [NetworkDataTlv.prefix << 1 | 1, 20, 0, 64, 0xFD, 1, 2, 3, 4, 5, 6, 7,
+                                          NetworkDataTlv.border_router << 1 | 1, 8, 0x2C, 0x01, 0x31, 0, 0x04, 0x00, 0x33, 0];
+    LowpanContexts none;
+    assert(thread_read_network_data(shared_[], 0x0400, server[8 .. 16], none) == NetworkWays(prefix[], true, 0x33));
+    assert(thread_read_network_data(shared_[], 0x2C01, server[8 .. 16], none).flags == 0x31 && thread_read_network_data(shared_[], 0x2C00, server[8 .. 16], none).flags == 0);
 
     static immutable ubyte[9] tlvs = [MleTlv.mode, 1, 0x0D, MleTlv.active_dataset, 0xFF, 0, 1, 7, MleTlv.status];
     assert(mle_find(tlvs[], MleTlv.mode) == tlvs[2 .. 3] && mle_find(tlvs[], MleTlv.active_dataset) == tlvs[7 .. 8]);
