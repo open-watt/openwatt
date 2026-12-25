@@ -17,6 +17,12 @@ import manager.collection;
 import manager.features : has;
 
 import protocol.dns.message;
+version (mdns)
+{
+    import urt.string : ieq;
+    import protocol.dns.mdns;
+    import router.iface.ethernet : EthernetStation;
+}
 version (tcp)
 {
     import urt.mem.pagepool : Page, page_alloc;
@@ -37,8 +43,7 @@ alias DNSReplyHandler = void delegate(const(ubyte)[] reply) nothrow @nogc;
 // `handler` never runs inside this call, and the request is already freed when it does.
 DNSRequest* dns_resolve(const(char)[] name, AddressFamily family, DNSHandler handler)
 {
-    InetAddress[max_dns_servers] servers = void;
-    if (!name.length || !dns_servers(servers))
+    if (!name.length)
         return null;
     if (name[$ - 1] == '.')
         name = name[0 .. $ - 1];
@@ -51,6 +56,14 @@ DNSRequest* dns_resolve(const(char)[] name, AddressFamily family, DNSHandler han
     ubyte[max_query] buffer = void;
     DNSWriter query = DNSWriter(buffer[], 0, DNSFlags.RD);
     query.question(w.data, family == AddressFamily.ipv6 ? DNSType.AAAA : DNSType.A, DNSClass.IN);
+    version (mdns)
+    {
+        if (name.length > 6 && name[$ - 6 .. $].ieq(".local"))
+            return ask_links(query.message(), handler);
+    }
+    InetAddress[max_dns_servers] servers = void;
+    if (!dns_servers(servers))
+        return null;
     DNSRequest* request = start(query.message());
     request._on_addresses = handler;
     return request;
@@ -68,6 +81,8 @@ DNSRequest* dns_forward(const(ubyte)[] query, DNSReplyHandler handler)
 void dns_cancel(DNSRequest* request)
 {
     g_app.cancel(&request.next_attempt);
+    version (mdns)
+        g_app.cancel(&request.links_done);
     request.release();
 }
 
@@ -98,6 +113,12 @@ private:
     {
         TCPConnection* _connection;
         Array!ubyte _received;
+    }
+    version (mdns)
+    {
+        LinkLookup* _lookups;
+        InetAddress[max_addresses] _found;
+        ubyte _num_found;
     }
 
     void next_attempt(MonoTime)
@@ -185,6 +206,50 @@ private:
             if (check_reply(reply) != 0)
                 return next_attempt(getTime());
             complete(reply);
+        }
+    }
+
+    version (mdns)
+    {
+        void link_result(ref const MDNSResult result)
+        {
+            size_t type = _length - 4;
+            if (!result.ttl || result.type != _query[type + 1] || !wire_equal(result.name, _query[12 .. type]) || _num_found == max_addresses)
+                return;
+            InetAddress address;
+            if (result.type == DNSType.AAAA)
+            {
+                IPv6Addr a = read_aaaa(result.data);
+                address = InetAddress(a, 0, 0, a.is_link_local ? result.link.scope_id : 0);
+            }
+            else if (result.data.length == 4)
+                address = InetAddress(IPAddr(result.data[0 .. 4]), 0);
+            else
+                return;
+            foreach (ref known; _found[0 .. _num_found])
+                if (known == address)
+                    return;
+            _found[_num_found++] = address;
+            if (_num_found == 1)
+                g_app.schedule(getTime(), &links_done); // the rest of this packet may hold more
+        }
+
+        void link_ended()
+        {
+            for (LinkLookup* l = _lookups; l; l = l.next)
+                if (l.request)
+                    return;
+            if (!_num_found)
+                g_app.schedule(getTime(), &links_done);
+        }
+
+        void links_done(MonoTime)
+        {
+            InetAddress[max_addresses] found = _found;
+            size_t n = _num_found;
+            DNSHandler handler = _on_addresses;
+            release();
+            handler(found[0 .. n]);
         }
     }
 
@@ -293,16 +358,67 @@ private:
             _connection = null;
             _received.clear();
         }
+        version (mdns)
+        {
+            while (LinkLookup* l = _lookups)
+            {
+                _lookups = l.next;
+                mdns.cancel(l.request);
+                free(l);
+            }
+        }
     }
 }
 
 
 private:
 
+version (mdns)
+{
+    struct LinkLookup
+    {
+    nothrow @nogc:
+        LinkLookup* next;
+        DNSRequest* owner;
+        MDNSRequest* request;
+
+        void result(const(MDNSResult)* r)
+        {
+            if (r)
+                return owner.link_result(*r);
+            request = null;
+            owner.link_ended();
+        }
+    }
+
+    DNSRequest* ask_links(const(ubyte)[] query, DNSHandler handler)
+    {
+        DNSRequest* request = alloc!DNSRequest();
+        request._query[0 .. query.length] = query[];
+        request._length = cast(ushort)query.length;
+        request._on_addresses = handler;
+        foreach_ether_station((EthernetStation station)
+        {
+            if (!station.running)
+                return;
+            LinkLookup* l = alloc!LinkLookup();
+            l.owner = request;
+            l.request = mdns.request(query[12 .. $ - 4], cast(DNSType)query[$ - 3], station, local_timeout, &l.result);
+            l.next = request._lookups;
+            request._lookups = l;
+        });
+        if (request._lookups)
+            return request;
+        free(request);
+        return null;
+    }
+}
+
 enum ushort dns_port = 53;
 enum uint max_rounds = 2;
 enum uint first_timeout = 2; // seconds; doubles each time round the servers
 enum Duration tcp_timeout = 5.seconds;
+enum Duration local_timeout = 3.seconds;
 enum uint max_port_draws = 8; // the host may use or reserve a port
 enum size_t max_addresses = 4;
 enum size_t max_aliases = 8;
@@ -564,6 +680,7 @@ public void test_dns_client()
     nothrow @nogc:
         uint calls;
         size_t found;
+        InetAddress last;
         DNSRequest* next;
         bool again;
 
@@ -573,6 +690,8 @@ public void test_dns_client()
         {
             ++calls;
             found = addresses.length;
+            if (found)
+                last = addresses[0];
             if (again)
                 next = dns_resolve("next.test", AddressFamily.ipv4, &resolved);
             again = false;
@@ -726,6 +845,66 @@ public void test_dns_client()
     assert(request && sink.calls == 2);
     expire(request);
     assert(sink.calls == 3 && sink.found == 0);
+
+    version (mdns)
+    {
+        MDNSServer responder = Collection!MDNSServer().create("dns-client-test");
+        for (uint i = 0; !responder.running; ++i)
+        {
+            assert(i < 100);
+            sleep(10.msecs);
+            g_app.process_due();
+            Collection!MDNSServer().update_all();
+        }
+        set_dns_servers(null);
+        request = dns_resolve("Lamp.local.", AddressFamily.ipv6, &sink.resolved);
+        assert(request);
+        static immutable ubyte[] lamp = cast(immutable(ubyte)[])("\x00\x00\x84\x00\x00\x00\x00\x03\x00\x00\x00\x00\x04lamp\x05local\x00\x00\x1C\x80\x01\x00\x00\x00\x78\x00\x10\xFE\x80\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x09" ~
+            "\xC0\x0C\x00\x1C\x80\x01\x00\x00\x00\x00\x00\x10\x20\x01\x0D\xB8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x08" ~
+            "\xC0\x0C\x00\x01\x80\x01\x00\x00\x00\x78\x00\x04\xC0\x00\x02\x09");
+        InetAddress from = InetAddress(IPv6Addr(0xfe80, 0, 0, 0, 0, 0, 0, 9), mdns_port), group = InetAddress(mdns_address, mdns_port);
+        link.send_udp(lamp, from, group);
+        assert(sink.calls == 3);
+        g_app.process_due();
+        assert(sink.calls == 4 && sink.found == 1 && sink.last._a.ipv6.scope_id == link.scope_id);
+        request = dns_resolve("lamp.local", AddressFamily.ipv4, &sink.resolved);
+        dns_cancel(request);
+        link.send_udp(lamp, from, group);
+        g_app.process_due();
+        assert(sink.calls == 4);
+        request = dns_resolve("lamp.local", AddressFamily.ipv6, &sink.resolved);
+        link.send_udp(lamp, from, group);
+        dns_cancel(request);
+        g_app.process_due();
+        assert(sink.calls == 4, "cancelled with its answer waiting");
+
+        DNSTestLink other = Collection!DNSTestLink().create("dns-client-test-other");
+        g_app.process_due();
+        request = dns_resolve("lamps.local", AddressFamily.ipv6, &sink.resolved);
+        assert(request._lookups && request._lookups.next, "one for each link");
+        other.destroy();
+        g_app.process_due();
+        assert(sink.calls == 4, "the other link may still answer");
+        static immutable ubyte[] lamps = cast(immutable(ubyte)[])"\x00\x00\x84\x00\x00\x00\x00\x01\x00\x00\x00\x00\x05lamps\x05local\x00\x00\x1C\x80\x01\x00\x00\x00\x78\x00\x10\xFE\x80\x00\x00\x00\x00\x00\x00\x01\x02\x03\x04\x05\x06\x07\x08";
+        link.send_udp(lamps, from, group);
+        g_app.process_due();
+        assert(sink.calls == 5 && sink.found == 1);
+        assert(sink.last == InetAddress(IPv6Addr(0xfe80, 0, 0, 0, 0x102, 0x304, 0x506, 0x708), 0, 0, link.scope_id), "from an odd offset");
+
+        request = dns_resolve("nobody.local", AddressFamily.ipv6, &sink.resolved);
+        for (auto l = request._lookups; l; l = l.next)
+        {
+            assert(sink.calls == 5);
+            mdns.cancel(l.request);
+            l.result(null);
+            g_app.process_due();
+            if (sink.calls == 6)
+                break;
+        }
+        assert(sink.calls == 6 && sink.found == 0, "every link gave up, reported once");
+        responder.destroy();
+        Collection!MDNSServer().update_all();
+    }
 
     listener.close();
     stream.destroy();

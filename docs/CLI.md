@@ -1503,7 +1503,9 @@ desktop hosts use the operating system's resolver for those.
   server in turn, twice, waiting 2 seconds for a reply the first time and 4 the
   second.
 
-`.local` names are not looked up over multicast.
+`.local` names are asked for over multicast DNS instead, on every running Ethernet-like interface for up
+to 3 seconds. This needs a `/protocol/mdns/server` but no DNS server, and only finds devices that use
+multicast DNS over IPv6; they may still answer with an IPv4 address.
 
 ```
 /protocol/dns/set servers=192.168.1.1,1.1.1.1
