@@ -1682,7 +1682,7 @@ private Variant device_display_value(const(Element)* e)
     return value;
 }
 
-static if (has!"automation" || has!"mqtt") unittest
+static if (has!"automation" || has!"mqtt" || has!"tesla_vehicle") unittest
 {
     // A second application startup fails on Windows, regardless of test order.
     auto app = create_application();
@@ -1697,6 +1697,11 @@ static if (has!"automation" || has!"mqtt") unittest
     {
         import protocol.ip : test_udp6_links;
         test_udp6_links();
+    }
+    static if (has!"tesla_vehicle")
+    {
+        import protocol.tesla.vehicle_session : test_failed_requests;
+        test_failed_requests();
     }
 }
 
