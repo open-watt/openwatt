@@ -99,7 +99,7 @@ from the [README](../README.md); outstanding work is in [TODO.md](../TODO.md).
 | Bouffalo BL808 and BL618 | WIP | Bare-metal D runtime, dual-core IPC, WiFi on the M0 coprocessor. |
 | Beken BK7231N/T | WIP | Switch tier; station associates. |
 | Beken BK7258 | WIP | Bare metal on one of the three cores: console, GPIO, watchdog, a flash filesystem, a Wi-Fi station and access point on 2.4 GHz, and Bluetooth LE. `BOARD=nicemcu-wb5e`. |
-| Beken BK7239N | WIP | Bare metal: console, GPIO, PWM, watchdog and a flash filesystem. The radio is not supported yet. `BOARD=nicemcu-bw05s`. |
+| Beken BK7239N | WIP | Bare metal: console, GPIO, PWM, watchdog, a flash filesystem, and a Wi-Fi station and access point on 2.4 and 5 GHz. `BOARD=nicemcu-bw05s`. |
 | STM32 F4, F7, H7 | Alpha | The H7 runs on the DevEBox board (`BOARD=devebox-h7xx-m`): console, a TLSF pool per memory bank with an uncached DMA pool, and ROM DFU recovery from a button or the console. F4 and F7 build but have not run. |
 | RP2350, esp8266 | Alpha | Build targets present; bring-up in progress. |
 | MikroTik hEX S (MT7621A) | Alpha | Five copper switch ports and SFP. Hardware unit tests pass. RouterBOOT RAM netboot and boot-mode CLI. |

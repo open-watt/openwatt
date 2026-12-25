@@ -316,8 +316,8 @@ jobs:
         run: sh third_party/urt/tools/fetch_ameba_sdk.sh third_party/urt/.ameba-sdk
 
       - name: Fetch Beken IDK files
-        if: matrix.platform == 'bk7258'
-        run: sh third_party/urt/tools/fetch_beken_idk.sh third_party/urt/.bk-idk
+        if: matrix.platform == 'bk7258' || matrix.platform == 'bk7239n'
+        run: sh third_party/urt/tools/fetch_beken_idk.sh third_party/urt/.bk-idk/${{ matrix.platform }} ${{ matrix.platform }}
 
       - name: Build and measure image
         id: measure

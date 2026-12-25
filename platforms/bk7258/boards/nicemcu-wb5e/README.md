@@ -3,8 +3,8 @@
 Run `make BOARD=nicemcu-wb5e CONFIG=release` from the repository root with the
 pinned uRT submodule, LDC, arm-none-eabi GCC and picolibc installed. The radio is
 built from Beken's IDK, which is not part of this repository. Fetch it once with
-`sh third_party/urt/tools/fetch_beken_idk.sh third_party/urt/.bk-idk`, or add
-`BK7258_WLAN=0` to build without a radio.
+`sh third_party/urt/tools/fetch_beken_idk.sh third_party/urt/.bk-idk/bk7258 bk7258`,
+or add `BK7258_WLAN=0` to build without a radio.
 
 The build produces `bin/bk7258_nicemcu-wb5e_release/app.bin`, ready for flash
 offset 0x11000: it already carries the CRC the flash controller checks behind
