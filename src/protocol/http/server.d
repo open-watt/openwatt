@@ -36,6 +36,122 @@ version = DebugHTTPServer;
 nothrow @nogc:
 
 
+// An object that answers requests at a URI of an HTTP server, or without one, every request no URI claims.
+abstract class HTTPEndpoint : ActiveObject
+{
+    alias Properties = AliasSeq!(Prop!("http-server", http_server),
+                                 Prop!("uri", uri));
+nothrow @nogc:
+
+    ~this() {}
+
+    this(const CollectionTypeInfo* type_info, CID id, ObjectFlags flags, HTTPMethodSet methods)
+    {
+        super(type_info, id, flags);
+        _methods = methods;
+    }
+
+    final inout(HTTPServer) http_server() inout pure
+        => _server.get;
+    final void http_server(HTTPServer value)
+    {
+        // compared as references, since one whose server is gone reads as null but still names it
+        ObjectRef!HTTPServer server = value;
+        if (_server == server)
+            return;
+        reregister();
+        _server = server;
+        mark_set!(typeof(this), "http-server")();
+    }
+
+    final const(char)[] uri() const pure
+        => _uri[];
+    final void uri(const(char)[] value)
+    {
+        if (_uri[] == value)
+            return;
+        String new_uri = value.make_string();
+        reregister();
+        _uri = new_uri.move;
+        mark_set!(typeof(this), "uri")();
+    }
+
+protected:
+
+    // the newest global endpoint takes the request, and passes what it declines to the next
+    HTTPEndpoint _next_global;
+
+    abstract int handle_request(ref const HTTPMessage request, ref Stream stream, const(ubyte)[] leftover);
+
+    final override bool validate() const pure
+        => _server.get !is null;
+
+    final override CompletionStatus startup()
+    {
+        HTTPServer server = _server.get;
+        if (!_uri)
+        {
+            _next_global = server._global_endpoints;
+            server._global_endpoints = this;
+        }
+        else if (!server.add_uri_handler(_methods, _uri[], &handle_request))
+        {
+            _fail_reason = "uri is already taken";
+            return CompletionStatus.error;
+        }
+        server.subscribe(&server_state_change);
+        _registered = true;
+        return CompletionStatus.complete;
+    }
+
+    override CompletionStatus shutdown()
+    {
+        unregister();
+        return CompletionStatus.complete;
+    }
+
+private:
+    ObjectRef!HTTPServer _server;
+    String _uri;
+    HTTPMethodSet _methods;
+    bool _registered;
+
+    // the state machine's next pass registers again, with whatever the caller sets after this
+    pragma(inline, false)
+    void reregister()
+    {
+        unregister();
+        restart_deferred();
+    }
+
+    pragma(inline, false)
+    void unregister()
+    {
+        if (!_registered)
+            return;
+        _registered = false;
+        HTTPServer server = _server.get;
+        server.remove_uri_handler(_methods, &handle_request);
+        for (HTTPEndpoint* p = &server._global_endpoints; *p; p = &(*p)._next_global)
+        {
+            if (*p !is this)
+                continue;
+            *p = _next_global;
+            _next_global = null;
+            break;
+        }
+        server.unsubscribe(&server_state_change);
+    }
+
+    void server_state_change(ActiveObject, StateSignal signal)
+    {
+        // the handlers outlive a restart of the server, but not the server
+        if (signal == StateSignal.destroyed)
+            reregister();
+    }
+}
+
+
 final class HTTPServer : ActiveObject
 {
 nothrow @nogc:
@@ -177,11 +293,6 @@ nothrow @nogc:
                                      Prop!("max-request-body", max_request_body),
                                      Prop!("allowed-origin", allowed_origin));
 
-    void set_default_request_handler(RequestHandler default_request_handler)
-    {
-        _default_request_handler = default_request_handler;
-    }
-
     // One registration claims a whole set of methods for the prefix, so a handler
     // that answers many (HTTPMethodSet.GET | HTTPMethodSet.HEAD, or `any`) costs
     // one entry rather than one per method.
@@ -213,6 +324,7 @@ nothrow @nogc:
     bool add_uri_handler(HTTPMethod method, const(char)[] uri_prefix, StreamingRequestBegin begin_handler)
         => add_uri_handler(method.method_set, uri_prefix, begin_handler);
 
+    pragma(inline, false)
     void remove_uri_handler(HTTPMethodSet methods, RequestHandler request_handler)
     {
         for (size_t i = 0; i < _handlers.length; )
@@ -252,14 +364,6 @@ nothrow @nogc:
 
     void remove_uri_handler(HTTPMethod method, StreamingRequestBegin begin_handler)
         => remove_uri_handler(method.method_set, begin_handler);
-
-    RequestHandler hook_global_handler(RequestHandler request_handler)
-    {
-        RequestHandler old = _default_request_handler;
-        _default_request_handler = request_handler;
-        return old;
-    }
-
 
 protected:
 
@@ -397,7 +501,7 @@ private:
     ushort _port;
     size_t _max_request_body = 64 * 1024;
     String _allowed_origin;
-    RequestHandler _default_request_handler;
+    HTTPEndpoint _global_endpoints;
 
     TCPServer _server;
     Array!Handler _handlers;
@@ -721,8 +825,8 @@ private:
             ptrdiff_t idx = server.find_handler(request.request_target[], request.method, false);
             if (idx >= 0)
                 result = server._handlers[idx].buffered(request, stream, leftover);
-            else if (server._default_request_handler)
-                result = server._default_request_handler(request, stream, leftover);
+            else if (server._global_endpoints)
+                result = server._global_endpoints.handle_request(request, stream, leftover);
             else
             {
                 HTTPMessage response = create_response(request.http_version, 404, StringLit!"text/plain", status_text(404)[]);
@@ -1141,4 +1245,262 @@ unittest
         server.remove_uri_handler(HTTPMethod.PUT, &upload.begin);
     }
     line.deactivate();
+}
+
+
+version (unittest)
+public void test_handler_release()
+{
+    import urt.string.format : tformat;
+
+    static final class Line : Stream
+    {
+        enum type_name = "http-test-owner-line";
+    nothrow @nogc:
+        ~this() {}
+        this(CID id, ObjectFlags flags = ObjectFlags.none)
+        {
+            super(collection_type_info!Line, id, flags);
+        }
+        override size_t tx_request() const
+            => size_t.max;
+        override void queue_tx_page(Page* page)
+        {
+            output ~= cast(const(char)[])page.data;
+            page_free(page);
+        }
+        void open() { set_state(State.running); }
+        Array!char output;
+    }
+
+    static void pump(T...)()
+    {
+        foreach (_; 0 .. 4)
+            static foreach (U; T)
+                Collection!U().update_all();
+    }
+
+    // with no port a server never listens, but still dispatches
+    static HTTPServer serve()
+        => Collection!HTTPServer().create("test-owner");
+
+    // true when no handler took the request, and the server answered it
+    static bool unclaimed(HTTPServer server, const(char)[] target)
+    {
+        Line line = alloc!Line(CID(2));
+        scope(exit) free(line);
+        HTTPServer.Session session = HTTPServer.Session(server, line, null);
+        session.on_data(line, tformat("GET {0} HTTP/1.1\r\nHost: x\r\n\r\n", target), MonoTime());
+        bool answered = line.output[].startsWith("HTTP/1.1 404 Not Found") && !line.output[].contains("application/json");
+        session.signal_handler(null, StateSignal.offline);
+        return answered;
+    }
+
+    static void check(T)(const(char)[] path)
+    {
+        alias settle = pump!T;
+
+        HTTPServer server = serve();
+        T owner = Collection!T().create("test-owner", ObjectFlags.none, NamedArgument("http-server", server), NamedArgument("uri", path));
+        settle();
+        assert(owner.running && !unclaimed(server, path));
+
+        owner.disabled(true);
+        settle();
+        assert(unclaimed(server, path), T.type_name ~ ": a disabled owner still answers");
+        owner.disabled(false);
+        settle();
+        assert(owner.running && !unclaimed(server, path));
+
+        owner.uri("/moved");
+        settle();
+        assert(owner.running && unclaimed(server, path) && !unclaimed(server, "/moved"));
+
+        T rival = Collection!T().create("test-rival", ObjectFlags.none, NamedArgument("http-server", server), NamedArgument("uri", "/moved"));
+        settle();
+        assert(!rival.running, "two owners hold one uri");
+        rival.destroy();
+        settle();
+        assert(!unclaimed(server, "/moved"));
+
+        HTTPServer other = Collection!HTTPServer().create("test-other");
+        owner.http_server(other);
+        settle();
+        assert(unclaimed(server, "/moved") && !unclaimed(other, "/moved"));
+        owner.http_server(server);
+        settle();
+        assert(!unclaimed(server, "/moved") && unclaimed(other, "/moved"));
+        other.destroy();
+
+        server.destroy();
+        settle();
+        Collection!HTTPServer().update_all();
+        server = serve();
+        settle();
+        assert(owner.running && !unclaimed(server, "/moved"), "a server made again under its name has no handler");
+
+        owner.http_server(server);
+        assert(owner.running, "binding the same server again restarts the owner");
+
+        // a binding changed or cleared while its server is gone does not come back with the server
+        other = Collection!HTTPServer().create("test-other");
+        foreach (HTTPServer next; [other, null])
+        {
+            owner.http_server(server);
+            settle();
+            assert(owner.running && !unclaimed(server, "/moved"));
+            server.destroy();
+            settle();
+            Collection!HTTPServer().update_all();
+            assert(!owner.running && !owner.http_server);
+            if (next)
+                owner.http_server(next);
+            else
+                owner.reset("http-server");
+            server = serve();
+            settle();
+            assert(owner.http_server is next && owner.running == (next !is null), "a cleared binding came back with its server");
+            assert(unclaimed(server, "/moved") && (!next || !unclaimed(next, "/moved")));
+        }
+        other.destroy();
+        owner.http_server(server);
+        settle();
+        assert(owner.running && !unclaimed(server, "/moved"));
+
+        // global handlers chain, and leave in any order
+        rival = Collection!T().create("test-rival", ObjectFlags.none, NamedArgument("http-server", server));
+        T last = Collection!T().create("test-last", ObjectFlags.none, NamedArgument("http-server", server));
+        settle();
+        assert(server._global_endpoints && server._global_endpoints._next_global && !server._global_endpoints._next_global._next_global);
+        rival.destroy();
+        settle();
+        assert(server._global_endpoints && !server._global_endpoints._next_global);
+        last.destroy();
+        owner.destroy();
+        settle();
+        assert(!server._global_endpoints && unclaimed(server, "/moved"));
+
+        server.destroy();
+        Collection!HTTPServer().update_all();
+    }
+
+    version (websocket)
+    {
+        import protocol.http.websocket : WebSocketServer;
+        check!WebSocketServer("/ws");
+    }
+    version (api)
+    {
+        import apps.api : APIManager;
+        import manager.fs : process_file_completions;
+        check!APIManager("/api");
+
+        // a change of binding cancels what is pending, and the API resumes once that has drained
+        HTTPServer server = serve();
+        HTTPServer other = Collection!HTTPServer().create("test-other");
+        APIManager owner = Collection!APIManager().create("test-owner", ObjectFlags.none, NamedArgument("http-server", server), NamedArgument("uri", "/api"));
+        pump!APIManager();
+        foreach (rebind_server; [false, true])
+        {
+            const(char)[] old_uri = rebind_server ? "/moved" : "/api";
+            Line line = alloc!Line(CID(2));
+            HTTPServer.Session* session = alloc!(HTTPServer.Session)(server, line, null);
+            server._sessions ~= session;
+            // a file read cannot be cut short, so the script outlives one shutdown pass
+            enum const(char)[] script = `{"command":":run file=conf/no-such-script"}`;
+            session.on_data(line, tformat("POST {0}/cli/execute HTTP/1.1\r\nHost: x\r\nContent-Length: {1}\r\n\r\n{2}", old_uri, script.length, script), MonoTime());
+            pump!APIManager();
+            assert(owner.running && line.output[].startsWith("HTTP/1.1 200") && !line.output[].contains("result"));
+
+            if (rebind_server)
+                owner.http_server(other);
+            else
+                owner.uri("/moved");
+            HTTPServer target = rebind_server ? other : server;
+            assert(!owner.running && unclaimed(server, old_uri), "the old binding still admits requests");
+            Collection!APIManager().update_all();
+            assert(owner.get("status").asString == "Restarting" && !line.output[].contains("result") && unclaimed(target, "/moved"));
+            bool ended()
+            {
+                Collection!APIManager().update_all();
+                return line.output[].contains(`"result":`);
+            }
+            process_file_completions(&ended);
+            pump!APIManager();
+            assert(line.output[].contains(`"result":`) && line.output[][$ - 5 .. $] == "0\r\n\r\n", "the cancelled command's response never ended");
+            assert(owner.running && unclaimed(server, old_uri) && !unclaimed(target, "/moved"));
+
+            session.signal_handler(null, StateSignal.offline);
+            server._sessions.clear();
+            free(session);
+            free(line);
+        }
+        owner.destroy();
+        pump!APIManager();
+        other.destroy();
+        server.destroy();
+        Collection!HTTPServer().update_all();
+    }
+    version (sync) version (websocket)
+    {
+        import manager.sync.encoder : SyncEncoderKind;
+        import manager.sync.peer : SyncPeer;
+        import manager.sync.ws_server : WebSocketSyncServer;
+
+        static bool connects(HTTPServer server, const(char)[] peer_name, SyncEncoderKind encoder)
+        {
+            Line line = alloc!Line(Collection!Line().allocate_id("test-line"));
+            Collection!Line().add(line);
+            line.open();
+            HTTPServer.Session session = HTTPServer.Session(server, line, null);
+            session.on_data(line, "GET /sync HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n", MonoTime());
+            SyncPeer peer = Collection!SyncPeer().get(peer_name);
+            bool connected = line.output[].startsWith("HTTP/1.1 101") && !session.stream && peer && peer.encoder == encoder;
+            line.destroy();
+            Collection!Stream().update_all();
+            return connected;
+        }
+
+        alias pass = pump!(WebSocketSyncServer, WebSocketServer);
+
+        HTTPServer host = serve();
+        WebSocketServer rival = Collection!WebSocketServer().create("test-rival", ObjectFlags.none, NamedArgument("http-server", host), NamedArgument("uri", "/sync"));
+        WebSocketSyncServer sync = Collection!WebSocketSyncServer().create("test-sync", ObjectFlags.none, NamedArgument("http-server", host), NamedArgument("uri", "/sync"));
+        pass();
+        assert(!sync.running && sync.get("status").asString == "uri is already taken");
+
+        rival.destroy();
+        for (MonoTime deadline = getTime() + 5.seconds; !sync.running && getTime() < deadline; )
+            pass();
+        assert(sync.running && sync.get("status").asString == "Running");
+        assert(connects(host, "test-sync1", SyncEncoderKind.json));
+
+        Collection!WebSocketServer().get("test-sync-ws").disabled(true);
+        assert(!sync.running, "a sync server outlives its listener");
+        pass();
+        assert(sync.running);
+        Collection!WebSocketServer().get("test-sync-ws").destroy();
+        assert(!sync.running);
+        pass();
+        assert(sync.running);
+
+        sync.encoder(SyncEncoderKind.binary);
+        Collection!WebSocketServer().update_all();
+        // keeps the replacement from reusing the address of the one just freed
+        rival = Collection!WebSocketServer().create("test-rival", ObjectFlags.none, NamedArgument("http-server", host), NamedArgument("uri", "/other"));
+        pass();
+        assert(sync.running && connects(host, "test-sync2", SyncEncoderKind.binary), "the replaced endpoint is unreachable");
+
+        sync.destroy();
+        assert(unclaimed(host, "/sync"));
+        sync = Collection!WebSocketSyncServer().create("test-sync", ObjectFlags.none, NamedArgument("http-server", host), NamedArgument("uri", "/sync"));
+        pass();
+        assert(sync.running && connects(host, "test-sync1", SyncEncoderKind.json), "a new endpoint cannot have the released uri");
+
+        sync.destroy();
+        rival.destroy();
+        pump!(WebSocketSyncServer, WebSocketServer, SyncPeer, BaseInterface);
+        host.destroy();
+        Collection!HTTPServer().update_all();
+    }
 }

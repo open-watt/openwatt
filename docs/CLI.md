@@ -1786,6 +1786,22 @@ children, including children received later over sync. Resolution occurs before
 the next topology rebuild. Device/subtree removal and recreation remain separate
 lifecycle work in `TODO.md`.
 
+### `/apps/api`
+
+The HTTP API answers JSON requests beneath a URI prefix on an HTTP server.
+
+| Property | Values | Default | Description |
+| --- | --- | --- | --- |
+| `http-server` | HTTP server | none | The `/protocol/http/server` to bind on. |
+| `uri` | path | empty | Prefix the API answers under. Empty takes every request no other handler claims. |
+
+While another handler holds the same `uri` on that server, the API is not running and its status is
+`uri is already taken`. It retries with backoff, at most a minute apart.
+
+Changing `uri` or `http-server` restarts a running API. The old binding stops answering at once,
+commands still running from `/cli/execute` are cancelled, and the API answers at the new binding when
+they have ended.
+
 ### `/apps/ota`
 
 On supported platforms, `reboot-delay` sets the delay between a successful upload and
@@ -1988,6 +2004,11 @@ transport browser clients use. Requires HTTP in the build.
 | `http-server` | HTTP server | none | The `/protocol/http/server` to bind on. |
 | `uri` | path | none | URI the WebSocket upgrade is accepted at. |
 | `encoder` | `json`, `binary` | `json` | Encoding for spawned peers. |
+
+The server is Running only while its listener, a dynamic `/protocol/websocket/server` named `<name>-ws`,
+is running. While another handler holds the same `uri` on that HTTP server, the status is
+`uri is already taken`; the listener retries with backoff, at most a minute apart. If the listener stops
+later, the server closes its peers and starts a new one, as it does when a property above changes.
 
 ### `/sync` commands
 
