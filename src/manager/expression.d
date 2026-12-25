@@ -107,6 +107,7 @@ struct EvalContext
     Component root;
     Map!(String, Variant)* locals;
     Map!(const(Expression)*, Variant)* sub_results;
+    Variant delegate(const(char)[] path) nothrow @nogc variable;    // resolves variables in place of locals
     bool types_only;    // element refs evaluate as format exemplars, not current values
 }
 
@@ -434,6 +435,8 @@ nothrow @nogc:
             case Type.str:
                 return Variant(get_str());
             case Type.var:
+                if (ctx.variable)
+                    return ctx.variable(get_str());
                 if (ctx.locals !is null)
                 {
                     const(char)[] path = get_str();
