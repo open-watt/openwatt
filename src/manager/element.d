@@ -135,6 +135,13 @@ private:
 CommitScope open_commit()
     => CommitScope(0);
 
+// for a scope over a whole device response: at the limit, delivers what is stored so far instead of growing the queue
+void bound_commit()
+{
+    if (g_commit_depth == 1 && !g_delivery && g_pending_updates.length >= commit_limit)
+        flush_pending();
+}
+
 struct Subscription
 {
     Subscriber callback;
@@ -216,6 +223,7 @@ nothrow @nogc:
     String desc;
     String display_unit;
 
+    package uint origin;    // orders values stored at one timestamp; the top bit marks one computed elsewhere
     SysTime last_update;
 
     ref const(String) id() const pure
@@ -1695,10 +1703,13 @@ void signal_element_lifecycle(Element* e, ElementLifecycleEvent event)
 
 private:
 
+version (Tiny) enum commit_limit = 32; else enum commit_limit = 128;
+
 __gshared Array!ElementLifecycleHandler _on_element_lifecycle;
 __gshared Array!(Element*) g_historical_elements;
 __gshared uint g_commit_depth;
 __gshared Array!SampleUpdate g_pending_updates;
+__gshared uint g_last_origin;
 __gshared Delivery* g_delivery;
 
 struct Delivery
@@ -1713,6 +1724,10 @@ struct Delivery
 void submit(ref SampleUpdate update, bool batch)
 {
     if (!update.element.has_subscribers)
+        return;
+    update.element.origin = ++g_last_origin & int.max;
+    Subscription* s = update.element._subs;
+    if (s && !s.next && s.callback == update.who && !update.element.has_property_owner)
         return;
     if (g_commit_depth)
     {
@@ -2810,6 +2825,37 @@ unittest
     first.teardown();
     later.teardown();
     survivor.teardown();
+
+    // a bounded scope delivers early at the limit and not before, and never from inside another scope
+    static struct Counter
+    {
+        uint calls;
+        void receive(ref const SampleUpdate) nothrow @nogc { ++calls; }
+    }
+    Counter counter;
+    Element counted;
+    counted.format = register_format(f64_held);
+    counted.subscribe(&counter.receive);
+    begin_commit();
+    foreach (i; 1 .. commit_limit * 2)
+    {
+        counted.write_sample(double(i), from_unix_time_ns(i * 1_000_000));
+        begin_commit();
+        bound_commit();
+        assert(counter.calls == (i > commit_limit ? commit_limit : 0));
+        end_commit();
+        bound_commit();
+        assert(counter.calls == (i >= commit_limit ? commit_limit : 0) && g_pending_updates.length < commit_limit);
+    }
+    end_commit();
+    assert(counter.calls == commit_limit * 2 - 1);
+
+    // a write only its own writer watches is never queued
+    begin_commit();
+    counted.write_sample(0.0, from_unix_time_ns(1_000_000_000), &counter.receive);
+    assert(g_pending_updates.empty);
+    end_commit();
+    counted.teardown();
 
     static struct RemovingObserver
     {
