@@ -153,6 +153,13 @@ holding action, not an answer. Options, cheapest first:
     reset (`running` left in place reads as a watchdog). Bouffalo also has no `system_reset()`:
     its reset needs the vendor's clock-switch sequence from TCM (`GLB_SW_System_Reset`), so its
     fault paths still halt and the crash only ends with a power cycle, which erases the record.
+  - **Mounting runs before the count**: the newest-revision scan mounts the root first, so a crash
+    in Tuya's closed `uf_init`, or in the first reads, still repeats uncounted. Counting earlier
+    needs a rung that boots without storage.
+  - **The secret store load retires damaged revisions on every rung**, so on a mount without rename
+    a delete that always crashes there is counted but no rung avoids it.
+  - **Retiring an unproven revision never leaves the saved rung**: on a mount without rename, if that
+    delete always crashes, the ladder retries it every third crash instead of trying `startup.conf`.
   - **BK7231 and Bouffalo classification is unverified on hardware**: both build with the
     record in place (BK7231N `.persist` after `.bss`; Bouffalo at the top of HBN RAM, one slot
     per BL808 core), but no board was attached. Check that the Beken bootloader and the
@@ -600,7 +607,8 @@ from the build's backend in `FileSystemModule.init`.
   Decide whether a read failure should retire the revision as a bad checksum does.
 - **A leftover `conf/boot.state` outlives a failed delete**: on a mount without atomic replace the
   fixed-format record is migrated into `conf/boot.state.<n>` revisions and deleted after the first
-  revision lands; if that delete fails, a later boot reads the revisions and never looks at it again.
+  revision lands; if that delete fails, or the boot followed a crash and skipped it, a later boot
+  reads the revisions and never looks at it again.
 - **Still on `urt.file`**: `node_id()` in `manager/system.d` (host builds only; it returns
   the id synchronously at boot), and the series container in `manager/ows.d` and
   `manager/record.d` (random-access read/write, pending the db redesign). On embedded builds
