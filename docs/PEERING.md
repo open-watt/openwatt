@@ -151,7 +151,10 @@ Nobody types keys. The fleet forms Zigbee-join style, trust on first use:
   From then on it beacons `adopted` and refuses any claim that cannot prove the key. Proof is
   `hex(HMAC-SHA256(key, member_nonce || cluster))` over the member's per-session hello nonce: the
   key never travels again, and a captured claim cannot replay into a new session. An authority
-  with a key waits for the member's hello before claiming, since it needs the nonce.
+  waits for the member's hello before claiming, since it needs the nonce.
+- **No nonce, no claim.** A node whose secure random source failed says hello without a nonce, and
+  that session neither sends nor accepts a claim, keyed, first adoption or `claim=yes`. No authority
+  claims a member that sent none. The next session draws again.
 - One fleet key shared by a cluster's authorities is what keeps dual-authority hot-hot without an
   election channel.
 - Approval is authority policy, not protocol. `claim=*` auto-adopts every matching factory node; a

@@ -2125,6 +2125,11 @@ fleet key over (the one trust-on-first-use moment), and the member persists its 
 claim that cannot prove the key. `reset` is the factory reset: it clears the allegiance and
 the node is adoptable again immediately.
 
+Fleet claims need a secure random source at both ends. A node without one mints no key and can
+neither claim nor be claimed, `/sync/peer claim=yes` included, with or without `secret`; its other
+sync works as usual.
+The hEX S, hAP ac2 and hAP ax2 have no source.
+
 ```text
 /sync/peering set role=member                      # factory: adopted by whoever claims first
 /sync/peering set role=authority cluster=home claim=*

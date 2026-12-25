@@ -97,8 +97,9 @@ the commit history and linked design documents carry the implementation record.
 
 `aes_gcm_encrypt`/`decrypt` and the ECDH helpers are dispatchers to mbedtls or Windows CNG;
 bare metal has no third branch and returns `unsupported` at runtime. SHA-256 and HMAC do
-have software implementations, and the CSPRNG has hardware backends on Beken and RP2350,
-so randomness is real on those two and absent on every other bare-metal target. An image
+have software implementations, and the CSPRNG has hardware backends on Beken, Bouffalo, RP2350
+and STM32, but none on MT7621, IPQ4018, IPQ6010 or RTL8720. Those cannot mint a fleet key, claim or
+be claimed until urt gains a source for them. An image
 still builds cleanly and then cannot do TLS or a Tesla vehicle session, and nothing says so
 until it is running on a device.
 
@@ -110,6 +111,9 @@ holding action, not an answer. Options, cheapest first:
   `aes_gcm` module, which platforms without a backend drop; `tls` does not yet require one);
 - add a software AES-GCM to urt, which serves every bare-metal target;
 - bring a trimmed mbedtls to bare metal if ECDH is genuinely needed there.
+
+`vehicle_session.d` ignores `crypto_random_bytes` failures. Refuse the command before `++_counter`
+when the GCM nonce, routing address or UUID draw fails, and set `_routing_seeded` only on success.
 
 ## HIGH PRIORITY: saved configuration can lose state on reboot (#665)
 

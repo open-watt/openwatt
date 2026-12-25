@@ -3,6 +3,11 @@
 Client-visible changes land here as dated task sections; UX clients (sync consumers) work
 through them and remove sections as they are absorbed.
 
+## 2026-12-25: a sync `hello` may carry no nonce
+
+- A node with no secure random source (hEX S, hAP ac2, hAP ax2) leaves `nonce` out of the JSON
+  `hello`, and sends it with zero length in the binary one. Do not require it.
+
 ## 2026-12-12 IPv4 connected routes
 
 - Show dynamic connected rows in the IPv4 route table for manual and DHCP

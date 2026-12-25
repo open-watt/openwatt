@@ -68,6 +68,27 @@ enum TxQueue : ubyte
     log,
 }
 
+package bool draw_random(ubyte[] dst)
+{
+    import urt.crypto.random : crypto_random_bytes;
+
+    static __gshared bool failing;
+    bool ok = crypto_random_bytes(dst).succeeded;
+    version (unittest)
+        ok &= !fail_random;
+    if (!ok)
+    {
+        dst[] = 0;
+        if (!failing)
+            log.error("secure random source failed: no fleet key is minted, and new sessions neither send nor accept claims");
+    }
+    failing = !ok;
+    return ok;
+}
+
+version (unittest)
+    package __gshared bool fail_random;
+
 
 class SyncPeer : ActiveObject
 {
@@ -526,6 +547,7 @@ protected:
             return CompletionStatus.error;   // gapped intake; establish from a fresh exchange
         }
 
+        _local_nonce_set = draw_random(_local_nonce);
         _send_failed = false;
         uint gen = begin_burst();
         int hello = encoder_for(_encoder).encode_hello(this);
@@ -901,17 +923,10 @@ package:
     bool             _remote_nonce_set;
     bool             _local_nonce_set;
 
-    // our session nonce, sent in hello; fresh per session (cleared on detach)
-    final const(ubyte)[] local_nonce()
-    {
-        if (!_local_nonce_set)
-        {
-            import urt.crypto.random : crypto_random_bytes;
-            crypto_random_bytes(_local_nonce);
-            _local_nonce_set = true;
-        }
-        return _local_nonce[];
-    }
+    // sent in hello, fresh per session; null when the draw failed, and then the session neither sends nor accepts claims
+    final const(ubyte)[] local_nonce() const pure
+        => _local_nonce_set ? _local_nonce[] : null;
+
     Array!ushort     _ft_sent;           // FormatId -> session ft + 1; 0 = unsent
     uint             _next_ft;
     Array!(const(VoidEnumInfo)*) _enums_sent;
@@ -2645,4 +2660,260 @@ unittest
     Collection!Capture().table.free_pending();
     binary.tick_dirty(d);
     json.tick_dirty(d);
+}
+
+// a session whose nonce draw failed carries data but no claim, in either direction and either encoding
+unittest
+{
+    import urt.encoding : hex_encode;
+    import manager.sync.binary_encoder : BinaryEncoder;
+    import manager.sync.discovery : Neighbor, SyncDiscoveryModule;
+    import manager.sync.json_encoder : JsonEncoder;
+    static if (has!"fs")
+        import manager.fs : delete_file, process_file_completions;
+
+    static final class Capture : BaseInterface
+    {
+        enum type_name = "nonce-capture";
+    nothrow @nogc:
+        ~this() {}
+        this(CID id, ObjectFlags flags = ObjectFlags.none)
+        {
+            super(collection_type_info!Capture, id, flags);
+            _state = State.running;
+            _caps = cast(InterfaceCaps)(InterfaceCaps.reliable | InterfaceCaps.ordered);
+            set_link(true);
+        }
+        override int transmit(Packet* packet, MessageCallback, const(QueuePolicy)*)
+        {
+            scope(exit) packet_free(packet);
+            Array!ubyte bytes;
+            bytes ~= cast(const(ubyte)[])packet.data;
+            frames ~= bytes.move;
+            return 0;
+        }
+        Array!(Array!ubyte) frames;
+    }
+    static final class Peer : SyncPeer
+    {
+    nothrow @nogc:
+        this(CID id, SyncEncoderKind kind, Capture link)
+        {
+            super(id);
+            _encoder = kind;
+            _transport = link;
+            _tx_waiter.handler = &hold;
+            wire = link;
+        }
+        ~this() {}
+        bool hold(BaseInterface) { return true; }
+
+        // a new session, up to its hello
+        void connect(PeerRole role, bool random)
+        {
+            get_module!SyncDiscoveryModule.local_role = role;
+            fail_random = !random;
+            scope(exit) fail_random = false;
+            wire.frames.clear();
+            if (running)
+                restart();
+            do_update();
+            assert(running);
+        }
+        void stop()
+        {
+            disabled(true);
+            do_update();
+        }
+        // hands over the one frame of this kind, if there is one
+        bool send_to(Peer to, Verb verb, const(char)[] kind)
+        {
+            foreach (ref f; wire.frames[])
+            {
+                if (_encoder == SyncEncoderKind.binary ? f[0] != verb : !(cast(const(char)[])f[]).contains(tconcat("\"kind\":\"", kind, '"')))
+                    continue;
+                Array!ubyte frame = f.move;
+                wire.frames.clear();
+                to.deliver_frame(frame[]);
+                return true;
+            }
+            return false;
+        }
+        bool hello_to(Peer to)
+            => send_to(to, Verb.hello, "hello");
+        bool claim_to(Peer to)
+            => send_to(to, Verb.claim, "claim");
+        Capture wire;
+    }
+    static void count_errors(void* context, scope ref const LogMessage msg)
+    {
+        if (msg.severity == Severity.error)
+            ++*cast(uint*)context;
+    }
+
+    SyncModule* sync = get_module!SyncModule;
+    SyncPeeringModule* node = get_module!SyncPeeringModule;   // the member; decoded claims land here
+    SyncDiscoveryModule* disco = get_module!SyncDiscoveryModule;
+    auto saved_encoders = g_encoders;
+    BinaryEncoder binary = alloc!BinaryEncoder(sync);
+    JsonEncoder json = alloc!JsonEncoder(sync);
+    g_encoders[SyncEncoderKind.binary] = binary;
+    g_encoders[SyncEncoderKind.json] = json;
+    Capture near = Collection!Capture().create("nonce-capture-near");
+    Capture far = Collection!Capture().create("nonce-capture-far");
+    uint errors;
+    auto sink = register_log_sink(&count_errors, &errors);
+    immutable bool saved_enabled = node._enabled;
+    immutable PeerRole saved_role = node._role, saved_local_role = disco.local_role;
+    node._enabled = true;
+    node._role = PeerRole.member;
+    scope(exit)
+    {
+        node._enabled = saved_enabled;
+        node._role = saved_role;
+        disco.local_role = saved_local_role;
+        unregister_log_sink(sink);
+        near.destroy();
+        far.destroy();
+        Collection!Capture().table.free_pending();
+        g_encoders = saved_encoders;
+        free(json);
+        free(binary);
+    }
+
+    foreach (kind; [SyncEncoderKind.binary, SyncEncoderKind.json])
+    {
+        Peer member = alloc!Peer(CID(61), kind, near);
+        Peer authority = alloc!Peer(CID(62), kind, far);
+        scope(exit)
+        {
+            member.stop();
+            authority.stop();
+            free(member);
+            free(authority);
+        }
+
+        // one line however many sessions the outage spans, and the last session's nonce is gone
+        member.connect(PeerRole.member, true);
+        ubyte[16] old = member._local_nonce;
+        assert(member.local_nonce().length == 16 && old != typeof(old).init);
+        errors = 0;
+        authority.connect(PeerRole.authority, false);
+        member.connect(PeerRole.member, false);
+        assert(errors == 1 && !member.local_nonce().length && member._local_nonce == typeof(old).init);
+        char[32] hex = void;
+        hex_encode(old[], hex[]);
+        foreach (ref f; near.frames[])
+        {
+            const(char)[] text = cast(const(char)[])f[];
+            assert(!text.contains(cast(const(char)[])old[]) && !text.contains(hex[]) && !text.contains("nonce"));
+        }
+
+        // the receiver had a nonce, and reads this hello as having none
+        authority._remote_nonce_set = true;
+        assert(member.hello_to(authority) && authority.remote_ready);
+        assert(authority._remote_role == PeerRole.member && authority._remote_node_id && authority._remote_segment);
+        assert(!authority._remote_nonce_set);
+        assert(authority.hello_to(member) && member.remote_ready && !member._remote_nonce_set);
+
+        // data still flows
+        encoder_for(kind).encode_sub(authority, "nonce-capture:*");
+        assert(authority.send_to(member, Verb.sub, "sub"));
+        size_t sent = near.frames.length;
+        sync.produce(member);
+        assert(member._bound.length == 2 && near.frames.length >= sent + 2);
+
+        member.connect(PeerRole.member, true);
+        assert(member.local_nonce().length == 16 && member._local_nonce != old);
+        ubyte[16] fresh = member._local_nonce;
+        assert(member.hello_to(authority) && authority._remote_nonce_set && authority._remote_nonce == fresh);
+        member.connect(PeerRole.member, false);
+        assert(errors == 2, "a later outage is reported again");
+
+        // a claim with a configured key, a first adoption, and a claim=yes pair with no key
+        enum Case { keyed, adoption, pair }
+        foreach (c; [Case.keyed, Case.adoption, Case.pair])
+        {
+            authority.claim(c == Case.pair);
+            SyncPeeringModule* fleet = c == Case.pair ? node : alloc!SyncPeeringModule();
+            static if (has!"fs")
+            {
+                // a request in flight holds every save off the disk, where it shows as dirty
+                delete_file(node._allegiance_erase, "conf/peering-test-missing");
+                if (fleet !is node)
+                    delete_file(fleet._allegiance_erase, "conf/peering-test-missing");
+            }
+            scope(exit)
+            {
+                static if (has!"fs")
+                {
+                    node._allegiance_dirty = false;
+                    process_file_completions(() => !node._allegiance_erase.pending && !fleet._allegiance_erase.pending);
+                }
+                if (fleet !is node)
+                    free(fleet);
+                disco.neighbors.clear();
+                node._secret = String();
+                node._allegiance_cluster = String();
+                node._adopted_cluster = String();
+            }
+            fleet._cluster = c == Case.pair ? String() : "home".make_string();
+            if (c == Case.keyed)
+            {
+                fleet._secret = "configured".make_string();
+                node._secret = "configured".make_string();
+            }
+
+            void offer()
+            {
+                if (c == Case.pair)
+                    fleet.claim_sibling(authority, getTime());
+                else
+                    fleet.claim_over(authority, getTime());
+            }
+            bool untouched()
+            {
+                static if (has!"fs")
+                    if (node._allegiance_dirty)
+                        return false;
+                return !node.claimed && !node._allegiance_cluster.length && !node._adopted_cluster.length &&
+                       node._secret[] == (c == Case.keyed ? "configured" : "");
+            }
+
+            authority.connect(PeerRole.authority, true);
+            member.connect(PeerRole.member, false);
+            assert(authority.hello_to(member) && member.hello_to(authority));
+            disco.neighbors.insert(authority._remote_node_id, Neighbor(authority._remote_node_id));
+
+            offer();
+            assert(!authority.claim_to(member), "no claim goes to a peer without a nonce");
+            assert(fleet._secret.length == (c == Case.keyed ? 10 : 0), "and no key is minted for one");
+            static if (has!"fs")
+                assert(!fleet._allegiance_dirty);
+
+            // an authority that claims regardless is refused
+            authority._remote_nonce_set = true;
+            offer();
+            assert(authority.claim_to(member) && untouched());
+
+            // nor does an authority without a nonce of its own offer one, however healthy the member
+            fleet.peer_detached(authority);
+            authority.connect(PeerRole.authority, false);
+            member.connect(PeerRole.member, true);
+            assert(authority.hello_to(member) && member.hello_to(authority) && authority._remote_nonce_set);
+            immutable size_t held = fleet._secret.length;
+            offer();
+            assert(!authority.claim_to(member) && fleet._secret.length == held && untouched());
+
+            authority.connect(PeerRole.authority, true);
+            member.connect(PeerRole.member, true);
+            assert(authority.hello_to(member) && member.hello_to(authority));
+            offer();
+            assert(authority.claim_to(member) && node.claimed);
+            assert(c != Case.adoption || (node._secret[] == fleet._secret[] && node._secret.length == 64 && node._allegiance_cluster[] == "home"));
+            fleet.peer_detached(authority);
+            member.connect(PeerRole.member, true);
+            assert(!node.claimed);
+        }
+    }
 }
