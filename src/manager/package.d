@@ -1682,7 +1682,7 @@ private Variant device_display_value(const(Element)* e)
     return value;
 }
 
-static if (has!"automation" || has!"mqtt") unittest
+static if (has!"automation" || has!"mqtt" || has!"http_binding") unittest
 {
     // A second application startup fails on Windows, regardless of test order.
     auto app = create_application();
@@ -1693,11 +1693,76 @@ static if (has!"automation" || has!"mqtt") unittest
         import protocol.mqtt.ha_discovery : test_ha_discovery;
         test_ha_discovery(app);
     }
+    version (http_binding)
+    {
+        import protocol.http.binding : HTTPClientBinding;
+        app._profiles.insert(StringLit!"http-write-test", Application.ProfileCacheEntry(parse_profile(HTTPClientBinding.http_write_profile)));
+        HTTPClientBinding.test_http_writes();
+    }
+    version (http_client)
+    {
+        import protocol.http.client : HTTPClient;
+        test_dialled_export!HTTPClient(app);
+    }
+    version (websocket)
+    {
+        import protocol.http.websocket : WebSocket;
+        import router.iface : BaseInterface;
+        test_dialled_export!(WebSocket, BaseInterface)(app);
+    }
     version (UseInternalIPStack) version (inet6)
     {
         import protocol.ip : test_udp6_links;
         test_udp6_links();
     }
+}
+
+// a save taken while connected restores the remote, not the stream it dialled
+version (unittest)
+private void test_dialled_export(T, Root = T)(Application app)
+{
+    import manager.expression : NamedArgument;
+    import router.stream : Stream;
+
+    static void remove(T client)
+    {
+        client.destroy();
+        foreach (_; 0 .. 3)
+        {
+            Collection!Root().update_all();
+            Collection!Stream().update_all();
+        }
+        assert(!Collection!T().get("export-test") && !Collection!Stream().get("export-test"));
+    }
+
+    auto client = Collection!T().create("export-test", ObjectFlags.none, NamedArgument("remote", "127.0.0.1:9"));
+    assert(Collection!Stream().get("export-test"));
+    MutableString!0 saved;
+    client.export_config(saved, T.path);
+    assert(saved[].contains("remote=") && !saved[].contains("stream="), saved[]);
+    assert(client.stream is null);
+    remove(client);
+
+    StringSession session = app.console.createSession!StringSession();
+    void replay(const(char)[] line)
+    {
+        Variant result;
+        assert(!app.console.execute(session, line, result));
+        assert(session.getOutput().empty, session.getOutput());
+    }
+    replay(tconcat(T.path, "/add name=export-test disabled=true"));
+    replay(saved[]);
+    client = Collection!T().get("export-test");
+    assert(client && !Collection!Stream().get("export-test"));
+    replay(tconcat(T.path, "/set export-test disabled=false"));
+    Collection!Root().update_all();
+    assert(Collection!Stream().get("export-test"));
+    MutableString!0 restored;
+    client.export_config(restored, T.path);
+    assert(restored[] == saved[], restored[]);
+    app.console.destroy_session(session);
+    remove(client);
+    Collection!Session().update_all();
 }
 
 version (unittest) version (automation)

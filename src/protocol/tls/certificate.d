@@ -357,7 +357,7 @@ private:
         }
 
         AcmeState _acme_state;
-        bool _request_pending;
+        HTTPMessage* _acme_request;     // in flight
         bool _renewing;                 // true when renewal is running in update()
         MonoTime _next_poll_time;
         MonoTime _next_renewal_attempt; // retry backoff for renewal failures
@@ -655,23 +655,15 @@ private:
         // Register challenge endpoint on the HTTP server
         register_challenge_endpoint();
 
-        // Create HTTP client for ACME API requests
-        const(char)[] client_name = Collection!HTTPClient().generate_name(name[]);
-        _acme_client = Collection!HTTPClient().create(
-            client_name, ObjectFlags.dynamic,
-            NamedArgument("remote", "https://acme-v02.api.letsencrypt.org"));
-
-        if (!_acme_client)
+        if (!create_acme_client())
         {
             writeError("Certificate '", name, "': failed to create ACME HTTP client");
             _status = CertStatus.error;
             return CompletionStatus.error;
         }
 
-        _acme_state = AcmeState.need_directory;
         _status = CertStatus.pending;
         _status_msg.concat("ACME: connecting to Let's Encrypt");
-        _request_pending = false;
         version (DebugCertificate)
             writeDebug("Certificate '", name, "': ACME init complete, state -> need_directory");
         writeInfo("Certificate '", name, "': starting ACME workflow for '", _domain, "'");
@@ -700,20 +692,8 @@ private:
             // Re-register challenge endpoint
             register_challenge_endpoint();
 
-            // Create HTTP client for ACME API requests
-            const(char)[] client_name = Collection!HTTPClient().generate_name(name[]);
-            _acme_client = Collection!HTTPClient().create(
-                client_name, ObjectFlags.dynamic,
-                NamedArgument("remote", "https://acme-v02.api.letsencrypt.org"));
-
-            if (!_acme_client)
-            {
+            if (!create_acme_client())
                 renewal_error("failed to create ACME HTTP client");
-                return;
-            }
-
-            _acme_state = AcmeState.need_directory;
-            _request_pending = false;
             return;
         }
 
@@ -747,7 +727,7 @@ private:
 
     void update_acme()
     {
-        if (_request_pending)
+        if (_acme_request)
             return;
 
         if (!_acme_client || !_acme_client.running)
@@ -761,15 +741,13 @@ private:
             case AcmeState.need_directory:
                 version (DebugCertificate)
                     writeDebug("Certificate '", name, "': GET /directory");
-                _request_pending = true;
-                _acme_client.request(HTTPMethod.GET, "/directory", &on_directory_response);
+                _acme_request = _acme_client.request(HTTPMethod.GET, "/directory", &on_directory_response);
                 return;
 
             case AcmeState.need_nonce:
                 version (DebugCertificate)
                     writeDebug("Certificate '", name, "': HEAD ", _new_nonce_url);
-                _request_pending = true;
-                _acme_client.request(HTTPMethod.HEAD, _new_nonce_url[], &on_nonce_response);
+                _acme_request = _acme_client.request(HTTPMethod.HEAD, _new_nonce_url[], &on_nonce_response);
                 return;
 
             case AcmeState.need_account:
@@ -867,13 +845,45 @@ private:
         _challenge_auth = String.init;
     }
 
+    bool create_acme_client()
+    {
+        const(char)[] client_name = Collection!HTTPClient().generate_name(name[]);
+        _acme_client = Collection!HTTPClient().create(
+            client_name, ObjectFlags.dynamic,
+            NamedArgument("remote", "https://acme-v02.api.letsencrypt.org"));
+        if (!_acme_client)
+            return false;
+        _acme_client.subscribe(&acme_client_state);
+        _acme_state = AcmeState.need_directory;
+        return true;
+    }
+
+    HTTPClient release_acme_client()
+    {
+        HTTPClient client = _acme_client;
+        if (client)
+        {
+            client.unsubscribe(&acme_client_state);
+            if (_acme_request)
+                client.cancel(_acme_request);
+        }
+        _acme_request = null;
+        _acme_client = null;
+        return client;
+    }
+
     void destroy_acme_client()
     {
-        if (_acme_client)
-        {
-            _acme_client.destroy();
-            _acme_client = null;
-        }
+        if (HTTPClient client = release_acme_client())
+            client.destroy();
+    }
+
+    void acme_client_state(ActiveObject, StateSignal signal)
+    {
+        if (signal != StateSignal.destroyed)
+            return;
+        release_acme_client();
+        acme_error("HTTP client was removed");
     }
 
     void acme_error(const(char)[] msg)
@@ -900,7 +910,7 @@ private:
 
     int on_directory_response(ref const HTTPMessage response)
     {
-        _request_pending = false;
+        _acme_request = null;
         version (DebugCertificate)
             writeDebug("Certificate '", name, "': directory response status=", response.status_code);
 
@@ -930,7 +940,7 @@ private:
 
     int on_nonce_response(ref const HTTPMessage response)
     {
-        _request_pending = false;
+        _acme_request = null;
         version (DebugCertificate)
             writeDebug("Certificate '", name, "': nonce response status=", response.status_code);
 
@@ -957,7 +967,7 @@ private:
 
     int on_account_response(ref const HTTPMessage response)
     {
-        _request_pending = false;
+        _acme_request = null;
         version (DebugCertificate)
             writeDebug("Certificate '", name, "': account response status=", response.status_code);
 
@@ -990,7 +1000,7 @@ private:
 
     int on_order_response(ref const HTTPMessage response)
     {
-        _request_pending = false;
+        _acme_request = null;
         version (DebugCertificate)
             writeDebug("Certificate '", name, "': order response status=", response.status_code);
 
@@ -1083,7 +1093,7 @@ private:
 
     int on_authz_response(ref const HTTPMessage response)
     {
-        _request_pending = false;
+        _acme_request = null;
         version (DebugCertificate)
             writeDebug("Certificate '", name, "': authz response status=", response.status_code);
 
@@ -1139,7 +1149,7 @@ private:
 
     int on_challenge_response(ref const HTTPMessage response)
     {
-        _request_pending = false;
+        _acme_request = null;
         version (DebugCertificate)
             writeDebug("Certificate '", name, "': challenge response status=", response.status_code);
 
@@ -1162,7 +1172,7 @@ private:
 
     int on_authz_poll_response(ref const HTTPMessage response)
     {
-        _request_pending = false;
+        _acme_request = null;
         version (DebugCertificate)
             writeDebug("Certificate '", name, "': authz poll response status=", response.status_code);
 
@@ -1201,7 +1211,7 @@ private:
 
     int on_finalize_response(ref const HTTPMessage response)
     {
-        _request_pending = false;
+        _acme_request = null;
         version (DebugCertificate)
             writeDebug("Certificate '", name, "': finalize response status=", response.status_code);
 
@@ -1249,7 +1259,7 @@ private:
 
     int on_cert_response(ref const HTTPMessage response)
     {
-        _request_pending = false;
+        _acme_request = null;
         version (DebugCertificate)
             writeDebug("Certificate '", name, "': cert response status=", response.status_code,
                 " content_len=", cast(uint)response.content.length);
@@ -1361,8 +1371,7 @@ private:
         HTTPParam[1] content_type_header = [
             HTTPParam(StringLit!"Content-Type", StringLit!"application/jose+json")
         ];
-        _request_pending = true;
-        _acme_client.request(HTTPMethod.POST, resource, handler,
+        _acme_request = _acme_client.request(HTTPMethod.POST, resource, handler,
             jws_body[], null, content_type_header);
     }
 
@@ -1704,4 +1713,163 @@ Array!char base64url(const(ubyte)[] data)
     auto result = Array!char(Alloc, enc_len);
     urt.encoding.base64url_encode(data, result[0 .. enc_len]);
     return result;
+}
+
+// a workflow that loses its client, or the connection under a request, is cleaned up and starts again
+version (ACME)
+unittest
+{
+    import urt.string.format : tconcat;
+    import protocol.http.server : Line;
+
+    static struct Wire
+    {
+    nothrow @nogc:
+        Line line;
+        void on_created(BaseObject object, ObjectLifecycleEvent event)
+        {
+            if (event != ObjectLifecycleEvent.created)
+                return;
+            if (HTTPClient client = dyn_cast!HTTPClient(object))
+                client.stream(line); // before it can connect
+        }
+    }
+
+    enum Cause
+    {
+        connection,         // lost under a request
+        client,             // removed under a request
+        idle_client,        // removed with nothing outstanding
+        refusal,            // the line does not take the request
+        restart,            // of the certificate, under a request
+    }
+
+    foreach (renewal; [false, true])
+        foreach (cause; Cause.min .. cast(Cause)(Cause.max + 1))
+        {
+            Line line = Collection!Line().alloc("acme-test-line");
+            Collection!Line().add(line);
+            line.activate();
+            Wire wire = Wire(line);
+            register_object_lifecycle_handler(&wire.on_created);
+            scope (exit) unregister_object_lifecycle_handler(&wire.on_created);
+
+            HTTPServer server = Collection!HTTPServer().alloc("acme-test-server");
+            Collection!HTTPServer().add(server);
+            server.activate();
+
+            Certificate cert = Collection!Certificate().alloc("acme-test-cert");
+            Collection!Certificate().add(cert);
+            cert._type = CertType.acme;
+            cert._domain = StringLit!"example.com";
+            cert._http_server = server;
+            if (renewal)
+            {
+                assert(generate_keypair(cert._account_key));
+                assert(cert._account_key.export_public_key_raw(cert._account_pub_x, cert._account_pub_y));
+                cert._status = CertStatus.issued;
+                cert._acme_state = Certificate.AcmeState.cert_pending;
+                Collection!Certificate().update_all(); // finds the workflow done
+                assert(cert.running);
+                cert._acme_state = Certificate.AcmeState.idle;
+                cert._expiry = getSysTime() + dur!"days"(1);
+            }
+
+            void update()
+            {
+                if (cert._load == Certificate.FileLoad.idle)
+                    cert._load = Certificate.FileLoad.ready; // with no files found
+                Collection!Stream().update_all();
+                Collection!HTTPClient().update_all();
+                Collection!Certificate().update_all();
+            }
+
+            // the request line sent within a few passes, if any
+            const(char)[] sent()
+            {
+                line.output.clear();
+                for (uint i = 0; i < 8 && line.output.empty; ++i)
+                    update();
+                return line.output[].takeLine;
+            }
+
+            void clean()
+            {
+                assert(!cert._acme_client && !cert._acme_request && !cert._challenge_registered && !cert._renewing);
+                assert(cert._acme_state == Certificate.AcmeState.idle && Collection!HTTPClient().item_count == 0);
+            }
+
+            enum first = "GET /directory HTTP/1.1";
+            if (cause < Cause.idle_client || cause == Cause.restart)
+                assert(sent() == first && cert._acme_request);
+            else
+            {
+                for (uint i = 0; i < 8 && !cert._acme_client; ++i)
+                    update();
+                assert(cert._acme_client && !cert._acme_request && line.output.empty);
+            }
+
+            bool renewing = renewal;
+            HTTPClient client = cert._acme_client;
+            final switch (cause)
+            {
+                case Cause.connection:
+                    line.restart();
+                    Collection!HTTPClient().update_all();
+                    break;
+                case Cause.client:
+                case Cause.idle_client:
+                    client.destroy();
+                    break;
+                case Cause.refusal:
+                    line.room = 0;
+                    assert(sent().empty && cert._acme_client is client && !cert._acme_request);
+                    line.room = size_t.max;
+                    break;
+                case Cause.restart:
+                    cert.restart();
+                    renewing = false; // it is issued anew
+                    break;
+            }
+
+            if (cause != Cause.refusal)
+            {
+                Collection!HTTPClient().update_all();
+                assert(!cert._acme_client && !cert._acme_request);
+                if (renewing)
+                {
+                    // the certificate in use stays up, and the renewal waits its turn
+                    clean();
+                    assert(cert.running && cert._status == CertStatus.issued && cert._renewal_failures == 1);
+                    assert(sent().empty && cert._next_renewal_attempt > getTime());
+                    cert._next_renewal_attempt = getTime();
+                }
+                else
+                {
+                    if (cause != Cause.restart)
+                    {
+                        assert(cert._status == CertStatus.error);
+                        Collection!Certificate().update_all();
+                    }
+                    clean();
+                    assert(cert._status == CertStatus.none);
+                }
+            }
+
+            assert(sent() == first && cert._acme_request && cert._renewing == renewing);
+            enum directory = `{"newNonce": "https://x/nonce", "newAccount": "https://x/account", "newOrder": "https://x/order"}`;
+            line.rx_handler()(line, tconcat("HTTP/1.1 200 OK\r\nContent-Length: ", directory.length, "\r\n\r\n", directory), MonoTime());
+            assert(cert._acme_state == Certificate.AcmeState.need_nonce && !cert._acme_request && cert._challenge_registered);
+
+            // the certificate goes with a request outstanding, which does not come back to it
+            assert(sent().startsWith("HEAD ") && cert._acme_request);
+            cert.destroy();
+            server.destroy();
+            line.destroy();
+            Collection!Certificate().update_all();
+            Collection!HTTPClient().update_all();
+            Collection!HTTPServer().update_all();
+            Collection!Stream().update_all();
+            assert(Collection!Certificate().item_count == 0 && Collection!HTTPClient().item_count == 0);
+        }
 }

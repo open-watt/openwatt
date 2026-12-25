@@ -965,6 +965,7 @@ private ScriptCommand.Argument parse_argument(ref Parser parser, ref bool in_arg
     return a;
 }
 
+// the expression refers to its text, which must outlive it
 Expression* parse_expression(ref const(char)[] text)
 {
     Parser parser = Parser(text);

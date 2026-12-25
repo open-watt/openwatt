@@ -126,7 +126,7 @@ nothrow @nogc:
     }
 
     final inout(Stream) stream() inout pure
-        => _stream;
+        => _conn.has_remote() ? null : _stream.get;
     final void stream(Stream stream)
     {
         if (_stream is stream)
@@ -1007,4 +1007,31 @@ unittest
         assert(!ws.tx_ready, "a page queued holds the producer until TCP takes it");
         ws.free_tx_queue();
     }
+}
+
+// the answer to a client's upgrade has no body whatever its headers say, and what is behind it is the session's
+unittest
+{
+    import protocol.http.server : Line;
+
+    enum frame = "\x82\x01x";
+    foreach (const(char)[] interim; ["", "HTTP/1.1 103 Early Hints\r\n\r\n"])
+        foreach (const(char)[] fields; ["", "Content-Length: 3\r\n", "Transfer-Encoding: chunked\r\n"])
+            foreach (const(char)[] behind; ["", frame, frame ~ frame])
+            {
+                Line line = alloc!Line(CID(1));
+                line.activate();
+                WebSocket ws = alloc!WebSocket(CID(2));
+                ws._handshake_key = StringLit!"dGhlIHNhbXBsZSBub25jZQ==";
+                ws._handshake_parser = alloc!HTTPParser(&ws.handshake_response);
+
+                ws.stream_rx(line, tconcat(interim, "HTTP/1.1 101 x\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n", fields, "\r\n", behind), MonoTime());
+                assert(ws._upgraded && ws._message[] == cast(const(ubyte)[])behind, fields);
+
+                free(ws._handshake_parser);
+                ws._handshake_parser = null;
+                free(ws);
+                line.deactivate();
+                free(line);
+            }
 }
