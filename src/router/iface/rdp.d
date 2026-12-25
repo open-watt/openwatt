@@ -24,7 +24,7 @@ version (rdp):
 //   window slots and give up the items whose turn has come. Each lane assembles its own message, so a
 //   higher lane's long message interrupts a lower one's, which resumes after it. abort discards the
 //   partial message on its lane; it follows the aborted message's last chunk, and frames already sent
-//   stay as sent.
+//   stay as sent. A message longer than the peer takes has an abort sent in place of each chunk.
 //
 // TODO: pause flag for flow control (a stream tunnel into a slow sink), rsvd bit 5 of byte 1
 // TODO: authenticated sessions: a Noise handshake negotiated by the open flags, a keyed tag in the check slot
@@ -534,6 +534,7 @@ nothrow @nogc:
         MessageCallback callback;
         ushort tag;
         ushort last_seq;
+        ushort length;
     }
 
     struct Frame
@@ -541,6 +542,7 @@ nothrow @nogc:
         Packet* packet;
         MonoTime sent;
         ushort seq;
+        ushort length;       // of the message its last chunk is cut from
         ubyte retries;
         bool retransmitted;
         bool fast;
@@ -579,6 +581,7 @@ nothrow @nogc:
     ushort _rx_next;
     ushort _rx_mask;
     ushort _limit;
+    ushort _rival_limit;    // with _rival_nonce and _rival_isn
     ushort[lanes] _rx_fill;
     ubyte[lanes] _tx_lane;
     ubyte[lanes] _rx_lane;
@@ -587,6 +590,8 @@ nothrow @nogc:
     ubyte _nonce;
     ubyte _peer_nonce;
     ubyte _peer_isn;
+    ubyte _rival_nonce;     // the identity displaced by a later handshake frame, until one of the two is heard
+    ubyte _rival_isn;
     ubyte _abort_lanes;
     ubyte _backoff;
     ubyte _open_tries;
@@ -856,9 +861,11 @@ nothrow @nogc:
                 {
                     pos = write_item(buf, pos, lane, remaining);
                     pos = cut_chunk(buf, pos, i, remaining, f, lane);
-                    continue;
+                    // a chunk over the limit must end its frame, and the limit may change until the peer is heard
+                    if (_heard && remaining <= _limit)
+                        continue;
                 }
-                if (pos + hdr < buf.length)
+                else if (pos + hdr < buf.length)
                 {
                     size_t take = buf.length - pos - hdr;
                     if (take > remaining)
@@ -905,22 +912,42 @@ nothrow @nogc:
     {
         TxItem* it = &_queue[i];
         buf[pos .. pos + take] = cast(const(ubyte)[])it.packet.data[it.sent .. it.sent + take];
+        f.length = cast(ushort)it.packet.length;
         it.sent += cast(ushort)take;
         ++f.chunks[lane];
         if (it.sent == it.packet.length)
         {
-            _cut ~= Pending(it.callback, it.tag, _tx_next);
+            _cut ~= Pending(it.callback, it.tag, _tx_next, cast(ushort)it.packet.length);
             packet_free(it.packet);
             _queue.remove(i);
         }
         return pos + take;
     }
 
+    // a chunk of a message over the limit goes out as an abort; its bytes are put back, as the identity it was cut
+    // for may return, having received the chunks around it
     void send_frame(Frame* slot)
     {
         ubyte[] frame = cast(ubyte[])slot.packet.data;
+        ubyte[3] chunk = void;
+        size_t at;
+        if (slot.length > _limit)
+        {
+            Item it;
+            for (size_t pos = items_at(frame); pos < frame.length - 1;)
+            {
+                at = pos;
+                next_item(frame[0 .. $ - 1], pos, it);
+            }
+            frame = frame[0 .. at + 3];
+            chunk = frame[at .. $];
+            frame[at] = cast(ubyte)(item_continue | item_abort | it.lane << 4);
+            frame[at + 1] = it.counter;
+        }
         frame[$ - 1] = check(frame[0 .. $ - 1], _nonce, _peer_nonce, slot.seq, cast(ushort)(_rx_next - 1));
         _ep.transmit(frame, _peer, slot.pcp);
+        if (at)
+            frame[at .. $] = chunk[];
     }
 
     void resend(Frame* slot, MonoTime now)
@@ -999,6 +1026,8 @@ nothrow @nogc:
                 ushort s = cast(ushort)(_tx_una + k);
                 release_frame(s, newest, clean);
                 complete_items(s);
+                if (_phase != Phase.established)
+                    return;
                 Frame* f = &_frames[s & (window_max - 1)];
                 foreach (l, c; f.chunks)
                     _unacked[l] -= c;
@@ -1060,7 +1089,7 @@ nothrow @nogc:
             }
             Pending item = _cut[i];
             _cut.remove(i);
-            finish(null, item.callback, item.tag, MessageState.complete);
+            finish(null, item.callback, item.tag, item.length > _limit ? MessageState.failed : MessageState.complete);
         }
     }
 
@@ -1183,6 +1212,9 @@ nothrow @nogc:
                     return fail_session(now, true);
                 }
                 ++f.retries;
+                // the ack that opened this session may have answered an earlier open; asked again, the peer gives its identity
+                if (!_heard)
+                    send_control(type_open, now);
                 resend(f, now);
                 if (_backoff < 4)
                     ++_backoff;
@@ -1243,9 +1275,13 @@ nothrow @nogc:
             return;
         }
         ushort ack = expand(cast(ushort)(_tx_una - 1), body[1] & 31, window_max);
-        ushort seq = type == type_data ? expand(_rx_next, body[0] & 31, window_max - 1) : 0;
-        if (frame[$ - 1] != check(body, _peer_nonce, _nonce, seq, ack))
-            return;
+        ushort seq = void;
+        if (!verify(frame, _peer_nonce, _rx_next, ack, seq))
+        {
+            if (_heard || !verify(frame, _rival_nonce, cast(ushort)(_rival_isn + 1), ack, seq))
+                return;
+            change_peer(_rival_isn, _rival_nonce, _rival_limit, now);
+        }
         _heard = true;
         _quiet_since = now;
         process_ack(ack, sack, now);
@@ -1255,6 +1291,8 @@ nothrow @nogc:
 
     void on_open(ubyte isn, ubyte nonce, ushort peer_max, bool is_ack, MonoTime now)
     {
+        if (peer_max > rdp_max_message)
+            peer_max = rdp_max_message;
         if (_phase == Phase.established)
         {
             if (nonce == _peer_nonce && isn == _peer_isn)
@@ -1269,6 +1307,13 @@ nothrow @nogc:
                 else
                     cut_frame(now, true);
                 return rearm(now);
+            }
+            if (!_heard)
+            {
+                // the ack goes first: a peer still opening answers data with a reset
+                if (!is_ack)
+                    send_control(type_open_ack, now);
+                return change_peer(isn, nonce, peer_max, now);
             }
             if (is_ack)
                 return;
@@ -1288,16 +1333,37 @@ nothrow @nogc:
             send_control(type_open_ack, now);
     }
 
-    void establish(ubyte isn, ubyte nonce, ushort peer_max, MonoTime now)
+    bool verify(const(ubyte)[] frame, ubyte peer_nonce, ushort rx_next, ushort ack, out ushort seq) const pure
     {
+        if (frame[0] >> 5 == type_data)
+            seq = expand(rx_next, frame[0] & 31, window_max - 1);
+        return frame[$ - 1] == check(frame[0 .. $ - 1], peer_nonce, _nonce, seq, ack);
+    }
+
+    // only before anything is heard: nothing is received or acked yet, so the whole session replays to the new identity
+    void change_peer(ubyte isn, ubyte nonce, ushort peer_max, MonoTime now)
+    {
+        _rival_nonce = _peer_nonce;
+        _rival_isn = _peer_isn;
+        _rival_limit = _limit;
         _peer_nonce = nonce;
         _peer_isn = isn;
+        _limit = peer_max;
+        _rx_next = cast(ushort)(isn + 1);
+        foreach (k; 0 .. in_flight)
+            resend(&_frames[(_tx_una + k) & (window_max - 1)], now);
+    }
+
+    void establish(ubyte isn, ubyte nonce, ushort peer_max, MonoTime now)
+    {
+        _peer_nonce = _rival_nonce = nonce;
+        _peer_isn = _rival_isn = isn;
+        _limit = _rival_limit = peer_max;
         _rx_next = cast(ushort)(isn + 1);
         _rx_mask = 0;
         _rx_lane[] = 0;
         release_held();
         acked_out();
-        _limit = peer_max < rdp_max_message ? peer_max : rdp_max_message;
         _phase = Phase.established;
         _heard = false;
         _quiet_since = now;
@@ -1550,6 +1616,7 @@ unittest
         uint dropped;
         uint probes;
         ubyte loss_percent;
+        ushort b_max = rdp_max_message;
 
         void carry(RDPEndpoint*, const(ubyte)[] frame, ref const InetAddress peer)
         {
@@ -1567,6 +1634,12 @@ unittest
             Datagram d;
             d.bytes ~= frame;
             d.from = forward ? addr_a : addr_b;
+            // b's build takes b_max, so each end works to the lesser
+            if (frame[0] >> 5 == type_open || frame[0] >> 5 == type_open_ack)
+            {
+                d.bytes[][4] = cast(ubyte)(b_max / 8);
+                d.bytes[][$ - 1] = check(d.bytes[0 .. $ - 1], 0, 0, 0, 0);
+            }
             (forward ? to_b : to_a) ~= d.move;
         }
 
@@ -1956,7 +2029,9 @@ unittest
     wire.tick();
     assert(sink.count == before + 1 && sink.bad == 0 && done.other == 2);
 
-    // under loss, a long urgent message interrupts a long bulk one, which resumes whole after it
+    // under loss, a long urgent message interrupts a long bulk one, which resumes whole after it; with this seed
+    // the bulk one's last frame is not the luckier
+    wire.seed = 1;
     uint interrupted = sink.count;
     uint completed = done.complete;
     wire.loss_percent = 20;
@@ -2250,6 +2325,228 @@ unittest
         a._test_room = room;
         wire.tick();
         assert(sink.bad == 0 && a.established(wire.addr_b));
+    }
+
+    // messages taken under a stale handshake's larger limit fail once, whole, packed or in fragments, and the rest
+    // arrive in order; when the smaller limit is the stale one they arrive too, though the peer holds only some chunks.
+    // the last passes close the session from the failure's callback, or send again from it
+    static immutable ushort[3] rooms = [80, 500, 1300];
+    foreach (pass; 0 .. 10)
+    {
+        static struct Reaction
+        {
+            RDPEndpoint* ep;
+            InetAddress peer;
+            MessageCallback sent;
+            ubyte next = 2;
+            uint calls;
+            void done(int, MessageState state) nothrow @nogc
+            {
+                assert(state == MessageState.failed);
+                ++calls;
+                if (sent)
+                    assert(ep.send(make_message(next++, 600, PCP.be), peer, sent) > 0);
+                else if (calls == 1)
+                    ep.close_session(peer);
+            }
+        }
+
+        bool returns = pass >= 3 && pass < 6;
+        bool closes = pass == 6;
+        bool resends = pass > 6;
+        ushort limit = returns ? rdp_max_message : 600;
+        Wire w;
+        w.b_max = limit;
+        w.addr_a = wire.addr_a;
+        w.addr_b = wire.addr_b;
+        Sink at_a, at_b;
+        Events ex, ey;
+        w.b = make_endpoint(w, at_b, ey, null);
+        w.a = make_endpoint(w, at_a, ex, &w.addr_b);
+        w.a._test_room = rooms[pass % 3];
+        w.flush(w.b);
+        assert(w.to_a.length == 1);
+        Wire.Datagram outdated;
+        outdated.from = w.addr_b;
+        outdated.bytes ~= w.to_a[0].bytes[];
+        ubyte[] bytes = outdated.bytes[];
+        bytes[0] ^= 1;
+        bytes[3] ^= 1;
+        bytes[4] = cast(ubyte)((returns ? 600 : rdp_max_message) / 8);
+        bytes[$ - 1] = check(bytes[0 .. $ - 1], 0, 0, 0, 0);
+        if (returns)
+            w.flush(w.a);
+        else
+            w.deliver(outdated, w.a);
+        assert(w.a.message_limit(w.addr_b) == rdp_max_message);
+
+        Completions sent, over;
+        Reaction reaction = Reaction(w.a, w.addr_b, resends ? &sent.done : null);
+        MessageCallback on_over = pass < 6 ? &over.done : &reaction.done;
+        w.a._test_blocked = true;
+        assert(w.a.send(make_message(0, 20, PCP.be), w.addr_b, &sent.done) > 0);
+        assert(w.a.send(make_message(1, 900, PCP.be), w.addr_b, on_over) > 0);
+        int last = w.a.send(make_message(2, rdp_max_message, PCP.be), w.addr_b, on_over);
+        assert(last > 0);
+        assert(w.a.send(make_message(returns ? 3 : 1, 20, PCP.be), w.addr_b, &sent.done) > 0);
+        assert(w.a.send(make_message(0, 20, PCP.nc), w.addr_b, &sent.done) > 0);
+        w.a._test_blocked = false;
+        w.a._sessions[0].pump(g_test_time);
+        if (returns)
+        {
+            w.to_b.pop_front();
+            w.flush(w.b);
+            w.to_a.clear();
+            w.deliver(outdated, w.a);
+            assert(w.a.message_limit(w.addr_b) == 600);
+        }
+        else
+        {
+            w.flush(w.b);
+            w.flush(w.a);
+            if (pass < 3)
+                w.a.abort(last);
+        }
+        w.tick(40);
+        if (closes)
+        {
+            assert(reaction.calls == 2 && ex.closed == 1 && w.a.established(w.addr_b));
+            at_b.next[] = 0;
+        }
+        else
+        {
+            assert(ex.closed == 0 && ey.closed == 0, "a message over the peer's limit resets the session");
+            assert(sent.complete == (resends ? 5 : 3) && sent.other == 0);
+            assert(over.complete == (returns ? 2 : 0) && over.other + reaction.calls == (returns ? 0 : 2));
+            assert(at_b.count == (returns || resends ? 5 : 3) && at_b.bad == 0);
+        }
+        uint count = at_b.count;
+        assert(w.b.send(make_message(0, limit, PCP.be), w.addr_a) > 0);
+        assert(w.a.send(make_message(at_b.next[PCP.be], limit, PCP.be), w.addr_b) > 0);
+        w.tick(8);
+        assert(at_a.count == 1 && at_a.bad == 0 && at_b.count == count + 1 && at_b.bad == 0);
+        assert(w.a._sessions[0].in_flight == 0 && w.b._sessions[0].in_flight == 0);
+        w.a.close();
+        w.b.close();
+    }
+
+    // messages waiting when the peer's lesser limit is settled: sending a frame, over the limit or not, takes no
+    // memory and leaves its chunks as they were cut
+    foreach (room; rooms)
+    {
+        Wire w;
+        w.b_max = 600;
+        w.addr_a = wire.addr_a;
+        w.addr_b = wire.addr_b;
+        Sink at_a, at_b;
+        Events ex, ey;
+        Completions sent, over;
+        w.b = make_endpoint(w, at_b, ey, null);
+        w.a = make_endpoint(w, at_a, ex, &w.addr_b);
+        w.a._test_room = room;
+        w.a._test_blocked = true;
+        assert(w.a.send(make_message(0, 600, PCP.be), w.addr_b, &sent.done) > 0);
+        assert(w.a.send(make_message(1, 900, PCP.be), w.addr_b, &over.done) > 0);
+        assert(w.a.send(make_message(1, 20, PCP.be), w.addr_b, &sent.done) > 0);
+        assert(w.a.send(make_message(2, 1000, PCP.be), w.addr_b, &over.done) > 0);
+        assert(w.a.send(make_message(2, 20, PCP.be), w.addr_b, &sent.done) > 0);
+        w.pump();
+        assert(w.b.send(make_message(0, 20, PCP.be), w.addr_a) > 0);
+        w.pump();
+        RDPSession* s = w.a._sessions[0];
+        assert(at_a.count == 1 && s._heard && s.limit == 600 && s.in_flight == 0);
+        w.a._test_blocked = false;
+        s.pump(g_test_time);
+        uint withheld;
+        foreach (k; 0 .. s.in_flight)
+        {
+            RDPSession.Frame* f = &s._frames[(s._tx_una + k) & (window_max - 1)];
+            const(ubyte)[] frame = cast(const(ubyte)[])f.packet.data;
+            Array!ubyte original;
+            original ~= frame;
+            uint freed = page_free_generation();
+            s.resend(f, g_test_time);
+            assert(page_free_generation() == freed, "a frame is copied to be sent");
+            assert(frame[2 .. $ - 1] == original[2 .. $ - 1]);
+            withheld += w.to_b[w.to_b.length - 1].bytes.length < frame.length;
+        }
+        assert(withheld > 1);
+        w.tick(12);
+        assert(sent.complete == 3 && sent.other == 0 && over.complete == 0 && over.other == 2);
+        assert(at_b.count == 3 && at_b.bad == 0 && ex.closed == 0 && ey.closed == 0 && s.in_flight == 0);
+        w.a.close();
+        w.b.close();
+    }
+
+    // a session closed with its handshake in flight reopens, and handshake frames of the first attempt reach the second:
+    // the old ack first, the new one lost, the old one last, last after data went out, and an old open last;
+    // the live handshake's message limit applies, whether the old one's is smaller or larger
+    foreach (variant; 0 .. 4)
+    {
+        foreach (order; 0 .. 5)
+        {
+            bool held = (variant & 1) != 0;
+            ushort limit = variant & 2 ? 600 : rdp_max_message;
+            Wire w;
+            w.b_max = variant & 2 ? rdp_max_message : 600;
+            w.addr_a = wire.addr_a;
+            w.addr_b = wire.addr_b;
+            Sink at_a, at_b;
+            Events ex, ey;
+            w.b = make_endpoint(w, at_b, ey, null);
+            w.a = make_endpoint(w, at_a, ex, &w.addr_b);
+            if (held)
+                w.b.connect(w.addr_a);
+            w.flush(w.b);
+            Array!(Wire.Datagram) old = w.to_a.move;
+            w.b_max = limit;
+            w.a.close_session(w.addr_b);
+            uint closed = ex.closed;
+            w.flush(w.b);
+            RDPSession* accepted = w.b.find(w.addr_a);
+            assert(w.b.established(w.addr_a));
+            // identities are random and the check is 8 bits, so the old one is set to differ
+            foreach (ref d; old[])
+            {
+                ubyte[] bytes = d.bytes[];
+                bytes[0] = cast(ubyte)((order == 4 ? type_open : bytes[0] >> 5) << 5 | (accepted._isn < 16 ? accepted._isn + 1 : accepted._isn - 1));
+                bytes[3] = cast(ubyte)(accepted._nonce + 1);
+                bytes[$ - 1] = check(bytes[0 .. $ - 1], 0, 0, 0, 0);
+            }
+            if (order < 2)
+            {
+                foreach (ref d; old[])
+                    w.deliver(d, w.a);
+                assert(w.a.established(w.addr_b));
+            }
+            if (order == 1)
+                w.to_a.clear();
+            w.flush(w.a);
+            if (order == 3)
+            {
+                assert(w.a.send(make_message(at_b.next[PCP.ca], 20, PCP.ca), w.addr_b) > 0);
+                w.flush(w.b);
+                assert(accepted._heard && at_b.count == 1);
+            }
+            if (order >= 2)
+                foreach (ref d; old[])
+                    w.deliver(d, w.a);
+            uint sent_by_a = at_b.count + 3;
+            foreach (i; at_b.count .. sent_by_a)
+                assert(w.a.send(make_message(cast(ubyte)i, 100, PCP.ca), w.addr_b) > 0);
+            w.tick(12);
+            assert(at_b.count == sent_by_a && at_b.bad == 0, "the two ends disagree on the session");
+            assert(w.b.send(make_message(0, limit, PCP.ca), w.addr_a) > 0);
+            w.tick(4);
+            assert(at_a.count == 1 && at_a.bad == 0 && w.a._sessions[0].in_flight == 0 && w.b._sessions[0].in_flight == 0);
+            assert(w.a.send(make_message(at_b.next[PCP.ca], limit, PCP.ca), w.addr_b) > 0);
+            w.tick(4);
+            assert(at_b.count == sent_by_a + 1 && at_b.bad == 0);
+            assert(ex.closed == closed && ey.closed == 1);
+            assert(w.a.message_limit(w.addr_b) == limit, "a stale handshake's limit outlives it");
+            w.a.close();
+            w.b.close();
+        }
     }
 
     // a peer that comes back replaces the old session, whether its nonce, only its initial sequence or neither is new

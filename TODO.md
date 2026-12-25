@@ -1496,15 +1496,17 @@ role from a concrete deployment need before implementing or advertising it.
   sessions are authenticated.
 
 - **RDP handshakes are not bound to an attempt**: a restarted peer that redraws its nonce and ISN
-  (13 random bits) is found out by a probe and costs an extra handshake round, but a delayed open or
-  open-ack from an earlier attempt cannot be told from a fresh one. A protocol revision should bind
-  the response to the attempt it answers, likely with authenticated sessions.
+  (13 random bits) is found out by a probe and costs an extra handshake round, and a session that has
+  heard nothing corrects its peer's identity from later handshake frames, but a delayed open still
+  replaces a session that has. A protocol revision should bind the response to the attempt it
+  answers, likely with authenticated sessions.
 
 - **RDP packs only behind a full window**: on an egress that never refuses (a kernel socket, Ethernet)
   every message is cut into its own datagram as it is sent, so a chatty producer pays a header, a
   check byte and an ack per message (sync's session start to the Pi went out as 16-42 byte frames).
-  Frames pack only once the window fills. Consider cutting on the next loop pass, or holding a
-  frame open while more messages are being sent in the same call, measured against latency.
+  Frames pack only once the window fills and the peer has been heard. Consider cutting on the next
+  loop pass, or holding a frame open while more messages are being sent in the same call, measured
+  against latency.
 
 - **RDP follow-ups**, each with its header space reserved: a pause flag for flow control (bit 5 of
   byte 1), needed by a stream tunnel into a slower sink, not by sync; a congestion window (AIMD on the
