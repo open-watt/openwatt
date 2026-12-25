@@ -1687,6 +1687,8 @@ static if (has!"automation" || has!"mqtt") unittest
     // A second application startup fails on Windows, regardless of test order.
     auto app = create_application();
     scope(exit) shutdown_application();
+    import manager.log : test_idle_history_expiry;
+    test_idle_history_expiry(app);
     version (automation) test_timer_release(app);
     version (mqtt)
     {

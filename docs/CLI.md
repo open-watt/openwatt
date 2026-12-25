@@ -328,7 +328,9 @@ preformatted text.
 
 By default the command presents a scrollable live view. `--stream` instead
 prints up to `max` matching history records, releases that private copy, then
-prints new matching records without retaining them in the view. It emits no cursor movement,
+prints new matching records without retaining them in the view. History the
+terminal has no room for when the command starts is dropped and reported as
+`[log: <count> lines lost]`. It emits no cursor movement,
 screen clearing, or status footer, making it suitable as the initial command
 for a serial console session. Press `q` or Ctrl+C to stop either mode and return
 to the console.
@@ -340,6 +342,12 @@ records are marked for history retention at ingress; history is not a consumer,
 does not require acknowledgement, and never holds delivery open. Eviction or
 expiry removes the history retention mark. The record is then deleted if all
 deliveries are complete, or after its last outstanding delivery otherwise.
+Lines expire oldest arrival first, so a peer's line stamped by a slower clock
+stays until the lines ahead of it have gone, and one stamped by a faster clock
+keeps the lines behind it until it ages out. Expiry is not on a timer: it runs
+when history keeps a new line, when history is read, and when its policy is set.
+This node's own lines carry its current hostname, including those logged before
+a rename.
 
 | Command | Syntax | Description |
 | --- | --- | --- |
@@ -348,8 +356,9 @@ deliveries are complete, or after its last outstanding delivery otherwise.
 | `clear` | `/log/history/clear` | Drops retained history without changing its policy. |
 
 The default policy is `max-messages=1024`, no age limit,
-`max-severity=info`, and no tag restriction. Tightening the severity, tag, age,
-or count policy immediately evicts records that no longer match.
+`max-severity=info`, and no tag restriction. Tightening the severity or tag
+policy immediately evicts every record that no longer matches; tightening the
+age or count evicts from the oldest end.
 
 ### Collection commands
 
