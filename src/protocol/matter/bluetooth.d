@@ -20,6 +20,7 @@ import protocol.ble.client;
 import protocol.ble.device : ADType;
 import protocol.ble.iface;
 import protocol.matter.btp;
+import protocol.matter.failure;
 import protocol.matter.onboarding : SetupCode;
 
 import router.iface;
@@ -31,8 +32,8 @@ nothrow @nogc:
 
 struct BluetoothLink
 {
-    // Called with null once messages can be sent, and with a reason when the link has failed. It never fails inside a call to it.
-    alias StateHandler = void delegate(const(char)[] failure) nothrow @nogc;
+    // Called with none once messages can be sent, and with a reason when the link has failed. It never fails inside a call to it.
+    alias StateHandler = void delegate(Failure failure) nothrow @nogc;
     alias MessageHandler = void delegate(ubyte[] message) nothrow @nogc;
 
 nothrow @nogc:
@@ -44,8 +45,7 @@ nothrow @nogc:
     }
 
     // The handlers may free this. `skip` has the instances that are known not to be the device, and must outlive the search.
-    // `not_found` is the reason to fail with when no other device has the code.
-    bool open(BLEInterface radio, ref const SetupCode code, const(uint)[] skip, const(char)[] not_found, StateHandler on_state, MessageHandler on_message)
+    bool open(BLEInterface radio, ref const SetupCode code, const(uint)[] skip, StateHandler on_state, MessageHandler on_message)
     {
         PacketFilter filter;
         filter.type = PacketType.ble;
@@ -57,7 +57,6 @@ nothrow @nogc:
         _code = code;
         _code.passcode = 0;
         _skip = skip;
-        _not_found = not_found;
         _on_state = on_state;
         _on_message = on_message;
         _btp.on_write = &write;
@@ -72,7 +71,7 @@ nothrow @nogc:
         g_app.cancel(&on_timer);
         stop_looking();
         _tx = 0;
-        _failure = null;
+        _failure = Failure.none;
         if (auto client = _client)
         {
             _client = null;
@@ -110,8 +109,7 @@ private:
     MonoTime _deadline;                 // until it is open
     SetupCode _code;
     const(uint)[] _skip;
-    const(char)[] _not_found;
-    const(char)[] _failure;
+    Failure _failure;
     StateHandler _on_state;
     MessageHandler _on_message;
     Btp _btp;
@@ -141,7 +139,7 @@ private:
         _client = Collection!BLEClient().create(Collection!BLEClient().generate_name("matter"), cast(ObjectFlags)(ObjectFlags.dynamic | ObjectFlags.temporary),
                                                 NamedArgument("interface", radio), NamedArgument("peer", peer));
         if (!_client)
-            return fail("The Bluetooth connection could not be made");
+            return fail(Failure.bluetooth_no_connection);
         _client.subscribe(&on_client);
         _deadline = getTime() + connect_timeout;
         arm();
@@ -156,14 +154,14 @@ private:
             _rx = _client.find_characteristic(service, read_id);
             const ubyte[9] request = Btp.handshake(_client.att_mtu);
             if (!_tx || !_rx || !_client.write(_tx, request, true, &on_handshake))
-                fail("The device does not speak Matter over Bluetooth");
+                fail(Failure.bluetooth_no_service);
         }
         else if (signal == StateSignal.offline || signal == StateSignal.destroyed)
         {
             // it is on its way out by itself
             _client.unsubscribe(&on_client);
             _client = null;
-            fail("The Bluetooth connection was lost");
+            fail(Failure.bluetooth_lost);
         }
     }
 
@@ -171,7 +169,7 @@ private:
     void on_handshake(const(ubyte)[], ATTError error)
     {
         if (error)
-            fail("The device does not speak Matter over Bluetooth");
+            fail(Failure.bluetooth_no_service);
         else
             _client.on_notify(_rx, &on_segment);
     }
@@ -180,12 +178,12 @@ private:
     {
         ubyte[] message;
         if (!_btp.receive(segment, getTime(), message))
-            return fail(_open ? "The device sent something wrong over Bluetooth" : "The device does not speak Matter over Bluetooth");
+            return fail(_open ? Failure.bluetooth_garbled : Failure.bluetooth_no_service);
         const bool opened = !_open;
         _open = true;
         arm();
         if (opened)
-            _on_state(null);
+            _on_state(Failure.none);
         else if (message)
             _on_message(message);
     }
@@ -196,7 +194,7 @@ private:
     void on_written(const(ubyte)[], ATTError error)
     {
         if (error || !_btp.written(getTime()))
-            return fail("The Bluetooth connection was lost");
+            return fail(Failure.bluetooth_lost);
         arm();
     }
 
@@ -212,11 +210,11 @@ private:
             arm();
         }
         else if (!_open)
-            fail(_client ? "The Bluetooth connection could not be made" : _not_found);
+            fail(_client ? Failure.bluetooth_no_connection : _skip.length ? Failure.not_found_again : Failure.not_found);
         else if (_btp.tick(now))
             arm();
         else
-            fail("The device does not answer");
+            fail(Failure.no_answer);
     }
 
     void arm()
@@ -229,7 +227,7 @@ private:
             g_app.schedule(when, &on_timer);
     }
 
-    void fail(const(char)[] reason)
+    void fail(Failure reason)
     {
         close();
         _failure = reason;

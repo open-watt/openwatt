@@ -277,6 +277,7 @@
     <DCompile Include="src\protocol\matter\controller.d" />
     <DCompile Include="src\protocol\matter\discovery.d" />
     <DCompile Include="src\protocol\matter\fabric.d" />
+    <DCompile Include="src\protocol\matter\failure.d" />
     <DCompile Include="src\protocol\matter\im.d" />
     <DCompile Include="src\protocol\matter\onboarding.d" />
     <DCompile Include="src\protocol\matter\package.d" />

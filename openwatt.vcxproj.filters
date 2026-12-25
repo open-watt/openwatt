@@ -988,6 +988,9 @@
     <DCompile Include="src\protocol\matter\fabric.d">
       <Filter>src\protocol\matter</Filter>
     </DCompile>
+    <DCompile Include="src\protocol\matter\failure.d">
+      <Filter>src\protocol\matter</Filter>
+    </DCompile>
     <DCompile Include="src\protocol\matter\im.d">
       <Filter>src\protocol\matter</Filter>
     </DCompile>

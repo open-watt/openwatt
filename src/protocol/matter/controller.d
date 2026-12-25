@@ -30,6 +30,7 @@ import protocol.matter.case_;
 import protocol.matter.channel;
 import protocol.matter.discovery;
 import protocol.matter.fabric;
+import protocol.matter.failure;
 import protocol.matter.im;
 import protocol.matter.onboarding;
 import protocol.matter.pase;
@@ -187,6 +188,20 @@ private:
 // Delivers each message that answers a request. The last has `done` set, and is null when the node did not answer.
 alias ReplyHandler = void delegate(const(Message)* message, bool done) nothrow @nogc;
 
+enum Progress : ubyte
+{
+    idle,
+    looking,
+    pairing,
+    giving_network,
+    joining,            // the device is on its own, between Bluetooth and the network
+    connecting,
+    connected,
+    failed,             // until the next attempt
+}
+
+alias ProgressHandler = void delegate() nothrow @nogc;
+
 // A device on the fabric. One with a setup code and no node identifier is added to the fabric first.
 final class MatterNode : ActiveObject
 {
@@ -239,7 +254,7 @@ nothrow @nogc:
         _address = value;
         _code_refused = false;
         mark_set!(typeof(this), "address")();
-        set_last_failure(null);
+        set_last_failure(Failure.none);
         restart();
         return null;
     }
@@ -256,7 +271,7 @@ nothrow @nogc:
         _code_refused = false;
         _refused.clear();
         mark_set!(typeof(this), "code")();
-        set_last_failure(null);
+        set_last_failure(Failure.none);
         if (!_node_id)
             restart();
         return null;
@@ -272,7 +287,7 @@ nothrow @nogc:
         _network = value;
         _code_refused = false;
         mark_set!(typeof(this), "network")();
-        set_last_failure(null);
+        set_last_failure(Failure.none);
         if (!_node_id)
             restart();
     }
@@ -324,6 +339,39 @@ nothrow @nogc:
             _watcher = null;
     }
 
+    Progress progress() const pure
+    {
+        final switch (_step)
+        {
+            case Step.idle:
+                return Progress.idle;
+            case Step.searching:
+                return Progress.looking;
+            case Step.parameters, Step.hashing, Step.pake, Step.proof, Step.arm, Step.signing_request, Step.root, Step.certificate:
+                return Progress.pairing;
+            case Step.add_network, Step.join_network:
+                return Progress.giving_network;
+            case Step.appearing:
+                return Progress.joining;
+            case Step.sigma1, Step.sigma3, Step.complete:
+                return Progress.connecting;
+            case Step.ready:
+                return Progress.connected;
+            case Step.failed:
+                return Progress.failed;
+        }
+    }
+
+    // The same as the property `last-failure`.
+    Failure last_failure() const pure
+        => _last_failure;
+
+    // Called when `progress` has changed, but not when it goes back to idle. It must not change or destroy the node. There can be one handler, or null.
+    void on_progress(ProgressHandler handler)
+    {
+        _on_progress = handler;
+    }
+
 protected:
 
     override bool validate() const pure
@@ -340,22 +388,21 @@ protected:
             return "The device refused the setup code";
         if (_state != State.starting)
             return null;
-        final switch (_step)
+        final switch (progress)
         {
-            case Step.idle:
-            case Step.ready:
+            case Progress.idle, Progress.connected:
                 return null;
-            case Step.searching:
+            case Progress.looking:
                 return "Looking for the device";
-            case Step.parameters, Step.hashing, Step.pake, Step.proof, Step.arm, Step.signing_request, Step.root, Step.certificate:
+            case Progress.pairing:
                 return "Pairing";
-            case Step.add_network, Step.join_network:
+            case Progress.giving_network:
                 return "Giving the device its network";
-            case Step.appearing:
+            case Progress.joining:
                 return "Waiting for the device to join the network";
-            case Step.sigma1, Step.sigma3, Step.complete:
+            case Progress.connecting:
                 return "Connecting";
-            case Step.failed:
+            case Progress.failed:
                 return _fail_reason;
         }
     }
@@ -426,9 +473,6 @@ private:
     enum network_timeout = 60.seconds;
     enum join_time = 45.seconds;                        // a Bluetooth sensor is taken for lost after 60
 
-    static immutable string controller_stopped = "The controller has stopped";
-    static immutable string no_interface = "The controller has no interface to look on";
-    static immutable string bad_dataset = "The network's secret is not the dataset of a Thread network";
     enum ushort test_vendor = 0xFFF1;
 
     struct Request
@@ -447,6 +491,7 @@ private:
     Array!uint _refused;    // instances that were found instead
     uint _instance;
     Step _step;
+    Failure _last_failure;
     bool _reached;          // the device, by the attempt that failed last
     ushort _local_session;
     ulong _fabric;
@@ -460,6 +505,7 @@ private:
     Case* _case;
     Array!Request _requests;
     ReplyHandler _watcher;
+    ProgressHandler _on_progress;
     uint _silence;          // seconds a subscribed device may be quiet, or 0
     MonoTime _silent;       // when it has been
     Channel _channel;
@@ -468,7 +514,7 @@ private:
     {
         BaseInterface link = _controller.get.iface;
         if (!link || !link.running)
-            return fail(no_interface);
+            return fail(Failure.no_interface);
         enter(Step.searching);
         _finder = alloc!Finder();
         if (_node_id)
@@ -484,9 +530,9 @@ private:
     void on_found(const(InetAddress)* address)
     {
         if (!has_fabric)
-            return fail(controller_stopped);
+            return fail(Failure.controller_stopped);
         if (!address)
-            return fail(_step == Step.appearing ? "The device did not join the network" : _node_id ? "The device is not on the network" : not_found);
+            return fail(_step == Step.appearing ? Failure.did_not_join : _node_id ? Failure.not_on_network : _refused.empty ? Failure.not_found : Failure.not_found_again);
         const InetAddress peer = *address;
         _instance = _finder.instance;
         release();
@@ -505,9 +551,6 @@ private:
         arm_timer();
     }
 
-    const(char)[] not_found() const pure
-        => _refused.empty ? "No device with this setup code is in pairing mode" : "The setup code is wrong, or the device is not in pairing mode";
-
     // A device without a network is paired over Bluetooth, and then looked for on the network we gave it.
     void begin_bluetooth()
     {
@@ -515,31 +558,31 @@ private:
         {
             auto radio = dyn_cast!BLEInterface(_controller.get.bluetooth);
             if (!radio || !radio.running)
-                return fail("The Bluetooth interface is not running");
+                return fail(Failure.bluetooth_down);
             // a device that has begun to join is out of reach for a while when it fails, so look for our own mistakes first
             BaseInterface link = _controller.get.iface;
             if (!link || !link.running)
-                return fail(no_interface);
+                return fail(Failure.no_interface);
             ubyte[max_dataset] dataset = void;
             const bool valid = read_dataset(dataset) != 0;
             secure_zero(dataset);
             if (!valid)
-                return fail(bad_dataset);
+                return fail(Failure.bad_dataset);
             SetupCode code;
             parse_setup_code(_code[], code);
             enter(Step.searching);
             _link = alloc!BluetoothLink();
-            if (!_link.open(radio, code, _refused[], not_found, &on_link, &on_link_message))
-                fail("The Bluetooth interface has too many users");
+            if (!_link.open(radio, code, _refused[], &on_link, &on_link_message))
+                fail(Failure.bluetooth_busy);
         }
     }
 
     static if (has!"ble")
     {
-        void on_link(const(char)[] failure)
+        void on_link(Failure failure)
         {
             if (!has_fabric)
-                return fail(controller_stopped);
+                return fail(Failure.controller_stopped);
             // a device may have to leave Bluetooth to join the network
             if (failure && _step == Step.join_network)
                 return await_device();
@@ -554,7 +597,7 @@ private:
         void on_link_message(ubyte[] packet)
         {
             if (!has_fabric)
-                return fail(controller_stopped);
+                return fail(Failure.controller_stopped);
             if (packet.length <= max_packet && valid_packet(packet) && _channel.matches(packet))
                 receive(packet, _channel.peer);
         }
@@ -565,10 +608,10 @@ private:
         release();
         _channel.close();
         if (!has_fabric)
-            return fail(controller_stopped);
+            return fail(Failure.controller_stopped);
         BaseInterface link = _controller.get.iface;
         if (!link || !link.running)
-            return fail(no_interface);
+            return fail(Failure.no_interface);
         enter(Step.appearing);
         _finder = alloc!Finder();
         _finder.find_node(link, _controller.get.fabric.compressed, _new_node_id, &on_found, network_timeout);
@@ -590,7 +633,7 @@ private:
         // the console reads numbers as doubles, which hold an identifier exactly when its low half is zero
         ubyte[8] random = 0;
         if (!crypto_random_bytes(random[0 .. 4]) || !_channel.open(on_bluetooth))
-            return fail("No random numbers");
+            return fail(Failure.no_random);
         _new_node_id = .node_id(random);
         _local_session = _controller.get.new_session();
         _pase = alloc!Pase();
@@ -600,7 +643,7 @@ private:
     void connect()
     {
         if (!_channel.open())
-            return fail("No random numbers");
+            return fail(Failure.no_random);
         _local_session = _controller.get.new_session();
         _case = alloc!Case();
         send(Step.sigma1, Protocol.secure_channel, SecureOpcode.sigma1,
@@ -656,7 +699,7 @@ private:
     void send(Step step, Protocol protocol, ubyte opcode, size_t length)
     {
         if (!length)
-            return fail("The device gave an answer we cannot use");
+            return fail(Failure.bad_answer);
         enter(step);
         _channel.send(protocol, opcode, length, getTime());
     }
@@ -670,25 +713,29 @@ private:
 
     void enter(Step step)
     {
+        const Progress before = progress;
         _step = step;
         if (step == Step.ready)
-            set_last_failure(null);
+            set_last_failure(Failure.none);
         write_status();
+        if (_on_progress && progress != before)
+            _on_progress();
     }
 
-    void set_last_failure(const(char)[] reason)
+    void set_last_failure(Failure failure)
     {
         _reached = false;
-        prop_element(prop_index!(typeof(this), "last-failure")).try_write(reason);
+        _last_failure = failure;
+        prop_element(prop_index!(typeof(this), "last-failure")).try_write(failure.message);
     }
 
-    void fail(const(char)[] reason)
+    void fail(Failure failure)
     {
-        _fail_reason = reason;
+        _fail_reason = failure.message;
         // a device that cannot be found may be one that failed before, and that reason says more
         if (_step != Step.searching || !_reached)
         {
-            set_last_failure(reason);
+            set_last_failure(failure);
             _reached = _step > Step.searching;
         }
         static if (has!"ble")
@@ -712,7 +759,7 @@ private:
                 if (_step == Step.join_network)
                     await_device();
                 else
-                    fail("The device closed the session");
+                    fail(Failure.closed_session);
             }
             else if (message.protocol == Protocol.interaction && message.opcode == IMOpcode.report && _silence)
             {
@@ -737,13 +784,13 @@ private:
             // general code, protocol and protocol code, all 0 for success
             static immutable ubyte[8] success;
             if (message.payload.length < 8 || message.payload[0 .. 8] != success || (_step != Step.proof && _step != Step.sigma3))
-                return fail(_step == Step.sigma1 || _step == Step.sigma3 ? "The device refused the session" : "The device refused to pair");
+                return fail(_step == Step.sigma1 || _step == Step.sigma3 ? Failure.refused_session : Failure.refused_pairing);
             SessionKeys keys = void;
             _channel.acknowledge_now();
             if (_pase)
             {
                 if (!_pase.keys(keys))
-                    return fail("The device did not prove the setup code");
+                    return fail(Failure.code_not_proven);
                 _channel.secure(keys, _local_session, _pase.peer_session, 0, 0);
                 release_keys();
                 arm_fail_safe();
@@ -766,7 +813,7 @@ private:
         else if (_step == Step.parameters && message.opcode == SecureOpcode.pbkdf_response)
         {
             if (!_pase.parameters(message.payload, _passcode))
-                return fail("The device gave an answer we cannot use");
+                return fail(Failure.bad_answer);
             enter(Step.hashing);
         }
         else if (_step == Step.pake && message.opcode == SecureOpcode.pake2)
@@ -783,7 +830,7 @@ private:
                     _code_refused = true;
                 else
                     _refused ~= _instance;
-                return fail("The setup code is wrong");
+                return fail(Failure.wrong_code);
             }
             send(Step.proof, Protocol.secure_channel, SecureOpcode.pake3, length);
         }
@@ -791,7 +838,7 @@ private:
             send(Step.sigma3, Protocol.secure_channel, SecureOpcode.sigma3,
                  _case.sigma3(_controller.get.fabric, peer_id, message.payload, output));
         else
-            fail("The device gave an answer we did not ask for");
+            fail(Failure.unexpected_answer);
     }
 
     void arm_fail_safe()
@@ -831,7 +878,7 @@ private:
                     found = find_public_key(r.bytes, _key);
             }
             if (!found)
-                return fail("The device did not give its public key");
+                return fail(Failure.no_public_key);
             ubyte[max_certificate] certificate = void;
             w.bytes(0, _controller.get.fabric.root_certificate(certificate));
             return invoke(Step.root, 0x3E, 0x0B, w);
@@ -846,7 +893,7 @@ private:
         if (status)
         {
             log.warning("the device refused a commissioning command, with status ", status);
-            return fail(_step == Step.add_network || _step == Step.join_network ? "The device could not join the network" : "The device refused to join the fabric");
+            return fail(_step == Step.add_network || _step == Step.join_network ? Failure.refused_network : Failure.refused_fabric);
         }
 
         auto fabric = &_controller.get.fabric();
@@ -854,7 +901,7 @@ private:
         {
             ubyte[32] nonce = void;
             if (!crypto_random_bytes(nonce))
-                return fail("No random numbers");
+                return fail(Failure.no_random);
             w.bytes(0, nonce);
             invoke(Step.signing_request, 0x3E, 0x04, w);
         }
@@ -872,7 +919,7 @@ private:
             ubyte[max_dataset] dataset = void;
             const size_t length = read_dataset(dataset);
             if (!length)
-                return fail(bad_dataset);
+                return fail(Failure.bad_dataset);
             w.bytes(0, dataset[0 .. length]);
             invoke(Step.add_network, 0x31, 0x03, w);
             secure_zero(dataset);
@@ -900,10 +947,11 @@ private:
             _code = null;
             _passcode = 0;
             mark_set!(typeof(this), [ "node-id", "code" ])();
+            _channel.acknowledge_now();
             enter(Step.ready);
         }
         else
-            fail("The device gave an answer we did not ask for");
+            fail(Failure.unexpected_answer);
     }
 
     size_t read_dataset(ref ubyte[max_dataset] dataset)
@@ -1002,7 +1050,7 @@ private:
         else if (_step == Step.join_network)
             await_device();
         else
-            fail("The device does not answer");
+            fail(Failure.no_answer);
     }
 }
 
