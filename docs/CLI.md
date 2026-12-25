@@ -1115,8 +1115,11 @@ It adds a link-local and a mesh-local IPv6 address while it runs. The link-local
 created. The mesh-local one stays the same for a device on the same network. It sets the radio's
 `extended-address` and `short-address` itself.
 
-Multicast beyond the neighbouring router, commissioning, other routers in
-a network that this interface leads, and children that sleep are not supported yet.
+Devices that sleep can join a network that this interface leads. What is sent to one waits until it wakes and asks,
+for 20 seconds at most, and no more than four datagrams for one device. Multicast does not reach them yet.
+
+Multicast beyond the neighbouring router, commissioning, and other routers in
+a network that this interface leads are not supported yet.
 
 | Property | Access | Values | Default | Description |
 | --- | --- | --- | --- | --- |
