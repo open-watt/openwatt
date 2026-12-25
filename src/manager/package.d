@@ -1693,6 +1693,11 @@ static if (has!"automation" || has!"mqtt") unittest
         import protocol.mqtt.ha_discovery : test_ha_discovery;
         test_ha_discovery(app);
     }
+    version (tls)
+    {
+        import protocol.tls.stream : test_tls_handshake_deadline;
+        test_tls_handshake_deadline();
+    }
     version (telnet)
     {
         import protocol.telnet.server : test_telnet_shutdown;
