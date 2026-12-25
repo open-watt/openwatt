@@ -125,7 +125,7 @@ nothrow @nogc:
     size_t contentLength;           // Length of the body, if applicable
     Array!ubyte content;            // Optional body for POST/PUT requests
     String content_type;            // Content-Type of the body
-    String content_encoding;        // Content-Encoding of the body (e.g., "gzip", "deflate")
+    String content_encoding;        // Content-Encoding of the body (e.g., "gzip")
 
     Array!HTTPParam headers;        // Array of additional headers
     Array!HTTPParam query_params;   // Query parameters
@@ -830,7 +830,7 @@ Array!char format_message_head(ref HTTPMessage message, const(char)[] host, bool
             msg.append("Host: ", host, "\r\n");
         if (!(message.flags & HTTPFlags.NoDefaults))
         {
-            msg.append("User-Agent: OpenWatt\r\nAccept-Encoding: gzip, deflate\r\n");
+            msg.append("User-Agent: OpenWatt\r\nAccept-Encoding: gzip\r\n");
             if (message.http_version == HTTPVersion.V1_1 && !message.header("Connection"))
                 msg.append("Connection: keep-alive\r\n");
         }

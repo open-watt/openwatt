@@ -1284,6 +1284,12 @@ unittest
         assert(parse(gzipped, zeros_1000) == 0 && sink.messages == 1 && sink.length == 1000);
         assert(parse(gzipped, zeros_1000[0 .. $ - 4], "\0\0\x10\0") < 0 && sink.messages == 0 && !watch.fired);
     }
+
+    // only a coding the parser can decode is offered
+    HTTPMessage get;
+    get.http_version = HTTPVersion.V1_1;
+    Array!char offer = format_message_head(get, "x", false, 0);
+    assert(offer[].contains("Accept-Encoding: gzip\r\n"));
 }
 
 // an upgrade is answered whatever the client offers with it, and nothing it sends reaches an assert
