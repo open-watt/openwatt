@@ -252,7 +252,9 @@ void lowpan_link_iid(ref ubyte[8] iid, const(ubyte)[] link) pure
 private:
 
 enum size_t ip_header = 40;
-enum size_t max_expanded = ip_header + 8;
+enum size_t udp_header = 8;
+enum size_t hop_options = 8;        // the only size taken
+enum size_t max_expanded = ip_header + hop_options + udp_header;
 enum size_t max_compressed = 48;    // every field a compressed header can hold, carried in full
 enum size_t fragment_first = 4;
 enum size_t fragment_next = 5;
@@ -312,7 +314,7 @@ size_t compress(const(ubyte)[] datagram, const(ubyte)[] src, const(ubyte)[] dst,
         n += 4;
     }
 
-    bool udp = datagram[6] == 17 && datagram.length >= max_expanded;
+    bool udp = datagram[6] == 17 && datagram.length >= ip_header + udp_header;
     if (udp)
         first |= 4;
     else
@@ -335,7 +337,7 @@ size_t compress(const(ubyte)[] datagram, const(ubyte)[] src, const(ubyte)[] dst,
         header[n++] = 0xF0;
         put(datagram[ip_header .. ip_header + 4]);
         put(datagram[ip_header + 6 .. ip_header + 8]);
-        consumed = max_expanded;
+        consumed = ip_header + udp_header;
     }
     header[0] = first;
     return n;
@@ -375,7 +377,7 @@ bool is_zero(const(ubyte)[] bytes) pure
 size_t expand(const(ubyte)[] frame, const(ubyte)[] src, const(ubyte)[] dst, ref const LowpanContexts contexts, ref ubyte[max_expanded] header, out size_t used, size_t size) pure
 {
     // padded, so that a frame cut short reads as zeros and is refused once at the end
-    ubyte[max_compressed] fields = 0;
+    ubyte[max_compressed + 2 + hop_options] fields = 0;
     size_t length = min(frame.length, fields.length);
     fields[0 .. length] = frame[0 .. length];
     const(ubyte)* p = &fields[2];
@@ -398,8 +400,9 @@ size_t expand(const(ubyte)[] frame, const(ubyte)[] src, const(ubyte)[] dst, ref 
     }
     header[0 .. 4] = nativeToBigEndian(6 << 28 | ((traffic_class << 2 | traffic_class >> 6) & 0xFF) << 20 | flow);
 
-    bool udp = (first & 4) != 0;
-    header[6] = udp ? 17 : *p++;
+    bool more = (first & 4) != 0;
+    if (!more)
+        header[6] = *p++;
     header[7] = first & 3 ? hop_limits[first & 3] : *p++;
 
     if (!expand_address(header[8 .. 24], second >> 4 & 7, ids >> 4, src, contexts, p))
@@ -436,13 +439,36 @@ size_t expand(const(ubyte)[] frame, const(ubyte)[] src, const(ubyte)[] dst, ref 
     }
 
     size_t have = ip_header;
-    if (udp)
+    ubyte* next_header = &header[6];
+    // the hop-by-hop options of multicast that crosses a mesh (RFC 6282 4.2)
+    // TODO: a whole IPv6 datagram inside this one, which is how multicast from beyond the mesh crosses it
+    if (more && (*p & 0xFE) == 0xE0)
     {
-        // TODO: extension headers (RFC 6282 4.2), which Thread's wider multicast arrives in
+        *next_header = 0;
+        next_header = &header[ip_header];
+        more = *p++ & 1;
+        if (!more)
+            *next_header = *p++;
+        size_t options = *p++;
+        if (options > hop_options - 2)
+            return 0;
+        header[ip_header + 2 .. ip_header + 2 + options] = p[0 .. options];
+        // the padding that the sender left out
+        if (options < hop_options - 3)
+        {
+            header[ip_header + 2 + options] = 1;
+            header[ip_header + 3 + options] = cast(ubyte)(hop_options - 4 - options);
+        }
+        p += options;
+        have += hop_options;
+    }
+    if (more)
+    {
+        *next_header = 17;
         uint ports = *p++;
         if ((ports & 0xFC) != 0xF0)
             return 0;
-        ubyte[] u = header[ip_header .. $];
+        ubyte[] u = header[have .. $];
         if ((ports & 3) == 3)
         {
             u[0] = u[2] = 0xF0;
@@ -458,7 +484,7 @@ size_t expand(const(ubyte)[] frame, const(ubyte)[] src, const(ubyte)[] dst, ref 
         }
         u[6 .. 8] = p[0 .. 2];
         p += 2;
-        have = max_expanded;
+        have += udp_header;
     }
 
     used = p - fields.ptr;
@@ -469,8 +495,8 @@ size_t expand(const(ubyte)[] frame, const(ubyte)[] src, const(ubyte)[] dst, ref 
     if (size < have)
         return 0;
     header[4 .. 6] = nativeToBigEndian(cast(ushort)(size - ip_header));
-    if (udp)
-        header[44 .. 46] = header[4 .. 6];
+    if (more)
+        header[have - 4 .. have - 2] = nativeToBigEndian(cast(ushort)(size - have + udp_header));
     return have;
 }
 
@@ -539,6 +565,16 @@ unittest
         foreach (cut; 0 .. n)
             assert(expand(frame[0 .. cut], src, dst, contexts, header, used, datagram.length) == 0);
     }
+
+    // multicast for a whole mesh carries its options ahead of UDP, short of their padding
+    static immutable ubyte[16] meshed = [0x7E, 0x3B, 0x03, 0xE1, 4, 0x6D, 2, 0x40, 9, 0xF0, 0xF0, 0xBF, 0xF0, 0xBF, 0xAA, 0xBB];
+    static immutable ubyte[16] options = [17, 0, 0x6D, 2, 0x40, 9, 1, 0, 0xF0, 0xBF, 0xF0, 0xBF, 0, 11, 0xAA, 0xBB];
+    ubyte[max_expanded] whole;
+    size_t taken;
+    assert(expand(meshed[], short_a[], short_b[], contexts, whole, taken, 59) == 56 && taken == meshed.length);
+    assert(whole[4 .. 8] == cast(const(ubyte)[4])[0, 19, 0, 64] && whole[40 .. 56] == options[]);
+    foreach (cut; 0 .. meshed.length)
+        assert(expand(meshed[0 .. cut], short_a[], short_b[], contexts, whole, taken, 59) == 0);
 
     address(datagram[8 .. 24], link_local[], ext_a[]);
     address(datagram[24 .. 40], link_local[], ext_b[]);
