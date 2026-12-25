@@ -59,7 +59,7 @@ nothrow @nogc:
         => _iface.get;
     final void iface(CANInterface value)
     {
-        if (_iface.get is value)
+        if (_iface.refers_to(value))
             return;
         if (_subscribed)
         {
@@ -184,6 +184,8 @@ private:
             set_device_online(false);
             restart();
         }
+        else if (signal == StateSignal.destroyed)
+            _subscribed = false;
     }
 
     void packet_handler(const(Packet)* p, BaseInterface i, PacketDirection dir, void* u)

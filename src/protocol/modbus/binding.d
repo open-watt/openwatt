@@ -68,7 +68,7 @@ nothrow @nogc:
         => _node.get;
     final void node(ModbusNode value)
     {
-        if (_node.get is value)
+        if (_node.refers_to(value))
             return;
         teardown_node_hooks();
         _node = value;
@@ -495,6 +495,8 @@ private:
     {
         if (signal == StateSignal.offline)
             restart();
+        else if (signal == StateSignal.destroyed)
+            _subscribed = false;
     }
 
     void response_handler(ref const ModbusPDU request, ref ModbusPDU response, MonoTime request_time, MonoTime response_time)

@@ -65,7 +65,7 @@ nothrow @nogc:
 
     final void transport(Stream value)
     {
-        if (_inner.get is value)
+        if (_inner.refers_to(value))
             return;
         if (_inner)
             _inner.release_tx_handler(&provide_tx_page);
@@ -451,6 +451,12 @@ private:
 
     void inner_state_change(ActiveObject, StateSignal signal)
     {
+        if (signal == StateSignal.destroyed)
+        {
+            _inner.release_tx_handler(&provide_tx_page);
+            _inner.release_rx_handler(&inner_rx);
+            _subscribed = false;
+        }
         if (signal != StateSignal.offline)
             return;
 

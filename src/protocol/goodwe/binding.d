@@ -56,7 +56,7 @@ nothrow @nogc:
         => _client.get;
     final void client(AA55Client value)
     {
-        if (_client.get is value)
+        if (_client.refers_to(value))
             return;
         if (_subscribed)
         {
@@ -263,6 +263,8 @@ private:
             set_device_online(false);
             restart();
         }
+        else if (signal == StateSignal.destroyed)
+            _subscribed = false;
     }
 
     void response_handler(bool success, ref const AA55Request request, MonoTime response_time, const(ubyte)[] response, void* user_data)

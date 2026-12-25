@@ -133,7 +133,7 @@ nothrow @nogc:
         => _stream;
     final void stream(Stream value)
     {
-        if (_stream is value)
+        if (_stream.refers_to(value))
             return;
         release_source();
         _stream = value;
@@ -147,7 +147,7 @@ nothrow @nogc:
         => _can.get;
     final void can_iface(CANInterface value)
     {
-        if (_can.get is value)
+        if (_can.refers_to(value))
             return;
         release_source();
         _can = value;
@@ -441,6 +441,8 @@ private:
     {
         if (signal == StateSignal.offline)
             restart();
+        else if (signal == StateSignal.destroyed)
+            release_source();
     }
 
     void deliver_message(uint src_id, bool extended, const(ubyte)[] message, MonoTime rx_time)

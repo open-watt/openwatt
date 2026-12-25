@@ -155,16 +155,9 @@ nothrow @nogc:
         => _iface.get;
     final void iface(OBDInterface value)
     {
-        if (_iface.get is value)
+        if (_iface.refers_to(value))
             return;
-        if (_subscribed)
-        {
-            if (OBDInterface i = _iface.get)
-                i.prop_element(prop_index!(OBDInterface, "vehicle")).unsubscribe(&vehicle_changed);
-            _iface.unsubscribe(&iface_state_change);
-            _iface.unsubscribe(&packet_handler);
-            _subscribed = false;
-        }
+        release_iface();
         _iface = value;
         mark_set!(typeof(this), "interface")();
         restart();
@@ -235,14 +228,7 @@ nothrow @nogc:
 
     override CompletionStatus shutdown()
     {
-        if (_subscribed)
-        {
-            if (OBDInterface i = _iface.get)
-                i.prop_element(prop_index!(OBDInterface, "vehicle")).unsubscribe(&vehicle_changed);
-            _iface.unsubscribe(&iface_state_change);
-            _iface.unsubscribe(&packet_handler);
-            _subscribed = false;
-        }
+        release_iface();
         if (!_dispatched && _dispatch_handle > 0)
             abort_dispatch(_dispatch_handle);
         _dispatch_handle = 0;
@@ -406,6 +392,17 @@ private:
         issue_requests();
     }
 
+    void release_iface()
+    {
+        if (!_subscribed)
+            return;
+        OBDInterface i = _iface.get;
+        i.prop_element(prop_index!(OBDInterface, "vehicle")).unsubscribe(&vehicle_changed);
+        i.unsubscribe(&iface_state_change);
+        i.unsubscribe(&packet_handler);
+        _subscribed = false;
+    }
+
     void iface_state_change(ActiveObject, StateSignal signal)
     {
         if (signal == StateSignal.offline)
@@ -413,6 +410,8 @@ private:
             set_device_online(false);
             restart();
         }
+        else if (signal == StateSignal.destroyed)
+            release_iface();
     }
 
     void poll_timer_fired(MonoTime)

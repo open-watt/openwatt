@@ -394,7 +394,7 @@ nothrow @nogc:
         => _client.get;
     final void client(HTTPClient value)
     {
-        if (_client.get is value)
+        if (_client.refers_to(value))
             return;
         if (_subscribed)
         {
@@ -615,6 +615,8 @@ private:
             set_device_online(false);
             restart();
         }
+        else if (signal == StateSignal.destroyed)
+            _subscribed = false;
     }
 
     // TODO: DELETE THIS QUEUE THING; IT'S A HACK, HTTPClient NEEDS TO RETURN A HANDLE

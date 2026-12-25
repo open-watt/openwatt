@@ -37,7 +37,7 @@ nothrow @nogc:
     final inout(Stream) tx() inout pure => _tx;
     final void tx(Stream value)
     {
-        if (_tx is value)
+        if (_tx.refers_to(value))
             return;
         if (_tx)
             _tx.release_tx_handler(&provide_tx_page);
@@ -54,7 +54,7 @@ nothrow @nogc:
     final inout(Stream) rx() inout pure => _rx;
     final void rx(Stream value)
     {
-        if (_rx is value)
+        if (_rx.refers_to(value))
             return;
         if (_rx_subscribed)
         {

@@ -1330,6 +1330,10 @@ nothrow @nogc:
     bool detached() const pure
         => get_item(_id) is null;
 
+    // null matches only an unset reference, not one whose object is gone
+    bool refers_to(const(Type) object) const pure
+        => ref_matches(_id, object);
+
 private:
     CID _id;
 }
@@ -1931,6 +1935,13 @@ BaseObject resolve_object_ref(CID id, const(DynTypeInfo)* target) pure
     return is_kind_of(object, target) ? object : null;
 }
 
+pragma(inline, false)
+bool ref_matches(CID id, const(BaseObject) object) pure
+{
+    import manager.collection : get_item;
+    return object ? get_item(id) is object : !id;
+}
+
 
 unittest
 {
@@ -2437,9 +2448,13 @@ unittest
     assert(base_ref.get is first_target);
     CID saved_id = first_target.id;
     assert(typed.get is first_target);
+    ObjectRef!LifecycleTestObject unset;
+    assert(unset.refers_to(null) && !unset.refers_to(first_target));
+    assert(typed.refers_to(first_target) && !typed.refers_to(null));
     table.remove(first_target.id);
     assert(base_ref.get is null);
     assert(typed.get is null);
+    assert(!typed.refers_to(null) && !typed.refers_to(first_target));
 
     auto sibling = alloc!ActiveTestObject(table.allocate("ref-typed", 0));
     table.bind(sibling.id, sibling);
@@ -2452,8 +2467,9 @@ unittest
     table.bind(replacement.id, replacement);
     assert(typed.get is replacement);
     assert(base_ref.get is replacement);
+    assert(typed.refers_to(replacement));
     base_ref = null;
-    assert(base_ref.get is null);
+    assert(base_ref.get is null && base_ref.refers_to(null));
     base_ref = replacement;
     assert(base_ref.get is replacement);
     table.remove(replacement.id);

@@ -53,13 +53,9 @@ nothrow @nogc:
         => _iface;
     void iface(BaseInterface value)
     {
-        if (_iface is value)
+        if (_iface.refers_to(value))
             return;
-        if (_subscribed)
-        {
-            _iface.unsubscribe(&iface_state_change);
-            _subscribed = false;
-        }
+        release_iface();
         _iface = value;
         mark_set!(typeof(this), "interface")();
         restart();
@@ -269,33 +265,8 @@ protected:
     override CompletionStatus shutdown()
     {
         att_reset();
-
-        if (_connect_handle >= 0)
-        {
-            _iface.abort(_connect_handle);
-            _connect_handle = -1;
-        }
+        release_iface();
         _connect_result = MessageState.queued; // after the abort; its completion records a result
-
-        if (_connected)
-        {
-            // send disconnect to the interface
-            StackPacket p;
-            ref f = p.init!BLEFrame(null);
-            f.src = local_mac;
-            f.dst = _peer;
-            f.kind = BLEFrameKind.control;
-            f.code = BLEControl.disconnect;
-            _iface.forward(&p.packet);
-            _connected = false;
-        }
-
-        if (_subscribed)
-        {
-            _iface.unsubscribe(&iface_state_change);
-            _subscribed = false;
-        }
-
         return CompletionStatus.complete;
     }
 
@@ -395,6 +366,36 @@ private:
     {
         if (signal == StateSignal.offline)
             restart();
+        else if (signal == StateSignal.destroyed)
+            release_iface();
+    }
+
+    void release_iface()
+    {
+        if (_connect_handle >= 0)
+        {
+            _iface.abort(_connect_handle);
+            _connect_handle = -1;
+        }
+
+        if (_connected)
+        {
+            // send disconnect to the interface
+            StackPacket p;
+            ref f = p.init!BLEFrame(null);
+            f.src = local_mac;
+            f.dst = _peer;
+            f.kind = BLEFrameKind.control;
+            f.code = BLEControl.disconnect;
+            _iface.forward(&p.packet);
+            _connected = false;
+        }
+
+        if (_subscribed)
+        {
+            _iface.unsubscribe(&iface_state_change);
+            _subscribed = false;
+        }
     }
 
     // ====================================================================

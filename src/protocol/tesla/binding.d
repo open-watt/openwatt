@@ -53,7 +53,7 @@ nothrow @nogc:
         => _master;
     final void master(TeslaTWCMaster value)
     {
-        if (_master.get is value)
+        if (_master.refers_to(value))
             return;
         detach();
         _master = value;
@@ -404,6 +404,8 @@ private:
             set_device_online(false);
             restart();
         }
+        else if (signal == StateSignal.destroyed)
+            _subscribed = false;
     }
 
     void on_target_current_change(ref const SampleUpdate update)

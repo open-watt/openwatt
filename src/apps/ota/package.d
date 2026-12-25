@@ -62,7 +62,7 @@ nothrow @nogc:
         => _http_server.get();
     final void http_server(HTTPServer value)
     {
-        if (_http_server is value)
+        if (_http_server.refers_to(value))
             return;
         if (_subscribed)
         {
@@ -195,6 +195,8 @@ private:
     {
         if (signal == StateSignal.offline)
             restart();
+        else if (signal == StateSignal.destroyed)
+            _registered = _subscribed = false;
     }
 
     StreamingChunkHandler begin_request(ref const HTTPMessage req, ref Stream stream)

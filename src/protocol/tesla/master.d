@@ -154,7 +154,7 @@ nothrow @nogc:
         => _iface;
     void iface(BaseInterface value)
     {
-        if (!_stream && _iface.get is value)
+        if (_stream.refers_to(null) && _iface.refers_to(value))
             return;
         release_iface();
         _iface = value;
@@ -166,7 +166,7 @@ nothrow @nogc:
         => _stream;
     final void stream(Stream value)
     {
-        if (_stream.get is value)
+        if (_stream.refers_to(value))
             return;
         release_iface();
         _stream = value;
@@ -217,10 +217,11 @@ protected:
             ti.stream = _stream.get;
             Collection!TeslaInterface().add(ti);
             _iface = ti;
+            _owns_iface = true;
         }
 
         BaseInterface i = _iface.get;
-        if (!i || !i.running)
+        if (!i)
             return CompletionStatus.continue_;
 
         MonoTime now = getTime();
@@ -250,7 +251,7 @@ protected:
         }
 
         // The listen window only counts link-up time.
-        if (i.status.link_status != LinkStatus.up)
+        if (!i.running || i.status.link_status != LinkStatus.up)
         {
             _listen_deadline = now + listen_window;
             return CompletionStatus.continue_;
@@ -293,12 +294,7 @@ protected:
             _iface.unsubscribe(&iface_state_change);
             _subscribed = false;
         }
-        if (_stream)
-        {
-            if (BaseInterface i = _iface.get)
-                i.destroy();
-            _iface = null;
-        }
+        destroy_owned_iface();
         return CompletionStatus.complete;
     }
 
@@ -364,6 +360,7 @@ private:
     ObjectRef!BaseInterface _iface;
     ObjectRef!Stream _stream;
     bool _subscribed;
+    bool _owns_iface;
 
     ushort _max_current = 3200;
     ushort _id_on_bus;
@@ -390,6 +387,15 @@ private:
         => 5.seconds + takeover_timeout - takeover_silence;
 
     // only the stream-mode interface is ours to destroy; a user's is merely released
+    void destroy_owned_iface()
+    {
+        if (!_owns_iface)
+            return;
+        _owns_iface = false;
+        _iface.destroy();
+        _iface = null;
+    }
+
     void release_iface()
     {
         release_bindings();
@@ -400,11 +406,7 @@ private:
             _iface.unsubscribe(&iface_state_change);
             _subscribed = false;
         }
-        if (_stream)
-        {
-            if (BaseInterface i = _iface.get)
-                i.destroy();
-        }
+        destroy_owned_iface();
         _iface = null;
         _stream = null;
         _other_master = 0;
@@ -670,6 +672,14 @@ private:
     {
         if (signal == StateSignal.offline)
             restart_deferred();
+        else if (signal == StateSignal.destroyed)
+        {
+            _subscribed = false;
+            // the reference follows the name, which a new object may take
+            if (_owns_iface)
+                _iface = null;
+            _owns_iface = false;
+        }
     }
 
     void incoming_packet(const(Packet)* p, BaseInterface iface, PacketDirection dir, void* user_data)

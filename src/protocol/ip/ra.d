@@ -86,7 +86,7 @@ nothrow @nogc:
         => _pool;
     final void pool(IPv6Pool value)
     {
-        if (_pool is value)
+        if (_pool.refers_to(value))
             return;
         _pool = value;
         _static_prefix = IPv6NetworkAddress();
@@ -319,6 +319,8 @@ private:
     {
         if (signal == StateSignal.link_down && running)
             restart();
+        else if (signal == StateSignal.destroyed)
+            _subscribed = false;
     }
 
     // The pool's tree is gone with it; whatever it hands out next is a fresh reservation

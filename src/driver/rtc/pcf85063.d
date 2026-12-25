@@ -49,7 +49,7 @@ nothrow @nogc:
 
     void iface(I2CInterface value)
     {
-        if (_iface.get is value)
+        if (_iface.refers_to(value))
             return;
         unsubscribe();
         _iface = value;
@@ -231,6 +231,8 @@ private:
     {
         if (signal == StateSignal.offline)
             restart();
+        else if (signal == StateSignal.destroyed)
+            unsubscribe();
     }
 
     void clock_changed(long)
