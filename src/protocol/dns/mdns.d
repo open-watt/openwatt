@@ -8,6 +8,7 @@ static if (has!"inet6"):
 
 import urt.array;
 import urt.endian : nativeToBigEndian;
+import urt.hash : fnv1a;
 import urt.inet;
 import urt.lifetime : move;
 import urt.log : Log;
@@ -158,9 +159,11 @@ protected:
             return CompletionStatus.error;
         }
         InetAddress local = InetAddress(IPv6Addr.any, mdns_port);
-        ep = udp_open(&local, null, &recv);
+        ep = udp_open(&local, null, &recv, null, true);
         if (!ep)
         {
+            if (!failure)
+                log.error("cannot bind UDP port 5353");
             failure = "Cannot bind UDP port 5353";
             return CompletionStatus.error;
         }
@@ -259,6 +262,11 @@ enum uint device_ttl = 120;
 enum ubyte probe_count = 3;
 enum ubyte announce_count = 2;
 enum size_t max_message = 1440;
+// RFC 6762 section 15.1: a unicast reply to a shared port may reach another program, so only our own stack asks for one.
+version (UseInternalIPStack)
+    enum DNSClass probe_class = cast(DNSClass)(DNSClass.IN | 0x8000);
+else
+    enum DNSClass probe_class = DNSClass.IN;
 enum size_t max_addresses = 32;
 enum size_t max_own_addresses = 16;
 enum size_t max_subtypes = 32 - UnitIndex.subtype;
@@ -311,7 +319,8 @@ enum Match : ubyte
 {
     question,
     known,
-    response
+    response,
+    local_program // on this host, so it sends from our address
 }
 
 enum UnitIndex : uint
@@ -615,6 +624,8 @@ private:
     uint armed;
     bool scheduled;
     bool refresh;
+    ubyte last_echo;
+    uint[16] echoes; // multicast we send also comes back to us; these are hashes of the latest packets
     bool reports;
 
     void resume_prior(MDNSAdvert* p)
@@ -797,13 +808,16 @@ private:
         DNSReader check = start;
         if (check.validate() <= 0)
             return;
+        bool own = owns(ls, source._a.ipv6.addr, true);
+        if (own && sent_recently(data))
+            return;
         if (!(start.flags & DNSFlags.QR))
             incoming_query(ls, start, source);
-        else if (source._a.ipv6.port == mdns_port && !owns(ls, source._a.ipv6.addr, true))
+        else if (source._a.ipv6.port == mdns_port)
         {
             DNSReader rd = start;
             rd.skip_questions();
-            scan(ls, rd, Match.response);
+            scan(ls, rd, own ? Match.local_program : Match.response);
         }
         rearm();
     }
@@ -1063,7 +1077,7 @@ private:
             while (first + count < total && probe_message(p, first, count + 1, buffer[]))
                 ++count;
             size_t length = probe_message(p, first, count, buffer[]);
-            if (!length || !transport.send(link, group, buffer[0 .. length]))
+            if (!length || !send(link, group, buffer[0 .. length]))
                 return false;
             first += count;
         }
@@ -1083,7 +1097,7 @@ private:
                 if (i >= first && i < first + count)
                 {
                     if (!pass)
-                        w.question(it.name[], DNSType.ANY, DNSClass.IN | 0x8000);
+                        w.question(it.name[], DNSType.ANY, probe_class);
                     else
                         foreach (k; 0 .. units(it))
                             if (unique(it, k))
@@ -1189,7 +1203,10 @@ private:
         for (Item* it = ls.items; it; it = it.next)
         {
             bool checking = probing(it);
-            if (it.state != ItemState.live && !(checking && action == Match.response))
+            if (it.state != ItemState.live && !(checking && action >= Match.response))
+                continue;
+            // The system's own responder normally shares this device's name, and may list more of its addresses.
+            if (action == Match.local_program && it is &ls.device.item)
                 continue;
             bool named, typed, same;
             foreach (k; 0 .. units(it))
@@ -1390,9 +1407,29 @@ private:
         }
     }
 
+    bool send(BaseInterface link, ref const InetAddress dst, const(ubyte)[] message)
+    {
+        uint hash = fnv1a(message);
+        if (echoes[last_echo] != hash)
+        {
+            last_echo = (last_echo + 1) % echoes.length;
+            echoes[last_echo] = hash;
+        }
+        return transport.send(link, dst, message);
+    }
+
+    bool sent_recently(const(ubyte)[] message)
+    {
+        uint hash = fnv1a(message);
+        foreach (echo; echoes)
+            if (echo == hash)
+                return true;
+        return false;
+    }
+
     void send_packet(LinkState* ls, BaseInterface link, ref const InetAddress dst, ref DNSWriter w, Send mode)
     {
-        bool sent = transport.send(link, dst, w.message());
+        bool sent = send(link, dst, w.message());
         if (mode != Send.multicast)
             return;
         for (Item* it = ls.items; it; it = it.next)
@@ -2272,6 +2309,17 @@ unittest
     assert(h.seen.length == 1 && h.seen[0].event == MDNSEvent.established && h.seen[0].pub is pub && !h.seen[0].host && !h.seen[0].service);
     assert(h.count(true, false) >= 1);
     size_t first_announce = 3;
+    DNSReader probe;
+    DNSQuestion probed;
+    assert(probe.open(h.sent[0].message[]));
+    foreach (i; 0 .. probe.count[DNSSection.question])
+    {
+        probe.question(probed);
+        version (UseInternalIPStack)
+            assert(probed.unicast);
+        else
+            assert(!probed.unicast, "a unicast reply to a shared port can reach another program");
+    }
     assert(h.has(first_announce, "AB\\.CD._matterc._udp.local", DNSType.SRV));
     assert(h.has(first_announce, "_L3840._sub._matterc._udp.local", DNSType.PTR));
     assert(h.has(first_announce, "dev.local", DNSType.AAAA));
@@ -2470,6 +2518,36 @@ unittest
     h.seen.clear();
     at = query(r, h, link_a, t, "OpenWatt.local", DNSType.AAAA);
     assert(h.sent.length == at + 1, "the device host stays for the operational service");
+
+    InetAddress self = InetAddress(own.address.addr, mdns_port, 0, link_a.scope_id);
+    InetAddress group = InetAddress(mdns_address, mdns_port, 0, link_a.scope_id);
+    MDNSAdvert* late = r.open(link_a, &h.event);
+    MDNSHost* moved = r.add_host(late, "moved", addrs[], 120.seconds);
+    assert(moved && r.publish(late));
+    run(r, t, 3000.msecs);
+    assert(h.seen.length == 1 && h.seen[0].event == MDNSEvent.established);
+    h.seen.clear();
+    size_t old = h.sent.length - 1;
+    assert(h.has(old, "moved.local", DNSType.AAAA));
+    InetAddress[1] elsewhere = [ InetAddress(IPv6AddrLit!"fe80::42", 0) ];
+    assert(r.update_host(moved, elsewhere[], 120.seconds));
+    run(r, t, 300.msecs);
+    r.receive(h.sent[old].message[], self, group, link_a, t);
+    respond(r, link_a, t, "OpenWatt.local", IPv6AddrLit!"fd00::4", self);
+    run(r, t, 3000.msecs);
+    assert(!h.seen.length && moved.item.state == ItemState.live, "our own packet that comes back late takes no name");
+    respond(r, link_a, t, "moved.local", IPv6AddrLit!"fd00::4", self);
+    run(r, t, 100.msecs);
+    assert(h.seen.length == 1 && h.seen[0].event == MDNSEvent.conflict && h.seen[0].host is moved, "another program on this host has the name");
+    h.seen.clear();
+    r.close(late);
+    late = r.open(link_a, &h.event);
+    assert(r.add_host(late, "taken", addrs[], 120.seconds) && r.publish(late));
+    respond(r, link_a, t, "taken.local", IPv6AddrLit!"fd00::4", self);
+    run(r, t, 100.msecs);
+    assert(h.seen.length == 1 && h.seen[0].event == MDNSEvent.conflict && h.seen[0].pub is late);
+    r.close(late);
+    h.seen.clear();
 
     MDNSHost* mine = r.add_host(pub2, system_hostname[], addrs[], 120.seconds);
     assert(mine && r.publish(pub2));

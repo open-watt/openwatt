@@ -1640,7 +1640,7 @@ struct Membership6
 struct IPUDPState
 {
 nothrow @nogc:
-    bool open(UDPEndpoint* owner, const(InetAddress)* local, const(InetAddress)* remote)
+    bool open(UDPEndpoint* owner, const(InetAddress)* local, const(InetAddress)* remote, bool shared_port)
     {
         AddressFamily family = local ? local.family : remote ? remote.family : AddressFamily.ipv4;
         if (family != AddressFamily.ipv4 && family != AddressFamily.ipv6)
@@ -1682,6 +1682,8 @@ nothrow @nogc:
                 configured = configured && ws_setsockopt(socket, WSA_IPPROTO_IPV6, WSA_IPV6_V6ONLY, &yes, int.sizeof) == 0 && ws_setsockopt(socket, WSA_IPPROTO_IPV6, WSA_IPV6_PKTINFO, &yes, int.sizeof) == 0;
             else
                 configured = configured && ws_setsockopt(socket, WSA_IPPROTO_IP, WSA_IP_PKTINFO, &yes, int.sizeof) == 0;
+            if (shared_port)
+                configured = configured && ws_setsockopt(socket, SOL_SOCKET_, SO_REUSEADDR_, &yes, int.sizeof) == 0;
             SockAddrBuf address;
             int length = configured ? to_sockaddr(local ? *local : any, address) : 0;
             if (length == 0 || ws_bind(socket, &address, length) != 0)
@@ -1747,7 +1749,7 @@ nothrow @nogc:
                     return false;
                 }
             }
-            if (socket.bind(local ? *local : any).failed || (remote && socket.connect(*remote).failed) || socket.get_socket_name(_local).failed)
+            if ((shared_port && socket.set_socket_option(SocketOption.reuse_address, true).failed) || socket.bind(local ? *local : any).failed || (remote && socket.connect(*remote).failed) || socket.get_socket_name(_local).failed)
             {
                 socket.close();
                 return false;
@@ -3508,6 +3510,29 @@ unittest
     check(ip._stack.neighbour_v4_cache, IPAddr(192, 0, 2, 1), IPAddr(192, 0, 2, 2));
     static if (has!"inet6")
         check(ip._stack.neighbour_v6_cache, IPv6Addr(0xfe80, 0, 0, 0, 0, 0, 0, 1), IPv6Addr(0xfe80, 0, 0, 0, 0, 0, 0, 2));
+}
+
+// Called from the manager's unittest because it needs a running application.
+version (UseInternalIPStack) {} else version (unittest)
+public void test_shared_udp_port()
+{
+    static struct Sink
+    {
+        void receive(UDPEndpoint*, const(void)[], ref UDPReceiveInfo) nothrow @nogc {}
+    }
+
+    Sink sink;
+    static immutable InetAddress[2] any = [ InetAddress(IPAddr.any, 0), InetAddress(IPv6Addr.any, 0) ];
+    foreach (ref a; any)
+    {
+        UDPEndpoint* first = udp_open(&a, null, &sink.receive, null, true);
+        assert(first);
+        InetAddress taken = first.local;
+        UDPEndpoint* second = udp_open(&taken, null, &sink.receive, null, true);
+        assert(second && !udp_open(&taken, null, &sink.receive));
+        first.close();
+        second.close();
+    }
 }
 
 // Called from the manager's unittest because it needs a running application.

@@ -175,8 +175,8 @@ void ether_neighbour_learn(MACAddress mac, EthernetStation station)
 }
 
 // `local` binds a receive address/port (null binds any:ephemeral); when `remote` is set,
-// send() targets it and the endpoint only delivers datagrams from that peer.
-UDPEndpoint* udp_open(const(InetAddress)* local, const(InetAddress)* remote, UDPRecvHandler on_recv, EthernetStation iface = null)
+// send() targets it and the endpoint only delivers datagrams from that peer. A `shared_port` may be bound by other programs too.
+UDPEndpoint* udp_open(const(InetAddress)* local, const(InetAddress)* remote, UDPRecvHandler on_recv, EthernetStation iface = null, bool shared_port = false)
 {
     if (on_recv is null)
         return null;
@@ -217,7 +217,7 @@ UDPEndpoint* udp_open(const(InetAddress)* local, const(InetAddress)* remote, UDP
         static if (has!"ip_stack")
         {
             ep._ip = IPUDPState.init;
-            if (!ep._ip.open(ep, local, remote))
+            if (!ep._ip.open(ep, local, remote, shared_port))
             {
                 free(ep);
                 return null;

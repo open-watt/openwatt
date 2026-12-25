@@ -1698,6 +1698,11 @@ static if (has!"automation" || has!"mqtt") unittest
         import protocol.ip : test_udp6_links;
         test_udp6_links();
     }
+    version (UseInternalIPStack) {} else version (ip_stack)
+    {
+        import protocol.ip : test_shared_udp_port;
+        test_shared_udp_port();
+    }
 }
 
 version (unittest) version (automation)
