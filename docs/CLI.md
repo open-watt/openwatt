@@ -1088,26 +1088,31 @@ reach the interface.
 
 ### `/interface/thread`
 
-Joins a Thread network as an end device over a `/interface/wpan` radio, and carries IPv6 on it. The
-network must already exist: give the radio its `channel` and `pan-id`, and the secret its network key.
-The interface joins through the router it hears best, and looks for another when that one stops
-answering. The link is up while it is joined.
+Joins a Thread network over a `/interface/wpan` radio, and carries IPv6 on it. The interface joins as an
+end device of the router it hears best, and looks for another when that one stops answering. The link
+is up while it is joined.
+
+The secret holds the network's active dataset, as other Thread software exports it, and the interface
+sets the radio's `channel` and `pan-id` from it. An interface that no router answers then starts the
+network itself, and other devices join it. A secret that holds only the network key joins an existing
+network, and the radio needs its `channel` and `pan-id` set. `/interface/thread/new-network` adds a secret
+for a new network.
 
 It adds a link-local and a mesh-local IPv6 address while it runs, and picks new ones each time it is
 created. It sets the radio's `extended-address` and `short-address` itself.
 
-Addresses from a border router, multicast beyond the neighbouring router, commissioning and routing for
-other devices are not supported yet.
+Addresses from a border router, multicast beyond the neighbouring router, commissioning, other routers in
+a network that this interface leads, and children that sleep are not supported yet.
 
 | Property | Access | Values | Default | Description |
 | --- | --- | --- | --- | --- |
 | `radio` | read/write | WPAN interface name | required | Radio to use, for this interface alone. |
-| `secret` | read/write | Secret name | required | Network key as 32 hex digits, authorized for the `thread` service. |
+| `secret` | read/write | Secret name | required | Active dataset or network key, in hex digits, authorized for the `thread` service. |
 | `rloc16` | read-only | `0x0000` to `0xFFFF` | `0xFFFE` | Short address the network gave this device; `0xFFFE` means it has not joined. |
 
 ```text
-/secret add name=mesh password=<network key> services=thread
-/interface/wpan add name=wpan1 channel=15 pan-id=0x1234
+/interface/thread/new-network secret=mesh network-name=Home channel=15
+/interface/wpan add name=wpan1
 /interface/thread add name=thread1 radio=wpan1 secret=mesh
 ```
 
