@@ -55,6 +55,8 @@ device-template:
         element-sampler: batteryCurrent, -100mA, settings@home_battery.current, currents_set@battery_current
 ```
 
+A request can have a `success` expression, such as `success: $code == 0`, which its response must satisfy. It needs JSON parsing, which is the default. If it is combined with `parse: regex` or `parse: none`, or is empty or invalid, the request is not used and a warning is logged.
+
 ### GoodWe AA55 Protocol
 
 **Source Section**: `elements:`

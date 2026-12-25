@@ -79,6 +79,7 @@ pure nothrow @nogc:
     FormatType format_type;
     HTTPMethod method;
     ParseMode parse_mode;
+    bool has_success;   // even if the expression is empty
 
 private:
     ushort _name;
@@ -263,6 +264,7 @@ nothrow @nogc:
             const(char)[] success_expr, root_path, parse_template, body_template;
             HTTPRequestDesc.FormatType format_type;
             HTTPRequestDesc.ParseMode parse_mode;
+            bool has_success;
 
             foreach (ref sub; request.sub_items)
             {
@@ -270,6 +272,7 @@ nothrow @nogc:
                 {
                     case "success":
                         success_expr = sub.value;
+                        has_success = true;
                         break;
                     case "root":
                         root_path = sub.value.unQuote;
@@ -311,6 +314,7 @@ nothrow @nogc:
             desc.method = *method;
             desc.format_type = format_type;
             desc.parse_mode = parse_mode;
+            desc.has_success = has_success;
             desc._name = b.add_string(name);
             desc._path = b.add_string(path);
             desc._success_expr = b.add_string(success_expr);
@@ -368,6 +372,7 @@ struct RequestState
     ushort min_sample_ms;
     MonoTime last_request;
     HTTPMessage* request; // in flight
+    bool is_read;     // an element takes its value from the response
     bool refresh;     // a write needs a value from this request, due or not
     bool write_dirty; // an element with a write: binding to this request changed
     bool is_batch;    // plural {keys}/{values} found in path or body template
@@ -522,10 +527,10 @@ protected:
         }
 
         if (http_desc.request_index != ushort.max)
-            build_request_state(http_desc.request_index, e.sample_time_ms, param_names, param_values);
+            build_request_state(http_desc.request_index, e.sample_time_ms, can_read(http_desc), param_names, param_values);
         if (http_desc.write_request_index != ushort.max)
         {
-            build_request_state(http_desc.write_request_index, ushort.max, param_names, param_values);
+            build_request_state(http_desc.write_request_index, ushort.max, false, param_names, param_values);
             element.subscribe(&on_element_change);
         }
         return sample_desc.format;
@@ -665,12 +670,17 @@ private:
     ubyte _in_flight_head;
     ubyte _in_flight_count;
 
-    void build_request_state(ushort req_idx, ushort sample_ms, const(char)[][] param_names, const(char)[][] param_values)
+    void build_request_state(ushort req_idx, ushort sample_ms, bool is_read, const(char)[][] param_names, const(char)[][] param_values)
     {
+        ref const HTTPRequestDesc req = get_http_request(*_profile_data, req_idx);
+        if (req.parse_mode == HTTPRequestDesc.ParseMode.none)
+            is_read = false;
+
         foreach (ref rs; _request_states)
         {
             if (rs.request_index == req_idx)
             {
+                rs.is_read |= is_read;
                 if (sample_ms > 0 && sample_ms < rs.min_sample_ms)
                     rs.min_sample_ms = sample_ms;
                 else if (sample_ms == 0)
@@ -679,10 +689,9 @@ private:
             }
         }
 
-        ref const HTTPRequestDesc req = get_http_request(*_profile_data, req_idx);
-
         RequestState* rs = &_request_states.pushBack();
         rs.request_index = req_idx;
+        rs.is_read = is_read;
         rs.min_sample_ms = sample_ms > 0 ? sample_ms : ushort.max;
         rs.has_constant = sample_ms == 0;
 
@@ -768,34 +777,37 @@ private:
         current_use = "success expression";
         auto success_expr = substitute_parameters(req.get_success_expr(*_profile_data), &get_substitute, unclosed_token);
 
-        if (missing_param !is null || unclosed_token)
-        {
-            if (missing_param !is null)
-                log.warning(name, ": HTTP request '", req.get_name(*_profile_data), "' ", missing_use,
-                    " uses profile parameter '", missing_param, "', but it is not set");
-            else
-                log.warning("un-closed placeholder token in request '", req.get_name(*_profile_data), '\'');
-            _request_states.popBack();
-        }
+        if (missing_param !is null)
+            log.warning(name, ": HTTP request '", req.get_name(*_profile_data), "' ", missing_use,
+                " uses profile parameter '", missing_param, "', but it is not set");
+        else if (unclosed_token)
+            log.warning("un-closed placeholder token in request '", req.get_name(*_profile_data), '\'');
         else if (has_singular && has_plural)
-        {
             log.warning("request '", req.get_name(*_profile_data), "' mixes singular and plural placeholders");
-            _request_states.popBack();
-        }
+        else if (req.has_success && req.parse_mode != HTTPRequestDesc.ParseMode.json)
+            log.warning("request '", req.get_name(*_profile_data), "' has a success expression, which needs a JSON response");
+        else if (req.has_success && !parse_success(*rs, String(success_expr.move)))
+            log.warning("request '", req.get_name(*_profile_data), "' cannot use its success expression '", rs.success_text, "'");
         else
         {
-            if (!success_expr.empty)
-            {
-                rs.success_text = String(success_expr.move);
-                const(char)[] success_text = rs.success_text[];
-                rs.success_expr = parse_expression(success_text);
-                if (!rs.success_expr)
-                    log.warning("failed to parse success expression '", success_text, "'");
-            }
-
             rs.is_batch = has_plural;
             rs.has_substitutions = has_singular || has_plural;
+            return;
         }
+        _request_states.popBack();
+    }
+
+    static bool parse_success(ref RequestState rs, String text)
+    {
+        rs.success_text = text.move;
+        const(char)[] remaining = rs.success_text[];
+        rs.success_expr = parse_expression(remaining);
+        if (!rs.success_expr)
+            return false;
+        if (remaining.trim.empty)
+            return true;
+        free_expression(rs.success_expr);
+        return false;
     }
 
     // false if the client would not take the request
@@ -1192,19 +1204,20 @@ private:
             return 0;
         }
 
-        if (response.content.length == 0 || rs is null)
+        if (rs is null || (!rs.is_read && !rs.success_expr))
         {
             report_poll(true);
+            return 0;
+        }
+
+        if (response.content.length == 0)
+        {
+            log.warning("response is empty");
+            report_poll(false);
             return 0;
         }
 
         ref const HTTPRequestDesc req = get_http_request(*_profile_data, req_idx);
-
-        if (req.parse_mode == HTTPRequestDesc.ParseMode.none)
-        {
-            report_poll(true);
-            return 0;
-        }
 
         if (req.parse_mode == HTTPRequestDesc.ParseMode.regex)
         {
@@ -1253,6 +1266,11 @@ private:
                 report_poll(false);
                 return 0;
             }
+        }
+        if (!rs.is_read)
+        {
+            report_poll(true);
+            return 0;
         }
 
         Variant* data = &json;
@@ -1743,6 +1761,111 @@ private:
             Collection!HTTPClient().update_all();
             Collection!Stream().update_all();
         }
+    }
+
+    unittest
+    {
+        http_section_kind = register_profile_section("http", &HTTPBindingModule.module_state);
+        http_requests_kind = register_profile_root_section("requests", &HTTPBindingModule.module_state);
+        static immutable string conf =
+            "elements:\n" ~
+            "\thttp: status, a, u16\tdesc: a\n" ~
+            "\t\twrite: set, a\n" ~
+            "\thttp: checked, , u16\tdesc: b\n" ~
+            "\t\twrite: checked, b\n" ~
+            "\thttp: rooted, a, u16\tdesc: c\n" ~
+            "\thttp: pattern, \"a=([0-9]+)\", u16\tdesc: d\n" ~
+            "\thttp: blank, \"^$\", str\tdesc: e\n" ~
+            "requests:\n" ~
+            "\trequest: status, GET, /status\n" ~
+            "\trequest: set, POST, \"/set?{key}={value}\"\n" ~
+            "\trequest: checked, POST, \"/checked?{key}={value}\"\n" ~
+            "\t\troot: payload\n" ~
+            "\t\tsuccess: $ok == 1\n" ~
+            "\trequest: rooted, GET, /rooted\n" ~
+            "\t\troot: payload\n" ~
+            "\trequest: pattern, GET, /pattern\n" ~
+            "\t\tparse: regex\n" ~
+            "\trequest: unparsed, GET, /unparsed\n" ~
+            "\t\tparse: none\n" ~
+            "\trequest: checked_pattern, GET, /pattern\n" ~
+            "\t\tparse: regex\n" ~
+            "\t\tsuccess: $ok == 1\n" ~
+            "\trequest: checked_unparsed, GET, /unparsed\n" ~
+            "\t\tparse: none\n" ~
+            "\t\tsuccess: $ok == 1\n" ~
+            "\trequest: malformed, GET, /malformed\n" ~
+            "\t\tsuccess: $ok ==\n" ~
+            "\trequest: leftover, GET, /leftover\n" ~
+            "\t\tsuccess: $ok [0] == 1\n" ~
+            "\trequest: blank, GET, /blank\n" ~
+            "\t\tparse: regex\n" ~
+            "\trequest: parameter, GET, /parameter\n" ~
+            "\t\tsuccess: {check}\n" ~
+            "\trequest: empty, GET, /empty\n" ~
+            "\t\tsuccess:\n";
+        Profile* profile = parse_profile(conf, "http-contact-test");
+
+        DeviceTable devices;
+        DeviceBuilder builder = devices.create("http-contact-test");
+        Device device = builder.device;
+        builder.commit();
+
+        HTTPClientBinding binding = Collection!HTTPClientBinding().alloc("http-contact-test");
+        binding._profile_data = profile;
+        binding._bound_device = device;
+        scope(exit)
+        {
+            binding.clear_elements();
+            device.remove_online_source(cast(void*)binding);
+            binding._bound_device = null;
+            binding._profile_data = null;
+            free(binding);
+        }
+
+        Element[5] e;
+        foreach (i, ref element; e)
+        {
+            HTTPSampleElement* se = &binding._elements.pushBack();
+            se.element = &element;
+            se.http_index = cast(ushort)i;
+            se.desc = desc_by_index(profile.get_section!HTTPElementDesc(http_section_kind, i).desc);
+            element.format = se.desc.format;
+        }
+        const(char)[][1] names = ["check"], values = [""];
+        foreach (ushort i; 0 .. 13)
+            binding.build_request_state(i, 1000, i == 0 || i == 3 || i == 4 || i == 5 || i == 10, names[], values[]);
+        assert(binding._request_states.length == 7, "a check that cannot be made refuses its request");
+        values[0] = "$ok == 1";
+        binding.build_request_state(11, 1000, false, names[], values[]);
+        assert(binding._request_states.length == 8);
+
+        // whether the device is online after a long silence and then nothing but this reply
+        bool online(ushort request, const(char)[] body, ushort status = 200)
+        {
+            binding.note_activity();
+            binding._last_activity = getTime() - 31.seconds;
+            foreach (i; 0 .. offline_after)
+            {
+                binding._in_flight_queue[binding._in_flight_head] = request;
+                binding._in_flight_count = 1;
+                HTTPMessage response;
+                response.status_code = status;
+                response.content = cast(ubyte[])body;
+                response.timestamp = getSysTime();
+                binding.on_response(response);
+            }
+            return device.online_status == OnlineStatus.online;
+        }
+
+        // a read is contact if it gives a value
+        assert(online(0, `{"a": 1}`) && !online(0, `{"x": 1}`) && !online(0, "OK") && !online(0, ""));
+        assert(online(3, `{"payload": {"a": 1}}`) && !online(3, `{"a": 1}`));
+        assert(online(4, "a=1") && !online(4, "b=1") && !online(4, "") && !online(10, ""));
+        // a write is contact if it is accepted
+        assert(online(1, `{"a": 1}`) && online(1, "OK") && online(1, "") && !online(1, `{"a": 1}`, 500));
+        assert(online(2, `{"ok": 1}`) && !online(2, `{"ok": 0}`) && !online(2, "OK") && !online(2, ""));
+        assert(online(5, "OK") && online(5, "") && !online(5, "", 500));
     }
 }
 

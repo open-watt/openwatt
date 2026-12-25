@@ -1125,7 +1125,10 @@ offline once three consecutive polls have failed (timeouts, exceptions, and
 malformed or error responses all count) and no poll has succeeded for thirty
 seconds, and online again on the first successful sample. A partially failing
 device stays online while any of its data still samples; the dead elements
-simply stop updating. Event-driven bindings mark the device online on incoming
+simply stop updating. For the HTTP binding, a write that the device accepts
+is a successful poll too, and brings the device online without a sample, if
+no element reads from its response. Its request's `success` check must pass
+if it has one. Event-driven bindings mark the device online on incoming
 data and offline when their transport drops. Bindings that drive local hardware
 (`/binding/gpio`, `/driver/power/regulator`) mark the device online once the
 hardware is claimed and offline when it faults. A binding retracts its
