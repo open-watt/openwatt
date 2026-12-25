@@ -3,6 +3,13 @@
 Client-visible changes land here as dated task sections; UX clients (sync consumers) work
 through them and remove sections as they are absorbed.
 
+## 2026-12-25: sync stores on the `system` device
+
+- `system.mem.sync` reports the histories that match sync's own retention policy: `live` (how many)
+  and `bytes` (RAM allocated to them), plain integers updated each second. A history configured with
+  that same policy counts too. Tiny nodes (BK7231N, SmartEVSE) lack the component. `/system` in
+  [CLI.md](../CLI.md) defines both.
+
 ## 2026-12-12 IPv4 connected routes
 
 - Show dynamic connected rows in the IPv4 route table for manual and DHCP
