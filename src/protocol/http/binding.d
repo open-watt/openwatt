@@ -360,6 +360,7 @@ struct RequestState
 {
     String resolved_path;
     String resolved_body_template;
+    String success_text;        // the expression refers to its characters
     Expression* success_expr;
     String resolved_root_path;
     String resolved_parse_template;
@@ -785,7 +786,8 @@ private:
         {
             if (!success_expr.empty)
             {
-                const(char)[] success_text = success_expr[];
+                rs.success_text = String(success_expr.move);
+                const(char)[] success_text = rs.success_text[];
                 rs.success_expr = parse_expression(success_text);
                 if (!rs.success_expr)
                     log.warning("failed to parse success expression '", success_text, "'");
