@@ -1885,6 +1885,15 @@ do not use both.
 | `print` | | Show how the last `add` is going. `error` tells why it ended. A device that is not found is looked for until a time limit, so it can be switched on after `add`. |
 | `stop` | | Give up on the device being added. |
 
+| Kind | Arguments |
+| --- | --- |
+| `matter` | `code` is the setup code. `network` is the `/secret` of the Thread network to put the device on. `address` is used only for pairing. `via` is a `/protocol/matter/controller`, which must have an `interface`. |
+
+```
+/apps/adoption/add matter code="3497-011-2332" device=lamp
+/apps/adoption/print
+```
+
 ### `/apps/energy/appliance`
 
 With `vin=<VIN>` and no explicit `device`, the appliance uses the VIN-rooted

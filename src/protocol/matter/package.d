@@ -11,6 +11,7 @@ import manager;
 import manager.collection;
 import manager.console.command;
 import manager.console.session;
+import manager.features : has;
 import manager.plugin;
 
 import protocol.matter.binding;
@@ -35,6 +36,12 @@ nothrow @nogc:
         g_app.console.register_command!(read, "read")("/protocol/matter", cast(void*)null);
         g_app.console.register_command!(write, "write")("/protocol/matter", cast(void*)null);
         g_app.console.register_command!(invoke, "invoke")("/protocol/matter", cast(void*)null);
+        static if (has!"adoption")
+        {
+            import manager.adoption : register_adoption_backend;
+            import protocol.matter.adoption : matter_adoption;
+            register_adoption_backend(matter_adoption);
+        }
     }
 
     static void update()
