@@ -157,6 +157,7 @@ bool set_dns_servers(const(InetAddress)[] servers)
         return false;
     _servers[0 .. servers.length] = servers[];
     _num_servers = cast(ubyte)servers.length;
+    _silence[] = Silence();
     foreach (ref s; _servers[0 .. _num_servers])
         if (s.port == 0)
             s.port = dns_port;
@@ -172,7 +173,8 @@ private:
     DNSReplyHandler _on_reply;
     UDPEndpoint* _endpoint;
     ushort _length;
-    ubyte _attempt;
+    ubyte _round;
+    ubyte _asked; // a bit for each server asked this round
     ubyte[max_query] _query;
     version (tcp)
     {
@@ -190,7 +192,15 @@ private:
     version (mdns)
         LinkLookup* _lookups;
 
-    void next_attempt(MonoTime)
+    void next_attempt(MonoTime now)
+    {
+        if (_endpoint)
+            if (MonoTime* until = silence(_endpoint.remote, true))
+                *until = now + silent_time;
+        try_next(now);
+    }
+
+    void try_next(MonoTime now)
     {
         close();
 
@@ -201,11 +211,28 @@ private:
         if (!servers.length)
             servers = known[0 .. dns_servers(known)];
         size_t count = servers.length;
-        if (_attempt >= count * max_rounds)
+        if (_asked >= (1 << count) - 1)
+        {
+            _asked = 0;
+            ++_round;
+        }
+        if (_round == max_rounds || !count)
             return fail();
-        InetAddress server = servers[_attempt % count];
-        g_app.schedule(getTime() + (first_timeout << (_attempt / count)).seconds, &next_attempt);
-        ++_attempt;
+        size_t chosen = count;
+        foreach (i, ref s; servers)
+        {
+            if (_asked & (1 << i))
+                continue;
+            MonoTime* until = silence(s, false);
+            bool silent = until && now < *until;
+            if (!silent || chosen == count)
+                chosen = i;
+            if (!silent)
+                break;
+        }
+        InetAddress server = servers[chosen];
+        g_app.schedule(getTime() + (first_timeout << _round).seconds, &next_attempt);
+        _asked |= 1 << chosen;
 
         foreach (_; 0 .. max_port_draws)
         {
@@ -224,6 +251,26 @@ private:
         }
     }
 
+    // When `server` may be asked first again. Null if it never kept us waiting.
+    MonoTime* silence(InetAddress server, bool add)
+    {
+        version (dns_server)
+            if (_servers.length)
+                return forwarder_silence(server);
+        Silence* oldest = &_silence[0];
+        foreach (ref s; _silence)
+        {
+            if (s.server == server)
+                return &s.until;
+            if (s.until < oldest.until)
+                oldest = &s;
+        }
+        if (!add)
+            return null;
+        oldest.server = server;
+        return &oldest.until;
+    }
+
     void receive(UDPEndpoint*, const(void)[] data, ref UDPReceiveInfo)
     {
         const(ubyte)[] reply = cast(const(ubyte)[])data;
@@ -232,7 +279,7 @@ private:
             return;
         g_app.cancel(&next_attempt);
         if (n == server_failed)
-            return next_attempt(getTime());
+            return try_next(getTime());
         if (reply[2] & (DNSFlags.TC >> 8))
         {
             version (tcp)
@@ -243,7 +290,7 @@ private:
                 if (_connection)
                     return g_app.schedule(getTime() + tcp_timeout, &next_attempt);
             }
-            return next_attempt(getTime());
+            return try_next(getTime());
         }
         complete(reply);
     }
@@ -278,7 +325,7 @@ private:
             const(ubyte)[] reply = received[][2 .. 2 + length];
             g_app.cancel(&next_attempt);
             if (check_reply(reply) != 0)
-                return next_attempt(getTime());
+                return try_next(getTime());
             complete(reply);
         }
     }
@@ -337,7 +384,7 @@ private:
         if (_on_addresses && (reply[3] & DNSFlags.RCODE) == DNSRCode.no_error)
             n = read_addresses(reply, addresses);
         if (n == server_failed)
-            return next_attempt(getTime());
+            return try_next(getTime());
         DNSHandler on_addresses = _on_addresses;
         DNSReplyHandler on_reply = _on_reply;
         release();
@@ -473,6 +520,7 @@ enum uint max_rounds = 2;
 enum uint first_timeout = 2; // seconds; doubles each time round the servers
 enum Duration tcp_timeout = 5.seconds;
 enum Duration local_timeout = 3.seconds;
+enum Duration silent_time = 300.seconds;
 enum uint max_port_draws = 8; // the host may use or reserve a port
 enum size_t max_addresses = 4;
 enum ptrdiff_t server_failed = -1;
@@ -480,6 +528,13 @@ enum ptrdiff_t unrelated = -2;
 
 __gshared InetAddress[max_dns_servers] _servers;
 __gshared ubyte _num_servers;
+__gshared Silence[max_dns_servers] _silence;
+
+struct Silence
+{
+    InetAddress server;
+    MonoTime until;
+}
 
 DNSRequest* start(const(ubyte)[] query, const(InetAddress)[] servers)
 {
@@ -891,6 +946,97 @@ public void test_dns_client()
     }
     const(ubyte)[] syn = link.datagram();
     assert(syn[9] == IPProtocol.tcp && syn[16 .. 20] == [ 192, 0, 2, 80 ] && syn[22 .. 24] == [ 0, 80 ]);
+
+    Sink late;
+    InetAddress[2] both = [ InetAddress(first, 0), InetAddress(second, 0) ];
+    set_dns_servers(both[]);
+    request = dns_resolve("host.test", AddressFamily.ipv4, &late.resolved);
+    expire(request);
+    assert(link.server == first);
+    expire(request);
+    assert(link.server == second);
+    link.reply(0, answer, second);
+    request = dns_resolve("host.test", AddressFamily.ipv4, &late.resolved);
+    expire(request);
+    assert(link.server == second, "the first server was silent a moment ago");
+    link.reply(2, null, second);
+    assert(link.server == first, "but it is still there to fall back on");
+    link.reply(0, answer, first);
+    assert(late.calls == 2);
+    request = dns_resolve("host.test", AddressFamily.ipv4, &late.resolved);
+    g_app.cancel(&request.next_attempt);
+    request.next_attempt(MonoTime() + silent_time - 1.msecs);
+    assert(link.server == second);
+    dns_cancel(request);
+    request = dns_resolve("host.test", AddressFamily.ipv4, &late.resolved);
+    g_app.cancel(&request.next_attempt);
+    request.next_attempt(MonoTime() + silent_time);
+    assert(link.server == first, "it gets another chance later");
+    dns_cancel(request);
+
+    InetAddress[3] three = [ InetAddress(first, 0), InetAddress(second, 0), InetAddress(IPAddrLit!"192.0.2.55", 0) ];
+    set_dns_servers(three[]);
+    request = dns_resolve("host.test", AddressFamily.ipv4, &late.resolved);
+    expire(request);
+    link.reply(2, null, first);
+    assert(link.server == second && g_app.cancel(&request.next_attempt) == 1);
+    request.next_attempt(getTime());
+    assert(link.server == three[2]._a.ipv4.addr);
+    dns_cancel(request);
+    request = dns_resolve("host.test", AddressFamily.ipv4, &late.resolved);
+    expire(request);
+    foreach (_; 0 .. max_rounds)
+    {
+        assert(link.server == first);
+        link.reply(2, null, first);
+        assert(link.server == three[2]._a.ipv4.addr, "straight on to a server that answers");
+        link.reply(2, null, three[2]._a.ipv4.addr);
+        assert(link.server == second, "the silent one is the last resort");
+        link.reply(2, null, second);
+    }
+    g_app.process_due();
+    assert(late.calls == 3 && late.found == 0);
+
+    // a reply that was cut short is not silence
+    set_dns_servers(both[]);
+    request = dns_resolve("host.test", AddressFamily.ipv4, &late.resolved);
+    expire(request);
+    const(ubyte)[] whole = link.datagram();
+    ubyte[27] cut = whole[28 .. 28 + 27];
+    cut[2] = 0x83;
+    link.send_udp(cut[], InetAddress(first, dns_port), InetAddress(IPAddr(whole[12 .. 16][0 .. 4]), whole[20 .. 22][0 .. 2].bigEndianToNative!ushort));
+    version (tcp)
+        expire(request);
+    assert(link.server == second);
+    dns_cancel(request);
+    request = dns_resolve("host.test", AddressFamily.ipv4, &late.resolved);
+    expire(request);
+    assert(link.server == first);
+    dns_cancel(request);
+
+    version (dns_server)
+    {
+        // a forwarding entry's dead server says nothing about ours
+        import protocol.dns.server_names : DNSStatic;
+
+        enum IPAddr third = IPAddrLit!"192.0.2.55";
+        DNSStatic forward = Collection!DNSStatic().create("dns-client-test", ObjectFlags.none, NamedArgument("hostname", "office.test"), NamedArgument("server", InetAddress(third, 0)));
+        request = dns_resolve("host.test", AddressFamily.ipv4, &late.resolved);
+        expire(request);
+        expire(request);
+        assert(link.server == second);
+        dns_cancel(request);
+        request = dns_resolve("office.test", AddressFamily.ipv4, &late.resolved);
+        expire(request);
+        assert(link.server == third);
+        expire(request);
+        dns_cancel(request);
+        request = dns_resolve("host.test", AddressFamily.ipv4, &late.resolved);
+        expire(request);
+        assert(link.server == second);
+        dns_cancel(request);
+        forward.destroy();
+    }
 
     OwnServer own;
     InetAddress[1] here = [ InetAddress(IPAddrLit!"192.0.2.2", dns_port) ];

@@ -1501,7 +1501,7 @@ desktop hosts use the operating system's resolver for those.
   in the startup configuration to keep it.
 - `lookup <hostname> [ipv6=yes]` prints the addresses of a name. It asks each
   server in turn, twice, waiting 2 seconds for a reply the first time and 4 the
-  second.
+  second. Servers that let a query time out in the last 5 minutes are asked last.
 
 `.local` names are asked for over multicast DNS instead, on every running Ethernet-like interface for up
 to 3 seconds. This needs a `/protocol/mdns/server` but no DNS server, and only finds devices that use

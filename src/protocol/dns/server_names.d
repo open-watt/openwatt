@@ -7,6 +7,7 @@ import urt.inet;
 import urt.lifetime;
 import urt.mem.temp : tconcat;
 import urt.string;
+import urt.time;
 
 import manager.base;
 import manager.collection;
@@ -96,6 +97,7 @@ nothrow @nogc:
         if (value.port == 0)
             value.port = dns_port;
         _server = value;
+        _silent_until = MonoTime();
         mark_set!(typeof(this), "server")();
         return null;
     }
@@ -118,6 +120,7 @@ private:
     String _target;
     InetAddress _address;
     InetAddress _server;
+    MonoTime _silent_until;
     bool _subdomains;
     bool _blocked;
 
@@ -234,6 +237,14 @@ bool answer_locally(const(ubyte)[] name, DNSType type, const(char)[] domain, Bas
         return known;
     }
     return true;
+}
+
+MonoTime* forwarder_silence(ref const InetAddress server)
+{
+    foreach (entry; Collection!DNSStatic().values)
+        if (entry._server == server)
+            return &entry._silent_until;
+    return null;
 }
 
 void put_address(ref DNSWriter w, const(ubyte)[] name, ref const InetAddress address, uint ttl)
