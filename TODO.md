@@ -2370,10 +2370,6 @@ Step 5 boxed the clean modules and compiles all of `src/`; these are what it lef
   assertion, package.d:1872) and passed on three reruns of the same binary. A value assertion right
   after a setter should not be flaky; look for state another test leaves behind.
 
-- **`/log/print` without `--stream` redraws its pager every tick**: on the RP2350 it held the CPU
-  at 64% and logged an 80 ms `console-session` update each frame while idle. The live view should
-  redraw on a new entry or a key, not per tick.
-
 - **Console session restarts leak and slow down each time**, on the H7 and the RP2350 alike.
   Each Ctrl-C restart of a UART session logged a longer `console.session.update` tick on the H7
   (245, 285, 340 ms over three restarts, 820 ms later), and a restart often swallows the command
