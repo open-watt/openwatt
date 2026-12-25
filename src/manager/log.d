@@ -106,6 +106,7 @@ private struct StoredLogMessage
 nothrow @nogc:
 
     static assert(LogModule.max_consumers <= pending.sizeof * 8);
+    static assert(LogModule.max_consumers < LogModule.delivery_queue_size, "a full queue must hold a line no consumer has in hand");
 
     static StoredLogMessage* create(scope ref const LogMessage msg)
         => cast(StoredLogMessage*)RetainedLogMessage.create(msg, message.offsetof).ptr;
@@ -417,9 +418,6 @@ private:
                 continue;
             pending |= uint(1) << i;
         }
-        if (pending && _delivery_count == delivery_queue_size)
-            evict_oldest_delivery();
-
         bool historical = _history_limit && matches_history(msg);
         if (!pending && !historical)
             return;
@@ -431,6 +429,9 @@ private:
             ++_delivery_dropped;
             return;
         }
+        // only now, as storing it can log and fill the queue
+        while (pending && _delivery_count >= delivery_queue_size)
+            evict_oldest_delivery();
         record.source = pending ? _source : null;
         record.pending = cast(ushort)pending;
         record.historical = historical;
@@ -462,11 +463,12 @@ private:
     }
 
     // A full queue drops the oldest delivery, which only consumers behind it still hold, so a consumer
-    // that stops reading loses its own backlog rather than stopping delivery to the rest.
+    // that stops reading loses its own backlog rather than stopping delivery to the rest. A line some
+    // consumer has in hand stays: copying it can log and land here.
     void evict_oldest_delivery()
     {
         StoredLogMessage* record = _records_head;
-        while (record && !record.pending)
+        while (record && (!record.pending || in_hand(record)))
             record = record.next;
         if (!record)
             return;
@@ -475,8 +477,6 @@ private:
             if (!(record.pending & (uint(1) << i)))
                 continue;
             ++consumer.lost;
-            if (consumer.current is record)
-                consumer.current = null;
             if (consumer.cursor is record)
                 consumer.cursor = record.next;
         }
@@ -485,6 +485,14 @@ private:
         --_delivery_count;
         ++_delivery_dropped;
         release(record);
+    }
+
+    bool in_hand(StoredLogMessage* record) const
+    {
+        foreach (ref consumer; _consumers)
+            if (consumer.current is record)
+                return true;
+        return false;
     }
 
     void release(StoredLogMessage* record)
@@ -496,8 +504,6 @@ private:
         {
             if (consumer.cursor is record)
                 consumer.cursor = record.next;
-            if (consumer.current is record)
-                consumer.current = null;
         }
         if (record.previous)
             record.previous.next = record.next;
@@ -1036,6 +1042,36 @@ version (unittest) void test_idle_history_expiry(Application app)
     view.poll();
     assert(view._dropped == 1 + LogModule.delivery_queue_size - 2, "lines the queue dropped count with those the view did");
     free(view);
+
+    // logging from under an allocation can fill the queue behind the line being copied or stored
+    static void flood(size_t)
+    {
+        char[2000] text = 'y';
+        foreach (_; 0 .. LogModule.delivery_queue_size + 1)
+            log_info("expiry", text[]);
+    }
+
+    logs.resize_history(0);
+    view = alloc!LogFollowState(session, filter, null, LogModule.delivery_queue_size, false);
+    log_info("expiry", text[]);
+    assert(register_memory_threat(&flood, memory_in_use() + text.length / 2, 0));
+    view.poll();
+    unregister_memory_threat(&flood);
+    LogMessage first;
+    assert(view.get_message(0, first) && first.message == text[], "the line being copied survives");
+    assert(logs.lost(view._consumer) == 2 && view._count == LogModule.delivery_queue_size, "only the oldest lines behind it are lost");
+    free(view);
+
+    LogConsumerHandle stalled = logs.register_consumer(filter);
+    foreach (_; 0 .. LogModule.delivery_queue_size)
+        log_info("expiry", "fill");
+    assert(register_memory_threat(&flood, memory_in_use() + text.length / 2, 0));
+    log_info("expiry", text[]);
+    unregister_memory_threat(&flood);
+    assert(logs._delivery_count == LogModule.delivery_queue_size, "the queue stays within its limit");
+    assert(logs.lost(stalled) == LogModule.delivery_queue_size + 2, "every line dropped is counted");
+    logs.unregister_consumer(stalled);
+    logs.resize_history(3);
 
     // a session that holds a page takes no more of the snapshot, and is told so before the lines that follow it
     static final class HeldSession : Session
