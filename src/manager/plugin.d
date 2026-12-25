@@ -250,6 +250,11 @@ ModuleRegistration[] collect_modules()
     result ~= collect_module!(protocol.http)();
     result ~= collect_module!(protocol.http.binding)();
     result ~= collect_module!(protocol.ip)();
+    static if (has!"matter")
+    {
+        import protocol.matter;
+        result ~= collect_module!(protocol.matter)();
+    }
     result ~= collect_module!(protocol.modbus)();
     result ~= collect_module!(protocol.mqtt)();
     result ~= collect_module!(protocol.ntp)();
