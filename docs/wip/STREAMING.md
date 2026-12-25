@@ -24,15 +24,16 @@ Checked against master 11fa060b. Where the tables below and this section disagre
 | Item | State |
 | --- | --- |
 | Tracks S and M | done |
-| R2 | the serial retry tick is gone. Console stdin, ESP32 USB serial and MemoryStream still poll; in progress |
-| Y4 | what is left serves only the peers that ride an interface directly. RDP peers segment and retransmit in RDP, so the fragment buffers go with that path (#926) |
+| R2 | the serial retry tick is gone. #1167 (memory streams), #1168 (ESP32 USB serial) and #1169 (console, and `poll_rx` deleted) passed review; a memory stream on a shared FIFO keeps a private timer, because its writer raises nothing |
+| Y4 | open for a decision. RDP peers segment and retransmit in RDP, and #926 (passed review) deletes the separate interface path, but `sync/peer.d` still splits a message over a peer's segment limit with `_frag_tx` and `_frag_rx` |
 | C0, C1 | superseded: sync over UDP runs on RDP sessions (#870, #915) and its own reliability sublayer is deleted. RDP's follow-ups are in TODO.md |
-| D1 | urt #374, in review |
-| D2 to D5 | in progress |
-| E3 | #928, in review. With an 80-byte default a full Modbus PDU and a 1500-byte datagram fit their page classes, so per-interface framing room would save no memory; dropped |
+| D1 | urt #374, passed review |
+| D2 to D5 | passed review: urt #509 (readers resume), #1165 (HTTP client body), #1178 (HTTP binding), #1164 (discovery). Order: #1192, #1193, #1165, #1178; urt #374 before #1164, and urt #374 then urt #509 before #1178 |
+| E3 | #928, passed review. With an 80-byte default a full Modbus PDU and a 1500-byte datagram fit their page classes, so per-interface framing room would save no memory; dropped |
 | E4r, E5a, E5b, E5c | done (#912, #878, #881, #931, #965). CPC still copies once per send: its ARQ keeps the payload and restamps the ack on every retransmit |
 | E5d | done without a patch of its own. TWC escapes straight into the page it sends, WebSocket writes header and body into its packed tail page (#827), and `dispatch()` hands the IP stack a packet nobody else holds |
-| E2, stream parsers | CPC's 4 KB and ASH's receive buffers; in progress |
+| E2, UART and WPAN | done without a patch of its own. The shared UART driver fills pool pages from its interrupt, and the ESP32 802.15.4 driver receives into pages with framing room. A subscriber that keeps a WPAN frame still copies it, at most 125 bytes |
+| E2, stream parsers | passed review: CPC (#1160), ASH (#1161), Modbus (#1162), ESPHome (#1163). TWC, CAN over Ebyte and OBD over ELM keep their small buffers: a page would cost more than it frees |
 | E2, Ethernet | hosted drivers stay as they are: pcap lends its buffer, and a Linux raw socket delivers merged frames up to 16 KB, so a page would need a spill path to save one copy. On MT7621 a forwarded frame is still copied twice; that needs a page-swapping ring and hardware to test it |
 | E4v | deferred, last |
 
