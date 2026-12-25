@@ -440,6 +440,34 @@ private:
         import urt.mem : alloc, free;
         import protocol.goodwe : GoodWeModule, aa55_section_kind;
 
+        // a value must end within the 255 bytes a response can carry
+        if (!aa55_section_kind)
+            aa55_section_kind = register_profile_section("aa55", alloc!GoodWeModule());
+        Profile* profile = parse_profile("elements:\n\taa55: 1, 26, str229\tdesc: a\n\taa55: 1, 253, u16\tdesc: b\n\taa55: 1, 26, u16[128]\tdesc: c\n"
+            ~ "\taa55: 1, 26, str230\tdesc: d\n\taa55: 1, 250, u16[4]\tdesc: e\n\taa55: 1, 254, u16\tdesc: f\n\taa55: 1, 255, u8\tdesc: g\n\taa55: 1, 250, dt48, yymmddhhmmss\tdesc: h\n", "goodwe-spans");
+        assert(profile);
+        scope(exit) free(profile);
+        GoodWeBinding binding = alloc!GoodWeBinding(CID(1));
+        scope(exit) free(binding);
+        binding._profile_data = profile;
+        binding._quiet_limit = Duration.zero;
+
+        Element[8] values;
+        foreach (i, ref e; values)
+            assert(binding.add_handler(null, &e, profile.element_desc(i), 0).valid == (i < 2));
+
+        AA55Request request;
+        request.control_code = GoodWeControlCode.read;
+        request.function_code = GoodWeFunctionCode.running_info;
+        ubyte[255] payload = 'A';
+        binding.response_handler(true, request, getTime(), payload[], null);
+        assert(values[0].value.asString.length == 229 && values[1].read!ushort() == 0x4141);
+    }
+    unittest
+    {
+        import urt.mem : alloc, free;
+        import protocol.goodwe : GoodWeModule, aa55_section_kind;
+
         static struct Observer
         {
             Element* voltage, current;

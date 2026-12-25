@@ -149,6 +149,13 @@ nothrow @nogc:
 
         if (!b.compile_value(type, following, modbus_context, mb.desc, mb.length))
             return false;
+        immutable uint max_words = mb.reg_type == RegisterType.holding_register && (b.access & Access.write) ? 123 : 125;
+        if (mb.reg_type >= RegisterType.input_register && mb.length / 2 > max_words)
+        {
+            writeWarning("Modbus element ", b.element_id, " is too long for one request, which carries at most ", max_words, " registers");
+            mb.desc = ushort.max;
+            return false;
+        }
         if (mb.reg_type >= RegisterType.input_register && (mb.length == 0 || (mb.length & 1)))
         {
             writeWarning("Modbus register values require a non-zero whole-word span: ", b.element_id);
