@@ -24,6 +24,7 @@
 
 URT_DIR    := third_party/urt
 URT_SRCDIR := $(URT_DIR)/src
+URT_CONFIG_DIR := src
 
 # Discover a board's standard board.mk before platform resolution. BOARD
 # describes fitted hardware; PLATFORM describes the SoC/toolchain. An explicit
@@ -160,7 +161,7 @@ endif
 
 # Filesystem enumeration order affects the link layout and packed firmware size.
 ifneq ($(URT_BUILDING),)
-    APP_SOURCES := $(filter-out $(SRCDIR)/main.d $(addprefix $(SRCDIR)/,$(FEATURE_EXCLUDES)),$(call urt_find_d,$(SRCDIR)))
+    APP_SOURCES := $(filter-out $(SRCDIR)/main.d $(URT_CONFIG_DIR)/urt_config.d $(addprefix $(SRCDIR)/,$(FEATURE_EXCLUDES)),$(call urt_find_d,$(SRCDIR)))
 endif
 ifeq ($(PLATFORM),bk7231n)
     # Keep the router and protocols together, and group OpenWatt and uRT drivers.

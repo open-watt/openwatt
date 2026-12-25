@@ -119,6 +119,12 @@ Daily solar totals choose their counter source from direct counters declared by
 the configured topology. Missing direct readings leave the total unknown.
 A group-wide aggregate is available only if the whole group is in one island.
 
+## 2026-12-25: page sizes changed
+
+- The page sizes grew to fit a default packet, so the desktop's `system.mem.pages.p328` and `p1608`
+  become `p392` and `p1640`. History under the old names ends. Find the categories by listing
+  `system.mem.pages`, since a build may choose other sizes.
+
 ## 2026-10-18: page category names
 
 - A page category's name is now the data its pages carry, net of the page's own fields, so the
@@ -135,8 +141,8 @@ A group-wide aggregate is available only if the whole group is in one island.
 
 ## 2026-10-12: page pool on the `system` device
 
-- `system.mem.pages.<category>` reports the page pool, one component per page size (`p328`,
-  `p1608` on desktop; the sizes are build configuration) plus `heap` for pages too large for any
+- `system.mem.pages.<category>` reports the page pool, one component per page size (`p392`,
+  `p1640` on desktop; the sizes are build configuration) plus `heap` for pages too large for any
   category. Each has `live` (pages in use), `peak` (all-time high-water) and `fails` (allocations
   that found no page), plain integer counts updated each second; a category's name is its page
   size in bytes. Show them with the memory pools as node health; `peak` against the
