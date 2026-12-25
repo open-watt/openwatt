@@ -599,6 +599,7 @@ nothrow @nogc:
     bool _turning;
     bool _writable_due;
     bool _receiving;
+    bool _heard;        // a frame has passed this session's check, so the peer has finished its handshake
 
     ~this()
     {
@@ -1245,6 +1246,7 @@ nothrow @nogc:
         ushort seq = type == type_data ? expand(_rx_next, body[0] & 31, window_max - 1) : 0;
         if (frame[$ - 1] != check(body, _peer_nonce, _nonce, seq, ack))
             return;
+        _heard = true;
         _quiet_since = now;
         process_ack(ack, sack, now);
         if (type == type_data && _phase == Phase.established)
@@ -1257,9 +1259,16 @@ nothrow @nogc:
         {
             if (nonce == _peer_nonce && isn == _peer_isn)
             {
-                if (!is_ack)
-                    send_control(type_open_ack, now);
-                return;
+                if (is_ack)
+                    return;
+                if (!_heard)
+                    return send_control(type_open_ack, now);
+                // stale, or a rebooted peer drew the same identity: a live peer acks a frame, a reborn one resets
+                if (Frame* f = oldest_frame())
+                    resend(f, now);
+                else
+                    cut_frame(now, true);
+                return rearm(now);
             }
             if (is_ack)
                 return;
@@ -1290,6 +1299,7 @@ nothrow @nogc:
         acked_out();
         _limit = peer_max < rdp_max_message ? peer_max : rdp_max_message;
         _phase = Phase.established;
+        _heard = false;
         _quiet_since = now;
         _ep.event(_peer, RDPEvent.established);
         if (_phase == Phase.established)
@@ -1543,6 +1553,8 @@ unittest
 
         void carry(RDPEndpoint*, const(ubyte)[] frame, ref const InetAddress peer)
         {
+            if (peer != addr_a && peer != addr_b)
+                return;
             if (frame[0] >> 5 == type_data && frame.length == RDPSession.items_at(frame) + 1)
                 ++probes;
             seed = seed * 1103515245 + 12345;
@@ -2240,22 +2252,23 @@ unittest
         assert(sink.bad == 0 && a.established(wire.addr_b));
     }
 
-    // a peer that comes back replaces the old session, whether its nonce or only its initial sequence is new
-    Sink[2] sink_reborn;
-    Events[2] ev_reborn;
-    foreach (i; 0 .. 2)
+    // a peer that comes back replaces the old session, whether its nonce, only its initial sequence or neither is new
+    Sink[3] sink_reborn;
+    Events[3] ev_reborn;
+    foreach (i; 0 .. 3)
     {
         uint closed = ev_a.closed;
         const(RDPSession)* old_b = wire.b.find(wire.addr_a);
         ubyte old_nonce = old_b._nonce;
         ubyte old_isn = old_b._isn;
+        assert(a._sessions[0]._peer_nonce == old_nonce && a._sessions[0]._peer_isn == old_isn);
         wire.b.close();
         wire.clear();
         wire.b = make_endpoint(wire, sink_reborn[i], ev_reborn[i], &wire.addr_a);
         wire.clear();
         RDPSession* reborn = wire.b.find(wire.addr_a);
-        reborn._nonce = cast(ubyte)(i ? old_nonce : old_nonce + 1);
-        reborn._isn = i ? (old_isn + 1) & 31 : old_isn;
+        reborn._nonce = cast(ubyte)(i == 0 ? old_nonce + 1 : old_nonce);
+        reborn._isn = i == 1 ? (old_isn + 1) & 31 : old_isn;
         reborn._tx_una = reborn._tx_next = cast(ushort)(reborn._isn + 1);
         reborn.send_open(g_test_time);
         wire.pump();
@@ -2263,6 +2276,63 @@ unittest
         assert(a.send(make_message(0, 30, PCP.ca), wire.addr_b) > 0);
         wire.tick();
         assert(sink_reborn[i].count == 1 && sink_reborn[i].bad == 0);
+    }
+
+    // a listener tells a stale open from a rebooted peer that drew the same identity, idle or with a full window
+    foreach (busy; 0 .. 2)
+    {
+        Wire w;
+        w.addr_a = wire.addr_a;
+        w.addr_b = wire.addr_b;
+        Sink sk;
+        Sink[2] unused;
+        Events ey;
+        Events[2] ex;
+        w.b = make_endpoint(w, sk, ey, null);
+        w.a = make_endpoint(w, unused[0], ex[0], &w.addr_b);
+        RDPSession* opener = w.a._sessions[0];
+        ubyte nonce = opener._nonce;
+        ubyte isn = opener._isn;
+        w.flush(w.b);
+        w.to_a.clear();
+        opener.send_open(g_test_time);
+        w.flush(w.b);
+        assert(w.to_a.length == 1 && w.to_a[0].bytes[0] >> 5 == type_open_ack, "a lost open-ack is sent again");
+        w.pump();
+        assert(w.a.send(make_message(0, 20, PCP.be), w.addr_b) > 0);
+        w.tick();
+        assert(sk.count == 1);
+
+        opener.send_open(g_test_time);
+        w.tick();
+        assert(ey.closed == 0 && ex[0].closed == 0 && w.a.established(w.addr_b) && w.b.established(w.addr_a), "a stale open costs a live peer nothing");
+
+        if (busy)
+        {
+            foreach (_; 0 .. 2)
+                assert(w.b.send(make_message(0, rdp_max_message, PCP.nc), w.addr_a) > 0);
+            assert(w.b._sessions[0].in_flight == window_max);
+        }
+        w.a.close();
+        w.clear();
+        w.a = make_endpoint(w, unused[1], ex[1], &w.addr_b);
+        w.clear();
+        RDPSession* reborn = w.a._sessions[0];
+        reborn._nonce = nonce;
+        reborn._isn = isn;
+        reborn._tx_una = reborn._tx_next = cast(ushort)(isn + 1);
+        reborn.send_open(g_test_time);
+        w.tick(1);
+        assert(ey.closed == 1 && ex[1].closed == 0 && ex[1].established == 0, "the retained session goes, the reborn one is still opening");
+        w.tick(20);
+        assert(ey.established == 2 && ex[1].established == 1 && w.a.established(w.addr_b) && w.b.established(w.addr_a));
+        sk.next[PCP.be] = 0;
+        assert(w.a.send(make_message(0, 20, PCP.be), w.addr_b) > 0);
+        w.tick();
+        assert(sk.count == 2 && sk.bad == 0 && ex[1].closed == 0);
+        w.a.close();
+        w.b.close();
+        w.clear();
     }
 
     // through real stations, endpoints and interface rounds: an egress queue that admits by class
