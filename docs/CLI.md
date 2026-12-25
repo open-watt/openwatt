@@ -624,7 +624,7 @@ Additional commands:
 
 This stream exposes the native USB programming port on supported ESP targets.
 It uses USB Serial/JTAG on C3, C5, C6, H2, P4, and S3, and USB CDC on S2. It has
-no transport properties.
+no transport properties. There is one port, so only one local stream can be added.
 
 ```text
 /stream/usb-serial/add name=console
