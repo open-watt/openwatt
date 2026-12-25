@@ -6,14 +6,16 @@ version (rdp):
 // 16-frame window, tuned for media of hundreds of kbit/s and frames of hundreds of bytes. An RDPEndpoint is
 // a UDP endpoint carrying one session per peer; messages up to rdp_max_message are packed into datagrams,
 // fragmented where they do not fit, and delivered whole in order. The lane is the message's PCP: a frame is
-// cut highest lane first, so a small urgent message rides at the head of the next frame while a long one
+// cut highest lane first, when a datagram's worth is queued or the sender's handler returns, so messages sent
+// together share datagrams, a small urgent message rides at the head of the next frame while a long one
 // streams, a long message only yields to lanes above its own, and loss on one lane never holds up another.
 //
 // Frame: [type:3 seq:5][sack:1 more:1 rsvd:1 ack:5] ([sack bitmap:16 LE])? payload [check:8]
 //   type 0 data, 1 ack-only, 2 open, 3 open-ack, 4 reset. ack is the cumulative point, bit n of the
 //   bitmap acknowledges ack+2+n. open and open-ack carry [flags][nonce][max-message/8] and their seq is the
-//   initial sequence; the first data frame follows it. more says the sender will send again before it
-//   needs an ack, so the receiver holds its ack until a frame without it.
+//   initial sequence; the first data frame follows it. One that advertises less than rdp_min_message is
+//   ignored. more says the sender will send again before it needs an ack, so the receiver holds its ack
+//   until a frame without it.
 //   check is a CRC-8 over both nonces, the generations (sequence / 32) of seq and ack, and the frame, so a
 //   frame held past a sequence cycle, or left over from an earlier session, is dropped. Handshake frames
 //   check with zeros.
@@ -24,7 +26,7 @@ version (rdp):
 //   window slots and give up the items whose turn has come. Each lane assembles its own message, so a
 //   higher lane's long message interrupts a lower one's, which resumes after it. abort discards the
 //   partial message on its lane; it follows the aborted message's last chunk, and frames already sent
-//   stay as sent.
+//   stay as sent. A message longer than the peer takes has an abort sent in place of each chunk.
 //
 // TODO: pause flag for flow control (a stream tunnel into a slow sink), rsvd bit 5 of byte 1
 // TODO: authenticated sessions: a Noise handshake negotiated by the open flags, a keyed tag in the check slot
@@ -51,6 +53,8 @@ nothrow @nogc:
 alias log = Log!"rdp";
 
 enum ushort rdp_max_message = 1200;
+// the least a peer may advertise, so messages within it pack before its limit is settled
+enum ushort rdp_min_message = 128;
 
 enum RDPEvent : ubyte
 {
@@ -110,8 +114,12 @@ nothrow @nogc:
     {
         enter();
         if (RDPSession* s = find(peer))
+        {
+            if (notify)
+                s.flush(now_time());
             if (s._phase != RDPSession.Phase.closed)
                 s.fail_session(now_time(), notify);
+        }
         leave();
     }
 
@@ -140,10 +148,10 @@ nothrow @nogc:
         s._active = now_time();
         ushort tag = next_tag();
         s._queue ~= RDPSession.TxItem(kept, callback, 0, tag, kept.pcp);
+        s.pump(now_time(), false, true);
         ubyte floor = s.queue_floor();
         if (floor > s._floor)
             s._floor = floor;
-        s.pump(now_time(), false, true);
         return tag;
     }
 
@@ -178,8 +186,12 @@ nothrow @nogc:
         _closing = true;
         enter();
         foreach (s; _sessions[])
-            if (s._phase == RDPSession.Phase.established)
-                reset_peer(s._peer);
+        {
+            if (s._phase != RDPSession.Phase.established)
+                continue;
+            s.flush(now_time());
+            reset_peer(s._peer);
+        }
         leave();
     }
 
@@ -195,7 +207,7 @@ nothrow @nogc:
         void test_next_pass()
         {
             foreach (s; _sessions[])
-                if (s._writable_due)
+                if (s._cut_due || s._writable_due)
                     s.on_timer(MonoTime());
         }
     }
@@ -236,10 +248,12 @@ private:
         if (frame.length < 3)
             return;
         ubyte type = frame[0] >> 5;
+        if ((type == type_open || type == type_open_ack) && (frame.length != open_size || (frame[1] & flag_sack) || frame[4] < rdp_min_message / 8))
+            return;
         enter();
         _rx_info = &info;
         RDPSession* s = find(info.source);
-        if (!s && type == type_open && !_closing && frame.length == open_size && !(frame[1] & flag_sack) && frame[$ - 1] == check(frame[0 .. $ - 1], 0, 0, 0, 0))
+        if (!s && type == type_open && !_closing && frame[open_size - 1] == check(frame[0 .. open_size - 1], 0, 0, 0, 0))
             s = add(info.source);
         if (s)
             s.on_frame(frame, info.rx_time);
@@ -534,6 +548,7 @@ nothrow @nogc:
         MessageCallback callback;
         ushort tag;
         ushort last_seq;
+        ushort length;
     }
 
     struct Frame
@@ -541,6 +556,7 @@ nothrow @nogc:
         Packet* packet;
         MonoTime sent;
         ushort seq;
+        ushort length;       // of the message its last chunk is cut from
         ubyte retries;
         bool retransmitted;
         bool fast;
@@ -579,6 +595,7 @@ nothrow @nogc:
     ushort _rx_next;
     ushort _rx_mask;
     ushort _limit;
+    ushort _rival_limit;    // with _rival_nonce and _rival_isn
     ushort[lanes] _rx_fill;
     ubyte[lanes] _tx_lane;
     ubyte[lanes] _rx_lane;
@@ -587,6 +604,8 @@ nothrow @nogc:
     ubyte _nonce;
     ubyte _peer_nonce;
     ubyte _peer_isn;
+    ubyte _rival_nonce;     // the identity displaced by a later handshake frame, until one of the two is heard
+    ubyte _rival_isn;
     ubyte _abort_lanes;
     ubyte _backoff;
     ubyte _open_tries;
@@ -598,7 +617,10 @@ nothrow @nogc:
     bool _starved;
     bool _turning;
     bool _writable_due;
+    bool _cut_due;
     bool _receiving;
+    bool _heard;        // a frame has passed this session's check, so the peer has finished its handshake
+    bool _answering;    // data waits until the open is answered
 
     ~this()
     {
@@ -640,6 +662,7 @@ nothrow @nogc:
     {
         disarm();
         _writable_due = false;
+        _cut_due = false;
         _waiter.cancel();
         _starved = false;
         acked_out();
@@ -727,14 +750,19 @@ nothrow @nogc:
         }
     }
 
+    // a send cuts only full frames and leaves the rest for the timer, which any other pump satisfies
     // a writer's own send never hears writable inside it; the fall is announced on the next pass
     bool pump(MonoTime now, bool once = false, bool sending = false)
     {
         bool outer = !_pumping;
         _pumping = true;
         bool cut;
-        while (!(cut && once) && cut_frame(now))
+        if (!sending)
+            _cut_due = false;
+        while (!(cut && once) && (!sending || frame_filled()) && cut_frame(now))
             cut = true;
+        if (sending && _phase == Phase.established && window_open())
+            _cut_due = true;
         rearm(now);
         if (!outer)
             return cut;
@@ -758,6 +786,12 @@ nothrow @nogc:
             }
         }
         return cut;
+    }
+
+    // what was sent just before a close still goes ahead of the reset
+    void flush(MonoTime now)
+    {
+        while (cut_frame(now)) {}
     }
 
     // the egress's turn: one frame, or the ack it is owed when there is none to carry it
@@ -787,6 +821,20 @@ nothrow @nogc:
     ubyte queue_floor() const pure
         => _queue.length < bulk_queue ? 0 : _queue.length < max_queue ? pcp_priority_map[PCP.ca] : tx_full;
 
+    // half a queue of tiny messages counts as full, so a burst never exhausts the queue behind an open window
+    bool frame_filled()
+    {
+        if (_queue.length >= bulk_queue)
+            return true;
+        size_t bytes = 2 + 1;
+        foreach (ref it; _queue[])
+        {
+            size_t remaining = it.packet.length - it.sent;
+            bytes += item_header_size(remaining) + remaining;
+        }
+        return bytes >= _ep.frame_room(_peer);
+    }
+
     bool window_open(uint cutting = 0) const pure
     {
         ubyte lane = top_lane();
@@ -811,7 +859,7 @@ nothrow @nogc:
 
     bool cut_frame(MonoTime now, bool probe = false)
     {
-        if (_phase != Phase.established || !(probe || window_open()))
+        if (_phase != Phase.established || _answering || !(probe || window_open()))
             return false;
         if (!_ep.egress_ready(_peer, probe ? PCP.nc : cast(PCP)top_lane()))
         {
@@ -855,9 +903,11 @@ nothrow @nogc:
                 {
                     pos = write_item(buf, pos, lane, remaining);
                     pos = cut_chunk(buf, pos, i, remaining, f, lane);
-                    continue;
+                    // a chunk over the limit must end its frame, and the limit may change until the peer is heard
+                    if (remaining <= (_heard ? _limit : rdp_min_message))
+                        continue;
                 }
-                if (pos + hdr < buf.length)
+                else if (pos + hdr < buf.length)
                 {
                     size_t take = buf.length - pos - hdr;
                     if (take > remaining)
@@ -904,22 +954,42 @@ nothrow @nogc:
     {
         TxItem* it = &_queue[i];
         buf[pos .. pos + take] = cast(const(ubyte)[])it.packet.data[it.sent .. it.sent + take];
+        f.length = cast(ushort)it.packet.length;
         it.sent += cast(ushort)take;
         ++f.chunks[lane];
         if (it.sent == it.packet.length)
         {
-            _cut ~= Pending(it.callback, it.tag, _tx_next);
+            _cut ~= Pending(it.callback, it.tag, _tx_next, cast(ushort)it.packet.length);
             packet_free(it.packet);
             _queue.remove(i);
         }
         return pos + take;
     }
 
+    // a chunk of a message over the limit goes out as an abort; its bytes are put back, as the identity it was cut
+    // for may return, having received the chunks around it
     void send_frame(Frame* slot)
     {
         ubyte[] frame = cast(ubyte[])slot.packet.data;
+        ubyte[3] chunk = void;
+        size_t at;
+        if (slot.length > _limit)
+        {
+            Item it;
+            for (size_t pos = items_at(frame); pos < frame.length - 1;)
+            {
+                at = pos;
+                next_item(frame[0 .. $ - 1], pos, it);
+            }
+            frame = frame[0 .. at + 3];
+            chunk = frame[at .. $];
+            frame[at] = cast(ubyte)(item_continue | item_abort | it.lane << 4);
+            frame[at + 1] = it.counter;
+        }
         frame[$ - 1] = check(frame[0 .. $ - 1], _nonce, _peer_nonce, slot.seq, cast(ushort)(_rx_next - 1));
         _ep.transmit(frame, _peer, slot.pcp);
+        if (at)
+            frame[at .. $] = chunk[];
     }
 
     void resend(Frame* slot, MonoTime now)
@@ -998,6 +1068,8 @@ nothrow @nogc:
                 ushort s = cast(ushort)(_tx_una + k);
                 release_frame(s, newest, clean);
                 complete_items(s);
+                if (_phase != Phase.established)
+                    return;
                 Frame* f = &_frames[s & (window_max - 1)];
                 foreach (l, c; f.chunks)
                     _unacked[l] -= c;
@@ -1059,7 +1131,7 @@ nothrow @nogc:
             }
             Pending item = _cut[i];
             _cut.remove(i);
-            finish(null, item.callback, item.tag, MessageState.complete);
+            finish(null, item.callback, item.tag, item.length > _limit ? MessageState.failed : MessageState.complete);
         }
     }
 
@@ -1123,6 +1195,9 @@ nothrow @nogc:
             next = _quiet_since + _ep.idle_probe;
         if (_writable_due && (next == MonoTime.init || now < next))
             next = now;
+        // long past, so it runs as soon as the sending handler returns, not after the loop has polled
+        if (_cut_due)
+            next = MonoTime(1);
         if (next == MonoTime.init)
             return disarm();
         if (_timer_armed && next == _timer_when)
@@ -1156,14 +1231,19 @@ nothrow @nogc:
     {
         if (_phase == Phase.closed)
             return;
+        if (_starved || _cut_due)
+        {
+            _starved = false;
+            pump(now);
+        }
         if (_writable_due)
         {
             _writable_due = false;
             if (_phase == Phase.established)
                 _ep.event(_peer, RDPEvent.writable);
-            if (_phase == Phase.closed || _ep._closing)
-                return;
         }
+        if (_phase == Phase.closed || _ep._closing)
+            return;
         if (_ack_deadline != MonoTime.init && now >= _ack_deadline)
             send_ack(now);
         if (_phase == Phase.opening && now >= _open_deadline)
@@ -1182,15 +1262,13 @@ nothrow @nogc:
                     return fail_session(now, true);
                 }
                 ++f.retries;
+                // the ack that opened this session may have answered an earlier open; asked again, the peer gives its identity
+                if (!_heard)
+                    send_control(type_open, now);
                 resend(f, now);
                 if (_backoff < 4)
                     ++_backoff;
             }
-        }
-        if (_starved)
-        {
-            _starved = false;
-            pump(now);
         }
         if (probe_armed && now - _quiet_since >= _ep.idle_probe)
         {
@@ -1230,8 +1308,8 @@ nothrow @nogc:
                 if (_phase != Phase.closed)
                     fail_session(now, false);
             }
-            else if (body.length >= pos + 3)
-                on_open(body[0] & 31, body[pos + 1], cast(ushort)(body[pos + 2] * 8), type == type_open_ack, now);
+            else
+                on_open(body[0] & 31, body[3], cast(ushort)(body[4] * 8), type == type_open_ack, now);
             return;
         }
 
@@ -1242,9 +1320,14 @@ nothrow @nogc:
             return;
         }
         ushort ack = expand(cast(ushort)(_tx_una - 1), body[1] & 31, window_max);
-        ushort seq = type == type_data ? expand(_rx_next, body[0] & 31, window_max - 1) : 0;
-        if (frame[$ - 1] != check(body, _peer_nonce, _nonce, seq, ack))
-            return;
+        ushort seq = void;
+        if (!verify(frame, _peer_nonce, _rx_next, ack, seq))
+        {
+            if (_heard || !verify(frame, _rival_nonce, cast(ushort)(_rival_isn + 1), ack, seq))
+                return;
+            change_peer(_rival_isn, _rival_nonce, _rival_limit, now);
+        }
+        _heard = true;
         _quiet_since = now;
         process_ack(ack, sack, now);
         if (type == type_data && _phase == Phase.established)
@@ -1253,13 +1336,29 @@ nothrow @nogc:
 
     void on_open(ubyte isn, ubyte nonce, ushort peer_max, bool is_ack, MonoTime now)
     {
+        if (peer_max > rdp_max_message)
+            peer_max = rdp_max_message;
         if (_phase == Phase.established)
         {
             if (nonce == _peer_nonce && isn == _peer_isn)
             {
+                if (is_ack)
+                    return;
+                if (!_heard)
+                    return send_control(type_open_ack, now);
+                // stale, or a rebooted peer drew the same identity: a live peer acks a frame, a reborn one resets
+                if (Frame* f = oldest_frame())
+                    resend(f, now);
+                else
+                    cut_frame(now, true);
+                return rearm(now);
+            }
+            if (!_heard)
+            {
+                // the ack goes first: a peer still opening answers data with a reset
                 if (!is_ack)
                     send_control(type_open_ack, now);
-                return;
+                return change_peer(isn, nonce, peer_max, now);
             }
             if (is_ack)
                 return;
@@ -1275,25 +1374,50 @@ nothrow @nogc:
         }
         establish(isn, nonce, peer_max, now);
         // the established handler may have refused the session
-        if (!is_ack && _phase == Phase.established && !_ep._closing)
+        if (_phase != Phase.established || _ep._closing)
+            return;
+        if (!is_ack)
             send_control(type_open_ack, now);
+        pump(now);
+    }
+
+    bool verify(const(ubyte)[] frame, ubyte peer_nonce, ushort rx_next, ushort ack, out ushort seq) const pure
+    {
+        if (frame[0] >> 5 == type_data)
+            seq = expand(rx_next, frame[0] & 31, window_max - 1);
+        return frame[$ - 1] == check(frame[0 .. $ - 1], peer_nonce, _nonce, seq, ack);
+    }
+
+    // only before anything is heard: nothing is received or acked yet, so the whole session replays to the new identity
+    void change_peer(ubyte isn, ubyte nonce, ushort peer_max, MonoTime now)
+    {
+        _rival_nonce = _peer_nonce;
+        _rival_isn = _peer_isn;
+        _rival_limit = _limit;
+        _peer_nonce = nonce;
+        _peer_isn = isn;
+        _limit = peer_max;
+        _rx_next = cast(ushort)(isn + 1);
+        foreach (k; 0 .. in_flight)
+            resend(&_frames[(_tx_una + k) & (window_max - 1)], now);
     }
 
     void establish(ubyte isn, ubyte nonce, ushort peer_max, MonoTime now)
     {
-        _peer_nonce = nonce;
-        _peer_isn = isn;
+        _peer_nonce = _rival_nonce = nonce;
+        _peer_isn = _rival_isn = isn;
+        _limit = _rival_limit = peer_max;
         _rx_next = cast(ushort)(isn + 1);
         _rx_mask = 0;
         _rx_lane[] = 0;
         release_held();
         acked_out();
-        _limit = peer_max < rdp_max_message ? peer_max : rdp_max_message;
         _phase = Phase.established;
+        _heard = false;
         _quiet_since = now;
+        _answering = true;
         _ep.event(_peer, RDPEvent.established);
-        if (_phase == Phase.established)
-            pump(now);
+        _answering = false;
     }
 
     // a held endpoint reopens at once; any other session is swept when the endpoint's handlers return
@@ -1540,9 +1664,13 @@ unittest
         uint dropped;
         uint probes;
         ubyte loss_percent;
+        bool replays;
+        ushort b_max = rdp_max_message;
 
         void carry(RDPEndpoint*, const(ubyte)[] frame, ref const InetAddress peer)
         {
+            if (peer != addr_a && peer != addr_b)
+                return;
             if (frame[0] >> 5 == type_data && frame.length == RDPSession.items_at(frame) + 1)
                 ++probes;
             seed = seed * 1103515245 + 12345;
@@ -1555,7 +1683,21 @@ unittest
             Datagram d;
             d.bytes ~= frame;
             d.from = forward ? addr_a : addr_b;
-            (forward ? to_b : to_a) ~= d.move;
+            // b's build takes b_max, so each end works to the lesser
+            if (frame[0] >> 5 == type_open || frame[0] >> 5 == type_open_ack)
+            {
+                d.bytes[][4] = cast(ubyte)(b_max / 8);
+                d.bytes[][$ - 1] = check(d.bytes[0 .. $ - 1], 0, 0, 0, 0);
+            }
+            Array!Datagram* q = forward ? &to_b : &to_a;
+            *q ~= d.move;
+            if (replays)
+            {
+                Datagram again;
+                again.bytes ~= (*q)[0].bytes[];
+                again.from = (*q)[0].from;
+                *q ~= again.move;
+            }
         }
 
         void deliver(ref Datagram d, RDPEndpoint* to)
@@ -1569,6 +1711,7 @@ unittest
         // one direction only, so the replies wait
         void flush(RDPEndpoint* to)
         {
+            (to is b ? a : b).test_next_pass();
             Array!Datagram* q = to is b ? &to_b : &to_a;
             while (!q.empty)
             {
@@ -1579,11 +1722,12 @@ unittest
 
         void pump()
         {
-            while (!to_a.empty || !to_b.empty)
+            do
             {
                 flush(b);
                 flush(a);
             }
+            while (!to_a.empty || !to_b.empty);
         }
 
         void tick(uint steps = 4, Duration step = 25.msecs)
@@ -1643,6 +1787,7 @@ unittest
         uint writable;
         bool close_on_writable;
         bool refuse;
+        Packet* greeting;
 
         void on_event(RDPEndpoint* ep, ref const InetAddress peer, RDPEvent e) nothrow @nogc
         {
@@ -1654,6 +1799,11 @@ unittest
             }
             if (e == RDPEvent.writable && close_on_writable)
                 ep.close();
+            if (e == RDPEvent.established && greeting)
+            {
+                assert(ep.send(greeting, peer) > 0);
+                greeting = null;
+            }
             if (e == RDPEvent.established && refuse)
                 ep.close_session(peer, false);
         }
@@ -1734,6 +1884,7 @@ unittest
     assert(a.send(make_message(seqs[PCP.be]++, 300, PCP.be), wire.addr_b, &done.done) > 0);
     assert(sa.in_flight == window_max - reserved_slots);
     assert(a.send(make_message(seqs[PCP.nc]++, 12, PCP.nc), wire.addr_b, &done.done) > 0);
+    a.test_next_pass();
     assert(sa.in_flight == window_max - reserved_slots + 1);
     wire.tick(1);
     assert(sink.count == 3 && sink.bad == 0);
@@ -1762,6 +1913,72 @@ unittest
     wire.tick(4);
     assert(sink.count == 9 && sink.bad == 0 && sb._rx_msg == (Packet*[lanes]).init);
     assert(done.complete == 9 && done.other == 1 && sa.in_flight == 0);
+
+    // messages sent in one pass share datagrams, urgent ones first, and a lone one goes in its own pass
+    {
+        Wire w;
+        w.addr_a = wire.addr_a;
+        w.addr_b = wire.addr_b;
+        Sink sk, unused;
+        Events ex, ey;
+        w.b = make_endpoint(w, sk, ey, null);
+        w.a = make_endpoint(w, unused, ex, &w.addr_b);
+        w.pump();
+        w.a._test_room = w.b._test_room = 1400;
+        ubyte[lanes] next;
+        RDPSession* s = w.a._sessions[0];
+
+        assert(w.a.send(make_message(next[PCP.ca]++, 20, PCP.ca), w.addr_b) > 0);
+        assert(s._timer_when == MonoTime(1), "due before any wait");
+        w.a.test_next_pass();
+        assert(w.to_b.length == 1 && s._queue.empty && !s._cut_due);
+        w.tick(1);
+
+        // a session start: a handshake, then types and adds
+        static immutable ubyte[24] start = [40, 24, 12, 16, 38, 31, 22, 35, 27, 18, 33, 29, 36, 25, 14, 30, 34, 21, 28, 37, 19, 26, 32, 23];
+        foreach (len; start)
+        {
+            assert(w.a.send(make_message(next[PCP.ca]++, len, PCP.ca), w.addr_b) > 0);
+            assert(w.a.tx_ready(w.addr_b));
+        }
+        w.a.test_next_pass();
+        assert(w.to_b.length == 2, "sixteen messages fill a frame, and the pass takes the rest");
+        w.tick(1);
+        assert(sk.count == 25 && sk.bad == 0 && s.in_flight == 0 && ex.writable == 0);
+
+        // full datagrams do not wait for the pass; what is left of the burst does
+        foreach (_; 0 .. 2)
+            assert(w.a.send(make_message(next[PCP.be]++, 900, PCP.be), w.addr_b) > 0);
+        assert(w.to_b.length == 1 && s._cut_due);
+        assert(w.a.send(make_message(next[PCP.nc]++, 12, PCP.nc), w.addr_b) > 0);
+        w.a.test_next_pass();
+        assert(w.to_b.length == 2 && w.a._test_pcp == PCP.nc);
+        w.tick(1);
+        assert(sk.count == 28 && sk.bad == 0);
+        assert(sk.order[26] == (PCP.nc << 8 | 0) && sk.order[27] == (PCP.be << 8 | 1), "urgent overtakes the bulk still queued");
+
+        // more tiny messages in one pass than the queue holds are all taken
+        foreach (_; 0 .. 2 * max_queue)
+            assert(w.a.send(make_message(next[PCP.ca]++, 3, PCP.ca), w.addr_b) > 0);
+        w.tick(4);
+        assert(sk.count == 28 + 2 * max_queue && sk.bad == 0);
+
+        // a close in the same pass sends what was queued ahead of its reset
+        assert(w.a.send(make_message(next[PCP.ca]++, 20, PCP.ca), w.addr_b) > 0);
+        w.a.close_session(w.addr_b);
+        w.pump();
+        assert(sk.count == 29 + 2 * max_queue && sk.bad == 0 && ey.closed == 1);
+        assert(w.a.established(w.addr_b) && w.a.send(make_message(0, 20, PCP.vo), w.addr_b) > 0);
+        w.a.close();
+        while (!w.to_b.empty)
+        {
+            Wire.Datagram d = w.to_b.pop_front();
+            w.deliver(d, w.b);
+        }
+        assert(sk.count == 30 + 2 * max_queue && ey.closed == 2);
+        w.b.close();
+        w.clear();
+    }
 
     // sustained traffic across three lanes with 20% loss each way
     wire.loss_percent = 20;
@@ -1852,6 +2069,7 @@ unittest
 
     // frames past a hole wait in their slots and are delivered in order when it fills
     assert(a.send(make_message(seqs[PCP.ca]++, 80, PCP.ca), wire.addr_b, &done.done) > 0);
+    a.test_next_pass();
     Wire.Datagram hole = wire.to_b.pop_front();
     foreach (_; 0 .. 4)
         assert(a.send(make_message(seqs[PCP.ca]++, 80, PCP.ca), wire.addr_b, &done.done) > 0);
@@ -1863,6 +2081,7 @@ unittest
 
     // a retransmitted frame acknowledges what its sender holds now, not what it held when first sent
     assert(a.send(make_message(seqs[PCP.ca]++, 30, PCP.ca), wire.addr_b, &done.done) > 0);
+    a.test_next_pass();
     Wire.Datagram stale = wire.to_b.pop_front();
     foreach (i; 0 .. 3)
         assert(b.send(make_message(cast(ubyte)i, 30, PCP.ca), wire.addr_a) > 0);
@@ -1876,6 +2095,7 @@ unittest
 
     // aborting a message under loss leaves the earlier message on its lane, and the session, intact
     assert(a.send(make_message(seqs[PCP.be]++, 300, PCP.be), wire.addr_b, &done.done) > 0);
+    a.test_next_pass();
     Wire.Datagram lost_head = wire.to_b.pop_front();
     wire.flush(b);
     assert(sb._rx_mask != 0 && sa._queue.empty);
@@ -1891,6 +2111,7 @@ unittest
 
     // a hole on one lane does not hold up another
     assert(a.send(make_message(seqs[PCP.be]++, 80, PCP.be), wire.addr_b, &done.done) > 0);
+    a.test_next_pass();
     Wire.Datagram lost = wire.to_b.pop_front();
     assert(a.send(make_message(seqs[PCP.nc]++, 30, PCP.nc), wire.addr_b, &done.done) > 0);
     wire.flush(b);
@@ -1909,6 +2130,7 @@ unittest
             assert(a.send(make_message(seqs[PCP.bk]++, 3, PCP.bk), wire.addr_b, &done.done) > 0);
             ++tiny;
         }
+        a.test_next_pass();
         Wire.Datagram d = wire.to_b.pop_front();
         if (n == 40)
             gap = d.move;
@@ -1925,6 +2147,7 @@ unittest
 
     // a frame held past a full sequence cycle fails its check, and the fresh frame with its number is taken
     assert(a.send(make_message(seqs[PCP.ca]++, 30, PCP.ca), wire.addr_b, &done.done) > 0);
+    a.test_next_pass();
     Wire.Datagram straggler = wire.to_b.pop_front();
     g_test_time = g_test_time + 3.seconds;
     sa.on_timer(g_test_time);
@@ -1936,6 +2159,7 @@ unittest
     }
     uint before = sink.count;
     assert(a.send(make_message(seqs[PCP.ca]++, 30, PCP.ca), wire.addr_b, &done.done) > 0);
+    a.test_next_pass();
     Wire.Datagram fresh = wire.to_b.pop_front();
     assert(fresh.bytes[0] == straggler.bytes[0]);
     wire.deliver(straggler, b);
@@ -1944,7 +2168,9 @@ unittest
     wire.tick();
     assert(sink.count == before + 1 && sink.bad == 0 && done.other == 2);
 
-    // under loss, a long urgent message interrupts a long bulk one, which resumes whole after it
+    // under loss, a long urgent message interrupts a long bulk one, which resumes whole after it; with this seed
+    // the bulk one's last frame is not the luckier
+    wire.seed = 1;
     uint interrupted = sink.count;
     uint completed = done.complete;
     wire.loss_percent = 20;
@@ -2062,6 +2288,7 @@ unittest
         // be goes out at once; vo follows in the second datagram, and its own lane makes it ready while the first is missing
         assert(w.a.send(make_message(0, 20, PCP.be), w.addr_b) > 0);
         assert(w.a.send(make_message(0, 20, PCP.vo), w.addr_b) > 0);
+        w.a.test_next_pass();
         assert(w.to_b.length >= 2);
         w.to_a.clear();
         Wire.Datagram first = w.to_b[0].move;
@@ -2240,22 +2467,418 @@ unittest
         assert(sink.bad == 0 && a.established(wire.addr_b));
     }
 
-    // a peer that comes back replaces the old session, whether its nonce or only its initial sequence is new
-    Sink[2] sink_reborn;
-    Events[2] ev_reborn;
-    foreach (i; 0 .. 2)
+    // messages taken under a stale handshake's larger limit fail once, whole, packed or in fragments, and the rest
+    // arrive in order; when the smaller limit is the stale one they arrive too, though the peer holds only some chunks.
+    // the last passes close the session from the failure's callback, or send again from it
+    static immutable ushort[3] rooms = [80, 500, 1300];
+    foreach (pass; 0 .. 10)
+    {
+        static struct Reaction
+        {
+            RDPEndpoint* ep;
+            InetAddress peer;
+            MessageCallback sent;
+            ubyte next = 2;
+            uint calls;
+            void done(int, MessageState state) nothrow @nogc
+            {
+                assert(state == MessageState.failed);
+                ++calls;
+                if (sent)
+                    assert(ep.send(make_message(next++, 600, PCP.be), peer, sent) > 0);
+                else if (calls == 1)
+                    ep.close_session(peer);
+            }
+        }
+
+        bool returns = pass >= 3 && pass < 6;
+        bool closes = pass == 6;
+        bool resends = pass > 6;
+        ushort limit = returns ? rdp_max_message : 600;
+        Wire w;
+        w.b_max = limit;
+        w.addr_a = wire.addr_a;
+        w.addr_b = wire.addr_b;
+        Sink at_a, at_b;
+        Events ex, ey;
+        w.b = make_endpoint(w, at_b, ey, null);
+        w.a = make_endpoint(w, at_a, ex, &w.addr_b);
+        w.a._test_room = rooms[pass % 3];
+        w.flush(w.b);
+        assert(w.to_a.length == 1);
+        Wire.Datagram outdated;
+        outdated.from = w.addr_b;
+        outdated.bytes ~= w.to_a[0].bytes[];
+        ubyte[] bytes = outdated.bytes[];
+        bytes[0] ^= 1;
+        bytes[3] ^= 1;
+        bytes[4] = cast(ubyte)((returns ? 600 : rdp_max_message) / 8);
+        bytes[$ - 1] = check(bytes[0 .. $ - 1], 0, 0, 0, 0);
+        if (returns)
+            w.flush(w.a);
+        else
+            w.deliver(outdated, w.a);
+        assert(w.a.message_limit(w.addr_b) == rdp_max_message);
+
+        Completions sent, over;
+        Reaction reaction = Reaction(w.a, w.addr_b, resends ? &sent.done : null);
+        MessageCallback on_over = pass < 6 ? &over.done : &reaction.done;
+        w.a._test_blocked = true;
+        assert(w.a.send(make_message(0, 20, PCP.be), w.addr_b, &sent.done) > 0);
+        assert(w.a.send(make_message(1, 900, PCP.be), w.addr_b, on_over) > 0);
+        int last = w.a.send(make_message(2, rdp_max_message, PCP.be), w.addr_b, on_over);
+        assert(last > 0);
+        assert(w.a.send(make_message(returns ? 3 : 1, 20, PCP.be), w.addr_b, &sent.done) > 0);
+        assert(w.a.send(make_message(0, 20, PCP.nc), w.addr_b, &sent.done) > 0);
+        w.a._test_blocked = false;
+        w.a._sessions[0].pump(g_test_time);
+        if (returns)
+        {
+            w.to_b.pop_front();
+            w.flush(w.b);
+            w.to_a.clear();
+            w.deliver(outdated, w.a);
+            assert(w.a.message_limit(w.addr_b) == 600);
+        }
+        else
+        {
+            w.flush(w.b);
+            w.flush(w.a);
+            if (pass < 3)
+                w.a.abort(last);
+        }
+        w.tick(40);
+        if (closes)
+        {
+            assert(reaction.calls == 2 && ex.closed == 1 && w.a.established(w.addr_b));
+            at_b.next[] = 0;
+        }
+        else
+        {
+            assert(ex.closed == 0 && ey.closed == 0, "a message over the peer's limit resets the session");
+            assert(sent.complete == (resends ? 5 : 3) && sent.other == 0);
+            assert(over.complete == (returns ? 2 : 0) && over.other + reaction.calls == (returns ? 0 : 2));
+            assert(at_b.count == (returns || resends ? 5 : 3) && at_b.bad == 0);
+        }
+        uint count = at_b.count;
+        assert(w.b.send(make_message(0, limit, PCP.be), w.addr_a) > 0);
+        assert(w.a.send(make_message(at_b.next[PCP.be], limit, PCP.be), w.addr_b) > 0);
+        w.tick(8);
+        assert(at_a.count == 1 && at_a.bad == 0 && at_b.count == count + 1 && at_b.bad == 0);
+        assert(w.a._sessions[0].in_flight == 0 && w.b._sessions[0].in_flight == 0);
+        w.a.close();
+        w.b.close();
+    }
+
+    // messages waiting when the peer's lesser limit is settled: sending a frame, over the limit or not, takes no
+    // memory and leaves its chunks as they were cut
+    foreach (room; rooms)
+    {
+        Wire w;
+        w.b_max = 600;
+        w.addr_a = wire.addr_a;
+        w.addr_b = wire.addr_b;
+        Sink at_a, at_b;
+        Events ex, ey;
+        Completions sent, over;
+        w.b = make_endpoint(w, at_b, ey, null);
+        w.a = make_endpoint(w, at_a, ex, &w.addr_b);
+        w.a._test_room = room;
+        w.a._test_blocked = true;
+        assert(w.a.send(make_message(0, 600, PCP.be), w.addr_b, &sent.done) > 0);
+        assert(w.a.send(make_message(1, 900, PCP.be), w.addr_b, &over.done) > 0);
+        assert(w.a.send(make_message(1, 20, PCP.be), w.addr_b, &sent.done) > 0);
+        assert(w.a.send(make_message(2, 1000, PCP.be), w.addr_b, &over.done) > 0);
+        assert(w.a.send(make_message(2, 20, PCP.be), w.addr_b, &sent.done) > 0);
+        w.pump();
+        assert(w.b.send(make_message(0, 20, PCP.be), w.addr_a) > 0);
+        w.pump();
+        RDPSession* s = w.a._sessions[0];
+        assert(at_a.count == 1 && s._heard && s.limit == 600 && s.in_flight == 0);
+        w.a._test_blocked = false;
+        s.pump(g_test_time);
+        uint withheld;
+        foreach (k; 0 .. s.in_flight)
+        {
+            RDPSession.Frame* f = &s._frames[(s._tx_una + k) & (window_max - 1)];
+            const(ubyte)[] frame = cast(const(ubyte)[])f.packet.data;
+            Array!ubyte original;
+            original ~= frame;
+            uint freed = page_free_generation();
+            s.resend(f, g_test_time);
+            assert(page_free_generation() == freed, "a frame is copied to be sent");
+            assert(frame[2 .. $ - 1] == original[2 .. $ - 1]);
+            withheld += w.to_b[w.to_b.length - 1].bytes.length < frame.length;
+        }
+        assert(withheld > 1);
+        w.tick(12);
+        assert(sent.complete == 3 && sent.other == 0 && over.complete == 0 && over.other == 2);
+        assert(at_b.count == 3 && at_b.bad == 0 && ex.closed == 0 && ey.closed == 0 && s.in_flight == 0);
+        w.a.close();
+        w.b.close();
+    }
+
+    // small messages share datagrams before the peer is heard, whether they wait for a dialled session to open or
+    // follow an open just accepted
+    foreach (accepting; 0 .. 2)
+    {
+        Wire w;
+        w.addr_a = wire.addr_a;
+        w.addr_b = wire.addr_b;
+        Sink at_a, at_b;
+        Events ex, ey;
+        Completions sent;
+        w.b = make_endpoint(w, at_b, ey, null);
+        w.a = make_endpoint(w, at_a, ex, &w.addr_b);
+        w.a._test_room = w.b._test_room = 1400;
+        if (accepting)
+            w.flush(w.b);
+        RDPEndpoint* from = accepting ? w.b : w.a;
+        foreach (ubyte i; 0 .. 24)
+            assert(from.send(make_message(i, cast(ushort)(12 + i), PCP.ca), accepting ? w.addr_a : w.addr_b, &sent.done) > 0);
+        RDPSession* s = from._sessions[0];
+        assert(!s._heard);
+        w.tick();
+        Sink* to = accepting ? &at_a : &at_b;
+        assert(to.count == 24 && to.bad == 0 && sent.complete == 24 && s.in_flight == 0);
+        assert(cast(ushort)(s._tx_next - s._isn - 1) == 1 + accepting, "messages queued before the peer is heard share datagrams");
+        w.a.close();
+        w.b.close();
+    }
+
+    // small messages on three lanes packed with chunks of others that prove too large, the limit known at first or
+    // corrected once frames are out: under loss and replay the large ones fail once and the rest arrive in order
+    uint dropped;
+    foreach (uint pass; 0 .. 24)
+    {
+        Wire w;
+        w.seed = pass + 1;
+        w.b_max = 600;
+        w.addr_a = wire.addr_a;
+        w.addr_b = wire.addr_b;
+        Sink at_a, at_b;
+        Events ex, ey;
+        Completions sent, over;
+        ubyte[lanes] next;
+        w.b = make_endpoint(w, at_b, ey, null);
+        w.a = make_endpoint(w, at_a, ex, &w.addr_b);
+        w.a._test_room = rooms[pass % 3];
+        foreach (i; 0 .. 20)
+        {
+            PCP pcp = pcps[i % 3];
+            assert(w.a.send(make_message(next[pcp]++, cast(ushort)(3 + i * 37 % (rdp_min_message - 2)), pcp), w.addr_b, &sent.done) > 0);
+            if (i == 7 || i == 13)
+                assert(w.a.send(make_message(next[PCP.be], 900, PCP.be), w.addr_b, &over.done) > 0);
+        }
+        w.flush(w.b);
+        assert(w.to_a.length == 1);
+        w.replays = true;
+        if (pass & 1)
+        {
+            Wire.Datagram outdated;
+            outdated.from = w.addr_b;
+            outdated.bytes ~= w.to_a[0].bytes[];
+            ubyte[] bytes = outdated.bytes[];
+            bytes[0] ^= 1;
+            bytes[3] ^= 1;
+            bytes[4] = rdp_max_message / 8;
+            bytes[$ - 1] = check(bytes[0 .. $ - 1], 0, 0, 0, 0);
+            w.deliver(outdated, w.a);
+        }
+        w.loss_percent = 25;
+        w.flush(w.a);
+        RDPSession* s = w.a._sessions[0];
+        assert(s.limit == 600 && !s._heard);
+        uint shared_frames;
+        foreach (ref f; s._frames)
+        {
+            uint chunks;
+            foreach (c; f.chunks)
+                chunks += c;
+            shared_frames += f.length > 600 && chunks > 1;
+        }
+        assert(shared_frames || w.a._test_room == 80, "a large message shares its frame with the small ones before it");
+        for (uint step; (sent.complete < 20 || over.other < 2 || s.in_flight) && step < 4000; ++step)
+            w.tick(1, 5.msecs);
+        w.tick(4);
+        dropped += w.dropped;
+        assert(ex.closed == 0 && ey.closed == 0);
+        assert(sent.complete == 20 && sent.other == 0 && over.complete == 0 && over.other == 2);
+        assert(at_b.count == 20 && at_b.bad == 0);
+        w.a.close();
+        w.b.close();
+    }
+    assert(dropped);
+
+    // a peer that takes less than the floor gets no session; one at the floor is sent what fits it
+    {
+        Wire w;
+        w.b_max = rdp_min_message - 8;
+        w.addr_a = wire.addr_a;
+        w.addr_b = wire.addr_b;
+        Sink at_a, at_b;
+        Events ex, ey;
+        Completions sent, over;
+        w.b = make_endpoint(w, at_b, ey, null);
+        w.a = make_endpoint(w, at_a, ex, &w.addr_b);
+        w.a._test_room = 1400;
+        assert(w.a.send(make_message(0, rdp_min_message, PCP.be), w.addr_b, &sent.done) > 0);
+        assert(w.a.send(make_message(1, rdp_min_message + 1, PCP.be), w.addr_b, &over.done) > 0);
+        assert(w.a.send(make_message(1, rdp_min_message, PCP.be), w.addr_b, &sent.done) > 0);
+        UDPReceiveInfo info;
+        info.source = w.addr_b;
+        ubyte[open_size] answer = [type_open_ack << 5, 0, 0, 0x55, cast(ubyte)(w.b_max / 8), 0];
+        answer[$ - 1] = check(answer[0 .. $ - 1], 0, 0, 0, 0);
+        w.a.on_datagram(null, answer[], info);
+        w.tick(8);
+        assert(ex.established == 0 && ey.established == 0 && w.b._sessions.empty && sent.other == 0 && over.other == 0);
+        w.b_max = rdp_min_message;
+        w.tick(40);
+        assert(w.a.message_limit(w.addr_b) == rdp_min_message && ex.closed == 0 && ey.closed == 0);
+        assert(sent.complete == 2 && sent.other == 0 && over.complete == 0 && over.other == 1);
+        assert(at_b.count == 2 && at_b.bad == 0);
+        w.a.close();
+        w.b.close();
+    }
+
+    // an open below the floor costs a full listener nothing; an ordinary one retires the longest idle
+    {
+        Wire w;
+        Sink sk;
+        Events ev;
+        w.b = make_endpoint(w, sk, ev, null);
+        UDPReceiveInfo info;
+        ubyte[open_size] open = [type_open << 5, 0, 0, 0x55, 0, 0];
+        foreach (ubyte i; 0 .. 6)
+        {
+            open[4] = (i == 4 ? rdp_min_message - 8 : rdp_max_message) / 8;
+            open[$ - 1] = check(open[0 .. $ - 1], 0, 0, 0, 0);
+            info.source = InetAddress(mac_c, cast(ushort)(7000 + i));
+            info.rx_time = g_test_time + i.seconds;
+            w.b.on_datagram(null, open[], info);
+            assert(w.b._sessions.length == (i < 4 ? i + 1 : 4) && ev.closed == (i == 5), "only an open that is admitted retires a session");
+            assert(w.b.established(info.source) == (i != 4) && w.b.established(InetAddress(mac_c, 7000)) == (i != 5));
+        }
+        assert(ev.established == 5);
+        w.b.close();
+    }
+
+    // a session closed with its handshake in flight reopens, and handshake frames of the first attempt reach the second:
+    // the old ack first, the new one lost, the old one last, last after data went out, and an old open last;
+    // the live handshake's message limit applies, whether the old one's is smaller or larger
+    foreach (variant; 0 .. 4)
+    {
+        foreach (order; 0 .. 5)
+        {
+            bool held = (variant & 1) != 0;
+            ushort limit = variant & 2 ? 600 : rdp_max_message;
+            Wire w;
+            w.b_max = variant & 2 ? rdp_max_message : 600;
+            w.addr_a = wire.addr_a;
+            w.addr_b = wire.addr_b;
+            Sink at_a, at_b;
+            Events ex, ey;
+            w.b = make_endpoint(w, at_b, ey, null);
+            w.a = make_endpoint(w, at_a, ex, &w.addr_b);
+            if (held)
+                w.b.connect(w.addr_a);
+            w.flush(w.b);
+            Array!(Wire.Datagram) old = w.to_a.move;
+            w.b_max = limit;
+            w.a.close_session(w.addr_b);
+            uint closed = ex.closed;
+            w.flush(w.b);
+            RDPSession* accepted = w.b.find(w.addr_a);
+            assert(w.b.established(w.addr_a));
+            // identities are random and the check is 8 bits, so the old one is set to differ
+            foreach (ref d; old[])
+            {
+                ubyte[] bytes = d.bytes[];
+                bytes[0] = cast(ubyte)((order == 4 ? type_open : bytes[0] >> 5) << 5 | (accepted._isn < 16 ? accepted._isn + 1 : accepted._isn - 1));
+                bytes[3] = cast(ubyte)(accepted._nonce + 1);
+                bytes[$ - 1] = check(bytes[0 .. $ - 1], 0, 0, 0, 0);
+            }
+            if (order < 2)
+            {
+                foreach (ref d; old[])
+                    w.deliver(d, w.a);
+                assert(w.a.established(w.addr_b));
+            }
+            if (order == 1)
+                w.to_a.clear();
+            w.flush(w.a);
+            if (order == 3)
+            {
+                assert(w.a.send(make_message(at_b.next[PCP.ca], 20, PCP.ca), w.addr_b) > 0);
+                w.flush(w.b);
+                assert(accepted._heard && at_b.count == 1);
+            }
+            if (order >= 2)
+                foreach (ref d; old[])
+                    w.deliver(d, w.a);
+            uint sent_by_a = at_b.count + 3;
+            foreach (i; at_b.count .. sent_by_a)
+                assert(w.a.send(make_message(cast(ubyte)i, 100, PCP.ca), w.addr_b) > 0);
+            w.tick(12);
+            assert(at_b.count == sent_by_a && at_b.bad == 0, "the two ends disagree on the session");
+            assert(w.b.send(make_message(0, limit, PCP.ca), w.addr_a) > 0);
+            w.tick(4);
+            assert(at_a.count == 1 && at_a.bad == 0 && w.a._sessions[0].in_flight == 0 && w.b._sessions[0].in_flight == 0);
+            assert(w.a.send(make_message(at_b.next[PCP.ca], limit, PCP.ca), w.addr_b) > 0);
+            w.tick(4);
+            assert(at_b.count == sent_by_a + 1 && at_b.bad == 0);
+            assert(ex.closed == closed && ey.closed == 1);
+            assert(w.a.message_limit(w.addr_b) == limit, "a stale handshake's limit outlives it");
+            w.a.close();
+            w.b.close();
+        }
+    }
+
+    // an open is answered before data goes back, whether the messages wait in a listener's own open, a dialled
+    // endpoint's or the established handler; the accepting end's open is lost, so its opener has only the answer
+    foreach (source; 0 .. 3)
+    {
+        Wire w;
+        w.addr_a = wire.addr_a;
+        w.addr_b = wire.addr_b;
+        Sink at_a, at_b;
+        Events ex, ey;
+        Completions sent;
+        w.a = make_endpoint(w, at_a, ex, &w.addr_b);
+        w.b = make_endpoint(w, at_b, ey, source == 1 ? &w.addr_a : null);
+        if (source == 2)
+            ey.greeting = make_message(0, 20, PCP.be);
+        else
+            assert(w.b.send(make_message(0, 20, PCP.be), w.addr_a, &sent.done) > 0);
+        w.to_a.clear();
+        w.flush(w.b);
+        assert(w.to_a.length == 2);
+        bool answered_first = w.to_a[0].bytes[0] >> 5 == type_open_ack;
+        w.tick();
+        assert(ex.established == 1 && ey.established == 1 && ex.closed == 0 && ey.closed == 0, "data ahead of the open-ack resets the session");
+        assert(at_a.count == 1 && at_a.bad == 0 && sent.other == 0 && sent.complete == (source != 2));
+        assert(answered_first);
+        w.a.close();
+        w.b.close();
+    }
+
+    // a peer that comes back replaces the old session, whether its nonce, only its initial sequence or neither is new
+    Sink[3] sink_reborn;
+    Events[3] ev_reborn;
+    foreach (i; 0 .. 3)
     {
         uint closed = ev_a.closed;
         const(RDPSession)* old_b = wire.b.find(wire.addr_a);
         ubyte old_nonce = old_b._nonce;
         ubyte old_isn = old_b._isn;
+        assert(a._sessions[0]._peer_nonce == old_nonce && a._sessions[0]._peer_isn == old_isn);
         wire.b.close();
         wire.clear();
         wire.b = make_endpoint(wire, sink_reborn[i], ev_reborn[i], &wire.addr_a);
         wire.clear();
         RDPSession* reborn = wire.b.find(wire.addr_a);
-        reborn._nonce = cast(ubyte)(i ? old_nonce : old_nonce + 1);
-        reborn._isn = i ? (old_isn + 1) & 31 : old_isn;
+        reborn._nonce = cast(ubyte)(i == 0 ? old_nonce + 1 : old_nonce);
+        reborn._isn = i == 1 ? (old_isn + 1) & 31 : old_isn;
         reborn._tx_una = reborn._tx_next = cast(ushort)(reborn._isn + 1);
         reborn.send_open(g_test_time);
         wire.pump();
@@ -2263,6 +2886,63 @@ unittest
         assert(a.send(make_message(0, 30, PCP.ca), wire.addr_b) > 0);
         wire.tick();
         assert(sink_reborn[i].count == 1 && sink_reborn[i].bad == 0);
+    }
+
+    // a listener tells a stale open from a rebooted peer that drew the same identity, idle or with a full window
+    foreach (busy; 0 .. 2)
+    {
+        Wire w;
+        w.addr_a = wire.addr_a;
+        w.addr_b = wire.addr_b;
+        Sink sk;
+        Sink[2] unused;
+        Events ey;
+        Events[2] ex;
+        w.b = make_endpoint(w, sk, ey, null);
+        w.a = make_endpoint(w, unused[0], ex[0], &w.addr_b);
+        RDPSession* opener = w.a._sessions[0];
+        ubyte nonce = opener._nonce;
+        ubyte isn = opener._isn;
+        w.flush(w.b);
+        w.to_a.clear();
+        opener.send_open(g_test_time);
+        w.flush(w.b);
+        assert(w.to_a.length == 1 && w.to_a[0].bytes[0] >> 5 == type_open_ack, "a lost open-ack is sent again");
+        w.pump();
+        assert(w.a.send(make_message(0, 20, PCP.be), w.addr_b) > 0);
+        w.tick();
+        assert(sk.count == 1);
+
+        opener.send_open(g_test_time);
+        w.tick();
+        assert(ey.closed == 0 && ex[0].closed == 0 && w.a.established(w.addr_b) && w.b.established(w.addr_a), "a stale open costs a live peer nothing");
+
+        if (busy)
+        {
+            foreach (_; 0 .. 2)
+                assert(w.b.send(make_message(0, rdp_max_message, PCP.nc), w.addr_a) > 0);
+            assert(w.b._sessions[0].in_flight == window_max);
+        }
+        w.a.close();
+        w.clear();
+        w.a = make_endpoint(w, unused[1], ex[1], &w.addr_b);
+        w.clear();
+        RDPSession* reborn = w.a._sessions[0];
+        reborn._nonce = nonce;
+        reborn._isn = isn;
+        reborn._tx_una = reborn._tx_next = cast(ushort)(isn + 1);
+        reborn.send_open(g_test_time);
+        w.tick(1);
+        assert(ey.closed == 1 && ex[1].closed == 0 && ex[1].established == 0, "the retained session goes, the reborn one is still opening");
+        w.tick(20);
+        assert(ey.established == 2 && ex[1].established == 1 && w.a.established(w.addr_b) && w.b.established(w.addr_a));
+        sk.next[PCP.be] = 0;
+        assert(w.a.send(make_message(0, 20, PCP.be), w.addr_b) > 0);
+        w.tick();
+        assert(sk.count == 2 && sk.bad == 0 && ex[1].closed == 0);
+        w.a.close();
+        w.b.close();
+        w.clear();
     }
 
     // through real stations, endpoints and interface rounds: an egress queue that admits by class
@@ -2491,6 +3171,7 @@ version (unittest)
         // an urgent message is admitted past the bulk floor at once and overtakes everything still queued for the wire
         ubyte urgent_seq;
         assert(a.send(egress_message(urgent_seq++, 20, PCP.vo), at[1]) > 0);
+        a.test_next_pass();
         assert(hub[0].queue.length == TestStation.limits[0] + 1);
         hub[0].ahead.clear();
         size_t before = sinks[1].order.length;
@@ -2528,6 +3209,7 @@ version (unittest)
         foreach (_; 0 .. 6)
             foreach (peer; 1 .. 3)
                 assert(a.send(egress_message(bulk[peer - 1]++, 300, PCP.bk), at[peer]) > 0);
+        a.test_next_pass();
         assert(hub[0].waiters && !hub[0].resume());
 
         // closing the endpoint from inside a real interface round frees nothing until the round has returned
@@ -2543,4 +3225,79 @@ version (unittest)
         assert(!hub[0].waiters);
         settle();
     }
+}
+
+// Called from the manager's unittest because it needs a running application.
+version (unittest)
+public void test_lone_message(Application app)
+{
+    static struct Link
+    {
+    nothrow @nogc:
+        RDPEndpoint*[2] ends;
+        InetAddress[2] at;
+        Array!(Array!ubyte)[2] queue;
+        uint received;
+        bool sent;
+        bool cut_in_handler;
+
+        void carry(RDPEndpoint*, const(ubyte)[] frame, ref const InetAddress peer)
+        {
+            Array!ubyte bytes;
+            bytes ~= frame;
+            queue[peer == at[1]] ~= bytes.move;
+        }
+
+        void on_message(RDPEndpoint*, const(void)[] message, PCP, ref UDPReceiveInfo)
+        {
+            assert(message.length == 5);
+            ++received;
+        }
+
+        void settle()
+        {
+            while (!queue[0].empty || !queue[1].empty)
+            {
+                size_t to = queue[0].empty;
+                Array!ubyte frame = queue[to].pop_front();
+                UDPReceiveInfo info;
+                info.source = at[1 - to];
+                info.rx_time = getTime();
+                ends[to].test_deliver(frame[], info);
+            }
+        }
+
+        void send(MonoTime)
+        {
+            Packet* p = alloc_packet!RawFrame(5);
+            (cast(ubyte[])p.payload)[] = 0;
+            p.pcp = PCP.ca;
+            sent = ends[0].send(p, at[1]) > 0;
+            cut_in_handler = !queue[1].empty;
+        }
+    }
+
+    Link link;
+    foreach (i; 0 .. 2)
+    {
+        ubyte[6] mac = [0x02, 0, 0, 0, 0, cast(ubyte)(1 + i)];
+        link.at[i] = InetAddress(mac, 4000);
+        link.ends[i] = rdp_create(&link.on_message, null, 1);
+        link.ends[i]._test_wire = &link.carry;
+        link.ends[i]._test_room = 1400;
+    }
+    scope(exit)
+        foreach (ep; link.ends)
+            ep.close();
+    assert(link.ends[0].connect(link.at[1]));
+    link.settle();
+    RDPSession* s = link.ends[0]._sessions[0];
+    assert(link.ends[0].established(link.at[1]) && !s.in_flight && s._ack_deadline == MonoTime.init);
+
+    app.schedule(getTime(), &link.send);
+    app.process_due();
+    assert(link.sent && !link.cut_in_handler);
+    assert(link.queue[1].length == 1 && s._queue.empty, "the frame leaves before the loop waits");
+    link.settle();
+    assert(link.received == 1);
 }
