@@ -65,7 +65,7 @@ from the [README](../README.md); outstanding work is in [TODO.md](../TODO.md).
 | Modbus | Working | RTU, TCP and ASCII framing; packet interface with sequence correlation and address translation; transparent bridges between links; batched adaptive-rate binding; SunSpec model decoding. |
 | CAN | Working | Packet interface and event-driven binding. |
 | Zigbee | Working | Full coordinator over EZSP/ASHv2: network formation, security, joining, node interviews, ZCL and ZDO, sleepy-device wake, Tuya datapoints, device publication into the data model. |
-| Thread / 802.15.4 | WIP | End device on the ESP32-C5, C6, H2 and S31 radios, for networks that already exist. Spinel over CPC to an RCP; CPC transport over UART is Working, Spinel bring-up is in progress. |
+| Thread / 802.15.4 | WIP | End device, or leader of a network of its own that end devices join, on the ESP32-C5, C6, H2 and S31 radios. Spinel over CPC to an RCP; CPC transport over UART is Working, Spinel bring-up is in progress. |
 | Bluetooth LE | Working | Central role on Linux, Windows and ESP32: scanning, GATT, adverts routed as packets, a serial stream over GATT, device bindings. Peripheral role is Planned. |
 | Tesla vehicle (BLE) | Working | Vehicle session with key enrolment, signed commands, state and SOC live on a running fleet. |
 | Tesla Wall Connector | Working | TWC2 RS485 packet interface, master with slave auto-discovery, charging control. |
