@@ -20,6 +20,8 @@ import protocol.ip.address;
 static if (has!"ipv6_ra")
     import protocol.ip.ra;
 import protocol.ip.route;
+static if (has!"srp")
+    import protocol.dns.srp;
 import protocol.thread.mle;
 import protocol.thread.tmf;
 
@@ -231,9 +233,15 @@ protected:
 
 private:
     version (UseInternalIPStack)
+    {
         enum advertises_route = has!"ipv6_ra";
+        enum takes_services = has!"srp";
+    }
     else
+    {
         enum advertises_route = false;
+        enum takes_services = false;
+    }
 
     enum Phase : ubyte
     {
@@ -330,6 +338,8 @@ private:
     ObjectRef!IPv6Route _gateway;
     static if (advertises_route)
         ObjectRef!RAService _advertiser;    // tells the uplink's hosts of the way here
+    static if (takes_services)
+        SRPServer _registrar;               // of services on this network, which the uplink's hosts can then find
     PriorityPacketQueue _queue;
     LowpanReceiver _receiver;
     LowpanContexts _contexts;
@@ -337,6 +347,7 @@ private:
     Array!Child _children;                  // each at its child ID, less one
     ubyte[4] _held;                         // the tags of datagrams that wait while the network is asked who has their destinations
     Array!ubyte _dataset;                   // but for its timestamp, or empty where only the key is known
+    Array!ubyte _network_data;              // that a leader gives out
     ubyte[8] _timestamp;
     EUI64 _address;
     EUI64 _destination;                     // of the datagram being sent, a short address
@@ -382,6 +393,7 @@ private:
         if (_phase != Phase.leader || up == _exit)
             return;
         _exit = up;
+        _network_data[0 .. 22] = thread_network_data(_contexts.prefix[routable_context], routable_context, _rloc16, up);
         ++_data_version;
         advertise();
     }
@@ -530,6 +542,8 @@ private:
         cancel(&drop_held);
         _held = 0;
         advertise_route(IPv6NetworkAddress());
+        static if (takes_services)
+            _registrar.close();
         _receiver.reset();
         cancel(&expire_fragments);
         _expiring = false;
@@ -606,17 +620,25 @@ private:
             return false;
         _partition = random[0 .. 4].bigEndianToNative!uint;
         _phase = Phase.leader;
-        ubyte[22] data = void;
-        size_t length;
         ushort rloc16 = cast(ushort)(random[4] % 63 << 10);
+        const(ubyte)[] mesh_local = mle_find(_dataset[], DatasetTlv.mesh_local_prefix);
+        _network_data.clear();
         if (_uplink)
         {
             _exit = _uplink.link_up;
-            data = thread_network_data(thread_routable_prefix(_network_key), routable_context, rloc16, _exit);
-            length = data.length;
+            ubyte[8] routable = thread_routable_prefix(_network_key);
+            _network_data = thread_network_data(routable, routable_context, rloc16, _exit)[];
+            static if (takes_services)
+            {
+                ubyte[16] address = void;
+                address[0 .. 8] = mesh_local[];
+                address[8 .. 16] = _mesh_iid;
+                if (_registrar.open(this, _uplink, routable))
+                    _network_data ~= thread_srp_service(rloc16, address, srp_port)[];
+            }
         }
-        enter(rloc16, mle_find(_dataset[], DatasetTlv.mesh_local_prefix), data[0 .. length]);
-        if (length)
+        enter(rloc16, mesh_local, _network_data[]);
+        if (_uplink)
         {
             static immutable ubyte[8] none = 0;
             advertise_route(network_address(_contexts.prefix[routable_context], none));
@@ -673,12 +695,7 @@ private:
             if (type == MleTlv.address16)
                 m.put(MleTlv.address16, child.peer.rloc16.nativeToBigEndian);
             else if (type == MleTlv.network_data)
-            {
-                if (_contexts.valid >> routable_context & 1)
-                    m.put(MleTlv.network_data, thread_network_data(_contexts.prefix[routable_context], routable_context, _rloc16, _exit));
-                else
-                    m.put(MleTlv.network_data);
-            }
+                m.put(MleTlv.network_data, _network_data[]);
             else
                 put_route(m);
         }

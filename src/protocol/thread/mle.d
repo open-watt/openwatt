@@ -144,6 +144,16 @@ ubyte[22] thread_network_data(ref const ubyte[8] prefix, ubyte context, ushort r
     return data;
 }
 
+// where devices register their services
+ubyte[27] thread_srp_service(ushort rloc16, ref const ubyte[16] address, ushort port) pure
+{
+    ubyte[27] data = [NetworkDataTlv.service << 1 | 1, 25, 0x80, 1, 0x5D, NetworkDataTlv.server << 1 | 1, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    data[7 .. 9] = rloc16.nativeToBigEndian;
+    data[9 .. 25] = address;
+    data[25 .. 27] = port.nativeToBigEndian;
+    return data;
+}
+
 // Returns the prefix to take an address in, or null.
 const(ubyte)[] thread_read_network_data(const(ubyte)[] data, ref LowpanContexts contexts, out bool gateway) pure
 {
@@ -209,6 +219,8 @@ enum NetworkDataTlv : ubyte
     prefix = 1,
     border_router = 2,
     context = 3,
+    service = 5,
+    server = 6,
 }
 
 enum BorderRouter : ubyte
@@ -250,10 +262,10 @@ unittest
 
     // network data comes back as it was made, whatever goes ahead of it, and none is read past a cut
     static immutable ubyte[8] prefix = [0xFD, 1, 2, 3, 4, 5, 6, 7];
-    static immutable ubyte[5] service = [0x0B, 3, 0x80, 1, 0x5D];
-    ubyte[27] data = void;
-    data[0 .. 5] = service;
-    data[5 .. 27] = thread_network_data(prefix, 1, 0x2C00, true);
+    static immutable ubyte[16] server = [0xFD, 9, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8];
+    ubyte[49] data = void;
+    data[0 .. 27] = thread_srp_service(0x2C00, server, 53535);
+    data[27 .. 49] = thread_network_data(prefix, 1, 0x2C00, true);
     foreach (length; 0 .. data.length + 1)
     {
         LowpanContexts contexts;

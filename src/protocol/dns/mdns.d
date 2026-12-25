@@ -779,7 +779,7 @@ private:
         rearm();
     }
 
-    void receive(const(ubyte)[] data, ref const InetAddress source, ref const InetAddress destination, BaseInterface ingress, MonoTime time)
+    package void receive(const(ubyte)[] data, ref const InetAddress source, ref const InetAddress destination, BaseInterface ingress, MonoTime time)
     {
         LinkState* ls = links;
         while (ls && (!ingress || ls.object !is ingress))
@@ -815,7 +815,7 @@ private:
         rearm();
     }
 
-    void tick(MonoTime time)
+    package void tick(MonoTime time)
     {
         set_time(time);
         scheduled = false;
