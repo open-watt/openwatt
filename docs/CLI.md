@@ -1396,10 +1396,12 @@ interface; one with the autonomous flag becomes a dynamic `/128` `address6`
 (prefix + EUI-64, duplicate-address-detected before use; the address itself
 asserts no on-link prefix), marked `deprecated` once its
 preferred lifetime lapses so new connections stop sourcing from it; a nonzero
-router lifetime becomes a dynamic default `route6` via the advertising router.
-These entries carry the `D` flag in `print` and expire on their advertised
-lifetimes; no configuration is required to obtain a global address on a
-network that advertises one.
+router lifetime becomes a dynamic default `route6` via the advertising router,
+and a prefix it says it is the way to becomes a dynamic `route6` too. Where two
+routers offer the same prefix, the preference they advertise is ignored. These
+entries carry the `D` flag in `print` and expire on their advertised lifetimes,
+or after 194 days if that is sooner; no configuration is required to obtain a
+global address on a network that advertises one.
 
 `/protocol/ip/address` and `/protocol/ip/address6` properties:
 
