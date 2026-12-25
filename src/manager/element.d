@@ -135,6 +135,13 @@ private:
 CommitScope open_commit()
     => CommitScope(0);
 
+// for a scope over a whole device response: at the limit, delivers what is stored so far instead of growing the queue
+void bound_commit()
+{
+    if (g_commit_depth == 1 && !g_delivery && g_pending_updates.length >= commit_limit)
+        flush_pending();
+}
+
 struct Subscription
 {
     Subscriber callback;
@@ -1696,6 +1703,8 @@ void signal_element_lifecycle(Element* e, ElementLifecycleEvent event)
 
 private:
 
+version (Tiny) enum commit_limit = 32; else enum commit_limit = 128;
+
 __gshared Array!ElementLifecycleHandler _on_element_lifecycle;
 __gshared Array!(Element*) g_historical_elements;
 __gshared uint g_commit_depth;
@@ -2813,6 +2822,31 @@ unittest
     first.teardown();
     later.teardown();
     survivor.teardown();
+
+    // a bounded scope delivers early at the limit and not before, and never from inside another scope
+    static struct Counter
+    {
+        uint calls;
+        void receive(ref const SampleUpdate) nothrow @nogc { ++calls; }
+    }
+    Counter counter;
+    Element counted;
+    counted.format = register_format(f64_held);
+    counted.subscribe(&counter.receive);
+    begin_commit();
+    foreach (i; 1 .. commit_limit * 2)
+    {
+        counted.write_sample(double(i), from_unix_time_ns(i * 1_000_000));
+        begin_commit();
+        bound_commit();
+        assert(counter.calls == (i > commit_limit ? commit_limit : 0));
+        end_commit();
+        bound_commit();
+        assert(counter.calls == (i >= commit_limit ? commit_limit : 0) && g_pending_updates.length < commit_limit);
+    }
+    end_commit();
+    assert(counter.calls == commit_limit * 2 - 1);
+    counted.teardown();
 
     static struct RemovingObserver
     {
