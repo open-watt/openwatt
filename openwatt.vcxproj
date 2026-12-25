@@ -86,6 +86,8 @@
     <DCompile Include="src\driver\bl808\ipc_ids.d" />
     <DCompile Include="src\driver\bl808\xram.d" />
     <DCompile Include="src\driver\ble.d" />
+    <DCompile Include="src\driver\boards\guition_4848s040.d" />
+    <DCompile Include="src\driver\boards\guition_touch.d" />
     <DCompile Include="src\driver\boards\smartevse\binding.d" />
     <DCompile Include="src\driver\boards\smartevse\st7565.d" />
     <DCompile Include="src\driver\boards\smartevse\evse.d" />
