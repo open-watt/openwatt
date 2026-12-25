@@ -118,7 +118,7 @@ nothrow @nogc:
         }
 
         ubyte ignored_span;
-        if (!b.compile_value(value_type, following, stream_le_context, mqtt.desc, ignored_span))
+        if (!b.compile_value(value_type, following, stream_le_context, mqtt.desc, ignored_span, uint.max))
             return false;
 
         bool following_access = following == "R" || following == "W" || following == "RW";

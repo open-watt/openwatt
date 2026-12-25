@@ -76,14 +76,14 @@ nothrow @nogc:
         }
         can.message_id = cast(uint)ti;
         ti = offset.parse_uint_with_base(&taken);
-        if (taken != offset.length || ti >= 64)
+        if (taken != offset.length || ti >= 8)
         {
             writeWarning("Invalid CAN message offset: ", offset);
             return false;
         }
         can.offset = cast(ubyte)ti;
 
-        if (!b.compile_value(type, units, stream_le_context, can.desc, can.length))
+        if (!b.compile_value(type, units, stream_le_context, can.desc, can.length, 8 - can.offset))
             return false;
         if (can.length == 0)
         {
