@@ -164,9 +164,9 @@ as the reference expands.
 Node-wide state and lifecycle.
 
 On BK7231N, pass `BK_TUYA_UF_LIB=/path/to/libtuya_iot.a` to build with Tuya UF.
-`/system/fs` provides `info`, `ls`, `read`, `write`, `rm`, `format` and `mount`
-on builds with the `fs` module; on BK7231N the root is a recognized factory UF
-volume. Config saves and boot checkpoints keep two numbered, CRC-checked
+`/system/fs` provides `info`, `ls`, `read`, `write`, `rm`, `format`, `mount`
+and `unmount` on builds with the `fs` module; on BK7231N the root is a recognized
+factory UF volume. Config saves and boot checkpoints keep two numbered, CRC-checked
 revisions. `info` prints the root mount's backend name, used, total and free
 bytes and its open handles, or `info: not mounted`, `info: filesystem busy`
 while a format runs, or `info: not supported` where the backend reports no
@@ -181,7 +181,17 @@ factory volume. For example, `/system/fs/mount fs=littlefs region=storage mountp
 With `fs=host`, use `path=<host directory>` in place of `region=`.
 The mount requires exactly one source. Each flash filesystem driver owns
 one volume, and the same host directory cannot be mounted twice.
-`TINY` builds leave `mount` out.
+`info` and `format` act on another mount when given `mountpoint=<prefix>`.
+`unmount mountpoint=<prefix>` refuses while files are open on the mount.
+`TINY` builds leave out `mount`, `unmount` and the `mountpoint=` option.
+
+`make WITH=fs_fatfs` adds FatFs, for FAT12/16/32 volumes with UTF-8 long
+filenames. It has no rename and no exFAT, and mounts one volume at a time.
+Mounting never formats; `format mountpoint=<prefix>` does.
+
+On Linux it mounts an existing disk image with 512-byte sectors:
+
+    /system/fs/mount fs=fatfs path=/tmp/data.img mountpoint=fat/
 
 Every file path OpenWatt takes (`--config`, `--profile-path`, certificate and
 key files, pcap and `/stream/file` files, the file server's `root=`, `:run

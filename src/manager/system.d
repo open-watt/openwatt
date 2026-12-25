@@ -339,8 +339,22 @@ version (fs)
 {
     import manager.console.command : CommandCompletionState;
 
-    CommandState fs_info(Session session)
-        => launch(session, FsCommand.Kind.info);
+    version (Tiny)
+    {
+        CommandState fs_info(Session session)
+            => launch(session, FsCommand.Kind.info);
+
+        CommandState fs_format(Session session)
+            => launch(session, FsCommand.Kind.format);
+    }
+    else
+    {
+        CommandState fs_info(Session session, Nullable!(const(char)[]) mountpoint)
+            => launch_at(session, FsCommand.Kind.info, mountpoint);
+
+        CommandState fs_format(Session session, Nullable!(const(char)[]) mountpoint)
+            => launch_at(session, FsCommand.Kind.format, mountpoint);
+    }
 
     CommandState fs_write(Session session, const(char)[] name, const(char)[] text)
         => launch(session, FsCommand.Kind.write, name, text);
@@ -353,14 +367,6 @@ version (fs)
 
     CommandState fs_rm(Session session, const(char)[] name)
         => launch(session, FsCommand.Kind.remove, name);
-
-    CommandState fs_format(Session session)
-    {
-        CommandState command = launch(session, FsCommand.Kind.format);
-        if (command)
-            session.write_line("format: erasing filesystem...");
-        return command;
-    }
 
     version (Tiny) {} else
     void fs_mount(Session session, const(char)[] fs, const(char)[] mountpoint, Nullable!(const(char)[]) region, Nullable!(const(char)[]) path)
@@ -376,6 +382,14 @@ version (fs)
             session.write_line("mounted ", fs, " at '", mountpoint, "'");
         else
             session.write_line("mount failed: ", fs, " at '", mountpoint, "'");
+    }
+
+    version (Tiny) {} else
+    void fs_unmount(Session session, const(char)[] mountpoint)
+    {
+        import manager.fs : unmount_filesystem;
+
+        session.write_line(unmount_filesystem(mountpoint) ? "unmounted '" : "unmount failed: not mounted, or files are open at '", mountpoint, "'");
     }
 }
 
@@ -529,9 +543,24 @@ const(char)[] refusal(fs.Result result)
 CommandState launch(Session session, FsCommand.Kind kind, const(char)[] path = null, const(char)[] text = null)
 {
     FsCommand command = alloc!FsCommand(session, kind, path, text);
-    if (command)
-        command.start();
+    if (!command)
+        return null;
+    command.start();
+    if (kind == FsCommand.Kind.format)
+        session.write_line("format: erasing filesystem...");
     return command;
+}
+
+version (Tiny) {} else
+CommandState launch_at(Session session, FsCommand.Kind kind, ref const Nullable!(const(char)[]) mountpoint)
+{
+    // A mistyped mountpoint would otherwise resolve to the mount around it.
+    if (mountpoint && !fs.is_mountpoint(mountpoint.value))
+    {
+        session.write_line(FsCommand.names[kind], ": '", mountpoint.value, "' is not a mountpoint");
+        return null;
+    }
+    return launch(session, kind, mountpoint ? mountpoint.value : null);
 }
 
 final class FsCommand : CommandState
@@ -564,14 +593,14 @@ nothrow @nogc:
         final switch (_kind)
         {
             case Kind.info:
-                return fs.get_volume_info(_request, null, _info);
+                return fs.get_volume_info(_request, _path[], _info);
             case Kind.write:
                 _transfer.callback = &written;
                 return fs.save_file(_transfer, _path[], _text[]);
             case Kind.remove:
                 return fs.delete_file(_request, _path[]);
             case Kind.format:
-                return fs.format_filesystem(_request, null);
+                return fs.format_filesystem(_request, _path[]);
             case Kind.list:
                 return fs.open(_request, _directory, _path[]);
         }
