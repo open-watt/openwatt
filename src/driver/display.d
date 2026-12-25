@@ -10,6 +10,8 @@ enum PixelFormat : ubyte
     rgb565_le,      // row-major, red in bits 15..11, low byte first
 }
 
+alias FrameCallback = void delegate() nothrow @nogc;
+
 enum BacklightCapability : ubyte { unavailable, on_off, dimmable }
 
 // Levels range from 0 (off) to maximum (fully on). Zero maximum means
@@ -44,11 +46,26 @@ private:
     bool delegate(uint) nothrow @nogc write;
 }
 
-// Main-thread access. Borrow a surface while the panel is open.
+// Approximate a seven-stop brightness curve over the usable PWM duty range.
+uint perceptual_backlight_duty(uint percent, uint minimum, uint maximum) pure
+{
+    static immutable ushort[11] intensity = [0, 20, 53, 106, 192, 333, 561, 932, 1535, 2514, 4096];
+    if (!percent)
+        return 0;
+    if (percent >= 100)
+        return maximum;
+    uint step = percent / 10;
+    uint value = intensity[step] + ((intensity[step + 1] - intensity[step]) * (percent % 10) + 5) / 10;
+    return minimum + ((maximum - minimum) * value + 2048) / 4096;
+}
+
+// Main-thread access. Borrow a surface while the panel is open. next_vblank is
+// null without a sync signal; otherwise it calls back once, for the latest handler.
 struct DisplayBackend
 {
     DisplaySurface delegate() nothrow @nogc return surface;
     DisplayBacklight backlight;
+    void delegate(FrameCallback) nothrow @nogc next_vblank;
 }
 
 // An empty surface delegate means no on-board display is currently open.
@@ -124,4 +141,18 @@ unittest
     assert(lamp.capability == BacklightCapability.on_off);
     lamp = DisplayBacklight(100, &probe.read, &probe.write);
     assert(lamp.capability == BacklightCapability.dimmable && lamp.set(50) && lamp.level() == 50);
+}
+
+unittest
+{
+    assert(perceptual_backlight_duty(0, 475, 1023) == 0);
+    assert(perceptual_backlight_duty(100, 475, 1023) == 1023);
+    assert(perceptual_backlight_duty(50, 0, 4096) == 333);
+    uint last;
+    foreach (percent; 1 .. 101)
+    {
+        uint duty = perceptual_backlight_duty(percent, 475, 1023);
+        assert(duty >= 475 && duty >= last);
+        last = duty;
+    }
 }

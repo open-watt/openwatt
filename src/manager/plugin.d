@@ -130,6 +130,19 @@ ModuleRegistration[] collect_modules()
     import router.port;
     result ~= collect_module!(router.port)();
 
+    version (Guition4848S040)
+    {
+        version (touch_gt911)
+        {
+            import driver.boards.guition_touch;
+            result ~= collect_module!(driver.boards.guition_touch)();
+        }
+        version (display_guition_rgb)
+        {
+            import driver.boards.guition_4848s040;
+            result ~= collect_module!(driver.boards.guition_4848s040)();
+        }
+    }
     version (SmartEVSE)
     {
         import driver.boards.smartevse;

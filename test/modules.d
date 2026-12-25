@@ -26,6 +26,9 @@ int main(string[] args)
     expect("SmartEVSE panel", ["BOARD=smartevse-v30"], ["display_st7565", "display", "spi"]);
     expect("SmartEVSE without display", ["BOARD=smartevse-v30", "WITHOUT=display_st7565"], [], ["display", "display_st7565"]);
     expect("touch API only", ["MODULES=touch"], ["touch"], ["touch_gt911", "i2c"]);
+    expect("Guition panel", ["BOARD=guition-4848s040"], ["display_guition_rgb", "touch_gt911", "display", "touch", "i2c"], ["display_st7565"]);
+    expect("Guition without touch", ["BOARD=guition-4848s040", "WITHOUT=touch_gt911"], ["display_guition_rgb"], ["touch_gt911"]);
+    expect("Guition without panel", ["BOARD=guition-4848s040", "WITHOUT=display_guition_rgb"], ["touch_gt911"], ["display_guition_rgb"]);
     expect("closure", ["MODULES=mqtt"], ["mqtt", "tcp", "profile", "ip_stack"], ["http_server", "inet", "shell"], null,
            "module tcp adapts to inet or inet6 and none is selected; it does nothing");
     expect("carried", ["MODULES=mqtt inet"], ["tcp", "ip_stack"]);

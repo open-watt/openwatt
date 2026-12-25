@@ -418,6 +418,12 @@
     <DCompile Include="src\driver\ble.d">
       <Filter>src\driver</Filter>
     </DCompile>
+    <DCompile Include="src\driver\boards\guition_4848s040.d">
+      <Filter>src\driver\boards</Filter>
+    </DCompile>
+    <DCompile Include="src\driver\boards\guition_touch.d">
+      <Filter>src\driver\boards</Filter>
+    </DCompile>
     <DCompile Include="src\driver\boards\smartevse\binding.d">
       <Filter>src\driver\boards\smartevse</Filter>
     </DCompile>
