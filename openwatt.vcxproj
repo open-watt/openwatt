@@ -87,7 +87,7 @@
     <DCompile Include="src\driver\bl808\xram.d" />
     <DCompile Include="src\driver\ble.d" />
     <DCompile Include="src\driver\boards\smartevse\binding.d" />
-    <DCompile Include="src\driver\boards\smartevse\display.d" />
+    <DCompile Include="src\driver\boards\smartevse\st7565.d" />
     <DCompile Include="src\driver\boards\smartevse\evse.d" />
     <DCompile Include="src\driver\boards\smartevse\hardware.d" />
     <DCompile Include="src\driver\boards\smartevse\package.d" />

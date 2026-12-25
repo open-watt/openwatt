@@ -3,6 +3,8 @@
 // tables already hold. No panel state here, so this builds and tests on the host.
 module driver.font.render;
 
+version (display):
+
 import urt.string.uni : next_dchar;
 
 import driver.font.small;
