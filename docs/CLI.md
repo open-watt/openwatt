@@ -1587,13 +1587,13 @@ which the address is neither offered nor matched to any client.
 #### `/protocol/dhcp/option`
 
 A named option value the server appends to its replies, referenced from the
-server's `options` list. Built with `dhcp_server`. The value is parsed according to `type`; `auto`
+server's `options` list. Built with `dhcp_server`. The value is parsed according to `value-type`; `auto`
 infers the type for well-known codes and falls back to raw hex bytes.
 
 | Property | Values | Default | Description |
 | --- | --- | --- | --- |
 | `code` | `1` to `254` | required | Option code. |
-| `type` | `auto`, `bytes`, `ip`, `ip_list`, `u8`, `u16`, `u32`, `string`, `bool` | `auto` | How `value` is encoded. |
+| `value-type` | `auto`, `bytes`, `ip`, `ip_list`, `u8`, `u16`, `u32`, `string`, `bool` | `auto` | How `value` is encoded. |
 | `value` | text | | Value in the form the type expects; `ip_list` is comma-separated, `bytes` is hex. |
 
 ```
