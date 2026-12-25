@@ -133,6 +133,7 @@ nothrow @nogc:
             return;
         detach_stream();
         _conn.clear_remote();
+        _resource = String();
         _stream = stream;
         mark_set!(typeof(this), [ "stream", "remote" ])();
         restart();
@@ -244,7 +245,6 @@ protected:
             _conn.stop();
             _stream = null;
         }
-        _resource = String();
         _close_sent = false;
         _message.clear();
         _decoded_bytes = 0;
@@ -934,6 +934,63 @@ __gshared immutable string[__traits(allMembers, WSExtensions).length] g_webSocke
 //    "channel-id-client-server"
 ];
 
+
+version (unittest)
+public void test_client_restart()
+{
+    static class Line : Stream
+    {
+    nothrow @nogc:
+        enum type_name = "ws-test-line";
+        ~this() {}
+        this(CID id, ObjectFlags flags = ObjectFlags.none)
+        {
+            super(collection_type_info!Line, id, flags);
+        }
+        override size_t tx_request() const
+            => 0;
+        void activate() { set_state(State.running); }
+    }
+
+    Line line = Collection!Line().alloc("ws-restart-line");
+    Collection!Line().add(line);
+    line.activate();
+    WebSocket ws = Collection!WebSocket().alloc("ws-restart");
+    Collection!WebSocket().add(ws);
+
+    // the line stands in for the connection the client dials
+    void expect(const(char)[] request)
+    {
+        Collection!BaseInterface().update_all();
+        if (ws._conn.has_remote)
+        {
+            ws._conn.stop();
+            ws._stream = line;
+            Collection!BaseInterface().update_all();
+        }
+        assert(ws._handshake_parser && ws._tx_queue);
+        assert((cast(const(char)[])ws._tx_queue.data)[0 .. request.length] == request);
+    }
+
+    assert(ws.remote(StringLit!"ws://127.0.0.1:9/sync/v1") is null);
+    expect("GET /sync/v1 HTTP/1.1\r\n");
+    ws.restart();
+    assert(!ws._handshake_parser && ws.remote == "ws://127.0.0.1:9/sync/v1");
+    expect("GET /sync/v1 HTTP/1.1\r\n");
+
+    assert(ws.remote(StringLit!"ws://127.0.0.1:9/other") is null);
+    expect("GET /other HTTP/1.1\r\n");
+
+    // a stream has no path of its own
+    ws.restart();
+    ws.stream(line);
+    expect("GET / HTTP/1.1\r\n");
+
+    ws.destroy();
+    line.destroy();
+    Collection!BaseInterface().update_all();
+    Collection!Stream().update_all();
+}
 
 unittest
 {
