@@ -78,6 +78,10 @@ recoverable plaintext. Missing secrets must be re-entered.
 - `/protocol/telnet/server` is a managed collection with `add`, `remove`, `get`, `set`,
   `reset`, `list`, and `print`. Its `port` property is a nonzero unsigned 16-bit port;
   changing it restarts the listener. Example: `/protocol/telnet/server/add name=console port=23`.
+- `/stream/tcp-server`, `/protocol/tls/server`, `/protocol/http/server`, `/protocol/mqtt/broker` and
+  `/protocol/telnet/server` accept IPv4 connections. In builds with IPv6, `ipv6=yes` accepts IPv6 ones
+  too, on the same ports. IPv6 addresses are often reachable from the internet, so check what the
+  server lets a stranger do first: the telnet console asks for no login.
 - Secret `services` and DNS-server `protocols` getters return arrays. Their setters accept
   comma-separated values; setting DNS protocols replaces the previous selection.
 - DNS-server `protocols` takes `dns`, `dot`, `doh`, `llmnr`, `nbns` and `wins`. The setter ignores
@@ -90,6 +94,11 @@ recoverable plaintext. Missing secrets must be re-entered.
   Restart the server after changing the system hostname. The server currently advertises
   IPv6 addresses only. Modules can register adverts before the server starts. When the server
   or link returns, it probes the names again before announcing them.
+- The DNS server ignores protocols unavailable in the build. UDP serves DNS and LLMNR on each
+  enabled IP family. NBNS and WINS require IPv4 and UDP. Multicast DNS requires IPv6 and UDP.
+  DNS over TCP, DoT and DoH use an IPv4 listener when IPv4 is enabled. In IPv6-only builds they
+  use IPv6 on native socket backends that support it. Windows and the internal stack support only
+  IPv4 TCP listeners. DoT also requires TLS and DoH requires the HTTP server.
 - TCP-client `remote` returns the configured hostname or the live typed network address.
 - TLS-stream `remote` returns and exports the configured hostname or numeric endpoint, including its port.
 - HTTP-server, MQTT-broker and TLS `certificates` getters return arrays of certificate names.
@@ -1661,6 +1670,7 @@ handlers.
 | `certificates` | certificate names | empty | Certificates used by HTTPS. |
 | `https-redirect` | `yes`/`no` | `no` | Redirect plain HTTP requests to HTTPS. |
 | `max-request-body` | bytes | `65536` | Maximum body buffered by the HTTP parser. Streaming handlers are not limited by it. |
+| `ipv6` | `yes`/`no` | `no` | Accept IPv6 connections too; available when IPv6 is built. |
 | `allowed-origin` | empty, `*`, or an origin | empty | Default cross-origin policy for handlers on this server. Empty disables cross-origin access, `*` allows any origin, and another value allows that exact `scheme://host[:port]`. |
 
 ### `/protocol/http/fileserver`

@@ -1698,6 +1698,12 @@ static if (has!"automation" || has!"mqtt") unittest
         import protocol.ip : test_udp6_links;
         test_udp6_links();
     }
+    version (tcp) version (inet6)
+    {
+        import protocol.ip : test_tcp6_loopback, test_tcp_server_families;
+        test_tcp6_loopback();
+        test_tcp_server_families();
+    }
 }
 
 version (unittest) version (automation)

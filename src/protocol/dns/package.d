@@ -1,6 +1,6 @@
 module protocol.dns;
 
-version (dns):
+version (dns_server):
 
 import urt.lifetime;
 import urt.log;

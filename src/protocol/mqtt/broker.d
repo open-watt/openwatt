@@ -21,7 +21,7 @@ import manager.console.command : CommandState;
 import manager.console.session : ConsoleSession = Session;
 import manager.console.table : print_table, Table;
 import manager.expression : NamedArgument;
-import manager.features : is_tiny;
+import manager.features : has, is_tiny;
 
 import router.stream;
 import protocol.ip.tcp_stream;
@@ -41,18 +41,21 @@ nothrow @nogc:
 
 final class MQTTBroker : ActiveObject
 {
+    mixin IPv6Listening;
     version (tls)
         alias Properties = AliasSeq!(Prop!("port", port),
                                      Prop!("tls-port", tls_port),
                                      Prop!("certificates", certificates),
                                      Prop!("allow-anonymous", allow_anonymous),
                                      Prop!("client-timeout", client_timeout),
-                                     Prop!("discover", discover));
+                                     Prop!("discover", discover),
+                                     IPv6Properties);
     else
         alias Properties = AliasSeq!(Prop!("port", port),
                                      Prop!("allow-anonymous", allow_anonymous),
                                      Prop!("client-timeout", client_timeout),
-                                     Prop!("discover", discover));
+                                     Prop!("discover", discover),
+                                     IPv6Properties);
 nothrow @nogc:
 
     ~this() {}
@@ -890,6 +893,8 @@ private:
             log.error("failed to create MQTT TCP listener");
             return false;
         }
+        static if (has!"inet6")
+            _server.ipv6 = ipv6;
         _server.set_connection_callback(&new_connection, null);
         _server.subscribe(&server_state_change);
         log.notice("listening on MQTT port ", _port);
@@ -916,6 +921,8 @@ private:
                 log.error("failed to create MQTTS listener");
                 return;
             }
+            static if (has!"inet6")
+                _tls_server.ipv6 = ipv6;
             _tls_server.set_connection_callback(&new_connection, null);
             _tls_server.subscribe(&server_state_change);
             log.notice("listening on MQTTS port ", _tls_port);

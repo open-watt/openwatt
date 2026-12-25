@@ -203,8 +203,6 @@ nothrow @nogc:
 //     work via /interface/vlan; verify before claiming a TODO.
 //
 // Stack-wide
-//   - No loopback interface. Apps can't connect to themselves over IP
-//     (127.0.0.1). [small] (med — many libs assume loopback exists)
 //   - No IP options handling on receive (record-route, source routing).
 //     We silently strip / ignore. [small] (low — modern internet drops
 //     these anyway)
@@ -392,8 +390,8 @@ TCPConnection* tcp_connect(InetAddress remote, TCPRecvHandler on_recv, TCPEventH
 {
     version (UseInternalIPStack)
     {
-        if (remote.family != AddressFamily.ipv4 && remote.family != AddressFamily.ether)
-            return null;     // TODO: ipv6
+        if (!stack_carries_tcp(remote.family))
+            return null;
         if (remote.family == AddressFamily.ether)
         {
             if (local && local.family == AddressFamily.ether && !local.addr_any)
@@ -411,6 +409,8 @@ TCPConnection* tcp_connect(InetAddress remote, TCPRecvHandler on_recv, TCPEventH
             pcb.local = *local;
         else if (remote.family == AddressFamily.ether)
             pcb.local = InetAddress(zero_mac, 0);
+        else if (remote.family == AddressFamily.ipv6)
+            pcb.local = InetAddress(IPv6Addr.any, 0);
         else
             pcb.local = InetAddress(IPAddr.any, 0);
         if (pcb.local.port == 0)
@@ -437,9 +437,9 @@ TCPConnection* tcp_connect(InetAddress remote, TCPRecvHandler on_recv, TCPEventH
     }
     else version (Windows)
     {
-        if (remote.family != AddressFamily.ipv4)
-            return null;     // IOCP path is v4-only for now
-        IOCP_SOCKET s = ws_socket(WSA_AF_INET, WSA_SOCK_STREAM, WSA_IPPROTO_TCP, null, 0, WSA_FLAG_OVERLAPPED);
+        if (remote.family != AddressFamily.ipv4 && remote.family != AddressFamily.ipv6)
+            return null;
+        IOCP_SOCKET s = ws_socket(ws_family(remote.family), WSA_SOCK_STREAM, WSA_IPPROTO_TCP, null, 0, WSA_FLAG_OVERLAPPED);
         if (s == INVALID_SOCKET)
             return null;
         if (!g_app.reactor.associate(cast(HANDLE)s))
@@ -501,12 +501,33 @@ TCPConnection* tcp_connect(InetAddress remote, TCPRecvHandler on_recv, TCPEventH
     }
 }
 
+bool set_ipv6_only(Socket socket)
+{
+    version (UseInternalIPStack)
+        return true;
+    else version (Windows)
+    {
+        int yes = 1;
+        return ws_setsockopt(socket.handle, WSA_IPPROTO_IPV6, WSA_IPV6_V6ONLY, &yes, int.sizeof) == 0;
+    }
+    else
+    {
+        enum int IPPROTO_IPV6_ = 41;
+        version (linux)
+            enum int IPV6_V6ONLY_ = 26;
+        else
+            enum int IPV6_V6ONLY_ = 27;
+        int yes = 1;
+        return os_setsockopt(socket.handle, IPPROTO_IPV6_, IPV6_V6ONLY_, &yes, cast(uint)yes.sizeof) == 0;
+    }
+}
+
 TCPListener* tcp_listen(InetAddress local, TCPAcceptHandler on_accept)
 {
     version (UseInternalIPStack)
     {
-        if (local.family != AddressFamily.ipv4 && local.family != AddressFamily.ether)
-            return null;     // TODO: ipv6
+        if (!stack_carries_tcp(local.family))
+            return null;
         if (local.family == AddressFamily.ether)
         {
             if (!local.addr_any)
@@ -535,15 +556,16 @@ TCPListener* tcp_listen(InetAddress local, TCPAcceptHandler on_accept)
     }
     else version (Windows)
     {
-        if (local.family != AddressFamily.ipv4)
-            return null;     // IOCP path is v4-only for now
-        IOCP_SOCKET s = ws_socket(WSA_AF_INET, WSA_SOCK_STREAM, WSA_IPPROTO_TCP, null, 0, WSA_FLAG_OVERLAPPED);
+        if (local.family != AddressFamily.ipv4 && local.family != AddressFamily.ipv6)
+            return null;
+        IOCP_SOCKET s = ws_socket(ws_family(local.family), WSA_SOCK_STREAM, WSA_IPPROTO_TCP, null, 0, WSA_FLAG_OVERLAPPED);
         if (s == INVALID_SOCKET)
             return null;
         int yes = 1;
         ws_setsockopt(s, SOL_SOCKET_, SO_REUSEADDR_, &yes, cast(int)yes.sizeof);
-        sockaddr_in la = to_sockaddr_in(local);
-        if (ws_bind(s, &la, cast(int)sockaddr_in.sizeof) != 0 || ws_listen(s, 128) != 0)
+        SockAddrBuf la;
+        int length = to_sockaddr(local, la);
+        if (length == 0 || ws_bind(s, &la, length) != 0 || ws_listen(s, 128) != 0)
         {
             ws_closesocket(s);
             return null;
@@ -573,7 +595,7 @@ TCPListener* tcp_listen(InetAddress local, TCPAcceptHandler on_accept)
         s.set_socket_option(SocketOption.non_blocking, true);
         s.set_socket_option(SocketOption.reuse_address, true);
 
-        if (s.bind(local).failed || s.listen().failed)
+        if ((af == AddressFamily.ipv6 && !set_ipv6_only(s)) || s.bind(local).failed || s.listen().failed)
         {
             s.close();
             return null;
@@ -595,8 +617,24 @@ TCPListener* tcp_listen(InetAddress local, TCPAcceptHandler on_accept)
     }
 }
 
+static if (has!"inet")
+    enum tcp_listen_family = AddressFamily.ipv4;
+else version (UseInternalIPStack)
+    enum tcp_listen_family = AddressFamily.unspecified;
+else version (Windows)
+    enum tcp_listen_family = AddressFamily.unspecified;
+else
+    enum tcp_listen_family = has!"inet6" ? AddressFamily.ipv6 : AddressFamily.unspecified;
+
 TCPListener* tcp_listen(ushort port, TCPAcceptHandler on_accept)
-    => tcp_listen(InetAddress(IPAddr.any, port), on_accept);
+{
+    static if (tcp_listen_family == AddressFamily.ipv4)
+        return tcp_listen(InetAddress(IPAddr.any, port), on_accept);
+    else static if (tcp_listen_family == AddressFamily.ipv6)
+        return tcp_listen(InetAddress(IPv6Addr.any, port), on_accept);
+    else
+        return null;
+}
 
 struct TCPConnection
 {
@@ -1149,16 +1187,20 @@ private:
         {
             if (g_connect_ex is null)
                 return false;
-            sockaddr_in local_;     // ConnectEx requires an already-bound socket
-            local_.sin_family = cast(short)WSA_AF_INET;
-            ws_bind(_handle, &local_, cast(int)sockaddr_in.sizeof);
+            SockAddrBuf ra;
+            int length = to_sockaddr(_remote, ra);
+            if (length == 0)
+                return false;
+            SockAddrBuf local_;     // ConnectEx requires an already-bound socket
+            local_.v6 = sockaddr_in6.init;
+            local_.v6.sin6_family = cast(short)ws_family(_remote.family);
+            ws_bind(_handle, &local_, length);
 
-            sockaddr_in ra = to_sockaddr_in(_remote);
             _connect_op.ov = OVERLAPPED.init;
             _connect_op.on_complete = &connect_complete;
             uint sent;
             ++_outstanding;
-            if (!g_connect_ex(_handle, &ra, cast(int)sockaddr_in.sizeof, null, 0, &sent, &_connect_op.ov) && ws_lasterror() != WSA_IO_PENDING)
+            if (!g_connect_ex(_handle, &ra, length, null, 0, &sent, &_connect_op.ov) && ws_lasterror() != WSA_IO_PENDING)
             {
                 --_outstanding;
                 return false;
@@ -1484,7 +1526,7 @@ private:
         {
             IoOp io;
             IOCP_SOCKET child = INVALID_SOCKET;
-            ubyte[(sockaddr_in.sizeof + 16) * 2] addrs;
+            ubyte[(SockAddrBuf.sizeof + 16) * 2] addrs;
         }
 
         IOCP_SOCKET _handle = INVALID_SOCKET;
@@ -1498,10 +1540,10 @@ private:
         {
             if (_closing || g_accept_ex is null)
                 return false;
-            IOCP_SOCKET child = ws_socket(WSA_AF_INET, WSA_SOCK_STREAM, WSA_IPPROTO_TCP, null, 0, WSA_FLAG_OVERLAPPED);
+            IOCP_SOCKET child = ws_socket(ws_family(_local.family), WSA_SOCK_STREAM, WSA_IPPROTO_TCP, null, 0, WSA_FLAG_OVERLAPPED);
             if (child == INVALID_SOCKET)
                 return false;
-            enum uint addr_len = cast(uint)sockaddr_in.sizeof + 16;
+            enum uint addr_len = cast(uint)SockAddrBuf.sizeof + 16;
             _accept.io.ov = OVERLAPPED.init;
             _accept.io.on_complete = &accept_complete;
             _accept.child = child;
@@ -1536,8 +1578,8 @@ private:
                 return;
             }
             ws_setsockopt(child, SOL_SOCKET_, SO_UPDATE_ACCEPT_CONTEXT, cast(void*)&_handle, cast(int)IOCP_SOCKET.sizeof);
-            sockaddr_in ra;
-            int ralen = cast(int)sockaddr_in.sizeof;
+            SockAddrBuf ra;
+            int ralen = cast(int)SockAddrBuf.sizeof;
             ws_getpeername(child, &ra, &ralen);
             if (!g_app.reactor.associate(cast(HANDLE)child))
             {
@@ -1545,7 +1587,7 @@ private:
                 post_accept();
                 return;
             }
-            TCPConnection* c = register_tcp_conn(child, from_sockaddr_in(ra));
+            TCPConnection* c = register_tcp_conn(child, from_sockaddr(ra));
             c._phase = TCPConnection.Phase.open;
             if (!c.post_recv())
             {
@@ -1679,7 +1721,7 @@ nothrow @nogc:
             int yes = 1;
             bool configured = g_recv_msg !is null;
             if (v6)
-                configured = configured && ws_setsockopt(socket, WSA_IPPROTO_IPV6, WSA_IPV6_V6ONLY, &yes, int.sizeof) == 0 && ws_setsockopt(socket, WSA_IPPROTO_IPV6, WSA_IPV6_PKTINFO, &yes, int.sizeof) == 0;
+                configured = configured && set_ipv6_only(datagram) && ws_setsockopt(socket, WSA_IPPROTO_IPV6, WSA_IPV6_PKTINFO, &yes, int.sizeof) == 0;
             else
                 configured = configured && ws_setsockopt(socket, WSA_IPPROTO_IP, WSA_IP_PKTINFO, &yes, int.sizeof) == 0;
             SockAddrBuf address;
@@ -1733,19 +1775,10 @@ nothrow @nogc:
                     return false;
                 }
             }
-            if (family == AddressFamily.ipv6)
+            if (family == AddressFamily.ipv6 && !set_ipv6_only(socket))
             {
-                enum int IPPROTO_IPV6_ = 41;
-                version (linux)
-                    enum int IPV6_V6ONLY_ = 26;
-                else
-                    enum int IPV6_V6ONLY_ = 27;
-                int yes = 1;
-                if (os_setsockopt(socket.handle, IPPROTO_IPV6_, IPV6_V6ONLY_, &yes, cast(uint)yes.sizeof) != 0)
-                {
-                    socket.close();
-                    return false;
-                }
+                socket.close();
+                return false;
             }
             if (socket.bind(local ? *local : any).failed || (remote && socket.connect(*remote).failed) || socket.get_socket_name(_local).failed)
             {
@@ -2996,6 +3029,9 @@ version (UseInternalIPStack)
     __gshared IPStack* _stack_ptr;
     __gshared ushort _next_tcp_port = 49_152;
 
+    bool stack_carries_tcp(AddressFamily family) pure
+        => family == AddressFamily.ipv4 || family == AddressFamily.ether || (has!"inet6" && family == AddressFamily.ipv6);
+
     ushort allocate_tcp_port()
     {
         ushort p = _next_tcp_port;
@@ -3132,6 +3168,9 @@ else version (Windows)
         ip.address = sa.sin_addr.s_addr;
         return InetAddress(ip, loadBigEndian(&sa.sin_port));
     }
+
+    int ws_family(AddressFamily family) pure nothrow @nogc
+        => family == AddressFamily.ipv6 ? WSA_AF_INET6 : WSA_AF_INET;
 
     // Returns the sockaddr length, 0 when a zone has no host interface.
     int to_sockaddr(ref const InetAddress a, ref SockAddrBuf sa) nothrow @nogc
@@ -3626,4 +3665,155 @@ public void test_udp6_links()
     a.destroy();
     foreach (address; addresses)
         address.destroy();
+}
+
+version (unittest) static if (has!"inet6")
+public void test_tcp_server_families()
+{
+    import manager.base : ObjectFlags;
+    import manager.expression : NamedArgument;
+    import protocol.ip.tcp_stream;
+
+    static struct Accepted
+    {
+    nothrow @nogc:
+        uint ipv4;
+        uint ipv6;
+
+        void accept(Stream stream, ref const InetAddress remote, void*)
+        {
+            ++(remote.family == AddressFamily.ipv6 ? ipv6 : ipv4);
+            stream.destroy();
+        }
+    }
+
+    static struct Client
+    {
+    nothrow @nogc:
+        bool refused;
+
+        void event(TCPConnection*, IPEvent event)
+        {
+            refused = event == IPEvent.error;
+        }
+    }
+
+    enum ushort port = 49_171;
+    Accepted accepted;
+    TCPServer server = Collection!TCPServer().create("tcp-families-test", ObjectFlags.none, NamedArgument("port", port));
+    server.set_connection_callback(&accepted.accept, null);
+
+    void pump()
+    {
+        static if (has_reactor_io)
+            g_app.reactor.wait(1.msecs);
+        g_app.process_events();
+        g_app.process_due();
+        pump_ip_endpoints();
+        Collection!TCPServer().update_all();
+        Collection!Stream().update_all();
+    }
+    void wait(scope bool delegate() nothrow @nogc done)
+    {
+        for (MonoTime deadline = getTime() + 5.seconds; !done() && getTime() < deadline; )
+            pump();
+        assert(done());
+    }
+    bool answers(InetAddress address)
+    {
+        Client client;
+        uint before = accepted.ipv4 + accepted.ipv6;
+        TCPConnection* conn = tcp_connect(address, null, &client.event);
+        assert(conn);
+        wait(() => client.refused || accepted.ipv4 + accepted.ipv6 != before);
+        conn.close();
+        return !client.refused;
+    }
+    InetAddress v4 = InetAddress(IPAddr.loopback, port), v6 = InetAddress(IPv6Addr.loopback, port);
+
+    wait(() => server.running);
+    assert(answers(v4) && !answers(v6), "IPv6 has to be asked for");
+    server.ipv6 = true;
+    wait(() => server.running);
+    assert(answers(v4) && answers(v6) && accepted.ipv4 == 2 && accepted.ipv6 == 1);
+    server.destroy();
+    wait(() => _tcp_conns.length == 0 && _tcp_listeners.length == 0);
+}
+
+version (unittest) static if (has!"inet6")
+public void test_tcp6_loopback()
+{
+    static struct Peer
+    {
+    nothrow @nogc:
+        TCPConnection* conn;
+        char[4] text;
+        char[4] received;
+        size_t length;
+        bool sent;
+
+        Page* produce(ref const TxRequest, out TxStatus status)
+        {
+            if (sent)
+            {
+                status = TxStatus.idle;
+                return null;
+            }
+            sent = true;
+            Page* page = page_alloc(text.length);
+            (cast(char[])page.data)[] = text[];
+            return page;
+        }
+        void open(TCPConnection* c)
+        {
+            conn = c;
+            c.recv_handler(&receive);
+            c.tx_handler(&produce);
+        }
+        void accept(TCPListener*, TCPConnection* c, MonoTime)
+            => open(c);
+        void event(TCPConnection* c, IPEvent event)
+        {
+            if (event == IPEvent.connected)
+                open(c);
+        }
+        void receive(TCPConnection*, const(void)[] data, MonoTime)
+        {
+            assert(length + data.length <= received.length);
+            received[length .. length + data.length] = cast(const(char)[])data;
+            length += data.length;
+        }
+    }
+
+    static void run_until(scope bool delegate() nothrow @nogc done)
+    {
+        for (MonoTime deadline = getTime() + 5.seconds; !done() && getTime() < deadline; )
+        {
+            static if (has_reactor_io)
+                g_app.reactor.wait(1.msecs);
+            g_app.process_events();
+            pump_ip_endpoints();
+        }
+        assert(done());
+    }
+
+    Peer client = Peer(null, "ping"), server = Peer(null, "pong");
+    InetAddress address = InetAddress(IPv6Addr.loopback, 49_160);
+    TCPListener* listener;
+    while (!listener && address.port < 49_170)
+    {
+        address = InetAddress(IPv6Addr.loopback, cast(ushort)(address.port + 1));
+        listener = tcp_listen(address, &server.accept);
+    }
+    assert(listener);
+    TCPConnection* conn = tcp_connect(address, null, &client.event);
+    assert(conn);
+    run_until(() => client.length == 4 && server.length == 4);
+    assert(client.received == "pong" && server.received == "ping");
+    assert(server.conn.remote.family == AddressFamily.ipv6 && server.conn.remote._a.ipv6.addr == IPv6Addr.loopback);
+
+    conn.close();
+    server.conn.close();
+    listener.close();
+    run_until(() => _tcp_conns.length == 0 && _tcp_listeners.length == 0);
 }

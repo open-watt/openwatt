@@ -750,12 +750,12 @@ one primitive (most belong in urt) and its copies deleted:
   unwinder ABI and align or remove the unused registration path as appropriate.
 
 - **[#657, transport follow-up] Complete IPv6 transport error delivery**:
-  connect incoming ICMPv6 errors to TCP/UDP when their IPv6 delivery paths are
-  implemented. Add per-destination path-MTU state and propagate local oversize
-  output failures through a transport completion API; `output_v6()` currently
-  returns void. Handle quoted fragments alongside IPv6 fragmentation/reassembly.
-  Incoming errors currently reach pending echo diagnostics only. Add host-OS
-  ICMP backends for `/ping`; IP echo currently requires the internal stack.
+  TCP lowers its segment size on Packet Too Big; connect the other incoming
+  ICMPv6 errors to TCP, and all of them to UDP. Add per-destination path-MTU
+  state and propagate local oversize output failures through a transport
+  completion API; `output_v6()` currently returns void. Handle quoted fragments
+  alongside IPv6 fragmentation/reassembly. Add host-OS ICMP backends for
+  `/ping`; IP echo currently requires the internal stack.
 
 - **[P2, IPv6 UDP] Validate the native zone paths on hardware**: the zone contract in
   docs/wip/NETWORKING.draft.md is implemented for UDP on the internal stack, Linux and Windows, but only the
@@ -777,9 +777,6 @@ one primitive (most belong in urt) and its copies deleted:
   one default interface. Decide whether a routed default is wanted instead, and whether the DNS
   server should join per link explicitly. `SocketOption.multicast` (IPv4) now also joins on the
   internal stack; before this it was a silent no-op.
-- **[P3, IPv6 UDP] TCPv6 on the internal stack**: `c_create` refuses IPv6 stream sockets
-  (`// TODO: TCPv6` in protocol/ip/socket.d); the v6 input path drops TCP segments. Windows IOCP
-  TCP is IPv4-only too.
 - **[P3, IPv6 SLAAC] Source selection is first-fit, not RFC 6724**: `preferred_source_v6` honours
   only rule 3 (skip deprecated addresses); no longest-matching-prefix, scope or ULA-versus-global
   ordering, and `source_for_target` in nd.d ignores deprecation. Renumbering (a `preferred=0` RA
@@ -1774,8 +1771,6 @@ Step 5 boxed the clean modules and compiles all of `src/`; these are what it lef
   `tesla_vehicle` build without `tesla_twc` still carries TWC, as master does. Drop the exclusions
   when they land. `tools/protobuf` (used by esphome and tesla_vehicle) has no key and builds
   everywhere; give it one with the tesla split.
-- **DNS listeners**: the v6 and LLMNR listeners in `protocol/dns/server.d` have no `inet6`
-  gate. DoT and DoH adapt to `tls` and `http_server`.
 - **Registry rows still loose**: `http_files` should require `fs`; `ppp` requires `inet` but IPCP is
   a TODO; `goodwe` opens a UDP socket and polls it every frame; `telnet` should require `shell`; `tcp` should carry `ethernet`,
   `wifi_sta` and `wifi_ap`; `spi` and `aes_gcm` own no D code.

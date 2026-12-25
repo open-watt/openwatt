@@ -21,6 +21,7 @@ import protocol.ip.icmp : RateLimiter;
 import protocol.ip.mld;
 import protocol.ip.nd;
 import protocol.ip.stack;
+import protocol.ip.tcp : tcp_packet_too_big;
 
 //version = DebugICMP6;
 
@@ -242,7 +243,7 @@ void icmp6_input(ref IPStack stack, const(Packet)* packet, size_t offset, BaseIn
             break;
         default:
             if (message[0] < 128)
-                handle_echo_error(stack, *ip, message, iface);
+                handle_error(stack, *ip, message, iface);
             break;
     }
 }
@@ -365,7 +366,7 @@ void handle_echo_reply(ref const IPv6Header ip, const(ubyte)[] message, BaseInte
     }
 }
 
-void handle_echo_error(ref IPStack stack, ref const IPv6Header ip, const(ubyte)[] message, BaseInterface iface)
+void handle_error(ref IPStack stack, ref const IPv6Header ip, const(ubyte)[] message, BaseInterface iface)
 {
     if (message.length < 8 + IPv6Header.sizeof + 8 || ip.src_addr == IPv6Addr.any || ip.src_addr.is_multicast)
         return;
@@ -378,7 +379,16 @@ void handle_echo_error(ref IPStack stack, ref const IPv6Header ip, const(ubyte)[
     const(ubyte)[] quote = message[8 .. 8 + quote_length];
     size_t offset, next_header_offset;
     IPProtocol protocol;
-    if (!stack.upper_protocol_v6(quote, offset, next_header_offset, protocol) || protocol != IPProtocol.icmp6 || quote.length - offset < 8)
+    if (!stack.upper_protocol_v6(quote, offset, next_header_offset, protocol) || quote.length - offset < 8)
+        return;
+    if (protocol == IPProtocol.tcp && message[0] == Icmp6Type.packet_too_big)
+    {
+        const(ubyte)[] ports = quote[offset .. $];
+        uint zone = iface ? iface.scope_id : 0;
+        IPv6Addr local = quoted.src_addr, remote = quoted.dst_addr;
+        return tcp_packet_too_big(stack, InetAddress(local, bigEndianToNative!ushort(ports[0 .. 2]), 0, local.is_link_local ? zone : 0), InetAddress(remote, bigEndianToNative!ushort(ports[2 .. 4]), 0, remote.is_link_local ? zone : 0), bigEndianToNative!uint(message[4 .. 8]));
+    }
+    if (protocol != IPProtocol.icmp6)
         return;
     const(ubyte)[] echo = quote[offset .. $];
     if (echo[0] != Icmp6Type.echo_request || echo[1] != 0 || loadBigEndian(cast(const(ushort)*)(echo.ptr + 4)) != echo_identifier)
