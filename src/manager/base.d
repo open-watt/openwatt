@@ -936,6 +936,7 @@ nothrow @nogc:
     final void restart_deferred()
         => restart_impl(false);
 
+    pragma(inline, false)
     private void restart_impl(bool dispatch)
     {
         assert(!(_state & _destroyed), "Cannot restart a destroyed object!");
