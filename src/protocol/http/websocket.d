@@ -126,7 +126,7 @@ nothrow @nogc:
     }
 
     final inout(Stream) stream() inout pure
-        => _stream;
+        => _conn.has_remote() ? null : _stream.get;
     final void stream(Stream stream)
     {
         if (_stream is stream)

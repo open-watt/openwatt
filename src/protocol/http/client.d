@@ -88,7 +88,7 @@ nothrow @nogc:
     }
 
     inout(Stream) stream() inout pure
-        => _stream;
+        => _conn.has_remote() ? null : _stream.get;
     const(char)[] stream(Stream value)
     {
         if (!value)
@@ -426,7 +426,7 @@ private:
         _sent = true;
         _sending = true;
         scope (exit) _sending = false;
-        if (!stream.send_bytes(head[], request.content[]))
+        if (!_stream.send_bytes(head[], request.content[]))
         {
             writeWarning("HTTP client: send failed for a ", head.length + request.content.length, "-byte request");
             return false;
