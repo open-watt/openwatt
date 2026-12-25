@@ -767,14 +767,19 @@ configuration starts `OpenWatt-BK9231N` at `192.168.4.1` with DHCP. Build with
 
 ### `/interface/ble`
 
-A BLE interface is one Bluetooth LE radio. It scans continuously while running,
-feeding discovered advertisements to `/protocol/ble/device/print`, and carries
-connections opened by `/protocol/ble/client` entries.
+A BLE interface is one Bluetooth LE radio. It scans for advertisements, which feed
+`/protocol/ble/device/print`, and carries connections opened by
+`/protocol/ble/client` entries.
 
 | Property | Access | Values | Default | Description |
 | --- | --- | --- | --- | --- |
 | `port` | read/write | `0` to radio count | `0` | Platform radio index. |
 | `max-in-flight` | read/write | `1` to `255` | `4` | Concurrent unacknowledged frames; must be non-zero. |
+| `background-scan` | read/write | `yes`/`no` | `yes`, but `no` on boards with an 802.15.4 radio | Scan all the time. With `no`, the radio scans only while something needs it: a client looking for its peer, or a Tesla vehicle scanner. |
+
+The ESP32-C5 and C6 have one radio for Bluetooth, Thread, Zigbee and WiFi, and lose
+many Thread frames while they scan. A Tesla vehicle scanner keeps them scanning, and
+`/protocol/ble/device/print` shows only what they heard while something needed it.
 
 ### `/interface/ethernet`
 
@@ -1352,7 +1357,8 @@ stops advertising, so it leaves this list while a client holds it.
 
 ### `/protocol/ble/client`
 
-A BLE client is one GATT connection to a peer device. It connects on startup and
+A BLE client is one GATT connection to a peer device. It connects on startup, after
+listening up to 10 seconds for a peer that the radio has not heard yet, and
 completes service and characteristic discovery before reporting `Running`, so a
 running client always has a populated attribute table.
 
