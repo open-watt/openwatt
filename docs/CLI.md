@@ -17,6 +17,12 @@ For example, the command `/system/log-level level=debug` sets the log level of t
 - `log-level` is a command within the `system` group.
 - `level=debug` is an argument to the `log-level` command.
 
+Commands joined by `;`, or given in a block or a file, form a script and run in order. Ctrl+C
+cancels the whole script: the running command stops and no other starts, including the rest of any
+enclosing `:if`, `:while`, `:run` or `[...]`. Closing the session, stopping an automation, or
+dropping the API request or sync peer that sent the script does the same. `/tools/telnet` and
+`/sync/console` forward Ctrl+C to the far end instead; Ctrl+] leaves them and the script goes on.
+
 In quoted values, `\n`, `\r`, and `\t` insert a newline, carriage return, and tab. Use `\\` for a literal backslash.
 
 ### Command Hierarchy
@@ -227,7 +233,7 @@ must be set before profiles load and cannot be empty; a command-line override wi
 command says so.
 
 `/system/sleep <duration>` pauses the session for the given duration. It is latent, so
-Ctrl-C cancels it, which makes it useful for pacing a startup script.
+Ctrl-C cancels it and the script it is part of, which makes it useful for pacing a startup script.
 
 `/system/reboot [bootloader=<n>] [netboot=<bool>] [crash=<bool>] [hang=<bool>]` restarts the
 node. Without arguments it performs a normal restart. `crash=true` aborts the process instead, which the
@@ -331,7 +337,7 @@ prints up to `max` matching history records, releases that private copy, then
 prints new matching records without retaining them in the view. It emits no cursor movement,
 screen clearing, or status footer, making it suitable as the initial command
 for a serial console session. Press `q` or Ctrl+C to stop either mode and return
-to the console.
+to the console; within a script, `q` moves on to the next command and Ctrl+C cancels the script.
 
 ### `/log/history`
 
