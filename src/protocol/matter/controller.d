@@ -19,12 +19,14 @@ import manager.secret : Secret, secure_zero;
 
 import protocol.matter.case_;
 import protocol.matter.channel;
+import protocol.matter.discovery;
 import protocol.matter.fabric;
 import protocol.matter.im;
 import protocol.matter.onboarding;
 import protocol.matter.pase;
 import protocol.matter.tlv;
 
+import router.iface : BaseInterface;
 import router.iface.endpoint : UDPEndpoint, UDPReceiveInfo, udp_open;
 
 nothrow @nogc:
@@ -33,7 +35,8 @@ nothrow @nogc:
 // Owns a fabric, and the UDP port its nodes are reached through.
 final class MatterController : ActiveObject
 {
-    alias Properties = AliasSeq!(Prop!("secret", secret));
+    alias Properties = AliasSeq!(Prop!("secret", secret),
+                                 Prop!("interface", iface));
 nothrow @nogc:
 
     enum type_name = "matter";
@@ -59,6 +62,17 @@ nothrow @nogc:
         _secret = value;
         mark_set!(typeof(this), "secret")();
         restart();
+    }
+
+    // Where to look for nodes that have no address of their own.
+    final inout(BaseInterface) iface() inout pure
+        => _iface.get;
+    final void iface(BaseInterface value)
+    {
+        if (_iface.get is value)
+            return;
+        _iface = value;
+        mark_set!(typeof(this), "interface")();
     }
 
 protected:
@@ -116,6 +130,7 @@ private:
 
     ObjectRef!Secret _secret;
     UDPEndpoint* _endpoint;
+    ObjectRef!BaseInterface _iface;
     Fabric _fabric;
     ushort _session;
 
@@ -206,6 +221,7 @@ nothrow @nogc:
         _passcode = parsed.passcode;
         _code = value.move;
         _code_refused = false;
+        _refused.clear();
         mark_set!(typeof(this), "code")();
         set_last_failure(null);
         if (!_node_id)
@@ -263,7 +279,7 @@ nothrow @nogc:
 protected:
 
     override bool validate() const pure
-        => _controller.get !is null && _address.family == AddressFamily.ipv6 && (_node_id || (_passcode && !_code_refused));
+        => _controller.get !is null && (_address.family == AddressFamily.ipv6 || _controller.get.iface) && (_node_id || (_passcode && !_code_refused));
 
     override const(char)[] status_detail() const pure
     {
@@ -276,6 +292,8 @@ protected:
             case Step.idle:
             case Step.ready:
                 return null;
+            case Step.searching:
+                return "Looking for the device";
             case Step.parameters, Step.hashing, Step.pake, Step.proof, Step.arm, Step.signing_request, Step.root, Step.certificate:
                 return "Pairing";
             case Step.sigma1, Step.sigma3, Step.complete:
@@ -291,13 +309,11 @@ protected:
         {
             if (!_controller.get || !_controller.get.running)
                 return CompletionStatus.continue_;
-            _channel.peer = _address;
             _fabric = _controller.get.fabric.id;
-            if (_node_id)
-                connect();
+            if (_address.family == AddressFamily.ipv6)
+                begin(_address);
             else
-                pair();
-            arm_timer();
+                search();
         }
         if (_step == Step.failed || !has_fabric)
             return CompletionStatus.error;
@@ -335,6 +351,7 @@ private:
     enum Step : ubyte
     {
         idle,
+        searching,
         parameters, hashing, pake, proof,               // PASE
         arm, signing_request, root, certificate,        // joining the fabric
         sigma1, sigma3,                                 // CASE
@@ -357,13 +374,17 @@ private:
     InetAddress _address;
     String _code;
     uint _passcode;
-    bool _code_refused;
+    bool _code_refused;     // by the device at `address`
+    Array!uint _refused;    // instances that were found instead
+    uint _instance;
     Step _step;
+    bool _reached;          // the device, by the attempt that failed last
     ushort _local_session;
     ulong _fabric;
     ulong _node_id;
     ulong _new_node_id;     // while the device is joining
     P256Point _key;         // the device's, while it is joining
+    Finder* _finder;
     Pase* _pase;
     Case* _case;
     Array!Request _requests;
@@ -371,6 +392,46 @@ private:
     uint _silence;          // seconds a subscribed device may be quiet, or 0
     MonoTime _silent;       // when it has been
     Channel _channel;
+
+    void search()
+    {
+        BaseInterface link = _controller.get.iface;
+        if (!link || !link.running)
+            return fail("The controller has no interface to look on");
+        enter(Step.searching);
+        _finder = alloc!Finder();
+        if (_node_id)
+            _finder.find_node(link, _controller.get.fabric.compressed, _node_id, &on_found);
+        else
+        {
+            SetupCode code;
+            parse_setup_code(_code[], code);
+            _finder.find_new(link, code, _refused[], &on_found);
+        }
+    }
+
+    void on_found(const(InetAddress)* address)
+    {
+        if (!has_fabric)
+            return fail("The controller has stopped");
+        if (!address)
+            return fail(_node_id ? "The device is not on the network" : _refused.empty ? "No device with this setup code is in pairing mode" : "The setup code is wrong, or the device is not in pairing mode");
+        const InetAddress peer = *address;
+        _instance = _finder.instance;
+        release();
+        log.info("found at ", peer);
+        begin(peer);
+    }
+
+    void begin(InetAddress peer)
+    {
+        _channel.peer = peer;
+        if (_node_id)
+            connect();
+        else
+            pair();
+        arm_timer();
+    }
 
     void pair()
     {
@@ -403,6 +464,9 @@ private:
 
     void release()
     {
+        if (_finder)
+            free(_finder);
+        _finder = null;
         wipe(_pase);
         wipe(_case);
     }
@@ -438,13 +502,19 @@ private:
 
     void set_last_failure(const(char)[] reason)
     {
+        _reached = false;
         prop_element(prop_index!(typeof(this), "last-failure")).try_write(reason);
     }
 
     void fail(const(char)[] reason)
     {
         _fail_reason = reason;
-        set_last_failure(reason);
+        // a device that cannot be found may be one that failed before, and that reason says more
+        if (_step != Step.searching || !_reached)
+        {
+            set_last_failure(reason);
+            _reached = _step > Step.searching;
+        }
         _channel.close();
         enter(Step.failed);
         if (_state == State.running)
@@ -521,7 +591,11 @@ private:
                 static immutable ubyte[8] invalid_parameter = [1, 0, 0, 0, 0, 0, 2, 0];
                 output[0 .. 8] = invalid_parameter;
                 _channel.send(Protocol.secure_channel, SecureOpcode.status, 8, getTime());
-                _code_refused = true;
+                // a short code may have found somebody else's device
+                if (_address.family == AddressFamily.ipv6)
+                    _code_refused = true;
+                else
+                    _refused ~= _instance;
                 return fail("The setup code is wrong");
             }
             send(Step.proof, Protocol.secure_channel, SecureOpcode.pake3, length);

@@ -3202,6 +3202,6 @@ report, tuya-datapoint, read-response and priming paths.
   has to be deployed to a target in its own right, so a binary that expects the new mapping
   can meet an old profile and vice versa.
 
-- **Matter controller**: find devices by mDNS instead of by a typed address; check the device attestation certificate; send
-  timed requests, which locks need; use the retry intervals a sleepy device asks for; run the curve work
-  in slices on slow chips, where connecting blocks the main loop.
+- **Matter controller**: check the device attestation certificate; send timed requests, which locks need;
+  use the retry intervals a sleepy device asks for; run the curve work in slices on slow chips, where
+  connecting blocks the main loop.

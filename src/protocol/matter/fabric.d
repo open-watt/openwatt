@@ -25,6 +25,7 @@ nothrow @nogc:
     ubyte[32] key;          // ours, not the root's
     ubyte[16] epoch_key;
     ubyte[16] identity_key; // the operational group key derived from it
+    ubyte[8] compressed;    // the fabric's name in mDNS
 
     // Everything comes from the secret, so whoever holds it controls every device on the fabric.
     void derive(const(char)[] secret)
@@ -70,7 +71,7 @@ private:
 
     void derive_identity()
     {
-        ubyte[8] salt = void, compressed = void;
+        ubyte[8] salt = void;
         foreach (i, ref b; salt)
             b = cast(ubyte)(id >> 56 - i * 8);
         hkdf_sha256(salt, _root_public[1 .. 65], "CompressedFabric", compressed);
