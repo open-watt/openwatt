@@ -250,7 +250,7 @@ nothrow @nogc:
         for (IPv6Pool parent = value; parent; parent = parent._pool.get)
             if (parent is this || parent._pool.name == name)
                 return "pool dependency cycle";
-        if (_pool.get is value && (value !is null || _pool.name.length == 0))
+        if (_pool.refers_to(value))
             return null;
         release_acquisition();
         _pool = value;

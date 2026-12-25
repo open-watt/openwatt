@@ -419,7 +419,7 @@ nothrow @nogc:
         => _radio;
     final void radio(WiFiInterface value)
     {
-        if (_radio is value)
+        if (_radio.refers_to(value))
             return;
         release_radio();
         _radio = value;
@@ -442,7 +442,7 @@ nothrow @nogc:
         => _secret;
     final void secret(Secret value)
     {
-        if (_secret.get is value)
+        if (_secret.refers_to(value))
             return;
         _secret = value;
         mark_set!(typeof(this), "secret")();

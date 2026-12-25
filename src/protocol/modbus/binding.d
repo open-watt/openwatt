@@ -68,7 +68,7 @@ nothrow @nogc:
         => _node.get;
     final void node(ModbusNode value)
     {
-        if (_node.get is value)
+        if (_node.refers_to(value))
             return;
         teardown_node_hooks();
         _node = value;

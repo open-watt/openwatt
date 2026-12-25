@@ -62,7 +62,7 @@ nothrow @nogc:
         => _http_server.get();
     final void http_server(HTTPServer value)
     {
-        if (_http_server is value)
+        if (_http_server.refers_to(value))
             return;
         if (_subscribed)
         {

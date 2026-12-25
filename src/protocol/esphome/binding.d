@@ -57,7 +57,7 @@ nothrow @nogc:
         => _client.get;
     final void client(ESPHomeClient value)
     {
-        if (_client.get is value)
+        if (_client.refers_to(value))
             return;
         if (_subscribed)
         {

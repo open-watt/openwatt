@@ -100,7 +100,7 @@ nothrow @nogc:
         => _stream;
     final void ash_stream(Stream stream)
     {
-        if (_stream is stream)
+        if (_stream.refers_to(stream))
             return;
         _stream = stream;
         _ash_ext = null;
@@ -112,7 +112,7 @@ nothrow @nogc:
         => _ash_ext;
     final void ash_interface(ASHInterface iface)
     {
-        if (_ash_ext is iface)
+        if (_ash_ext.refers_to(iface))
             return;
         _ash_ext = iface;
         _stream = null;

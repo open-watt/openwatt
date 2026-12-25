@@ -155,7 +155,7 @@ nothrow @nogc:
         => _iface.get;
     final void iface(OBDInterface value)
     {
-        if (_iface.get is value)
+        if (_iface.refers_to(value))
             return;
         release_iface();
         _iface = value;

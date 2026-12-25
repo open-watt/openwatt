@@ -107,7 +107,7 @@ nothrow @nogc:
         => uses_rdp ? null : _transport.get;
     final void transport(BaseInterface value)
     {
-        if (!uses_rdp && _transport is value)
+        if (!uses_rdp && _transport.refers_to(value))
             return;
         detach_transport();
         close_rdp();

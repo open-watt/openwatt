@@ -65,7 +65,7 @@ nothrow @nogc:
 
     final void transport(Stream value)
     {
-        if (_inner.get is value)
+        if (_inner.refers_to(value))
             return;
         if (_inner)
             _inner.release_tx_handler(&provide_tx_page);

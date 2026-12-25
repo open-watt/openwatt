@@ -60,7 +60,7 @@ nothrow @nogc:
         => _iface;
     void iface(BaseInterface value)
     {
-        if (_iface is value)
+        if (_iface.refers_to(value))
             return;
         if (_subscribed)
         {

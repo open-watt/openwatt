@@ -59,7 +59,7 @@ nothrow @nogc:
         => _iface.get;
     final void iface(CANInterface value)
     {
-        if (_iface.get is value)
+        if (_iface.refers_to(value))
             return;
         if (_subscribed)
         {

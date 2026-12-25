@@ -53,7 +53,7 @@ nothrow @nogc:
         => _master;
     final void master(TeslaTWCMaster value)
     {
-        if (_master.get is value)
+        if (_master.refers_to(value))
             return;
         detach();
         _master = value;

@@ -86,7 +86,7 @@ nothrow @nogc:
         => _pool;
     final void pool(IPv6Pool value)
     {
-        if (_pool is value)
+        if (_pool.refers_to(value))
             return;
         _pool = value;
         _static_prefix = IPv6NetworkAddress();

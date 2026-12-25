@@ -1687,6 +1687,7 @@ static if (has!"automation" || has!"mqtt") unittest
     // A second application startup fails on Windows, regardless of test order.
     auto app = create_application();
     scope(exit) shutdown_application();
+    test_stale_refs();
     version (automation) test_timer_release(app);
     test_lost_transport();
     version (mqtt)
@@ -3048,10 +3049,14 @@ private void test_lost_transport()
     // how far the user gets before the loss: waiting on a source that never came up, or on a peer the fakes do not play
     enum Reach : ubyte { waiting, starting, running }
 
-    static void check(T, S, string prop)(Reach reach, scope const NamedArgument[] config...)
+    // some types can be left without a source, and the rest refuse to be
+    enum Clear : bool { refused, accepted }
+
+    static void check(T, S, string prop)(Reach reach, Clear clear, scope const NamedArgument[] config...)
     {
-        foreach (disable; [false, true])
+        foreach (step; 0 .. 4)
         {
+            bool disable = (step & 1) != 0, cleared = (step & 2) && clear == Clear.accepted;
             sources_ready = reach != Reach.waiting;
             S source = Collection!S().create("lost-test-source");
             T user = Collection!T().create("lost-test-user", ObjectFlags.none, NamedArgument(prop, source));
@@ -3064,6 +3069,8 @@ private void test_lost_transport()
             if (disable)
                 user.disabled = true;
             source.destroy();
+            if (step & 2)
+                assert(user.set(prop, Variant(null)).failed == (clear == Clear.refused), T.type_name);
             settle!(S, T)();
             assert(user.flags & ObjectFlags.invalid, "still stopping, or waiting on what is gone");
 
@@ -3071,7 +3078,8 @@ private void test_lost_transport()
             source = Collection!S().create("lost-test-source");
             user.disabled = false;
             settle!(S, T)();
-            assert(!(user.flags & ObjectFlags.invalid) && user.running == (reach != Reach.starting), "did not take up the new one");
+            assert(((user.flags & ObjectFlags.invalid) != 0) == cleared, cleared ? "a cleared reference came back" : "did not take up the new one");
+            assert(user.running == (!cleared && reach != Reach.starting), T.type_name);
 
             user.destroy();
             source.destroy();
@@ -3082,53 +3090,53 @@ private void test_lost_transport()
     version (telnet)
     {
         import protocol.telnet.stream : TelnetStream;
-        check!(TelnetStream, LostTestStream, "transport")(Reach.running);
+        check!(TelnetStream, LostTestStream, "transport")(Reach.running, Clear.accepted);
     }
     version (ezsp)
     {
         import protocol.ezsp.ashv2 : ASHInterface;
-        check!(ASHInterface, LostTestStream, "stream")(Reach.running);
+        check!(ASHInterface, LostTestStream, "stream")(Reach.running, Clear.accepted);
     }
     version (cpc)
     {
         import protocol.cpc : CPCInterface;
-        check!(CPCInterface, LostTestStream, "stream")(Reach.starting);
+        check!(CPCInterface, LostTestStream, "stream")(Reach.starting, Clear.accepted);
     }
     version (obd)
     {
         import protocol.obd.iface : OBDInterface;
-        check!(OBDInterface, LostTestStream, "stream")(Reach.running);
+        check!(OBDInterface, LostTestStream, "stream")(Reach.running, Clear.accepted);
     }
     version (modbus)
     {
         import protocol.modbus.iface : ModbusInterface;
         import protocol.modbus.node : ModbusNode;
-        check!(ModbusInterface, LostTestStream, "stream")(Reach.waiting, NamedArgument("protocol", "rtu"));
-        check!(ModbusInterface, LostTestStream, "stream")(Reach.running, NamedArgument("protocol", "rtu"));
-        check!(ModbusNode, LostTestStation, "interface")(Reach.running);
+        check!(ModbusInterface, LostTestStream, "stream")(Reach.waiting, Clear.refused, NamedArgument("protocol", "rtu"));
+        check!(ModbusInterface, LostTestStream, "stream")(Reach.running, Clear.refused, NamedArgument("protocol", "rtu"));
+        check!(ModbusNode, LostTestStation, "interface")(Reach.running, Clear.accepted);
     }
     import manager.log : LogSink;
-    check!(LogSink, LostTestStream, "stream")(Reach.running);
+    check!(LogSink, LostTestStream, "stream")(Reach.running, Clear.accepted);
     version (tesla_twc)
     {
         import protocol.tesla.master : TeslaTWCMaster;
-        check!(TeslaTWCMaster, LostTestStation, "interface")(Reach.starting);
+        check!(TeslaTWCMaster, LostTestStation, "interface")(Reach.starting, Clear.accepted);
     }
     version (ip_stack)
     {
         import protocol.ip.address : IPAddress;
         import urt.inet : IPAddr, IPNetworkAddress;
-        check!(IPAddress, LostTestStation, "interface")(Reach.running, NamedArgument("address", IPNetworkAddress(IPAddr(192, 0, 2, 1), 32)));
+        check!(IPAddress, LostTestStation, "interface")(Reach.running, Clear.refused, NamedArgument("address", IPNetworkAddress(IPAddr(192, 0, 2, 1), 32)));
     }
     version (dhcp_client)
     {
         import protocol.dhcp.client : DHCPClient;
-        check!(DHCPClient, LostTestStation, "interface")(Reach.starting);
+        check!(DHCPClient, LostTestStation, "interface")(Reach.starting, Clear.refused);
     }
     version (vlan)
     {
         import router.iface.vlan : VLANInterface;
-        check!(VLANInterface, LostTestStation, "interface")(Reach.running, NamedArgument("vlan", 10));
+        check!(VLANInterface, LostTestStation, "interface")(Reach.running, Clear.refused, NamedArgument("vlan", 10));
     }
     version (ble)
     {
@@ -3167,7 +3175,7 @@ private void test_lost_transport()
                 return true;
             }
         }
-        check!(BLEClient, LostTestBLE, "interface")(Reach.running, NamedArgument("peer", MACAddress(2, 0, 0, 0, 0, 1)));
+        check!(BLEClient, LostTestBLE, "interface")(Reach.running, Clear.accepted, NamedArgument("peer", MACAddress(2, 0, 0, 0, 0, 1)));
     }
     version (wifi_sta)
     {
@@ -3198,12 +3206,12 @@ private void test_lost_transport()
             override int wire_send(const(ubyte)[])
                 => 0;
         }
-        check!(LostTestWLAN, LostTestRadio, "radio")(Reach.waiting, NamedArgument("ssid", "x"));
-        check!(LostTestWLAN, LostTestRadio, "radio")(Reach.running, NamedArgument("ssid", "x"));
+        check!(LostTestWLAN, LostTestRadio, "radio")(Reach.waiting, Clear.accepted, NamedArgument("ssid", "x"));
+        check!(LostTestWLAN, LostTestRadio, "radio")(Reach.running, Clear.accepted, NamedArgument("ssid", "x"));
     }
 
     // an interface made for a stream goes with it, and one the user supplied stays
-    static void check_owned(T, I, S, string stream_prop, string iface_prop)()
+    static void check_owned(T, I, S, string stream_prop, string iface_prop, string[] clears)()
     {
         sources_ready = true;
         S source = Collection!S().create("lost-test-source");
@@ -3217,6 +3225,25 @@ private void test_lost_transport()
         source = Collection!S().create("lost-test-source");
         settle!(S, I, T)();
         assert(Collection!I().get("lost-test-user"));
+
+        foreach (settled; [false, true])
+        {
+            static foreach (prop; clears)
+            {
+                source.destroy();
+                if (settled)
+                    settle!(S, I, T)();
+                assert(!user.set(prop, Variant(null)).failed);
+                settle!(S, I, T)();
+                assert(!Collection!I().get("lost-test-user"), "outlived the reference to its stream");
+                source = Collection!S().create("lost-test-source");
+                settle!(S, I, T)();
+                assert(!Collection!I().get("lost-test-user"), "a cleared stream came back");
+                assert(!user.set(stream_prop, Variant(source.name[])).failed);
+                settle!(S, I, T)();
+                assert(Collection!I().get("lost-test-user"));
+            }
+        }
 
         I supplied = Collection!I().create("lost-test-supplied", ObjectFlags.none, NamedArgument("stream", source));
         assert(!user.set(iface_prop, Variant(supplied.name[])).failed);
@@ -3258,12 +3285,12 @@ private void test_lost_transport()
     version (tesla_twc)
     {
         import protocol.tesla.iface : TeslaInterface;
-        check_owned!(TeslaTWCMaster, TeslaInterface, LostTestStream, "stream", "interface")();
+        check_owned!(TeslaTWCMaster, TeslaInterface, LostTestStream, "stream", "interface", ["stream", "interface"])();
     }
     version (ezsp)
     {
         import protocol.ezsp.client : EZSPClient;
-        check_owned!(EZSPClient, ASHInterface, LostTestStream, "ash-stream", "ash-interface")();
+        check_owned!(EZSPClient, ASHInterface, LostTestStream, "ash-stream", "ash-interface", ["ash-stream"])();
     }
 
     static void check_dialler(T)()
@@ -3352,5 +3379,65 @@ private void test_lost_transport()
             import protocol.tls : TLSStream;
             check_dialler!TLSStream();
         }
+    }
+}
+
+version (unittest)
+private void test_stale_refs()
+{
+    import manager.base : ObjectFlags;
+    import manager.log : LogSink;
+    import router.iface.bridge : BridgeInterface;
+    import router.stream : Stream;
+    import router.stream.bridge : BridgeStream;
+    import router.stream.duplex : DuplexStream;
+
+    // a property cleared while its target is gone stays clear when the name is made again
+    static void check(Type, Target, string prop, string member = prop)(ObjectFlags flags = ObjectFlags.disabled)
+    {
+        auto user = Collection!Type().create("stale-ref-user", flags);
+        foreach (clear; [ true, false ])
+        {
+            auto target = Collection!Target().create("stale-ref-target", flags);
+            Variant name = Variant("stale-ref-target");
+            assert(user.set(prop, name) && __traits(getMember, user, member)() is target, prop);
+            Collection!Stream().update_all();
+            static if (is(Type == DuplexStream))
+                assert((user.running && target.running) == (flags == ObjectFlags.none));
+            target.destroy();
+            Collection!Stream().update_all();
+            assert(__traits(getMember, user, member)() is null, prop);
+            if (clear)
+                user.reset(prop);
+            target = Collection!Target().create("stale-ref-target", flags);
+            assert(__traits(getMember, user, member)() is (clear ? null : target), prop);
+            target.destroy();
+            user.reset(prop);
+        }
+        user.destroy();
+        Collection!Stream().update_all();
+    }
+
+    check!(DuplexStream, BridgeStream, "tx")();
+    check!(DuplexStream, BridgeStream, "rx")(ObjectFlags.none);
+    check!(LogSink, BridgeStream, "stream")();
+    version (modbus)
+    {
+        import protocol.modbus.node : ModbusNode;
+        check!(ModbusNode, BridgeInterface, "interface", "iface")();
+    }
+    version (mqtt)
+    {
+        import protocol.mqtt.binding : MQTTBinding;
+        import protocol.mqtt.broker : MQTTBroker;
+        import protocol.mqtt.client : MQTTClient;
+        check!(MQTTBinding, MQTTBroker, "broker")();
+        check!(MQTTBinding, MQTTClient, "client")();
+    }
+    version (http_server)
+    {
+        import protocol.http.fileserver : FileServer;
+        import protocol.http.server : HTTPServer;
+        check!(FileServer, HTTPServer, "http-server", "http_server")();
     }
 }

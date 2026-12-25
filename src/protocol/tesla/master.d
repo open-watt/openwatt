@@ -154,7 +154,7 @@ nothrow @nogc:
         => _iface;
     void iface(BaseInterface value)
     {
-        if (!_stream && _iface.get is value)
+        if (_stream.refers_to(null) && _iface.refers_to(value))
             return;
         release_iface();
         _iface = value;
@@ -166,7 +166,7 @@ nothrow @nogc:
         => _stream;
     final void stream(Stream value)
     {
-        if (_stream.get is value)
+        if (_stream.refers_to(value))
             return;
         release_iface();
         _stream = value;

@@ -153,7 +153,7 @@ nothrow @nogc:
         => _stream;
     final void stream(Stream stream)
     {
-        if (_stream.get is stream)
+        if (_stream.refers_to(stream))
             return;
         if (_subscribed)
         {
@@ -1304,7 +1304,7 @@ nothrow @nogc:
         => _cpc;
     final void cpc(CPCInterface value)
     {
-        if (_cpc.get is value)
+        if (_cpc.refers_to(value))
             return;
         detach();
         _cpc = value;

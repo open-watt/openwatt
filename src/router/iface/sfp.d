@@ -68,7 +68,7 @@ nothrow @nogc:
 
     void i2c(I2CInterface value)
     {
-        if (_i2c.get is value)
+        if (_i2c.refers_to(value))
             return;
         cage_down();
         _i2c = value;
@@ -529,7 +529,7 @@ nothrow @nogc:
 
     void iface(SFPInterface value)
     {
-        if (_iface.get is value)
+        if (_iface.refers_to(value))
             return;
         unsubscribe();
         _iface = value;

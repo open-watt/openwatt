@@ -159,7 +159,7 @@ nothrow @nogc:
             => _http_server;
         void http_server(HTTPServer value)
         {
-            if (_http_server is value)
+            if (_http_server.refers_to(value))
                 return;
             _http_server = value;
             mark_set!(typeof(this), "http-server")();

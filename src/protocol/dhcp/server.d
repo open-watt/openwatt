@@ -82,7 +82,7 @@ nothrow @nogc:
         => _pool;
     final void pool(IPPool value)
     {
-        if (_pool is value)
+        if (_pool.refers_to(value))
             return;
         _pool = value;
         mark_set!(typeof(this), "pool")();
