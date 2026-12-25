@@ -347,6 +347,13 @@ struct HTTPSampleElement
     ushort sample_time_ms;
     MonoTime last_sample;
     bool sampled; // for constant elements: true after first sample
+    bool write_dirty; // changed, and not yet sent
+    bool write_sent;  // given to the client, and not yet answered
+    bool value_lost;  // its write was discarded or not confirmed, and it has not been read since
+
+    // a poll reply may be older than the write
+    bool holds_write() const pure nothrow @nogc
+        => write_dirty || write_sent;
 }
 
 struct RequestState
@@ -359,7 +366,8 @@ struct RequestState
     ushort request_index;
     ushort min_sample_ms;
     MonoTime last_request;
-    bool in_flight;
+    HTTPMessage* request; // in flight
+    bool refresh;     // a write needs a value from this request, due or not
     bool write_dirty; // an element with a write: binding to this request changed
     bool is_batch;    // plural {keys}/{values} found in path or body template
     bool has_substitutions; // any {key}/{value}/{keys}/{values} present
@@ -371,6 +379,7 @@ pure nothrow @nogc:
     ref ushort body_key_offset() => sub_offsets[1];
     ref ushort path_val_offset() => sub_offsets[2];
     ref ushort body_val_offset() => sub_offsets[3];
+    bool has_values() const => sub_offsets[2] < ushort.max || sub_offsets[3] < ushort.max;
 }
 
 final class HTTPClientBinding : ProfileBinding
@@ -401,6 +410,7 @@ nothrow @nogc:
             _client.unsubscribe(&state_change);
             _subscribed = false;
         }
+        clear_elements(); // while the old client can cancel their requests
         _client = value;
         mark_set!(typeof(this), "client")();
         restart();
@@ -455,25 +465,7 @@ nothrow @nogc:
             _client.unsubscribe(&state_change);
             _subscribed = false;
         }
-        // Unsubscribe element write-back delegates before super.shutdown releases the profile
-        if (_profile_data)
-        {
-            foreach (ref se; _elements[])
-            {
-                ref const HTTPElementDesc http = _profile_data.get_section!HTTPElementDesc(http_section_kind, se.http_index);
-                if (http.write_request_index != ushort.max)
-                    se.element.unsubscribe(&on_element_change);
-            }
-        }
-        _elements.clear();
-        foreach (ref rs; _request_states[])
-        {
-            if (rs.success_expr)
-                free_expression(rs.success_expr);
-        }
-        _request_states.clear();
-        _in_flight_head = 0;
-        _in_flight_count = 0;
+        clear_elements(); // before super.shutdown releases the profile
         return super.shutdown();
     }
 
@@ -514,6 +506,7 @@ protected:
         e.element = element;
         e.desc = sample_desc;
         e.http_index = cast(ushort)desc.element;
+        e.value_lost = _lost_values[].contains(element);
 
         switch (desc.update_frequency)
         {
@@ -551,10 +544,19 @@ protected:
             if (http.write_request_index == ushort.max)
                 continue;
 
+            if (!running)
+            {
+                log.warning("discarded a write to '", se.element.id, "' while offline");
+                se.value_lost = can_read(http);
+                return;
+            }
+            se.value_lost = false;
+
             foreach (ref rs; _request_states[])
             {
                 if (rs.request_index == http.write_request_index)
                 {
+                    se.write_dirty = true;
                     rs.write_dirty = true;
                     break;
                 }
@@ -573,27 +575,26 @@ protected:
 
         foreach (ref rs; _request_states[])
         {
-            if (rs.in_flight)
+            if (rs.request)
                 continue;
 
-            if (rs.write_dirty)
+            if (!rs.write_dirty && !rs.refresh)
             {
-                send_request(rs, now, true);
-                continue;
+                if (rs.min_sample_ms == ushort.max)
+                {
+                    if (!rs.has_constant || rs.last_request != MonoTime.init)
+                        continue;
+                }
+                else
+                {
+                    long elapsed_ms = (now - rs.last_request).as!"msecs";
+                    if (elapsed_ms < rs.min_sample_ms && rs.last_request != MonoTime.init)
+                        continue;
+                }
             }
 
-            if (rs.min_sample_ms == ushort.max)
-            {
-                if (rs.has_constant && rs.last_request == MonoTime.init)
-                    send_request(rs, now, false);
-                continue;
-            }
-
-            long elapsed_ms = (now - rs.last_request).as!"msecs";
-            if (elapsed_ms < rs.min_sample_ms && rs.last_request != MonoTime.init)
-                continue;
-
-            send_request(rs, now, false);
+            if (!send_request(rs, now, rs.write_dirty))
+                return; // a failed send may have taken the client down, and the requests with it
         }
     }
 
@@ -607,6 +608,7 @@ private:
 
     Array!HTTPSampleElement _elements;
     Array!RequestState _request_states;
+    Array!(Element*) _lost_values; // across a restart
 
     void state_change(ActiveObject obj, StateSignal signal)
     {
@@ -615,6 +617,46 @@ private:
             set_device_online(false);
             restart();
         }
+    }
+
+    void clear_elements()
+    {
+        HTTPClient c = _client.get;
+        foreach (ref rs; _request_states[])
+        {
+            if (rs.request && c && c.cancel(rs.request))
+                rs.request = null;
+        }
+        if (_profile_data && !_elements.empty)
+        {
+            _lost_values.clear();
+            foreach (ref se; _elements[])
+            {
+                ref const HTTPElementDesc http = _profile_data.get_section!HTTPElementDesc(http_section_kind, se.http_index);
+                if (http.write_request_index != ushort.max)
+                    se.element.unsubscribe(&on_element_change);
+                if (se.write_sent)
+                {
+                    if (find_request_state(http.write_request_index).request)
+                        log.warning("write to '", se.element.id, "' was not confirmed");
+                    else
+                        log.warning("discarded an unsent write to '", se.element.id, "'");
+                }
+                if (se.write_dirty)
+                    log.warning("discarded an unsent write to '", se.element.id, "'");
+                if (se.value_lost || (se.holds_write && can_read(http)))
+                    _lost_values ~= se.element;
+            }
+        }
+        _elements.clear();
+        foreach (ref rs; _request_states[])
+        {
+            if (rs.success_expr)
+                free_expression(rs.success_expr);
+        }
+        _request_states.clear();
+        _in_flight_head = 0;
+        _in_flight_count = 0;
     }
 
     // TODO: DELETE THIS QUEUE THING; IT'S A HACK, HTTPClient NEEDS TO RETURN A HANDLE
@@ -754,13 +796,9 @@ private:
         }
     }
 
-    void send_request(ref RequestState rs, MonoTime now, bool is_write)
+    // false if the client would not take the request
+    bool send_request(ref RequestState rs, MonoTime now, bool is_write)
     {
-        if (rs.in_flight)
-            return;
-        if (is_write)
-            rs.write_dirty = false;
-
         if (rs.has_substitutions && !rs.is_batch)
         {
             // per-element request
@@ -770,21 +808,78 @@ private:
                 ushort match_idx = is_write ? http.write_request_index : http.request_index;
                 if (match_idx != rs.request_index)
                     continue;
-                if (!element_is_due(se, now))
+                if (is_write ? !se.write_dirty : !element_is_due(se, now))
                     continue;
-                send_batch(rs, now, is_write, (&se)[0..1]);
 
                 // NOTE: just one per frame to mitigate flooding?
                 // TODO: probably a bad strategy, the client should queue or dispatch many at once...?
-                return;
+                return send_batch(rs, now, is_write, (&se)[0..1]);
             }
-            return;
+            if (is_write)
+                rs.write_dirty = false;
+            return true;
         }
 
-        send_batch(rs, now, is_write, _elements[]);
+        if (is_write && rs.is_batch && !batch_is_ready(rs))
+            return true;
+        if (!send_batch(rs, now, is_write, _elements[]))
+            return false;
+        if (is_write)
+            rs.write_dirty = false;
+        return true;
     }
 
-    void send_batch(ref RequestState rs, MonoTime now, bool is_write, HTTPSampleElement[] elements)
+    // A write-only value has no source but ours, so a batch carries it whatever became of its last write.
+    bool can_read(ref const HTTPElementDesc http) const
+        => http.request_index != ushort.max && !http.get_identifier(*_profile_data).empty;
+
+    // A batch also carries the values that did not change, and a lost one must not go out with them. It is
+    // read again first, or the batch is discarded if that cannot be done. A request that carries values is
+    // not a safe way to read, as it may write them.
+    bool batch_is_ready(ref RequestState rs)
+    {
+        if (!rs.has_values)
+            return true;
+        foreach (ref se; _elements[])
+        {
+            ref const HTTPElementDesc http = _profile_data.get_section!HTTPElementDesc(http_section_kind, se.http_index);
+            if (http.write_request_index != rs.request_index || !se.value_lost)
+                continue;
+            RequestState* read = find_request_state(http.request_index);
+            if (read && !read.has_values && (read.is_batch || !read.has_substitutions))
+                read.refresh = !read.request;
+            else
+                discard_batch(rs, se.element);
+            return false;
+        }
+        return true;
+    }
+
+    void discard_batch(ref RequestState rs, const(Element)* missing)
+    {
+        rs.write_dirty = false;
+        foreach (ref se; _elements[])
+        {
+            ref const HTTPElementDesc http = _profile_data.get_section!HTTPElementDesc(http_section_kind, se.http_index);
+            if (!se.write_dirty || http.write_request_index != rs.request_index)
+                continue;
+            log.warning("discarded an unsent write to '", se.element.id, "': the value of '", missing.id, "' is not known");
+            se.write_dirty = false;
+            se.value_lost = can_read(http);
+        }
+    }
+
+    RequestState* find_request_state(ushort req_idx)
+    {
+        foreach (ref rs; _request_states[])
+        {
+            if (rs.request_index == req_idx)
+                return &rs;
+        }
+        return null;
+    }
+
+    bool send_batch(ref RequestState rs, MonoTime now, bool is_write, HTTPSampleElement[] elements)
     {
         ref const HTTPRequestDesc req = get_http_request(*_profile_data, rs.request_index);
 
@@ -924,17 +1019,31 @@ private:
             }
         }
 
-        if (submit_request(rs.request_index, req.method, path, body, req.format_type))
+        HTTPMessage* request = submit_request(rs.request_index, req.method, path, body, req.format_type);
+        if (!request)
+            return false; // which may have cleared the request states
+
+        rs.request = request;
+        rs.refresh = false;
+        rs.last_request = now;
+        if (is_write)
         {
-            rs.in_flight = true;
-            rs.last_request = now;
+            foreach (ref se; elements)
+            {
+                if (se.write_dirty && _profile_data.get_section!HTTPElementDesc(http_section_kind, se.http_index).write_request_index == rs.request_index)
+                {
+                    se.write_dirty = false;
+                    se.write_sent = true;
+                }
+            }
         }
+        return true;
     }
 
-    bool submit_request(ushort req_idx, HTTPMethod method, const(char)[] path, const(char)[] body = null, HTTPRequestDesc.FormatType fmt = HTTPRequestDesc.FormatType.none)
+    HTTPMessage* submit_request(ushort req_idx, HTTPMethod method, const(char)[] path, const(char)[] body = null, HTTPRequestDesc.FormatType fmt = HTTPRequestDesc.FormatType.none)
     {
         if (_in_flight_count >= _in_flight_queue.length)
-            return false;
+            return null;
 
         HTTPParam[1] ct_header;
         if (body.length > 0)
@@ -954,12 +1063,14 @@ private:
                 body.length > 0 ? " [body: " : "", body.length > 0 ? body : "", body.length > 0 ? "]" : "");
         }
 
-        _client.request(method, path, &on_response, cast(const(void)[])body, null, body.length > 0 ? ct_header[] : null);
+        HTTPMessage* request = _client.request(method, path, &on_response, cast(const(void)[])body, null, body.length > 0 ? ct_header[] : null);
+        if (!request)
+            return null;
 
         ubyte tail = cast(ubyte)((_in_flight_head + _in_flight_count) % _in_flight_queue.length);
         _in_flight_queue[tail] = req_idx;
         ++_in_flight_count;
-        return true;
+        return request;
     }
 
     static bool element_is_due(ref const HTTPSampleElement se, MonoTime now)
@@ -1011,15 +1122,28 @@ private:
         version (DebugHTTPClientBinding)
             log.debug_("HTTP response: status ", response.status_code, " (", response.content.length, " bytes)");
 
-        RequestState* rs;
-        foreach (ref req; _request_states[])
+        RequestState* rs = find_request_state(req_idx);
+        if (rs)
+            rs.request = null;
+
+        scope(exit)
         {
-            if (req.request_index == req_idx)
+            // a write that waited for a value cannot be sent if this did not supply it
+            foreach (ref se; _elements[])
             {
-                req.in_flight = false;
-                rs = &req;
-                break;
+                ref const HTTPElementDesc http = _profile_data.get_section!HTTPElementDesc(http_section_kind, se.http_index);
+                if (!se.value_lost || http.request_index != req_idx)
+                    continue;
+                RequestState* write = find_request_state(http.write_request_index);
+                if (write && write.is_batch && write.write_dirty)
+                    discard_batch(*write, se.element);
             }
+        }
+
+        foreach (ref se; _elements[])
+        {
+            if (_profile_data.get_section!HTTPElementDesc(http_section_kind, se.http_index).write_request_index == req_idx)
+                se.write_sent = false;
         }
 
         // handle redirects
@@ -1099,10 +1223,11 @@ private:
                     continue;
 
                 const(char)[] capture = rmatch.num_captures > 0 ? rmatch.captures[0] : rmatch.full;
-                if (apply_text_value(se.element, capture, se.desc, response.timestamp))
+                if (apply_text_value(se.element, capture, se.desc, response.timestamp, se.holds_write))
                 {
                     se.last_sample = getTime();
                     se.sampled = true;
+                    se.value_lost = false;
                     matched = true;
                 }
             }
@@ -1173,10 +1298,11 @@ private:
             if (val is null)
                 continue;
 
-            if (!apply_value(se.element, *val, se.desc, response.timestamp))
+            if (!apply_value(se.element, *val, se.desc, response.timestamp, se.holds_write))
                 continue;
             se.last_sample = getTime();
             se.sampled = true;
+            se.value_lost = false;
             sampled = true;
 
             version (DebugHTTPClientBinding)
@@ -1236,6 +1362,386 @@ private:
         return current;
     }
 
+    version (unittest)
+    {
+    public:
+        enum http_write_profile =
+            "elements:\n" ~
+            "\thttp: status, a, u16\tdesc: a, , high\n" ~
+            "\t\twrite: set, a\n" ~
+            "\thttp: status, b, u16\tdesc: b, , ondemand\n" ~
+            "\t\twrite: set, b\n" ~
+            "\thttp: status, c, u16\tdesc: c, , high\n" ~
+            "\t\twrite: feed, c\n" ~
+            "\thttp: status, d, u16\tdesc: d, , high\n" ~
+            "\t\twrite: feed, d\n" ~
+            "\thttp: page, \"e=([0-9]+)\", u16\tdesc: e, , high\n" ~
+            "\t\twrite: set, e\n" ~
+            "\thttp: , m, u16\tdesc: m\n" ~
+            "\t\twrite: meter, m\n" ~
+            "\thttp: , n, u16\tdesc: n\n" ~
+            "\t\twrite: meter, n\n" ~
+            "\thttp: status, p, u16\tdesc: p, , high\n" ~
+            "\t\twrite: meter, p\n" ~
+            "\thttp: sync, s, u16\tdesc: s, , ondemand\n" ~
+            "\t\twrite: sync, s\n" ~
+            "\thttp: sync, t, u16\tdesc: t, , ondemand\n" ~
+            "\t\twrite: sync, t\n" ~
+            "\thttp: , v, u16\tdesc: v\n" ~
+            "\t\twrite: sync, v\n" ~
+            "requests:\n" ~
+            "\trequest: status, GET, /status\n" ~
+            "\trequest: page, GET, /page\n" ~
+            "\t\tparse: regex\n" ~
+            "\trequest: set, POST, \"/set?{key}={value}\"\n" ~
+            "\trequest: feed, POST, \"/feed?{keys}={values}\"\n" ~
+            "\trequest: meter, POST, \"/meter?{keys}={values}\"\n" ~
+            "\trequest: sync, POST, \"/sync?{keys}={values}\"\n" ~
+            "device-template:\n" ~
+            "\tcomponent:\n" ~
+            "\t\tid: x\n" ~
+            "\t\telement-map: a, @a\n" ~
+            "\t\telement-map: b, @b\n" ~
+            "\t\telement-map: c, @c\n" ~
+            "\t\telement-map: d, @d\n" ~
+            "\t\telement-map: e, @e\n" ~
+            "\t\telement-map: m, @m\n" ~
+            "\t\telement-map: n, @n\n" ~
+            "\t\telement-map: s, @s\n" ~
+            "\t\telement-map: t, @t\n" ~
+            "\t\telement-map: v, @v\n" ~
+            "\t\telement-map: p, @p\n";
+
+        // needs the profile above to be loaded as http-write-test
+        static void test_http_writes()
+        {
+            import router.stream : Stream;
+
+            static class TestStream : Stream
+            {
+            nothrow @nogc:
+
+                ~this() {}
+                enum type_name = "http-write-test-stream";
+                Array!char sent;
+                bool refuse;
+                this(CID id, ObjectFlags flags = ObjectFlags.none) { super(collection_type_info!TestStream, id, flags); }
+                void activate() { set_state(State.running); }
+                void push(const(char)[] text) { incoming(text, getTime()); }
+                override size_t tx_request() const
+                    => refuse ? 0 : super.tx_request();
+                override ptrdiff_t transmit(const(void)[] data)
+                {
+                    sent ~= cast(const(char)[])data;
+                    return data.length;
+                }
+            }
+
+            static struct Log
+            {
+            nothrow @nogc:
+                Array!char text;
+                static void put(void* context, scope ref const LogMessage message)
+                {
+                    (cast(Log*)context).text ~= message.message;
+                    (cast(Log*)context).text ~= '\n';
+                }
+                bool has(const(char)[] line)
+                {
+                    bool found = text[].findFirst(line) < text.length;
+                    text.clear();
+                    return found;
+                }
+            }
+
+            Log warnings;
+            LogSinkHandle sink = register_log_sink(&Log.put, &warnings, LogFilter(Severity.warning));
+            scope(exit) unregister_log_sink(sink);
+
+            TestStream wire = Collection!TestStream().alloc("http-write-wire");
+            Collection!TestStream().add(wire);
+            wire.activate();
+            HTTPClient client = Collection!HTTPClient().alloc("http-write-client");
+            Collection!HTTPClient().add(client);
+            client.stream(wire);
+            HTTPClientBinding binding = Collection!HTTPClientBinding().alloc("http-write-test");
+            Collection!HTTPClientBinding().add(binding);
+            binding.client = client;
+            binding.profile = StringLit!"http-write-test";
+            binding.device = StringLit!"http-write-test";
+
+            enum status = `{"a": 1, "b": 2, "c": 3, "d": 4}`;
+
+            // the request line sent by this update, if any
+            const(char)[] sent()
+            {
+                wire.sent.clear();
+                Collection!ProtocolBinding().update_all();
+                const(char)[] text = wire.sent[];
+                return text[0 .. text.findFirst(" HTTP/")];
+            }
+            // the request line sent on this reply, if any
+            const(char)[] reply(const(char)[] body, uint status = 200)
+            {
+                wire.sent.clear();
+                wire.push(tconcat("HTTP/1.1 ", status, " X\r\nContent-Length: ", body.length, "\r\n\r\n", body));
+                const(char)[] text = wire.sent[];
+                return text[0 .. text.findFirst(" HTTP/")];
+            }
+            void poll()
+            {
+                foreach (ref rs; binding._request_states[])
+                    rs.last_request = MonoTime.init;
+            }
+            void settle()
+            {
+                foreach (i; 0 .. 8)
+                {
+                    Collection!HTTPClient().update_all();
+                    sent();
+                    while (binding._in_flight_count)
+                        reply(binding._in_flight_queue[binding._in_flight_head] == 1 ? "e=5" : status);
+                }
+                warnings.text.clear();
+            }
+
+            settle();
+            assert(binding.running);
+            Device device = binding._bound_device;
+            Element*[11] e;
+            foreach (i, id; ["x.a", "x.b", "x.c", "x.d", "x.e", "x.m", "x.n", "x.s", "x.t", "x.v", "x.p"])
+            {
+                e[i] = device.find_element(id);
+                assert(e[i] && (i >= 5 || e[i].value.asLong == i + 1));
+            }
+
+            // each changed element is sent, however lately it was polled
+            e[1].value(ushort(20));
+            assert(sent() == "POST /set?b=20");
+            reply("{}");
+            assert(sent().empty && sent().empty);
+            e[1].value(ushort(21));
+            e[0].value(ushort(10));
+            assert(sent() == "POST /set?a=10" && sent().empty);
+            reply("{}");
+            assert(sent() == "POST /set?b=21");
+
+            // a change during the request follows it, and a poll does not undo the change first
+            e[1].value(ushort(22));
+            poll();
+            assert(sent().empty);
+            assert(reply("{}") == "GET /status");
+            reply(status);
+            assert(e[0].value.asLong == 1 && e[1].value.asLong == 22);
+            reply("e=5");
+            assert(sent() == "POST /set?b=22");
+            settle();
+
+            // a reply older than the write does not undo it either
+            poll();
+            assert(sent() == "GET /status");
+            e[2].value(ushort(30));
+            assert(sent().empty);
+            reply(status);
+            assert(e[2].value.asLong == 30);
+            assert(reply("e=5") == "POST /feed?c=30&d=4");
+            reply("{}");
+            e[3].value(ushort(40));
+            assert(sent() == "POST /feed?c=30&d=40");
+
+            // once the device has answered, polls apply again
+            reply("", 500);
+            poll();
+            sent();
+            reply(status);
+            assert(e[2].value.asLong == 3 && e[3].value.asLong == 4);
+            reply("e=5");
+
+            // a reply without a held element's value is not contact with the device
+            foreach (held; [&e[0], &e[4]])
+            {
+                foreach (good; [false, true])
+                {
+                    poll();
+                    sent();
+                    (*held).value(good ? ushort(51) : ushort(50));
+                    binding._poll_failures = 0;
+                    reply(good ? held is &e[0] ? `{"a": 1}` : status : "{}");
+                    assert(binding._poll_failures == (good ? 0 : 1));
+                    binding._poll_failures = 0;
+                    reply(good ? "e=5" : "none");
+                    assert(binding._poll_failures == (good ? 0 : 1));
+                    assert((*held).value.asLong == (good ? 51 : 50));
+                    settle();
+                }
+            }
+
+            // a full queue keeps the write for later
+            ubyte count = binding._in_flight_count;
+            binding._in_flight_count = binding._in_flight_queue.length;
+            e[0].value(ushort(11));
+            assert(sent().empty);
+            binding._in_flight_count = count;
+            assert(sent() == "POST /set?a=11");
+
+            // going offline: a write that may have arrived, one queued in the client, and one not yet given to it
+            e[2].value(ushort(31));
+            sent();
+            e[1].value(ushort(23));
+            warnings.text.clear();
+            client.restart();
+            assert(!binding.running && binding._elements.empty && binding._in_flight_count == 0);
+            const(char)[] text = warnings.text[];
+            assert(text.findFirst("write to 'a' was not confirmed") < text.length);
+            assert(text.findFirst("discarded an unsent write to 'b'") < text.length);
+            assert(text.findFirst("discarded an unsent write to 'c'") < text.length);
+
+            // a write while waiting for the client is refused, and nothing is replayed when it returns
+            client.disabled = true;
+            foreach (i; 0 .. 4)
+                assert(sent().empty);
+            assert(!binding.running && !binding._elements.empty);
+            foreach (known; [true, false])
+            {
+                warnings.text.clear();
+                e[0].value(known ? ushort(12) : ushort(13));
+                e[2].value(known ? ushort(32) : ushort(33));
+                assert(warnings.text[].findFirst("discarded a write to 'a' while offline") < warnings.text.length);
+                assert(warnings.has("discarded a write to 'c' while offline"));
+                e[6].value(known ? ushort(60) : ushort(61));
+                client.disabled = false;
+                const(char)[] line;
+                foreach (i; 0 .. 8)
+                {
+                    Collection!HTTPClient().update_all();
+                    line = sent();
+                    if (!line.empty)
+                        break;
+                }
+                assert(line == "GET /status" && binding.running);
+
+                // a batch waits for the value that was refused, and is discarded without it
+                e[3].value(known ? ushort(41) : ushort(42));
+                assert(sent().empty);
+                assert(reply(known ? status : `{"a": 1}`) == "GET /page" && e[0].value.asLong == 1);
+                assert(warnings.has("discarded an unsent write to 'd': the value of 'c' is not known") == !known);
+                assert(reply("e=5").empty);
+                assert(sent() == (known ? "POST /feed?c=3&d=41" : ""));
+                if (!known)
+                {
+                    // the next write has it read again, due or not
+                    e[3].value(ushort(43));
+                    assert(sent().empty && sent() == "GET /status");
+                    assert(reply(status).empty && sent() == "POST /feed?c=3&d=43");
+                }
+                settle();
+                // nothing else can supply a value that is only written
+                e[5].value(known ? ushort(50) : ushort(51));
+                assert(sent() == (known ? "POST /meter?m=50&n=60&p=" : "POST /meter?m=51&n=61&p="));
+                settle();
+                if (known)
+                {
+                    client.disabled = true;
+                    foreach (i; 0 .. 4)
+                        sent();
+                }
+            }
+
+            // a write discarded for want of another value does not hold up a later one
+            e[7].value(ushort(70));
+            assert(sent() == "POST /sync?s=70&t=&v=");
+            reply(`{"s": 70, "t": 80}`);
+            client.disabled = true;
+            foreach (i; 0 .. 4)
+                sent();
+            e[7].value(ushort(71));
+            e[10].value(ushort(71));
+            client.disabled = false;
+            settle();
+            assert(binding.running);
+            e[5].value(ushort(52));
+            assert(sent().empty && sent() == "GET /status");
+            assert(reply(status).empty && warnings.has("discarded an unsent write to 'm': the value of 'p' is not known"));
+            e[6].value(ushort(62));
+            assert(sent().empty && sent() == "GET /status");
+            reply(`{"a": 1, "b": 2, "c": 3, "d": 4, "p": 9}`);
+            assert(sent() == "POST /meter?m=52&n=62&p=9");
+            settle();
+
+            // a request that carries values is not used to read one back
+            e[9].value(ushort(90));
+            assert(sent().empty && warnings.has("discarded an unsent write to 'v': the value of 's' is not known"));
+            assert(sent().empty);
+            e[7].value(ushort(72));
+            assert(sent() == "POST /sync?s=72&t=80&v=90");
+            settle();
+
+            // the stream refusing a write takes the client and the binding down inside the update
+            warnings.text.clear();
+            wire.refuse = true;
+            e[0].value(ushort(13));
+            assert(sent().empty);
+            assert(!client.running && !binding.running && binding._in_flight_count == 0);
+            assert(warnings.has("discarded an unsent write to 'a'"));
+            wire.refuse = false;
+            settle();
+            assert(binding.running && binding._in_flight_count == 0 && e[0].value.asLong == 1);
+            e[0].value(ushort(14));
+            assert(sent() == "POST /set?a=14");
+            reply("{}");
+
+            // the binding alone restarts: a late response is not taken for one of its new requests
+            settle();
+            e[0].value(ushort(15));
+            assert(sent() == "POST /set?a=15");
+            warnings.text.clear();
+            binding.restart();
+            assert(client.running && warnings.has("write to 'a' was not confirmed"));
+            foreach (i; 0 .. 4)
+                assert(sent().empty);
+            assert(binding.running && binding._in_flight_count == 2 && e[0].value.asLong == 15);
+            assert(reply(`{"a": 7}`) == "GET /status");
+            assert(binding._in_flight_count == 2 && e[0].value.asLong == 15);
+            reply(status);
+            assert(binding._in_flight_count == 1 && e[0].value.asLong == 1);
+            settle();
+
+            // moving to another client cancels what the old one has queued
+            poll();
+            assert(sent() == "GET /status");
+            e[0].value(ushort(16));
+            sent();
+            TestStream old_wire = wire;
+            HTTPClient old_client = client;
+            wire = Collection!TestStream().alloc("http-write-wire-2");
+            Collection!TestStream().add(wire);
+            wire.activate();
+            client = Collection!HTTPClient().alloc("http-write-client-2");
+            Collection!HTTPClient().add(client);
+            client.stream(wire);
+            Collection!HTTPClient().update_all();
+            warnings.text.clear();
+            binding.client = client;
+            assert(old_client.running && warnings.has("discarded an unsent write to 'a'"));
+            foreach (i; 0 .. 4)
+                sent();
+            assert(binding.running && binding._in_flight_count == 2);
+            old_wire.sent.clear();
+            old_wire.push("HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\n{\"a\": 7}");
+            assert(old_wire.sent.empty && binding._in_flight_count == 2 && e[0].value.asLong == 16);
+            settle();
+            assert(e[0].value.asLong == 1);
+
+            binding.destroy();
+            Collection!ProtocolBinding().update_all();
+            old_client.destroy();
+            old_wire.destroy();
+            client.destroy();
+            wire.destroy();
+            Collection!HTTPClient().update_all();
+            Collection!Stream().update_all();
+        }
+    }
 }
 
 bool evaluate_success(ref Variant json, Expression* expr)
@@ -1353,11 +1859,14 @@ void deep_merge(ref Variant target, ref Variant source)
         target = source;
 }
 
-bool apply_text_value(Element* element, const(char)[] token, ref const SampleDesc desc, SysTime timestamp)
+// with hold, only tells whether the value could be applied
+bool apply_text_value(Element* element, const(char)[] token, ref const SampleDesc desc, SysTime timestamp, bool hold = false)
 {
     const(DataFormat)* fmt = desc.fmt;
     if (fmt.is_text)
     {
+        if (hold)
+            return true;
         if (element.format == desc.format)
             element.write_sample(token, timestamp);
         else
@@ -1368,6 +1877,8 @@ bool apply_text_value(Element* element, const(char)[] token, ref const SampleDes
     ubyte[64] record = void;
     if (fmt.stride > record.length || !parse_record(token, desc, record[0 .. fmt.stride]))
         return false;
+    if (hold)
+        return true;
     if (element.format == desc.format)
         element.write_record(record[0 .. fmt.stride], timestamp);
     else
@@ -1375,17 +1886,18 @@ bool apply_text_value(Element* element, const(char)[] token, ref const SampleDes
     return true;
 }
 
-bool apply_value(Element* element, ref const Variant val, ref const SampleDesc desc, SysTime timestamp)
+bool apply_value(Element* element, ref const Variant val, ref const SampleDesc desc, SysTime timestamp, bool hold = false)
 {
     if (val.isNull)
     {
         // clear the element value; is this the correct thing to do?
-        element.value(Variant(), timestamp);
+        if (!hold)
+            element.value(Variant(), timestamp);
         return true;
     }
 
     if (val.isString)
-        return apply_text_value(element, val.asString(), desc, timestamp);
+        return apply_text_value(element, val.asString(), desc, timestamp, hold);
 
     const(DataFormat)* fmt = desc.fmt;
     char[128] token_buffer = void;
@@ -1399,7 +1911,7 @@ bool apply_value(Element* element, ref const Variant val, ref const SampleDesc d
             return false;
         token = token_buffer[0 .. length];
     }
-    return apply_text_value(element, token, desc, timestamp);
+    return apply_text_value(element, token, desc, timestamp, hold);
 }
 
 
