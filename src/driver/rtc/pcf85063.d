@@ -231,6 +231,8 @@ private:
     {
         if (signal == StateSignal.offline)
             restart();
+        else if (signal == StateSignal.destroyed)
+            unsubscribe();
     }
 
     void clock_changed(long)

@@ -289,6 +289,8 @@ private:
     {
         if (signal == StateSignal.offline)
             restart();
+        else if (signal == StateSignal.destroyed)
+            cage_down();
     }
 
     void cage_changed()
@@ -639,6 +641,8 @@ private:
     {
         if (signal == StateSignal.offline)
             restart();
+        else if (signal == StateSignal.destroyed)
+            unsubscribe();
     }
 
     void changed(SFPInterface sfp, uint changes)

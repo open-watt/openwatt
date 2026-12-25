@@ -1688,6 +1688,7 @@ static if (has!"automation" || has!"mqtt") unittest
     auto app = create_application();
     scope(exit) shutdown_application();
     version (automation) test_timer_release(app);
+    test_lost_transport();
     version (mqtt)
     {
         import protocol.mqtt.ha_discovery : test_ha_discovery;
@@ -2972,4 +2973,384 @@ unittest
     }
     thread_join(consumer);
     assert(lost == 0, "a coalesced ring lost the work before it");
+}
+
+version (unittest)
+private void test_lost_transport()
+{
+    import manager.base : ObjectFlags;
+    import manager.expression : NamedArgument;
+    import router.iface : BaseInterface, Packet, packet_free;
+    import router.iface.ethernet : EthernetStation;
+    import router.stream : Stream;
+
+    static bool sources_ready;
+
+    static final class LostTestStream : Stream
+    {
+        enum type_name = "lost-test-stream";
+    nothrow @nogc:
+        ~this() {}
+        this(CID id, ObjectFlags flags = ObjectFlags.none)
+        {
+            super(collection_type_info!LostTestStream, id, flags);
+        }
+        override CompletionStatus startup()
+            => sources_ready ? CompletionStatus.complete : CompletionStatus.continue_;
+        override ptrdiff_t transmit(const(void)[] data)
+        {
+            _asked = true;
+            return data.length;
+        }
+        // an ASH RSTACK, then an ELM327 prompt
+        override void update()
+        {
+            super.update();
+            if (_asked && rx_handler)
+            {
+                _asked = false;
+                incoming("\x1A\xC1\x02\x02\x9B\x7B\x7E>", getTime());
+            }
+        }
+    private:
+        bool _asked;
+    }
+
+    static final class LostTestStation : EthernetStation
+    {
+        enum type_name = "lost-test-station";
+    nothrow @nogc:
+        ~this() {}
+        this(CID id, ObjectFlags flags = ObjectFlags.none)
+        {
+            super(collection_type_info!LostTestStation, id, flags);
+        }
+        override void medium_tx(Packet* packet) { packet_free(packet); }
+    }
+
+    static void pump(T)()
+    {
+        static if (is(T : Stream))
+            Collection!Stream().update_all();
+        else static if (is(T : BaseInterface))
+            Collection!BaseInterface().update_all();
+        else
+            Collection!T().update_all();
+    }
+
+    static void settle(Types...)()
+    {
+        foreach (_; 0 .. 12)
+            static foreach (T; Types)
+                pump!T();
+    }
+
+    // how far the user gets before the loss: waiting on a source that never came up, or on a peer the fakes do not play
+    enum Reach : ubyte { waiting, starting, running }
+
+    static void check(T, S, string prop)(Reach reach, scope const NamedArgument[] config...)
+    {
+        foreach (disable; [false, true])
+        {
+            sources_ready = reach != Reach.waiting;
+            S source = Collection!S().create("lost-test-source");
+            T user = Collection!T().create("lost-test-user", ObjectFlags.none, NamedArgument(prop, source));
+            foreach (ref arg; config)
+                assert(!user.set(arg.name, arg.value).failed);
+            settle!(S, T)();
+            assert(source.running == sources_ready);
+            assert(!(user.flags & ObjectFlags.invalid) && user.running == (reach == Reach.running), T.type_name);
+
+            if (disable)
+                user.disabled = true;
+            source.destroy();
+            settle!(S, T)();
+            assert(user.flags & ObjectFlags.invalid, "still stopping, or waiting on what is gone");
+
+            sources_ready = true;
+            source = Collection!S().create("lost-test-source");
+            user.disabled = false;
+            settle!(S, T)();
+            assert(!(user.flags & ObjectFlags.invalid) && user.running == (reach != Reach.starting), "did not take up the new one");
+
+            user.destroy();
+            source.destroy();
+            settle!(S, T)();
+        }
+    }
+
+    version (telnet)
+    {
+        import protocol.telnet.stream : TelnetStream;
+        check!(TelnetStream, LostTestStream, "transport")(Reach.running);
+    }
+    version (ezsp)
+    {
+        import protocol.ezsp.ashv2 : ASHInterface;
+        check!(ASHInterface, LostTestStream, "stream")(Reach.running);
+    }
+    version (cpc)
+    {
+        import protocol.cpc : CPCInterface;
+        check!(CPCInterface, LostTestStream, "stream")(Reach.starting);
+    }
+    version (obd)
+    {
+        import protocol.obd.iface : OBDInterface;
+        check!(OBDInterface, LostTestStream, "stream")(Reach.running);
+    }
+    version (modbus)
+    {
+        import protocol.modbus.iface : ModbusInterface;
+        import protocol.modbus.node : ModbusNode;
+        check!(ModbusInterface, LostTestStream, "stream")(Reach.waiting, NamedArgument("protocol", "rtu"));
+        check!(ModbusInterface, LostTestStream, "stream")(Reach.running, NamedArgument("protocol", "rtu"));
+        check!(ModbusNode, LostTestStation, "interface")(Reach.running);
+    }
+    import manager.log : LogSink;
+    check!(LogSink, LostTestStream, "stream")(Reach.running);
+    version (tesla_twc)
+    {
+        import protocol.tesla.master : TeslaTWCMaster;
+        check!(TeslaTWCMaster, LostTestStation, "interface")(Reach.starting);
+    }
+    version (ip_stack)
+    {
+        import protocol.ip.address : IPAddress;
+        import urt.inet : IPAddr, IPNetworkAddress;
+        check!(IPAddress, LostTestStation, "interface")(Reach.running, NamedArgument("address", IPNetworkAddress(IPAddr(192, 0, 2, 1), 32)));
+    }
+    version (dhcp_client)
+    {
+        import protocol.dhcp.client : DHCPClient;
+        check!(DHCPClient, LostTestStation, "interface")(Reach.starting);
+    }
+    version (vlan)
+    {
+        import router.iface.vlan : VLANInterface;
+        check!(VLANInterface, LostTestStation, "interface")(Reach.running, NamedArgument("vlan", 10));
+    }
+    version (ble)
+    {
+        import protocol.ble.att : ATTError;
+        import protocol.ble.client : BLEClient;
+        import protocol.ble.iface : ATTOpcode, BLEFrame, BLEFrameKind, BLEInterface;
+        import router.iface : MessageState;
+        import router.iface.mac : MACAddress;
+        import router.iface.packet : StackPacket;
+        import router.iface.priority_queue : QueuedFrame;
+
+        // accepts the connection, and has no attributes to discover
+        static final class LostTestBLE : BLEInterface
+        {
+            enum type_name = "lost-test-ble";
+        nothrow @nogc:
+            ~this() {}
+            this(CID id, ObjectFlags flags = ObjectFlags.none)
+            {
+                super(collection_type_info!LostTestBLE, id, flags);
+            }
+            override bool submit_frame(QueuedFrame* frame)
+            {
+                BLEFrame sent = frame.packet.hdr!BLEFrame;
+                _queue.complete(frame.tag, MessageState.complete);
+                if (sent.kind != BLEFrameKind.att)
+                    return true;
+                ubyte[5] refusal = [ ATTOpcode.error_rsp, sent.code, 0, 0, ATTError.attribute_not_found ];
+                StackPacket p;
+                ref reply = p.init!BLEFrame(refusal[]);
+                reply.src = sent.dst;
+                reply.dst = sent.src;
+                reply.kind = BLEFrameKind.att;
+                reply.code = ATTOpcode.error_rsp;
+                on_incoming(&p.packet);
+                return true;
+            }
+        }
+        check!(BLEClient, LostTestBLE, "interface")(Reach.running, NamedArgument("peer", MACAddress(2, 0, 0, 0, 0, 1)));
+    }
+    version (wifi_sta)
+    {
+        import router.iface.wifi : WiFiInterface;
+        import router.iface.wifi_sta : WLANInterface;
+
+        static final class LostTestRadio : WiFiInterface
+        {
+            enum type_name = "lost-test-radio";
+        nothrow @nogc:
+            ~this() {}
+            this(CID id, ObjectFlags flags = ObjectFlags.none)
+            {
+                super(collection_type_info!LostTestRadio, id, flags);
+            }
+            override CompletionStatus startup()
+                => sources_ready ? CompletionStatus.complete : CompletionStatus.continue_;
+        }
+        static final class LostTestWLAN : WLANInterface
+        {
+            enum type_name = "lost-test-wlan";
+        nothrow @nogc:
+            ~this() {}
+            this(CID id, ObjectFlags flags = ObjectFlags.none)
+            {
+                super(collection_type_info!LostTestWLAN, id, flags);
+            }
+            override int wire_send(const(ubyte)[])
+                => 0;
+        }
+        check!(LostTestWLAN, LostTestRadio, "radio")(Reach.waiting, NamedArgument("ssid", "x"));
+        check!(LostTestWLAN, LostTestRadio, "radio")(Reach.running, NamedArgument("ssid", "x"));
+    }
+
+    // an interface made for a stream goes with it, and one the user supplied stays
+    static void check_owned(T, I, S, string stream_prop, string iface_prop)()
+    {
+        sources_ready = true;
+        S source = Collection!S().create("lost-test-source");
+        T user = Collection!T().create("lost-test-user", ObjectFlags.none, NamedArgument(stream_prop, source));
+        settle!(S, I, T)();
+        assert(Collection!I().get("lost-test-user"));
+        source.destroy();
+        settle!(S, I, T)();
+        assert(!Collection!I().get("lost-test-user"), "outlived its stream");
+
+        source = Collection!S().create("lost-test-source");
+        settle!(S, I, T)();
+        assert(Collection!I().get("lost-test-user"));
+
+        I supplied = Collection!I().create("lost-test-supplied", ObjectFlags.none, NamedArgument("stream", source));
+        assert(!user.set(iface_prop, Variant(supplied.name[])).failed);
+        settle!(S, I, T)();
+        assert(!Collection!I().get("lost-test-user"));
+        assert(!user.set(stream_prop, Variant(source.name[])).failed);
+        settle!(S, I, T)();
+        assert(Collection!I().get("lost-test-supplied") is supplied, "not ours to destroy");
+
+        user.destroy();
+        supplied.destroy();
+        source.destroy();
+        settle!(S, I, T)();
+        assert(!Collection!I().get("lost-test-user"));
+
+        // only what the user made is its to destroy, not what took the name since
+        foreach (up; [false, true])
+        {
+            sources_ready = up;
+            source = Collection!S().create("lost-test-source");
+            user = Collection!T().create("lost-test-user", ObjectFlags.none, NamedArgument(stream_prop, source));
+            settle!(S, I, T)();
+            I made = Collection!I().get("lost-test-user");
+            assert(made && made.running == up);
+            made.destroy();
+            supplied = Collection!I().create("lost-test-user", ObjectFlags.disabled);
+            assert(supplied && supplied !is made);
+            settle!(S, I, T)();
+            assert(Collection!I().get("lost-test-user") is supplied, "destroyed what took the name");
+            user.destroy();
+            settle!(S, I, T)();
+            assert(Collection!I().get("lost-test-user") is supplied, "destroyed what took the name");
+            supplied.destroy();
+            source.destroy();
+            settle!(S, I, T)();
+            assert(Collection!I().item_count == 0, "leaked an interface");
+        }
+    }
+    version (tesla_twc)
+    {
+        import protocol.tesla.iface : TeslaInterface;
+        check_owned!(TeslaTWCMaster, TeslaInterface, LostTestStream, "stream", "interface")();
+    }
+    version (ezsp)
+    {
+        import protocol.ezsp.client : EZSPClient;
+        check_owned!(EZSPClient, ASHInterface, LostTestStream, "ash-stream", "ash-interface")();
+    }
+
+    static void check_dialler(T)()
+    {
+        import manager.base : ActiveObject, StateSignal;
+
+        static size_t watchers(Stream s)
+            => __traits(getMember, s, "_subscribers").length;
+
+        static Stream dialled(T user)
+            => __traits(getMember, user, "_conn").get;
+
+        static Stream dial(T user)
+        {
+            foreach (_; 0 .. 3)
+                pump!T();
+            assert(dialled(user));
+            return dialled(user);
+        }
+
+        T user = Collection!T().create("lost-test-user", ObjectFlags.none, NamedArgument("remote", "127.0.0.1:9"));
+        dial(user).destroy();
+        assert(!dialled(user) && !user.stream);
+
+        // a disabled stream stays in the collection after its user has moved on
+        Stream[2] retired;
+        foreach (ref s; retired)
+        {
+            s = dial(user);
+            (cast(ActiveObject)s).set_remote_state(StateSignal.online);
+            s.disabled = true;
+            assert(!watchers(s) && !s.rx_handler, "still attached to what it let go of");
+        }
+        Stream current = dial(user);
+        assert(current !is retired[0] && current !is retired[1]);
+        retired[0].destroy();
+        assert(dialled(user) is current && watchers(current), "a retired stream took its replacement down");
+
+        user.destroy();
+        pump!T();
+        retired[1].destroy();
+        pump!Stream();
+        assert(!Collection!Stream().get("lost-test-user"));
+    }
+    static if (has!"tcp")
+    {
+        version (modbus)
+        {
+            check_dialler!ModbusInterface();
+
+            // a save taken while connected restores the remote, not the stream it made
+            auto modbus = Collection!ModbusInterface().create("lost-test-user", ObjectFlags.none, NamedArgument("remote", "127.0.0.1:9"));
+            settle!ModbusInterface();
+            assert(Collection!Stream().get("lost-test-user"));
+            MutableString!0 saved;
+            modbus.export_config(saved, ModbusInterface.path);
+            modbus.destroy();
+            settle!(Stream, ModbusInterface)();
+            assert(!Collection!Stream().get("lost-test-user"));
+
+            modbus = Collection!ModbusInterface().create("lost-test-user", ObjectFlags.disabled);
+            auto session = g_app.console.createSession!StringSession();
+            Variant result;
+            assert(!g_app.console.execute(session, saved[], result));
+            assert(session.getOutput().empty, session.getOutput());
+            g_app.console.destroy_session(session);
+            Collection!Session().update_all();
+            modbus.disabled = false;
+            settle!ModbusInterface();
+            assert(modbus.remote == "127.0.0.1:9" && Collection!Stream().get("lost-test-user"), "did not dial again");
+            modbus.destroy();
+            settle!(Stream, ModbusInterface)();
+        }
+        version (http_client)
+        {
+            import protocol.http.client : HTTPClient;
+            check_dialler!HTTPClient();
+        }
+        version (websocket)
+        {
+            import protocol.http.websocket : WebSocket;
+            check_dialler!WebSocket();
+        }
+        version (tls)
+        {
+            import protocol.tls : TLSStream;
+            check_dialler!TLSStream();
+        }
+    }
 }
