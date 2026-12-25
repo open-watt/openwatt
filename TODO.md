@@ -1485,6 +1485,13 @@ role from a concrete deployment need before implementing or advertising it.
 
 ## Sync and peering
 
+- **Cheaper log history**: `trim_history` (`src/manager/log.d`) visits every retained line on each new line
+  and module update. Expire from the front and hold a record in one allocation. `max-age` then no longer
+  holds for a line with a skewed clock, or those behind it; agree that first.
+
+- **`log_sub from=`**: answer a log subscription from history, so a reconnecting peer or client sees the
+  lines it missed. Wire change, clients first; build it when a client wants it.
+
 - **RDP allocation-failure coverage**: session, frame and held-frame allocations fail soft (a send is
   refused, a frame cut retries on the session timer, an early frame is dropped for retransmission), but no test injects a
   failure; add it once the fixture can fail an allocation on demand.
