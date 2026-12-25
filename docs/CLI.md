@@ -1563,7 +1563,8 @@ the addresses of private networks are never sent to an outside server.
 With `/protocol/mdns/server` running, other `.local` names are asked for over multicast DNS, so devices
 that only speak plain DNS can find them. Only the client's own network is asked. A DoH client's network
 is not known, so it is answered from all of them. Link-local IPv6 addresses are left out, and a name
-nobody answers within 3 seconds gets an empty reply. So does a question for anything but an address.
+nobody answers within 3 seconds gets an empty reply. In a build with `mdns`, so do
+questions for anything but an address, even while that server isn't running.
 
 Each `/protocol/dns/static` entry takes a `hostname` and one of these:
 
@@ -1576,8 +1577,24 @@ Each `/protocol/dns/static` entry takes a `hostname` and one of these:
 
 `subdomains=yes` makes the entry cover every name below `hostname` as well. An entry for exactly the
 name asked for decides first, then DHCP leases and this device's own names, then the entry with the
-longest `hostname` above it. This device's own lookups follow these entries too, except on desktop
-hosts, where only `/protocol/dns/lookup` does.
+longest `hostname` above it, then `/protocol/dns/hosts`. This device's own lookups follow these too,
+except on desktop hosts, where only `/protocol/dns/lookup` does.
+
+A `/protocol/dns/hosts` entry loads many names at once from a file, such as a block list. It needs a
+build with `fs`.
+
+| Property | Default | Meaning |
+|---|---|---|
+| `file` | none | File to load, with either `address name [name...]` or just a name on each line. `#` starts a comment. Other formats are skipped. |
+| `subdomains` | `no` | With `yes`, each name covers every name below it as well. |
+| `names` | | How many names are loaded. Read only. |
+
+A name on its own is blocked, and so is one with a loopback address or `0.0.0.0` or `::`. Any other
+address is what the name gets. Names in a file don't answer reverse lookups. Until the file has loaded,
+its names are looked up as if it weren't there. To allow a name that a file blocks, add a static entry
+for it with the `server` to ask. To read a changed file, disable the entry and enable it again.
+100,000 names take about 1.1 MB of memory, plus about 60 bytes for each address given to a name. Loading
+briefly needs a few KB more.
 
 A kept reply is only reused while the same `server` entries apply to its name. Replies from the servers
 in `/protocol/dns/set` stay when that list changes; flush the cache to drop them.
@@ -1589,6 +1606,7 @@ in `/protocol/dns/set` stay when that list changes; flush the cache to drop them
 /protocol/dns/static/add name=nas hostname=nas address=192.168.1.20
 /protocol/dns/static/add name=files hostname=files alias=nas
 /protocol/dns/static/add name=ads hostname=ads.example subdomains=yes blocked=yes
+/protocol/dns/hosts/add name=blocklist file=conf/blocklist.txt
 /protocol/dns/static/add name=office hostname=corp.example subdomains=yes server=10.0.0.53
 /protocol/dns/static/add name=office-reverse hostname=10.in-addr.arpa subdomains=yes server=10.0.0.53
 ```

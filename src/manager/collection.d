@@ -89,6 +89,7 @@ enum CollectionType : ubyte
     mdns_server,
     dns_static,
     mdns_service,
+    dns_hosts,
     count
 }
 

@@ -17,6 +17,8 @@ import manager.plugin;
 
 import protocol.dns.client;
 import protocol.dns.server;
+version (fs)
+    import protocol.dns.server_hosts;
 import protocol.dns.server_names;
 
 nothrow @nogc:
@@ -34,6 +36,8 @@ nothrow @nogc:
         {
             g_app.console.register_collection!DNSServer();
             g_app.console.register_collection!DNSStatic();
+            version (fs)
+                g_app.console.register_collection!DNSHosts();
             g_app.console.register_command!(cache_print, "print")("/protocol/dns/cache", &this);
             g_app.console.register_command!(cache_flush, "flush")("/protocol/dns/cache", &this);
         }
@@ -47,7 +51,11 @@ nothrow @nogc:
     void update()
     {
         version (dns_server)
+        {
             Collection!DNSServer().update_all();
+            version (fs)
+                Collection!DNSHosts().update_all();
+        }
     }
 
     version (dns_server)

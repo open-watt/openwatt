@@ -16,6 +16,8 @@ import manager.system : system_hostname = hostname;
 
 import protocol.dns.client : dns_port, max_dns_servers;
 import protocol.dns.message;
+version (fs)
+    import protocol.dns.server_hosts;
 import protocol.ip.address;
 version (dhcp_server)
     import protocol.dhcp.lease;
@@ -135,6 +137,7 @@ private:
 package(protocol.dns):
 
 enum uint local_ttl = 60;
+enum size_t max_local_answers = 16;
 enum size_t max_local_reply = 12 + max_name + 4 + max_local_answers * 28;
 
 struct LocalAnswer
@@ -203,7 +206,19 @@ bool answer_locally(const(ubyte)[] name, DNSType type, const(char)[] domain, Bas
         if (answers || known)
             return true;
         if (!rule)
-            return false;
+        {
+            version (fs)
+            {
+                HostsMatch listed = find_in_hosts(name, domain);
+                if (listed.length && listed.blocked)
+                    result.code = DNSRCode.name_error;
+                else if (listed.length)
+                    listed.addresses(&found);
+                return listed.length != 0;
+            }
+            else
+                return false;
+        }
     }
 
     if (rule.blocked)
@@ -309,8 +324,6 @@ const(ubyte)[] host_name(const(char)[] host, const(char)[] domain, return ref ub
 
 
 private:
-
-enum size_t max_local_answers = 16;
 
 void foreach_local(BaseInterface link, scope void delegate(const(char)[] host, InetAddress address) nothrow @nogc sink)
 {
