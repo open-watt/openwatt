@@ -66,7 +66,8 @@ int main(string[] args)
     expect("platform removal named", ["PLATFORM_WITHOUT=aes_gcm", "WITH=aes_gcm"], [], [], "aes_gcm is not available on PLATFORM=");
     expect("board removal pattern", ["BOARD_WITHOUT=ecdsa?"], [], [], "BOARD_WITHOUT: 'ecdsa?' is not a module name");
     expect("urt module", ["MODULES=l2 ecdsa"], ["ecdsa"], ["fs", "aes_gcm"]);
-    expect("matter over IP", ["MODULES=matter"], ["matter", "udp", "inet6", "ecdsa"], ["mdns", "aes_gcm", "thread", "sixlowpan", "wpan"]);
+    expect("matter over IP", ["MODULES=matter"], ["matter", "udp", "inet6", "mdns", "ecdsa"], ["aes_gcm", "thread", "sixlowpan", "wpan"]);
+    expect("matter needs mdns", ["MODULES=matter", "WITHOUT=mdns"], [], [], "WITHOUT=mdns: required by matter (MODULES)");
     expect("without matter", ["WITHOUT=matter"], ["udp"], ["matter"]);
     expect("tesla without http", ["MODULES=tesla_vehicle"], ["tesla_vehicle", "aes_gcm", "ecdsa"], ["http_client"]);
     expect("legacy http client", ["HTTP_CLIENT=0"], ["tesla_vehicle", "ble"], ["http_client"]);
