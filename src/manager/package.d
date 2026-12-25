@@ -1091,7 +1091,7 @@ nothrow @nogc:
             if (!load)
                 return CompletionStatus.error;
             _profiles.insert(basename.make_string(), ProfileCacheEntry(null, 0, true));
-            load.next_directory();
+            load.start();
             return acquire_profile(basename, profile);
         }
         else
@@ -1698,6 +1698,39 @@ static if (has!"automation" || has!"mqtt") unittest
         import protocol.ip : test_udp6_links;
         test_udp6_links();
     }
+    version (fs) test_profile_mounts(app);
+}
+
+version (unittest) version (fs)
+private void test_profile_mounts(Application app)
+{
+    import driver.fs.host : host_backend;
+    import manager.fs : mount_filesystem, process_file_completions, unmount_filesystem;
+    import urt.file : create_directory, delete_file, remove_directory, save_file;
+
+    enum outer = "profile_outer_test.tmp";
+    enum inner = "profile_inner_test.tmp";
+    assert(create_directory(outer) && create_directory(outer ~ "/sub") && create_directory(inner));
+    assert(save_file(outer ~ "/beside.conf", "# beside\n") && save_file(inner ~ "/inside.conf", "# inside\n"));
+    assert(mount_filesystem("profile_test", host_backend(outer)));
+    assert(mount_filesystem("profile_test/sub", host_backend(inner)));
+    String old_path = app._profile_path;
+    app._profile_path = StringLit!"profile_test";
+
+    static immutable string[2] names = [ "beside", "inside" ];
+    foreach (name; names)
+    {
+        Profile* profile;
+        assert(app.acquire_profile(name, profile) == CompletionStatus.continue_);
+        process_file_completions(() => app.acquire_profile(name, profile) != CompletionStatus.continue_);
+        assert(profile);
+        app.release_profile(profile);
+    }
+
+    app._profile_path = old_path;
+    assert(unmount_filesystem("profile_test/sub") && unmount_filesystem("profile_test"));
+    assert(delete_file(inner ~ "/inside.conf") && delete_file(outer ~ "/beside.conf"));
+    assert(remove_directory(outer ~ "/sub") && remove_directory(outer) && remove_directory(inner));
 }
 
 version (unittest) version (automation)
@@ -2299,31 +2332,14 @@ nothrow @nogc:
             free(data);
         }
 
-        void next_directory()
+        void start()
         {
-            if (!search.second.empty || _ends.empty)
-                return finish_search();
-            size_t start = _ends.length > 1 ? _ends[$ - 2] : 0;
-            _length = _ends[$ - 1] - start;
-            _path[0 .. _length] = _pending[start .. $];
-            _depth = _depths[$ - 1];
-            _pending.resize(start);
-            _ends.pop_back();
-            _depths.pop_back();
-            _children.clear();
-            _child_ends.clear();
-            _request.callback = &directory_step;
-            _step = Step.open;
-            fs.open(_request, _directory, _path[0 .. _length]);
+            _request.callback = &done;
+            fs.run_file_job(_request, next_path(), &walk, &this);
         }
 
     private:
-        enum Step : ubyte { open, read, close }
-
         fs.FileRequest _request;
-        fs.Directory _directory;
-        fs.DirEntry _entry;
-        fs.FileTransfer _transfer;
         Array!char _pending;
         Array!uint _ends;
         Array!ubyte _depths;
@@ -2332,7 +2348,13 @@ nothrow @nogc:
         size_t _length;
         char[MaxProfilePath] _path = void;
         ubyte _depth;
-        Step _step;
+        bool _finished;
+
+        bool searching() const
+            => search.second.empty && !_ends.empty;
+
+        const(char)[] next_path() const
+            => searching ? _pending[_ends.length > 1 ? _ends[$ - 2] : 0 .. $] : search.first[];
 
         void push(const(char)[] path, ubyte depth)
         {
@@ -2341,33 +2363,54 @@ nothrow @nogc:
             _depths ~= depth;
         }
 
-        void directory_step(ref fs.FileRequest request)
+        // A job reaches one mount: at a path on another the walk returns, and a new job resumes it there.
+        // A listing is closed before descending: littlefs has very few directory handles.
+        static fs.Result walk(ref fs.FileJob job, void* arg)
         {
-            fs.Result result = request.result;
-            final switch (_step)
+            ProfileLoad* load = cast(ProfileLoad*)arg;
+            ref ProfileSearch search = load.search;
+            while (load.searching)
             {
-                case Step.open:
-                    if (!result)
-                    {
+                const(char)[] path = load.next_path();
+                if (!job.holds(path))
+                    return fs.Result.success;
+                load._length = path.length;
+                load._path[0 .. path.length] = path[];
+                load._depth = load._depths[$ - 1];
+                load._pending.resize(load._pending.length - path.length);
+                load._ends.pop_back();
+                load._depths.pop_back();
+                load._children.clear();
+                load._child_ends.clear();
+                fs.Directory directory;
+                if (!job.open(directory, load._path[0 .. load._length]))
+                {
+                    search.incomplete = true;
+                    continue;
+                }
+                fs.DirEntry entry;
+                for (bool end; search.second.empty;)
+                {
+                    if (!job.read(directory, entry, end))
                         search.incomplete = true;
-                        return next_directory();
-                    }
-                    _step = Step.read;
-                    return fs.read(request, _directory, _entry);
-                case Step.read:
-                    if (!result)
-                        search.incomplete = true;
-                    if (!result || request.at_end || !search.second.empty)
+                    else if (!end)
                     {
-                        _step = Step.close;
-                        return fs.close(request, _directory);
+                        load.consider(entry);
+                        continue;
                     }
-                    consider(_entry);
-                    return fs.read(request, _directory, _entry);
-                case Step.close:
-                    descend();
-                    return next_directory();
+                    break;
+                }
+                job.close(directory);
+                load.descend();
             }
+            if (!search.overflow && !search.incomplete && search.second.empty && !search.first.empty)
+            {
+                if (!job.holds(search.first[]))
+                    return fs.Result.success;
+                job.load(search.first[], load.data);
+            }
+            load._finished = true;
+            return fs.Result.success;
         }
 
         void consider(ref const fs.DirEntry entry)
@@ -2387,11 +2430,14 @@ nothrow @nogc:
                 if (_length + 1 + entry.name.length >= MaxProfilePath)
                     search.overflow = true;
                 else
-                    search.found(tconcat(_path[0 .. _length], '/', entry.name));
+                {
+                    _path[_length] = '/';
+                    _path[_length + 1 .. _length + 1 + entry.name.length] = entry.name[];
+                    search.found(_path[0 .. _length + 1 + entry.name.length]);
+                }
             }
         }
 
-        // a listing is closed before descending: littlefs has very few directory handles
         void descend()
         {
             foreach_reverse (i, end; _child_ends[])
@@ -2411,25 +2457,12 @@ nothrow @nogc:
             }
         }
 
-        void finish_search()
+        void done(ref fs.FileRequest request)
         {
-            if (!search.overflow && !search.incomplete && search.second.empty && !search.first.empty)
-            {
-                _transfer.callback = &profile_loaded;
-                return fs.load_file(_transfer, search.first[]);
-            }
-            finish();
-        }
-
-        void profile_loaded(ref fs.FileTransfer transfer)
-        {
-            data = transfer.data;
-            transfer.data = null;
-            finish();
-        }
-
-        void finish()
-        {
+            if (!request.result)
+                search.incomplete = true;
+            else if (!_finished)
+                return start();
             if (g_app)
                 g_app.finish_profile_load(this);
             free(&this);

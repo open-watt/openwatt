@@ -67,6 +67,7 @@ nothrow @nogc:
 
 private:
     Page* _page;
+    size_t _got;
     TxStatus _after;
 
     void read(ref const TxRequest req, out TxStatus status)
@@ -83,13 +84,19 @@ private:
         if (!_page)
             return;
         request.callback = &landed;
-        manager.fs.read(request, file, _page.data);
+        run_file_job(request, file, &fill, &this);
         status = TxStatus.idle;
+    }
+
+    static Result fill(ref FileJob job, void* arg)
+    {
+        FileProducer* p = cast(FileProducer*)arg;
+        return job.read(p.file, p._page.data, p._got);
     }
 
     void landed(ref FileRequest request)
     {
-        size_t got = request.bytes;
+        size_t got = _got;
         if (!request.result || got == 0 || (got != _page.length && remaining != to_eof))
         {
             failure = request.result;
@@ -284,7 +291,7 @@ private:
             return;
         if (!request.result || request.bytes == 0)
             return fail_line();
-        const(void)[] rest = request.command().data[request.bytes .. $];
+        const(void)[] rest = request.unwritten;
         if (rest.length)
             return write(request, _tx, rest);
         drain_tx();
