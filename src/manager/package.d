@@ -73,6 +73,9 @@ nothrow @nogc:
     bool resolved() const pure
         => !a.dangling && a.elem !is null && !b.dangling && b.elem !is null;
 
+    bool connects(const Element* a_side, const Element* b_side) const pure
+        => resolved && a.elem is a_side && b.elem is b_side;
+
     void resolve()
     {
         a.elem.subscribe(&element_updated);

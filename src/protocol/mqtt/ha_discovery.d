@@ -393,29 +393,13 @@ private:
             }
         }
 
+        FormatId state_format = select_info
+            ? register_format(DataFormat(ValueType.u16, SeriesKind.held, select_info))
+            : make_state_format(config, domain, unit, state_class);
         const(char)[] path = tconcat("ha.", entity_id);
-        Element* prior_state = record.device.find_element(path);
-        FormatId state_format;
-        if (select_info)
-        {
-            if (prior_state)
-            {
-                const(DataFormat)* prior_format = prior_state.data_format;
-                if (prior_format.type != ValueType.u16 ||
-                    prior_format.desc != DataFormat.Desc.enum_)
-                {
-                    log.warning("Home Assistant select changed an existing non-select element: ", path);
-                    return;
-                }
-            }
-            state_format = register_format(DataFormat(ValueType.u16, SeriesKind.held, select_info));
-            // changed options rebind the enum NAME to new info; the element takes the new
-            // format, prior formats and their records stay valid under the old definition
-            if (prior_state && prior_state.format != state_format)
-                prior_state.format = state_format;
-        }
-        else
-            state_format = make_state_format(config, domain, unit, state_class);
+        // a reconfigured element takes the new format; records already stored stay valid under theirs
+        if (Element* prior_state = record.device.find_element(path))
+            prior_state.format = state_format;
         Element* state = builder.element(path, state_format);
         Component ha_component = record.device.find_component("ha");
         if (ha_component && ha_component.name.empty)
@@ -1054,7 +1038,7 @@ private:
             bool ours;
             foreach (ref computation; device.computations)
             {
-                if (computation.kind == ComputationKind.alias_ && computation.target == target)
+                if (computation.kind == ComputationKind.alias_ && computation.link && computation.link.connects(target, &source))
                 {
                     ours = true;
                     break;
@@ -1062,6 +1046,7 @@ private:
             }
             if (!ours)
                 return;
+            target.format = source.format;
         }
 
         Component status = device.find_component("status");
@@ -1389,6 +1374,46 @@ void test_ha_discovery(Application app)
     discovery.handle_publish("meter/lwt", cast(const(ubyte)[])"offline", getTime());
     assert(device.online_status == OnlineStatus.offline);
     assert(discovery.handle_publish("homeassistant/sensor/meter/latest/config", cast(const(ubyte)[])"", getTime()));
+
+    static immutable string[4] uptime_configs = [
+        `{"dev":{"ids":"meter-01","name":"Main Meter"},"cmps":{"uptime":{"p":"sensor","uniq_id":"meter_uptime","stat_t":"meter/uptime"}}}`,
+        `{"dev":{"ids":"meter-01","name":"Main Meter"},"cmps":{"uptime":{"p":"sensor","uniq_id":"meter_uptime","stat_t":"meter/uptime","unit_of_meas":"s"}}}`,
+        `{"dev":{"ids":"meter-01","name":"Main Meter"},"cmps":{"uptime":{"p":"select","uniq_id":"meter_uptime","stat_t":"meter/uptime","ops":["low","high"]}}}`,
+        `{"dev":{"ids":"meter-01","name":"Main Meter"},"cmps":{"uptime":{"p":"sensor","uniq_id":"meter_uptime","stat_t":"meter/uptime"}}}`,
+    ];
+    static immutable string[4] uptime_states = [ "a day", "90", "high", "a week" ];
+    enum uptime_topic = "homeassistant/device/meter_uptime/config";
+    foreach (i, config; uptime_configs)
+    {
+        assert(discovery.handle_publish(uptime_topic, cast(const(ubyte)[])config, getTime()));
+        Element* uptime = device.find_element("ha.uptime");
+        Element* alias_ = device.find_element("status.up_time");
+        assert(uptime && !uptime.has_value && alias_ && !alias_.has_value && alias_.format == uptime.format);
+        discovery.handle_publish("meter/uptime", cast(const(ubyte)[])uptime_states[i], getTime());
+        assert(uptime.has_value && uptime.value == alias_.value);
+        if (i == 1)
+            assert(uptime.normalised_value > 89.99 && uptime.normalised_value < 90.01);
+        else if (i == 2)
+            assert(uptime.value.is_enum);
+        else
+            assert(uptime.value.asString == uptime_states[i]);
+        Variant kept = uptime.value;
+        assert(discovery.handle_publish(uptime_topic, cast(const(ubyte)[])config, getTime()));
+        assert(uptime.value == kept && alias_.value == kept);
+    }
+
+    static immutable string esp_uptime_config =
+        `{"dev":{"ids":"meter-01","name":"Main Meter"},"name":"ESP uptime","uniq_id":"meter_esp_uptime","stat_t":"meter/esp_uptime","unit_of_meas":"s"}`;
+    assert(discovery.handle_publish("homeassistant/sensor/meter/esp_uptime/config", cast(const(ubyte)[])esp_uptime_config, getTime()));
+    discovery.handle_publish("meter/esp_uptime", cast(const(ubyte)[])"5", getTime());
+    Element* status_uptime = device.find_element("status.up_time");
+    assert(device.find_element("ha.esp_uptime").has_value);
+    assert(status_uptime.format == device.find_element("ha.uptime").format && status_uptime.name[] == "uptime");
+    assert(status_uptime.value.asString == "a week");
+    discovery.handle_publish("meter/uptime", cast(const(ubyte)[])"a year", getTime());
+    assert(status_uptime.value.asString == "a year");
+    assert(discovery.handle_publish("homeassistant/sensor/meter/esp_uptime/config", null, getTime()));
+    assert(discovery.handle_publish(uptime_topic, null, getTime()));
 
     DiscoveryTestSink second_sink;
     HADiscovery second_discovery;
