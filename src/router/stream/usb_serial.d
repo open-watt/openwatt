@@ -35,6 +35,9 @@ version (USBSerialAvailable)
     import manager.plugin;
 
     import router.stream;
+
+    // the drivers call this from their interrupt once received bytes are readable, and each numbers its read event 0
+    alias SelectNotify = extern(C) void function(int event, int* task_woken) nothrow @nogc;
 }
 
 version (USBSerialJTAG)
@@ -53,6 +56,7 @@ version (USBSerialJTAG)
         bool usb_serial_jtag_is_connected();
         int usb_serial_jtag_read_bytes(void* buffer, uint length, uint ticks_to_wait);
         int usb_serial_jtag_write_bytes(const(void)* data, size_t length, uint ticks_to_wait);
+        void usb_serial_jtag_set_select_notif_callback(SelectNotify callback);
     }
 }
 else version (USBCDC)
@@ -63,6 +67,7 @@ else version (USBCDC)
         bool esp_usb_console_is_installed();
         ptrdiff_t esp_usb_console_read_buf(char* buffer, size_t length);
         ptrdiff_t esp_usb_console_write_buf(const(char)* data, size_t length);
+        void cdcacm_set_select_notif_callback(SelectNotify callback);
     }
 }
 
@@ -79,6 +84,7 @@ nothrow @nogc:
 
     enum type_name = "usb-serial";
     enum path = "/stream/usb-serial";
+    enum singleton = true; // there is one port, and its driver has one receive hook
 
     this(CID id, ObjectFlags flags = ObjectFlags.none)
     {
@@ -116,11 +122,14 @@ nothrow @nogc:
                 esp_usb_console_init() != 0)
                 return CompletionStatus.error;
         }
+        set_notify(&notified);
+        ring(_doorbell);
         return CompletionStatus.complete;
     }
 
     override CompletionStatus shutdown()
     {
+        set_notify(null);
         version (USBSerialJTAG)
         {
             if (_driver_owned)
@@ -133,14 +142,43 @@ nothrow @nogc:
     }
 
 protected:
-    // the IDF drivers raise no receive event to this thread, so the RX side is polled
-    override Duration rx_poll_interval() const
-        => msecs(10);
+    // the driver holds what arrived before the handler did
+    override void rx_handler_changed()
+    {
+        if (rx_handler)
+            ring(_doorbell);
+    }
 
-    override void poll_rx(MonoTime now)
+private:
+    version (USBSerialJTAG)
+        bool _driver_owned;
+
+    __gshared ubyte _doorbell;
+
+    version (USBSerialJTAG)
+        alias set_notify = usb_serial_jtag_set_select_notif_callback;
+    else
+        alias set_notify = cdcacm_set_select_notif_callback;
+
+    extern(C) static void notified(int event, int* task_woken)
+    {
+        if (event == 0 && ring_from_isr(_doorbell))
+            *task_woken = 1;
+    }
+
+    static void sweep(MonoTime when)
+    {
+        foreach (USBSerialStream stream; Collection!USBSerialStream().values)
+        {
+            if (!stream.is_remote)
+                stream.receive(when);
+        }
+    }
+
+    void receive(MonoTime when)
     {
         ubyte[256] buffer = void;
-        for (;;)
+        while (running && rx_handler)
         {
             version (USBSerialJTAG)
                 ptrdiff_t bytes = usb_serial_jtag_read_bytes(buffer.ptr, cast(uint)buffer.length, 0);
@@ -148,13 +186,9 @@ protected:
                 ptrdiff_t bytes = esp_usb_console_read_buf(cast(char*)buffer.ptr, buffer.length);
             if (bytes <= 0)
                 return;
-            incoming(buffer[0 .. bytes], now);
+            incoming(buffer[0 .. bytes], when);
         }
     }
-
-private:
-    version (USBSerialJTAG)
-        bool _driver_owned;
 }
 
 
@@ -166,5 +200,6 @@ nothrow @nogc:
     static void init()
     {
         g_app.console.register_collection!USBSerialStream();
+        USBSerialStream._doorbell = register_doorbell(&USBSerialStream.sweep, EventPriority.bulk);
     }
 }
