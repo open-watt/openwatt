@@ -113,6 +113,9 @@ nothrow @nogc:
         restart();
     }
 
+    final const(IPv6Addr)[] dns_servers() const pure
+        => _dns_servers[0 .. _num_dns_servers];
+
 protected:
 
     override bool validate() const pure
@@ -159,6 +162,7 @@ protected:
         _txid = 0;
         _retry_count = 0;
         _server_duid_len = 0;
+        _num_dns_servers = 0;
 
         return CompletionStatus.complete;
     }
@@ -199,6 +203,8 @@ private:
 
     ubyte[max_duid_size] _server_duid;
     ubyte _server_duid_len;
+    ubyte _num_dns_servers;
+    IPv6Addr[2] _dns_servers;
 
     Array!IPv6NetworkAddress _na_hints;     // advertised identities, echoed in the Request
     Array!IPv6NetworkAddress _pd_hints;
@@ -490,6 +496,7 @@ private:
                 }
                 _server_duid[0 .. sid.length] = sid[];
                 _server_duid_len = cast(ubyte)sid.length;
+                _num_dns_servers = p.dns_servers(_dns_servers);
                 reconcile();
                 // RFC 8415 18.2.10.1: an IA the server left out of a renewal is renewed again by the same exchange
                 if (!renewal || complete)
