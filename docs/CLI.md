@@ -1104,6 +1104,11 @@ way: the ones of the `/protocol/ip/ra` service on that interface, or of one adde
 IPv6 address that is not link-local to reach the devices. While the uplink has no link, the network goes on
 and its devices are told there is no way out. Only built with `GATEWAY=1`.
 
+The network's devices register their services with such an interface (SRP), and it advertises them on the uplink
+by mDNS, so hosts there find a Thread device as they would any other. That needs a running
+`/protocol/mdns/server` that covers the uplink. Registrations are not kept over a restart; the devices
+make them again.
+
 It adds a link-local and a mesh-local IPv6 address while it runs, and picks new ones each time it is
 created. It sets the radio's `extended-address` and `short-address` itself.
 
