@@ -87,9 +87,11 @@ recoverable plaintext. Missing secrets must be re-entered.
 - Only one local mDNS server can exist. Set `interfaces` to a comma-separated list of interfaces
   or leave it empty to allow any interface used by an advert. Set `hostname` to the device label
   without `.local`. Leaving it empty uses the system hostname when the server starts.
-  Restart the server after changing the system hostname. The server currently advertises
-  IPv6 addresses only. Modules can register adverts before the server starts. When the server
-  or link returns, it probes the names again before announcing them.
+  Restart the server after changing the system hostname. The server uses IPv6 on every link, and IPv4
+  on links that have an address at `/protocol/ip/address`. Windows and Linux builds don't fill that in
+  from the system, so add the interface's IPv4 address there for IPv4. Modules can register adverts
+  before the server starts. When the server or link returns, it probes the names again before
+  announcing them.
 - The DNS server ignores protocols unavailable in the build. DNS over UDP answers on IPv4 and, when
   built, IPv6. DNS over TCP, DoT and DoH listen on IPv4 only. DoT requires TLS and DoH the HTTP server.
 - TCP-client `remote` returns the configured hostname or the live typed network address.

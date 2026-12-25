@@ -170,6 +170,21 @@ bool interface_has_address(BaseInterface iface, IPAddr address)
     return false;
 }
 
+IPAddr source_on_interface(BaseInterface iface, IPAddr remote)
+{
+    IPAddr source;
+    foreach (configured; Collection!IPAddress().values)
+    {
+        if (configured.iface !is iface)
+            continue;
+        if (configured.address.contains(remote))
+            return configured.address.addr;
+        if (!source)
+            source = configured.address.addr;
+    }
+    return source;
+}
+
 bool is_broadcast_for_interface(BaseInterface iface, IPAddr address)
 {
     if (!iface)

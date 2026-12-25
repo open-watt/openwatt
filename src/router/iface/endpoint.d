@@ -286,6 +286,15 @@ nothrow @nogc:
             return false;
     }
 
+    void leave(IPAddr group, IPAddr interface_)
+    {
+        static if (has!"ip_stack")
+        {
+            if (_family == AddressFamily.ipv4)
+                _ip.leave(group, interface_);
+        }
+    }
+
     bool outbound_interface(IPAddr interface_)
     {
         static if (has!"ip_stack")
@@ -333,11 +342,11 @@ nothrow @nogc:
         return sendto_backend(data, dst, pcp);
     }
 
-    static if (has!"inet6")
+    static if (has!"ip_stack")
     {
         ptrdiff_t sendto(scope const(void)[] data, InetAddress dst, BaseInterface link, PCP pcp = PCP.be)
         {
-            if (_closing || !link || _family != AddressFamily.ipv6 || dst.family != _family || (_connected && dst != _remote))
+            if (_closing || !link || _family == AddressFamily.ether || dst.family != _family || (_connected && dst != _remote))
                 return 0;
             return _ip.sendto(data, dst, link, pcp);
         }

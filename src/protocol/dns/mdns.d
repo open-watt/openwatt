@@ -29,7 +29,7 @@ import manager.plugin;
 import manager.system : system_hostname = hostname;
 
 import protocol.dns.message;
-import protocol.ip.address : IPv6Address;
+import protocol.ip.address : IPAddress, IPv6Address;
 
 import router.iface;
 import router.iface.endpoint : UDPEndpoint, UDPReceiveInfo, udp_open;
@@ -38,6 +38,7 @@ nothrow @nogc:
 
 
 enum IPv6Addr mdns_address = IPv6AddrLit!"ff02::fb";
+enum IPAddr mdns_address4 = IPAddrLit!"224.0.0.251";
 enum ushort mdns_port = 5353;
 
 enum MDNSEvent : ubyte
@@ -92,7 +93,7 @@ struct MDNSHost
     this(this) @disable;
 private:
     Item item;
-    Array!ubyte addrs;
+    Array!ubyte addrs; // 16 bytes each, with IPv4 as ::ffff:a.b.c.d
 }
 
 struct MDNSService
@@ -217,27 +218,32 @@ protected:
             failure = "mDNS hostname must contain 1 to 63 bytes";
             return CompletionStatus.error;
         }
-        InetAddress local = InetAddress(IPv6Addr.any, mdns_port);
-        ep = udp_open(&local, null, &recv, shared_port: true);
-        if (!ep)
+        ep = open(InetAddress(IPv6Addr.any, mdns_port));
+        ep4 = open(InetAddress(IPAddr.any, mdns_port));
+        if (!ep && !ep4)
         {
             failure = "Cannot bind UDP port 5353";
             return CompletionStatus.error;
         }
         failure = null;
         Collection!IPv6Address().subscribe(&address_event);
+        Collection!IPAddress().subscribe(&address_event);
         mdns.start(this);
         return CompletionStatus.complete;
     }
 
     override CompletionStatus shutdown()
     {
-        if (ep)
+        if (ep || ep4)
         {
             mdns.stop();
             Collection!IPv6Address().unsubscribe(&address_event);
-            ep.close();
-            ep = null;
+            Collection!IPAddress().unsubscribe(&address_event);
+            if (ep)
+                ep.close();
+            if (ep4)
+                ep4.close();
+            ep = ep4 = null;
         }
         return CompletionStatus.complete;
     }
@@ -257,22 +263,24 @@ protected:
         return false;
     }
 
-    bool join(BaseInterface link)
-    {
-        if (ep.join(mdns_address, link))
-            return true;
-        log.error("cannot join ff02::fb on ", link.name);
-        return false;
-    }
+    // IPv4 multicast names its link by one of our addresses there; without one this is about IPv6.
+    bool join(BaseInterface link, IPAddr local)
+        => local ? ep4 && ep4.join(mdns_address4, local) : ep && ep.join(mdns_address, link);
 
-    void leave(BaseInterface link)
+    void leave(BaseInterface link, IPAddr local)
     {
-        if (ep)
+        if (local)
+            ep4.leave(mdns_address4, local);
+        else if (link)
             ep.leave(mdns_address, link);
     }
 
     bool send(BaseInterface link, ref const InetAddress dst, const(ubyte)[] message)
-        => ep && ep.sendto(message, dst, link) == message.length;
+    {
+        if (dst.family == AddressFamily.ipv6)
+            return ep && ep.sendto(message, dst, link) == message.length;
+        return ep4 && ep4.sendto(message, dst, link) == message.length;
+    }
 
     void wake(MonoTime when)
     {
@@ -289,6 +297,15 @@ private:
     String active_name;
     const(char)[] failure;
     UDPEndpoint* ep;
+    UDPEndpoint* ep4;
+
+    UDPEndpoint* open(InetAddress local)
+    {
+        UDPEndpoint* endpoint = udp_open(&local, null, &recv, null, true);
+        if (!endpoint && !failure)
+            log.error("cannot bind ", local);
+        return endpoint;
+    }
 
     void recv(UDPEndpoint*, const(void)[] data, ref UDPReceiveInfo info)
     {
@@ -307,6 +324,7 @@ alias log = Log!"mdns";
 
 enum Duration browse_timeout = 3.seconds;
 enum uint probe_interval = 250;
+enum uint join_retry = 30_000;
 enum Duration rate_limit = 1.seconds;
 enum uint device_ttl = 120;
 enum ubyte probe_count = 3;
@@ -325,6 +343,7 @@ else
 static immutable ubyte[] services_name = cast(immutable(ubyte)[])"\x09_services\x07_dns-sd\x04_udp\x05local\x00";
 static immutable ubyte[] subtype_infix = cast(immutable(ubyte)[])"\x04_sub";
 static immutable ubyte[1] empty_txt = [ 0 ];
+static immutable ubyte[12] mapped_prefix = [ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF ];
 
 enum ItemState : ubyte
 {
@@ -414,6 +433,8 @@ struct Unit
 
 static assert(is_trivial!Unit);
 
+enum ubyte family6 = 1, family4 = 2;
+
 struct LinkState
 {
 nothrow @nogc:
@@ -422,12 +443,22 @@ nothrow @nogc:
     BaseInterface object;
     Item* items;
     MDNSHost device;
+    IPAddr address4;
     uint deferred_due;
     uint zone;
     uint users;
     uint device_users;
+    uint retry_due;
+    uint check_due;
     bool deferred;
-    bool joined;
+    bool joined6;
+    bool joined4;
+    bool retry;
+    ubyte checking; // the family that joined late, until our live names have been probed there
+    ubyte checks;
+
+    bool joined() const
+        => joined6 || joined4;
 }
 
 struct KnownAnswer
@@ -861,6 +892,7 @@ private:
             ulong hash;
             ulong sent;
             int adapter;
+            bool v4;
         }
 
         Echo[32] echoes;
@@ -903,8 +935,7 @@ private:
             if (BaseInterface link = ls.object)
             {
                 link.unsubscribe(&link_signal);
-                if (ls.joined)
-                    transport.leave(link);
+                leave(ls);
             }
             free(ls);
         }
@@ -1013,21 +1044,64 @@ private:
         }
         if (ls.object)
         {
-            if (!transport || !transport.eligible(ls.object) || !transport.join(ls.object))
+            ls.address4 = link_address(ls.object);
+            if (!join(ls))
                 return;
             ls.zone = ls.object.scope_id;
-            ls.joined = true;
-            for (MDNSRequest* r = requests; r; r = r.next)
-                if (r.question.link is ls)
-                    r.question.reset(now);
+            ask_again(ls);
         }
         for (MDNSAdvert* p = adverts; p; p = p.next)
             if (p.link is ls && p.phase == Phase.waiting)
                 begin(p);
     }
 
+    bool join(LinkState* ls)
+    {
+        if (!transport || !transport.eligible(ls.object))
+            return false;
+        if (!ls.joined6)
+            ls.joined6 = transport.join(ls.object, IPAddr.any);
+        if (!ls.joined4)
+            ls.joined4 = ls.address4 && transport.join(ls.object, ls.address4);
+        bool missing = !ls.joined6 || (ls.address4 && !ls.joined4);
+        if (missing && !ls.retry)
+            log.warning("cannot join multicast DNS over ", ls.joined6 ? "IPv4" : ls.joined4 ? "IPv6" : "IPv4 or IPv6", " on ", ls.object.name);
+        ls.retry = missing;
+        ls.retry_due = now + join_retry;
+        return ls.joined;
+    }
+
+    void check(LinkState* ls, ubyte family)
+    {
+        ls.checking = family;
+        ls.checks = 0;
+        ls.check_due = jitter(now, 0, 250);
+        for (MDNSAdvert* p = adverts; p; p = p.next)
+            if (p.link is ls)
+                p.probes_sent = 0;
+        ask_again(ls);
+    }
+
+    void ask_again(LinkState* ls)
+    {
+        for (MDNSRequest* r = requests; r; r = r.next)
+            if (r.question.link is ls)
+                r.question.reset(now);
+    }
+
+    void leave(LinkState* ls)
+    {
+        if (ls.joined6)
+            transport.leave(ls.object, IPAddr.any);
+        if (ls.joined4)
+            transport.leave(ls.object, ls.address4);
+        ls.joined6 = ls.joined4 = false;
+        ls.checking = 0;
+    }
+
     void suspend_link(LinkState* ls)
     {
+        ls.retry = false;
         if (!ls.joined)
             return;
         ls.deferred = false;
@@ -1056,9 +1130,7 @@ private:
         goodbye(ls);
         if (ls.device.item.state != ItemState.withdrawn)
             ls.device.item.state = ItemState.pending;
-        if (ls.object)
-            transport.leave(ls.object);
-        ls.joined = false;
+        leave(ls);
     }
 
     void link_signal(ActiveObject link, StateSignal signal)
@@ -1085,12 +1157,14 @@ private:
         LinkState* ls = links;
         while (ls && (!ingress || ls.object !is ingress))
             ls = ls.next;
-        if (!ls || !ls.joined || source.family != AddressFamily.ipv6)
+        bool v4 = destination.family == AddressFamily.ipv4;
+        if (!ls || !(v4 ? ls.joined4 : ls.joined6))
             return;
         set_time(time);
-        bool multicast = destination.family == AddressFamily.ipv6 && destination._a.ipv6.addr.is_multicast;
-        // RFC 6762 section 11: a packet to ff02::fb came from this link whatever its source prefix.
-        if (multicast ? destination._a.ipv6.addr != mdns_address : !on_link(ls, source._a.ipv6.addr))
+        bool multicast = v4 ? destination._a.ipv4.addr.is_multicast : destination._a.ipv6.addr.is_multicast;
+        bool to_group = v4 ? destination._a.ipv4.addr == mdns_address4 : destination._a.ipv6.addr == mdns_address;
+        // RFC 6762 section 11: a packet to the group came from this link whatever its source prefix.
+        if (multicast ? !to_group : !on_link(ls, source))
             return;
         DNSReader start;
         if (!start.open(data) || (start.flags & DNSFlags.OPCODE) != 0)
@@ -1099,8 +1173,8 @@ private:
         if (check.validate() <= 0)
             return;
         if (!(start.flags & DNSFlags.QR))
-            incoming_query(ls, start, source);
-        else if (source._a.ipv6.port == mdns_port && !echoed(ls, source._a.ipv6.addr, data, multicast))
+            incoming_query(ls, start, source, ls.checking == (v4 ? family4 : family6));
+        else if (source.port == mdns_port && !echoed(ls, source, data, multicast))
         {
             DNSReader rd = start;
             rd.skip_questions();
@@ -1111,7 +1185,7 @@ private:
         rearm();
     }
 
-    bool echoed(LinkState* ls, ref const IPv6Addr source, const(ubyte)[] message, bool multicast)
+    bool echoed(LinkState* ls, ref const InetAddress source, const(ubyte)[] message, bool multicast)
     {
         version (UseInternalIPStack)
             return owns(ls, source, true);
@@ -1120,10 +1194,12 @@ private:
             // Other mDNS programs on the host send from our address too. Each multicast we send comes back once, on its own adapter.
             if (!multicast)
                 return false;
+            bool v4 = source.family == AddressFamily.ipv4;
+            int adapter = v4 ? ls.object.kernel_ifindex : ls.object.kernel_ifindex6;
             ulong hash = fnv1a64(message);
             foreach (ref e; echoes)
             {
-                if (e.hash == hash && e.adapter == ls.object.kernel_ifindex6 && recent(e.sent, ticks))
+                if (e.hash == hash && e.v4 == v4 && e.adapter == adapter && recent(e.sent, ticks))
                 {
                     e = Echo();
                     return true;
@@ -1165,11 +1241,26 @@ private:
             if (q.link.joined && q.interval && !before(now, q.due))
                 ask(q);
         }
+        for (LinkState* ls = links; ls; ls = ls.next)
+        {
+            if (!ls.retry || before(now, ls.retry_due))
+                continue;
+            bool was6 = ls.joined6, was4 = ls.joined4;
+            if (!join(ls) || (was6 == ls.joined6 && was4 == ls.joined4))
+                continue;
+            if (was6 || was4)
+                check(ls, was6 ? family4 : family6);
+            else
+                configure(ls);
+        }
         if (refresh)
         {
             refresh = false;
             for (LinkState* ls = links; ls; ls = ls.next)
             {
+                // A new IPv4 address is a new way onto the link, so names are probed again.
+                if (ls.joined && link_address(ls.object) != ls.address4)
+                    suspend_link(ls);
                 if (!ls.joined && ls.object)
                     configure(ls);
                 MDNSHost* device = &ls.device;
@@ -1194,7 +1285,7 @@ private:
                 continue;
             if (p.probes_sent < probe_count)
             {
-                if (!send_probe(p))
+                if (!send_probe(p.link, p))
                 {
                     p.next_probe = now + 1000;
                     continue;
@@ -1218,6 +1309,21 @@ private:
                     it.deferred = 0;
                 }
                 multicast(ls, true);
+            }
+            if (ls.checking && !before(now, ls.check_due))
+            {
+                if (ls.checks < probe_count)
+                {
+                    bool sent = send_probe(ls, null);
+                    ls.checks += sent;
+                    ls.check_due = now + (sent ? probe_interval : 1000);
+                }
+                else
+                {
+                    ls.checking = 0;
+                    for (Item* it = ls.items; it; it = it.next)
+                        announce(it);
+                }
             }
             bool due;
             for (Item* it = ls.items; it; it = it.next)
@@ -1277,8 +1383,12 @@ private:
                 sooner(delay, now, p.next_probe);
         for (LinkState* ls = links; ls; ls = ls.next)
         {
+            if (ls.retry)
+                sooner(delay, now, ls.retry_due);
             if (ls.deferred)
                 sooner(delay, now, ls.deferred_due);
+            if (ls.checking)
+                sooner(delay, now, ls.check_due);
             for (Item* it = ls.items; it; it = it.next)
                 if (it.announcements)
                     sooner(delay, now, it.announce_due);
@@ -1434,8 +1544,7 @@ private:
             }
             slot = &a.next;
         }
-        InetAddress group = mdns_group(q.link);
-        transport.send(q.link.object, group, w.message());
+        send_group(q.link, w.message());
         q.due = now + q.interval;
         if (q.interval < 1800000)
             q.interval *= 2;
@@ -1494,40 +1603,50 @@ private:
         }
     }
 
-    bool send_probe(MDNSAdvert* p)
+    bool send_group(LinkState* ls, const(ubyte)[] message, uint families = family6 | family4)
     {
-        LinkState* ls = p.link;
-        BaseInterface link = ls.object;
-        if (!link)
+        InetAddress group = InetAddress(mdns_address, mdns_port, 0, ls.zone);
+        bool sent = (families & family6) && ls.joined6 && send(ls.object, group, message);
+        if ((families & family4) && ls.joined4)
+        {
+            group = InetAddress(mdns_address4, mdns_port);
+            sent |= send(ls.object, group, message);
+        }
+        return sent;
+    }
+
+    // Probes for the names `p` is adding, or without one, for the live names on the family being checked.
+    bool send_probe(LinkState* ls, MDNSAdvert* p)
+    {
+        if (!ls.object)
             return false;
         size_t total;
         for (Item* it = ls.items; it; it = it.next)
-            total += subject(p, it);
+            total += probes(p, it);
         ubyte[max_message] buffer = void;
-        InetAddress group = mdns_group(ls);
         size_t first = 0;
         while (first < total)
         {
             size_t count = 1;
-            while (first + count < total && probe_message(p, first, count + 1, buffer[]))
+            while (first + count < total && probe_message(ls, p, first, count + 1, buffer[]))
                 ++count;
-            size_t length = probe_message(p, first, count, buffer[]);
-            if (!length || !transport.send(link, group, buffer[0 .. length]))
+            size_t length = probe_message(ls, p, first, count, buffer[]);
+            if (!length || !send_group(ls, buffer[0 .. length], p ? family6 | family4 : ls.checking))
                 return false;
             first += count;
         }
         return true;
     }
 
-    size_t probe_message(MDNSAdvert* p, size_t first, size_t count, ubyte[] buffer)
+    size_t probe_message(LinkState* ls, MDNSAdvert* p, size_t first, size_t count, ubyte[] buffer)
     {
         DNSWriter w = DNSWriter(buffer, 0, 0);
         foreach (pass; 0 .. 2)
         {
             size_t i;
-            for (Item* it = p.link.items; it; it = it.next)
+            for (Item* it = ls.items; it; it = it.next)
             {
-                if (!subject(p, it))
+                if (!probes(p, it))
                     continue;
                 if (i >= first && i < first + count)
                 {
@@ -1544,24 +1663,31 @@ private:
         return w.message().length;
     }
 
-    void incoming_query(LinkState* ls, ref const DNSReader start, ref const InetAddress source)
+    void incoming_query(LinkState* ls, ref const DNSReader start, ref const InetAddress source, bool checking = false)
     {
         bool probe = start.count[DNSSection.authority] != 0;
         if (probe)
         {
             for (MDNSAdvert* p = adverts; p; p = p.next)
             {
-                if (p.link is ls && p.phase == Phase.probing && loses_tiebreak(p, start))
+                if (p.link is ls && p.phase == Phase.probing && loses_tiebreak(ls, p, start))
                 {
                     p.probes_sent = 0;
                     p.next_probe = now + 1000;
                 }
             }
+            if (checking && loses_tiebreak(ls, null, start))
+            {
+                ls.checks = 0;
+                ls.check_due = now + 1000;
+            }
         }
+        if (checking)
+            return;
 
         DNSReader rd;
         rd.open(start.message);
-        bool unicast = on_link(ls, source._a.ipv6.addr);
+        bool unicast = on_link(ls, source);
         bool any;
         foreach (i; 0 .. rd.count[DNSSection.question])
         {
@@ -1591,7 +1717,7 @@ private:
             if (it.kind == Kind.service && (it.answer & shared_units))
                 delay = true;
         }
-        bool legacy = source._a.ipv6.port != mdns_port;
+        bool legacy = source.port != mdns_port;
         if (legacy || unicast)
         {
             add_additionals(ls);
@@ -1699,11 +1825,11 @@ private:
         goodbye(ls);
     }
 
-    bool loses_tiebreak(MDNSAdvert* p, ref const DNSReader start)
+    bool loses_tiebreak(LinkState* ls, MDNSAdvert* p, ref const DNSReader start)
     {
-        for (Item* it = p.link.items; it; it = it.next)
+        for (Item* it = ls.items; it; it = it.next)
         {
-            if (!subject(p, it))
+            if (!probes(p, it))
                 continue;
             DNSReader rd;
             rd.open(start.message);
@@ -1768,9 +1894,6 @@ private:
         services_once(ls, mode == Send.goodbye);
         if (ls.joined && ls.object)
         {
-            BaseInterface link = ls.object;
-            InetAddress group = mdns_group(ls);
-            const(InetAddress)* dst = to ? to : &group;
             ubyte[max_message] buffer = void;
             DNSWriter w = DNSWriter(buffer[], 0, DNSFlags.QR | DNSFlags.AA);
             DNSReader rd;
@@ -1823,14 +1946,14 @@ private:
                             bits &= ~mask;
                             continue;
                         }
-                        send_packet(ls, link, *dst, w, mode);
+                        send_packet(ls, to, w, mode);
                         w.rollback(base);
                         w.count[DNSSection.answer] = 0;
                     }
                 }
             }
             if (w.count[DNSSection.answer])
-                send_packet(ls, link, *dst, w, mode);
+                send_packet(ls, to, w, mode);
         }
         for (Item* it = ls.items; it; it = it.next)
         {
@@ -1839,14 +1962,22 @@ private:
         }
     }
 
-    void send_packet(LinkState* ls, BaseInterface link, ref const InetAddress dst, ref DNSWriter w, Send mode)
+    bool send(BaseInterface link, ref const InetAddress dst, const(ubyte)[] message)
     {
-        bool sent = transport.send(link, dst, w.message());
+        if (!transport.send(link, dst, message))
+            return false;
         version (UseInternalIPStack) {} else
         {
-            if (sent && dst._a.ipv6.addr.is_multicast)
-                echoes[next_echo++ % $] = Echo(fnv1a64(w.message()), ticks, link.kernel_ifindex6);
+            bool v4 = dst.family == AddressFamily.ipv4;
+            if ((message[2] & 0x80) && (v4 ? dst._a.ipv4.addr.is_multicast : dst._a.ipv6.addr.is_multicast))
+                echoes[next_echo++ % $] = Echo(fnv1a64(message), ticks, v4 ? link.kernel_ifindex : link.kernel_ifindex6, v4);
         }
+        return true;
+    }
+
+    void send_packet(LinkState* ls, const(InetAddress)* to, ref DNSWriter w, Send mode)
+    {
+        bool sent = to ? send(ls.object, *to, w.message()) : send_group(ls, w.message(), (family6 | family4) & ~ls.checking);
         if (mode != Send.multicast)
             return;
         for (Item* it = ls.items; it; it = it.next)
@@ -1956,6 +2087,9 @@ bool probing(Item* it)
 bool subject(MDNSAdvert* p, Item* it)
     => probing(it) && (it.pub is p || (it is &p.link.device.item && p.device));
 
+bool probes(MDNSAdvert* p, Item* it)
+    => p ? subject(p, it) : it.state == ItemState.live;
+
 bool taken(LinkState* ls, Item* self)
 {
     for (Item* it = ls.items; it; it = it.next)
@@ -1987,6 +2121,11 @@ Unit unit(Item* it, uint k, ref ubyte[max_name] buffer)
     {
         u.data = host(it).addrs[][16 * k .. 16 * (k + 1)];
         u.type = DNSType.AAAA;
+        if (u.data[0 .. 12] == mapped_prefix[])
+        {
+            u.data = u.data[12 .. 16];
+            u.type = DNSType.A;
+        }
         return u;
     }
     MDNSService* s = service(it);
@@ -2226,24 +2365,38 @@ pragma(inline, false)
 bool recent(ulong at, ulong now)
     => at && now - at < rate_limit.ticks;
 
-InetAddress mdns_group(LinkState* ls)
-    => InetAddress(mdns_address, mdns_port, 0, ls.zone);
+bool on_link(LinkState* ls, ref const InetAddress source)
+    => (source.family == AddressFamily.ipv4 ? source._a.ipv4.addr.is_link_local : source._a.ipv6.addr.is_link_local) || owns(ls, source, false);
 
-bool on_link(LinkState* ls, ref const IPv6Addr source)
-    => source.is_link_local || owns(ls, source, false);
-
-bool owns(LinkState* ls, ref const IPv6Addr addr, bool exact)
+bool owns(LinkState* ls, ref const InetAddress source, bool exact)
 {
-    BaseInterface link = ls.object;
-    foreach (a; Collection!IPv6Address().values)
+    if (source.family == AddressFamily.ipv4)
+        return owns!IPAddress(ls.object, source._a.ipv4.addr, exact);
+    return owns!IPv6Address(ls.object, source._a.ipv6.addr, exact);
+}
+
+bool owns(Address, Addr)(BaseInterface link, ref const Addr addr, bool exact)
+{
+    foreach (a; Collection!Address().values)
         if (link && a.iface is link && (exact ? a.address.addr == addr : a.address.contains(addr)))
             return true;
     return false;
 }
 
+IPAddr link_address(BaseInterface link)
+{
+    foreach (a; Collection!IPAddress().values)
+        if (link && a.iface is link && a.address.addr)
+            return a.address.addr;
+    return IPAddr.any;
+}
+
 void link_addresses(LinkState* ls, ref Array!ubyte addrs)
 {
     BaseInterface link = ls.object;
+    foreach (a; Collection!IPAddress().values)
+        if (link && a.iface is link && a.address.addr && addrs.length < 16 * max_own_addresses)
+            append_address(addrs, a.address.addr);
     foreach (a; Collection!IPv6Address().values)
         if (link && a.iface is link && !a.deprecated_ && addrs.length < 16 * max_own_addresses)
             addrs ~= address_bytes(a.address.addr)[];
@@ -2254,11 +2407,22 @@ bool append_addresses(ref Array!ubyte bytes, const(InetAddress)[] addrs)
     bytes.reserve(16 * addrs.length);
     foreach (ref a; addrs)
     {
-        if (a.family != AddressFamily.ipv6 || a._a.ipv6.port)
+        if (a.port)
             return false;
-        bytes ~= address_bytes(a._a.ipv6.addr)[];
+        if (a.family == AddressFamily.ipv4)
+            append_address(bytes, a._a.ipv4.addr);
+        else if (a.family == AddressFamily.ipv6)
+            bytes ~= address_bytes(a._a.ipv6.addr)[];
+        else
+            return false;
     }
     return true;
+}
+
+void append_address(ref Array!ubyte bytes, IPAddr a)
+{
+    bytes ~= mapped_prefix[];
+    bytes ~= a.b[];
 }
 
 ubyte[16] address_bytes(ref const IPv6Addr a) pure
@@ -2335,9 +2499,13 @@ unittest
         Array!Seen seen;
         Array!BaseInterface joined;
         Array!BaseInterface left;
+        Array!IPAddr joined4;
+        Array!IPAddr left4;
         const(char)[] label;
         BaseInterface excluded;
         BaseInterface refused;
+        bool refuse4;
+        bool refuse6;
 
         bool failing;
         bool fail_next_answer;
@@ -2425,15 +2593,23 @@ unittest
         override bool eligible(BaseInterface link)
             => link !is excluded;
 
-        override bool join(BaseInterface link)
+        override bool join(BaseInterface link, IPAddr local)
         {
+            if (local)
+            {
+                joined4 ~= local;
+                return link !is refused && !refuse4;
+            }
             joined ~= link;
-            return link !is refused;
+            return link !is refused && !refuse6;
         }
 
-        override void leave(BaseInterface link)
+        override void leave(BaseInterface link, IPAddr local)
         {
-            left ~= link;
+            if (local)
+                left4 ~= local;
+            else
+                left ~= link;
         }
 
         override bool send(BaseInterface link, ref const InetAddress dst, const(ubyte)[] message)
@@ -3028,8 +3204,8 @@ unittest
     static immutable ubyte[6] txt = [ 5, 'C', 'M', '=', '1', 0 ];
     static immutable const(char)[][1] subs = [ "_L3840" ];
 
-    InetAddress[1] unsupported = [ InetAddress(IPAddr.loopback, 0) ];
-    assert(!r.add_host(pub, "v4", unsupported[], 120.seconds));
+    InetAddress[1] with_port = [ InetAddress(IPAddr.loopback, 1) ];
+    assert(!r.add_host(pub, "v4", with_port[], 120.seconds));
     MDNSHost* host = r.add_host(pub, "dev", addrs[], 120.seconds);
     char[245] longest_type = 'x';
     longest_type[63] = longest_type[127] = longest_type[191] = '.';
@@ -3060,7 +3236,7 @@ unittest
     h.seen.clear();
     run(r, t, 1000.msecs);
     assert(!r.scheduled, "nothing pending leaves no timer");
-    assert(!r.update_host(host, unsupported[], 120.seconds));
+    assert(!r.update_host(host, with_port[], 120.seconds));
 
     respond(r, link_a, t, "dev.local", peer._a.ipv6.addr, peer, DNSClass.IN, mdns_address, 15);
     assert(host.item.state == ItemState.live, "a short AAAA cannot withdraw a host");
@@ -3702,4 +3878,221 @@ unittest
     r.close(pub2);
     r.close(pub);
     assert(!r.links && !r.adverts);
+
+    {
+        MonoTime time = t;
+        Harness both4 = create_harness("mdns-v4", time);
+        scope(exit) free(both4);
+        Responder v4 = Responder(both4);
+        IPAddress own4 = Collection!IPAddress().create("mdns-test-own4");
+        own4.address = IPNetworkAddress(IPAddrLit!"192.168.7.2", 24);
+        own4.iface = link_a;
+        static immutable ubyte[4] first = [ 192, 168, 7, 2 ], second = [ 192, 168, 7, 3 ], remote = [ 10, 1, 2, 3 ];
+        InetAddress group4 = InetAddress(mdns_address4, mdns_port);
+        InetAddress group6 = InetAddress(mdns_address, mdns_port, 0, link_a.scope_id);
+
+        size_t ask(InetAddress from, InetAddress to, bool qu = false)
+        {
+            ubyte[512] buffer;
+            ubyte[max_name] owner;
+            DNSWriter w = DNSWriter(buffer[], 77, 0);
+            w.question(wire("OpenWatt.local", owner), DNSType.A, cast(ushort)(DNSClass.IN | (qu ? 0x8000 : 0)));
+            size_t before = both4.sent.length;
+            v4.receive(w.message(), from, to, link_a, time);
+            return before;
+        }
+
+        InetAddress[2] both = [ InetAddress(IPAddrLit!"10.1.2.3", 0), InetAddress(IPv6AddrLit!"fd00::3", 0) ];
+        MDNSAdvert* p = v4.open(link_a, &both4.event);
+        assert(v4.add_service(p, "lamp", "_matter._tcp", null, 5540, null, null, 120.seconds));
+        assert(v4.add_host(p, "bridged", both[], 120.seconds));
+        assert(v4.publish(p));
+        run(v4, time, 3.seconds);
+        assert(both4.seen.length == 1 && both4.seen[0].event == MDNSEvent.established);
+        assert(both4.joined4.length == 1 && both4.joined4[0] == IPAddrLit!"192.168.7.2");
+        assert(both4.sent.length >= 8 && !(both4.sent.length & 1));
+        for (size_t i = 0; i < both4.sent.length; i += 2)
+            assert(both4.sent[i].dst == group6 && both4.sent[i + 1].dst == group4 && both4.sent[i].message[] == both4.sent[i + 1].message[]);
+        size_t last = both4.sent.length - 1;
+        assert(both4.has(last, "bridged.local", DNSType.A, DNSSection.answer, null, null, remote[]) && both4.has(last, "bridged.local", DNSType.AAAA));
+
+        run(v4, time, 2.seconds);
+        InetAddress neighbour = InetAddress(IPAddrLit!"192.168.7.9", mdns_port);
+        size_t from = ask(neighbour, group4);
+        assert(both4.sent.length == from + 2 && both4.has(from + 1, "OpenWatt.local", DNSType.A, DNSSection.answer, null, null, first[]));
+        from = ask(neighbour, group4, true);
+        assert(both4.sent.length == from + 1 && both4.sent[from].dst == neighbour, "a neighbour that asks for unicast gets it");
+        InetAddress self4 = InetAddress(IPAddrLit!"192.168.7.2", mdns_port);
+        InetAddress outside = InetAddress(IPAddrLit!"8.8.8.8", mdns_port);
+        ask(neighbour, self4);
+        run(v4, time, 200.msecs);
+        size_t direct = both4.sent.length;
+        ask(outside, self4, true);
+        run(v4, time, 200.msecs);
+        assert(both4.sent.length == direct, "a direct query from off the link is dropped");
+        ask(neighbour, InetAddress(IPAddrLit!"224.0.0.1", mdns_port), true);
+        assert(both4.sent.length == direct, "another group is not ours");
+
+        both4.sent.clear();
+        own4.address = IPNetworkAddress(IPAddrLit!"192.168.7.3", 24);
+        v4.addresses_changed(time);
+        run(v4, time, 3.seconds);
+        assert(both4.left4.length == 1 && both4.left4[0] == IPAddrLit!"192.168.7.2");
+        assert(both4.joined4.length == 2 && both4.joined4[1] == IPAddrLit!"192.168.7.3");
+        assert(both4.count(false, false) == 2 * probe_count, "names are probed again after an address change");
+        assert(both4.has(both4.sent.length - 1, "OpenWatt.local", DNSType.A, DNSSection.answer, null, null, second[]));
+
+        foreach (refuse4; [ true, false ])
+        {
+            both4.sent.clear();
+            both4.seen.clear();
+            both4.refuse4 = refuse4;
+            both4.refuse6 = !refuse4;
+            Responder half = Responder(both4);
+            MDNSAdvert* one = half.open(link_a, &both4.event);
+            assert(half.add_host(one, "half", both[], 120.seconds) && half.publish(one));
+            run(half, time, 3.seconds);
+            assert(both4.seen.length == 1 && both4.seen[0].event == MDNSEvent.established, "one family is enough");
+            foreach (ref m; both4.sent)
+                assert(m.dst == (refuse4 ? group6 : group4), "nothing is sent where the group was not joined");
+            both4.refuse4 = both4.refuse6 = false;
+            both4.sent.clear();
+            both4.left.clear();
+            both4.left4.clear();
+            InetAddress late = refuse4 ? group4 : group6, working = refuse4 ? group6 : group4;
+            for (uint waited; !both4.sent.length; ++waited)
+            {
+                assert(waited < 700);
+                run(half, time, 50.msecs);
+            }
+            ubyte[512] buffer;
+            ubyte[max_name] owner;
+            DNSWriter question = DNSWriter(buffer[], 0, 0);
+            question.question(wire("half.local", owner), DNSType.A, DNSClass.IN);
+            half.receive(question.message(), InetAddress(IPv6AddrLit!"fe80::9", mdns_port), working, link_a, time);
+            assert(both4.sent.length == 2 && both4.sent[1].dst == working && both4.has(1, "half.local", DNSType.A), "it goes on answering where it was");
+            half.receive(question.message(), neighbour, late, link_a, time);
+            run(half, time, 600.msecs);
+            assert(both4.sent.length == 1 + probe_count);
+            run(half, time, 2.seconds);
+            assert(!both4.left.length && !both4.left4.length && !both4.count(true, true), "nothing is withdrawn");
+            size_t probed;
+            foreach (ref m; both4.sent[])
+            {
+                bool probe = (m.message[2] & 0x80) == 0;
+                assert(!probe || m.dst == late);
+                assert(probe || m.dst == working || probed == probe_count, "it answers only once the names are checked");
+                probed += probe;
+            }
+            assert(probed == probe_count && both4.has(both4.sent.length - 2, "half.local", DNSType.A) && both4.has(both4.sent.length - 1, "half.local", DNSType.A));
+            assert(both4.sent[$ - 2].dst == group6 && both4.sent[$ - 1].dst == group4, "the missing group is joined later");
+            half.close(one);
+            half.stop();
+        }
+
+        version (UseInternalIPStack) {} else
+        {
+            both4.sent.clear();
+            both4.seen.clear();
+            Responder sender = Responder(both4);
+            MDNSAdvert* one = sender.open(link_a, &both4.event);
+            MDNSService* lamp = sender.add_service(one, "echo", "_matter._tcp", sender.add_host(one, "half", both[], 120.seconds), 5540, null, null, 120.seconds);
+            assert(sender.publish(one));
+            for (uint waited; !both4.seen.length; ++waited)
+            {
+                assert(waited < 100);
+                run(sender, time, 50.msecs);
+            }
+            run(sender, time, 50.msecs);
+            size_t latest = both4.sent.length - 1;
+            assert(both4.has(latest, "echo._matter._tcp.local", DNSType.SRV) && both4.sent[latest].dst == group4 && both4.sent[latest - 1].dst == group6);
+            assert(sender.update_service(lamp, 5541, null, 120.seconds));
+            both4.seen.clear();
+            InetAddress self6 = InetAddress(IPv6AddrLit!"fe80::1", mdns_port);
+            sender.receive(both4.sent[latest].message[], self6, group6, link_a, time);
+            sender.receive(both4.sent[latest].message[], self4, group4, link_a, time);
+            run(sender, time, 50.msecs);
+            assert(!both4.seen.length, "each family echoes the same packet");
+            sender.receive(both4.sent[latest].message[], self4, group4, link_a, time);
+            run(sender, time, 50.msecs);
+            assert(both4.seen.length == 1 && both4.seen[0].event == MDNSEvent.conflict);
+            sender.close(one);
+            sender.stop();
+        }
+
+        Collection!IPAddress().remove(own4);
+        free(own4);
+        v4.addresses_changed(time);
+        run(v4, time, 1.seconds);
+        both4.sent.clear();
+        run(v4, time, 3.seconds);
+        foreach (ref m; both4.sent)
+            assert(m.dst.family == AddressFamily.ipv6);
+        v4.close(p);
+        assert(!v4.links && !v4.adverts);
+    }
+
+    // another device claims the same name while it is being checked on the IP version that joined late
+    foreach (ubyte bid; [ 1, 200 ])
+    {
+        MonoTime time = t;
+        Harness both_ways = create_harness("mdns-tie", time);
+        scope(exit) free(both_ways);
+        IPAddress here = Collection!IPAddress().create("mdns-test-tie");
+        here.address = IPNetworkAddress(IPAddrLit!"192.168.7.2", 24);
+        here.iface = link_a;
+        Responder claims = Responder(both_ways);
+        InetAddress[1] ten = [ InetAddress(IPAddrLit!"10.1.2.3", 0) ];
+        InetAddress late = InetAddress(mdns_address4, mdns_port), neighbour = InetAddress(IPAddrLit!"192.168.7.9", mdns_port);
+        both_ways.refuse4 = true;
+        MDNSAdvert* one = claims.open(link_a, &both_ways.event);
+        assert(claims.add_host(one, "tie", ten[], 120.seconds) && claims.publish(one));
+        run(claims, time, 3.seconds);
+        both_ways.refuse4 = false;
+        both_ways.sent.clear();
+        both_ways.seen.clear();
+        for (uint waited; !both_ways.sent.length; ++waited)
+        {
+            assert(waited < 700);
+            run(claims, time, 50.msecs);
+        }
+
+        void claim(bool answer)
+        {
+            ubyte[512] buffer;
+            ubyte[max_name] owner;
+            const(ubyte)[] name = wire("tie.local", owner);
+            DNSWriter w = DNSWriter(buffer[], 0, answer ? DNSFlags.QR | DNSFlags.AA : 0);
+            if (!answer)
+                w.question(name, DNSType.ANY, DNSClass.IN);
+            size_t start = w.record(name, DNSType.A, DNSClass.IN, 120);
+            ubyte[4] address = [ 10, 1, 2, bid ];
+            w.bytes(address[]);
+            w.end_record(answer ? DNSSection.answer : DNSSection.authority, start);
+            claims.receive(w.message(), neighbour, late, link_a, time);
+        }
+        size_t announced_late()
+        {
+            size_t n;
+            foreach (ref m; both_ways.sent[])
+                n += m.dst == late && (m.message[2] & 0x80);
+            return n;
+        }
+        claim(false);
+        run(claims, time, 900.msecs);
+        assert(announced_late() == (bid < 3), "the larger address wins");
+        size_t asked = query(claims, both_ways, link_a, time, "tie.local", DNSType.A);
+        if (bid > 3)
+        {
+            assert(both_ways.sent.length == asked + 1 && both_ways.sent[asked].dst.family == AddressFamily.ipv6, "still answered where it was");
+            run(claims, time, 200.msecs);
+            assert(both_ways.sent[$ - 1].dst == late && !(both_ways.sent[$ - 1].message[2] & 0x80), "asks again after a second");
+            claim(true);
+            run(claims, time, 2.seconds);
+            assert(!announced_late() && both_ways.seen.length == 1 && both_ways.seen[0].event == MDNSEvent.conflict);
+        }
+        claims.close(one);
+        Collection!IPAddress().remove(here);
+        free(here);
+    }
 }

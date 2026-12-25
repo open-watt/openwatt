@@ -1676,6 +1676,13 @@ bool link_send_zone(uint bound, uint outbound, bool pinned, bool zone_joined, re
     return !outbound || zone == outbound || zone_joined;
 }
 
+struct Membership4
+{
+    IPAddr group;
+    IPAddr local;
+    uint index;     // the address may change before the group is left
+}
+
 struct Membership6
 {
     IPv6Addr group;
@@ -1850,23 +1857,29 @@ nothrow @nogc:
             return false;
         version (UseInternalIPStack)
             return udp_join(*_stack_ptr, _pcb, group, interface_);
-        else version (Windows)
-        {
-            IPv4Membership membership = IPv4Membership(group.address, interface_.address);
-            if (ws_setsockopt(_handle, WSA_IPPROTO_IP, WSA_IP_MULTICAST_IF, &interface_.address, cast(int)interface_.address.sizeof) != 0)
-                return false;
-            if (ws_setsockopt(_handle, WSA_IPPROTO_IP, WSA_IP_ADD_MEMBERSHIP, &membership, cast(int)membership.sizeof) != 0)
-                return false;
-            return true;
-        }
         else
         {
-            MulticastGroup membership = MulticastGroup(group, interface_);
-            if (os_setsockopt(_socket.handle, IPPROTO_IP, IP_MULTICAST_IF, &interface_.address, cast(uint)interface_.address.sizeof) != 0)
+            if (!route_multicast(interface_, 0))
                 return false;
-            if (_socket.set_socket_option(SocketOption.multicast, membership).failed)
-                return false;
-            return true;
+            _outbound4 = interface_;
+            return add_membership(group, interface_);
+        }
+    }
+
+    void leave(IPAddr group, IPAddr interface_)
+    {
+        version (UseInternalIPStack)
+            udp_leave(*_stack_ptr, _pcb, group, interface_);
+        else
+        {
+            foreach (i, ref m; _groups4[])
+            {
+                if (m.group != group || m.local != interface_)
+                    continue;
+                membership_op(false, m);
+                _groups4.remove(i);
+                return;
+            }
         }
     }
 
@@ -1920,11 +1933,10 @@ nothrow @nogc:
         }
         else
         {
-            uint address = interface_.address;
-            version (Windows)
-                return ws_setsockopt(_handle, WSA_IPPROTO_IP, WSA_IP_MULTICAST_IF, &address, cast(int)address.sizeof) == 0;
-            else
-                return os_setsockopt(_socket.handle, IPPROTO_IP, IP_MULTICAST_IF, &address, cast(uint)address.sizeof) == 0;
+            if (!route_multicast(interface_, 0))
+                return false;
+            _outbound4 = interface_;
+            return true;
         }
     }
 
@@ -1968,31 +1980,29 @@ nothrow @nogc:
         }
     }
 
+    ptrdiff_t sendto(scope const(void)[] data, InetAddress dst, BaseInterface link, PCP pcp)
+    {
+        version (UseInternalIPStack)
+            return udp_send_on(*_stack_ptr, _pcb, dst, link, cast(const(ubyte)[])data, pcp) ? data.length : 0;
+        else
+        {
+            static if (has!"inet6")
+            {
+                if (dst.family == AddressFamily.ipv6)
+                    return send_on6(data, dst, link, pcp);
+            }
+            bool route(IPAddr local, uint index)
+                => dst._a.ipv4.addr.is_multicast ? route_multicast(local, index) : route_unicast(AddressFamily.ipv4, index);
+            if (!link.kernel_ifindex || !route(IPAddr.any, link.kernel_ifindex))
+                return 0;
+            scope (exit)
+                route(_outbound4, 0);
+            return sendto(data, dst, pcp);
+        }
+    }
+
     static if (has!"inet6")
     {
-        ptrdiff_t sendto(scope const(void)[] data, InetAddress dst, BaseInterface link, PCP pcp)
-        {
-            version (UseInternalIPStack)
-                return udp_send_on(*_stack_ptr, _pcb, dst, link, cast(const(ubyte)[])data, pcp) ? data.length : 0;
-            else
-            {
-                uint zone = link.scope_id;
-                if ((dst._a.ipv6.scope_id && dst._a.ipv6.scope_id != zone) || !link_send_zone(bound_scope6, _scope6, _pinned6, joined_scope6(zone), zone))
-                    return 0;
-                if (dst._a.ipv6.addr.is_link_scoped)
-                {
-                    dst._a.ipv6.scope_id = zone;
-                    return sendto(data, dst, pcp);
-                }
-                uint index;
-                if (dst._a.ipv6.addr.is_multicast || !inet_scope_to_native(AddressFamily.ipv6, zone, index) || !route_unicast(index))
-                    return 0;
-                scope (exit)
-                    route_unicast(0);
-                return sendto(data, dst, pcp);
-            }
-        }
-
         void forget_interface(BaseInterface iface)
         {
             version (UseInternalIPStack) {} else
@@ -2089,8 +2099,10 @@ private:
     else
     {
         InetAddress _local;
+        IPAddr _outbound4;
         uint _scope6;
         bool _pinned6;
+        Array!Membership4 _groups4;
         Array!Membership6 _groups6;
 
         bool with_zone(ref InetAddress dst)
@@ -2117,11 +2129,101 @@ private:
 
         void release_memberships()
         {
+            Array!Membership4 released4 = _groups4.move;
             Array!Membership6 released = _groups6.move;
+        }
+
+        bool add_membership(IPAddr group, IPAddr local)
+        {
+            foreach (ref m; _groups4[])
+                if (m.group == group && m.local == local)
+                    return true;
+            BaseInterface iface = interface_for_address(local);
+            Membership4 membership = Membership4(group, local, iface ? iface.kernel_ifindex : 0);
+            if (!membership_op(true, membership))
+                return false;
+            _groups4 ~= membership;
+            return true;
+        }
+
+        bool membership_op(bool add, ref const Membership4 m)
+        {
+            version (Windows)
+            {
+                enum int WSA_IP_DROP_MEMBERSHIP = 13;
+                IPv4Membership request = IPv4Membership(m.group.address, m.index ? loadBigEndian(&m.index) : m.local.address);
+                return ws_setsockopt(_handle, WSA_IPPROTO_IP, add ? WSA_IP_ADD_MEMBERSHIP : WSA_IP_DROP_MEMBERSHIP, &request, cast(int)request.sizeof) == 0;
+            }
+            else version (linux)
+            {
+                enum int IP_ADD_MEMBERSHIP_ = 35, IP_DROP_MEMBERSHIP_ = 36;
+                uint[3] request = [ m.group.address, m.local.address, m.index ];
+                return os_setsockopt(_socket.handle, IPPROTO_IP, add ? IP_ADD_MEMBERSHIP_ : IP_DROP_MEMBERSHIP_, request.ptr, cast(uint)request.sizeof) == 0;
+            }
+            else
+            {
+                enum int IP_ADD_MEMBERSHIP_ = 12, IP_DROP_MEMBERSHIP_ = 13;
+                uint[2] request = [ m.group.address, m.local.address ];
+                return os_setsockopt(_socket.handle, IPPROTO_IP, add ? IP_ADD_MEMBERSHIP_ : IP_DROP_MEMBERSHIP_, request.ptr, cast(uint)request.sizeof) == 0;
+            }
+        }
+
+        bool route_multicast(IPAddr local, uint index)
+        {
+            version (Windows)
+            {
+                uint target = index ? loadBigEndian(&index) : local.address;
+                return ws_setsockopt(_handle, WSA_IPPROTO_IP, WSA_IP_MULTICAST_IF, &target, cast(int)target.sizeof) == 0;
+            }
+            else version (linux)
+            {
+                uint[3] request = [ 0, local.address, index ];
+                return os_setsockopt(_socket.handle, IPPROTO_IP, IP_MULTICAST_IF, request.ptr, cast(uint)request.sizeof) == 0;
+            }
+            else
+                return !index && os_setsockopt(_socket.handle, IPPROTO_IP, IP_MULTICAST_IF, &local.address, cast(uint)local.address.sizeof) == 0;
+        }
+
+        bool route_unicast(AddressFamily family, uint index)
+        {
+            bool v6 = family == AddressFamily.ipv6;
+            version (Windows)
+            {
+                enum int WSA_UNICAST_IF = 31;
+                if (!v6)
+                    index = loadBigEndian(&index);
+                return ws_setsockopt(_handle, v6 ? WSA_IPPROTO_IPV6 : WSA_IPPROTO_IP, WSA_UNICAST_IF, &index, cast(int)index.sizeof) == 0;
+            }
+            else version (linux)
+            {
+                enum int IPPROTO_IPV6_ = 41, IPV6_UNICAST_IF_ = 76, IP_UNICAST_IF_ = 50;
+                ubyte[4] value = nativeToBigEndian(index);
+                return os_setsockopt(_socket.handle, v6 ? IPPROTO_IPV6_ : IPPROTO_IP, v6 ? IPV6_UNICAST_IF_ : IP_UNICAST_IF_, value.ptr, cast(uint)value.sizeof) == 0;
+            }
+            else
+                return false;
         }
 
         static if (has!"inet6")
         {
+            ptrdiff_t send_on6(scope const(void)[] data, InetAddress dst, BaseInterface link, PCP pcp)
+            {
+                uint zone = link.scope_id;
+                if ((dst._a.ipv6.scope_id && dst._a.ipv6.scope_id != zone) || !link_send_zone(bound_scope6, _scope6, _pinned6, joined_scope6(zone), zone))
+                    return 0;
+                if (dst._a.ipv6.addr.is_link_scoped)
+                {
+                    dst._a.ipv6.scope_id = zone;
+                    return sendto(data, dst, pcp);
+                }
+                uint index;
+                if (dst._a.ipv6.addr.is_multicast || !inet_scope_to_native(AddressFamily.ipv6, zone, index) || !route_unicast(AddressFamily.ipv6, index))
+                    return 0;
+                scope (exit)
+                    route_unicast(AddressFamily.ipv6, 0);
+                return sendto(data, dst, pcp);
+            }
+
             bool select_link(BaseInterface iface)
             {
                 version (Windows)
@@ -2189,23 +2291,6 @@ private:
                     if (BaseInterface next = interface_for_scope(m.scope_))
                         if (select_link(next))
                             break;
-            }
-
-            bool route_unicast(uint index)
-            {
-                version (Windows)
-                {
-                    enum int WSA_IPV6_UNICAST_IF = 31;
-                    return ws_setsockopt(_handle, WSA_IPPROTO_IPV6, WSA_IPV6_UNICAST_IF, &index, cast(int)index.sizeof) == 0;
-                }
-                else version (linux)
-                {
-                    enum int IPPROTO_IPV6_ = 41, IPV6_UNICAST_IF_ = 76;
-                    ubyte[4] value = nativeToBigEndian(index);
-                    return os_setsockopt(_socket.handle, IPPROTO_IPV6_, IPV6_UNICAST_IF_, value.ptr, cast(uint)value.sizeof) == 0;
-                }
-                else
-                    return false;
             }
 
             bool membership_op(bool add, IPv6Addr group, uint index, uint zone)
@@ -3576,6 +3661,88 @@ public void test_udp_sharing()
         first.close();
         second.close();
     }
+}
+
+version (UseInternalIPStack) {} else version (unittest)
+public void test_udp4_links()
+{
+    import manager.base : CID, ObjectFlags;
+    import router.iface.packet : Packet, packet_free, QueuePolicy;
+
+    static class Link : BaseInterface
+    {
+        enum type_name = "udp4-test-link";
+    nothrow @nogc:
+
+        ~this() {}
+        this(CID id, ObjectFlags flags = ObjectFlags.none)
+        {
+            super(collection_type_info!Link, id, flags);
+            _state = State.running;
+        }
+        override int transmit(Packet* packet, MessageCallback, const(QueuePolicy)*)
+        {
+            packet_free(packet);
+            return 0;
+        }
+    }
+
+    static struct Sink
+    {
+        void recv(UDPEndpoint*, const(void)[], ref UDPReceiveInfo) nothrow @nogc {}
+    }
+
+    Sink sink;
+    InetAddress any = InetAddress(IPAddr.any, 0);
+    UDPEndpoint* ep = udp_open(&any, null, &sink.recv);
+    Link link = Collection!Link().create("udp4-test-link");
+    InetAddress here = InetAddress(IPAddr.loopback, ep.local.port);
+    ubyte[4] data;
+    assert(!ep.sendto(data[], here, link), "a link the system doesn't know must not use the default route");
+    version (Windows)
+        enum works = true;
+    else version (linux)
+        enum works = true;
+    else
+        enum works = false;
+    link.set_kernel_ifindex(1);
+    assert(ep.sendto(data[], here, link) == (works ? data.length : 0));
+    version (Windows)
+        assert(!ep.sendto(data[], InetAddress(IPAddrLit!"192.0.2.1", 9), link), "loopback can't reach another host");
+    link.set_kernel_ifindex(0x7FFFFF);
+    assert(!ep.sendto(data[], here, link));
+    link.set_kernel_ifindex(0);
+    assert(ep.sendto(data[], here) == data.length, "the link applies to one send only");
+
+    if (works)
+    {
+        Socket listener;
+        assert(create_socket(AddressFamily.ipv4, SocketType.datagram, Protocol.udp, listener) && listener.bind(any));
+        scope (exit)
+            listener.close();
+        InetAddress port;
+        assert(listener.get_socket_name(port));
+        InetAddress to = InetAddress(IPAddrLit!"224.0.0.254", port.port);
+        MulticastGroup membership = MulticastGroup(to._a.ipv4.addr, IPAddr.loopback);
+        assert(listener.set_socket_option(SocketOption.multicast, membership));
+        bool arrives()
+        {
+            PollFd wait = PollFd(listener, PollEvents.read);
+            uint ready;
+            ubyte[8] buffer;
+            size_t length;
+            return poll(wait, 1.seconds, ready) && ready && listener.recvfrom(buffer[], MsgFlags.none, null, &length) && length == data.length;
+        }
+        assert(!ep.sendto(data[], to, link));
+        link.set_kernel_ifindex(0x7FFFFF);
+        assert(!ep.sendto(data[], to, link));
+        link.set_kernel_ifindex(1);
+        assert(ep.sendto(data[], to, link) == data.length && arrives());
+        assert(ep.outbound_interface(IPAddr.loopback) && ep.sendto(data[], to, link) == data.length && arrives());
+        assert(ep.sendto(data[], to) == data.length && arrives(), "the chosen interface is kept");
+    }
+    link.destroy();
+    ep.close();
 }
 
 version (unittest) version (UseInternalIPStack) static if (has!"inet6")

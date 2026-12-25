@@ -1713,7 +1713,8 @@ static if (has!"automation" || has!"mqtt") unittest
     }
     else static if (has!"ip_stack")
     {
-        import protocol.ip : test_udp_sharing;
+        import protocol.ip : test_udp4_links, test_udp_sharing;
+        test_udp4_links();
         test_udp_sharing();
     }
 }
