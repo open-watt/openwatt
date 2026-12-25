@@ -298,6 +298,8 @@ else ifeq ($(PLATFORM),rtl8720)
     CONF_DIR := platforms/rtl8720
 else ifeq ($(PLATFORM),bk7258)
     CONF_DIR := platforms/bk7258
+else ifeq ($(PLATFORM),bk7239n)
+    CONF_DIR := platforms/bk7239n
 else ifeq ($(PLATFORM),mt7621)
     CONF_DIR := platforms/mt7621
 else ifdef STM32_VARIANT
@@ -360,6 +362,8 @@ ifdef BAREMETAL_DIR
     BAREMETAL_LD := $(URT_PLATFORMS)/ameba/rtl8720.ld
   else ifeq ($(PLATFORM),bk7258)
     BAREMETAL_LD := $(URT_PLATFORMS)/bk7258/bk7258.ld
+  else ifeq ($(PLATFORM),bk7239n)
+    BAREMETAL_LD := $(URT_PLATFORMS)/bk7239n/bk7239n.ld
   else ifeq ($(PLATFORM),rp2350)
     BAREMETAL_LD := $(URT_PLATFORMS)/rp2350/rp2350.ld
   else ifeq ($(PLATFORM),mt7621)
@@ -371,7 +375,7 @@ ifdef BAREMETAL_DIR
   endif
 
   # uRT exposes no filesystem partition here unless the board reserves a flash window for one.
-  ifneq ($(filter rtl8720 bk7258,$(PLATFORM)),)
+  ifneq ($(filter rtl8720 bk7258 bk7239n,$(PLATFORM)),)
     ifdef BOARD_FS_START
       DFLAGS := $(DFLAGS) -L--defsym=__filesystem_start=$(BOARD_FS_START) -L--defsym=__filesystem_end=$(BOARD_FS_END)
     endif
@@ -495,7 +499,7 @@ endif
 ifeq ($(PLATFORM),rtl8720)
     EXTRA_ARTEFACTS := $(TARGETDIR)/km4_image2.bin
 endif
-ifeq ($(PLATFORM),bk7258)
+ifneq ($(filter bk7258 bk7239n,$(PLATFORM)),)
     EXTRA_ARTEFACTS := $(TARGETDIR)/app.bin
 endif
 ifeq ($(PLATFORM),rp2350)
@@ -533,7 +537,7 @@ $(TARGETDIR)/km4_image2.bin: $(TARGET) $(URT_DIR)/tools/pack_amebad.py $(BOARD_M
 	-@$(BINSTATS) "$<" --image "$@" $(BINSTATS_LEDGER)
 endif
 
-ifeq ($(PLATFORM),bk7258)
+ifneq ($(filter bk7258 bk7239n,$(PLATFORM)),)
 $(TARGETDIR)/app.bin: $(TARGET) $(URT_DIR)/tools/pack_bk7258.py $(BOARD_MAKEFILES)
 	python3 $(URT_DIR)/tools/pack_bk7258.py arm-none-eabi-objcopy $< $@ $(BOARD_APP_BYTES)
 	-@$(BINSTATS) "$<" --image "$@" $(BINSTATS_LEDGER)
@@ -701,7 +705,7 @@ ifneq ($(filter esp%,$(PLATFORM)),)
 	@echo "=== D object ready: $(TARGET) ==="
 	@echo "To build flashable firmware:  make esp-idf-build PLATFORM=$(PLATFORM)$(if $(BOARD), BOARD=$(BOARD)) CONFIG=$(CONFIG)"
 	@echo "To flash:                     make esp-flash PLATFORM=$(PLATFORM)$(if $(BOARD), BOARD=$(BOARD))"
-else ifeq ($(filter bl808 bk7231n ipq4018 ipq6010 rtl8720 bk7258,$(PLATFORM)),)
+else ifeq ($(filter bl808 bk7231n ipq4018 ipq6010 rtl8720 bk7258 bk7239n,$(PLATFORM)),)
 	-@$(BINSTATS) $(TARGET) $(if $(BINSTATS_IMAGE),--image $(TARGETDIR)/$(BINSTATS_IMAGE)) $(BINSTATS_LEDGER)
 endif
 	@tmp=$$(mktemp "$(BUILD_STAMP).XXXXXX") && printf 'STAMPED_FLAGS := |%s|\nSTAMPED_SOURCES := %s\n' "$$OW_STAMP_FLAGS" "$$OW_STAMP_SOURCES" > "$$tmp" && $(call publish_tmp,$(BUILD_STAMP))
