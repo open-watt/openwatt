@@ -73,6 +73,9 @@
     <DCompile Include="src\apps\energy\state.d" />
     <DCompile Include="src\apps\energy\topology.d" />
     <DCompile Include="src\apps\ota\package.d" />
+    <DCompile Include="src\apps\ui\layout.d" />
+    <DCompile Include="src\apps\ui\package.d" />
+    <DCompile Include="src\apps\ui\widgets.d" />
     <DCompile Include="src\devices\goodwe\scanner.d" />
     <DCompile Include="src\driver\baremetal\ble.d" />
     <DCompile Include="src\driver\baremetal\ethernet.d" />

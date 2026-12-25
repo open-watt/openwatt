@@ -130,6 +130,11 @@ ModuleRegistration[] collect_modules()
     import router.port;
     result ~= collect_module!(router.port)();
 
+    version (ui)
+    {
+        import apps.ui;
+        result ~= collect_module!(apps.ui)();
+    }
     version (Guition4848S040)
     {
         version (touch_gt911)

@@ -1,0 +1,9 @@
+48 text OpenWatt   /   Controls
+72 row
+  button apply Apply
+  toggle grid Show grid
+end
+32 text Backlight
+40 slider backlight 100
+space
+24 scroll OpenWatt display and touch are online. Drag the slider to adjust screen brightness.

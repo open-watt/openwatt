@@ -23,6 +23,8 @@ uint text_width(const(char)[] text)
         if (len == 0)
             break;
         text = text[len .. $];
+        if (c > wchar.max)
+            continue;
         uint w = font_small_width_of(cast(wchar)c);
         if (w == 0)
             continue;
