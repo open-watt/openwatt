@@ -1713,6 +1713,36 @@ unittest
     assert(link.delivered == 2 && idle_live.position == 1 && !idle_live.told_gap);
     peer.disarm(idle, idle_node);
 
+    // a feed armed from a time that nothing retained reaches sends the next value: with no store, an empty one, and
+    // for an event series one whose events are all earlier
+    import manager.series : DataFormat, register_format, SeriesKind, ValueType;
+    static immutable DataFormat press = DataFormat(ValueType.u8, SeriesKind.point);
+    foreach (events; 0 .. 2)
+    {
+        foreach (stored; 0 .. 3)
+        {
+            Element* late_feed;
+            {
+                DeviceBuilder builder = devices.create(tconcat("late-", events, stored));
+                late_feed = builder.element(builder.component("meter"), "n", events ? register_format(press) : register_value_format!ubyte());
+                builder.commit();
+            }
+            if (stored)
+                late_feed.retention(16);
+            if (stored == 2)
+                late_feed.write_sample(ubyte(1), from_unix_time_ns(1_000_000_000L));
+            EID late_node = late_feed.ensure_eid();
+            peer.introduce(late_node);
+            get_module!SyncModule.track_live(peer, late_feed, 5_000);
+            link.delivered = 0;
+            late_feed.write_sample(ubyte(2), from_unix_time_ns(6_000_000_000L));
+            assert(SyncModule.send_live(peer, enc, late_feed, peer.handle_of(late_node), gen));
+            peer.flush_bundle();
+            assert(link.delivered == (stored == 2 && !events ? 2 : 1), "a held value holding at from goes ahead of the next");
+            peer.disarm(late_feed, late_node);
+        }
+    }
+
     // reads of introduced elements share a frame, each element's samples a group under the read's seq
     link.frames = 0;
     Element*[3] read = [level, flow, idle];
@@ -1728,9 +1758,6 @@ unittest
     // a point read of an event series answers its latest retained event, where a live feed waits for the next
     Element* bell;
     {
-        import manager.series : DataFormat, register_format, SeriesKind, ValueType;
-
-        static immutable DataFormat press = DataFormat(ValueType.u8, SeriesKind.point);
         DeviceBuilder builder = devices.create("door");
         bell = builder.element(builder.component("button"), "press", register_format(press));
         builder.commit();
