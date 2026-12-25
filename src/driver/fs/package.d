@@ -20,6 +20,14 @@ version (fs_spiffs)
     import driver.fs.spiffs : spiffs_backend;
 version (fs_tuya_uf)
     import driver.fs.tuya_uf : tuya_uf_backend;
+version (fs_yaffs)
+{
+    import urt.fibre : Fibre, get_fibre, is_in_fibre;
+    import urt.lifetime : emplace;
+    import manager : ring_from_isr;
+    import driver.boards.routerboot : boot_settings_busy;
+    import driver.fs.yaffs : start_yaffs_slice, yaffs_backend, yaffs_root_backend;
+}
 
 version (FreeRTOS) {}
 else version (Beken)
@@ -37,6 +45,40 @@ version (PreemptibleFileWorker)
 
 nothrow @nogc:
 
+// A flash operation parks the file worker, then yields. Its completion may resume the worker before the yield.
+version (fs_yaffs)
+package(driver)
+{
+    bool in_flash_worker()
+        => is_in_fibre() && &get_fibre() is _yaffs_worker;
+
+    void park_flash_worker()
+    {
+        _yaffs_parked = true;
+    }
+
+    bool resume_flash_worker(bool in_interrupt = false)
+    {
+        _yaffs_parked = false;
+        if (in_interrupt)
+            return ring_from_isr(_doorbell);
+        ring(_doorbell);
+        return false;
+    }
+
+    bool queue_flash_work(Runner work, void* context)
+        => enqueue(Job(work, context));
+
+    void resume_yaffs_requests()
+    {
+        if (_jobs.length)
+            ring(_doorbell);
+    }
+}
+
+version (fs_yaffs)
+bool yaffs_request_active()
+    => _yaffs_worker && !_yaffs_worker.is_finished();
 
 enum FileCaps : ubyte
 {
@@ -46,6 +88,8 @@ enum FileCaps : ubyte
     format = 1 << 2,
     volume_info = 1 << 3,
     directories = 1 << 4,
+    hard_link = 1 << 5,
+    namespace_sync = 1 << 6,
 }
 
 // execute never blocks; it completes the request exactly once, from any context, now or later.
@@ -88,6 +132,9 @@ FileBackend find_file_backend(const(char)[] name, const(char)[] region, const(ch
     version (fs_tuya_uf)
         if (name == "uf" && region == "uf")
             return tuya_uf_backend();
+    version (fs_yaffs)
+        if (name == "yaffs")
+            return yaffs_backend(region);
     return FileBackend();
 }
 
@@ -101,6 +148,8 @@ FileBackend root_file_backend()
         return spiffs_backend();
     else version (fs_tuya_uf)
         return tuya_uf_backend();
+    else version (fs_yaffs)
+        return yaffs_root_backend();
     else
         return FileBackend();
 }
@@ -130,6 +179,8 @@ template StorageBackend(Backend)
         stop: &stop,
         caps: cast(FileCaps)(
             rename_caps |
+            (__traits(hasMember, Backend, "hard_link") ? FileCaps.hard_link : FileCaps.none) |
+            (__traits(hasMember, Backend, "sync_namespace") ? FileCaps.namespace_sync : FileCaps.none) |
             (__traits(hasMember, Backend, "format") ? FileCaps.format : FileCaps.none) |
             (__traits(hasMember, Backend, "info") ? FileCaps.volume_info : FileCaps.none) |
             (!Backend.flat ? FileCaps.directories : FileCaps.none)),
@@ -143,10 +194,11 @@ template StorageBackend(Backend)
 
     void execute(void* context, ref FileRequest request)
     {
-        run_serially(&run, context, request);
+        if (!enqueue(Job(&run, context, &request)))
+            request.complete(InternalResult.no_memory);
     }
 
-    void run(void*, ref FileRequest request)
+    void run(void*, FileRequest* request)
     {
         Command* c = &request.command();
         size_t bytes;
@@ -186,7 +238,10 @@ template StorageBackend(Backend)
                 result = check(Backend.sync(c.handle.fd));
                 break;
             case CommandKind.stat:
-                result = Backend.stat(c.path, c.attributes.size) ? Result.success : failure(c.path);
+                static if (__traits(hasMember, Backend, "attributes"))
+                    result = Backend.attributes(c.path, *c.attributes) ? Result.success : failure(c.path);
+                else
+                    result = Backend.stat(c.path, c.attributes.size) ? Result.success : failure(c.path);
                 break;
             case CommandKind.rename:
                 static if (has_rename)
@@ -195,8 +250,25 @@ template StorageBackend(Backend)
                     assert(false);
                 break;
             case CommandKind.remove:
-            case CommandKind.remove_directory:
                 result = Backend.remove(c.path) ? Result.success : failure(c.path);
+                break;
+            case CommandKind.remove_directory:
+                static if (__traits(hasMember, Backend, "rmdir"))
+                    result = Backend.rmdir(c.path) ? Result.success : failure(c.path);
+                else
+                    result = Backend.remove(c.path) ? Result.success : failure(c.path);
+                break;
+            case CommandKind.hard_link:
+                static if (__traits(hasMember, Backend, "hard_link"))
+                    result = check(Backend.hard_link(c.path, c.destination));
+                else
+                    assert(false);
+                break;
+            case CommandKind.sync_namespace:
+                static if (__traits(hasMember, Backend, "sync_namespace"))
+                    result = check(Backend.sync_namespace(c.path));
+                else
+                    assert(false);
                 break;
             case CommandKind.create_directory:
                 static if (__traits(hasMember, Backend, "mkdir"))
@@ -214,7 +286,7 @@ template StorageBackend(Backend)
                 break;
             case CommandKind.format:
                 static if (__traits(hasMember, Backend, "format"))
-                    return Backend.format(request);
+                    return Backend.format(*request);
                 else
                     assert(false);
             case CommandKind.volume_info:
@@ -511,7 +583,7 @@ version (unittest)
 
 private:
 
-alias Runner = void function(void* context, ref FileRequest request) nothrow @nogc;
+alias Runner = void function(void* context, FileRequest* request) nothrow @nogc;
 
 struct Job
 {
@@ -529,17 +601,32 @@ version (PreemptibleFileWorker)
     enum worker_stack = 2560;
     __gshared PreemptibleWorker _worker;
 }
+else version (fs_yaffs)
+{
+    __gshared Fibre* _yaffs_worker;
+    __gshared bool _yaffs_parked;
+}
 
-void run_serially(Runner run, void* context, ref FileRequest request)
+bool enqueue(Job job)
 {
     if (_doorbell == ubyte.max)
     {
-        _doorbell = register_doorbell(&step, EventPriority.control);
+        version (fs_yaffs)
+        {
+            _yaffs_worker = cast(Fibre*)alloc(Fibre.sizeof, Fibre.alignof).ptr;
+            if (!_yaffs_worker)
+                return false;
+            emplace(_yaffs_worker, size_t(64 * 1024));
+            _doorbell = register_doorbell(&step, EventPriority.bulk);
+        }
+        else
+            _doorbell = register_doorbell(&step, EventPriority.control);
         version (PreemptibleFileWorker)
             _worker.init(preemptible_worker_port(), worker_stack);
     }
-    _jobs.push_back(Job(run, context, &request));
+    _jobs.push_back(job);
     ring(_doorbell);
+    return true;
 }
 
 void step(MonoTime)
@@ -555,6 +642,22 @@ void step(MonoTime)
                 _current.request.complete(InternalResult.no_memory);
         }
         if (_worker.pending() || _jobs.length)
+            ring(_doorbell);
+    }
+    else version (fs_yaffs)
+    {
+        if (_yaffs_parked || boot_settings_busy())
+            return;
+        if (_yaffs_worker.is_finished())
+        {
+            if (!_jobs.length)
+                return;
+            _current = _jobs.pop_front();
+            _yaffs_worker.recycle(&run_current, null);
+        }
+        start_yaffs_slice();
+        _yaffs_worker.resume();
+        if (!_yaffs_parked && (!_yaffs_worker.is_finished() || _jobs.length))
             ring(_doorbell);
     }
     else if (_jobs.length)
@@ -579,11 +682,11 @@ void run_current(void*)
         import manager.fs : backend_high_water, backend_probe_span, paint_stack, stack_used;
         uint origin;
         size_t top = paint_stack(backend_probe_span);
-        _current.run(_current.context, *_current.request);
+        _current.run(_current.context, _current.request);
         size_t used = stack_used(top, backend_probe_span, cast(size_t)&origin);
         size_t* high = &backend_high_water[_current.request.command().kind];
         *high = used > *high ? used : *high;
     }
     else
-        _current.run(_current.context, *_current.request);
+        _current.run(_current.context, _current.request);
 }

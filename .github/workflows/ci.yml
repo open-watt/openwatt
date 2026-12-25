@@ -216,6 +216,7 @@ jobs:
             size_key: rb760igs
             artifact: rb760igs
             image: kernel
+            yaffs: true
           - platform: ipq4018
             toolchain: arm-none-eabi
             make_args: BOARD=hap-ac2
@@ -223,6 +224,7 @@ jobs:
             size_key: hap-ac2
             artifact: hap-ac2_routerboot
             image: kernel
+            yaffs: true
           - platform: ipq6010
             toolchain: aarch64-none-elf
             make_args: BOARD=hap-ax2
@@ -230,6 +232,7 @@ jobs:
             size_key: hap-ax2
             artifact: hap-ax2_routerboot
             image: kernel
+            yaffs: true
           - platform: rtl8720
             toolchain: arm-none-eabi
             make_args: BOARD=nicemcu-8720-v1
@@ -341,6 +344,11 @@ jobs:
             bin/${{ matrix.build_name || matrix.platform }}_release/${{ matrix.upload_image || matrix.image || 'fw.bin' }}
             bin/${{ matrix.build_name || matrix.platform }}_release/fw.uf2
           ota-path: ${{ matrix.ota_image && format('bin/{0}_release/{1}', matrix.build_name || matrix.platform, matrix.ota_image) || '' }}
+
+      # YAFFS is GPL v2, so this image is only checked. It overwrites the one uploaded above and must stay after it.
+      - name: Build with YAFFS
+        if: matrix.yaffs
+        run: timeout 180 make -j$(nproc) PLATFORM=${{ matrix.platform }} CONFIG=release ${{ matrix.make_args }} FS_BACKEND=yaffs
 
   report-binary-sizes:
     runs-on: ubuntu-latest

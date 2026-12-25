@@ -281,6 +281,13 @@ void show_time(Session session)
     session.write_line(getDateTime());
 }
 
+version (fs_yaffs)
+void restore_firmware(Session session, Nullable!(const(char)[]) revision)
+{
+    import driver.ota_routerboot : select_image = restore_firmware;
+    select_image(session, revision ? revision.value : null);
+}
+
 CommandState reboot(Session session, Nullable!uint bootloader, Nullable!bool netboot, Nullable!bool crash, Nullable!bool hang)
 {
     static if (has_netboot)
@@ -289,6 +296,16 @@ CommandState reboot(Session session, Nullable!uint bootloader, Nullable!bool net
         if (boot_settings_busy())
         {
             session.write_line("reboot: boot settings operation in progress");
+            return null;
+        }
+    }
+    version (fs_yaffs)
+    {
+        import driver.fs : yaffs_request_active;
+        import driver.ota_routerboot : ota_flash_busy;
+        if (ota_flash_busy() || yaffs_request_active())
+        {
+            session.write_line("reboot: firmware or file operation in progress");
             return null;
         }
     }
@@ -339,8 +356,8 @@ version (fs)
 {
     import manager.console.command : CommandCompletionState;
 
-    CommandState fs_info(Session session)
-        => launch(session, FsCommand.Kind.info);
+    CommandState fs_info(Session session, Nullable!(const(char)[]) path)
+        => launch(session, FsCommand.Kind.info, path ? path.value : null);
 
     CommandState fs_write(Session session, const(char)[] name, const(char)[] text)
         => launch(session, FsCommand.Kind.write, name, text);
@@ -564,7 +581,7 @@ nothrow @nogc:
         final switch (_kind)
         {
             case Kind.info:
-                return fs.get_volume_info(_request, null, _info);
+                return fs.get_volume_info(_request, _path[], _info);
             case Kind.write:
                 _transfer.callback = &written;
                 return fs.save_file(_transfer, _path[], _text[]);

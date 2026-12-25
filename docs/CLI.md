@@ -167,17 +167,20 @@ On BK7231N, pass `BK_TUYA_UF_LIB=/path/to/libtuya_iot.a` to build with Tuya UF.
 `/system/fs` provides `info`, `ls`, `read`, `write`, `rm`, `format` and `mount`
 on builds with the `fs` module; on BK7231N the root is a recognized factory UF
 volume. Config saves and boot checkpoints keep two numbered, CRC-checked
-revisions. `info` prints the root mount's backend name, used, total and free
-bytes and its open handles, or `info: not mounted`, `info: filesystem busy`
+revisions. `info [path=<path>]` prints the selected mount's backend name, used,
+total and free bytes, and its open handles. With no path it queries the root.
+It may report `info: not mounted`, `info: filesystem busy`
 while a format runs, or `info: not supported` where the backend reports no
 capacity (the host). `format` erases the root filesystem and prints
 `format: complete` or `format: failed`; it cannot be cancelled, and a backend
 without one prints `format: not supported`.
 `mount fs=<name> mountpoint=<prefix> region=<name>` mounts a flash
-filesystem carried by the build (`littlefs`, `spiffs` or `uf`).
+filesystem carried by the build (`littlefs`, `spiffs`, `uf` or `yaffs`).
 LittleFS takes a filesystem partition name from the platform, SPIFFS takes
 its ESP-IDF partition label, and Tuya UF takes `region=uf` for the board's
 factory volume. For example, `/system/fs/mount fs=littlefs region=storage mountpoint=data/`.
+On the MikroTik boards, a build with `FS_BACKEND=yaffs` mounts the stock YAFFS volumes: `region=firmware` at `/flash` on
+the hEX S and hAP ac², and `region=boot` at `/boot` on the hAP ax², whose main volume is the root.
 With `fs=host`, use `path=<host directory>` in place of `region=`.
 The mount requires exactly one source. Each flash filesystem driver owns
 one volume, and the same host directory cannot be mounted twice.
@@ -192,6 +195,35 @@ directory; any other host directory needs a mount of its own, such as
 after which `/etc/openwatt/cert.pem` is `root/etc/openwatt/cert.pem`. A mount
 the configuration makes serves what it uses afterwards; `--config` is read
 before any mount, so it names a file under the working directory.
+
+On the MikroTik boards, a build with `FS_BACKEND=yaffs` can update itself in flash.
+`/system/update path=<file>` installs an OpenWatt RouterBOOT image and
+reboots when it succeeds. The hEX S and hAP ac² take the built `bootimage` file, the hAP ax² the built `kernel` file.
+To use the HTTP OTA endpoint instead, first run `/system/arm-update sha256=<digest>` for the
+intended image. An arm authorizes one upload.
+
+| Board | Boot file | Mount |
+| --- | --- | --- |
+| hEX S, hAP ac² | `/flash/bootimage` | The whole RouterOS volume at `/flash`. |
+| hAP ax² | `/boot/kernel` | The RouterOS boot volume at `/boot`. The main volume is the root. |
+
+The installer sets RouterBOOT to `flash-then-ethernet` and verifies the new image before selecting
+it. The first install renames the RouterOS image to `<boot file>.original` and keeps it there. The
+replaced OpenWatt image stays as `<boot file>.previous` when there is room. When there is not, the
+installer selects RouterOS while it writes the replacement.
+
+If power fails during such a replacement, the next boot is RouterOS. To retry, netboot an OpenWatt
+image and submit the update again. If power fails while the first install renames the RouterOS image,
+RouterBOOT finds no boot file and requests a network image. Netboot OpenWatt and submit the update
+again; the RouterOS image is intact.
+
+If you upgrade RouterOS after installing OpenWatt, the next update or restore keeps the upgraded image as
+`<boot file>.original`, renaming it like the first install does. If power fails then, recover
+the same way.
+
+`/system/restore` selects the previous OpenWatt image. `/system/restore revision=routeros` selects
+RouterOS and keeps `<boot file>.previous`, or stores the running OpenWatt image there if there is none.
+Either reports completion in the log and takes effect on `/system/reboot`.
 
 `/system/hostname` prints the node's hostname; `/system/set-hostname <name>` sets it, and
 also stamps the log HOSTNAME field.

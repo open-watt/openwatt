@@ -3,15 +3,15 @@
 
 module driver.flash.nor;
 
-import driver.flash : FlashOps, FlashRegion;
-import urt.fibre : aborting, is_in_fibre, fibre_sleep = sleep;
-import urt.system : thread_sleep = sleep;
+import driver.flash : FlashOps, FlashRegion, flash_sleep;
+import urt.fibre : aborting;
 import urt.time : Duration, get_time, msecs, usecs;
 
 nothrow @nogc:
 
 
 enum uint spi_nor_erase_size = 4096;
+enum uint spi_nor_block_size = 64 * 1024;
 
 // A transfer completes before returning and holds chip select across both buffers.
 alias SpiNorTransfer = bool function(void* context, const(ubyte)[] command, ubyte[] response) nothrow @nogc;
@@ -19,12 +19,13 @@ alias SpiNorTransfer = bool function(void* context, const(ubyte)[] command, ubyt
 struct SpiNor
 {
 nothrow @nogc:
-    this(void* context, SpiNorTransfer transfer, uint base, uint size)
+    this(void* context, SpiNorTransfer transfer, uint base, uint size, bool block_erase = false)
     {
         _context = context;
         _transfer = transfer;
         _base = base;
         _size = size;
+        _block_erase = block_erase;
     }
 
     FlashRegion region(bool writable = true)()
@@ -58,6 +59,7 @@ private:
     SpiNorTransfer _transfer;
     uint _base;
     uint _size;
+    bool _block_erase;
     bool _busy;
     bool _needs_ready;
 
@@ -79,11 +81,15 @@ private:
             return false;
         _busy = true;
         scope (exit) _busy = false;
-        for (uint address = _base + offset; length; address += spi_nor_erase_size, length -= spi_nor_erase_size)
+        for (uint address = _base + offset; length; )
         {
-            immutable header = address_command(0x20, address);
-            if (!mutate(header[], 500.msecs, 1.msecs))
+            immutable block = _block_erase && address % spi_nor_block_size == 0 && length >= spi_nor_block_size;
+            immutable header = address_command(block ? 0xD8 : 0x20, address);
+            if (!mutate(header[], block ? 3000.msecs : 500.msecs, 1.msecs))
                 return false;
+            immutable size = block ? spi_nor_block_size : spi_nor_erase_size;
+            address += size;
+            length -= size;
         }
         return true;
     }
@@ -156,10 +162,7 @@ private:
             }
             if (sample_started >= deadline || aborting())
                 return false;
-            if (is_in_fibre())
-                fibre_sleep(interval);
-            else
-                thread_sleep(interval);
+            flash_sleep(interval);
         }
     }
 }
@@ -193,6 +196,8 @@ bool sync(void* context)
 
 unittest
 {
+    import urt.system : thread_sleep = sleep;
+
     struct Chip
     {
         ubyte[3 * spi_nor_erase_size] bytes;
@@ -290,6 +295,45 @@ unittest
     assert(nor.wait_ready(50.msecs, 200.usecs));
     chip.in_progress = true;
     assert(!nor.wait_ready(2.msecs, 200.usecs));
+    chip.in_progress = false;
+
+    auto data = region.slice(spi_nor_erase_size, spi_nor_erase_size);
+    assert(data.size == spi_nor_erase_size && data.erase_size == region.erase_size);
+    assert(region.slice(1, spi_nor_erase_size).size == 0);
+    assert(region.slice(spi_nor_erase_size, region.size).size == 0);
+    assert(!data.erase(0, region.size));
+    written[] = 0xa5;
+    assert(data.program(0, written[]));
+    assert(data.read(0, readback[]) && readback[] == written[]);
+    assert(chip.bytes[2 * spi_nor_erase_size .. 2 * spi_nor_erase_size + written.length] == written[]);
+    assert(chip.bytes[spi_nor_erase_size] == 0xff);
+
+    struct Erases
+    {
+        uint[4] commands;
+        uint count;
+        bool enabled;
+
+        static bool transfer(void* context, const(ubyte)[] command, ubyte[] response) nothrow @nogc
+        {
+            auto erases = cast(Erases*)context;
+            if (command[0] == 0x06)
+                erases.enabled = true;
+            else if (command[0] == 0x05)
+                response[0] = erases.enabled ? write_enabled : 0;
+            else
+            {
+                erases.commands[erases.count++] = command[0] << 24 | command[1] << 16 | command[2] << 8 | command[3];
+                erases.enabled = false;
+            }
+            return true;
+        }
+    }
+    Erases erases;
+    SpiNor blocks = SpiNor(&erases, &Erases.transfer, 0, 3 * spi_nor_block_size, true);
+    assert(blocks.region().erase(spi_nor_block_size - spi_nor_erase_size, spi_nor_block_size + 2 * spi_nor_erase_size));
+    static immutable uint[3] expected = [0x2000_F000, 0xD801_0000, 0x2002_0000];
+    assert(erases.count == 3 && erases.commands[0 .. 3] == expected[]);
 
     SpiNor outside_encoding = SpiNor(&chip, &Chip.transfer, address_limit, spi_nor_erase_size);
     assert(outside_encoding.region().size == 0);

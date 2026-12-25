@@ -217,6 +217,8 @@ void run(void* context, ref FileRequest request)
             break;
         case CommandKind.format:
         case CommandKind.volume_info:
+        case CommandKind.hard_link:
+        case CommandKind.sync_namespace:
             assert(false);
     }
     request.complete(result, bytes, end);
