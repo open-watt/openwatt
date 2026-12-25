@@ -342,7 +342,7 @@ and the panel left outstanding.
 - **BL618 / BL808 M0 I2C/SPI**: field-test the shared I2C0 and SPI0 drivers when peripherals are
   available. Cover I2C repeated starts, NACK, clock stretching and bus recovery, and SPI modes,
   full duplex and GPIO chip-select timing. Add I2C1 and controller-driven SPI chip select when
-  needed. SDMMC and USB CDC still need BL618 backends.
+  needed. USB CDC still needs a BL618 backend.
 - **BL618 radio bring-up**: finish the vendor Wi-Fi adapter and package its RF profile and boot
   image. Verify a cold boot, AP association, DHCP and sustained traffic before dropping the
   UART-based watchdog trace. Station WPA2-PSK, a DHCP lease and bidirectional ICMP passed on an independent
@@ -488,10 +488,6 @@ in #482, #483 or #484 has run on hardware.
 - Tidy: `mt7621/spi.d`'s three-line header, and `spi.d`'s unittest block sits above `private:`.
 
 **SD/MMC (#484)**
-- Add a BL618 SD host backend and read a card on the M0P Dock's native four-bit slot on GPIO10–15.
-  The shared API currently has ESP32 and STM32 backends. Check card identification and sector reads
-  before adding filesystem mounting or writes. The vendor probe returned 113 during the initial
-  application-command handshake with a card of unknown condition. Repeat with a known-good card.
 - A card must be identified and read on ESP32, S3, P4, STM32F4, F7 and H7, covering the F4/F7 DMA
   drain (and 8-byte SCR reads against the INCR4 burst), D0 busy, F7/H7 cache maintenance and the
   card-change debounce on a real socket.
@@ -502,7 +498,7 @@ in #482, #483 or #484 has run on hardware.
   re-arm, close and a cross-core race need an S3 bench run.
 - ESP: no `SDMMC_SLOT_FLAG_INTERNAL_PULLUP` option; the P4's slot-0 LDO is never set up;
   `timeout * blocks` multiplies before the clamp; open's failure path leaves `sdmmc_host_init`
-  undone, and closing the last slot never deinitialises the host; the shim uses IDF's legacy
+  undone; the shim uses IDF's legacy
   `sdmmc_host_*` API, and IDF's own 100 ms data timeout may fire before the caller's bound;
   `TimerCallback` is handed to C as `esp_timer_cb_t` (an ABI pun; an extern(C) type would be exact).
 - STM32H7: the CMDTRANS error path, BUSYD0 sampled at CMDREND (RM0433 samples again 2 SDMMC_CK
@@ -576,9 +572,9 @@ from the build's backend in `FileSystemModule.init`.
   misread as a file. Close each listing before descending, as the profile walk does.
 - **Certificate reload can race a save** of the same files and read a partial file.
 - **Synchronous backends block the main loop per request**: driver.fs runs one littlefs, SPIFFS or
-  UF request per ring of its doorbell, on a `PreemptibleWorker` on BK7231N and bare-metal Cortex-M
-  with `CORTEX_M_PREEMPTIBLE_WORKER`, on the main stack elsewhere (ESP32, BL808). Move BL618 and
-  BL808 onto the E907 port once urt#480 lands; ESP32 could use its FreeRTOS worker task, whose
+  UF request per ring of its doorbell, on a `PreemptibleWorker` on BK7231N, BL618 and bare-metal Cortex-M
+  with `CORTEX_M_PREEMPTIBLE_WORKER`, on the main stack elsewhere (ESP32, BL808). Move BL808
+  onto the E907 port; ESP32 could use its FreeRTOS worker task, whose
   completion already runs off-thread safely.
 - **Flash erase holds off preemption on XIP targets**: the worker parks only where an interrupt can
   land. BL808/BL618 (`bl_common/flash.d`) and RP2350 run each sector's program or erase from RAM
@@ -620,15 +616,12 @@ from the build's backend in `FileSystemModule.init`.
   Move flash-backed UF to `driver.flash` and evaluate the ESP-IDF SPIFFS integration
   separately. A flash translation layer can expose rewritable sectors to FatFs over a
   raw flash region.
-- **Optional FatFs for removable block media**: vendor patched upstream FatFs R0.16 in
-  `third_party/fatfs` and gate its glue and C objects on `fs_fatfs`. Keep the configured root
-  separate from the compiled backend set so LittleFS and an SD mount can coexist. Start with
-  a Linux disk-image workload and the WT99P4C5-S1 SD slot. uRT supplies SD/MMC host commands,
-  so settle the sector provider and worker before enabling a board. Check ESP-IDF FatFs symbol
-  ownership, keep the `manager.fs` reactor free of blocking media I/O, and drain pending I/O
-  before invalidating handles on removal. Resolve the generic remove-first rename and define
-  filename and seek limits before advertising FAT write support. Measure linked flash, RAM,
-  and worker stack with and without the module before enabling it by default.
+- **FatFs on removable media**: bench-test reads, writes and card replacement on the WT99P4C5-S1,
+  measure worker stack under file and directory workloads, and test a card over 2 GB. The P4's
+  slot-0 LDO needs power control in the SD host backend first. Define replacement semantics
+  before adding the rename capability; FatFs refuses to overwrite an existing destination.
+  STM32 has a uRT SD host, but statics and the H7's `MemFlags.dma` heap are out of its DMA's
+  reach, so it needs every transfer bounced through the default heap.
 
 ## Flow-control duplication (2026-10-08)
 

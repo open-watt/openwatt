@@ -86,6 +86,7 @@
     <DCompile Include="src\driver\bl808\ipc_ids.d" />
     <DCompile Include="src\driver\bl808\xram.d" />
     <DCompile Include="src\driver\ble.d" />
+    <DCompile Include="src\driver\block.d" />
     <DCompile Include="src\driver\boards\smartevse\binding.d" />
     <DCompile Include="src\driver\boards\smartevse\display.d" />
     <DCompile Include="src\driver\boards\smartevse\evse.d" />
@@ -102,6 +103,8 @@
     <DCompile Include="src\driver\flash\package.d" />
     <DCompile Include="src\driver\font\render.d" />
     <DCompile Include="src\driver\font\small.d" />
+    <DCompile Include="src\driver\fs\fatfs.d" />
+    <DCompile Include="src\driver\fs\file_worker.d" />
     <DCompile Include="src\driver\fs\flat_directory.d" />
     <DCompile Include="src\driver\fs\host.d" />
     <DCompile Include="src\driver\fs\littlefs.d" />
@@ -133,6 +136,7 @@
     <DCompile Include="src\driver\power\hardware.d" />
     <DCompile Include="src\driver\power\regulator.d" />
     <DCompile Include="src\driver\rtc\pcf85063.d" />
+    <DCompile Include="src\driver\sdmmc.d" />
     <DCompile Include="src\driver\sfp.d" />
     <DCompile Include="src\driver\system.d" />
     <DCompile Include="src\driver\watchdog.d" />

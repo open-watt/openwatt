@@ -467,7 +467,10 @@ nothrow @nogc:
         {
             console.register_command!(fs_format, "format")("/system/fs", this);
             version (Tiny) {} else
+            {
                 console.register_command!(fs_mount, "mount")("/system/fs", this);
+                console.register_command!(fs_unmount, "unmount")("/system/fs", this);
+            }
             console.register_command!(fs_info, "info")("/system/fs", this);
             console.register_command!(fs_write, "write")("/system/fs", this);
             console.register_command!(fs_read, "read")("/system/fs", this);

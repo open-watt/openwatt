@@ -76,11 +76,15 @@ endif
 
 # The backend driver.fs mounts at the root; a board.mk picks another with FS_BACKEND, and a platform with none leaves fs out.
 FS_BACKEND ?= $(if $(filter windows linux ubuntu freebsd,$(OS)),host,$(if $(filter esp% bl808,$(PLATFORM)),littlefs,$(if $(and $(filter bk7231n,$(PLATFORM)),$(BK_TUYA_UF_LIB)),tuya_uf)))
+# FatFs and the SD card driver stay out of the default set: a build names them.
+FS_OPT_IN := $(sort $(filter sdmmc fs_fatfs,$(MODULES) $(WITH) $(PLATFORM_WITH)) $(if $(filter unittest,$(CONFIG)),sdmmc) $(if $(filter unittest/linux,$(CONFIG)/$(OS)),fs_fatfs))
+SDMMC_HOST := $(filter bl618 esp32 esp32-s3 esp32-p4 esp32-p4x,$(PLATFORM))
 FS_MODULES := fs_$(FS_BACKEND) $(if $(filter unittest/linux,$(CONFIG)/$(OS)),fs_littlefs)
 
 # What urt lacks on this platform cannot be selected; a board.mk drops more from its default set with BOARD_WITHOUT.
 override PLATFORM_WITHOUT += $(filter-out $(BOARD_MODULES),routerboot) $(if $(filter 1,$(USE_MBEDTLS))$(filter windows,$(OS)),,aes_gcm) \
-    $(if $(FS_BACKEND),,fs) $(filter-out $(FS_MODULES),fs_host fs_littlefs fs_spiffs fs_tuya_uf) \
+    $(if $(FS_BACKEND)$(filter fs_fatfs,$(FS_OPT_IN)),,fs) $(filter-out $(FS_MODULES),fs_host fs_littlefs fs_spiffs fs_tuya_uf) \
+    $(if $(SDMMC_HOST)$(filter unittest,$(CONFIG)),,sdmmc) $(if $(or $(SDMMC_HOST),$(and $(filter linux ubuntu,$(PLATFORM)),$(filter host,$(FS_BACKEND)))),,fs_fatfs) \
     $(if $(filter windows linux ubuntu,$(OS))$(filter bk7231n bk7231t bl808 esp32 esp32-s2 esp32-s3 esp32-s31 esp32-c2 esp32-c3 esp32-c5 esp32-c6,$(PLATFORM))$(filter bl618:1,$(PLATFORM):$(BL618_WIFI_ADAPTER)),,wifi_radio) \
     $(if $(filter windows,$(OS))$(filter bk7231t,$(PLATFORM)),wifi_ap)
 
@@ -95,6 +99,8 @@ LEGACY_BARRED = $(if $(filter 0,$(MODBUS)),modbus) $(if $(filter 0,$(HTTP_CLIENT
     $(if $(filter 0,$(HTTP_FILESERVER)),http_files) $(if $(filter 0,$(IPV6)),inet6) \
     $(if $(filter 0,$(GATEWAY)),ip_forward ipv6_ra dhcp_server) $(if $(filter 0,$(RDP)),rdp) \
     $(if $(filter 0,$(SFP)),sfp) $(if $(filter 1,$(HEADLESS)),shell)
+
+FS_OPT_IN_BARRED := $(filter-out $(FS_OPT_IN) $(if $(filter fs_fatfs,$(FS_OPT_IN)),sdmmc),fs_fatfs sdmmc)
 
 mod_comma := ,
 MOD_SELECTORS := MODULES WITH WITHOUT BOARD BOARD_MODULES BOARD_WITHOUT PLATFORM_WITHOUT TINY FEATURES HEADLESS MODBUS HTTP_CLIENT HTTP_FILESERVER IPV6 GATEWAY RDP SFP
@@ -116,7 +122,7 @@ else
     MOD_LEGACY_BARRED := $(if $(LEGACY_CLI),$(LEGACY_BARRED))
 endif
 $(call mod_root,with,WITH,$(WITH))
-$(call mod_resolve,$(MOD_ROOTS) with,$(call mod_members,$(WITHOUT)) $(PLATFORM_WITHOUT) $(filter-out $(WITH),$(filter-out $(PLATFORM_WITH),$(MOD_LEGACY_BARRED)) $(call mod_members,$(BOARD_WITHOUT))))
+$(call mod_resolve,$(MOD_ROOTS) with,$(call mod_members,$(WITHOUT)) $(PLATFORM_WITHOUT) $(FS_OPT_IN_BARRED) $(filter-out $(WITH),$(filter-out $(PLATFORM_WITH),$(MOD_LEGACY_BARRED)) $(call mod_members,$(BOARD_WITHOUT))))
 $(mod_report)
 
 $(foreach m,$(mod_uncarried),$(warning module $m adapts to $(subst $(mod_space), or ,$(MOD_CARRIERS_$m)) and none is selected; it does nothing))
