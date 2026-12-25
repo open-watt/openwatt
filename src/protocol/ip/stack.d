@@ -284,13 +284,14 @@ nothrow @nogc:
         }
 
         IPv6Route best_rt = null;
-        ubyte best_prefix = 0;
+        ubyte best_prefix;
+        BaseInterface connected = resolve_connected_iface_v6(dst, best_prefix);
         foreach (rt; Collection!IPv6Route().values)
         {
             if (!rt.destination.contains(dst))
                 continue;
             ubyte plen = rt.destination.prefix_len;
-            if (!route_preferred(plen, rt.distance, best_rt !is null, best_prefix, best_rt ? best_rt.distance : 0))
+            if (!route_preferred(plen, rt.distance, best_rt || connected, best_prefix, best_rt ? best_rt.distance : 0))
                 continue;
             best_rt = rt;
             best_prefix = plen;
@@ -306,18 +307,17 @@ nothrow @nogc:
                 IPv6Addr next = best_rt.gateway != IPv6Addr.any ? best_rt.gateway : dst;
                 BaseInterface egress = best_rt.out_interface;
                 if (!egress && best_rt.gateway != IPv6Addr.any && !best_rt.gateway.is_link_local)
-                    egress = resolve_connected_iface_v6(best_rt.gateway);
+                {
+                    ubyte prefix;
+                    egress = resolve_connected_iface_v6(best_rt.gateway, prefix);
+                }
                 if (egress)
                     best = RouteResult6(RouteResult6.Kind.forward, egress, next);
             }
         }
 
-        // Same implicit-connected fallback HACK as v4; resolve both together.
-        if (best.kind == RouteResult6.Kind.none)
-        {
-            if (BaseInterface egress = resolve_connected_iface_v6(dst))
-                best = RouteResult6(RouteResult6.Kind.forward, egress, dst);
-        }
+        if (best.kind == RouteResult6.Kind.none && connected)
+            best = RouteResult6(RouteResult6.Kind.forward, connected, dst);
 
         version (DebugIPRoute)
         {
@@ -722,12 +722,17 @@ private:
     }
 
     static if (has!"inet6")
-    BaseInterface resolve_connected_iface_v6(IPv6Addr ip)
+    BaseInterface resolve_connected_iface_v6(IPv6Addr ip, out ubyte prefix)
     {
+        BaseInterface best;
         foreach (a; Collection!IPv6Address().values)
-            if (a.address.contains(ip))
-                return a.iface;
-        return null;
+        {
+            if (!a.iface || !a.iface.link_up || !a.address.contains(ip) || (best && a.address.prefix_len <= prefix))
+                continue;
+            best = a.iface;
+            prefix = a.address.prefix_len;
+        }
+        return best;
     }
 
     bool is_connected_on_iface(IPAddr ip, BaseInterface iface)
@@ -1048,6 +1053,7 @@ unittest
     {
         import urt.mem : free;
         import manager.base : ObjectFlags;
+        import manager.expression : NamedArgument;
         import protocol.ip : pseudo_header_checksum_v6;
 
         static class Link : EthernetStation
@@ -1063,6 +1069,11 @@ unittest
                 super(collection_type_info!Link, id, flags);
                 _state = State.running;
                 set_l2mtu(1280 + 14);
+                plug(true);
+            }
+            void plug(bool up)
+            {
+                _status.link_status = up ? LinkStatus.up : LinkStatus.down;
             }
             override void medium_tx(Packet* packet)
             {
@@ -1088,6 +1099,29 @@ unittest
         address.address = IPv6NetworkAddress(local, 64);
         address.iface = ingress;
         IPStack stack;
+
+        IPv6Route route_via(string name, string prefix)
+        {
+            IPv6NetworkAddress network;
+            assert(network.fromString(prefix) == prefix.length);
+            return Collection!IPv6Route().create(name, ObjectFlags.none, NamedArgument("destination", network), NamedArgument("out-interface", cast(BaseInterface)egress));
+        }
+        IPv6Route everything = route_via("icmp6-test-default", "::/0");
+        assert(stack.route_lookup_v6_dst(source).out_iface is ingress, "a connected prefix beats the default route");
+        ingress.plug(false);
+        RouteResult6 around = stack.route_lookup_v6_dst(source);
+        assert(around.out_iface && around.out_iface !is ingress);
+        ingress.plug(true);
+        IPv6Route tie = route_via("icmp6-test-tie", "2001:db8:1::/64");
+        assert(stack.route_lookup_v6_dst(source).out_iface is ingress);
+        IPv6Route longer = route_via("icmp6-test-longer", "2001:db8:1::/96");
+        assert(stack.route_lookup_v6_dst(source).out_iface is egress);
+        foreach (rt; [ tie, longer, everything ])
+        {
+            Collection!IPv6Route().remove(rt);
+            free(rt);
+        }
+
         ubyte[6] mac = [2, 0, 0, 0, 0, 1];
         stack.neighbour_v6.learn(source, ingress, mac[]);
         stack.neighbour_v6.learn(destination, egress, mac[]);
