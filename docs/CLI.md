@@ -71,6 +71,7 @@ recoverable plaintext. Missing secrets must be re-entered.
 - STM32 reports its reset pin, so a press reads as a power-on.
 - The BL808 cannot name a watchdog reset.
 - AmebaD (RTL8720) reads a reset-pin press as a power-on.
+- BK7258 cannot tell a reset-pin press from a watchdog reset.
 
 ### Configuration property round trips
 
@@ -615,8 +616,8 @@ Additional commands:
 - RP2350: the gap is fixed at 32 bit times, 3.2 characters at 8N1.
 - ESP32: RS-485 is ESP-IDF's half-duplex mode on the RTS pin. The gap counts whole characters.
 - MT7621: the gap is fixed at four characters.
-- BL808, BL618, BK7231 and MT7621 take their default pins only, without RS-485; of them only BK7231
-  takes hardware flow control. BK7231 runs no slower than about 3.2 kbaud and offers no `rx-gap`.
+- BL808, BL618, BK7231, BK7258 and MT7621 take their default pins only, without RS-485; of them only
+  BK7231 takes hardware flow control. BK7231 runs no slower than about 3.2 kbaud and offers no `rx-gap`.
 - Linux opens a port with low latency, which takes an FTDI adapter's read timer from 16 ms to 1.
   Windows leaves it at the driver's setting.
 

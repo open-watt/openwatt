@@ -35,6 +35,7 @@ TARGETS = {
     "bl618": "`PLATFORM=bl618`, M0P base firmware image and static RAM.",
     "bl808": "`PLATFORM=bl808`, combined M0+D0 flash image and M0 static RAM.",
     "nicemcu-8720-v1": "`BOARD=nicemcu-8720-v1`, KM4 `km4_image2.bin` and static RAM.",
+    "nicemcu-wb5e": "`BOARD=nicemcu-wb5e`, packed `app.bin` and static RAM.",
     "rp2350": "`PLATFORM=rp2350`, raw `fw.bin`.",
     "hap-ax2": "`BOARD=hap-ax2`, stripped RouterBOOT `kernel` ELF.",
     "hap-ac2": "`BOARD=hap-ac2`, stripped RouterBOOT `kernel` ELF.",
