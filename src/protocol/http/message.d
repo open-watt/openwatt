@@ -147,7 +147,7 @@ nothrow @nogc:
     {
         foreach (ref h; headers)
         {
-            if (h.key[] == name[])
+            if (h.key[].ieq(name))
                 return h.value;
         }
         return String();
@@ -245,7 +245,7 @@ nothrow @nogc:
 
                 // the round-trip of the format side, which emits these as Authorization
                 String auth = message.header("Authorization");
-                if (auth.length > 6 && auth[0 .. 6] == "Basic ")
+                if (auth.length > 6 && auth[0 .. 6].ieq("Basic "))
                 {
                     char[256] decode_buf = void;
                     ptrdiff_t len = base64_decode(auth[6 .. $], decode_buf[]);

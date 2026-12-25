@@ -1145,6 +1145,54 @@ unittest
     line.deactivate();
 }
 
+unittest
+{
+    static struct Sink
+    {
+    nothrow @nogc:
+        uint heads, messages;
+        size_t length;
+        bool credentials;
+
+        int head(ref const HTTPMessage, out StreamingChunkHandler)
+        {
+            ++heads;
+            return 0;
+        }
+        int take(ref const HTTPMessage message)
+        {
+            ++messages;
+            length = message.content.length;
+            credentials = message.username == "a" && message.password == "b";
+            return 0;
+        }
+    }
+
+    Line line = alloc!Line(CID(1));
+    scope (exit) free(line);
+    line.activate();
+    scope (exit) line.deactivate();
+    Sink sink;
+
+    int parse(scope const(char)[][] parts...)
+    {
+        sink = Sink();
+        HTTPParser parser = HTTPParser(&sink.take);
+        parser.headers_ready_handler = &sink.head;
+        int result;
+        foreach (part; parts)
+        {
+            result = parser.feed(cast(const(ubyte)[])part, line);
+            if (result != 0)
+                break;
+        }
+        return result;
+    }
+
+    // header names match in any case, as do the coding and the auth scheme
+    assert(parse("POST / HTTP/1.1\r\ncontent-length: 3\r\nAUTHORIZATION: basic YTpi\r\n\r\nabc") == 0 && sink.messages == 1 && sink.length == 3 && sink.credentials);
+}
+
 // an upgrade is answered whatever the client offers with it, and nothing it sends reaches an assert
 version (unittest) version (websocket)
 public void test_ws_upgrade()
@@ -1201,6 +1249,7 @@ public void test_ws_upgrade()
         const(char)[] refused = request(http, tconcat(upgrade, key, bad, "\r\n"), answer);
         assert(refused.startsWith("HTTP/1.1 426 ") && refused.contains("Sec-WebSocket-Version: 13\r\n"));
     }
+    assert(request(http, "GET /ws HTTP/1.1\r\nupgrade: WebSocket\r\nconnection: upgrade\r\nSec-Websocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nsec-websocket-version: 13\r\n\r\n", answer).startsWith("HTTP/1.1 101 "));
 
     // a body the parser cannot decode, or one that would outgrow the limit, closes the connection
     foreach (const(char)[] encoding; ["deflate", "br", "x-unknown"])

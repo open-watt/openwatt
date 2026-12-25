@@ -797,7 +797,7 @@ private:
 
     int handle_request(ref const HTTPMessage request, ref Stream stream, const(ubyte)[] leftover)
     {
-        if (request.header("Upgrade") == "websocket")
+        if (request.header("Upgrade")[].ieq("websocket"))
         {
             version (DebugWebSocket)
                 log.trace("upgrade request on ", stream.name,
