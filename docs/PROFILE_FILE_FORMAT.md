@@ -21,6 +21,8 @@ reg: address, type[/access], units, desc: id, display_units, sample_frequency, "
     [valuedesc: "Display 1", "Display 2", ...]
 ```
 
+A value must fit in one request: at most 125 registers, or 123 if it is writable. A longer one is refused with a warning.
+
 **Examples**:
 ```conf
 reg: 30000, f32, V,         desc: voltage, V, realtime, "Voltage"
@@ -63,6 +65,8 @@ device-template:
 ```
 aa55: function, offset, type, units, desc: id, display_units, sample_frequency, "description"
 ```
+
+A response carries at most 255 bytes. A value that would end beyond that is refused with a warning.
 
 **Examples**:
 ```conf

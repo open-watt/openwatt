@@ -119,9 +119,11 @@ nothrow @nogc:
     Profile* profile;
     const(char)[] element_id;
 
+    // max_span is the room a message has for the value; span means nothing if that is above 255
     bool compile_value(const(char)[] type, const(char)[] following, ref const LayoutContext ctx,
-                       out ushort desc_index, out ubyte span)
+                       out ushort desc_index, out ubyte span, uint max_span = ubyte.max)
     {
+        desc_index = ushort.max;
         const(char)[] units = following;
         const(char)[] value_type = type.split!('/', false);
         Access access = type.parse_access();
@@ -147,6 +149,7 @@ nothrow @nogc:
         float pre_scale = 1;
         const(VoidEnumInfo)* ei = null;
         SampleDesc desc;
+        char[64] spelled = void;
         if (units.length && !has_ref)
         {
             // legacy two-column spellings: enum names and dt formats ride the units column
@@ -159,22 +162,17 @@ nothrow @nogc:
             }
             else if (type.startsWith("dt"))
             {
-                char[64] spelled = void;
                 size_t len = type.length + 1 + units.length;
-                if (len <= spelled.length)
+                if (len > spelled.length)
                 {
-                    spelled[0 .. type.length] = type[];
-                    spelled[type.length] = ':';
-                    spelled[type.length + 1 .. len] = units[];
-                    if (compile_spec(spelled[0 .. len], ctx, unit, 1, null, &resolve, desc))
-                    {
-                        desc_index = register_desc(desc);
-                        span = desc.enc.wire_bytes;
-                        return true;
-                    }
+                    writeWarning("Invalid date_time format: ", units);
+                    return false;
                 }
-                writeWarning("Invalid date_time format: ", units);
-                return false;
+                spelled[0 .. type.length] = type[];
+                spelled[type.length] = ':';
+                spelled[type.length + 1 .. len] = units[];
+                type = spelled[0 .. len];
+                units = null;
             }
         }
         if (units.length)
@@ -183,13 +181,14 @@ nothrow @nogc:
             if (taken != units.length)
                 writeWarning("Invalid units '", units, "' for element: ", element_id);
         }
-        if (!compile_spec(type, ctx, unit, pre_scale, ei, &resolve, desc))
+        uint bytes;
+        if (!compile_spec(type, ctx, unit, pre_scale, ei, &resolve, desc) || (bytes = wire_span(desc, type)) > max_span)
         {
-            writeWarning("Invalid data type '", type, "' for element: ", element_id);
+            writeWarning("Invalid or oversized data type '", type, "' for element: ", element_id);
             return false;
         }
         desc_index = register_desc(desc);
-        span = wire_span(desc, type);
+        span = cast(ubyte)bytes;
         return true;
     }
 
@@ -199,6 +198,8 @@ nothrow @nogc:
     ushort add_string(const(char)[] s)
         => _strings ? _strings.add_string(s) : 0;
 
+    Access access() const
+        => _element ? _element.access : Access.read;
     void access(Access value)
     {
         if (_element)
@@ -748,6 +749,8 @@ unittest
         assert(d.fmt.type == ValueType.char_ && wire_span(d, "str8") == 8);
         assert(compile_spec("u8[8]", stream_le_context, ScaledUnit(), 1, null, null, d));
         assert(wire_span(d, "u8[8]") == 8);
+        assert(compile_spec("u16[128]", stream_le_context, ScaledUnit(), 1, null, null, d));
+        assert(wire_span(d, "u16[128]") == 256);
         assert(compile_spec("dt48:yymmddhhmmss", stream_le_context, ScaledUnit(), 1, null, null, d));
         assert(wire_span(d, "dt48:yymmddhhmmss") == 6);
     }
@@ -1842,7 +1845,7 @@ ref Profile.RootBlock root_block(Profile* p, uint kind)
 }
 
 // the wire byte span a compiled desc reads; strN's numeral is the field's char count
-ubyte wire_span(ref const SampleDesc desc, const(char)[] spec)
+uint wire_span(ref const SampleDesc desc, const(char)[] spec)
 {
     if (const(Encoding)* enc = desc.enc)
         return enc.wire_bytes;
@@ -1853,10 +1856,10 @@ ubyte wire_span(ref const SampleDesc desc, const(char)[] spec)
         size_t i = 3;   // char_ only compiles from the str family
         while (i < spec.length && spec[i].is_numeric)
             n = n*10 + (spec[i++] - '0');
-        return cast(ubyte)n;
+        return n;
     }
     uint count = fmt.count ? fmt.count : 1;
-    return cast(ubyte)(desc.layout.container_bytes * count);
+    return desc.layout.container_bytes * count;
 }
 
 size_t cache_len(size_t str_len) pure
