@@ -48,7 +48,7 @@ Listeners spawn peers. `/sync/udp-server` owns one listening RDP endpoint per se
 endpoint and spawns a dynamic peer for each session a remote opens; the peer is destroyed when its
 session closes, which an idle session's probe detects when the remote vanishes. `/sync/ws-server` binds a
 `uri=` on an HTTP server and spawns one peer per accepted WebSocket, destroyed when the socket
-closes. Every discovery domain owns a dynamic, temporary UDP server as its exclusive child, which
+closes; removing the peer closes the socket. Every discovery domain owns a dynamic, temporary UDP server as its exclusive child, which
 listens on the domain's `sync-port` (default 4827) at its addresses and interfaces only while this
 node is an authority; announcements keep their own socket on the discovery port (4826) and carry
 the sync port while the listener is open, so a member dials the beacon's address on the port it

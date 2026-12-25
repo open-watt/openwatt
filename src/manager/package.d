@@ -1695,8 +1695,9 @@ static if (has!"automation" || has!"mqtt" || has!"websocket") unittest
     }
     version (websocket)
     {
-        import protocol.http.websocket : test_client_restart;
+        import protocol.http.websocket : test_client_restart, test_ended_socket;
         test_client_restart();
+        test_ended_socket();
     }
     version (UseInternalIPStack) version (inet6)
     {

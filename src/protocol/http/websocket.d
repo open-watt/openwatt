@@ -241,7 +241,10 @@ protected:
             send_close(1001); // going away
         detach_stream();
         if (_is_server && _stream && _stream.running)
+        {
             _stream.destroy();   // the per-connection socket serves only this session
+            _stream = null;      // the reference is by name, and the next connection may take it
+        }
         if (_handshake_parser)
         {
             free(_handshake_parser);
@@ -1076,23 +1079,24 @@ unittest
 }
 
 
+version (unittest)
+private final class TestLine : Stream
+{
+    enum type_name = "ws-test-line";
+nothrow @nogc:
+    ~this() {}
+    this(CID id, ObjectFlags flags = ObjectFlags.none)
+    {
+        super(collection_type_info!TestLine, id, flags);
+    }
+    override ptrdiff_t transmit(const(void)[] data)
+        => data.length;
+}
+
 unittest
 {
-    static final class Line : Stream
-    {
-        enum type_name = "ws-test-line";
-    nothrow @nogc:
-        ~this() {}
-        this(CID id, ObjectFlags flags = ObjectFlags.none)
-        {
-            super(collection_type_info!Line, id, flags);
-        }
-        override ptrdiff_t transmit(const(void)[] data)
-            => data.length;
-    }
-
     // an accepted socket destroyed before it starts still closes its connection
-    ObjectRef!Line line = Collection!Line().create("ws-test-line");
+    ObjectRef!TestLine line = Collection!TestLine().create("ws-test-line");
     WebSocket ws = Collection!WebSocket().create("ws-test-unstarted", ObjectFlags.dynamic);
     ws._stream = line.get;
     ws._is_server = true;
@@ -1100,5 +1104,26 @@ unittest
     ws.destroy();
     Collection!BaseInterface().update_all();
     assert(!line.get, "the connection outlived its socket");
+    Collection!Stream().update_all();
+}
+
+// an accepted socket that has ended must not take down the next connection to use the name
+version (unittest)
+public void test_ended_socket()
+{
+    WebSocket ws = Collection!WebSocket().create("ws-test-ended", ObjectFlags.dynamic);
+    ObjectRef!TestLine line = Collection!TestLine().create("ws-test-line");
+    ws._stream = line.get;
+    ws._is_server = true;
+    ws.shutdown();
+    Collection!Stream().update_all();
+    assert(!line.get);
+
+    line = Collection!TestLine().create("ws-test-line");
+    Collection!Stream().update_all();
+    ws.destroy();
+    Collection!BaseInterface().update_all();
+    assert(line && line.running, "a finished socket closed the next connection");
+    line.destroy();
     Collection!Stream().update_all();
 }
