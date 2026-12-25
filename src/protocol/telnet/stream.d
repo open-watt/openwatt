@@ -451,6 +451,12 @@ private:
 
     void inner_state_change(ActiveObject, StateSignal signal)
     {
+        if (signal == StateSignal.destroyed)
+        {
+            _inner.release_tx_handler(&provide_tx_page);
+            _inner.release_rx_handler(&inner_rx);
+            _subscribed = false;
+        }
         if (signal != StateSignal.offline)
             return;
 

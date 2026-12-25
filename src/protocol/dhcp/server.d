@@ -237,6 +237,8 @@ private:
     {
         if (signal == StateSignal.offline)
             restart();
+        else if (signal == StateSignal.destroyed)
+            _subscribed = false;
     }
 
     void incoming_packet(const(Packet)* pkt, BaseInterface, PacketDirection dir, void* user_data)

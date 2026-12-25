@@ -186,6 +186,8 @@ private:
     {
         if (signal == StateSignal.link_down)
             restart();
+        else if (signal == StateSignal.destroyed)
+            _subscribed = false;
     }
 
     void abandon(const(char)[] why)
