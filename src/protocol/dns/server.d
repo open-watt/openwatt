@@ -69,7 +69,11 @@ final class DNSServer : ActiveObject
                                  Prop!("domain", domain),
                                  Prop!("cache-size", cache_size),
                                  TLSProperties,
-                                 HTTPProperties);
+                                 HTTPProperties,
+                                 Prop!("queries", queries, "traffic", "d"),
+                                 Prop!("cached", cached, "traffic", "d"),
+                                 Prop!("blocked", blocked, "traffic", "d"),
+                                 Prop!("failed", failed, "traffic", "d"));
 nothrow @nogc:
 
     ~this()
@@ -187,6 +191,15 @@ nothrow @nogc:
             restart();
         }
     }
+
+    uint queries() const pure
+        => _queries;
+    uint cached() const pure
+        => _cached;
+    uint blocked() const pure
+        => _blocked;
+    uint failed() const pure
+        => _failed;
 
     void list_cached(ref Table table)
     {
@@ -381,6 +394,10 @@ private:
     UDPEndpoint* _udp6;
     Array!(Pending*) _pending;
     Array!CachedReply _cache;
+    uint _queries;
+    uint _cached;
+    uint _blocked;
+    uint _failed;
 
     version (tcp)
     {
@@ -396,6 +413,12 @@ private:
     }
     version (tls)
         Array!(ObjectRef!Certificate) _certificates;
+
+    void count(string property)(ref uint counter)
+    {
+        ++counter;
+        mark_set!(typeof(this), property)();
+    }
 
     bool enabled(NSProtocol p) const pure
         => (_protocols & (1 << p)) != 0;
@@ -458,6 +481,7 @@ private:
         if (q.class_ != DNSClass.IN)
             return refuse(client, rd.flags, DNSRCode.refused);
 
+        count!"queries"(_queries);
         const(ubyte)[] owner = name[0 .. name_at(message, q.name, name[])];
         LocalAnswer local;
         ubyte[max_local_reply] room = void;
@@ -475,6 +499,8 @@ private:
             target = local.target;
             owner = name[0 .. name_at(answer.data, target, name[])];
         }
+        if (local.code == DNSRCode.name_error)
+            count!"blocked"(_blocked);
         client.unchecked = (rd.flags & DNSFlags.CD) != 0;
         ubyte[max_query] buffer = void;
         DNSWriter w = DNSWriter(buffer[], 0, cast(ushort)(DNSFlags.RD | (client.unchecked ? DNSFlags.CD : 0)));
@@ -501,10 +527,13 @@ private:
             client.route = client.route * 31 + server.toHash();
         const(ubyte)[] aliases = target ? answer.message() : null;
         MonoTime now = getTime();
-        CachedReply* hit = client.unchecked || ask_links ? null : cached(upstream, client);
+        CachedReply* hit = client.unchecked || ask_links ? null : find_cached(upstream, client);
         uint age = hit ? cast(uint)(now - hit.stored).as!"seconds" : 0;
         if (hit && (age < hit.ttl || now < hit.retry))
+        {
+            count!"cached"(_cached);
             return reply(client, aliases, hit.message, upstream, age);
+        }
 
         if (_pending.length == max_pending)
             return refuse(client, rd.flags, DNSRCode.server_failure);
@@ -585,8 +614,9 @@ private:
         Array!ubyte aliases = pending.aliases.move;
         Array!ubyte stale = pending.stale.move;
         detach(pending);
-        if (CachedReply* kept = cached(stale[], client))
+        if (CachedReply* kept = find_cached(stale[], client))
             kept.retry = getTime() + stale_retry;
+        count!"cached"(_cached);
         reply(client, aliases[], stale[], stale[], 0);
     }
 
@@ -683,6 +713,8 @@ private:
 
     void send(ref Client client, const(ubyte)[] framed)
     {
+        if ((framed[5] & DNSFlags.RCODE) == DNSRCode.server_failure && (client.endpoint || client.stream))
+            count!"failed"(_failed);
         if (client.endpoint)
             client.endpoint.sendto(framed[2 .. $], client.address);
         else if (Stream stream = client.stream.get)
@@ -701,7 +733,7 @@ private:
         }
     }
 
-    CachedReply* cached(const(ubyte)[] query, ref const Client client)
+    CachedReply* find_cached(const(ubyte)[] query, ref const Client client)
     {
         const(ubyte)[] question = query[12 .. question_end(query)];
         foreach (ref c; _cache[])
@@ -712,7 +744,7 @@ private:
 
     void store(const(ubyte)[] message, uint ttl, ref const Client client)
     {
-        if (CachedReply* old = cached(message, client))
+        if (CachedReply* old = find_cached(message, client))
             drop_cached(old - &_cache[0]);
         if (!ttl || !_cache_size || message.length > max_udp_reply)
             return;
@@ -1263,7 +1295,12 @@ public void test_dns_server()
         rule("ring2", false, NamedArgument("alias", "ring")) ];
     foreach (r; rules)
         assert(r && !(r.flags & ObjectFlags.invalid));
+    uint[4] counted()
+        => [ server.queries, server.cached, server.blocked, server.failed ];
+    uint[4] before = counted();
     assert(answered(ask(ad), "\xAB\xE0\x85\x83\x00\x01\x00\x00"));
+    assert(answered(ask(typo), "\xAB\xD2\x85\x83"));
+    assert(counted() == [ before[0] + 2, before[1], before[2] + 1, before[3] ], "an unknown local name is not a blocked one");
     assert(answered(ask(good), "\xAB\xE1\x85\x80\x00\x01\x00\x01") && link.frame[$ - 4 .. $] == [ 192, 0, 2, 8 ], "the longer entry decides");
     assert(answered(ask(files), "\xAB\xE2\x85\x80\x00\x01\x00\x02") && link.frame[$ - 4 .. $] == [ 192, 0, 2, 7 ] && leads(link, "files nas.lan A"));
     assert(answered(ask(front), "\xAB\xE7\x85\x80\x00\x01\x00\x03") && leads(link, "front files.lan nas.lan A"));
@@ -1352,6 +1389,7 @@ public void test_dns_server()
     assert(answered(sent(), "\xAB\xCD\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00\x04hOsT") && old_address(link, stale_ttl) && !server._pending.length);
     assert(answered(ask(with_edns), "\xAB\xCE\x81\x80\x00\x01\x00\x01"), "not every client has to wait for the servers to fail again");
     expire();
+    before = counted();
     ask(query);
     Array!ubyte refresh = link.frame;
     server._pending[0].overdue(getTime());
@@ -1361,6 +1399,7 @@ public void test_dns_server()
     link.frame.clear();
     assert(!sent().length && !server._pending.length, "the client has its answer");
     assert(answered(ask(query), "\xAB\xCD\x81\x80\x00\x01\x00\x01") && link.frame[$ - 1] == 0x51 && server._cache.length == 1);
+    assert(counted() == [ before[0] + 2, before[1] + 2, before[2], before[3] ]);
     expire();
     ask(query);
     link.reply(3, null, upstream);
@@ -1370,8 +1409,10 @@ public void test_dns_server()
     sent();
     server._cache[0].stored = getTime() - (max_stale + 61).seconds;
     ask(query);
+    before = counted();
     fail();
     assert(answered(sent(), "\xAB\xCD\x81\x82"), "too old");
+    assert(counted() == [ before[0], before[1], before[2], before[3] + 1 ]);
     server.flush_cache();
     ask(away);
     link.reply(0, answer, office);

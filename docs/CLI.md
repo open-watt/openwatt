@@ -1554,6 +1554,10 @@ Built with `dns_server`.
 | `certificates` | none | Certificates for `dot`, which needs at least one. |
 | `doh-server` | none | HTTP server that carries `doh`, which needs one. Anyone who can reach it may ask. |
 | `doh-uri` | `/dns-query` | Path that answers. |
+| `queries` | | Questions received. Read only, as are the next three. |
+| `cached` | | How many of them were answered with a kept reply. |
+| `blocked` | | How many asked for a blocked name. |
+| `failed` | | How many were told that the server failed, mostly because no outside server answered. |
 
 These names are answered locally, forwards and in reverse: entries in `/protocol/dns/static`, the
 hostnames of DHCPv4 leases, this device's hostname and `localhost`. A name without dots belongs to
