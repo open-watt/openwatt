@@ -125,7 +125,7 @@ nothrow @nogc:
     size_t contentLength;           // Length of the body, if applicable
     Array!ubyte content;            // Optional body for POST/PUT requests
     String content_type;            // Content-Type of the body
-    String content_encoding;        // Content-Encoding of the body (e.g., "gzip", "deflate")
+    String content_encoding;        // Content-Encoding of the body (e.g., "gzip")
 
     Array!HTTPParam headers;        // Array of additional headers
     Array!HTTPParam query_params;   // Query parameters
@@ -147,7 +147,7 @@ nothrow @nogc:
     {
         foreach (ref h; headers)
         {
-            if (h.key[] == name[])
+            if (h.key[].ieq(name))
                 return h.value;
         }
         return String();
@@ -193,6 +193,7 @@ nothrow @nogc:
     size_t chunk_data_remaining;
     ubyte chunk_trailer_remaining;
     Flags flags;
+    ubyte num_fields;
 
     size_t max_buffered_body;
 
@@ -235,17 +236,20 @@ nothrow @nogc:
 
             case ParseState.ReadingHeaders:
             case ParseState.ReadingTailHeaders:
-                int r = read_headers(msg, message);
+                int r = read_headers(msg);
                 if (r < 0)
                     return -1;
                 else if (r == 0)
                     break;
 
+                if (state == ParseState.ReadingTailHeaders)
+                    goto message_done;
+
                 message.content_type = message.header("Content-Type");
 
                 // the round-trip of the format side, which emits these as Authorization
                 String auth = message.header("Authorization");
-                if (auth.length > 6 && auth[0 .. 6] == "Basic ")
+                if (auth.length > 6 && auth[0 .. 6].ieq("Basic "))
                 {
                     char[256] decode_buf = void;
                     ptrdiff_t len = base64_decode(auth[6 .. $], decode_buf[]);
@@ -257,29 +261,14 @@ nothrow @nogc:
                     }
                 }
 
-                if (state == ParseState.ReadingTailHeaders || message.method == HTTPMethod.HEAD)
+                if (!read_framing())
+                    return -1;
+
+                if (message.method == HTTPMethod.HEAD)
+                {
+                    if (chunk_data_remaining != 0 || (flags & Flags.Chunked))
+                        return -1;
                     goto message_done;
-
-                if (message.header("Transfer-Encoding") == "chunked")
-                {
-                    flags |= Flags.Chunked;
-                }
-                else
-                {
-                    String val = message.header("Content-Length");
-                    if (val)
-                    {
-                        bool success;
-                        size_t contentLen = val[].parse_int_fast(success);
-                        if (!success)
-                            return -1;
-                        message.contentLength = contentLen;
-                        chunk_data_remaining = contentLen;
-                    }
-
-                    // no Content-Length and not chunked -> no body.
-                    // per RFC 7230 section 3.3.3, requests without either are treated as having no body
-                    // (responses would read-until-close, but the parser is request-oriented here).
                 }
 
                 if (headers_ready_handler !is null)
@@ -346,9 +335,8 @@ nothrow @nogc:
                     }
                     if (newline > 32)
                         return -1;
-                    size_t taken;
-                    size_t chunk_size = cast(size_t)msg[0 .. newline].parse_int(&taken, 16);
-                    if (taken != newline)
+                    size_t chunk_size;
+                    if (!read_length(msg[0 .. newline], 16, chunk_size))
                         return -1; // chunk-extensions not supported
                     msg = msg[newline + 2 .. $];
 
@@ -360,7 +348,7 @@ nothrow @nogc:
                     }
 
                     if (_chunk_handler is null && max_buffered_body != 0
-                        && message.contentLength + chunk_size > max_buffered_body)
+                        && (chunk_size > max_buffered_body || message.contentLength > max_buffered_body - chunk_size))
                         return -1;
 
                     chunk_data_remaining = chunk_size;
@@ -404,6 +392,7 @@ nothrow @nogc:
                 message = HTTPMessage();
                 state = ParseState.Pending;
                 flags = Flags.None;
+                num_fields = 0;
                 chunk_data_remaining = 0;
                 chunk_trailer_remaining = 0;
 
@@ -435,6 +424,48 @@ nothrow @nogc:
 private:
     enum max_line_length = 8192;
     enum max_headers = 128;
+
+    static bool read_length(const(char)[] text, uint base, out size_t length)
+    {
+        size_t taken;
+        ulong value = text.parse_uint(&taken, base);
+        length = cast(size_t)value;
+        return taken != 0 && taken == text.length && length == value;
+    }
+
+    // a request whose length a proxy might read differently is refused (RFC 9112 6.3).
+    // no Content-Length and not chunked -> no body (responses would read-until-close, but the parser is request-oriented here).
+    bool read_framing()
+    {
+        bool sized, valid = true;
+        foreach (ref h; message.headers)
+        {
+            if (h.key[].ieq("Content-Length"))
+            {
+                size_t length;
+                if (!read_length(h.value[], 10, length) || (sized && length != chunk_data_remaining))
+                    valid = false;
+                chunk_data_remaining = length;
+                sized = true;
+            }
+            else if (h.key[].ieq("Transfer-Encoding"))
+            {
+                if (h.value[].ieq("chunked") && !(message.is_request && (flags & Flags.Chunked)))
+                    flags |= Flags.Chunked;
+                else if (message.is_request || !h.value[].ieq("identity"))
+                    return false;
+            }
+        }
+        if (flags & Flags.Chunked)
+        {
+            if (message.is_request && (sized || message.http_version < HTTPVersion.V1_1))
+                return false;
+            chunk_data_remaining = 0;
+            valid = true;
+        }
+        message.contentLength = chunk_data_remaining;
+        return valid;
+    }
 
     static bool read_http_version(ref const(char)[] msg, ref HTTPMessage message)
     {
@@ -484,7 +515,7 @@ private:
             return -1;
 
         const size_t newline = msg.findFirst('\n');
-        if (newline == msg.length)
+        if (newline == msg.length || newline > max_line_length)
             return -1;
 
         const size_t end_of_reason = msg[newline - 1] == '\r' ? newline - 1 : newline;
@@ -587,6 +618,9 @@ private:
 
                 if (!gzip_uncompressed_length(message.content[], uncompressedLen))
                     return -1;
+                // deflate expands at most 1032 times, whatever length the trailer claims
+                if (uncompressedLen / 1032 > message.content.length || (max_buffered_body != 0 && uncompressedLen > max_buffered_body))
+                    return -1;
                 uncompressed.resize(uncompressedLen);
                 if (!gzip_uncompress(message.content[], uncompressed[], uncompressedLen))
                     return -1;
@@ -598,39 +632,33 @@ private:
                 message.contentLength = message.content.length;
                 break;
 
-            case "deflate":
-                // trouble with deflate, is we don't know how big the uncompressed buffer should be!
-                assert(false, "TODO");
-                break;
-
-            case "compress":    // LZW
-            case "x-compress":  //  "
-            case "br":          // Brotli compression
-            case "zstd":        // Zstandard
-                // we don't have decompression for these...
-                assert(false, "Not supported!");
-
             default:
-                assert(false, "Unknown encoding!");
+                // TODO: deflate does not say how big the uncompressed buffer should be
+                return -1;
         }
 
         return 0;
     }
 
-    static int read_headers(ref const(char)[] msg, ref HTTPMessage message)
+    // RFC 9110 5.6.2
+    static bool is_token(char c) pure
+        => c > ' ' && c < 0x7F && !`"(),/:;<=>?@[\]{}`.contains(c);
+
+    // trailers are held to the same rules and limits, then dropped: nothing they say may alter a message already judged
+    int read_headers(ref const(char)[] msg)
     {
         // parse headers...
         while (true)
         {
             size_t newline = msg.findFirst("\r\n");
             if (newline == msg.length)
-                return 0;
+                return newline > max_line_length ? -1 : 0;
 
             const(char)[] line = msg[0 .. newline];
             msg = msg[newline + 2 .. $];
             if (newline == 0)
                 break; // empty line marks end of header fields
-            if (line.length > max_line_length || message.headers.length >= max_headers)
+            if (line.length > max_line_length || num_fields == max_headers)
                 return -1;
 
             // obs-fold (RFC 9112 5.2) is rejected rather than joined
@@ -640,13 +668,20 @@ private:
             size_t colon = line.findFirst(':');
             if (colon == line.length)
                 return -1;
+            foreach (i, c; line)
+            {
+                if (!message.is_request ? c == '\r' || c == '\n' || c == '\0' : i < colon ? !is_token(c) : c.is_control_char && c != '\t')
+                    return -1;
+            }
 
             const(char)[] key = line[0 .. colon].trim;
             const(char)[] value = line[colon + 1 .. $].trim;
             if (key.empty)
                 return -1;
 
-            message.headers ~= HTTPParam(key.make_string(), value.make_string());
+            ++num_fields;
+            if (state == ParseState.ReadingHeaders)
+                message.headers ~= HTTPParam(key.make_string(), value.make_string());
         }
         return 1;
     }
@@ -795,7 +830,7 @@ Array!char format_message_head(ref HTTPMessage message, const(char)[] host, bool
             msg.append("Host: ", host, "\r\n");
         if (!(message.flags & HTTPFlags.NoDefaults))
         {
-            msg.append("User-Agent: OpenWatt\r\nAccept-Encoding: gzip, deflate\r\n");
+            msg.append("User-Agent: OpenWatt\r\nAccept-Encoding: gzip\r\n");
             if (message.http_version == HTTPVersion.V1_1 && !message.header("Connection"))
                 msg.append("Connection: keep-alive\r\n");
         }

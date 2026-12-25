@@ -1688,6 +1688,13 @@ static if (has!"automation" || has!"mqtt") unittest
     auto app = create_application();
     scope(exit) shutdown_application();
     version (automation) test_timer_release(app);
+    version (http_server) version (websocket)
+    {
+        import protocol.http.server : test_ws_upgrade;
+        import protocol.http.websocket : test_ws_handshake;
+        test_ws_upgrade();
+        test_ws_handshake();
+    }
     version (mqtt)
     {
         import protocol.mqtt.ha_discovery : test_ha_discovery;
