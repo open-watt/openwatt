@@ -1,8 +1,9 @@
 // ST7565 128x64 monochrome GLCD, write-only SPI: no MISO, no CS, A0 selects command vs data.
 // The panel retains its own frame, so scan-out sends only spans that differ from front.
-module driver.boards.smartevse.display;
+module driver.boards.smartevse.st7565;
 
 version (SmartEVSE):
+version (display_st7565):
 
 import urt.driver.gpio;
 import urt.driver.spi;
@@ -11,7 +12,9 @@ import urt.time : Duration, MonoTime, getTime, msecs, usecs;
 
 import manager : ring_from_isr;
 
+import driver.boards.smartevse : backlight_changed;
 import driver.boards.smartevse.pins;
+import driver.display;
 import driver.font.render;
 import driver.font.small;
 
@@ -34,6 +37,11 @@ package void display_pump(MonoTime)
 struct SmartEVSEDisplay
 {
 nothrow @nogc:
+    DisplaySurface surface() return
+    {
+        return DisplaySurface(back[], display_width, display_height, display_width, PixelFormat.mono_page_lsb, &present);
+    }
+
 package:
     SpiBus bus;
     SpiOperation operation;
@@ -47,11 +55,28 @@ package:
     ScanPhase phase;
     bool dirty;
     bool backlight;
+
+private:
+    void present(DisplayRect)
+    {
+        dirty = true;
+        advance(this);
+    }
+
+    uint read_backlight()
+        => backlight ? 1 : 0;
+
+    bool write_backlight(uint level)
+    {
+        display_backlight(this, level != 0);
+        return true;
+    }
 }
 
 Result display_open(ref SmartEVSEDisplay display, ubyte port = 0)
 {
     gpio_output_init(LCD_LED, true);
+    display_backlight(display, true);
     gpio_output_init(LCD_A0, false);
     gpio_output_init(LCD_RST, true);
 
@@ -61,7 +86,6 @@ Result display_open(ref SmartEVSEDisplay display, ubyte port = 0)
     config.sck_gpio = LCD_CLK;
     config.mosi_gpio = LCD_MOSI;
     display.bus.port = ubyte.max;
-    display.backlight = true;
     display.port = port;
     Result result = spi_open(display.bus, port, config);
     if (!result)
@@ -106,6 +130,8 @@ Result display_open(ref SmartEVSEDisplay display, ubyte port = 0)
     display.dirty = true;
     display.page = 0;
     display.phase = ScanPhase.idle;
+    open_display(DisplayBackend(&display.surface,
+        DisplayBacklight(1, &display.read_backlight, &display.write_backlight)));
     return Result.success;
 
 failed:
@@ -115,8 +141,9 @@ failed:
 
 void display_close(ref SmartEVSEDisplay display)
 {
+    primary_display = DisplayBackend.init;
     quiesce(display);
-    gpio_output_set(LCD_LED, false);
+    display_backlight(display, false);
 }
 
 // pixels is one byte per pixel, row-major, non-zero for a lit pixel.
@@ -153,31 +180,36 @@ void display_update(ref SmartEVSEDisplay display)
     advance(display);
 }
 
-// Upstream's encoding: a set bit means released, so an idle panel reads 0x7.
-ubyte display_buttons(ref SmartEVSEDisplay display)
+// False while the panel is using the shared pins. With the panel offline nothing reads as pressed.
+bool display_buttons(ref SmartEVSEDisplay display, out ubyte pressed)
 {
     if (display.phase != ScanPhase.idle || display.operation.is_pending)
-        return 0x7;
+        return false;
+    if (!display.bus.is_open)
+        return true;
     if (!spi_suspend(display.bus))
-        return 0x7;
+        return false;
 
     gpio_input_init(BUTTON_RIGHT);
     gpio_input_init(BUTTON_MIDDLE);
     gpio_input_init(BUTTON_LEFT);
 
-    ubyte state = (gpio_input_read(BUTTON_RIGHT) ? 4 : 0) |
-                  (gpio_input_read(BUTTON_MIDDLE) ? 2 : 0) |
-                  (gpio_input_read(BUTTON_LEFT) ? 1 : 0);
+    pressed = (gpio_input_read(BUTTON_RIGHT) ? 0 : 4) |
+              (gpio_input_read(BUTTON_MIDDLE) ? 0 : 2) |
+              (gpio_input_read(BUTTON_LEFT) ? 0 : 1);
 
     gpio_output_init(LCD_A0, false);
     spi_resume(display.bus);
-    return state;
+    return true;
 }
 
 void display_backlight(ref SmartEVSEDisplay display, bool on)
 {
-    display.backlight = on;
     gpio_output_set(LCD_LED, on);
+    if (display.backlight == on)
+        return;
+    display.backlight = on;
+    backlight_changed();
 }
 
 bool display_backlight(ref const SmartEVSEDisplay display) pure
@@ -266,9 +298,8 @@ uint display_probe_pins(ref SmartEVSEDisplay display)
 // Pushes an arbitrary byte sequence through the peripheral, as commands (A0=0) or data (A0=1).
 bool display_transfer(ref SmartEVSEDisplay display, bool data, const(ubyte)[] bytes)
 {
-    if (bytes.length == 0 || !wait_idle(display))
+    if (bytes.length == 0 || !finish_scan(display))
         return false;
-    display.phase = ScanPhase.idle;
     return send_blocking(display, data, bytes) == Result.success;
 }
 
@@ -292,6 +323,7 @@ bool display_bitbang(ref SmartEVSEDisplay display)
     gpio_output_init(LCD_A0, false);
     gpio_output_init(LCD_RST, true);
     gpio_output_init(LCD_LED, true);
+    display_backlight(display, true);
 
     spin(200.msecs);
     gpio_output_set(LCD_RST, false);
@@ -361,12 +393,25 @@ private bool wait_idle(ref SmartEVSEDisplay display)
     return true;
 }
 
+private bool finish_scan(ref SmartEVSEDisplay display)
+{
+    MonoTime deadline = getTime() + 50.msecs;
+    while (wait_idle(display) && display.bus.is_open && getTime() < deadline)
+    {
+        advance(display);
+        if (display.phase == ScanPhase.idle && !display.dirty)
+            return true;
+    }
+    return false;
+}
+
 private bool quiesce(ref SmartEVSEDisplay display)
 {
-    display.dirty = false;
-    display.phase = ScanPhase.idle;
     if (!wait_idle(display))
         return false;
+    display.dirty = false;
+    display.phase = ScanPhase.idle;
+    primary_display = DisplayBackend.init;
     spi_close(display.bus);
     return true;
 }

@@ -441,6 +441,7 @@ jobs:
     outputs:
       smart-v30: ${{ steps.measure.outputs.smart-v30 }}
       waveshare-s3-din: ${{ steps.measure.outputs.waveshare-s3-din }}
+      guition-4848s040: ${{ steps.measure.outputs.guition-4848s040 }}
       esp32-c5: ${{ steps.measure.outputs.esp32-c5 }}
       esp32-c6: ${{ steps.measure.outputs.esp32-c6 }}
       wt99p4c5-s1: ${{ steps.measure.outputs.wt99p4c5-s1 }}
@@ -451,6 +452,7 @@ jobs:
           # platform and the deployed configuration.
           - { name: esp32,    arch: xtensa, board: smartevse-v30, size_key: smart-v30 }                # LX6
           - { name: esp32-s3, arch: xtensa, board: waveshare-esp32-s3-rs485-can, size_key: waveshare-s3-din, coredump: 1 }  # LX7
+          - { name: esp32-s3, arch: xtensa, board: guition-4848s040, size_key: guition-4848s040 }  # RGB panel component
           - { name: esp32-c5, arch: riscv  }
           - { name: esp32-c6, arch: riscv  }
           - { name: esp32-p4, arch: riscv, board: wt99p4c5-s1, size_key: wt99p4c5-s1 }  # RV32IMAFDCV

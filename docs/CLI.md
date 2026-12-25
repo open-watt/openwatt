@@ -1792,6 +1792,36 @@ On supported platforms, `reboot-delay` sets the delay between a successful uploa
 the reboot. It defaults to `500ms`. Use `0s` for an immediate reboot. Negative delays
 are rejected when setting or restoring the configuration.
 
+### `/ui`
+
+Available when the `ui` module is built, which boards need to ask for with `WITH=ui`. See [Panel UI](UI.md) for
+the file formats.
+
+| Command | Effect |
+| --- | --- |
+| `load file=...` | Show a layout file. An invalid file reports its line and leaves the current screen up. |
+| `skin file=...` | Restyle the current screen and later ones. |
+| `backlight [level=...]` | Show or set the panel backlight, from `0` to the maximum it prints. |
+
+`load` and `skin` need a build with a filesystem.
+
+### `/driver/boards/smartevse`
+
+Available in SmartEVSE builds. `start` and `stop` control charging on the named charger.
+`display` runs front panel diagnostics, and is absent when the [panel is left out of the build](BOARDS.md).
+
+| `display` argument | Effect |
+| --- | --- |
+| `backlight value=0\|1` | Switch the backlight. |
+| `font` | Draw every glyph. |
+| `cmd data=...`, `data data=...` | Send raw commands or pixels. |
+| `pins`, `reinit` | Read the panel pins, or restart the panel. Either one clears it and turns the backlight on. |
+| `bitbang` | Restart the panel without SPI, show a test pattern and turn the backlight on. |
+| `bbcmd data=...`, `bbdata data=...` | Send raw bytes without SPI. |
+
+Raw bytes, `cmd`, `data`, `bbcmd` and `bbdata`, can leave the panel in any state, and `bitbang`, `bbcmd` and
+`bbdata` also disconnect it from the driver. Run `reinit` afterwards to restore normal drawing.
+
 ### `/automation`
 
 A rule that runs a console script when a signal fires (see [AUTOMATION.md](AUTOMATION.md)).
@@ -1800,7 +1830,7 @@ URI containing `?`, `=` or `@`, since the argument parser reserves them.
 
 | Property | Values | Default | Description |
 | --- | --- | --- | --- |
-| `on` | URI list | none | Triggers, comma-separated. `@path` (element change), `every:<dur>[?repeat=false]` (positive duration, or zero for a one-shot with `repeat=false`, `0` or `no`), `at:<hh:mm>[?days=mon,wed,fri]`, `when:<datetime>`, `object:<name>?state=online\|offline\|destroyed`. |
+| `on` | URI list | none | Triggers, comma-separated. `@path` (element change), `every:<dur>[?repeat=false]` (positive duration, or zero for a one-shot with `repeat=false`, `0` or `no`), `at:<hh:mm>[?days=mon,wed,fri]`, `when:<datetime>`, `object:<name>?state=online\|offline\|destroyed`, `ui:<id>` ([panel controls](UI.md#signals)). |
 | `schedule` | duration | none | Write-only sugar for `on="every:<dur>"`. Duration must be positive. Shares the slot with `on`. |
 | `at` | `hh:mm` | none | Write-only sugar for `on="at:<hh:mm>"`. |
 | `when` | datetime | none | Write-only sugar for `on="when:<datetime>"`. |

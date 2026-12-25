@@ -28,6 +28,7 @@ document is both the guide and the reference for every command.
 - [Data Model](docs/DATA_MODEL.md): devices, components and elements, the series behind every element, and the rules that shape the model.
 - [Sync](docs/SYNC.md): the channel between nodes: sessions, the verb set, transports and reliability.
 - [Peering](docs/PEERING.md): discovery, claims and fleet formation on top of sync.
+- [Panel UI](docs/UI.md): screens for boards with a display: layout files, skins, signals and element bindings.
 - [Automation](docs/AUTOMATION.md): the rule engine: triggers, conditions, shaping and actions.
 
 **Design drafts**

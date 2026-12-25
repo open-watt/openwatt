@@ -73,6 +73,9 @@
     <DCompile Include="src\apps\energy\state.d" />
     <DCompile Include="src\apps\energy\topology.d" />
     <DCompile Include="src\apps\ota\package.d" />
+    <DCompile Include="src\apps\ui\layout.d" />
+    <DCompile Include="src\apps\ui\package.d" />
+    <DCompile Include="src\apps\ui\widgets.d" />
     <DCompile Include="src\devices\goodwe\scanner.d" />
     <DCompile Include="src\driver\baremetal\ble.d" />
     <DCompile Include="src\driver\baremetal\ethernet.d" />
@@ -86,8 +89,10 @@
     <DCompile Include="src\driver\bl808\ipc_ids.d" />
     <DCompile Include="src\driver\bl808\xram.d" />
     <DCompile Include="src\driver\ble.d" />
+    <DCompile Include="src\driver\boards\guition_4848s040.d" />
+    <DCompile Include="src\driver\boards\guition_touch.d" />
     <DCompile Include="src\driver\boards\smartevse\binding.d" />
-    <DCompile Include="src\driver\boards\smartevse\display.d" />
+    <DCompile Include="src\driver\boards\smartevse\st7565.d" />
     <DCompile Include="src\driver\boards\smartevse\evse.d" />
     <DCompile Include="src\driver\boards\smartevse\hardware.d" />
     <DCompile Include="src\driver\boards\smartevse\package.d" />
@@ -97,6 +102,9 @@
     <DCompile Include="src\driver\esp32\idf_log_bridge.d" />
     <DCompile Include="src\driver\esp32\system.d" />
     <DCompile Include="src\driver\esp32\watchdog.d" />
+    <DCompile Include="src\driver\display.d" />
+    <DCompile Include="src\driver\touch\gt911.d" />
+    <DCompile Include="src\driver\touch\package.d" />
     <DCompile Include="src\driver\ethernet.d" />
     <DCompile Include="src\driver\flash\nor.d" />
     <DCompile Include="src\driver\flash\package.d" />

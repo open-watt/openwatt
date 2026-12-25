@@ -10,5 +10,10 @@
 cmake_minimum_required(VERSION 3.22)
 
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
-idf_build_set_property(MINIMAL_BUILD ON)
+if(OPENWATT_BOARD_COMPONENT)
+    set(EXTRA_COMPONENT_DIRS "${OPENWATT_BOARD_COMPONENT}")
+    set(COMPONENTS main board_driver)
+else()
+    idf_build_set_property(MINIMAL_BUILD ON)
+endif()
 project(openwatt)
