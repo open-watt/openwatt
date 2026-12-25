@@ -604,6 +604,11 @@ private:
     {
         if (signal == StateSignal.offline)
             restart();
+        else if (signal == StateSignal.destroyed)
+        {
+            _stream.release_rx_handler(&on_bytes);
+            _subscribed = false;
+        }
     }
 
     // Recover a wedged channel: bounce the child (guarded, since a destroying-but-still-registered

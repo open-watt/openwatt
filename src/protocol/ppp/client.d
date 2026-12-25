@@ -75,7 +75,7 @@ protected:
 
     final override CompletionStatus startup()
     {
-        if (_protocol < TunnelProtocol.PPPoE && _stream.running)
+        if (_protocol < TunnelProtocol.PPPoE && _stream && _stream.running)
         {
             _stream.rx_handler(&stream_rx);
             assert(false, "TODO: begin PPP handshake...");
@@ -201,11 +201,7 @@ nothrow @nogc:
         set_l2mtu(1492); // TODO: what about 'baby jumbo' (RFC 4638) which supports 1500 inside pppoe?
     }
 
-    ~this()
-    {
-        if (_interface)
-            _interface.unsubscribe(&incoming_packet);
-    }
+    ~this() {}
 
     // Properties...
 
@@ -217,11 +213,8 @@ nothrow @nogc:
             return "interface cannot be null";
         if (_interface is value)
             return null;
-        if (_interface)
-            _interface.unsubscribe(&incoming_packet);
-
+        release_iface();
         _interface = value;
-        _interface.subscribe(&incoming_packet, PacketFilter(ether_type: EtherType.pppoes, ether_type_2: EtherType.pppoed), null);
         mark_set!(typeof(this), "interface")();
 
         restart();
@@ -249,9 +242,12 @@ nothrow @nogc:
 
     final override CompletionStatus startup()
     {
-        if (_protocol >= TunnelProtocol.PPPoE && _interface.running)
-            return CompletionStatus.complete;
-        return CompletionStatus.continue_;
+        if (!_interface || !_interface.running)
+            return CompletionStatus.continue_;
+        _interface.subscribe(&incoming_packet, PacketFilter(ether_type: EtherType.pppoes, ether_type_2: EtherType.pppoed), null);
+        _interface.subscribe(&iface_state_change);
+        _subscribed = true;
+        return CompletionStatus.complete;
     }
 
     override void online()
@@ -264,15 +260,8 @@ nothrow @nogc:
 
     final override CompletionStatus shutdown()
     {
+        release_iface();
         return CompletionStatus.complete;
-    }
-
-    override void update()
-    {
-        super.update();
-
-        if (!_interface)
-            restart();
     }
 
 protected:
@@ -285,6 +274,24 @@ protected:
 private:
     ObjectRef!BaseInterface _interface;
     TunnelProtocol _protocol;
+    bool _subscribed;
+
+    void release_iface()
+    {
+        if (!_subscribed)
+            return;
+        _interface.unsubscribe(&incoming_packet);
+        _interface.unsubscribe(&iface_state_change);
+        _subscribed = false;
+    }
+
+    void iface_state_change(ActiveObject, StateSignal signal)
+    {
+        if (signal == StateSignal.offline)
+            restart();
+        else if (signal == StateSignal.destroyed)
+            release_iface();
+    }
 
     void incoming_packet(const(Packet)* packet, BaseInterface srcInterface, PacketDirection dir, void* user_data)
     {

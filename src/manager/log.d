@@ -825,6 +825,8 @@ private:
     {
         if (signal == StateSignal.offline)
             restart();
+        else if (signal == StateSignal.destroyed)
+            unsubscribe();
     }
 
     void unsubscribe()

@@ -58,12 +58,7 @@ nothrow @nogc:
     {
         if (_client.get is value)
             return;
-        if (_subscribed)
-        {
-            _client.unsubscribe(&state_change);
-            clear_subscriptions();
-            _subscribed = false;
-        }
+        release_client();
         _client = value;
         mark_set!(typeof(this), "client")();
         restart();
@@ -116,12 +111,7 @@ nothrow @nogc:
 
     override CompletionStatus shutdown()
     {
-        if (_subscribed)
-        {
-            _client.unsubscribe(&state_change);
-            clear_subscriptions();
-            _subscribed = false;
-        }
+        release_client();
         _handles_resolved = false;
         elements.clear();
         return super.shutdown();
@@ -189,17 +179,21 @@ private:
             set_device_online(false);
             restart();
         }
+        else if (signal == StateSignal.destroyed)
+            release_client();
     }
 
-    void clear_subscriptions()
+    void release_client()
     {
-        if (BLEClient c = _client.get)
-        {
-            c.clear_discovery_done(&resolve_handles);
-            foreach (h; _subscribed_handles[])
-                c.clear_notify(h);
-        }
+        if (!_subscribed)
+            return;
+        BLEClient c = _client.get;
+        c.unsubscribe(&state_change);
+        c.clear_discovery_done(&resolve_handles);
+        foreach (h; _subscribed_handles[])
+            c.clear_notify(h);
         _subscribed_handles.clear();
+        _subscribed = false;
     }
 
     void resolve_handles()

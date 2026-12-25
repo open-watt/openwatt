@@ -214,6 +214,8 @@ private:
     {
         if (signal == StateSignal.link_down)
             restart();
+        else if (signal == StateSignal.destroyed)
+            _subscribed = false;
     }
 
     static Duration retry_backoff(uint attempt)

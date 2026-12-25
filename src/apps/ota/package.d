@@ -195,6 +195,8 @@ private:
     {
         if (signal == StateSignal.offline)
             restart();
+        else if (signal == StateSignal.destroyed)
+            _registered = _subscribed = false;
     }
 
     StreamingChunkHandler begin_request(ref const HTTPMessage req, ref Stream stream)
