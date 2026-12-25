@@ -605,6 +605,7 @@ nothrow @nogc:
     bool _writable_due;
     bool _receiving;
     bool _heard;        // a frame has passed this session's check, so the peer has finished its handshake
+    bool _answering;    // data waits until the open is answered
 
     ~this()
     {
@@ -817,7 +818,7 @@ nothrow @nogc:
 
     bool cut_frame(MonoTime now, bool probe = false)
     {
-        if (_phase != Phase.established || !(probe || window_open()))
+        if (_phase != Phase.established || _answering || !(probe || window_open()))
             return false;
         if (!_ep.egress_ready(_peer, probe ? PCP.nc : cast(PCP)top_lane()))
         {
@@ -1329,8 +1330,11 @@ nothrow @nogc:
         }
         establish(isn, nonce, peer_max, now);
         // the established handler may have refused the session
-        if (!is_ack && _phase == Phase.established && !_ep._closing)
+        if (_phase != Phase.established || _ep._closing)
+            return;
+        if (!is_ack)
             send_control(type_open_ack, now);
+        pump(now);
     }
 
     bool verify(const(ubyte)[] frame, ubyte peer_nonce, ushort rx_next, ushort ack, out ushort seq) const pure
@@ -1367,9 +1371,9 @@ nothrow @nogc:
         _phase = Phase.established;
         _heard = false;
         _quiet_since = now;
+        _answering = true;
         _ep.event(_peer, RDPEvent.established);
-        if (_phase == Phase.established)
-            pump(now);
+        _answering = false;
     }
 
     // a held endpoint reopens at once; any other session is swept when the endpoint's handlers return
@@ -1728,6 +1732,7 @@ unittest
         uint writable;
         bool close_on_writable;
         bool refuse;
+        Packet* greeting;
 
         void on_event(RDPEndpoint* ep, ref const InetAddress peer, RDPEvent e) nothrow @nogc
         {
@@ -1739,6 +1744,11 @@ unittest
             }
             if (e == RDPEvent.writable && close_on_writable)
                 ep.close();
+            if (e == RDPEvent.established && greeting)
+            {
+                assert(ep.send(greeting, peer) > 0);
+                greeting = null;
+            }
             if (e == RDPEvent.established && refuse)
                 ep.close_session(peer, false);
         }
@@ -2547,6 +2557,34 @@ unittest
             w.a.close();
             w.b.close();
         }
+    }
+
+    // an open is answered before data goes back, whether the messages wait in a listener's own open, a dialled
+    // endpoint's or the established handler; the accepting end's open is lost, so its opener has only the answer
+    foreach (source; 0 .. 3)
+    {
+        Wire w;
+        w.addr_a = wire.addr_a;
+        w.addr_b = wire.addr_b;
+        Sink at_a, at_b;
+        Events ex, ey;
+        Completions sent;
+        w.a = make_endpoint(w, at_a, ex, &w.addr_b);
+        w.b = make_endpoint(w, at_b, ey, source == 1 ? &w.addr_a : null);
+        if (source == 2)
+            ey.greeting = make_message(0, 20, PCP.be);
+        else
+            assert(w.b.send(make_message(0, 20, PCP.be), w.addr_a, &sent.done) > 0);
+        w.to_a.clear();
+        w.flush(w.b);
+        assert(w.to_a.length == 2);
+        bool answered_first = w.to_a[0].bytes[0] >> 5 == type_open_ack;
+        w.tick();
+        assert(ex.established == 1 && ey.established == 1 && ex.closed == 0 && ey.closed == 0, "data ahead of the open-ack resets the session");
+        assert(at_a.count == 1 && at_a.bad == 0 && sent.other == 0 && sent.complete == (source != 2));
+        assert(answered_first);
+        w.a.close();
+        w.b.close();
     }
 
     // a peer that comes back replaces the old session, whether its nonce, only its initial sequence or neither is new
