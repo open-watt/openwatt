@@ -81,27 +81,10 @@ nothrow @nogc:
             foreach (kvp; _attempts[])
             {
                 ref a = kvp.value;
-                if (a.dead)
-                {
-                    log.info("session to node ", hex_id(kvp.key)[], " died");
-                    fail_attempt(kvp.key, a);
+                if (!failed(kvp.key, a, now))
                     continue;
-                }
-                if (a.peer && !a.claimed && a.peer.running)
-                {
-                    a.claimed = true;   // session established; a claim, if any, arrives on it
-                    a.claimed_at = now;
-                    if (NeighborLink* l = attempt_link(kvp.key, a))
-                    {
-                        l.failures = 0;
-                        l.retry_at = MonoTime();
-                    }
-                }
-                if (a.expired(now))
-                {
-                    log.warning("session to authority ", hex_id(kvp.key)[], " stalled in setup");
-                    fail_attempt(kvp.key, a);
-                }
+                log.warning("session to authority ", hex_id(kvp.key)[], a.dropped ? " dropped and was not claimed again" : " stalled in setup");
+                fail_attempt(kvp.key, a);
             }
 
             if (now < _next_sweep)
@@ -407,6 +390,14 @@ nothrow @nogc:
             return;
         }
 
+        ulong dialled;
+        ClaimAttempt* attempt = find_attempt(from, &dialled);
+        if (attempt && failed(dialled, *attempt, getTime()))
+        {
+            enc.encode_err(from, seq, "busy", "session is being torn down");
+            return;
+        }
+
         foreach (ref c; _claimants[])
         {
             if (c.peer is from)
@@ -433,6 +424,11 @@ nothrow @nogc:
         }
 
         _claimants ~= Claimant(from._remote_node_id, from, priority);
+        if (attempt)
+        {
+            attempt.claimed = true;
+            attempt.dropped = false;
+        }
 
         // subordination includes clock discipline: the first claimant becomes this node's
         // time authority. TODO: follow the elected-active authority once the election lands.
@@ -473,10 +469,25 @@ nothrow @nogc:
                 break;
             }
         }
+        ClaimAttempt* attempt = find_attempt(p);
+        if (attempt && attempt.claimed)
+        {
+            attempt.claimed = false;
+            attempt.dropped = true;
+        }
         foreach (i, ref c; _claimants[])
         {
             if (c.peer is p)
             {
+                if (attempt)
+                {
+                    MonoTime now = getTime();
+                    if (now >= attempt.next_window)
+                    {
+                        attempt.deadline = now + claim_timeout;
+                        attempt.next_window = now + window_spacing;
+                    }
+                }
                 p.revoke_claim_time_authority();
                 _claimants.remove(i);
                 if (!claimed)
@@ -548,6 +559,8 @@ package:
 private:
     enum sweep_interval = 5.seconds;
     enum claim_timeout = 10.seconds;
+    // longer than a window plus the time RDP takes to give up on a silent peer, so a link that only passes handshakes backs off
+    enum window_spacing = 60.seconds;
     enum beacon_grace = 5.seconds;
 
     struct ClaimAttempt
@@ -558,11 +571,11 @@ private:
         InetAddress link_remote;
         uint seq;
         bool sent;
-        bool claimed;
-        bool dead;
+        bool claimed;    // the session is established, or claimed again after a drop
+        bool dropped;    // the session went down; only a new claim makes the attempt good again
         bool handover;   // target beacons un-adopted: the claim carries the fleet key
         MonoTime deadline;
-        MonoTime claimed_at;
+        MonoTime next_window;   // a drop before this gets no new deadline
 
         bool expired(MonoTime now) const pure nothrow @nogc
             => peer !is null && !claimed && now >= deadline;
@@ -580,6 +593,19 @@ private:
     Map!(ulong, IssuedClaim) _issued;
 
     MonoTime _next_sweep;
+
+    ClaimAttempt* find_attempt(SyncPeer p, ulong* node_id = null)
+    {
+        foreach (kvp; _attempts[])
+        {
+            if (kvp.value.peer !is p)
+                continue;
+            if (node_id)
+                *node_id = kvp.key;
+            return &kvp.value();
+        }
+        return null;
+    }
 
     void release_claimants()
     {
@@ -828,39 +854,56 @@ private:
             a.handover = false;
             // the setup window: transport up and hellos exchanged; expiry demotes the link
             a.deadline = getTime() + claim_timeout;
+            a.next_window = MonoTime();
 
             log.info("opening session to authority ", id[], " ('", n.name, "') at ", link.remote, " via ", link_iface ? link_iface.name[] : "ip");
         }
     }
 
+    // Signal callbacks cannot destroy their source; update() reaps the attempt. A dialled RDP endpoint
+    // reopens by itself, so a dropped session has until the deadline to be claimed again.
     void claim_peer_state(ActiveObject obj, StateSignal sig)
     {
-        if (sig == StateSignal.destroyed)
-        {
-            // Signal callbacks cannot destroy their source; update() reaps the attempt.
-            foreach (kvp; _attempts[])
-            {
-                ref a = kvp.value;
-                if (a.peer is obj)
-                {
-                    a.peer = null;
-                    a.dead = true;
-                    return;
-                }
-            }
-            return;
-        }
-        if (sig != StateSignal.offline)
-            return;
         foreach (kvp; _attempts[])
         {
             ref a = kvp.value;
-            if (a.peer is obj && a.claimed)
+            if (a.peer !is obj)
+                continue;
+            if (sig == StateSignal.online)
             {
-                a.dead = true;
-                return;
+                if (a.dropped || a.expired(getTime()))
+                    return;
+                a.claimed = true;
+                if (NeighborLink* l = attempt_link(kvp.key, a))
+                {
+                    l.failures = 0;
+                    l.retry_at = MonoTime();
+                }
             }
+            else if (sig == StateSignal.offline)
+                peer_detached(a.peer);      // shutdown can wait on commands; the claim does not
+            else if (sig == StateSignal.destroyed)
+            {
+                a.peer = null;
+                a.dropped = true;
+            }
+            return;
         }
+    }
+
+    // update() reaps a failed attempt, and no claim is accepted on one it has yet to reach
+    bool failed(ulong node_id, ref const ClaimAttempt a, MonoTime now)
+        => a.expired(now) || (a.dropped && unrecoverable(node_id, a));
+
+    // the peer or its link was taken away, so the session has nothing to reopen on
+    bool unrecoverable(ulong node_id, ref const ClaimAttempt a)
+    {
+        if (!a.peer || a.peer.disabled || !attempt_link(node_id, a))
+            return true;
+        if (a.link_iface == ObjectRef!BaseInterface())
+            return false;
+        const(BaseInterface) iface = a.link_iface.get;
+        return !iface || iface.disabled;
     }
 
     // the attempt stays subscribed while it holds the peer, so a destroy it did not start nulls the peer
@@ -874,7 +917,7 @@ private:
         }
         a.sent = false;
         a.claimed = false;
-        a.dead = false;
+        a.dropped = false;
     }
 
     // the link the attempt went through, if the neighbour still lists it
@@ -1082,9 +1125,9 @@ unittest
 
         p.set_remote_state(StateSignal.online);
         p.set_remote_state(StateSignal.destroyed);
-        assert(a.dead && a.peer is null);
+        assert(a.dropped && a.peer is null);
         m.teardown_attempt(*a);
-        assert(a.peer is null && !a.dead);
+        assert(a.peer is null && !a.dropped);
         m._attempts.remove(0xA);
     }
 
@@ -1101,11 +1144,405 @@ unittest
 
         p.set_remote_state(StateSignal.online);
         p.set_remote_state(StateSignal.offline);
-        assert(a.dead && a.peer is p);
+        assert(a.dropped && a.peer is p);
         m.teardown_attempt(*a);
-        assert(a.peer is null && !a.dead);
+        assert(a.peer is null && !a.dropped);
         m._attempts.remove(0xA);
     }
     foreach (_; 0 .. 4)
         Collection!SyncPeer().update_all();
+}
+
+// a claimed member's session drops and RDP reopens it: one window to be claimed again, then the backoff
+static if (has!"rdp") unittest
+{
+    import manager.sync : InboundCmd;
+    import manager.sync.binary_encoder : BinaryEncoder;
+    import manager.sync.encoder : g_encoders;
+    import router.iface.bridge : BridgeInterface;
+    import router.iface.endpoint : UDPReceiveInfo;
+    import router.iface.packet : PCP;
+    import router.iface.rdp : RDPEvent;
+
+    static struct Rig
+    {
+    nothrow @nogc:
+        enum ulong authority = 0xA;
+
+        struct Datagram
+        {
+            RDPEndpoint* to;
+            InetAddress from;
+            Array!ubyte bytes;
+        }
+
+        SyncPeeringModule* mod;
+        BridgeInterface link;
+        SyncPeer peer;
+        RDPEndpoint* near;
+        RDPEndpoint* far;
+        InetAddress near_addr;
+        InetAddress far_addr;
+        Array!Datagram queue;
+        bool severed;
+
+        void carry(RDPEndpoint* from, const(ubyte)[] frame, ref const InetAddress)
+        {
+            if (severed)
+                return;
+            Datagram d;
+            d.to = from is near ? far : near;
+            d.from = from is near ? near_addr : far_addr;
+            d.bytes ~= frame;
+            queue ~= d.move;
+        }
+
+        void far_message(RDPEndpoint*, const(void)[], PCP, ref UDPReceiveInfo) {}
+        void far_event(RDPEndpoint*, ref const InetAddress, RDPEvent) {}
+
+        ref SyncPeeringModule.ClaimAttempt attempt()
+            => *(authority in mod._attempts);
+
+        ref NeighborLink path()
+            => (authority in get_module!SyncDiscoveryModule.neighbors).links[0];
+
+        void dial()
+        {
+            MonoTime now = getTime();
+            mod = get_module!SyncPeeringModule;
+            mod._enabled = true;
+            mod._role = PeerRole.member;
+            link = Collection!BridgeInterface().create("peering-test-link");
+            near_addr = InetAddress(link.mac.b, 4001);
+            far_addr = InetAddress(link.mac.b, 4002);
+
+            Neighbor* n = get_module!SyncDiscoveryModule.neighbors.insert(authority, Neighbor(authority));
+            n.role = PeerRole.authority;
+            n.touch_link(link, near_addr, far_addr, now);
+
+            peer = Collection!SyncPeer().create("peering-test-redial", ObjectFlags.dynamic);
+            near = rdp_open(&near_addr, &far_addr, &peer.on_rdp_message, &peer.on_rdp_event, link);
+            far = rdp_open(&far_addr, null, &far_message, &far_event, link);
+            assert(near && far);
+            near._test_wire = &carry;
+            far._test_wire = &carry;
+            peer.adopt_rdp(near, far_addr);
+            peer.subscribe(&mod.claim_peer_state);
+
+            SyncPeeringModule.ClaimAttempt* a = mod._attempts.insert(authority, SyncPeeringModule.ClaimAttempt());
+            a.peer = peer;
+            a.link_iface = link;
+            a.link_local = near_addr;
+            a.link_remote = far_addr;
+            a.deadline = now + SyncPeeringModule.claim_timeout;
+
+            near.close_session(far_addr, false);    // the first open went out before the wire was in place
+            settle();
+            assert(peer.running);
+        }
+
+        // the dial, claimed by the authority
+        void open()
+        {
+            dial();
+            claim();
+            pass();
+            assert(attempt.claimed && mod.claimed);
+        }
+
+        void close()
+        {
+            mod._enabled = false;
+            mod._role = PeerRole.none;
+            mod.apply_peering_state();
+            mod._next_sweep = MonoTime();
+            assert(!mod.claimed && mod._attempts.empty);
+            get_module!SyncDiscoveryModule.neighbors.remove(authority);
+            foreach (_; 0 .. 4)
+                Collection!SyncPeer().update_all();
+            far.close();
+            if (link)
+                remove_link();
+            queue.clear();
+        }
+
+        void remove_link()
+        {
+            link.destroy();
+            Collection!BridgeInterface().table.free_pending();
+            link = null;
+        }
+
+        void settle()
+        {
+            foreach (_; 0 .. 6)
+            {
+                while (!queue.empty)
+                {
+                    Datagram d = queue.pop_front();
+                    UDPReceiveInfo info;
+                    info.source = d.from;
+                    d.to.test_deliver(d.bytes[], info);
+                }
+                Collection!SyncPeer().update_all();
+            }
+        }
+
+        void claim()
+        {
+            peer._remote_node_id = authority;
+            peer._remote_role = PeerRole.authority;
+            mod.handle_claim(peer, 1, "home", 100, null, null);
+        }
+
+        // the agent's update, with its sweep due
+        void pass()
+        {
+            mod._next_sweep = MonoTime();
+            mod.update();
+        }
+
+        void drop()
+        {
+            far.close_session(near_addr);
+            settle();
+        }
+
+        void check_backed_off()
+        {
+            assert(!attempt.peer && !mod.claimed);
+            assert(path.failures == 1 && path.retry_at > getTime(), "the link is demoted");
+        }
+    }
+
+    auto saved_encoders = g_encoders;
+    BinaryEncoder binary = alloc!BinaryEncoder(get_module!SyncModule);
+    g_encoders[SyncEncoderKind.binary] = binary;
+    scope(exit)
+    {
+        g_encoders = saved_encoders;
+        free(binary);
+    }
+
+    // a claim on the reopened session keeps the attempt: no second dial, no backoff
+    {
+        Rig rig;
+        rig.open();
+        scope(exit) rig.close();
+        rig.drop();
+        rig.pass();
+        assert(rig.attempt.peer is rig.peer, "the reopened session is not reaped");
+        assert(rig.peer.running && !rig.attempt.claimed && !rig.mod.claimed && !rig.peer.time_authority, "a session is not a claim");
+        rig.pass();
+        assert(!rig.attempt.claimed);
+        rig.claim();
+        rig.pass();
+        assert(rig.attempt.peer is rig.peer && rig.attempt.claimed && rig.mod.claimed && rig.peer.time_authority);
+        assert(rig.path.failures == 0 && rig.path.retry_at == MonoTime());
+    }
+
+    // the claim goes with the session, though a command still holds the peer in shutdown
+    {
+        Rig rig;
+        rig.open();
+        scope(exit) rig.close();
+        InboundCmd held;
+        rig.peer._commands ~= &held;
+        rig.drop();
+        assert(!rig.mod.claimed && !rig.peer.time_authority);
+        rig.peer._commands.clear();
+    }
+
+    // no return: the deadline, then the backoff
+    {
+        Rig rig;
+        rig.open();
+        scope(exit) rig.close();
+        rig.severed = true;
+        rig.near.close_session(rig.far_addr);
+        rig.settle();
+        rig.pass();
+        assert(rig.attempt.peer is rig.peer && !rig.peer.running && rig.attempt.deadline > getTime());
+        rig.attempt.deadline = getTime();
+        rig.pass();
+        rig.check_backed_off();
+    }
+
+    // a session that comes back unclaimed does not outlast the deadline
+    {
+        Rig rig;
+        rig.open();
+        scope(exit) rig.close();
+        rig.drop();
+        rig.attempt.deadline = getTime();
+        rig.pass();
+        rig.check_backed_off();
+    }
+
+    // a claim dispatched past the deadline is refused before the agent's update notices the expiry
+    {
+        Rig rig;
+        rig.open();
+        scope(exit) rig.close();
+        rig.drop();
+        rig.attempt.deadline = getTime();
+        rig.claim();
+        assert(!rig.mod.claimed && !rig.peer.time_authority && !rig.mod._adopted_cluster.length);
+        rig.pass();
+        rig.check_backed_off();
+    }
+
+    // a claim dispatched in time counts, though the update runs past the deadline
+    {
+        Rig rig;
+        rig.open();
+        scope(exit) rig.close();
+        rig.drop();
+        rig.claim();
+        rig.attempt.deadline = getTime();
+        rig.pass();
+        assert(rig.attempt.peer is rig.peer && rig.mod.claimed && rig.peer.time_authority);
+        assert(rig.path.failures == 0);
+    }
+
+    // no update need run between the first claim and the drop, and a session that fails in startup detaches without going offline
+    foreach (starting; 0 .. 2)
+    {
+        Rig rig;
+        rig.dial();
+        scope(exit) rig.close();
+        rig.claim();
+        rig.attempt.deadline = getTime();
+        if (starting)
+            rig.mod.peer_detached(rig.peer);
+        else
+            rig.drop();
+        assert(!rig.mod.claimed && !rig.peer.time_authority);
+        rig.pass();
+        assert(rig.attempt.peer is rig.peer && !rig.attempt.claimed && rig.attempt.deadline > getTime());
+        rig.claim();
+        rig.pass();
+        assert(rig.attempt.claimed && rig.mod.claimed);
+    }
+
+    // a session that was never claimed earns no window
+    {
+        Rig rig;
+        rig.dial();
+        scope(exit) rig.close();
+        rig.pass();
+        rig.attempt.deadline = getTime();
+        rig.pass();
+        assert(rig.attempt.peer is rig.peer, "established in time");
+        rig.drop();
+        rig.pass();
+        rig.check_backed_off();
+    }
+
+    // drops share one deadline whether or not a claim came between them, and past it a drop backs off at once
+    {
+        Rig rig;
+        rig.open();
+        scope(exit) rig.close();
+        rig.attempt.deadline = getTime();
+        rig.drop();
+        rig.pass();
+        MonoTime deadline = rig.attempt.deadline;
+        assert(deadline > getTime(), "a drop long after the dial opens a window");
+        rig.drop();
+        rig.pass();
+        assert(rig.attempt.deadline == deadline);
+        rig.claim();
+        rig.pass();
+        assert(rig.attempt.claimed);
+        rig.drop();
+        rig.pass();
+        assert(rig.attempt.peer is rig.peer && rig.attempt.deadline == deadline);
+        rig.claim();
+        rig.pass();
+        assert(rig.attempt.claimed);
+
+        rig.attempt.deadline = getTime();
+        rig.pass();
+        assert(rig.attempt.claimed && rig.mod.claimed);
+        rig.drop();
+        rig.pass();
+        rig.check_backed_off();
+        assert(rig.attempt.next_window > getTime());
+
+        rig.path.retry_at = MonoTime();
+        rig.pass();
+        assert(rig.attempt.peer && rig.attempt.next_window == MonoTime(), "the next dial starts afresh");
+    }
+
+    // a claim that has held earns another window
+    {
+        Rig rig;
+        rig.open();
+        scope(exit) rig.close();
+        rig.drop();
+        rig.claim();
+        rig.pass();
+        rig.attempt.deadline = getTime();
+        rig.attempt.next_window = getTime();
+        rig.drop();
+        rig.pass();
+        assert(rig.attempt.peer is rig.peer && rig.attempt.deadline > getTime());
+    }
+
+    // disabling the peer, destroying it, its link going or being disabled and a role change each end the window at once
+    foreach (how; 0 .. 6)
+    {
+        Rig rig;
+        rig.open();
+        scope(exit) rig.close();
+        rig.drop();
+        rig.pass();
+        assert(rig.attempt.peer is rig.peer);
+        final switch (how)
+        {
+            case 0:
+                rig.peer.disabled(true);
+                break;
+            case 1:
+                rig.peer.destroy();
+                foreach (_; 0 .. 2)
+                    Collection!SyncPeer().update_all();
+                break;
+            case 2:
+                rig.remove_link();
+                break;
+            case 3:
+                (Rig.authority in get_module!SyncDiscoveryModule.neighbors).links.clear();
+                break;
+            case 4:
+                rig.link.disabled(true);
+                break;
+            case 5:
+                rig.mod._role = PeerRole.none;
+                rig.mod.apply_peering_state();
+                assert(rig.mod._attempts.empty);
+                continue;
+        }
+        if (how != 1)
+        {
+            rig.claim();
+            assert(!rig.mod.claimed && !rig.peer.time_authority && !rig.mod._adopted_cluster.length, "a claim ahead of the update is refused");
+        }
+        rig.pass();
+        if (how == 3)
+            assert(!rig.attempt.peer);
+        else
+            rig.check_backed_off();
+    }
+
+    // disabling a claimed peer opens no window
+    {
+        Rig rig;
+        rig.open();
+        scope(exit) rig.close();
+        rig.peer.disabled(true);
+        rig.pass();
+        rig.check_backed_off();
+    }
 }
