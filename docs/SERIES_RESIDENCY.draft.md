@@ -137,8 +137,8 @@ There is then no load path and no restart branch - a cursor opened at index 0 wa
 recorded history through the same `reconstitute` that serves a packed block.
 
 **`SeriesContainer.dir` deletes with it.** Headers are unpacked into buckets at open and the
-`Array!BlockEntry` never exists; the bucket array *is* the directory. `find_by_time` collapses
-into the store's existing one, and `load(i)` becomes a byte read at an offset. What remains of
+`Array!BlockEntry` never exists; the bucket array *is* the directory. `index_for_time` serves
+time lookups, and `load(i)` becomes a byte read at an offset. What remains of
 the container is the write side and nothing else: the `File`, the append position, the tail offset
 for patching `next`, and the current format-run anchor - and even the anchor is derivable from the
 previous bucket's format, so caching it is an optimisation rather than state. The container demotes
