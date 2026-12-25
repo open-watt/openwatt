@@ -18,6 +18,7 @@ import urt.variant : Variant;
 import manager.base;
 import manager.collection;
 import manager.console;
+import manager.features : has;
 
 import protocol.ip;
 
@@ -332,9 +333,36 @@ enum ServerOptions
     JustOne = 1 << 0, // Only accept one connection then terminate the server
 }
 
+// The setting that opens a server's TCP ports on IPv6 as well as IPv4.
+mixin template IPv6Listening()
+{
+nothrow @nogc:
+    static if (has!"inet6")
+    {
+        alias IPv6Properties = AliasSeq!(Prop!("ipv6", ipv6));
+
+        final bool ipv6() const pure
+            => _ipv6;
+        final void ipv6(bool value)
+        {
+            if (_ipv6 == value)
+                return;
+            _ipv6 = value;
+            mark_set!(typeof(this), "ipv6")();
+            restart();
+        }
+
+        private bool _ipv6;
+    }
+    else
+        alias IPv6Properties = AliasSeq!();
+}
+
 class TCPServer : ActiveObject
 {
-    alias Properties = AliasSeq!(Prop!("port", port));
+    mixin IPv6Listening;
+    alias Properties = AliasSeq!(Prop!("port", port),
+                                 IPv6Properties);
 
 nothrow @nogc:
 
@@ -376,9 +404,18 @@ nothrow @nogc:
 
     override CompletionStatus startup()
     {
-        assert(_listener is null);
+        assert(!_listener && !_listener6);
         _listener = tcp_listen(_port, &on_accept);
-        if (_listener is null)
+        static if (has!"inet6")
+        {
+            if (_ipv6)
+            {
+                _listener6 = tcp_listen(InetAddress(IPv6Addr.any, _port), &on_accept);
+                if (!_listener6)
+                    log.warning("cannot listen on port ", _port, " over IPv6");
+            }
+        }
+        if (!_listener && !_listener6)
         {
             debug log.error("failed to listen on port ", _port);
             return CompletionStatus.error;
@@ -390,10 +427,11 @@ nothrow @nogc:
     final override CompletionStatus shutdown()
     {
         if (_listener)
-        {
             _listener.close();
-            _listener = null;
-        }
+        if (_listener6)
+            _listener6.close();
+        _listener = null;
+        _listener6 = null;
         return CompletionStatus.complete;
     }
 
@@ -403,6 +441,7 @@ protected:
     NewConnection _connection_callback;
     void* _user_data;
     TCPListener* _listener;
+    TCPListener* _listener6;
 
     this(const CollectionTypeInfo* type_info, CID id, ObjectFlags flags)
     {

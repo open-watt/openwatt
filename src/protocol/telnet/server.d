@@ -11,6 +11,7 @@ import manager.collection;
 import manager.console;
 import manager.console.session;
 import manager.expression : NamedArgument;
+import manager.features : has;
 import manager.plugin;
 
 import protocol.telnet;
@@ -25,7 +26,9 @@ nothrow @nogc:
 
 final class TelnetServer : ActiveObject
 {
-    alias Properties = AliasSeq!(Prop!("port", port));
+    mixin IPv6Listening;
+    alias Properties = AliasSeq!(Prop!("port", port),
+                                 IPv6Properties);
 nothrow @nogc:
 
     ~this() {}
@@ -60,6 +63,8 @@ nothrow @nogc:
         if (!_server)
             return CompletionStatus.error;
         _server.port = _port;
+        static if (has!"inet6")
+            _server.ipv6 = ipv6;
         _server.set_connection_callback(&accept_connection, null);
         return CompletionStatus.complete;
     }

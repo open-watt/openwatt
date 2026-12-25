@@ -3668,6 +3668,79 @@ public void test_udp6_links()
 }
 
 version (unittest) static if (has!"inet6")
+public void test_tcp_server_families()
+{
+    import manager.base : ObjectFlags;
+    import manager.expression : NamedArgument;
+    import protocol.ip.tcp_stream;
+
+    static struct Accepted
+    {
+    nothrow @nogc:
+        uint ipv4;
+        uint ipv6;
+
+        void accept(Stream stream, ref const InetAddress remote, void*)
+        {
+            ++(remote.family == AddressFamily.ipv6 ? ipv6 : ipv4);
+            stream.destroy();
+        }
+    }
+
+    static struct Client
+    {
+    nothrow @nogc:
+        bool refused;
+
+        void event(TCPConnection*, IPEvent event)
+        {
+            refused = event == IPEvent.error;
+        }
+    }
+
+    enum ushort port = 49_171;
+    Accepted accepted;
+    TCPServer server = Collection!TCPServer().create("tcp-families-test", ObjectFlags.none, NamedArgument("port", port));
+    server.set_connection_callback(&accepted.accept, null);
+
+    void pump()
+    {
+        static if (has_reactor_io)
+            g_app.reactor.wait(1.msecs);
+        g_app.process_events();
+        g_app.process_due();
+        pump_ip_endpoints();
+        Collection!TCPServer().update_all();
+        Collection!Stream().update_all();
+    }
+    void wait(scope bool delegate() nothrow @nogc done)
+    {
+        for (MonoTime deadline = getTime() + 5.seconds; !done() && getTime() < deadline; )
+            pump();
+        assert(done());
+    }
+    bool answers(InetAddress address)
+    {
+        Client client;
+        uint before = accepted.ipv4 + accepted.ipv6;
+        TCPConnection* conn = tcp_connect(address, null, &client.event);
+        assert(conn);
+        wait(() => client.refused || accepted.ipv4 + accepted.ipv6 != before);
+        conn.close();
+        return !client.refused;
+    }
+    InetAddress v4 = InetAddress(IPAddr.loopback, port), v6 = InetAddress(IPv6Addr.loopback, port);
+
+    wait(() => server.running);
+    assert(answers(v4) && !answers(v6), "IPv6 has to be asked for");
+    server.ipv6 = true;
+    wait(() => server.running);
+    assert(answers(v4) && answers(v6) && accepted.ipv4 == 2 && accepted.ipv6 == 1);
+    server.destroy();
+    wait(() => _tcp_conns.length == 0 && _tcp_listeners.length == 0);
+}
+
+version (unittest) static if (has!"inet6")
 public void test_tcp6_loopback()
 {
     static struct Peer
