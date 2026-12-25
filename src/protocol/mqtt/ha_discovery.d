@@ -921,7 +921,7 @@ private:
                 return;
             }
         }
-        entity.state.value(text, timestamp);
+        entity.state.try_write(text, timestamp);
     }
 
     static void write_number(ref HAEntity entity, double value, SysTime timestamp)
@@ -1331,6 +1331,21 @@ void test_ha_discovery(Application app)
     assert(sink.topic[] == "meter/relay/set" && sink.payload[] == "ON");
 
     assert(device.online_status == OnlineStatus.unknown);
+    discovery.handle_publish("meter/state", cast(const(ubyte)[])`{"power":"offline"}`, getTime());
+    assert(power.value.isQuantity && power.normalised_value > 123.49 && power.normalised_value < 123.51);
+
+    static immutable string total_config =
+        `{"dev":{"ids":"meter-01","name":"Main Meter"},"name":"Total","uniq_id":"meter_total","stat_t":"meter/total",` ~
+        `"stat_cla":"total"}`;
+    assert(discovery.handle_publish("homeassistant/sensor/meter/total/config", cast(const(ubyte)[])total_config, getTime()));
+    Element* total = device.find_element("ha.total");
+    discovery.handle_publish("meter/total", cast(const(ubyte)[])"calibrating", getTime());
+    assert(total && !total.has_value);
+    discovery.handle_publish("meter/total", cast(const(ubyte)[])"42", getTime());
+    discovery.handle_publish("meter/total", cast(const(ubyte)[])"calibrating", getTime());
+    assert(total.value.asDouble == 42);
+    assert(discovery.handle_publish("homeassistant/sensor/meter/total/config", cast(const(ubyte)[])"", getTime()));
+
     static immutable string link_config =
         `{"dev":{"ids":"meter-01","name":"Main Meter"},"name":"Link","uniq_id":"meter_link","stat_t":"meter/link",` ~
         `"avty_t":"meter/status","pl_avail":"up","pl_not_avail":"down"}`;
