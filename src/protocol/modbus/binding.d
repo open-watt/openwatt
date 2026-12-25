@@ -256,7 +256,7 @@ nothrow @nogc:
             ushort firstReg = elements[i].register;
             ushort count = elements[i].seqLen;
 
-            if ((elements[i].flags & 3) || elements[i].sampleTimeMs == ushort.max || now - elements[i].lastUpdate < msecs(elements[i].sampleTimeMs))
+            if ((elements[i].flags & 15) || elements[i].sampleTimeMs == ushort.max || now - elements[i].lastUpdate < msecs(elements[i].sampleTimeMs))
             {
                 ++i;
                 continue;
@@ -271,7 +271,7 @@ nothrow @nogc:
             size_t j = i + 1;
             for (; j < elements.length; ++j)
             {
-                if ((elements[j].flags & 3) ||
+                if ((elements[j].flags & 15) ||
                     elements[j].sampleTimeMs == ushort.max ||
                     now - elements[j].lastUpdate < msecs(elements[j].sampleTimeMs))
                     continue;
@@ -395,6 +395,7 @@ private:
     struct SampleElement
     {
         MonoTime lastUpdate;
+        MonoTime write_done;
         ushort register;
         ubyte regKind;
         ubyte flags; // 1 - in-flight (poll), 2 - constant-sampled, 4 - dirty (write pending), 8 - in-flight (write)
@@ -566,14 +567,16 @@ private:
             if (e.regKind != kind || e.register < first || e.register + e.seqLen > first + count)
                 continue;
 
-            e.lastUpdate = response_time;
-
             if (!_snooping)
             {
                 e.flags &= 0xFE;
+                // older than a command that is waiting, outstanding or was answered since the poll was requested
+                if ((e.flags & 12) || request_time < e.write_done)
+                    continue;
                 if (e.sampleTimeMs == 0)
                     e.flags |= 2;
             }
+            e.lastUpdate = response_time;
 
             ushort offset = cast(ushort)(e.register - first);
             uint byte_offset = offset*2;
@@ -1156,6 +1159,7 @@ private:
                 return;
         }
         const ushort start = req.data[0..2].bigEndianToNative!ushort;
+        const MonoTime now = getTime();
         foreach (ref ent; elements)
         {
             if (ent.regKind != kind)
@@ -1163,6 +1167,7 @@ private:
             if (ent.register < start || ent.register >= cast(uint)start + count)
                 continue;
             ent.flags &= ~cast(ubyte)8;
+            ent.write_done = now;
             if (ent.flags & 4)
                 _has_dirty = true;  // re-arm so next update() ticks the deferred dirty bits
         }
@@ -1244,13 +1249,19 @@ private:
                 return request.tag;
             }
 
-            void answer()
+            // answers every waiting request, or only those of one function
+            void answer(FunctionCode only = cast(FunctionCode)0)
             {
                 Request[8] requests = _requests;
                 uint waiting = _waiting;
                 _waiting = 0;
                 foreach (ref request; requests[0 .. waiting])
-                    answer(request);
+                {
+                    if (only && request.pdu[0] != only)
+                        _requests[_waiting++] = request;
+                    else
+                        answer(request);
+                }
             }
 
         private:
@@ -1412,6 +1423,113 @@ private:
                 turn();
             assert(wire.writes == 2 && wire.last_write == [0, 33] && wire.registers[0] == 33);
         }
+
+        // a command survives any poll that overlaps it, and no older value shows meanwhile
+        static struct Changes
+        {
+            Element* element;
+            ushort[4] seen;
+            uint count;
+
+            void receive(ref const SampleUpdate) nothrow @nogc
+            {
+                seen[count++] = element.read!ushort();
+            }
+        }
+        enum read = FunctionCode.read_holding_registers, write = FunctionCode.write_single_register;
+        void request_poll()
+        {
+            ModbusPDU request = createMessage_Read(RegisterType.holding_register, 0, 3);
+            assert(node.sendRequest(1, request, &binding.response_handler, &binding.error_handler));
+        }
+        void command(ushort v)
+        {
+            voltage.write_sample(v);
+            binding.flush_pending_writes();
+        }
+        Changes changes = Changes(&voltage);
+        voltage.subscribe(&changes.receive);
+        void expect_changes(const(ushort)[] expected)
+        {
+            assert(changes.seen[0 .. changes.count] == expected);
+            changes.count = 0;
+        }
+        foreach (poll_first; [true, false])
+        {
+            // the newest command waits behind the outstanding one while the poll is answered
+            static immutable ushort[2] both = [50, 51];
+            wire.writes = 0;
+            request_poll();
+            command(50);
+            command(51);
+            wire.registers[2] = poll_first ? 60 : 61;
+            wire.answer(poll_first ? read : write);
+            wire.registers[0] = 33;
+            wire.answer(poll_first ? write : read);
+            assert(voltage.read!ushort() == 51 && current.read!ushort() == wire.registers[2]);
+            turn();
+            turn();
+            assert(wire.writes == 2 && wire.last_write == [0, 51] && wire.registers[0] == 51);
+            expect_changes(both[]);
+
+            // nothing waits behind the outstanding command
+            static immutable ushort[1] one = [52];
+            request_poll();
+            command(52);
+            wire.registers[0] = 51;
+            wire.answer(poll_first ? read : write);
+            wire.registers[0] = 51;
+            wire.answer(poll_first ? write : read);
+            assert(voltage.read!ushort() == 52);
+            expect_changes(one[]);
+
+            // the next poll is believed again
+            wire.registers[0] = 33;
+            poll(RegisterType.holding_register, 0, 3);
+            assert(voltage.read!ushort() == 33);
+            changes.count = 0;
+        }
+
+        // a command that is not sent yet survives too
+        static immutable ushort[1] unsent = [53];
+        request_poll();
+        voltage.write_sample(ushort(53));
+        turn();
+        turn();
+        assert(wire.last_write == [0, 53] && wire.registers[0] == 53);
+        expect_changes(unsent[]);
+
+        // a register whose answer was passed over is still due, so what the device made of the command shows at once
+        static immutable ushort[2] corrected = [60, 45];
+        foreach (ref e; binding.elements)
+            e.lastUpdate = MonoTime();
+        binding.update();
+        wire.reply = Reply.clamp;
+        command(60);
+        wire.answer(write);
+        wire.registers[0] = 53;
+        wire.answer();
+        wire.registers[0] = 45;
+        assert(voltage.read!ushort() == 60);
+        binding.update();
+        turn();
+        assert(voltage.read!ushort() == 45);
+        expect_changes(corrected[]);
+
+        // and is not asked for again while a command is outstanding
+        command(54);
+        foreach (ref e; binding.elements)
+            if (e.element is &voltage)
+                e.lastUpdate = MonoTime();
+        binding.update();
+        assert(wire._waiting == 1);
+        wire.answer();
+        binding.update();
+        assert(wire._waiting == 1);
+        turn();
+        assert(voltage.read!ushort() == 45);
+        wire.reply = Reply.accept;
+        voltage.unsubscribe(&changes.receive);
 
         // a poll into history kept in an older format announces the change, which is not a write
         wire.writes = 0;
