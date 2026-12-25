@@ -118,11 +118,7 @@ protected:
             return CompletionStatus.continue_;
         }
 
-        if (!_discovering)
-        {
-            _discovering = true;
-            m.cmd_start_discovery(_index);
-        }
+        allow_scan();
 
         log.info("BLE started on interface '", name, "' (hci", _index, ")");
         return CompletionStatus.complete;
@@ -150,7 +146,6 @@ protected:
         _power_requested = false;
         _discovering = false;
         _scan_paused = false;
-        _addr_types.clear();
         _adv_instances.clear();
         _next_adv_instance = 1;
 
@@ -215,6 +210,21 @@ protected:
         }
     }
 
+    override bool start_scan()
+    {
+        _discovering = true;
+        if (!_scan_paused)
+            get_module!LinuxBLEModule.cmd_start_discovery(_index);
+        return true;
+    }
+
+    override void stop_scan()
+    {
+        _discovering = false;
+        if (!_scan_paused)
+            get_module!LinuxBLEModule.cmd_stop_discovery(_index);
+    }
+
     override void transport_close(BLESession* session)
     {
         if (session.transport != uint.max)
@@ -243,8 +253,6 @@ package:
     sockaddr_l2 _connect_addr;
     MACAddress _connect_client;
     MACAddress _connect_peer;
-
-    Map!(MACAddress, ubyte) _addr_types; // LE address type by device, learnt from adverts
 
     enum max_adv_instances = 4; // conservative; kernel exposes the real limit via Read Adv Features
     Map!(MACAddress, ubyte) _adv_instances;
@@ -313,13 +321,8 @@ package:
                            ev.addr[2], ev.addr[1], ev.addr[0]);
         f.dst = MACAddress.broadcast;
 
-        // remember the LE address type for connectable devices; connecting needs it
         if (!(ev.flags & mgmt_dev_found_not_connectable))
-        {
-            if (_addr_types.length >= 256)
-                _addr_types.clear(); // crude bound; re-learnt from live adverts
-            _addr_types[f.src] = ev.addr_type;
-        }
+            remember_peer(f.src, ev.addr_type);
         f.kind = BLEFrameKind.advert;
         if (ev.flags & mgmt_dev_found_scan_rsp)
             f.code = BLEAdvPDU.scan_rsp;
@@ -425,13 +428,11 @@ private:
         ushort rx_mtu = 517;
         setsockopt(fd, sol_bluetooth, bt_rcvmtu, &rx_mtu, rx_mtu.sizeof);
 
-        ubyte* peer_type = f.dst in _addr_types;
-
         sockaddr_l2 dst;
         dst.l2_family = af_bluetooth;
         dst.l2_cid = att_cid;
         dst.l2_bdaddr = mac_to_bdaddr(f.dst);
-        dst.l2_bdaddr_type = peer_type ? *peer_type : bdaddr_le_public;
+        dst.l2_bdaddr_type = peer_type(f.dst, bdaddr_le_public);
 
         int r = connect(fd, &dst, sockaddr_l2.sizeof);
         if (r < 0 && last_errno() != EINPROGRESS_)

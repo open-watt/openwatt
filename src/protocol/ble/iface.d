@@ -16,7 +16,9 @@ import urt.time;
 import urt.uuid;
 
 import manager;
+import manager.base : BaseObject, dyn_cast;
 import manager.collection;
+import protocol.ble.device : ble_advert_ttl;
 
 import router.iface;
 import router.iface.priority_queue;
@@ -170,6 +172,48 @@ enum uint ble_queue_timeout = 5000; // milliseconds
 // LE 1M PHY symbol rate; LE 2M and coded PHYs exist but nothing here negotiates them yet
 enum ble_le_1m_bitrate = 1_000_000;
 
+// A listener that can use adverts from any radio, including radios plugged in later.
+// Keep it at a stable address while listening.
+struct BLEScan
+{
+nothrow @nogc:
+    @disable this(this);
+
+    ~this()
+    {
+        stop();
+    }
+
+    void start()
+    {
+        if (_active)
+            return;
+        _active = true;
+        Collection!BLEInterface().subscribe(&radio_changed);
+        foreach (radio; Collection!BLEInterface().values)
+            radio.want_scan(&this, true);
+    }
+
+    void stop()
+    {
+        if (!_active)
+            return;
+        _active = false;
+        Collection!BLEInterface().unsubscribe(&radio_changed);
+        foreach (radio; Collection!BLEInterface().values)
+            radio.want_scan(&this, false);
+    }
+
+private:
+    bool _active;
+
+    void radio_changed(BaseObject obj, CollectionEvent event)
+    {
+        dyn_cast!BLEInterface(obj).want_scan(&this, event == CollectionEvent.added);
+    }
+}
+
+
 abstract class BLEInterface : BaseInterface
 {
     alias Properties = AliasSeq!(Prop!("max-in-flight", max_in_flight));
@@ -203,6 +247,96 @@ nothrow @nogc:
 
 
     // API...
+
+    // The radio scans while anybody wants it to. `who` only tells them apart, and must take its want back before it goes.
+    final void want_scan(const(void)* who, bool want)
+    {
+        foreach (i, w; _scan_wants[])
+        {
+            if (w is who)
+            {
+                if (!want)
+                {
+                    _scan_wants.remove(i);
+                    update_scan();
+                }
+                return;
+            }
+        }
+        if (want)
+        {
+            _scan_wants ~= who;
+            update_scan();
+        }
+    }
+
+    // Stops scanning whoever wants it, for something that needs the air more. No time at all ends the pause that `who` made.
+    final void pause_scan(const(void)* who, Duration time)
+    {
+        foreach (i, ref p; _scan_pauses[])
+        {
+            if (p.who is who)
+            {
+                _scan_pauses.remove(i);
+                break;
+            }
+        }
+        if (time > Duration.zero)
+            _scan_pauses ~= ScanPause(who, getTime() + time);
+        update_scan();
+    }
+
+    // While it is, a search hears nothing and a connection should not be started.
+    final bool scan_paused() const
+    {
+        const MonoTime now = getTime();
+        foreach (ref p; _scan_pauses[])
+        {
+            if (now < p.until)
+                return true;
+        }
+        return false;
+    }
+
+    // Has the device been heard? Connecting takes its type of address, which is guessed otherwise.
+    final bool has_heard(MACAddress peer) const
+    {
+        auto entry = peer in _peers;
+        return entry && entry.until > getTime();
+    }
+
+    override void heartbeat(MonoTime now)
+    {
+        update_scan();
+        MACAddress[16] expired = void;
+        size_t count;
+        foreach (entry; _peers)
+        {
+            if (entry.value.until <= now)
+            {
+                expired[count++] = entry.key;
+                if (count == expired.length)
+                    break;
+            }
+        }
+        foreach (ref peer; expired[0 .. count])
+            _peers.remove(peer);
+        super.heartbeat(now);
+    }
+
+    final void update_scan()
+    {
+        const bool scan = _can_scan && _scan_wants.length && !scan_paused;
+        if (scan == _scanning)
+            return;
+        if (scan)
+            _scanning = start_scan();
+        else
+        {
+            _scanning = false;
+            stop_scan();
+        }
+    }
 
     final override void abort(int msg_handle, MessageState reason = MessageState.aborted)
     {
@@ -286,7 +420,10 @@ protected:
 
     override CompletionStatus shutdown()
     {
+        _peers.clear();
         _num_adv_entries = 0;
+        _can_scan = false;
+        _scanning = false;
 
         while (_sessions.length > 0)
             destroy_session(_sessions[0]);
@@ -335,6 +472,30 @@ protected:
     // to fail the frame.
     abstract bool submit_frame(QueuedFrame* frame);
 
+    // Backend hooks: a scan that did not start is tried again on the heartbeat.
+    abstract bool start_scan();
+    abstract void stop_scan();
+
+    final void remember_peer(MACAddress peer, ubyte type)
+    {
+        if (_peers.length >= 256 && peer !in _peers)
+            _peers.clear();
+        _peers[peer] = Peer(getTime() + ble_advert_ttl.seconds, type);
+    }
+
+    final ubyte peer_type(MACAddress peer, ubyte fallback) const
+    {
+        auto entry = peer in _peers;
+        return entry && entry.until > getTime() ? entry.type : fallback;
+    }
+
+    // For the backend, once its radio is up. shutdown() ends it.
+    final void allow_scan()
+    {
+        _can_scan = true;
+        update_scan();
+    }
+
     // Backend hook: false when the backend can't accept further submissions
     // right now; dequeueing pauses until capacity frees up.
     bool submit_capacity()
@@ -359,6 +520,20 @@ protected:
         MonoTime send_time;
     }
 
+    struct Peer
+    {
+        MonoTime until;
+        ubyte type;
+    }
+
+    Map!(MACAddress, Peer) _peers;
+
+    struct ScanPause
+    {
+        const(void)* who;
+        MonoTime until;
+    }
+
     struct AdvEntry
     {
         MACAddress advertiser;
@@ -366,6 +541,10 @@ protected:
     }
 
     ubyte _max_in_flight = 4;
+    bool _can_scan;
+    bool _scanning;
+    Array!(const(void)*) _scan_wants;
+    Array!ScanPause _scan_pauses;
 
     Array!(BLESession*) _sessions;
 
@@ -615,4 +794,101 @@ struct BLESession
         }
         return null;
     }
+}
+
+
+unittest
+{
+    static final class TestRadio : BLEInterface
+    {
+    nothrow @nogc:
+        enum type_name = "test-ble";
+        enum path = "/interface/test-ble";
+
+        bool fail_start;
+        uint starts, stops;
+
+        this(CID id, ObjectFlags flags = ObjectFlags.none)
+        {
+            super(collection_type_info!TestRadio, id, flags);
+        }
+
+        ~this() {}
+
+    protected:
+        override bool start_scan()
+        {
+            ++starts;
+            return !fail_start;
+        }
+
+        override void stop_scan()
+        {
+            ++stops;
+        }
+
+        override bool submit_frame(QueuedFrame*)
+            => false;
+    }
+
+    TestRadio radio = alloc!TestRadio(CID(1));
+    scope(exit) free(radio);
+    int a, b;
+    MACAddress peer = MACAddress(1, 2, 3, 4, 5, 6);
+    radio.remember_peer(peer, 2);
+    assert(radio.has_heard(peer) && radio.peer_type(peer, 1) == 2);
+    radio.heartbeat(getTime() + ble_advert_ttl.seconds);
+    assert(!radio.has_heard(peer) && radio.peer_type(peer, 1) == 1);
+
+    radio.want_scan(&a, true);
+    assert(!radio._scanning, "the radio is not up");
+
+    radio.allow_scan();
+    assert(radio._scanning && radio.starts == 1);
+    radio.want_scan(&a, true);
+    radio.want_scan(&b, true);
+    radio.want_scan(&a, false);
+    assert(radio._scanning && radio.stops == 0);
+    radio.want_scan(&b, false);
+    radio.want_scan(&b, false);
+    assert(!radio._scanning && radio.stops == 1);
+
+    radio.want_scan(&b, true);
+    assert(radio._scanning);
+    radio.pause_scan(&a, 60.seconds);
+    radio.pause_scan(&b, 60.seconds);
+    radio.pause_scan(&b, Duration.zero);
+    assert(!radio._scanning && radio.scan_paused);
+    radio.want_scan(&a, true);
+    radio.heartbeat(getTime());
+    assert(!radio._scanning);
+
+    radio.fail_start = true;
+    radio.pause_scan(&a, Duration.zero);
+    assert(!radio._scanning);
+    radio.fail_start = false;
+    radio.heartbeat(getTime());
+    assert(radio._scanning);
+
+    // what was wanted outlives a restart of the radio
+    radio.want_scan(&b, false);
+    radio.shutdown();
+    assert(!radio._scanning);
+    radio.allow_scan();
+    assert(radio._scanning);
+
+    BLEScan first, second;
+    first.start();
+    auto added = Collection!TestRadio().alloc("scan-test", ObjectFlags.disabled);
+    Collection!TestRadio().add(added);
+    added.allow_scan();
+    assert(added._scanning && added.starts == 1);
+    second.start();
+    second.start();
+    first.stop();
+    assert(added._scanning && !added.stops);
+    second.stop();
+    assert(!added._scanning && added.stops == 1);
+    added.destroy();
+    Collection!BaseInterface().update_all();
 }
