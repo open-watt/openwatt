@@ -1976,6 +1976,7 @@ and in order; a peer on any other interface fails to start. Alternatively,
 | `encoder` | `json`, `binary` | `binary` | Wire encoding for this session. |
 | `time-authority` | `yes`/`no` | `no` | Take this peer as the local clock source. A peering claim sets it on the member for its first claimant. |
 | `claim` | `yes`/`no` | `no` | Claim the remote over this session as the authority of a statically wired pair, whatever this node's own peering role. The remote must be a peering `member`. |
+| `lost` | read-only | `0` | Sample records this node could not deliver to the peer: the peer stalled until the store dropped them, or a record exceeded the largest message it takes. The count (64-bit) advances when the report of the loss is accepted for sending, not when the peer receives it, so a report still queued when the session closes counts although it was never sent. A subscription and a read that miss the same record count it twice. Counts for the life of the peer object, across its sessions; a peer spawned by a server lasts one session. Records written while no session is up, and lost log lines, are not counted. |
 
 ### `/sync/ws-server`
 

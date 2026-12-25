@@ -501,7 +501,7 @@ nothrow @nogc:
         if (count == 1 && _buf.length + n > peer.max_message(false))
         {
             warn_unsendable(peer, h);
-            open_samples(h, lost + 1, seq);
+            open_samples(h, ++lost, seq);
             _buf ~= ubyte(0);
         }
         else
@@ -509,7 +509,7 @@ nothrow @nogc:
             foreach_reverse (b; prefix[0 .. n])
                 _buf.insert(count_at, b);
         }
-        return send_frame(peer, seq ? TxQueue.control : TxQueue.val, true) < 0 ? 0 : count;
+        return samples_sent(peer, send_frame(peer, seq ? TxQueue.control : TxQueue.val, true), lost, count);
     }
 
     override void encode_res(SyncPeer peer, uint seq)
