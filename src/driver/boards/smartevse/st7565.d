@@ -130,8 +130,8 @@ Result display_open(ref SmartEVSEDisplay display, ubyte port = 0)
     display.dirty = true;
     display.page = 0;
     display.phase = ScanPhase.idle;
-    primary_display = DisplayBackend(&display.surface,
-        DisplayBacklight(1, &display.read_backlight, &display.write_backlight));
+    open_display(DisplayBackend(&display.surface,
+        DisplayBacklight(1, &display.read_backlight, &display.write_backlight)));
     return Result.success;
 
 failed:

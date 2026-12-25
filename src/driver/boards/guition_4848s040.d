@@ -139,10 +139,10 @@ private:
         // Keep on/off control available if every hardware PWM channel is reserved.
         bool dimmable = !!pwm_acquire(lamp_pwm, PwmConfig(GpioLine(0, backlight), 4000, lamp_period, 0, false, true));
         uint maximum = dimmable ? 100 : 1;
-        primary_display = DisplayBackend(&surface,
-            DisplayBacklight(maximum, &read_backlight, &write_backlight), &next_vblank);
         show_test_card(surface());
-        log.info("480x480 display test card presented");
+        open_display(DisplayBackend(&surface,
+            DisplayBacklight(maximum, &read_backlight, &write_backlight), &next_vblank));
+        log.info("480x480 display open");
         if (!primary_display.backlight.set(maximum))
             log.error("Could not enable panel backlight");
         sample_start = getTime();

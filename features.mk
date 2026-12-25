@@ -116,7 +116,9 @@ else
     MOD_LEGACY_BARRED := $(if $(LEGACY_CLI),$(LEGACY_BARRED))
 endif
 $(call mod_root,with,WITH,$(WITH))
-$(call mod_resolve,$(MOD_ROOTS) with,$(call mod_members,$(WITHOUT)) $(PLATFORM_WITHOUT) $(filter-out $(WITH),$(filter-out $(PLATFORM_WITH),$(MOD_LEGACY_BARRED)) $(call mod_members,$(BOARD_WITHOUT))))
+# A UI needs a screen to draw on; a PC build carries it for its tests.
+UI_WITHOUT := $(if $(filter windows linux ubuntu freebsd,$(PLATFORM))$(filter ui,$(MODULES) $(BOARD_MODULES)),,ui)
+$(call mod_resolve,$(MOD_ROOTS) with,$(call mod_members,$(WITHOUT)) $(PLATFORM_WITHOUT) $(filter-out $(WITH),$(UI_WITHOUT) $(filter-out $(PLATFORM_WITH),$(MOD_LEGACY_BARRED)) $(call mod_members,$(BOARD_WITHOUT))))
 $(mod_report)
 
 $(foreach m,$(mod_uncarried),$(warning module $m adapts to $(subst $(mod_space), or ,$(MOD_CARRIERS_$m)) and none is selected; it does nothing))

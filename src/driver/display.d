@@ -71,6 +71,16 @@ struct DisplayBackend
 // An empty surface delegate means no on-board display is currently open.
 __gshared DisplayBackend primary_display;
 
+// Called each time a panel opens, once it can be drawn on.
+__gshared void delegate() nothrow @nogc display_opened;
+
+void open_display(DisplayBackend backend)
+{
+    primary_display = backend;
+    if (display_opened)
+        display_opened();
+}
+
 struct DisplayRect
 {
     uint x, y, width, height;

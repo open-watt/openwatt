@@ -13,6 +13,9 @@
     <Filter Include="src\apps">
       <UniqueIdentifier>{8643bbe8-bb9e-448c-88a7-e8beae4c45e8}</UniqueIdentifier>
     </Filter>
+    <Filter Include="src\apps\ui">
+      <UniqueIdentifier>{0551930d-2725-4d0a-8cf5-e48cfbbe912b}</UniqueIdentifier>
+    </Filter>
     <Filter Include="src\apps\api">
       <UniqueIdentifier>{8e7eb135-c8b1-4d1c-9b24-0b1b9e1f0f07}</UniqueIdentifier>
     </Filter>
@@ -378,6 +381,15 @@
     </DCompile>
     <DCompile Include="src\apps\ota\package.d">
       <Filter>src\apps\ota</Filter>
+    </DCompile>
+    <DCompile Include="src\apps\ui\layout.d">
+      <Filter>src\apps\ui</Filter>
+    </DCompile>
+    <DCompile Include="src\apps\ui\package.d">
+      <Filter>src\apps\ui</Filter>
+    </DCompile>
+    <DCompile Include="src\apps\ui\widgets.d">
+      <Filter>src\apps\ui</Filter>
     </DCompile>
     <DCompile Include="src\devices\goodwe\scanner.d">
       <Filter>src\devices\goodwe</Filter>

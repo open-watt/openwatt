@@ -52,6 +52,16 @@ void register_element_lifecycle_handler(ElementLifecycleHandler handler)
     _on_element_lifecycle ~= handler;
 }
 
+void unregister_element_lifecycle_handler(ElementLifecycleHandler handler)
+{
+    foreach (i, registered; _on_element_lifecycle[])
+        if (registered == handler)
+        {
+            _on_element_lifecycle.remove(i);
+            return;
+        }
+}
+
 void sweep_dirty(scope void delegate(ref Element) nothrow @nogc visit)
 {
     // writes during a visit re-enlist into a fresh list for the next sweep
