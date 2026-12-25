@@ -3,6 +3,7 @@ module protocol.dns.srp;
 version (srp):
 
 import urt.array;
+import urt.crypto.random;
 import urt.crypto.ecdsa;
 import urt.crypto.p256;
 import urt.digest.sha;
@@ -24,23 +25,25 @@ import router.iface.endpoint;
 nothrow @nogc:
 
 
-enum ushort srp_port = 53535;
-
 // Devices that sleep, or whose link is no place for multicast, register their services here (RFC 9665), and this one
 // advertises them where they are looked for.
 struct SRPServer
 {
 nothrow @nogc:
 
-    // Takes registrations from `mesh`, and advertises on `link` what has an address in the /64 `prefix`.
-    bool open(BaseInterface mesh, BaseInterface link, ref const ubyte[8] prefix)
+    // Takes registrations from `mesh`, and advertises on `link` what has an address in the /64 `prefix`. Returns the port,
+    // or 0. It is another one each time: a device registers again only with a server that has moved.
+    ushort open(BaseInterface mesh, BaseInterface link, ref const ubyte[8] prefix)
     {
-        InetAddress local = InetAddress(IPv6Addr.any, srp_port);
+        ubyte[2] random = 0;
+        crypto_random_bytes(random[]);
+        ushort port = cast(ushort)(53535 + (random[].bigEndianToNative!ushort & 0x3FF));
+        InetAddress local = InetAddress(IPv6Addr.any, port);
         _endpoint = udp_open(&local, null, &receive);
         _mesh = mesh;
         _link = link;
         _prefix = prefix;
-        return _endpoint !is null;
+        return _endpoint ? port : 0;
     }
 
     void close()
