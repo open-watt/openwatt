@@ -13,6 +13,7 @@ import manager.console.command;
 import manager.console.session;
 import manager.plugin;
 
+import protocol.matter.binding;
 import protocol.matter.channel : IMOpcode, max_packet, Message;
 import protocol.matter.controller;
 import protocol.matter.im;
@@ -30,6 +31,7 @@ nothrow @nogc:
     {
         g_app.console.register_collection!MatterController();
         g_app.console.register_collection!MatterNode();
+        g_app.console.register_collection!MatterBinding();
         g_app.console.register_command!(read, "read")("/protocol/matter", cast(void*)null);
         g_app.console.register_command!(write, "write")("/protocol/matter", cast(void*)null);
         g_app.console.register_command!(invoke, "invoke")("/protocol/matter", cast(void*)null);

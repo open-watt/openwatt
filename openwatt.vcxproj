@@ -269,6 +269,7 @@
     <DCompile Include="src\protocol\ip\tcp.d" />
     <DCompile Include="src\protocol\ip\tcp_stream.d" />
     <DCompile Include="src\protocol\ip\udp.d" />
+    <DCompile Include="src\protocol\matter\binding.d" />
     <DCompile Include="src\protocol\matter\case_.d" />
     <DCompile Include="src\protocol\matter\channel.d" />
     <DCompile Include="src\protocol\matter\controller.d" />

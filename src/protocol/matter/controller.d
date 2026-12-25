@@ -244,6 +244,22 @@ nothrow @nogc:
         }
     }
 
+    // Hears the reports of a subscription, which the watcher requests itself. There can be one watcher.
+    bool watch(ReplyHandler watcher)
+    {
+        if (_watcher && _watcher !is watcher)
+            return false;
+        _watcher = watcher;
+        return true;
+    }
+
+    void unwatch(ReplyHandler watcher)
+    {
+        forget(watcher);
+        if (_watcher is watcher)
+            _watcher = null;
+    }
+
 protected:
 
     override bool validate() const pure
@@ -292,6 +308,7 @@ protected:
     {
         g_app.cancel(&on_timer);
         _channel.close();
+        _silence = 0;
         release();
         _step = Step.idle;
         while (_requests.length)
@@ -350,6 +367,9 @@ private:
     Pase* _pase;
     Case* _case;
     Array!Request _requests;
+    ReplyHandler _watcher;
+    uint _silence;          // seconds a subscribed device may be quiet, or 0
+    MonoTime _silent;       // when it has been
     Channel _channel;
 
     void pair()
@@ -437,6 +457,12 @@ private:
         {
             if (message.protocol == Protocol.secure_channel && message.opcode == SecureOpcode.status)
                 fail("The device closed the session");
+            else if (message.protocol == Protocol.interaction && message.opcode == IMOpcode.report && _silence)
+            {
+                _silent = getTime() + _silence.seconds;
+                if (_watcher)
+                    _watcher(&message, false);
+            }
         }
         else if (_step == Step.ready)
             on_reply(message);
@@ -614,6 +640,18 @@ private:
             else if (!(flags & ReportFlags.no_answer))
                 _channel.acknowledge_now(true);
         }
+        else if (message.opcode == IMOpcode.subscribe_response)
+        {
+            // the longest time between two reports, and time to repeat a lost one
+            _silence = 20;
+            TLVReader r = tlv_message(message.payload);
+            while (r.next())
+            {
+                if (r.tag == 2)
+                    _silence += cast(ushort)r.value;
+            }
+            _silent = getTime() + _silence.seconds;
+        }
         if (done)
             finish_request(&message);
         else if (_requests[0].handler)
@@ -644,7 +682,10 @@ private:
     {
         g_app.cancel(&on_timer);
         MonoTime when = getTime() + 1.msecs;
-        if (_step == Step.hashing || _channel.next_deadline(when))
+        const bool due = _step == Step.hashing || _channel.next_deadline(when);
+        if (_silence && (!due || _silent < when))
+            when = _silent;
+        if (due || _silence)
             g_app.schedule(when, &on_timer);
     }
 
@@ -662,7 +703,7 @@ private:
             send(Step.pake, Protocol.secure_channel, SecureOpcode.pake1, _pase.pake1(_channel.payload));
             arm_timer();
         }
-        else if (_channel.tick(now))
+        else if (_channel.tick(now) && !(_silence && now >= _silent))
             arm_timer();
         else
             fail("The device does not answer");

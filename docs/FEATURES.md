@@ -66,7 +66,7 @@ from the [README](../README.md); outstanding work is in [TODO.md](../TODO.md).
 | CAN | Working | Packet interface and event-driven binding. |
 | Zigbee | Working | Full coordinator over EZSP/ASHv2: network formation, security, joining, node interviews, ZCL and ZDO, sleepy-device wake, Tuya datapoints, device publication into the data model. |
 | Thread / 802.15.4 | WIP | Spinel over CPC to an RCP; CPC transport over UART is Working, Spinel bring-up is in progress. |
-| Matter | Alpha | Controller over IPv6: pairs devices by setup code onto a fabric of its own, and reads, writes and commands them. |
+| Matter | Alpha | Controller over IPv6: pairs devices by setup code onto a fabric of its own, and reads, writes and commands them. A binding presents lights, plugs, sensors, meters, thermostats and blinds as devices. |
 | Bluetooth LE | Working | Central role on Linux, Windows and ESP32: scanning, GATT, adverts routed as packets, a serial stream over GATT, device bindings. Peripheral role is Planned. |
 | Tesla vehicle (BLE) | Working | Vehicle session with key enrolment, signed commands, state and SOC live on a running fleet. |
 | Tesla Wall Connector | Working | TWC2 RS485 packet interface, master with slave auto-discovery, charging control. |
