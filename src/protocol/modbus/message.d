@@ -201,11 +201,11 @@ ModbusPDU createMessage_Write(RegisterType type, ushort register, ushort[] value
         }
         else
         {
-            assert(values.length <= 1976, "Exceeded maximum modbus coils for a single write (1976)");
+            assert(values.length <= 1968, "Exceeded maximum modbus coils for a single write (1968)");
 
             pdu.function_code = FunctionCode.write_multiple_coils;
             pdu.buffer[2..4] = (cast(ushort)values.length).nativeToBigEndian;
-            pdu.buffer[4] = cast(ubyte)(values.length + 7) / 8;
+            pdu.buffer[4] = cast(ubyte)((values.length + 7) / 8);
             pdu.length = cast(ubyte)(5 + pdu.buffer[4]);
             pdu.buffer[5 .. 5 + pdu.buffer[4]] = 0;
             for (size_t i = 0; i < values.length; ++i)
@@ -252,4 +252,13 @@ ModbusPDU createMessage_GetDeviceInformation() nothrow @nogc
 }
 
 
-private:
+unittest
+{
+    ushort[1968] coils = 1;
+    foreach (count; [2, 8, 9, 248, 249, 256, 257, 1968])
+    {
+        ModbusPDU pdu = createMessage_Write(RegisterType.coil, 0, coils[0 .. count]);
+        assert(pdu.data.length == 5 + (count + 7) / 8 && pdu.data[4] == (count + 7) / 8);
+        assert(pdu.data[$ - 1] == 0xFF >> (7 - (count - 1) % 8));
+    }
+}
