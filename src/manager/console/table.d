@@ -43,11 +43,13 @@ nothrow @nogc:
         _highlight_suffix = suffix;
     }
 
+    pragma(inline, false)
     void add_column(const(char)[] header, TextAlign alignment = TextAlign.left)
     {
         _columns ~= ColumnDef(header, alignment);
     }
 
+    pragma(inline, false)
     void add_row()
     {
         pad_incomplete_row();
@@ -56,12 +58,11 @@ nothrow @nogc:
 
     void cell(const(char)[] text)
     {
-        _text_buf ~= text;
-        _cell_ends ~= cast(uint)_text_buf.length;
-        _cell_spans ~= cast(ubyte)1;
+        cell_span(text, 1);
     }
 
     // span=0 means "rest of row"
+    pragma(inline, false)
     void cell_span(const(char)[] text, ubyte span = 0)
     {
         _text_buf ~= text;
