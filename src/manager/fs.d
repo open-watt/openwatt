@@ -395,6 +395,17 @@ bool unmount_filesystem(const(char)[] prefix)
     return false;
 }
 
+version (Tiny) {} else
+bool is_mountpoint(const(char)[] prefix)
+{
+    if (!normalise(prefix))
+        return false;
+    foreach (ref m; _mounts)
+        if (m.backend && m.prefix[] == prefix)
+            return true;
+    return false;
+}
+
 FileCaps file_caps(const(char)[] path)
 {
     Mount* mount;

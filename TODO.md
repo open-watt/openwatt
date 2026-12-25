@@ -576,9 +576,9 @@ from the build's backend in `FileSystemModule.init`.
   misread as a file. Close each listing before descending, as the profile walk does.
 - **Certificate reload can race a save** of the same files and read a partial file.
 - **Synchronous backends block the main loop per request**: driver.fs runs one littlefs, SPIFFS or
-  UF request per ring of its doorbell, on a `PreemptibleWorker` on BK7231N and bare-metal Cortex-M
-  with `CORTEX_M_PREEMPTIBLE_WORKER`, on the main stack elsewhere (ESP32, BL808). Move BL618 and
-  BL808 onto the E907 port once urt#480 lands; ESP32 could use its FreeRTOS worker task, whose
+  UF request per ring of its doorbell, on a `PreemptibleWorker` on BK7231N, BL618 and bare-metal Cortex-M
+  with `CORTEX_M_PREEMPTIBLE_WORKER`, on the main stack elsewhere (ESP32, BL808). Move BL808
+  onto the E907 port; ESP32 could use its FreeRTOS worker task, whose
   completion already runs off-thread safely.
 - **Flash erase holds off preemption on XIP targets**: the worker parks only where an interrupt can
   land. BL808/BL618 (`bl_common/flash.d`) and RP2350 run each sector's program or erase from RAM
@@ -620,15 +620,11 @@ from the build's backend in `FileSystemModule.init`.
   Move flash-backed UF to `driver.flash` and evaluate the ESP-IDF SPIFFS integration
   separately. A flash translation layer can expose rewritable sectors to FatFs over a
   raw flash region.
-- **Optional FatFs for removable block media**: vendor patched upstream FatFs R0.16 in
-  `third_party/fatfs` and gate its glue and C objects on `fs_fatfs`. Keep the configured root
-  separate from the compiled backend set so LittleFS and an SD mount can coexist. Start with
-  a Linux disk-image workload and the WT99P4C5-S1 SD slot. uRT supplies SD/MMC host commands,
-  so settle the sector provider and worker before enabling a board. Check ESP-IDF FatFs symbol
-  ownership, keep the `manager.fs` reactor free of blocking media I/O, and drain pending I/O
-  before invalidating handles on removal. Resolve the generic remove-first rename and define
-  filename and seek limits before advertising FAT write support. Measure linked flash, RAM,
-  and worker stack with and without the module before enabling it by default.
+- **FatFs on removable media**: add an SD sector provider for the WT99P4C5-S1. uRT supplies
+  SD/MMC host commands; settle the sector provider and worker before enabling a board. Check
+  ESP-IDF FatFs symbol ownership and drain pending I/O before invalidating handles on removal.
+  Measure linked flash, RAM and worker stack on the target. Define replacement semantics
+  before adding the rename capability; FatFs refuses to overwrite an existing destination.
 
 ## Flow-control duplication (2026-10-08)
 
