@@ -9,7 +9,7 @@ import urt.meta : AliasSeq;
 import urt.si;
 import urt.string;
 import urt.time;
-import urt.util : align_up;
+import urt.util : align_up, max;
 import urt.variant;
 
 import manager;
@@ -245,7 +245,6 @@ nothrow @nogc:
 
         ModbusNode c = _node.get;
 
-        enum MaxRegs = 128;
         enum MaxGapSize = 16;
 
         MonoTime now = getTime();
@@ -255,6 +254,7 @@ nothrow @nogc:
         {
             ushort firstReg = elements[i].register;
             ushort count = elements[i].seqLen;
+            immutable ubyte max_span = elements[i].regKind < RegisterType.input_register ? 128 : 125;
 
             if ((elements[i].flags & 15) || elements[i].sampleTimeMs == ushort.max || now - elements[i].lastUpdate < msecs(elements[i].sampleTimeMs))
             {
@@ -280,11 +280,11 @@ nothrow @nogc:
                 int last = nextReg + elements[j].seqLen;
 
                 if ((elements[j].regKind != elements[i].regKind) ||
-                    (last - firstReg > MaxRegs) ||
+                    (last - firstReg > max_span) ||
                     (nextReg >= firstReg + count + MaxGapSize))
                     break;
 
-                count = cast(ushort)(last - firstReg);
+                count = max(count, cast(ushort)(last - firstReg));
 
                 ubyte j_rank = pcp_priority_map[elements[j].pcp];
                 if (j_rank > batch_rank)
@@ -1202,6 +1202,28 @@ private:
     unittest
     {
         import urt.mem : alloc, free;
+
+        // an element no single request can carry is refused, the rest of the profile is not
+        if (!modbus_reg_section_kind)
+            modbus_reg_section_kind = register_profile_section("reg", alloc!ModbusProtocolModule());
+        Profile* profile = parse_profile("elements:\n\treg: 40000, str250\tdesc: a\n\treg: 40000, str246, RW\tdesc: b\n\treg: 30000, u16[125]\tdesc: c\n"
+            ~ "\treg: 40000, str252\tdesc: d\n\treg: 40000, str248, RW\tdesc: e\n\treg: 40000, str248, W\tdesc: f\n\treg: 30000, u16[130]\tdesc: g\n\treg: 40000, nonsense\tdesc: h\n", "modbus-spans");
+        assert(profile);
+        scope(exit) free(profile);
+        ModbusBinding binding = alloc!ModbusBinding(CID(1));
+        scope(exit) free(binding);
+        binding._profile_data = profile;
+        foreach (i; 0 .. 8)
+        {
+            Element e;
+            assert(binding.add_handler(null, &e, profile.element_desc(i), 0).valid == (i < 3));
+        }
+        assert(binding.elements[0].seqLen == 125 && binding.elements[1].seqLen == 123 && binding.elements[2].seqLen == 125);
+    }
+    unittest
+    {
+        import urt.mem : alloc, free;
+        import urt.util : min;
         import router.iface;
         import protocol.modbus.iface : ModbusFrame, ModbusFrameType;
 
@@ -1218,6 +1240,7 @@ private:
             ushort[2] last_write;       // register and value
             ushort[200] registers;
             ubyte[25] coils;
+            ushort widest_read;
 
             ~this() {}
             this(CID id, ObjectFlags flags = ObjectFlags.none)
@@ -1245,6 +1268,8 @@ private:
                     last_write[0] = pdu[1 .. 3].bigEndianToNative!ushort;
                     last_write[1] = pdu[3 .. 5].bigEndianToNative!ushort;
                 }
+                else
+                    widest_read = max(widest_read, pdu[3 .. 5].bigEndianToNative!ushort);
                 packet_free(packet);
                 return request.tag;
             }
@@ -1297,11 +1322,17 @@ private:
                     else
                         registers[first] = reply == Reply.clamp && value > 45 ? 45 : value;
                 }
-                else if (request.pdu[0] == FunctionCode.read_coils)
+                else if (request.pdu[0] <= FunctionCode.read_discrete_inputs)
                 {
                     pdu[1] = cast(ubyte)((value + 7) / 8);
                     length = 2 + pdu[1];
                     pdu[2 .. length] = coils[0 .. pdu[1]];
+                }
+                else if (value > 125)
+                {
+                    pdu[0] |= 0x80;
+                    pdu[1] = ExceptionCode.illegal_data_value;
+                    length = 2;
                 }
                 else
                 {
@@ -1654,6 +1685,62 @@ private:
         binding.elements.resize(7);
 
         binding.unsubscribe_writable_elements();
+
+        // however the entries lie, a poll takes one read up to the limit of its type and two above it
+        foreach (type; [RegisterType.coil, RegisterType.discrete_input, RegisterType.input_register, RegisterType.holding_register])
+        {
+            immutable bool bits = type < RegisterType.input_register;
+            immutable ushort most = bits ? 128 : 125;
+            foreach (ushort width; 124 .. 131)
+            {
+                // side by side, and with gaps that one read reaches over
+                foreach (ushort step; [1, 15])
+                {
+                    Element[131] many;
+                    binding.elements.clear();
+                    uint n;
+                    for (uint reg = 0; reg < width; reg = max(reg + 1, min(reg + step, width - 1)))
+                    {
+                        assert(binding.add_handler(null, &many[n++], profile.element_desc(bits ? 4 : 0), 0).valid);
+                        binding.elements[$ - 1].register = cast(ushort)reg;
+                        binding.elements[$ - 1].regKind = type;
+                    }
+                    wire.widest_read = 0;
+                    binding.update();
+                    assert(wire._waiting == (width > most ? 2 : 1));
+                    assert(wire.widest_read == (width <= most ? width : step == 1 ? most : 121));
+                    turn();
+                    foreach (ref e; many[0 .. n])
+                    {
+                        assert(e.has_value);
+                        e.teardown();
+                    }
+                }
+            }
+        }
+
+        // a short entry inside a longer one does not cut the read short
+        Profile* nested = parse_profile("elements:\n\treg: 40000, str20\tdesc: whole\n\treg: 40002, u16\tdesc: part\n", "modbus-nested");
+        assert(nested);
+        scope(exit) free(nested);
+        binding._profile_data = nested;
+        binding.elements.clear();
+        Element whole, part;
+        foreach (i, e; [&whole, &part])
+            assert(binding.add_handler(null, e, nested.element_desc(i), 0).valid);
+        foreach (ushort letters; [0x4141, 0x4242])
+        {
+            wire.registers[] = letters;
+            foreach (ref e; binding.elements)
+                e.lastUpdate = MonoTime();
+            binding.update();
+            turn();
+            assert(whole.value.asString == (letters == 0x4141 ? "AAAAAAAAAAAAAAAAAAAA" : "BBBBBBBBBBBBBBBBBBBB"));
+            assert(part.read!ushort() == letters);
+        }
+        whole.teardown();
+        part.teardown();
+
         binding._node = null;
         node.destroy();
         wire.destroy();
