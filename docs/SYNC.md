@@ -26,24 +26,29 @@ command named here.
 
 A session is a `/sync/peer`. It binds to a link one of two ways, the last set winning:
 `transport=<interface>` takes an interface that delivers raw frames reliably and in order (a
-WebSocket, `/interface/xram`, a `reliable=yes` UDP interface), and a peer on any other interface
-fails to start; `remote=<address>:<port>` (`ip:port`, `[ipv6]:port` or `[mac]:port`, port required)
-opens an RDP session the peer owns. `encoder=json|binary` selects the wire encoding, and
+WebSocket, `/interface/xram`) and is dedicated to this one peer; a peer on any other interface
+fails to start;
+`remote=<address>:<port>` (`ip:port`, `[ipv6]:port` or `[mac]:port`, port required) opens an RDP session the peer owns. `encoder=json|binary` selects the wire encoding, and
 `time-authority=yes` designates the remote as this node's clock source by hand.
 
-A session runs while its transport's link is up: a link that drops restarts it, and the next
-session opens when the link returns. Frames that arrive between sessions wait for the next one's
-`hello`, so a remote that speaks first loses nothing. Each side sends its HELLO without waiting,
-but automatic object introductions wait until a valid inbound Sync message proves the remote is
-receiving. A subscription also releases the barrier, preserving clients that do not send HELLO.
-The early handshake intake remains necessary for WebSocket and xram frames that can arrive before
-the local startup pass.
+A session runs while its transport's link is up, and each time the link comes up it carries one
+session. A link that drops restarts the session, and the next opens when the link returns. A session
+that restarts for its own reasons, or joins a link already up, restarts the link first, so the
+remote rebuilds too: a WebSocket client redials, one a server accepted closes for its client to
+reconnect, and xram goes down and comes back. A session that fails within ten seconds of opening
+counts as a failed start, and the next waits out the backoff. Both run from the moment the session
+opens on its link, not from when it began to wait for one. Frames that arrive between sessions wait
+for the next one's `hello`, so a remote that speaks first loses nothing. Each side sends its HELLO
+without waiting, but automatic object introductions wait until a valid inbound Sync message proves
+the remote is receiving. A subscription also releases the barrier, preserving clients that do not
+send HELLO. The early handshake intake remains necessary for WebSocket and xram frames that can
+arrive before the local startup pass.
 
 Listeners spawn peers. `/sync/udp-server` owns one listening RDP endpoint per selected local
 endpoint and spawns a dynamic peer for each session a remote opens; the peer is destroyed when its
 session closes, which an idle session's probe detects when the remote vanishes. `/sync/ws-server` binds a
 `uri=` on an HTTP server and spawns one peer per accepted WebSocket, destroyed when the socket
-closes. Every discovery domain owns a dynamic, temporary UDP server as its exclusive child, which
+closes; removing the peer closes the socket. Every discovery domain owns a dynamic, temporary UDP server as its exclusive child, which
 listens on the domain's `sync-port` (default 4827) at its addresses and interfaces only while this
 node is an authority; announcements keep their own socket on the discovery port (4826) and carry
 the sync port while the listener is open, so a member dials the beacon's address on the port it
@@ -289,8 +294,10 @@ with a new peer.
 
 ## The link contract
 
-`SyncPeer.transport` is any interface delivering raw frames; the encoder calls `transmit_frame` and
-never sees the link. A link adapter provides:
+A session always runs on an `RDPEndpoint`; the encoder calls `transmit_frame` and never sees the
+link. `remote=` gives the endpoint an RDP session to an address. `transport=` attaches it to an
+interface delivering raw frames, where a frame travels as it stands, with nothing added, and the
+session is established while the link is up. The interface serves that peer alone and provides:
 
 1. **Frame delimiting.** One protocol frame per packet. Datagrams get this free; byte streams need
    framing.
@@ -339,13 +346,12 @@ Settled design that is not built, tracked in [TODO.md](../TODO.md) under *Sync a
   having seen a name.
 - **Backpressure as a channel property.** Producers ask for room and suspend; control rides PCP >=
   ca with DEI=0.
-  The bulk control walks (registry introduction, model introduction, live re-arm) run as the
-  peer's transmit waiter on the transport: the interface invites the peer, the walk asks `tx_ready`
-  before every frame and returns whether it wants another invitation, and a bounded transport such
-  as the websocket re-invites as its queue drains. Admission is the transport's answer about its own
-  queue, framing included, so the producer keeps no byte account that could drift from it. The
-  unit of suspension is one frame: a feed or a read parks between frames and resumes at the
-  record it stopped on, and template refreshes ride the same feed.
+  The bulk control walks (registry introduction, model introduction, live re-arm) run on the
+  endpoint's `writable` event: the walk asks `tx_ready` before every frame, a refusal earns the next
+  event, and a bounded transport such as the websocket raises it as its queue drains. Admission is
+  the transport's answer about its own queue, framing included, so the producer keeps no byte
+  account that could drift from it. The unit of suspension is one frame: a feed or a read parks
+  between frames and resumes at the record it stopped on, and template refreshes ride the same feed.
 - **The designed transports** in the table above, and `stream=` on `/sync/peer` materialising the
   CPC stack over a byte stream. RS485 is settled: the envelope is a valid Modbus RTU frame with a
   user-space function code so coexistence with foreign slaves is by construction, the master's poll

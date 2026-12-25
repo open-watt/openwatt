@@ -224,7 +224,10 @@ nothrow @nogc:
             });
             each_running_peer((SyncPeer p) { flush_pending_vals(p); });
         }
-        each_running_peer((SyncPeer p) { p.flush_bundle(); });
+        each_running_peer((SyncPeer p) {
+            if (p.flush_bundle() == 0 && p.turn_owed)
+                p.arm_tx();
+        });
 
         poll_time_authorities();
 
@@ -485,26 +488,24 @@ nothrow @nogc:
         c.seek(low);
     }
 
-    bool produce(SyncPeer p)
+    void produce(SyncPeer p)
     {
         if (p._introducing && p.remote_ready)
         {
-            if (pump_introductions(p))
-                return true;
+            pump_introductions(p);
             if (p._introducing)
-                return false;
+                return;
         }
         if (p._binding || p._unbind_cursor)
         {
-            if (pump_binds(p))
-                return true;
+            pump_binds(p);
             if (p._binding || p._unbind_cursor)
-                return false;
+                return;
         }
-        return pump_model_intro(p);
+        pump_model_intro(p);
     }
 
-    bool pump_binds(SyncPeer p)
+    void pump_binds(SyncPeer p)
     {
         uint gen = p.begin_burst();
         while (!p.tx_blocked())
@@ -518,22 +519,21 @@ nothrow @nogc:
                 {
                     unbind_from_peer(p, obj);
                     if (!p.send_ok(gen))
-                        return false;
+                        return;
                 }
                 continue;
             }
             if (!p._binding)
-                return false;
+                return;
             BaseObject obj = next_object(p._bind_table, p._bind_slot);
             if (!obj)
             {
                 p._binding = false;
-                return false;
+                return;
             }
             if (visible_to(p, obj) && subscribed(p, obj) && (!bind_to_peer(p, obj) || !p.send_ok(gen)))
-                return false;
+                return;
         }
-        return p.tx_full();
     }
 
     bool visible_to(SyncPeer p, BaseObject obj)
@@ -550,7 +550,7 @@ nothrow @nogc:
         return false;
     }
 
-    bool pump_introductions(SyncPeer p)
+    void pump_introductions(SyncPeer p)
     {
         SyncEncoder enc = encoder_for(p._encoder);
         uint gen = p.begin_burst();
@@ -560,7 +560,7 @@ nothrow @nogc:
             if (!obj)
             {
                 p._introducing = false;
-                return false;
+                return;
             }
             if (!visible_to(p, obj))
                 continue;
@@ -568,12 +568,11 @@ nothrow @nogc:
                 continue;   // the lifecycle hook announced it while the walk was paused
             enc.encode_add_name(p, obj);
             if (!p.send_ok(gen))
-                return false;
+                return;
         }
-        return p.tx_full();
     }
 
-    bool pump_model_intro(SyncPeer p)
+    void pump_model_intro(SyncPeer p)
     {
         SyncEncoder enc = encoder_for(p._encoder);
         uint gen = p.begin_burst();
@@ -583,30 +582,30 @@ nothrow @nogc:
         {
             pump_live_rescan(p);
             if (p._pending_subs.empty && p._pending_live.empty && p._pending_refresh.empty)
-                return false;
+                return;
 
             // Refresh existing handles before introducing nodes with their current shape.
             while (!p._pending_refresh.empty)
             {
                 if (!pump_refresh(p, enc, p._pending_refresh[0], gen))
-                    return p.send_ok(gen) && p.tx_full();
+                    return;
                 p._pending_refresh.remove(0);
             }
 
             while (!p._pending_live.empty)
             {
                 if (p.tx_blocked())
-                    return p.tx_full();
+                    return;
                 Element* e = resolve_element(p._pending_live[0]);
                 if (e && !authored_by(p, e))
                 {
                     char[256] buf = void;
                     ptrdiff_t len = e.full_path(buf);
                     if (len > 0 && len <= buf.length && !introduce_element(p, enc, e, buf[0 .. len], gen))
-                        return p.tx_full();
+                        return;
                 }
                 if (!p.send_ok(gen))
-                    return false;
+                    return;
                 p._pending_live.remove(0);
             }
 
@@ -640,7 +639,7 @@ nothrow @nogc:
                         if (match_path(sub.pattern[], dev.id[]))
                             introduce_device(p, enc, dev);
                         if (!p.send_ok(gen))
-                            return false;
+                            return;
                         sub.device_sent = true;
                     }
 
@@ -668,7 +667,7 @@ nothrow @nogc:
                         return p.send_ok(gen);
                     });
                     if (!p.send_ok(gen))
-                        return false;
+                        return;
                     if (!complete)
                     {
                         starved = true;
@@ -682,16 +681,16 @@ nothrow @nogc:
                 }
 
                 if (starved)
-                    return p.tx_full();
+                    return;
 
                 // a request's last pattern closes it
                 if (p._pending_subs.length == 1 || p._pending_subs[1].seq != sub.seq)
                 {
                     if (p.tx_blocked())
-                        return p.tx_full();
+                        return;
                     enc.encode_res(p, sub.seq);
                     if (!p.send_ok(gen))
-                        return false;
+                        return;
                 }
                 p._pending_subs.remove(0);
             }
@@ -1439,7 +1438,7 @@ nothrow @nogc:
         if ((segment && segment < SyncPeer.min_segment) || (max_message && max_message < SyncPeer.min_segment))
         {
             log.warning("peer '", from.name[], "' advertised a limit below ", SyncPeer.min_segment, " bytes; restarting session");
-            from.restart();
+            from.fail_session();
             return;
         }
         from._remote_caps = caps;

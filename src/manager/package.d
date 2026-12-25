@@ -1682,7 +1682,7 @@ private Variant device_display_value(const(Element)* e)
     return value;
 }
 
-static if (has!"automation" || has!"mqtt") unittest
+static if (has!"automation" || has!"mqtt" || has!"websocket") unittest
 {
     // A second application startup fails on Windows, regardless of test order.
     auto app = create_application();
@@ -1693,10 +1693,21 @@ static if (has!"automation" || has!"mqtt") unittest
         import protocol.mqtt.ha_discovery : test_ha_discovery;
         test_ha_discovery(app);
     }
+    version (websocket)
+    {
+        import protocol.http.websocket : test_client_restart, test_ended_socket;
+        test_client_restart();
+        test_ended_socket();
+    }
     version (UseInternalIPStack) version (inet6)
     {
         import protocol.ip : test_udp6_links;
         test_udp6_links();
+    }
+    version (udp) version (ip_stack)
+    {
+        import router.iface.udp : test_udp_loopback;
+        test_udp_loopback(app);
     }
 }
 

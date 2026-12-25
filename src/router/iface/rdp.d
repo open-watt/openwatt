@@ -1,7 +1,5 @@
 module router.iface.rdp;
 
-version (rdp):
-
 // Reliable message delivery between UDP endpoints of any address family: a selective-repeat ARQ with a
 // 16-frame window, tuned for media of hundreds of kbit/s and frames of hundreds of bytes. An RDPEndpoint is
 // a UDP endpoint carrying one session per peer; messages up to rdp_max_message are packed into datagrams,
@@ -40,6 +38,7 @@ import urt.rand : rand;
 import urt.time;
 
 import manager;
+import manager.base : ActiveObject, StateSignal;
 
 import router.iface;
 import router.iface.endpoint;
@@ -59,23 +58,30 @@ enum RDPEvent : ubyte
     writable,
 }
 
-alias RDPRecvHandler = void delegate(RDPEndpoint* ep, const(void)[] message, PCP lane, ref UDPReceiveInfo info) nothrow @nogc;
+alias RDPRecvHandler = void delegate(RDPEndpoint* ep, ref const InetAddress peer, const(void)[] message, PCP lane) nothrow @nogc;
 alias RDPEventHandler = void delegate(RDPEndpoint* ep, ref const InetAddress peer, RDPEvent event) nothrow @nogc;
 
 // A remote holds one session open to that peer for the endpoint's life; without one, a session opens to
-// any peer that sends an open or is sent a message, and closes when it fails.
+// any peer that sends an open or is sent a message, and closes when it fails. With neither address the endpoint
+// carries the one link attached to it, and builds without rdp have only these.
 RDPEndpoint* rdp_open(const(InetAddress)* local, const(InetAddress)* remote, RDPRecvHandler on_recv, RDPEventHandler on_event, EthernetStation iface = null, ubyte max_sessions = 16)
 {
     RDPEndpoint* ep = rdp_create(on_recv, on_event, max_sessions);
     if (!ep)
         return null;
-    ep._udp = udp_open(local, remote, &ep.on_datagram, iface);
-    if (!ep._udp || (remote && !ep.connect(*remote)))
+    if (!local && !remote)
     {
-        ep.close();
-        return null;
+        ep._connected = true;
+        return ep;
     }
-    return ep;
+    version (rdp)
+    {
+        ep._udp = udp_open(local, remote, &ep.on_datagram, iface);
+        if (ep._udp && (!remote || ep.connect(*remote)))
+            return ep;
+    }
+    ep.close();
+    return null;
 }
 
 
@@ -83,8 +89,23 @@ struct RDPEndpoint
 {
 nothrow @nogc:
 
+    // The link is reliable, ordered and serves this endpoint alone, so a message is one raw frame as it stands and
+    // the session lasts while the link is up. A destroyed link detaches itself; until then no other attaches.
+    bool attach_link(BaseInterface link)
+    {
+        if (_link)
+            return _link is link;
+        _link = link;
+        _waiter = TxWaiter(&on_link_turn);
+        link.subscribe(&on_link_state);
+        link.subscribe(&on_link_packet, PacketFilter(PacketType.raw, PacketDirection.incoming));
+        return true;
+    }
+
     bool established(ref const InetAddress peer) const
     {
+        if (_link)
+            return _link.link_up;
         const(RDPSession)* s = find(peer);
         return s && s._phase == RDPSession.Phase.established;
     }
@@ -92,22 +113,40 @@ nothrow @nogc:
     // bulk is refused at half the queue; the rest is kept for control frames, which are sent without asking
     ubyte tx_floor(ref const InetAddress peer) const
     {
-        const(RDPSession)* s = find(peer);
-        if (!s)
-            return !_connected && (live_sessions() < _max_sessions || idlest()) ? 0 : tx_full;
-        return s.queue_floor();
+        version (rdp)
+        {
+            const(RDPSession)* s = find(peer);
+            if (!s)
+                return !_connected && (live_sessions() < _max_sessions || idlest()) ? 0 : tx_full;
+            return s.queue_floor();
+        }
+        else
+            return tx_full;
     }
 
-    bool tx_ready(ref const InetAddress peer, PCP pcp = PCP.be) const
-        => pcp_priority_map[pcp] >= tx_floor(peer);
+    // a refusal earns a writable event once there is room
+    bool tx_ready(ref const InetAddress peer, PCP pcp = PCP.be)
+    {
+        if (!_link)
+            return pcp_priority_map[pcp] >= tx_floor(peer);
+        if (_link.tx_ready(pcp))
+            return true;
+        _refused = pcp;
+        if (!_turns)
+            _link.wait_tx(_waiter);
+        return false;
+    }
 
     // a session heard from by nothing for this long, with nothing in flight, sends an empty frame its peer must
     // ack; zero never probes, and a dead or rebooted peer otherwise goes unnoticed while the session is idle
     Duration idle_probe = 15.seconds;
 
-    // the handler sees closed; without notify the peer hears nothing and its handshake backoff paces it
+    // the handler sees closed; without notify the peer hears nothing and its handshake backoff paces it; a link
+    // restarts, and its remote sees it go down
     void close_session(ref const InetAddress peer, bool notify = true)
     {
+        if (_link)
+            return _link.restart();
         enter();
         if (RDPSession* s = find(peer))
             if (s._phase != RDPSession.Phase.closed)
@@ -117,6 +156,8 @@ nothrow @nogc:
 
     ushort message_limit(ref const InetAddress peer) const
     {
+        if (_link)
+            return _link.actual_mtu;
         const(RDPSession)* s = find(peer);
         return s ? s.limit : rdp_max_message;
     }
@@ -124,27 +165,37 @@ nothrow @nogc:
     // takes the message; its PCP is the lane
     int send(Packet* message, InetAddress dst, MessageCallback callback = null)
     {
-        enter();
-        scope (exit) leave();
-        RDPSession* s = _closing ? null : session_for(dst);
-        if (!s || message.length > s.limit || s._queue.length >= max_queue)
+        if (_link)
+            return _link.forward(message, callback);
+        version (rdp)
+        {
+            enter();
+            scope (exit) leave();
+            RDPSession* s = _closing ? null : session_for(dst);
+            if (!s || message.length > s.limit || s._queue.length >= max_queue)
+            {
+                packet_free(message);
+                return -1;
+            }
+            Packet* kept = packet_keep(message);
+            if (kept !is message)
+                packet_free(message);
+            if (!kept)
+                return -1;
+            s._active = now_time();
+            ushort tag = next_tag();
+            s._queue ~= RDPSession.TxItem(kept, callback, 0, tag, kept.pcp);
+            ubyte floor = s.queue_floor();
+            if (floor > s._floor)
+                s._floor = floor;
+            s.pump(now_time(), false, true);
+            return tag;
+        }
+        else
         {
             packet_free(message);
             return -1;
         }
-        Packet* kept = packet_keep(message);
-        if (kept !is message)
-            packet_free(message);
-        if (!kept)
-            return -1;
-        s._active = now_time();
-        ushort tag = next_tag();
-        s._queue ~= RDPSession.TxItem(kept, callback, 0, tag, kept.pcp);
-        ubyte floor = s.queue_floor();
-        if (floor > s._floor)
-            s._floor = floor;
-        s.pump(now_time(), false, true);
-        return tag;
     }
 
     void abort(int handle, MessageState reason = MessageState.aborted)
@@ -176,10 +227,17 @@ nothrow @nogc:
         if (_closing)
             return;
         _closing = true;
+        _waiter.cancel();
+        if (_link)
+        {
+            _link.unsubscribe(&on_link_state);
+            _link.unsubscribe(&on_link_packet);
+        }
         enter();
-        foreach (s; _sessions[])
-            if (s._phase == RDPSession.Phase.established)
-                reset_peer(s._peer);
+        version (rdp)
+            foreach (s; _sessions[])
+                if (s._phase == RDPSession.Phase.established)
+                    reset_peer(s._peer);
         leave();
     }
 
@@ -202,14 +260,16 @@ nothrow @nogc:
 
 private:
     UDPEndpoint* _udp;
+    BaseInterface _link;
+    TxWaiter _waiter;
     RDPRecvHandler _on_recv;
     RDPEventHandler _on_event;
     Array!(RDPSession*) _sessions;
-    UDPReceiveInfo* _rx_info;
     ushort _next_tag;
     ubyte _max_sessions;
     ubyte _depth;
     ubyte _turns;
+    PCP _refused;    // the class the waiter waits for
     bool _connected;
     bool _closing;
     bool _reclaim_due;
@@ -230,6 +290,32 @@ private:
         return true;
     }
 
+    void on_link_packet(const(Packet)* p, BaseInterface, PacketDirection, void*)
+    {
+        _on_recv(&this, InetAddress(), p.data, p.pcp);
+    }
+
+    void on_link_state(ActiveObject, StateSignal signal)
+    {
+        if (signal == StateSignal.link_up)
+            return event(InetAddress(), RDPEvent.established);
+        if (signal == StateSignal.destroyed)
+            _link = null;
+        else if (signal != StateSignal.offline && signal != StateSignal.link_down)
+            return;
+        event(InetAddress(), RDPEvent.closed);
+    }
+
+    bool on_link_turn(BaseInterface link)
+    {
+        enter();
+        ++_turns;
+        event(InetAddress(), RDPEvent.writable);
+        leave();
+        --_turns;
+        return !link.tx_ready(_refused);
+    }
+
     void on_datagram(UDPEndpoint*, const(void)[] data, ref UDPReceiveInfo info)
     {
         const(ubyte)[] frame = cast(const(ubyte)[])data;
@@ -237,7 +323,6 @@ private:
             return;
         ubyte type = frame[0] >> 5;
         enter();
-        _rx_info = &info;
         RDPSession* s = find(info.source);
         if (!s && type == type_open && !_closing && frame.length == open_size && !(frame[1] & flag_sack) && frame[$ - 1] == check(frame[0 .. $ - 1], 0, 0, 0, 0))
             s = add(info.source);
@@ -245,15 +330,15 @@ private:
             s.on_frame(frame, info.rx_time);
         else if (type == type_data)
             reset_peer(info.source);
-        _rx_info = null;
         leave();
     }
 
     inout(RDPSession)* find(ref const InetAddress peer) inout
     {
-        foreach (s; _sessions[])
-            if (s._peer == peer)
-                return s;
+        version (rdp)
+            foreach (s; _sessions[])
+                if (s._peer == peer)
+                    return s;
         return null;
     }
 
@@ -401,12 +486,15 @@ private:
             return;
         if (_closing)
             return destroy_now();
-        for (size_t i = _sessions.length; i-- > 0; )
+        version (rdp)
         {
-            if (_sessions[i]._phase != RDPSession.Phase.closed)
-                continue;
-            free(_sessions[i]);
-            _sessions.removeSwapLast(i);
+            for (size_t i = _sessions.length; i-- > 0; )
+            {
+                if (_sessions[i]._phase != RDPSession.Phase.closed)
+                    continue;
+                free(_sessions[i]);
+                _sessions.removeSwapLast(i);
+            }
         }
     }
 
@@ -421,17 +509,20 @@ private:
     {
         if (_reclaim_due && g_app)
             g_app.cancel(&reclaim);
-        ++_depth;
-        foreach (s; _sessions[])
+        version (rdp)
         {
-            s._phase = RDPSession.Phase.closed;
-            s.teardown(MessageState.aborted);
+            ++_depth;
+            foreach (s; _sessions[])
+            {
+                s._phase = RDPSession.Phase.closed;
+                s.teardown(MessageState.aborted);
+            }
+            foreach (s; _sessions[])
+                free(s);
+            _sessions.clear();
+            if (_udp)
+                _udp.close();
         }
-        foreach (s; _sessions[])
-            free(s);
-        _sessions.clear();
-        if (_udp)
-            _udp.close();
         free(&this);
     }
 }
@@ -475,6 +566,9 @@ RDPEndpoint* rdp_create(RDPRecvHandler on_recv, RDPEventHandler on_event, ubyte 
 {
     if (!on_recv || !max_sessions)
         return null;
+    version (unittest)
+        if (g_test_no_endpoint)
+            return null;
     RDPEndpoint* ep = alloc!RDPEndpoint();
     if (!ep)
         return null;
@@ -497,7 +591,11 @@ ushort expand(ushort base, uint low, uint hi) pure
     return cast(ushort)(base + (d > hi ? d - 32 : d));
 }
 
-version (unittest) __gshared MonoTime g_test_time;
+version (unittest)
+{
+    __gshared MonoTime g_test_time;
+    public __gshared bool g_test_no_endpoint;
+}
 
 MonoTime now_time()
 {
@@ -1501,7 +1599,7 @@ nothrow @nogc:
     void deliver(ubyte lane, const(ubyte)[] bytes)
     {
         if (!_ep._closing)
-            _ep._on_recv(_ep, bytes, cast(PCP)lane, *_ep._rx_info);
+            _ep._on_recv(_ep, _peer, bytes, cast(PCP)lane);
     }
 
     void release_held()
@@ -1516,6 +1614,168 @@ nothrow @nogc:
     }
 }
 
+
+unittest
+{
+    import manager.base : CID, ObjectFlags;
+    import manager.collection : Collection, collection_type_info;
+
+    static final class TestLink : BaseInterface
+    {
+        enum type_name = "rdp-test-link";
+    nothrow @nogc:
+
+        ~this() {}
+        this(CID id, ObjectFlags flags = ObjectFlags.none)
+        {
+            super(collection_type_info!TestLink, id, flags);
+            _state = State.running;
+            set_link(true);
+        }
+        void link(bool up)
+        {
+            set_link(up);
+        }
+        void receive(const(ubyte)[] bytes)
+        {
+            StackPacket p;
+            p.init!RawFrame(bytes);
+            incoming_packet(&p.packet);
+        }
+        bool waiters() const
+            => _tx_head !is null;
+        bool deferred() const
+            => _tx_deferred;
+        override ubyte tx_floor() const
+            => sent < room ? floor : tx_full;
+        override int transmit(Packet* packet, MessageCallback, const(QueuePolicy)*)
+        {
+            ++sent;
+            last.clear();
+            last ~= cast(const(ubyte)[])packet.data;
+            text = packet.hdr!RawFrame.is_text;
+            packet_free(packet);
+            return 0;
+        }
+        Array!ubyte last;
+        size_t sent;
+        size_t room = 1;
+        ubyte floor;
+        bool text;
+    }
+
+    struct User
+    {
+    nothrow @nogc:
+        void on_message(RDPEndpoint*, ref const InetAddress, const(void)[] message, PCP)
+        {
+            ++messages;
+            got.clear();
+            got ~= cast(const(ubyte)[])message;
+        }
+        void on_event(RDPEndpoint* ep, ref const InetAddress peer, RDPEvent e)
+        {
+            closed += e == RDPEvent.closed;
+            if (e != RDPEvent.writable)
+                return;
+            ++writable;
+            if (close_on_writable)
+                ep.close();
+            else if (bulk)
+                bulk = !ep.tx_ready(peer, PCP.bk);
+            else if (backlog && ep.tx_ready(peer))
+            {
+                assert(submit(ep) >= 0);
+                --backlog;
+                assert(!ep.tx_ready(peer), "a turn admits one frame");
+            }
+        }
+        int submit(RDPEndpoint* ep)
+        {
+            StackPacket p;
+            p.init!RawFrame(frame[]).is_text = true;
+            return ep.send(&p.packet, InetAddress());
+        }
+        immutable ubyte[3] frame = [1, 2, 3];
+        Array!ubyte got;
+        uint messages, closed, writable, backlog;
+        bool close_on_writable, bulk;
+    }
+
+    User user;
+    InetAddress none;
+    RDPEndpoint* ep = rdp_open(null, null, &user.on_message, &user.on_event);
+    assert(ep && !ep.established(none) && !ep.tx_ready(none) && user.submit(ep) < 0);
+
+    // a message is the frame as it stands
+    TestLink link = Collection!TestLink().create("rdp-test-link");
+    assert(ep.attach_link(link) && ep.attach_link(link));
+    assert(ep.established(none) && ep.message_limit(none) == link.actual_mtu);
+    link.receive(user.frame[]);
+    assert(user.messages == 1 && user.got[] == user.frame[]);
+    assert(ep.tx_ready(none) && user.submit(ep) >= 0 && link.last[] == user.frame[] && link.text);
+
+    // a refusal earns writable, one frame a turn, until the backlog is gone
+    user.backlog = 3;
+    assert(!ep.tx_ready(none) && link.waiters && user.writable == 0);
+    link.room = 100;
+    link.invite_tx();
+    assert(user.backlog == 0 && link.sent == 4 && !link.waiters);
+
+    // refused below the floor, it parks, with nothing deferred to spin on
+    link.floor = pcp_priority_map[PCP.ca];
+    assert(!ep.tx_ready(none) && link.waiters && !link.deferred);
+    link.floor = 0;
+    link.invite_tx();
+    assert(!link.waiters);
+
+    // room for a higher class than the one refused leaves the endpoint waiting
+    link.floor = pcp_priority_map[PCP.be];
+    user.bulk = true;
+    assert(ep.tx_ready(none) && !ep.tx_ready(none, PCP.bk));
+    assert(user.bulk && link.waiters && !link.deferred, "a waiter for bulk was dropped by room for best effort");
+    link.floor = 0;
+    link.invite_tx();
+    assert(!user.bulk && !link.waiters);
+
+    link.link(false);
+    assert(user.closed == 1 && !ep.established(none));
+    link.link(true);
+    assert(ep.established(none));
+
+    link.destroy();
+    Collection!BaseInterface().update_all();
+    assert(user.closed >= 2 && !ep.established(none) && !ep.tx_ready(none) && user.submit(ep) < 0);
+    link = Collection!TestLink().create("rdp-test-link");
+    ep.attach_link(link);
+    link.receive(user.frame[]);
+    assert(ep.established(none) && user.messages == 2);
+
+    // a live link keeps its place, so that closing leaves neither link holding the endpoint
+    link.room = 0;
+    assert(!ep.tx_ready(none) && link.waiters);
+    TestLink other = Collection!TestLink().create("rdp-test-other");
+    assert(!ep.attach_link(other), "a live link was replaced");
+    other.receive(user.frame[]);
+    other.destroy();
+    assert(ep.established(none) && user.messages == 2 && link.waiters);
+
+    // closed within a turn, it hears nothing more from the link and is freed once the turn has returned
+    user.close_on_writable = true;
+    link.room = 1;
+    link.invite_tx();
+    assert(ep._closing && ep._reclaim_due && !link.waiters);
+    link.receive(user.frame[]);
+    link.link(false);
+    assert(user.messages == 2);
+    uint closed = user.closed;
+    link.destroy();
+    assert(user.closed == closed);
+    ep.reclaim(MonoTime());
+    Collection!BaseInterface().update_all();
+}
+
+version (rdp):
 
 unittest
 {
@@ -1616,7 +1876,7 @@ unittest
         bool held_kept;
         uint freed_at_close;
 
-        void on_message(RDPEndpoint* ep, const(void)[] message, PCP lane, ref UDPReceiveInfo info) nothrow @nogc
+        void on_message(RDPEndpoint* ep, ref const InetAddress peer, const(void)[] message, PCP lane) nothrow @nogc
         {
             const(ubyte)[] bytes = cast(const(ubyte)[])message;
             ++count;
@@ -1628,8 +1888,8 @@ unittest
             order ~= cast(ushort)(lane << 8 | bytes[0]);
             if (!close_on_message)
                 return;
-            ep.close_session(info.source);
-            if (RDPSession* s = ep.find(info.source))
+            ep.close_session(peer);
+            if (RDPSession* s = ep.find(peer))
                 foreach (h; s._held)
                     held_kept |= h !is null;
             freed_at_close = page_free_generation();
@@ -2373,7 +2633,7 @@ version (unittest)
         ubyte[lanes] next;
         Array!ushort order;
 
-        void on_message(RDPEndpoint*, const(void)[] message, PCP lane, ref UDPReceiveInfo) nothrow @nogc
+        void on_message(RDPEndpoint*, ref const InetAddress, const(void)[] message, PCP lane) nothrow @nogc
         {
             const(ubyte)[] bytes = cast(const(ubyte)[])message;
             ++count;

@@ -70,7 +70,16 @@ final class WebSocket : BaseInterface
                                  Prop!("stream", stream));
 nothrow @nogc:
 
-    ~this() {}
+    // one destroyed before it started had no shutdown to give up its stream
+    ~this()
+    {
+        if (Stream s = _stream)
+        {
+            s.release_rx_handler(&stream_rx);
+            if (_is_server && s.running)
+                s.destroy();
+        }
+    }
 
     enum type_name = "websocket";
     enum path = "/interface/websocket";
@@ -133,6 +142,7 @@ nothrow @nogc:
             return;
         detach_stream();
         _conn.clear_remote();
+        _resource = String();
         _stream = stream;
         mark_set!(typeof(this), [ "stream", "remote" ])();
         restart();
@@ -231,7 +241,10 @@ protected:
             send_close(1001); // going away
         detach_stream();
         if (_is_server && _stream && _stream.running)
+        {
             _stream.destroy();   // the per-connection socket serves only this session
+            _stream = null;      // the reference is by name, and the next connection may take it
+        }
         if (_handshake_parser)
         {
             free(_handshake_parser);
@@ -244,7 +257,6 @@ protected:
             _conn.stop();
             _stream = null;
         }
-        _resource = String();
         _close_sent = false;
         _message.clear();
         _decoded_bytes = 0;
@@ -935,6 +947,63 @@ __gshared immutable string[__traits(allMembers, WSExtensions).length] g_webSocke
 ];
 
 
+version (unittest)
+public void test_client_restart()
+{
+    static class Line : Stream
+    {
+    nothrow @nogc:
+        enum type_name = "ws-test-line";
+        ~this() {}
+        this(CID id, ObjectFlags flags = ObjectFlags.none)
+        {
+            super(collection_type_info!Line, id, flags);
+        }
+        override size_t tx_request() const
+            => 0;
+        void activate() { set_state(State.running); }
+    }
+
+    Line line = Collection!Line().alloc("ws-restart-line");
+    Collection!Line().add(line);
+    line.activate();
+    WebSocket ws = Collection!WebSocket().alloc("ws-restart");
+    Collection!WebSocket().add(ws);
+
+    // the line stands in for the connection the client dials
+    void expect(const(char)[] request)
+    {
+        Collection!BaseInterface().update_all();
+        if (ws._conn.has_remote)
+        {
+            ws._conn.stop();
+            ws._stream = line;
+            Collection!BaseInterface().update_all();
+        }
+        assert(ws._handshake_parser && ws._tx_queue);
+        assert((cast(const(char)[])ws._tx_queue.data)[0 .. request.length] == request);
+    }
+
+    assert(ws.remote(StringLit!"ws://127.0.0.1:9/sync/v1") is null);
+    expect("GET /sync/v1 HTTP/1.1\r\n");
+    ws.restart();
+    assert(!ws._handshake_parser && ws.remote == "ws://127.0.0.1:9/sync/v1");
+    expect("GET /sync/v1 HTTP/1.1\r\n");
+
+    assert(ws.remote(StringLit!"ws://127.0.0.1:9/other") is null);
+    expect("GET /other HTTP/1.1\r\n");
+
+    // a stream has no path of its own
+    ws.restart();
+    ws.stream(line);
+    expect("GET / HTTP/1.1\r\n");
+
+    ws.destroy();
+    line.destroy();
+    Collection!BaseInterface().update_all();
+    Collection!Stream().update_all();
+}
+
 unittest
 {
     import urt.mem : alloc, free;
@@ -1007,4 +1076,54 @@ unittest
         assert(!ws.tx_ready, "a page queued holds the producer until TCP takes it");
         ws.free_tx_queue();
     }
+}
+
+
+version (unittest)
+private final class TestLine : Stream
+{
+    enum type_name = "ws-test-line";
+nothrow @nogc:
+    ~this() {}
+    this(CID id, ObjectFlags flags = ObjectFlags.none)
+    {
+        super(collection_type_info!TestLine, id, flags);
+    }
+    override ptrdiff_t transmit(const(void)[] data)
+        => data.length;
+}
+
+unittest
+{
+    // an accepted socket destroyed before it starts still closes its connection
+    ObjectRef!TestLine line = Collection!TestLine().create("ws-test-line");
+    WebSocket ws = Collection!WebSocket().create("ws-test-unstarted", ObjectFlags.dynamic);
+    ws._stream = line.get;
+    ws._is_server = true;
+    line.rx_handler(&ws.stream_rx);
+    ws.destroy();
+    Collection!BaseInterface().update_all();
+    assert(!line.get, "the connection outlived its socket");
+    Collection!Stream().update_all();
+}
+
+// an accepted socket that has ended must not take down the next connection to use the name
+version (unittest)
+public void test_ended_socket()
+{
+    WebSocket ws = Collection!WebSocket().create("ws-test-ended", ObjectFlags.dynamic);
+    ObjectRef!TestLine line = Collection!TestLine().create("ws-test-line");
+    ws._stream = line.get;
+    ws._is_server = true;
+    ws.shutdown();
+    Collection!Stream().update_all();
+    assert(!line.get);
+
+    line = Collection!TestLine().create("ws-test-line");
+    Collection!Stream().update_all();
+    ws.destroy();
+    Collection!BaseInterface().update_all();
+    assert(line && line.running, "a finished socket closed the next connection");
+    line.destroy();
+    Collection!Stream().update_all();
 }

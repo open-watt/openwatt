@@ -1017,6 +1017,10 @@ The interface sets its `l2mtu` from the peer's datagram payload (assuming a
 1500-byte link MTU: 1472 for IPv4, 1452 for IPv6, 1486 for ether); set `mtu`
 lower to send smaller datagrams.
 
+Upgrading: `reliable` is no longer a property, so an `add` that names it is refused
+and the interface is not created. For sync over UDP, use `remote=` on
+[`/sync/peer`](#syncpeer).
+
 | Property | Values | Default | Description |
 | --- | --- | --- | --- |
 | `interface` | ethernet station name | none | Egress binding for an ether peer; datagrams ride this station only. |
@@ -1024,24 +1028,6 @@ lower to send smaller datagrams.
 | `local-port` | `0` to `65535` | `0` | Local port; zero requests an ephemeral port. |
 | `remote-host` | host, address or MAC | none | Default datagram destination. An IPv6 multicast or link-local peer names its link with a zone (`ff02::1%eth0`). |
 | `remote-port` | `1` to `65535` | with remote-host | Default destination port. |
-| `reliable` | `yes`/`no` | `no` | Carry packets over RDP sessions instead of bare datagrams (see below). Needs a unicast `remote-host`, or none. |
-
-With `reliable=yes` each peer is an RDP session: packets are acknowledged and
-retransmitted, delivered whole and in order, and may be up to 1200 bytes whatever
-the path's datagram size: a packet that size is one datagram on any IPv6-capable
-path, tunnels included, while small packets share datagrams and links with small
-frames carry a packet across several. A unicast `remote-host` holds one session to that peer
-open, with `link-status` up while it is established; without a remote, sessions
-open to any peer that sends one, up to 16, and close when they fail; at the limit
-the longest-idle session closes to admit a new peer. A session that hears nothing for
-15 seconds probes its peer, so one that reboots or disappears closes it within a few
-retransmits. A packet's
-PCP selects its lane: packets are delivered in order within a lane, a lost
-datagram holds up only the lanes it carried, and a higher-priority packet rides
-ahead of a long one in progress, interrupting it if it is long itself. A transmit handle may be aborted
-mid-packet; the peer discards what it had assembled. The interface advertises
-`reliable` and `ordered` in `caps`, and a transmit callback completes when the
-peer has acknowledged the whole packet. Both ends must set `reliable=yes`.
 
 ### `/interface/wifi`
 
@@ -1941,9 +1927,9 @@ Stopping a charger requires the vehicle-side control path.
 A sync listener owns one RDP endpoint per selected local endpoint. It spawns a
 dynamic `/sync/peer` for each RDP session a remote opens, and destroys it when
 the session closes; an idle session probes its peer, so one that vanishes closes
-it. A remote that
-restarts opens a new session and gets a new peer. Builds without RDP (`RDP=0`)
-have no UDP server.
+it. Each endpoint holds up to 16 sessions; at the limit the longest-idle closes to
+admit a new remote. A remote that restarts opens a new session and gets a new
+peer. Builds without RDP (`RDP=0`) have no UDP server.
 
 Every UDP discovery domain creates one dynamic, temporary server as its
 exclusive child. That child listens on the domain's `sync-port` at its `bind`
@@ -1967,11 +1953,12 @@ endpoints can appear or disappear independently.
 `transport` binds a peer to an existing interface that delivers frames reliably
 and in order; a peer on any other interface fails to start. Alternatively,
 `remote` opens an RDP session owned by the peer. The last of `transport` and
-`remote` set wins.
+`remote` set wins. A transport serves one peer, and restarts with its session,
+as when `encoder` or `claim` changes.
 
 | Property | Values | Default | Description |
 | --- | --- | --- | --- |
-| `transport` | interface | none | A reliable, ordered interface delivering raw frames (a WebSocket, `/interface/xram`, a `reliable=yes` UDP interface). |
+| `transport` | interface | none | A reliable, ordered interface delivering raw frames (a WebSocket, `/interface/xram`), dedicated to this peer. |
 | `remote` | `address:port`, `[ipv6]:port`, `[mac]:port` | none | Remote RDP peer, port 4827 for another node's server. The address and port are both required. Needs RDP in the build. |
 | `encoder` | `json`, `binary` | `binary` | Wire encoding for this session. |
 | `time-authority` | `yes`/`no` | `no` | Take this peer as the local clock source. A peering claim sets it on the member for its first claimant. |
