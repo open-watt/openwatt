@@ -1098,16 +1098,23 @@ network itself, and other devices join it. A secret that holds only the network 
 network, and the radio needs its `channel` and `pan-id` set. `/interface/thread/new-network` adds a secret
 for a new network.
 
+With an `uplink`, an interface that started its network is also the network's border router. Its devices take
+addresses in a /64 that hosts on the uplink can reach, and the uplink's Router Advertisements tell those hosts the
+way: the ones of the `/protocol/ip/ra` service on that interface, or of one added for it. Hosts need an
+IPv6 address that is not link-local to reach the devices. While the uplink has no link, the network goes on
+and its devices are told there is no way out. Only built with `GATEWAY=1`.
+
 It adds a link-local and a mesh-local IPv6 address while it runs, and picks new ones each time it is
 created. It sets the radio's `extended-address` and `short-address` itself.
 
-Addresses from a border router, multicast beyond the neighbouring router, commissioning, other routers in
+Multicast beyond the neighbouring router, commissioning, other routers in
 a network that this interface leads, and children that sleep are not supported yet.
 
 | Property | Access | Values | Default | Description |
 | --- | --- | --- | --- | --- |
 | `radio` | read/write | WPAN interface name | required | Radio to use, for this interface alone. |
 | `secret` | read/write | Secret name | required | Active dataset or network key, in hex digits, authorized for the `thread` service. |
+| `uplink` | read/write | Ethernet, Wi-Fi or other Ethernet-type interface name | none | Interface to route the network's devices to, once this interface has started the network. |
 | `rloc16` | read-only | `0x0000` to `0xFFFF` | `0xFFFE` | Short address the network gave this device; `0xFFFE` means it has not joined. |
 
 ```text

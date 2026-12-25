@@ -13,14 +13,19 @@ import manager;
 import manager.base;
 import manager.collection;
 import manager.expression : NamedArgument;
+import manager.features;
 import manager.secret;
 
 import protocol.ip.address;
+static if (has!"ipv6_ra")
+    import protocol.ip.ra;
+import protocol.ip.route;
 import protocol.thread.mle;
 import protocol.thread.tmf;
 
 import router.iface;
 import router.iface.checksum;
+import router.iface.ethernet;
 import router.iface.mac;
 import router.iface.packet;
 import router.iface.priority_queue;
@@ -31,11 +36,13 @@ nothrow @nogc:
 
 
 // A Thread device that stays awake. It joins the network on a radio's channel and PAN as a child of the router it hears
-// best. Where it has the whole dataset and no router answers, it leads the network itself, and takes children.
+// best. Where it has the whole dataset and no router answers, it leads the network itself, takes children, and routes
+// between them and its uplink.
 final class ThreadInterface : BaseInterface
 {
     alias Properties = AliasSeq!(Prop!("radio",  radio),
                                  Prop!("secret", secret),
+                                 Prop!("uplink", uplink),
                                  Prop!("rloc16", rloc16, "status", "d"));
 nothrow @nogc:
 
@@ -73,6 +80,21 @@ nothrow @nogc:
         _secret = value;
         mark_set!(typeof(this), "secret")();
         restart();
+    }
+
+    inout(BaseInterface) uplink() inout pure
+        => _uplink;
+    const(char)[] uplink(BaseInterface value)
+    {
+        // what tells its hosts of the way here
+        if (value && !dyn_cast!EthernetStation(value))
+            return "uplink must be an ethernet interface";
+        if (_uplink is value)
+            return null;
+        restart();
+        _uplink = value;
+        mark_set!(typeof(this), "uplink")();
+        return null;
     }
 
     ushort rloc16() const pure
@@ -161,6 +183,8 @@ protected:
 
         _radio.subscribe(&radio_packet, PacketFilter(type: PacketType.wpan), null);
         _radio.subscribe(&radio_state_change);
+        if (_uplink)
+            _uplink.subscribe(&uplink_state_change);
         _subscribed = true;
 
         ubyte[8] iid = void;
@@ -183,6 +207,9 @@ protected:
                 address.destroy();
             a = null;
         }
+        if (IPv6Route route = _gateway.get)
+            route.destroy();
+        _gateway = null;
         return CompletionStatus.complete;
     }
 
@@ -193,6 +220,8 @@ protected:
         {
             _radio.unsubscribe(&radio_state_change);
             _radio.unsubscribe(&radio_packet);
+            if (_uplink)
+                _uplink.unsubscribe(&uplink_state_change);
             _subscribed = false;
             cancel(&on_timer);
             leave();
@@ -201,6 +230,11 @@ protected:
     }
 
 private:
+    version (UseInternalIPStack)
+        enum advertises_route = has!"ipv6_ra";
+    else
+        enum advertises_route = false;
+
     enum Phase : ubyte
     {
         idle,           // no request is out, so no answer is due
@@ -236,6 +270,7 @@ private:
     enum int not_offered = int.min;
     enum size_t mle_unsecured = 140;    // the longest MLE datagram sure to fit one frame, which is all that goes unsecured
     enum size_t max_children = 32;
+    enum uint routable_context = 1;     // what stands for this network's own routable prefix in compressed headers
     enum ubyte leader_weight = 64;
 
     struct Peer
@@ -290,7 +325,11 @@ private:
 
     ObjectRef!WpanInterface _radio;
     ObjectRef!Secret _secret;
-    ObjectRef!IPv6Address[2] _addresses;    // link-local, then mesh-local
+    ObjectRef!BaseInterface _uplink;
+    ObjectRef!IPv6Address[3] _addresses;    // link-local, mesh-local, then one to be reached at from beyond the mesh
+    ObjectRef!IPv6Route _gateway;
+    static if (advertises_route)
+        ObjectRef!RAService _advertiser;    // tells the uplink's hosts of the way here
     PriorityPacketQueue _queue;
     LowpanReceiver _receiver;
     LowpanContexts _contexts;
@@ -319,8 +358,10 @@ private:
     ubyte _attempts;
     ubyte _misses;
     ubyte _route_sequence;
+    ubyte _data_version;
     Phase _phase;
     bool _subscribed;
+    bool _exit;                             // the uplink takes what leaves the network
     bool _fragment_out;                     // the radio has a frame of it
     bool _pumping;
     bool _expiring;                         // a timer is set for unfinished datagrams
@@ -332,6 +373,17 @@ private:
             set_link(carrier);
         else if (signal == StateSignal.offline || signal == StateSignal.destroyed)
             restart();
+    }
+
+    // The network goes on without its uplink, and its devices ask for what changed when they see a new version.
+    void uplink_state_change(ActiveObject, StateSignal signal)
+    {
+        bool up = signal != StateSignal.destroyed && _uplink.link_up;
+        if (_phase != Phase.leader || up == _exit)
+            return;
+        _exit = up;
+        ++_data_version;
+        advertise();
     }
 
     // The secret is the network key alone, or the active dataset, which also places the network.
@@ -362,7 +414,7 @@ private:
         return true;
     }
 
-    void set_address(size_t i, const(ubyte)[] prefix, ref const ubyte[8] iid)
+    static IPv6NetworkAddress network_address(const(ubyte)[] prefix, ref const ubyte[8] iid)
     {
         IPv6NetworkAddress value;
         value.prefix_len = 64;
@@ -371,6 +423,12 @@ private:
             value.addr.s[w] = prefix[w * 2 .. w * 2 + 2][0 .. 2].bigEndianToNative!ushort;
             value.addr.s[4 + w] = iid[w * 2 .. w * 2 + 2][0 .. 2].bigEndianToNative!ushort;
         }
+        return value;
+    }
+
+    void set_address(size_t i, const(ubyte)[] prefix, ref const ubyte[8] iid)
+    {
+        IPv6NetworkAddress value = network_address(prefix, iid);
         if (IPv6Address address = _addresses[i].get)
         {
             address.address = value;
@@ -471,6 +529,7 @@ private:
         _children.clear();
         cancel(&drop_held);
         _held = 0;
+        advertise_route(IPv6NetworkAddress());
         _receiver.reset();
         cancel(&expire_fragments);
         _expiring = false;
@@ -487,7 +546,7 @@ private:
         auto m = Message(MleCommand.child_id_request);
         put_child(m, _parent.challenge[0 .. _parent.challenge_length]);
         m.put(MleTlv.version_, 0, 2);
-        m.put(MleTlv.tlv_request, MleTlv.address16);
+        m.put(MleTlv.tlv_request, MleTlv.address16, MleTlv.network_data);
         arm(2.seconds);
         send_mle(m, FrameControl.mle, _parent.address);
     }
@@ -514,10 +573,18 @@ private:
         put_response(m, challenge);
         m.put(MleTlv.mode, device_mode);
         m.put(MleTlv.timeout, child_timeout.nativeToBigEndian);
-        ubyte[9] registered = void;
+        ubyte[26] registered = void;
         registered[0] = 0x80;       // compressed with context 0, the mesh-local prefix
         registered[1 .. 9] = _mesh_iid[];
-        m.put(MleTlv.address_registration, registered[]);
+        size_t length = 9;
+        if (IPv6Address address = _addresses[2].get)
+        {
+            registered[9] = 0;      // in full
+            foreach (w; 0 .. 8)
+                registered[10 + w * 2 .. 12 + w * 2] = address.address.addr.s[w].nativeToBigEndian;
+            length = 26;
+        }
+        m.put(MleTlv.address_registration, registered[0 .. length]);
     }
 
     void put_response(ref Message m, const(ubyte)[] challenge)
@@ -539,7 +606,21 @@ private:
             return false;
         _partition = random[0 .. 4].bigEndianToNative!uint;
         _phase = Phase.leader;
-        enter(cast(ushort)(random[4] % 63 << 10), mle_find(_dataset[], DatasetTlv.mesh_local_prefix));
+        ubyte[22] data = void;
+        size_t length;
+        ushort rloc16 = cast(ushort)(random[4] % 63 << 10);
+        if (_uplink)
+        {
+            _exit = _uplink.link_up;
+            data = thread_network_data(thread_routable_prefix(_network_key), routable_context, rloc16, _exit);
+            length = data.length;
+        }
+        enter(rloc16, mle_find(_dataset[], DatasetTlv.mesh_local_prefix), data[0 .. length]);
+        if (length)
+        {
+            static immutable ubyte[8] none = 0;
+            advertise_route(network_address(_contexts.prefix[routable_context], none));
+        }
         log.info("leading a new network");
         advertise();
         return true;
@@ -568,6 +649,7 @@ private:
         ubyte[8] data = 0;
         data[0 .. 4] = _partition.nativeToBigEndian;
         data[4] = leader_weight;
+        data[5 .. 7] = _data_version;
         data[7] = _rloc16 >> 10;
         m.put(MleTlv.leader_data, data[]);
     }
@@ -591,7 +673,12 @@ private:
             if (type == MleTlv.address16)
                 m.put(MleTlv.address16, child.peer.rloc16.nativeToBigEndian);
             else if (type == MleTlv.network_data)
-                m.put(MleTlv.network_data);
+            {
+                if (_contexts.valid >> routable_context & 1)
+                    m.put(MleTlv.network_data, thread_network_data(_contexts.prefix[routable_context], routable_context, _rloc16, _exit));
+                else
+                    m.put(MleTlv.network_data);
+            }
             else
                 put_route(m);
         }
@@ -728,9 +815,42 @@ private:
             else
                 m.put(MleTlv.status, 1);    // not a child of this parent
         }
+        else if (command == MleCommand.data_request && joined)
+        {
+            m.bytes[MleField.command] = MleCommand.data_response;
+            put_requested(m, *child, requested);
+        }
         else
             return;
         send_mle(m, FrameControl.mle, sender);
+    }
+
+    // Gives a route to the hosts of the uplink, or takes it back.
+    void advertise_route(IPv6NetworkAddress route)
+    {
+        static if (advertises_route)
+        {
+            if (route.prefix_len)
+            {
+                foreach (service; Collection!RAService().values)
+                {
+                    if (service.iface is _uplink)
+                        _advertiser = service;
+                }
+                if (!_advertiser)
+                    _advertiser = Collection!RAService().create(Collection!RAService().generate_name(name[]), ObjectFlags.dynamic,
+                                                                NamedArgument("interface", _uplink.get), NamedArgument("router-lifetime", Duration.zero));
+            }
+            if (RAService service = _advertiser.get)
+            {
+                service.set_route(route);
+                if (route.prefix_len)
+                    return;
+                _advertiser = null;
+                if (service.flags & ObjectFlags.dynamic)
+                    service.destroy();
+            }
+        }
     }
 
     Child* find_child(ref const EUI64 address, bool short_)
@@ -747,7 +867,7 @@ private:
     bool hold(const(QueuedFrame)* datagram)
     {
         const(ubyte)[] target = destination(datagram.packet);
-        if (target[0 .. 8] != _contexts.prefix[0] || target[8 .. 14] == short_iid[])
+        if (!is_ours(target) || target[8 .. 14] == short_iid[])
             return false;
         ubyte* free;
         bool asked;
@@ -779,6 +899,17 @@ private:
 
     static const(ubyte)[] destination(const(Packet)* datagram)
         => (cast(const(ubyte)[])datagram.data)[24 .. 40];
+
+    // whether an address is in a prefix whose devices are all on this mesh
+    bool is_ours(const(ubyte)[] address) const
+    {
+        foreach (i, ref prefix; _contexts.prefix)
+        {
+            if (_contexts.valid >> i & 1 && address[0 .. 8] == prefix)
+                return true;
+        }
+        return false;
+    }
 
     // when a datagram has waited long enough for its destination, or for its sender
     static MonoTime held_until(const(QueuedFrame)* datagram, out MessageState state)
@@ -948,7 +1079,7 @@ private:
     // registered it
     const(ubyte)[] mesh_iid_of(const(ubyte)[] target) const
     {
-        if (target[0 .. 8] == _contexts.prefix[0] && target[8 .. 16] == _mesh_iid)
+        if (is_ours(target) && target[8 .. 16] == _mesh_iid)
             return _mesh_iid[];
         EUI64 place;
         place.ul = next_hop(target);
@@ -1332,6 +1463,23 @@ private:
                 attach(tlvs);
             return;
         }
+        const(ubyte)[] leader = mle_find(tlvs, MleTlv.leader_data);
+        if (leader.length == 8 && leader[5] != _data_version)
+        {
+            if (const(ubyte)[] data = mle_find(tlvs, MleTlv.network_data))
+            {
+                _data_version = leader[5];
+                use_network_data(data);
+                if (_addresses[2])
+                    return check_parent();
+            }
+            else
+            {
+                auto m = Message(MleCommand.data_request);
+                m.put(MleTlv.tlv_request, MleTlv.network_data);
+                send_mle(m, FrameControl.mle, _parent.address);
+            }
+        }
         if (command != MleCommand.child_update_request && command != MleCommand.child_update_response)
             return;
         // a parent that restarted, or gave this child up, has another address or refuses it
@@ -1363,19 +1511,49 @@ private:
             return;
         _phase = Phase.attached;
         arm((child_timeout / 2).seconds);
-        enter(address[0 .. 2].bigEndianToNative!ushort, prefix);
+        const(ubyte)[] leader = mle_find(tlvs, MleTlv.leader_data);
+        if (leader.length == 8)
+            _data_version = leader[5];
+        enter(address[0 .. 2].bigEndianToNative!ushort, prefix, mle_find(tlvs, MleTlv.network_data));
+        if (_addresses[2])
+            check_parent();
     }
 
-    void enter(ushort rloc16, const(ubyte)[] prefix)
+    void enter(ushort rloc16, const(ubyte)[] prefix, const(ubyte)[] network_data)
     {
         set_rloc16(rloc16);
-        // TODO: the network data's prefixes and contexts
         _contexts.prefix[0] = prefix[0 .. 8];
-        _contexts.valid = 1;
         set_address(1, prefix, _mesh_iid);
+        use_network_data(network_data);
         _attempts = 0;
         _misses = 0;
         set_link(true);
+    }
+
+    void use_network_data(const(ubyte)[] data)
+    {
+        bool gateway;
+        _contexts.valid = 1;
+        const(ubyte)[] prefix = thread_read_network_data(data, _contexts, gateway);
+        if (prefix)
+            set_address(2, prefix, _mesh_iid);
+        else if (IPv6Address address = _addresses[2].get)
+        {
+            _addresses[2] = null;
+            address.destroy();
+        }
+        IPv6Route route = _gateway.get;
+        if (gateway && _phase != Phase.leader)
+        {
+            if (!route)
+                _gateway = Collection!IPv6Route().create(Collection!IPv6Route().generate_name(name[]), ObjectFlags.dynamic,
+                                                         NamedArgument("destination", IPv6NetworkAddress(IPv6Addr.any, 0)), NamedArgument("out-interface", cast(BaseInterface)this));
+        }
+        else if (route)
+        {
+            _gateway = null;
+            route.destroy();
+        }
     }
 }
 
@@ -1436,6 +1614,30 @@ unittest
             p.packet.hdr!WpanFrame.rssi = rssi;
             incoming_packet(&p.packet);
         }
+    }
+
+    static final class Uplink : EthernetStation
+    {
+        enum type_name = "thread-test-uplink";
+    nothrow @nogc:
+
+        ~this() {}
+        this(CID id, ObjectFlags flags = ObjectFlags.none)
+        {
+            super(collection_type_info!Uplink, id, flags);
+        }
+        override void medium_tx(Packet* packet)
+        {
+            packet_free(packet);
+        }
+        override bool carrier() const
+            => plugged;
+        void plug(bool value)
+        {
+            plugged = value;
+            set_link(value);
+        }
+        bool plugged;
     }
 
     static struct Datagrams
@@ -1741,6 +1943,10 @@ unittest
     scope (exit)
         dataset.destroy();
     router.secret = dataset;
+    Uplink uplink = Collection!Uplink().create("thread-test-uplink");
+    scope (exit)
+        uplink.destroy();
+    router.uplink = uplink;
     foreach (_; 0 .. 8)
         Collection!BaseInterface().update_all();
     foreach (_; 0 .. 2)
@@ -1763,8 +1969,31 @@ unittest
         assert(far.count > 1 && far.frames[0][0] == 0x69);
         carry(far, near);
         assert(child.link_up && child.rloc16 == leader + 1 && child._addresses[1].get.address == mesh_local);
+        // it takes an address to be reached at from beyond the mesh, and tells the leader
+        IPv6Addr routable = child._addresses[2].get.address.addr;
+        assert(routable.s[0 .. 4] == router._addresses[2].get.address.addr.s[0 .. 4] && routable.s[4 .. 8] == mesh_local.addr.s[4 .. 8]);
+        assert(!!child._gateway == uplink.link_up && !router._gateway);
+        carry(near, far);
+        carry(far, near);
+        assert(child._misses == 0 && router._children[0].address_count == 4);
     }
     meet();
+
+    // the way out comes and goes with the uplink, for children that are there already
+    assert(!child._gateway);
+    static immutable bool[3] plugged = [true, false, true];
+    foreach (up; plugged)
+    {
+        uplink.plug(up);
+        assert(far.count == 1 && router.link_up);
+        carry(far, near);
+        assert(near.count == 1);
+        carry(near, far);
+        carry(far, near);
+        assert(!!child._gateway == up && child._addresses[2]);
+        carry(near, far);
+        carry(far, near);
+    }
 
     // a datagram goes to the child that has its address, whether the leader or a child sends it
     uint received = at_child.count, served = at_router.count;
