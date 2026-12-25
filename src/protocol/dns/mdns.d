@@ -22,14 +22,14 @@ import urt.traits : is_trivial;
 
 import manager : g_app;
 import manager.base;
-import manager.collection : Collection, CollectionEvent, CollectionType, collection_type_info;
+import manager.collection : Collection, CollectionType, collection_type_info;
 import manager.console.command : CommandCompletionState, CommandState;
 import manager.console.session : Session;
 import manager.plugin;
 import manager.system : system_hostname = hostname;
 
 import protocol.dns.message;
-import protocol.ip.address : IPAddress, IPv6Address;
+import protocol.ip.address : address_generation, IPAddress, IPv6Address;
 
 import router.iface;
 import router.iface.endpoint : UDPEndpoint, UDPReceiveInfo, udp_open;
@@ -226,8 +226,7 @@ protected:
             return CompletionStatus.error;
         }
         failure = null;
-        Collection!IPv6Address().subscribe(&address_event);
-        Collection!IPAddress().subscribe(&address_event);
+        addresses_seen = address_generation;
         mdns.start(this);
         return CompletionStatus.complete;
     }
@@ -237,8 +236,6 @@ protected:
         if (ep || ep4)
         {
             mdns.stop();
-            Collection!IPv6Address().unsubscribe(&address_event);
-            Collection!IPAddress().unsubscribe(&address_event);
             if (ep)
                 ep.close();
             if (ep4)
@@ -246,6 +243,14 @@ protected:
             ep = ep4 = null;
         }
         return CompletionStatus.complete;
+    }
+
+    override void update()
+    {
+        if (addresses_seen == address_generation)
+            return;
+        addresses_seen = address_generation;
+        mdns.addresses_changed(getTime());
     }
 
     const(char)[] device_name()
@@ -298,6 +303,7 @@ private:
     const(char)[] failure;
     UDPEndpoint* ep;
     UDPEndpoint* ep4;
+    uint addresses_seen;
 
     UDPEndpoint* open(InetAddress local)
     {
@@ -310,11 +316,6 @@ private:
     void recv(UDPEndpoint*, const(void)[] data, ref UDPReceiveInfo info)
     {
         mdns.receive(cast(const(ubyte)[])data, info.source, info.destination, info.ingress, getTime());
-    }
-
-    void address_event(BaseObject, CollectionEvent)
-    {
-        mdns.addresses_changed(getTime());
     }
 }
 
@@ -3934,7 +3935,9 @@ unittest
         assert(both4.sent.length == direct, "another group is not ours");
 
         both4.sent.clear();
+        uint before_change = address_generation;
         own4.address = IPNetworkAddress(IPAddrLit!"192.168.7.3", 24);
+        assert(address_generation != before_change);
         v4.addresses_changed(time);
         run(v4, time, 3.seconds);
         assert(both4.left4.length == 1 && both4.left4[0] == IPAddrLit!"192.168.7.2");
