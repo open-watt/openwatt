@@ -548,11 +548,12 @@ Configuration properties:
 
 | Property | Values | Default | Description |
 | --- | --- | --- | --- |
-| `input` | `none`, `stdin` | `stdin` | Reads standard terminal input or makes the stream write-only. |
+| `input` | `none`, `stdin` | `stdin` | Reads standard input or makes the stream write-only. |
 | `output` | `stdout`, `stderr` | `stdout` | Selects the process output handle. |
 
-`input=stdin` enables local terminal setup and a TerminalChannel. `input=none`
-does not alter terminal input state and exposes no terminal side-channel.
+`input=stdin` enables local terminal setup and a TerminalChannel. Standard input
+may also be a pipe or a file. The stream stays up for output once that ends.
+`input=none` does not alter terminal input state and exposes no terminal side-channel.
 
 ### `/stream/duplex`
 

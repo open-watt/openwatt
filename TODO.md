@@ -1942,10 +1942,8 @@ Step 5 boxed the clean modules and compiles all of `src/`; these are what it lef
   consumers still learn of progress from a tick. TLS advances its handshake from `startup()`,
   which the state machine re-drives each frame, rather than from the bytes' arrival; the DNS
   server polls its UDP sockets with `recvfrom` each frame; `Session` polls terminal events.
-  Sources with no receive event (Windows console input, a shared-memory FIFO, the IDF USB drivers,
-  a replayed file) poll themselves through
-  `poll_rx()`; each wants an event where its platform offers one (a reactor `watch_io` for stdin
-  on Linux, the IDF drivers' callbacks).
+  A memory stream reading a shared FIFO looks every 10 ms while it has a handler, since whatever
+  writes the memory raises nothing.
 
 - **Push-receive review follow-ups** (2026-10-06, #814):
   - A connection paused by `recv_handler(null)` does not see the peer's FIN or a reset until it
