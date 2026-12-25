@@ -564,6 +564,22 @@ size_t dns_servers(ref InetAddress[max_dns_servers] servers)
                 if (n < max_dns_servers)
                     servers[n++] = InetAddress(address, dns_port);
     }
+    version (UseInternalIPStack)
+    static if (has!"inet6")
+    {
+        import protocol.ip.nd : ra_dns_servers;
+
+        static if (has!"dhcp_client")
+        {
+            import protocol.dhcp.client6 : DHCP6Client;
+
+            foreach (client; Collection!DHCP6Client().values)
+                foreach (address; client.dns_servers)
+                    if (n < max_dns_servers && client.iface)
+                        servers[n++] = InetAddress(address, dns_port, 0, address.is_link_local ? client.iface.scope_id : 0);
+        }
+        n += ra_dns_servers(servers[n .. $]);
+    }
     return n;
 }
 
@@ -677,6 +693,8 @@ nothrow @nogc:
     override void medium_tx(Packet* packet)
     {
         const(ubyte)[] data = cast(const(ubyte)[])packet.data;
+        if (packet.eth.ether_type == EtherType.ip6)
+            sent6(data);
         if (packet.eth.ether_type == EtherType.arp)
             arp_request = data;
         else if (packet.eth.ether_type == EtherType.ip4 && data[9] != IPProtocol.icmp && data[16] < 224)
@@ -741,8 +759,50 @@ nothrow @nogc:
         send_ip(IPProtocol.udp, b[0 .. n], from, to);
     }
 
+    Array!ubyte query6;
+    Array!ubyte dhcp6;
+    Array!ubyte solicit;
+
+    void sent6(const(ubyte)[] data)
+    {
+        if (data[6] == IPProtocol.icmp6 && data[40] == 135)
+            solicit = data;
+        else if (data[6] == IPProtocol.udp && data[42 .. 44] == [ 0, dns_port ])
+            query6 = data;
+        else if (data[6] == IPProtocol.udp && data[42 .. 44] == [ 547 >> 8, 547 & 0xFF ])
+            dhcp6 = data;
+    }
+
+    static InetAddress address6(const(ubyte)[] b, ushort port = 0)
+        => InetAddress(read_aaaa(b), port);
+
+    void answer_solicit()
+    {
+        ubyte[32] advert = 0;
+        advert[0] = 136;
+        advert[4] = 0x60;
+        advert[8 .. 24] = solicit[][48 .. 64];
+        advert[24] = 2;
+        advert[25] = 1;
+        advert[26 .. 32] = peer.b[];
+        send_ip(IPProtocol.icmp6, advert[], address6(solicit[][48 .. 64]), address6(solicit[][8 .. 24]));
+    }
+
+    void answer_dhcp6(ubyte type, scope const(ubyte)[] options)
+    {
+        const(ubyte)[] request = dhcp6[][48 .. $];
+        ubyte[200] b = void;
+        b[0] = type;
+        b[1 .. 4] = request[1 .. 4];
+        b[4 .. 18] = request[4 .. 18]; // it puts its client identifier first
+        b[18 .. 18 + options.length] = options[];
+        send_udp(b[0 .. 18 + options.length], InetAddress(IPv6AddrLit!"fe80::53", 547), address6(dhcp6[][8 .. 24], 546));
+    }
+
     void send_ip(IPProtocol protocol, scope const(ubyte)[] payload, InetAddress from, InetAddress to)
     {
+        import protocol.ip : pseudo_header_checksum_v6;
+
         ubyte[576] b = 0;
         bool ipv6 = from.family == AddressFamily.ipv6;
         size_t header = ipv6 ? 40 : 20;
@@ -758,6 +818,13 @@ nothrow @nogc:
             {
                 b[8 + i * 2 .. 10 + i * 2] = nativeToBigEndian(from._a.ipv6.addr.s[i]);
                 b[24 + i * 2 .. 26 + i * 2] = nativeToBigEndian(to._a.ipv6.addr.s[i]);
+            }
+            if (protocol == IPProtocol.udp || protocol == IPProtocol.icmp6)
+            {
+                size_t at = protocol == IPProtocol.udp ? 46 : 42;
+                b[at .. at + 2] = 0;
+                ushort sum = internet_checksum(b[40 .. n], pseudo_header_checksum_v6(b[8 .. 24], b[24 .. 40], cast(uint)payload.length, protocol));
+                b[at .. at + 2] = nativeToBigEndian(sum ? sum : ushort(0xFFFF));
             }
             return receive(b[0 .. n], EtherType.ip6);
         }
@@ -781,7 +848,7 @@ public void test_dns_client()
     import manager.console.command : CommandCompletionState, CommandState;
     import manager.console.session : Session, StringSession;
     import manager.expression : NamedArgument;
-    import protocol.ip.address : IPAddress;
+    import protocol.ip.address : IPAddress, IPv6Address;
     import protocol.ip.tcp_stream : TCPStream;
     import router.iface : BaseInterface;
 
@@ -1105,6 +1172,46 @@ public void test_dns_client()
         assert(sink.calls == 6 && sink.found == 0, "every link gave up, reported once");
         responder.destroy();
         Collection!MDNSServer().update_all();
+    }
+    static if (has!"inet6" && has!"dhcp_client")
+    {
+        import protocol.dhcp.client6 : DHCP6Client;
+
+        set_dns_servers(null);
+        DNSTestLink quiet = Collection!DNSTestLink().create("dns-client-test-quiet");
+        IPv6Address[2] local;
+        foreach (i, on; [ quiet, link ])
+            local[i] = Collection!IPv6Address().create(i ? "dns-client-test" : "dns-client-test-quiet", ObjectFlags.none, NamedArgument("address", IPv6NetworkAddress(IPv6Addr(0xfe80, 0, 0, 0, 0, 0, 0, cast(ushort)(2 + i)), 64)), NamedArgument("interface", cast(BaseInterface)on));
+        DHCP6Client dhcp = Collection!DHCP6Client().create("dns-client-test", ObjectFlags.none, NamedArgument("interface", cast(BaseInterface)link));
+        static immutable ubyte[] lease = cast(immutable(ubyte)[])("\x00\x02\x00\x02\x12\x34" ~
+            "\x00\x03\x00\x28\x00\x00\x00\x01\x00\x00\x0E\x10\x00\x00\x1C\x20\x00\x05\x00\x18\x20\x01\x0D\xB8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x05\x00\x00\x1C\x20\x00\x00\x2A\x30" ~
+            "\x00\x17\x00\x20\xFF\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\xFE\x80\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x53");
+        foreach (ubyte type; [ 2, 7 ])
+        {
+            for (uint i = 0; !link.dhcp6.length; ++i)
+            {
+                assert(i < 100);
+                sleep(10.msecs);
+                Collection!DHCP6Client().update_all();
+                g_app.process_due();
+            }
+            link.answer_dhcp6(type, lease);
+            link.dhcp6.clear();
+        }
+        assert(dhcp.dns_servers.length == 1, "a multicast address is not a server");
+        request = dns_resolve("host.test", AddressFamily.ipv4, &sink.resolved);
+        link.solicit.clear();
+        quiet.solicit.clear();
+        expire(request);
+        assert(link.solicit.length && !quiet.solicit.length);
+        link.answer_solicit();
+        assert(link.query6.length && link.query6[24 .. 40] == lease[$ - 16 .. $] && !quiet.query6.length);
+        dns_cancel(request);
+        dhcp.destroy();
+        Collection!DHCP6Client().update_all();
+        foreach (a; local)
+            a.destroy();
+        quiet.destroy();
     }
 
     listener.close();

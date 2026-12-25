@@ -1525,9 +1525,10 @@ clients such as MQTT, HTTP and Modbus TCP use it when their remote is a name;
 desktop hosts use the operating system's resolver for those.
 
 - `set servers=<address>[,<address>...]` names up to four DNS servers, IPv4 or
-  IPv6, each with an optional port. They replace any learned from DHCPv4, which
-  keeps the first two of each lease. Put it
-  in the startup configuration to keep it.
+  IPv6, each with an optional port. They replace any learned from the network. Put it
+  in the startup configuration to keep it. Without it, servers come from DHCPv4 leases (the
+  first two of each) and, on the in-tree IP stack, from DHCPv6 replies and IPv6 router
+  advertisements.
 - `lookup <hostname> [ipv6=yes]` prints the addresses of a name. It asks each
   server in turn, twice, waiting 2 seconds for a reply the first time and 4 the
   second. Servers that let a query time out in the last 5 minutes are asked last.
