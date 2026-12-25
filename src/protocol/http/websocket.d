@@ -45,23 +45,6 @@ nothrow @nogc:
 //    never send them, so half-open TCP connections go undetected.
 //  - Fragmentation on send: transmit() always emits a single frame. Split large
 //    payloads across continuation frames if a peer/proxy has frame-size limits.
-//  - Error-path cleanup: the remaining `assert(false, "TODO")` / "What to do?!"
-//    sites around stream-read failures and unknown extensions in the handshake.
-
-
-enum WSExtensions : ubyte
-{
-    None = 0,
-    PerMessageCompression = 1 << 0,
-    ClientMaxWindowBits = 1 << 1,
-//    PerMessageCompression = "permessage-deflate",
-//    ServerPush = "server-push",
-//    ClientPush = "client-push",
-//    ChannelId = "channel-id",
-//    ChannelIdClient = "channel-id-client",
-//    ChannelIdServer = "channel-id-server",
-//    ChannelIdClientServer = "channel-id-client-server"
-}
 
 
 final class WebSocket : BaseInterface
@@ -321,7 +304,6 @@ private:
     ObjectRef!Stream _stream;
     IPClient _conn;
     String _resource; // url path, or empty
-    WSExtensions _extensions;
     String _protocol;
     bool _tls;
     bool _is_server;
@@ -375,9 +357,7 @@ private:
             ubyte[] msg = buf[frame_start .. read];
 
             ubyte opcode = msg[0] & 0xF; // OPCODE
-            bool rsv3 = (msg[0] >> 4) & 1; // RSV3
-            bool rsv2 = (msg[0] >> 5) & 1; // RSV2
-            bool rsv1 = (msg[0] >> 6) & 1; // RSV1
+            bool rsv = (msg[0] & 0x70) != 0; // RSV1-3
             bool fin = msg[0] >> 7; // FIN
             bool mask = msg[1] >> 7; // MASK
             align(4) ubyte[4] mask_key;
@@ -410,8 +390,8 @@ private:
             }
 
             // every header is judged before its payload is buffered: control frames are whole and at most 125 bytes
-            // (RFC 6455 5.5), and an unknown opcode fails the connection
-            if (opcode >= 8 ? opcode > 10 || !fin || payload_len > 125 : opcode > 2)
+            // (RFC 6455 5.5), and an unknown opcode or a reserved bit fails the connection
+            if (rsv || (opcode >= 8 ? opcode > 10 || !fin || payload_len > 125 : opcode > 2))
             {
                 add_rx_drop();
                 restart();
@@ -503,7 +483,7 @@ private:
             }
             else
             {
-                if (_decoded_bytes == 0)
+                if (fin && _decoded_bytes == 0)
                 {
                     // shortcus for whole, self-contained frames.
                     version (DebugWebSocket)
@@ -825,8 +805,21 @@ private:
                           " protocol=", request.header("Sec-WebSocket-Protocol")[],
                           " extensions=", request.header("Sec-WebSocket-Extensions")[]);
 
-            // validate version (just 13?)
-            // else, reply "426 Upgrade Required" with header `Sec-WebSocket-Version` set to an accepted version
+            const(char)[] key = request.header("Sec-WebSocket-Key")[];
+            ubyte[16] nonce = void;
+            ushort refusal;
+            if (request.method != HTTPMethod.GET || request.http_version < HTTPVersion.V1_1 ||
+                key.length != base64_encode_length(nonce.length) || base64_decode(key, nonce[]) != nonce.length)
+                refusal = 400;
+            else if (request.header("Sec-WebSocket-Version") != "13")
+                refusal = 426;
+            if (refusal)
+            {
+                HTTPMessage response = create_response(request.http_version, refusal, StringLit!"text/plain", status_text(refusal)[]);
+                response.headers ~= HTTPParam(StringLit!"Sec-WebSocket-Version", StringLit!"13");
+                respond(stream, response);
+                return 0;
+            }
 
             // validate the resource name (path) or report "404 Not Found"
 
@@ -841,6 +834,8 @@ private:
             const(char)[] n = tconcat(name, ++_num_connections);
 
             WebSocket ws = Collection!WebSocket().create(n, cast(ObjectFlags)(ObjectFlags.dynamic | ObjectFlags.temporary));
+            if (!ws)
+                return -1;
             ws._stream = stream;
             ws._is_server = true;
             // bytes past the upgrade request start the first frame; what follows buffers until the session runs
@@ -852,27 +847,7 @@ private:
             if (String proto = request.header("Sec-WebSocket-Protocol"))
                 ws._protocol = proto.move;
 
-            ubyte request_extensions;
-            if (const(char)[] ext = request.header("Sec-WebSocket-Extensions")[])
-            {
-                each_ext: while (const(char)[] e = ext.split!';'.trim)
-                {
-                    foreach (i, extName; g_webSocketExtensions[1 .. $])
-                    {
-                        if (e[] == extName[])
-                        {
-                            request_extensions |=  cast(ubyte)(1 << i);
-                            continue each_ext;
-                        }
-                    }
-                    // unknown extension
-                    assert(false, "What to do?!");
-                }
-            }
-            // TODO: I think we're meant to reply with the extensions that we accepted?
-//            ws._extensions = cast(WebSocketExtensions)request_extensions;
-
-            auto accept = ws_accept_key(request.header("Sec-WebSocket-Key")[].trim);
+            auto accept = ws_accept_key(key);
 
             Array!char response;
             http_status_line(request.http_version, 101, "Switching Protocols", response);
@@ -922,18 +897,6 @@ char[WSAcceptKeyLen] ws_accept_key(const(char)[] key)
     return result;
 }
 
-__gshared immutable string[__traits(allMembers, WSExtensions).length] g_webSocketExtensions = [
-    null,
-    "permessage-deflate",
-    "client_max_window_bits"
-//    "server-push",
-//    "client-push",
-//    "channel-id",
-//    "channel-id-client",
-//    "channel-id-server",
-//    "channel-id-client-server"
-];
-
 
 unittest
 {
@@ -966,7 +929,21 @@ unittest
     assert(parse(126, 0x89) == 1 && parse(70_000, 0x88) == 1 && parse(70_000, 0x8A) == 1 && parse(5, 0x09) == 1);
     assert(parse(70_000, 0x83) == 1 && parse(70_000, 0x8B) == 1 && parse(1, 0x8F) == 1);
     assert(parse(125, 0x89) == 0 && ws._message.length == 14);
+    // a reserved bit belongs to an extension, and none is ever agreed
+    assert(parse(1, 0xC2) == 1 && parse(1, 0xA2) == 1 && parse(1, 0x92) == 1 && parse(1, 0xC9) == 1);
     ws._message.clear();
+
+    // an unmasked first fragment waits for the rest of its message
+    {
+        ubyte[8] fragments = [0x02, 2, 'a', 'b', 0x80, 2, 'c', 'd'];
+        ulong received = ws.rx_packets, dropped = ws.rx_dropped;
+        ws._message ~= fragments[0 .. 4];
+        ws.parse_frames(MonoTime());
+        assert(ws.rx_packets == received && ws._message[] == cast(const(ubyte)[])"ab");
+        ws._message ~= fragments[4 .. $];
+        ws.parse_frames(MonoTime());
+        assert(ws.rx_packets == received + 1 && ws.rx_dropped == dropped && ws._message.empty);
+    }
 
     // a frame larger than a page is queued across pages, and a client's body is masked in the copy
     {
