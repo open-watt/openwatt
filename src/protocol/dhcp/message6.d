@@ -403,6 +403,21 @@ nothrow @nogc:
         return v;
     }
 
+    ubyte dns_servers(ref IPv6Addr[2] servers) const
+    {
+        const(ubyte)[] v;
+        ubyte n;
+        if (!find(Dhcp6Option.dns_servers, v) || v.length % 16)
+            return 0;
+        for (; n < servers.length && v.length; v = v[16 .. $])
+        {
+            IPv6Addr address = read_address(v);
+            if (!address.is_multicast && address != IPv6Addr.any)
+                servers[n++] = address;
+        }
+        return n;
+    }
+
     bool ia(Dhcp6Option code, out Ia r) const
     {
         const(ubyte)[] v;
@@ -426,12 +441,19 @@ nothrow @nogc:
         return find_in(ia.options, Dhcp6Option.ia_addr, v) && parse_ia_addr(v, r);
     }
 
+    static IPv6Addr read_address(const(ubyte)[] v)
+    {
+        IPv6Addr a;
+        foreach (i, ref word; a.s)
+            word = v[i * 2 .. i * 2 + 2][0 .. 2].bigEndianToNative!ushort;
+        return a;
+    }
+
     static bool parse_ia_addr(const(ubyte)[] v, out IaAddr r)
     {
         if (v.length < 24 || !Dhcp6Options.well_formed(v[24 .. $]))
             return false;
-        foreach (i; 0 .. 8)
-            r.addr.s[i] = v[i * 2 .. i * 2 + 2][0 .. 2].bigEndianToNative!ushort;
+        r.addr = read_address(v);
         r.preferred = v[16 .. 20].bigEndianToNative!uint;
         r.valid = v[20 .. 24].bigEndianToNative!uint;
         return true;
@@ -450,8 +472,7 @@ nothrow @nogc:
         r.preferred = v[0 .. 4].bigEndianToNative!uint;
         r.valid = v[4 .. 8].bigEndianToNative!uint;
         r.prefix_len = v[8];
-        foreach (i; 0 .. 8)
-            r.prefix.s[i] = v[9 + i * 2 .. 11 + i * 2][0 .. 2].bigEndianToNative!ushort;
+        r.prefix = read_address(v[9 .. $]);
         return true;
     }
 
@@ -618,4 +639,24 @@ unittest
     b.start(Dhcp6MsgType.reply, 1);
     b.begin_ia(Dhcp6Option.ia_ta, 1, 0, 0);
     assert(!b.complete);
+}
+
+unittest
+{
+    import urt.encoding : HexDecode;
+
+    static immutable reply = HexDecode!("0700000100170040" ~
+        "20010db800000000000000000000000100000000000000000000000000000000" ~
+        "20010db800000000000000000000000220010db8000000000000000000000003");
+    Dhcp6Parse p;
+    IPv6Addr[2] servers;
+    assert(p.init(reply[]) && p.dns_servers(servers) == 2);
+    assert(servers == [ IPv6Addr(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1), IPv6Addr(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2) ]);
+    assert(p.init(reply[0 .. 4]) && p.dns_servers(servers) == 0);
+    ubyte[72] cut = reply;
+    foreach (ubyte length; 0 .. 64)
+    {
+        cut[7] = length;
+        assert(p.init(cut[0 .. 8 + length]) && p.dns_servers(servers) == (length % 16 ? 0 : length < 48 ? length != 0 : 2));
+    }
 }
