@@ -79,6 +79,7 @@ $(call module, mqtt,          tcp profile)
 $(call module, mqtt_broker,   mqtt)
 $(call module, esphome,       tcp profile)
 
+$(call module, matter,        udp inet6 ecdsa)
 $(call module, modbus,        profile)
 $(call module, sunspec,       modbus)
 $(call module, goodwe,        profile)
