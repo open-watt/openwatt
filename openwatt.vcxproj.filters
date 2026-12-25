@@ -418,7 +418,7 @@
     <DCompile Include="src\driver\boards\smartevse\binding.d">
       <Filter>src\driver\boards\smartevse</Filter>
     </DCompile>
-    <DCompile Include="src\driver\boards\smartevse\display.d">
+    <DCompile Include="src\driver\boards\smartevse\st7565.d">
       <Filter>src\driver\boards\smartevse</Filter>
     </DCompile>
     <DCompile Include="src\driver\boards\smartevse\evse.d">

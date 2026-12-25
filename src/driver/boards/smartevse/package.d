@@ -155,7 +155,7 @@ import manager.collection : CID, Collection, CollectionType, collection_type_inf
 import manager.console.session : Session;
 import manager.plugin : DeclareStaticModule;
 
-import driver.boards.smartevse.display;
+import driver.boards.smartevse.st7565;
 import driver.boards.smartevse.binding : SmartEVSEBinding;
 import driver.boards.smartevse.hardware;
 
@@ -444,26 +444,26 @@ nothrow @nogc:
     ubyte buttons() const pure
         => _buttons;
 
-    bool backlight() const
-        => display_backlight(g_display);
-
-    void backlight(bool value)
+    version (display_st7565)
     {
-        if (display_backlight(g_display) == value)
-            return;
-        display_backlight(g_display, value);
-        sync_status(SmartEVSEChange.backlight);
-    }
+        bool backlight() const
+            => display_backlight(g_display);
 
-    const(void)[] frame() const
-        => display_frame(g_display);
+        void backlight(bool value)
+        {
+            display_backlight(g_display, value);
+        }
 
-    bool frame(const(void)[] value)
-    {
-        if (!display_frame(g_display, value))
-            return false;
-        sync_status(SmartEVSEChange.frame);
-        return true;
+        const(void)[] frame() const
+            => display_frame(g_display);
+
+        bool frame(const(void)[] value)
+        {
+            if (!display_frame(g_display, value))
+                return false;
+            sync_status(SmartEVSEChange.frame);
+            return true;
+        }
     }
 
     const(char)[] start_charging()
@@ -753,11 +753,17 @@ private:
         arm_control_tick(next);
     }
 
-    // display_buttons reports released bits and refuses while the panel bus is busy; invert to
-    // pressed here so a busy sample reads as no-change rather than a phantom release.
     void sample_buttons()
     {
-        ubyte pressed = (~display_buttons(g_display)) & 0x7;
+        version (display_st7565)
+        {
+            ubyte pressed;
+            if (!display_buttons(g_display, pressed))
+                return;
+        }
+        else
+            ubyte pressed = cast(ubyte)((!gpio_input_read(BUTTON_RIGHT) << 2) |
+                            (!gpio_input_read(BUTTON_MIDDLE) << 1) | !gpio_input_read(BUTTON_LEFT));
         if (pressed == _buttons)
             return;
         _buttons = pressed;
@@ -910,8 +916,11 @@ nothrow @nogc:
         g_app.console.register_collection!SmartEVSEBinding();
         g_app.console.register_command!(cmd_start, "start")("/driver/boards/smartevse", &this);
         g_app.console.register_command!(cmd_stop, "stop")("/driver/boards/smartevse", &this);
-        g_app.console.register_command!(cmd_display, "display")("/driver/boards/smartevse", &this);
-        g_display_doorbell = register_doorbell(&display_pump, EventPriority.control);
+        version (display_st7565)
+        {
+            g_app.console.register_command!(cmd_display, "display")("/driver/boards/smartevse", &this);
+            g_display_doorbell = register_doorbell(&display_pump, EventPriority.control);
+        }
 
         if (setup() != 0)
         {
@@ -937,10 +946,12 @@ nothrow @nogc:
     void update()
     {
         Collection!SmartEVSE().update_all();
-        if (_hardware_ready)
-            display_update(g_display);
+        version (display_st7565)
+            if (_hardware_ready)
+                display_update(g_display);
     }
 
+    version (display_st7565)
     void cmd_display(Session session, const(char)[] what, Nullable!uint value, Nullable!(ubyte[]) data)
     {
         import urt.string.format : tconcat;
@@ -996,6 +1007,13 @@ nothrow @nogc:
         const(char)[] error = evse.stop_charging();
         session.write_line(error ? error : "SmartEVSE stopped");
     }
+}
+
+version (display_st7565)
+package void backlight_changed()
+{
+    foreach (evse; Collection!SmartEVSE().values)
+        evse.notify_changes(SmartEVSEChange.backlight);
 }
 
 
