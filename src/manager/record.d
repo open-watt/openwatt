@@ -232,11 +232,10 @@ private:
 // the mean of each span [from + k * width, from + (k + 1) * width) up to to holding numeric records, from span k on, stamped with its last record's time
 uint mean_spans(Element* e, ulong from, ulong to, ulong width, ulong k, Sample[] means)
 {
-    ulong start = from + k * width;
-    ulong idx = e.index_for_time(from_unix_time_ns(start));
-    if (idx == ulong.max)
+    if (!e.has_history)
         return 0;
-    Cursor c = e.open_series_cursor(idx);
+    ulong start = from + k * width;
+    Cursor c = e.open_series_cursor(e.index_for_time(from_unix_time_ns(start)));
     scope (exit) e.close_series_cursor(c);   // drops the raws the walk reconstituted
     uint n, count;
     ulong span, last;
@@ -292,10 +291,9 @@ void query_local(Element* e, ulong from, ulong to, uint max_points, QueryMode mo
     }
 
     Array!Sample local;
-    ulong idx = e.index_for_time(from_unix_time_ns(from));
-    if (idx != ulong.max)
+    if (e.has_history)
     {
-        Cursor c = e.open_series_cursor(idx);
+        Cursor c = e.open_series_cursor(e.index_for_time(from_unix_time_ns(from)));
         for (;;)
         {
             RecordBlock blk = c.next(256);

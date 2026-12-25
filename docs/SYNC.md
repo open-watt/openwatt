@@ -177,12 +177,14 @@ with zero segments.
   per match not yet bound, each followed by the match's values, then `res {seq}` closes the
   request. Without `once` the patterns stay armed as a live feed: each armed node's feed starts at
   its latest record, or under `from` at the record holding then, and every record after it follows
-  on `val`, none coalesced. A live pattern is the creation notification: a node created later that
-  matches receives its `add` when it appears. Overlapping patterns arm a node once; a node carries
-  one handle and one feed, and an armed node keeps its position, so a `from` reaching a node already
-  armed sends nothing earlier. A node serves a bounded number of sessions with live patterns (32, 4
-  on small targets); the next one to arm its first pattern is answered `err {code:"busy"}` and
-  nothing is armed.
+  on `val`, none coalesced. A `from` that no retained record answers, on an element with nothing
+  recorded yet or an event series with nothing that late, replays nothing: the feed stays armed and
+  starts at the next sample or event recorded. A live pattern is the creation notification: a node
+  created later that matches receives its `add` when it appears. Overlapping patterns arm a node
+  once; a node carries one handle and one feed, and an armed node keeps its position, so a `from`
+  reaching a node already armed sends nothing earlier. A node serves a bounded number of sessions
+  with live patterns (32, 4 on small targets); the next one to arm its first pattern is answered
+  `err {code:"busy"}` and nothing is armed.
 - **`once`** makes the sub a read, answered per match by `val`s carrying the request's `seq`, on
   the control plane, so concurrent reads correlate. Without `from` the read is the latest record, a
   point read; with it, every record from the one holding at `from` through `to` (by default the
