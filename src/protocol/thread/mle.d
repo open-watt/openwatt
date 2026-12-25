@@ -15,7 +15,6 @@ enum size_t thread_mic_length = 4;
 
 enum MleCommand : ubyte
 {
-    advertisement = 4,
     parent_request = 9,
     parent_response = 10,
     child_id_request = 11,
@@ -33,29 +32,13 @@ enum MleTlv : ubyte
     response = 4,
     link_frame_counter = 5,
     mle_frame_counter = 8,
-    route = 9,
     address16 = 10,
-    leader_data = 11,
-    network_data = 12,
     tlv_request = 13,
     scan_mask = 14,
-    connectivity = 15,
-    link_margin = 16,
     status = 17,
     version_ = 18,
     address_registration = 19,
-    active_timestamp = 22,
     active_dataset = 24,
-}
-
-// the TLVs in a dataset
-enum DatasetTlv : ubyte
-{
-    channel = 0,
-    pan_id = 1,
-    network_key = 5,
-    mesh_local_prefix = 7,
-    active_timestamp = 14,
 }
 
 // where an MLE message's parts lie in the IPv6 datagram that carries it
