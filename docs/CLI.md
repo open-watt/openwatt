@@ -324,14 +324,15 @@ that same structured record beyond delivery.
 matching history, when enabled, then accumulates new records up to `max`.
 Its records are released when the command finishes. Formatting happens while
 rendering, so retained data contains no terminal escape sequences or
-preformatted text.
+preformatted text. A message over 2000 bytes is shown cut to 1 KB, followed by
+`[+N bytes]` for the rest.
 
 By default the command presents a scrollable live view. `--stream` instead
 prints up to `max` matching history records, releases that private copy, then
 prints new matching records without retaining them in the view. It emits no cursor movement,
 screen clearing, or status footer, making it suitable as the initial command
-for a serial console session. Press `q` or Ctrl+C to stop either mode and return
-to the console.
+for a serial console session. A terminal without cursor control always gets this
+form. Press `q` or Ctrl+C to stop either mode and return to the console.
 
 ### `/log/history`
 
