@@ -98,6 +98,8 @@
     <DCompile Include="src\driver\esp32\system.d" />
     <DCompile Include="src\driver\esp32\watchdog.d" />
     <DCompile Include="src\driver\display.d" />
+    <DCompile Include="src\driver\touch\gt911.d" />
+    <DCompile Include="src\driver\touch\package.d" />
     <DCompile Include="src\driver\ethernet.d" />
     <DCompile Include="src\driver\flash\nor.d" />
     <DCompile Include="src\driver\flash\package.d" />
