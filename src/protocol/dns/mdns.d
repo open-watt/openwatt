@@ -390,7 +390,8 @@ enum Match : ubyte
 {
     question,
     known,
-    response
+    response,
+    same_host
 }
 
 enum UnitIndex : uint
@@ -1180,7 +1181,7 @@ private:
             DNSReader rd = start;
             rd.skip_questions();
             DNSReader answers = rd;
-            scan(ls, rd, Match.response);
+            scan(ls, rd, owns(ls, source, true) ? Match.same_host : Match.response);
             deliver(ls, answers);
         }
         rearm();
@@ -1765,7 +1766,10 @@ private:
         for (Item* it = ls.items; it; it = it.next)
         {
             bool checking = probing(it);
-            if (it.state != ItemState.live && !(checking && action == Match.response))
+            if (it.state != ItemState.live && !(checking && action >= Match.response))
+                continue;
+            // The system's own responder normally shares this device's name, and may list more of its addresses.
+            if (action == Match.same_host && it is &ls.device.item)
                 continue;
             bool named, typed, same;
             foreach (k; 0 .. units(it))
@@ -3410,6 +3414,9 @@ unittest
     at = query(r, h, link_a, t, "_matter._tcp.local", DNSType.PTR);
     run(r, t, 200.msecs);
     assert(h.sent.length == at + 1 && h.has(at, "OpenWatt.local", DNSType.AAAA, DNSSection.additional));
+    respond(r, link_a, t, "OpenWatt.local", IPv6AddrLit!"fe80::66", InetAddress(own.address.addr, mdns_port, 0, link_a.scope_id));
+    run(r, t, 50.msecs);
+    assert(!h.seen.length && oper.link.device.item.state == ItemState.live, "another program here may use this device's name");
 
     MDNSAdvert* window = r.open(link_a, &h.event);
     MDNSAdvert* trigger = r.open(link_a, &h.event);
