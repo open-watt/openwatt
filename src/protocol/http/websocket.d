@@ -735,10 +735,8 @@ private:
     }
 }
 
-final class WebSocketServer : ActiveObject
+final class WebSocketServer : HTTPEndpoint
 {
-    alias Properties = AliasSeq!(Prop!("http-server", http_server),
-                                 Prop!("uri", uri));
 nothrow @nogc:
 
     ~this() {}
@@ -751,28 +749,7 @@ nothrow @nogc:
 
     this(CID id, ObjectFlags flags = ObjectFlags.none)
     {
-        super(collection_type_info!WebSocketServer, id, flags);
-    }
-
-    // Properties...
-
-    inout(HTTPServer) http_server() inout pure
-        => _server;
-    const(char)[] http_server(HTTPServer value)
-    {
-        _server = value;
-        mark_set!(typeof(this), "http-server")();
-        return null;
-    }
-
-    const(char)[] uri() const pure
-        => _uri[];
-    const(char)[] uri(const(char)[] value)
-    {
-        // TODO: property should just accept a String!
-        _uri = value.make_string();
-        mark_set!(typeof(this), "uri")();
-        return null;
+        super(collection_type_info!WebSocketServer, id, flags, HTTPMethodSet.GET);
     }
 
     // API...
@@ -785,37 +762,7 @@ nothrow @nogc:
 
 protected:
 
-    override bool validate() const pure
-        => _server !is null;
-
-    override CompletionStatus startup()
-    {
-        if (_uri)
-            _server.add_uri_handler(HTTPMethod.GET, uri, &handle_request);
-        else
-            _default_handler = _server.hook_global_handler(&handle_request);
-
-        return CompletionStatus.complete;
-    }
-
-    override CompletionStatus shutdown()
-    {
-        // TODO: need to unlink these things...
-
-        return CompletionStatus.complete;
-    }
-
-private:
-    ObjectRef!HTTPServer _server;
-    String _uri;
-
-    NewConnection _connection_callback;
-    void* _user_data;
-
-    HTTPServer.RequestHandler _default_handler;
-    int _num_connections;
-
-    int handle_request(ref const HTTPMessage request, ref Stream stream, const(ubyte)[] leftover)
+    override int handle_request(ref const HTTPMessage request, ref Stream stream, const(ubyte)[] leftover)
     {
         if (request.header("Upgrade") == "websocket")
         {
@@ -893,10 +840,16 @@ private:
             return 0;
         }
 
-        if (_default_handler)
-            return _default_handler(request, stream, leftover);
+        if (_next_global)
+            return _next_global.handle_request(request, stream, leftover);
         return -1;
     }
+
+private:
+    NewConnection _connection_callback;
+    void* _user_data;
+
+    int _num_connections;
 }
 
 
