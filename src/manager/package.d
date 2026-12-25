@@ -1698,6 +1698,11 @@ static if (has!"automation" || has!"mqtt") unittest
         import protocol.ip : test_udp6_links;
         test_udp6_links();
     }
+    version (udp) version (ip_stack)
+    {
+        import router.iface.udp : test_udp_loopback;
+        test_udp_loopback(app);
+    }
 }
 
 version (unittest) version (automation)

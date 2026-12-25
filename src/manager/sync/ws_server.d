@@ -137,14 +137,20 @@ private:
     {
         const(char)[] peer_name = tconcat(name[], ++_next_conn_id);
         SyncPeer peer = Collection!SyncPeer().create(peer_name, ObjectFlags.dynamic);
-        if (!peer)
+        if (peer)
         {
-            log.warning("failed to create sync peer for new connection");
+            peer.transport(ws);
+            peer.encoder(_encoder);
+        }
+        // unheard, the client's first frames would be lost, so it is turned away to dial again
+        if (!peer || !peer.open_session())
+        {
+            log.warning("failed to open a sync peer for new connection");
+            if (peer)
+                peer.destroy();
+            ws.destroy();
             return;
         }
-        peer.transport(ws);
-        peer.encoder(_encoder);
-        peer.subscribe_transport();
         peer.subscribe(&on_peer_state);
         _peers ~= peer;
 
@@ -184,4 +190,35 @@ private:
             }
         }
     }
+}
+
+
+unittest
+{
+    import router.iface.rdp : g_test_no_endpoint;
+
+    WebSocketSyncServer server = Collection!WebSocketSyncServer().create("ws-sync-refused");
+    WebSocket accept(const(char)[] name)
+    {
+        WebSocket ws = Collection!WebSocket().create(name, cast(ObjectFlags)(ObjectFlags.dynamic | ObjectFlags.temporary));
+        server.on_ws_connect(ws, null);
+        return ws;
+    }
+
+    // a session that cannot listen from the start takes its socket with it, and the next connection is served
+    g_test_no_endpoint = true;
+    ObjectRef!WebSocket refused = accept("ws-sync-refused-a");
+    g_test_no_endpoint = false;
+    assert(!refused.get && server._peers.empty && !Collection!SyncPeer().get("ws-sync-refused1"));
+
+    ObjectRef!WebSocket served = accept("ws-sync-refused-b");
+    ObjectRef!SyncPeer peer = Collection!SyncPeer().get("ws-sync-refused2");
+    assert(served.get && server._peers.length == 1 && peer.get && peer.transport is served.get);
+
+    server.shutdown();
+    assert(!served.get && !peer.get);
+    server.destroy();
+    Collection!SyncPeer().table.free_pending();
+    Collection!WebSocket().table.free_pending();
+    Collection!WebSocketSyncServer().table.free_pending();
 }

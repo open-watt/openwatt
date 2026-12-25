@@ -17,7 +17,6 @@ import manager.sync.peer;
 import manager.sync.udp_bind;
 
 import router.iface;
-import router.iface.endpoint : UDPReceiveInfo;
 import router.iface.ethernet : EthernetStation;
 import router.iface.rdp : RDPEndpoint, RDPEvent, rdp_open;
 
@@ -219,10 +218,10 @@ private:
         bound.rdp.close();
     }
 
-    void on_message(RDPEndpoint* endpoint, const(void)[] message, PCP lane, ref UDPReceiveInfo info)
+    void on_message(RDPEndpoint* endpoint, ref const InetAddress addr, const(void)[] message, PCP lane)
     {
-        if (Spawned* spawned = find_peer(endpoint, info.source))
-            spawned.peer.on_rdp_message(endpoint, message, lane, info);
+        if (Spawned* spawned = find_peer(endpoint, addr))
+            spawned.peer.on_rdp_message(endpoint, addr, message, lane);
     }
 
     void on_event(RDPEndpoint* endpoint, ref const InetAddress addr, RDPEvent event)
