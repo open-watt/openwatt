@@ -1646,7 +1646,7 @@ supplied stream. `https://` origins use TLS when it is built.
 | Property | Values | Default | Description |
 | --- | --- | --- | --- |
 | `remote` | `http[s]://host[:port]` | empty | Origin to connect to. |
-| `stream` | stream name | empty | Byte stream to speak HTTP over instead of connecting. |
+| `stream` | stream name | empty | Byte stream to speak HTTP over instead of connecting. If a request is cancelled and its answer does not come within `timeout`, the client logs a warning and fails every request until the final answer arrives or the stream is restarted. Restarting only the client also ends this, but a late answer can then be taken for the answer to another request. If the server switches to another protocol, every request fails until the stream itself is restarted. |
 | `timeout` | duration | `5s` | Maximum request age from submission, including queue time; expiration completes the callback with an empty response. Changes also apply to pending requests. |
 
 ### `/protocol/http/server`
