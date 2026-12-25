@@ -478,7 +478,7 @@ in #482, #483 or #484 has run on hardware.
 - MT7621 completes inside `spi_submit`, so a callback that resubmits recurses unbounded; `spi_hw_open`
   divides by zero before `cpu_hz` is set.
 - Only the ESP32 backend rejects an interrupt caller, which the contract claims for all.
-- IPQ6010 QUP has no recovery from a state-change timeout (no `QUP_SW_RESET` path).
+- IPQ6010 QUP has no recovery from a state-change timeout (only opening the bus issues `QUP_SW_RESET`).
 - ESP32: the bus is held from open to close, which blocks DFS and light sleep under
   `CONFIG_PM_ENABLE`; the P4 refuses reads whose length is not a cache-line multiple; the shim
   mirrors IDF internals and `#error`s on any IDF other than v6.1.0; a refused buffer surfaces as
@@ -2640,22 +2640,23 @@ Hanging improvements to the three RouterBOOT boards: the hEX S (RB760iGS, MT7621
 
 #### Every board
 
-- **Flash installation.** The bench hEX S boots an installed OpenWatt image. Qualify an
-  OpenWatt installer and update path. Cold boot from an installed hAP ac² or ax² image
-  remains unverified.
+- **RouterBOOT installation.** Verify both restore targets on the hEX S and hAP ac². Wire an owned
+  configuration directory on them and verify persistence.
+  Published images leave out YAFFS, and with it this updater, because its GPL v2 licence appears
+  to conflict with ours. Shipping it needs a commercial YAFFS licence or our own implementation.
+  Qualify the module set and worst-case space budget for the release artifact.
+- **RouterBOOT boot links.** While an update runs, the boot file is a hard link to the RouterOS image. The hAP ax²
+  boots through one. Verify it on the hEX S and hAP ac² before relying on their low-space update.
+- **hAP ax² recovery.** Cut power during an install and boot RouterOS through its link; only reboots are verified.
+- **hAP ac² OTA.** Repeated installs keep RouterOS intact. Verify low-space replacement on hardware, including
+  booting RouterOS after an interrupted replacement, retrying from an OpenWatt RAM boot and both restore targets.
 - **hAP ac² boot-mode writes.** The shell read `ethernet` and returned from
   `/system/reboot netboot=1` with that setting intact. Verify a changed setting on
   hardware and read it back after reset.
-- **hAP ax² boot-mode support.** Identify the boot NOR, verify its erase geometry and
-  match physical `hard_config` against the RAM snapshot before enabling `soft_config` writes.
-
-- **Bring up the hAP ax2 NAND through uRT.** The main storage is 128 MB NAND. The
-  IPQ6018 device tree describes QPIC and BAM DMA. A RAM image booted and answered
-  over Ethernet, then a read-only probe of the TLMM mux, GCC clocks, and QPIC
-  registers stalled before returning any values. Isolate one register group per
-  trial and capture a serial trace or exception registers to locate the failing
-  access. Confirm the chip ID, geometry, ECC and spare layout before adding page
-  reads, and check the partition layout before exposing storage in OpenWatt.
+- **Worn NAND blocks are not marked bad.** YAFFS stops using a block that fails, but only its own marker records
+  that, and only if the block still erases. Write the bad-block marker on the hAP ax².
+- **Interrupted NOR writes can go unnoticed.** The hEX S and hAP ac² flash has no ECC. The YAFFS glue rejects
+  tags whose second half is blank, but other partly programmed tags would be believed.
 - **Node IDs come from the serial: a hex serial parses, any other hashes.** MikroTik serials are
   11-12 characters of digits and capitals (older ones hex, newer ones not), so reading every serial
   as base 36 would give each a collision-free ID by one rule, at the cost of every hEX S's ID.
@@ -2688,7 +2689,7 @@ Hanging improvements to the three RouterBOOT boards: the hEX S (RB760iGS, MT7621
 #### hEX S
 
 `make BOARD=rb760igs` builds an image that RouterBOOT netboots on the MikroTik hEX S (RB760iGS): an
-ELF linked at `0x80001000`, running from RAM. The unittest image passes on the hardware, and a
+ELF that unpacks the runtime to `0x80001000`. The unittest image passes on the hardware, and a
 4-minute soak answers every ping and HTTP request. The hEX S has no serial header, so the platform
 also broadcasts console output as UDP.
 
@@ -2754,7 +2755,7 @@ also broadcasts console output as UDP.
 #### hAP ac2
 
 `make BOARD=hap-ac2` builds a RouterBOOT RAM image for the MikroTik hAP ac2 (IPQ4018): a
-position-independent ELF that copies the runtime to `0x80208000`. It completes DHCP, serves the
+position-independent ELF that unpacks the runtime to `0x80208000`. It completes DHCP, serves the
 telnet console and passes Ethernet loopback on hardware.
 
 - **The KPSS watchdog's cause bit does not survive to the next boot** on the ac2 or the ax2, so a

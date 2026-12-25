@@ -312,7 +312,9 @@ nothrow @nogc:
     }
 
 private:
-    version (ImportSystemConf)
+    version (fs_yaffs)
+        static immutable system_conf = import("system.conf") ~ import("system.yaffs.conf");
+    else version (ImportSystemConf)
         static immutable system_conf = import("system.conf");
     else
         enum system_conf = "";

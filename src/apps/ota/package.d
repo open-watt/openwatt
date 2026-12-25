@@ -20,7 +20,6 @@ import manager;
 import manager.base;
 import manager.collection;
 import manager.panel : Gesture, Indication, end_indication, indicate;
-import apps.automation : AutomationModule;
 import manager.plugin;
 import manager.value : NonnegativeDuration;
 
@@ -161,12 +160,9 @@ protected:
             _http_server.remove_uri_handler(_method, &begin_request);
             _registered = false;
         }
-        if (_handle != 0)
-        {
-            ota_abort(_handle);
-            _handle = 0;
-            end_indication(_upgrading);
-        }
+        if (_finishing)
+            return CompletionStatus.continue_;
+        abort_upload();
         return CompletionStatus.complete;
     }
 
@@ -190,6 +186,37 @@ private:
     size_t _chunks_since_progress;
     size_t _min_chunk_size;
     size_t _max_chunk_size;
+
+    ObjectRef!Stream _stream;
+    HTTPVersion _reply_version;
+    bool _finishing;
+
+    void release_stream()
+    {
+        if (auto stream = _stream.get)
+            stream.unsubscribe(&stream_state_change);
+        _stream = null;
+    }
+
+    void stream_state_change(ActiveObject, StateSignal signal)
+    {
+        if (signal != StateSignal.offline)
+            return;
+        if (_finishing)
+            release_stream();
+        else
+            abort_upload();
+    }
+
+    void abort_upload()
+    {
+        release_stream();
+        if (_handle == 0)
+            return;
+        ota_abort(_handle);
+        _handle = 0;
+        end_indication(_upgrading);
+    }
 
     void server_state_change(ActiveObject, StateSignal signal)
     {
@@ -218,10 +245,13 @@ private:
         _upgrading = indicate(Gesture.upgrading);
         _total = req.contentLength;
         _received = 0;
-        _next_progress_log = _total / 10;
+        _next_progress_log = _total / 10 + 1;
         _chunks_since_progress = 0;
         _min_chunk_size = size_t.max;
         _max_chunk_size = 0;
+
+        _stream = stream;
+        stream.subscribe(&stream_state_change);
 
         log.notice("receiving ", req.contentLength, " bytes");
         return &on_chunk;
@@ -229,28 +259,29 @@ private:
 
     int on_chunk(ref const HTTPMessage req, const(ubyte)[] chunk, bool final_chunk, ref Stream stream)
     {
+        // The updater has restarted since this upload began.
+        if (stream !is _stream.get)
+            return -1;
         if (chunk.length > 0)
         {
             int err = ota_write(_handle, chunk);
             if (err != 0)
             {
                 log.error("ota_write failed: ", err);
-                ota_abort(_handle);
-                _handle = 0;
-                end_indication(_upgrading);
-                send_response(stream, req, 500, "ota_write failed");
+                abort_upload();
+                send_response(stream, req.http_version, 500, "ota_write failed");
                 return -1;
             }
             _received += chunk.length;
             ++_chunks_since_progress;
             if (chunk.length < _min_chunk_size) _min_chunk_size = chunk.length;
             if (chunk.length > _max_chunk_size) _max_chunk_size = chunk.length;
-            while (_total > 0 && _received >= _next_progress_log && _next_progress_log < _total)
+            while (_received >= _next_progress_log && _next_progress_log < _total)
             {
                 uint pct = cast(uint)((_received * 100) / _total);
                 log.info("progress ", pct, "% (", _received, "/", _total, " bytes, ",
                          _chunks_since_progress, " chunks min=", _min_chunk_size, " max=", _max_chunk_size, ")");
-                _next_progress_log += _total / 10;
+                _next_progress_log += _total / 10 + 1;
                 _chunks_since_progress = 0;
                 _min_chunk_size = size_t.max;
                 _max_chunk_size = 0;
@@ -259,36 +290,50 @@ private:
 
         if (final_chunk)
         {
-            int err = ota_end(_handle);
-            _handle = 0;
-            if (err != 0)
-            {
-                immutable message = err == ota_activation_unknown
-                    ? "OTA activation unknown. The image may install on reboot."
-                    : "ota_end failed";
-                log.error("OTA error ", err, ": ", message);
-                end_indication(_upgrading);
-                send_response(stream, req, 500, message);
-                return -1;
-            }
-
-            send_response(stream, req, 200, "OTA accepted, rebooting");
-            log.notice("complete, rebooting in ", _reboot_delay);
-            get_module!AutomationModule.schedule_oneshot(_reboot_delay, "/system/reboot");
+            _finishing = true;
+            _reply_version = req.http_version;
+            ota_finish(_handle, &upload_finished);
+            if (_finishing)
+                respond_later(stream);
         }
         return 0;
     }
 
+    void upload_finished(int result)
+    {
+        auto stream = _stream.get;
+        release_stream();
+        _finishing = false;
+        _handle = 0;
+
+        const(char)[] message = "OTA accepted, rebooting";
+        if (result == 0)
+        {
+            log.notice("complete, rebooting in ", _reboot_delay);
+            g_app.schedule(get_time() + _reboot_delay, (MonoTime) { system_reboot(); });
+        }
+        else
+        {
+            message = result == ota_activation_unknown
+                ? "OTA activation unknown. The image may install on reboot."
+                : "OTA failed";
+            log.error("OTA error ", result, ": ", message);
+            end_indication(_upgrading);
+        }
+        if (stream)
+            send_response(stream, _reply_version, result == 0 ? 200 : 500, message);
+    }
+
     StreamingChunkHandler reject(ref Stream stream, ref const HTTPMessage req, ushort code, const(char)[] reason)
     {
-        send_response(stream, req, code, reason);
+        send_response(stream, req.http_version, code, reason);
         log.warning(code, " ", reason);
         return null;
     }
 
-    void send_response(ref Stream stream, ref const HTTPMessage req, ushort code, const(char)[] body_)
+    void send_response(ref Stream stream, HTTPVersion version_, ushort code, const(char)[] body_)
     {
-        HTTPMessage response = create_response(req.http_version, code, StringLit!"text/plain", body_);
+        HTTPMessage response = create_response(version_, code, StringLit!"text/plain", body_);
         respond(stream, response);
     }
 }
@@ -312,7 +357,7 @@ nothrow @nogc:
 
 unittest
 {
-    import apps.automation : Automation;
+    import apps.automation : Automation, AutomationModule;
     import manager.expression : EvalContext, free_expression, parse_expression;
     import urt.variant : Variant;
 

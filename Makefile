@@ -13,6 +13,7 @@
 
 # A failed recipe leaves no partial target behind; build.stamp relies on it.
 .DELETE_ON_ERROR:
+.DEFAULT_GOAL := build
 
 # No built-in rules: make would otherwise search them for every source file on every run.
 .SUFFIXES:
@@ -87,6 +88,15 @@ endif
 URT_NOBUILD_GOALS := explain-modules module-versions windows-props modlint release unittest routeros-clean bk7231-clean esp-monitor esp-check-isr
 include $(URT_DIR)/platforms.mk
 include features.mk
+
+ifneq ($(and $(URT_BUILDING),$(filter fs_yaffs,$(MOD_SET))),)
+    include platforms/routerboot-common/yaffs.mk
+    ifneq ($(filter ipq4018 ipq6010,$(PLATFORM)),)
+        IPQ_YAFFS_LIB := $(YAFFS_ARCHIVE)
+    else
+        DFLAGS += -L$(YAFFS_ARCHIVE)
+    endif
+endif
 
 ROUTERBOOT_ELF_CHECK := tools/check-routerboot-elf.py
 
@@ -323,7 +333,7 @@ endif
 # real prerequisites: without this an edit to either silently yields a stale binary.
 ifdef CONF_DIR
     DFLAGS := $(DFLAGS) -J $(CONF_DIR)
-    CONF_SOURCES := $(wildcard $(CONF_DIR)/system.conf $(CONF_DIR)/default.conf)
+    CONF_SOURCES := $(wildcard $(CONF_DIR)/system.conf $(CONF_DIR)/system.yaffs.conf $(CONF_DIR)/default.conf)
 endif
 
 # RouterOS marker adds the container tarball as a build artefact
@@ -510,12 +520,24 @@ ifeq ($(ROUTEROS_BUILD),1)
     EXTRA_ARTEFACTS := $(TARGETDIR)/openwatt.tar
 endif
 
-ifneq ($(filter ipq4018 ipq6010,$(PLATFORM)),)
+ifneq ($(filter mt7621 ipq4018 ipq6010,$(PLATFORM)),)
     EXTRA_ARTEFACTS := $(TARGETDIR)/kernel
 endif
 
 .PHONY: build
+ifneq ($(and $(filter rb760igs hap-ac2,$(BOARD)),$(filter fs_yaffs,$(MOD_SET))),)
+    EXTRA_ARTEFACTS += $(TARGETDIR)/bootimage
+
+$(TARGETDIR)/bootimage: $(TARGETDIR)/kernel tools/pack-routerboot-npk.py
+	python3 tools/pack-routerboot-npk.py $< $@
+endif
+
 build: $(TARGET) $(EXTRA_ARTEFACTS)
+
+.PHONY: deps
+deps: $(PLATFORM_DEPS)
+
+$(TARGET): $(PLATFORM_DEPS)
 
 ifeq ($(PLATFORM),rtl8720)
 $(TARGETDIR)/km4_image2.bin: $(TARGET) $(URT_DIR)/tools/pack_amebad.py $(BOARD_MAKEFILES)
@@ -524,32 +546,49 @@ $(TARGETDIR)/km4_image2.bin: $(TARGET) $(URT_DIR)/tools/pack_amebad.py $(BOARD_M
 endif
 
 ifeq ($(PLATFORM),ipq4018)
-IPQ4018_DIR := platforms/ipq4018
+$(TARGET): $(IPQ4018_LD) $(BOARD_MAKEFILES)
+
+NETBOOT_CFLAGS := -fPIC -mno-unaligned-access
+NETBOOT_LAYOUT = --defsym=runtime_base=$(BOARD_RUNTIME_BASE) --defsym=runtime_end='$(BOARD_RUNTIME_BASE)+$(BOARD_RUNTIME_RAM_SIZE)'
+NETBOOT_ADDRESS := 0
+endif
+
+ifeq ($(PLATFORM),ipq6010)
+$(TARGET): $(IPQ6010_LD) $(BOARD_MAKEFILES)
+
+NETBOOT_CFLAGS := -fPIC -mgeneral-regs-only -mstrict-align
+NETBOOT_LAYOUT = --defsym=runtime_load_address=$(ROUTERBOOT_LOAD_ADDRESS) --defsym=runtime_load_bias=$(ROUTERBOOT_LOAD_BIAS)
+NETBOOT_ADDRESS := $(ROUTERBOOT_LOAD_ADDRESS)
+endif
+
+ifeq ($(PLATFORM),mt7621)
+# The exception vectors come first, so the entry point is not the start of the image.
+NETBOOT_LAYOUT = --defsym=runtime_entry=0x$$($(BAREMETAL_NM) $(TARGET) | sed -n 's/ T _start$$//p')
+NETBOOT_ADDRESS := 0x80c00000
+endif
+
+# RouterBOOT loads a small stub that carries the runtime deflated and unpacks it to its own address.
+ifdef NETBOOT_LAYOUT
+NETBOOT_DIR := platforms/$(PLATFORM)
 .PHONY: check
 check: build
-
-$(TARGET): $(IPQ4018_LD) $(BOARD_MAKEFILES)
 
 $(OBJDIR)/runtime.bin: $(TARGET)
 	$(BAREMETAL_GCC:-gcc=-objcopy) -O binary $< $@
 
-$(OBJDIR)/netboot.o: $(IPQ4018_DIR)/netboot.S $(OBJDIR)/runtime.bin
-	$(BAREMETAL_GCC) $(BAREMETAL_CFLAGS) -DPAYLOAD='"$(OBJDIR)/runtime.bin"' -c -o $@ $<
+$(OBJDIR)/runtime.deflate: $(OBJDIR)/runtime.bin tools/deflate.py
+	python3 tools/deflate.py $< $@
 
-$(TARGETDIR)/kernel: $(OBJDIR)/netboot.o $(IPQ4018_DIR)/routerboot.ld $(ROUTERBOOT_ELF_CHECK)
-	$(BAREMETAL_GCC:-gcc=-ld) --build-id=none --no-warn-rwx-segments -s -z max-page-size=4096 --defsym=runtime_base=$(BOARD_RUNTIME_BASE) --defsym=runtime_scratch='$(BOARD_RUNTIME_BASE)+$(BOARD_RUNTIME_RAM_SIZE)-4096' -T $(IPQ4018_DIR)/routerboot.ld -o $@ $<
-	python3 $(ROUTERBOOT_ELF_CHECK) $@ 0
-endif
+$(OBJDIR)/netboot.o: $(NETBOOT_DIR)/netboot.S $(OBJDIR)/runtime.deflate
+	$(BAREMETAL_GCC) $(BAREMETAL_CFLAGS) -DPAYLOAD='"$(OBJDIR)/runtime.deflate"' -c -o $@ $<
 
-ifeq ($(PLATFORM),ipq6010)
-.PHONY: check
-check: build
+$(OBJDIR)/inflate.o: platforms/routerboot-common/inflate.c
+	@mkdir -p $(@D)
+	$(BAREMETAL_GCC) $(BAREMETAL_CFLAGS) $(NETBOOT_CFLAGS) -fvisibility=hidden -fno-stack-protector -fno-tree-loop-distribute-patterns -c -o $@ $<
 
-$(TARGET): $(IPQ6010_LD) $(BOARD_MAKEFILES)
-
-$(TARGETDIR)/kernel: $(TARGET) $(ROUTERBOOT_ELF_CHECK)
-	$(BAREMETAL_GCC:-gcc=-objcopy) --strip-all $< $@
-	python3 $(ROUTERBOOT_ELF_CHECK) $@ $(ROUTERBOOT_LOAD_ADDRESS)
+$(TARGETDIR)/kernel: $(OBJDIR)/netboot.o $(OBJDIR)/inflate.o $(NETBOOT_DIR)/routerboot.ld $(ROUTERBOOT_ELF_CHECK)
+	$(BAREMETAL_GCC:-gcc=-ld) --build-id=none --no-warn-rwx-segments -s -z noexecstack -z max-page-size=4096 $(NETBOOT_LAYOUT) -T $(NETBOOT_DIR)/routerboot.ld -o $@ $(filter %.o,$^)
+	python3 $(ROUTERBOOT_ELF_CHECK) $@ $(NETBOOT_ADDRESS)
 endif
 
 ifeq ($(PLATFORM),bl618)
@@ -671,21 +710,18 @@ endif
 ifeq ($(PLATFORM),ipq4018)
 	$(BAREMETAL_GCC) $(BAREMETAL_CFLAGS) --specs=picolibc.specs -nostartfiles -Wl,--gc-sections,--build-id=none,--no-warn-rwx-segments \
 	    -Wl,--defsym=runtime_base=$(BOARD_RUNTIME_BASE),--defsym=runtime_ram_size='$(BOARD_RUNTIME_RAM_SIZE)',--defsym=ddr_size=$(subst MB,M,$(BOARD_RAM_SIZE)) -T $(IPQ4018_LD) \
-	    -o $@ $(BAREMETAL_OBJS) $(D_OUTPUT) $(VENDOR_OBJS) -lm
+	    -o $@ $(BAREMETAL_OBJS) $(D_OUTPUT) $(VENDOR_OBJS) $(IPQ_YAFFS_LIB) -lm
 else ifeq ($(PLATFORM),ipq6010)
 	$(BAREMETAL_GCC) -nostartfiles -specs=nosys.specs -Wl,--gc-sections,--build-id=none,--no-warn-rwx-segments \
 	    $(IPQ6010_LAYOUT) -Wl,-T,$(IPQ6010_LD) \
-	    -o $@ $(BAREMETAL_OBJS) $(D_OUTPUT) $(VENDOR_OBJS) -lm
-else ifeq ($(PLATFORM),mt7621)
-	@# RouterBOOT loads an ELF, over TFTP or as the `kernel` file in flash.
-	$(BAREMETAL_GCC:-gcc=-strip) -o $(TARGETDIR)/kernel $(TARGET)
+	    -o $@ $(BAREMETAL_OBJS) $(D_OUTPUT) $(VENDOR_OBJS) $(IPQ_YAFFS_LIB) -lm
 endif
 ifneq ($(filter esp%,$(PLATFORM)),)
 	@echo ""
 	@echo "=== D object ready: $(TARGET) ==="
 	@echo "To build flashable firmware:  make esp-idf-build PLATFORM=$(PLATFORM)$(if $(BOARD), BOARD=$(BOARD)) CONFIG=$(CONFIG)"
 	@echo "To flash:                     make esp-flash PLATFORM=$(PLATFORM)$(if $(BOARD), BOARD=$(BOARD))"
-else ifeq ($(filter bl808 bk7231n ipq4018 ipq6010 rtl8720,$(PLATFORM)),)
+else ifeq ($(filter bl808 bk7231n mt7621 ipq4018 ipq6010 rtl8720,$(PLATFORM)),)
 	-@$(BINSTATS) $(TARGET) $(if $(BINSTATS_IMAGE),--image $(TARGETDIR)/$(BINSTATS_IMAGE)) $(BINSTATS_LEDGER)
 endif
 	@tmp=$$(mktemp "$(BUILD_STAMP).XXXXXX") && printf 'STAMPED_FLAGS := |%s|\nSTAMPED_SOURCES := %s\n' "$$OW_STAMP_FLAGS" "$$OW_STAMP_SOURCES" > "$$tmp" && $(call publish_tmp,$(BUILD_STAMP))
@@ -1002,7 +1038,7 @@ ifeq ($(ROUTEROS_BUILD),1)
 	@$(MAKE) --no-print-directory routeros-clean
 endif
 
-BUILD_FLAGS := $(DFLAGS) $(RAM_IMAGE) $(RAM_IMAGE_PACKER)$(if $(IPQ6010_LAYOUT), $(IPQ6010_LAYOUT))
+BUILD_FLAGS := $(DFLAGS) $(IPQ_YAFFS_LIB) $(RAM_IMAGE) $(RAM_IMAGE_PACKER)$(if $(IPQ6010_LAYOUT), $(IPQ6010_LAYOUT))
 
 # What the last successful build compiled; the bars keep the flags' whitespace exact.
 HASH_SIGN := \#

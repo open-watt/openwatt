@@ -459,6 +459,13 @@ nothrow @nogc:
         console.register_command!(show_time, "time")("/system", this);
         console.register_command!sleep("/system", this);
         console.register_command!reboot("/system", this);
+        version (fs_yaffs)
+        {
+            import driver.ota_routerboot : arm_firmware_update, update_firmware;
+            console.register_command!(arm_firmware_update, "arm-update")("/system", this);
+            console.register_command!(update_firmware, "update")("/system", this);
+            console.register_command!(restore_firmware, "restore")("/system", this);
+        }
 
         console.register_command!(config_export, "export")("/system/config", this);
         console.register_command!(config_save, "save")("/system/config", this);
