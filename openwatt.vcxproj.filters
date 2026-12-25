@@ -970,6 +970,9 @@
     <DCompile Include="src\protocol\matter\channel.d">
       <Filter>src\protocol\matter</Filter>
     </DCompile>
+    <DCompile Include="src\protocol\matter\controller.d">
+      <Filter>src\protocol\matter</Filter>
+    </DCompile>
     <DCompile Include="src\protocol\matter\fabric.d">
       <Filter>src\protocol\matter</Filter>
     </DCompile>
@@ -977,6 +980,9 @@
       <Filter>src\protocol\matter</Filter>
     </DCompile>
     <DCompile Include="src\protocol\matter\onboarding.d">
+      <Filter>src\protocol\matter</Filter>
+    </DCompile>
+    <DCompile Include="src\protocol\matter\package.d">
       <Filter>src\protocol\matter</Filter>
     </DCompile>
     <DCompile Include="src\protocol\matter\pase.d">

@@ -271,9 +271,11 @@
     <DCompile Include="src\protocol\ip\udp.d" />
     <DCompile Include="src\protocol\matter\case_.d" />
     <DCompile Include="src\protocol\matter\channel.d" />
+    <DCompile Include="src\protocol\matter\controller.d" />
     <DCompile Include="src\protocol\matter\fabric.d" />
     <DCompile Include="src\protocol\matter\im.d" />
     <DCompile Include="src\protocol\matter\onboarding.d" />
+    <DCompile Include="src\protocol\matter\package.d" />
     <DCompile Include="src\protocol\matter\pase.d" />
     <DCompile Include="src\protocol\matter\test_device.d" />
     <DCompile Include="src\protocol\matter\tlv.d" />
