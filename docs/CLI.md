@@ -1420,7 +1420,7 @@ well, so one browse often gives the host, port and addresses too. Repeated answe
 
 The command ends after `timeout`, which defaults to `3s`. `timeout=0s` keeps listening until Ctrl+C.
 It needs a running `/protocol/mdns/server` that covers the interface, and waits until the timeout if
-there is none. This device's own services are not shown.
+there is none.
 
 ```
 /protocol/mdns/browse type=_matterc._udp interface=eth0

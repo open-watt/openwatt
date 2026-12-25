@@ -507,6 +507,7 @@ enum Duration service_ttl = 4500.seconds;
 enum ubyte probe_count = 3;
 enum ubyte announce_count = 2;
 enum size_t max_message = 1440;
+enum size_t max_looped = 8192;
 enum size_t max_addresses = 31;
 enum size_t max_own_addresses = 16;
 enum size_t max_subtypes = 32 - UnitIndex.subtype;
@@ -623,6 +624,7 @@ nothrow @nogc:
     BaseInterface object;
     Item* items;
     MDNSHost device;
+    Array!ubyte looped; // each packet follows its length in two bytes
     IPAddr address4;
     uint deferred_due;
     uint zone;
@@ -634,6 +636,7 @@ nothrow @nogc:
     bool joined6;
     bool joined4;
     bool retry;
+    bool missed; // some packets didn't fit in `looped`
     ubyte checking; // the family that joined late, until our live names have been probed there
     ubyte checks;
 
@@ -1087,6 +1090,7 @@ private:
     MDNSRequest* requests;
     MDNSRequest* current;
     MDNSRequest* following;
+    LinkState* hearing;
     ulong ticks;
     uint now;
     uint armed;
@@ -1146,6 +1150,8 @@ private:
                 link.unsubscribe(&link_signal);
                 leave(ls);
             }
+            if (hearing is ls)
+                hearing = null;
             free(ls);
         }
     }
@@ -1337,6 +1343,10 @@ private:
                 p.device = true;
         }
         goodbye(ls);
+        ls.looped.clear();
+        ls.missed = false;
+        if (hearing is ls)
+            hearing = null;
         if (ls.device.item.state != ItemState.withdrawn)
             ls.device.item.state = ItemState.pending;
         leave(ls);
@@ -1429,6 +1439,7 @@ private:
     {
         set_time(time);
         scheduled = false;
+        hear_ourselves();
         MDNSRequest* r = requests;
         while (r)
         {
@@ -1592,6 +1603,8 @@ private:
                 sooner(delay, now, p.next_probe);
         for (LinkState* ls = links; ls; ls = ls.next)
         {
+            if (ls.looped.length)
+                delay = 0;
             if (ls.retry)
                 sooner(delay, now, ls.retry_due);
             if (ls.deferred)
@@ -1754,6 +1767,7 @@ private:
             slot = &a.next;
         }
         send_group(q.link, w.message());
+        loop_back(q.link, w.message());
         q.due = now + q.interval;
         if (q.interval < 1800000)
             q.interval *= 2;
@@ -2227,9 +2241,65 @@ private:
         return true;
     }
 
+    // Lookups on this device also find what it advertises, though multicast from our own IP stack never comes back.
+    // A goodbye is always kept: asking again can't bring it back, and it is smaller than the adverts it lets go of.
+    void loop_back(LinkState* ls, const(ubyte)[] message, bool goodbye = false)
+    {
+        for (MDNSRequest* r = requests; r; r = r.next)
+        {
+            if (r.question.link !is ls)
+                continue;
+            if (!goodbye && ls.looped.length + 2 + message.length > max_looped)
+            {
+                ls.missed = true;
+                return;
+            }
+            ls.looped ~= nativeToBigEndian(cast(ushort)message.length)[];
+            ls.looped ~= message;
+            return;
+        }
+    }
+
+    void hear_ourselves()
+    {
+        LinkState* ls = links;
+        while (ls && !ls.looped.length)
+            ls = ls.next;
+        if (!ls)
+            return;
+        Array!ubyte packets = ls.looped.move;
+        if (ls.missed)
+        {
+            // Asking again brings what was dropped, less what has been heard by then.
+            ls.missed = false;
+            for (MDNSRequest* r = requests; r; r = r.next)
+            {
+                if (r.question.link !is ls)
+                    continue;
+                r.question.interval = 1000;
+                r.question.due = jitter(now, 1020, 101);
+            }
+        }
+        hearing = ls; // a handler can release or suspend it
+        for (size_t at = 0; hearing && at < packets.length;)
+        {
+            size_t end = at + 2 + packets[][at .. at + 2][0 .. 2].bigEndianToNative!ushort;
+            DNSReader rd;
+            rd.open(packets[][at + 2 .. end]);
+            at = end;
+            if (!(rd.flags & DNSFlags.QR))
+                incoming_query(ls, rd, InetAddress(mdns_address, mdns_port, 0, ls.zone));
+            else if (rd.skip_questions())
+                deliver(ls, rd);
+        }
+        hearing = null;
+    }
+
     void send_packet(LinkState* ls, const(InetAddress)* to, ref DNSWriter w, Send mode)
     {
         bool sent = to ? send(ls.object, *to, w.message()) : send_group(ls, w.message(), (family6 | family4) & ~ls.checking);
+        if (!to)
+            loop_back(ls, w.message(), mode == Send.goodbye);
         if (mode != Send.multicast)
             return;
         for (Item* it = ls.items; it; it = it.next)
@@ -3047,6 +3117,7 @@ unittest
         DNSType type;
         uint ttl;
         uint records;
+        ulong types;
         uint finished;
 
         void result(const(MDNSResult)* value)
@@ -3060,6 +3131,8 @@ unittest
                 return;
             }
             ++records;
+            if (value.type < 64)
+                types |= 1UL << value.type;
             if (other)
             {
                 responder.cancel(other);
@@ -3359,7 +3432,137 @@ unittest
         assert(b.finished == 2 && !browser.links && !browser.scheduled);
     }
 
+    struct Burst
+    {
+    nothrow @nogc:
+
+        ulong seen;
+
+        void result(const(MDNSResult)* value)
+        {
+            if (!value || value.type != DNSType.PTR || value.section != DNSSection.answer)
+                return;
+            const(char)[] label = cast(const(char)[])value.data[1 .. 1 + value.data[0]];
+            uint n;
+            foreach (c; label[4 .. $])
+                n = n * 10 + c - '0';
+            seen = value.ttl ? seen | 1UL << n : seen & ~(1UL << n);
+        }
+    }
+
     InetAddress[1] addrs = [ InetAddress(IPv6AddrLit!"fe80::1", 0) ];
+    {
+        MonoTime time = t;
+        Harness mine = create_harness("mdns-own", time);
+        scope(exit) free(mine);
+        Responder both = Responder(mine);
+        MDNSAdvert* advert = both.open(link_a, &mine.event);
+        assert(both.add_service(advert, "light", "_matter._tcp", both.add_host(advert, "thread", addrs[], 120.seconds), 5540, null, null, 120.seconds));
+        assert(both.publish(advert));
+        run(both, time, 4.seconds);
+
+        ubyte[max_name] kind, instance;
+        Listener lookup, watch;
+        assert(both.request(wire("_matter._tcp.local", kind), DNSType.PTR, link_a, 3.seconds, &lookup.result));
+        MDNSRequest* watching = both.request(wire("_matter._tcp.local", kind), DNSType.PTR, link_a, Duration(), &watch.result);
+        run(both, time, 3500.msecs);
+        enum ulong service_types = 1UL << DNSType.PTR | 1UL << DNSType.SRV | 1UL << DNSType.TXT | 1UL << DNSType.AAAA;
+        assert(lookup.finished == 1 && (lookup.types & service_types) == service_types && watch.types == lookup.types && watch.records == lookup.records);
+
+        MDNSAdvert* later = both.open(link_a, &mine.event);
+        assert(both.add_service(later, "second", "_matter._tcp", null, 5541, null, null, 120.seconds) && both.publish(later));
+        run(both, time, 2.seconds);
+        assert(watch.records > lookup.records, "a watch hears a service that arrives later");
+        both.close(later);
+        both.tick(time);
+        assert(watch.ttl == 0, "and its goodbye");
+
+        // what waits for the next tick is lost with the server
+        uint heard = watch.records;
+        later = both.open(link_a, &mine.event);
+        both.add_service(later, "third", "_matter._tcp", null, 5542, null, null, 120.seconds);
+        both.publish(later);
+        run(both, time, 2.seconds);
+        assert(watch.records > heard);
+        heard = watch.records;
+        both.close(later);
+        assert(both.links.looped.length);
+        both.stop();
+        both.start(mine);
+        both.tick(time);
+        assert(!both.links.looped.length && watch.records == heard);
+        run(both, time, 4.seconds);
+        assert(watch.records > heard, "announced again");
+
+        // more in one go than is kept until the next tick
+        MDNSAdvert* many = both.open(link_a, &mine.event);
+        ubyte[201] text = 'x';
+        text[0] = 200;
+        foreach (i; 0 .. 60)
+            assert(both.add_service(many, tconcat("many", i), "_burst._tcp", null, cast(ushort)(6000 + i), text[], null, 120.seconds));
+        Burst burst;
+        MDNSRequest* bursting = both.request(wire("_burst._tcp.local", kind), DNSType.PTR, link_a, Duration(), &burst.result);
+        later = both.open(link_a, &mine.event);
+        foreach (i; 0 .. 20)
+            assert(both.add_service(later, tconcat("some", i), "_leave._tcp", null, 5545, text[], null, 120.seconds));
+        Burst parting;
+        MDNSRequest* departures = both.request(wire("_leave._tcp.local", kind), DNSType.PTR, link_a, Duration(), &parting.result);
+        both.publish(later);
+        run(both, time, 80.seconds); // an old watch hardly asks any more
+        assert(both.publish(many));
+        while (!both.links.missed)
+            run(both, time, 5.msecs);
+        assert(parting.seen == (1UL << 20) - 1);
+        both.close(later);
+        assert(both.links.missed);
+        both.tick(time);
+        assert(!parting.seen, "goodbyes get through when the rest doesn't");
+        both.cancel(departures);
+        foreach (_; 0 .. 400)
+        {
+            run(both, time, 50.msecs);
+            assert(both.links.looped.length <= max_looped);
+        }
+        assert(burst.seen == (1UL << 60) - 1, "the rest came with a later question");
+        Listener after;
+        assert(both.request(wire("many59._burst._tcp.local", kind), DNSType.SRV, link_a, 3.seconds, &after.result));
+        run(both, time, 3500.msecs);
+        assert(after.types & 1UL << DNSType.SRV);
+        both.cancel(bursting);
+        both.close(many);
+        both.cancel(watching);
+        both.close(advert);
+        assert(!both.links);
+
+        // nor does it reach a link that takes the place of the one it was sent on
+        Link old = Collection!Link().create("mdns-own-link");
+        advert = both.open(old, &mine.event);
+        both.add_service(advert, "old", "_matter._tcp", null, 5543, null, null, 120.seconds);
+        both.publish(advert);
+        run(both, time, 4.seconds);
+        watch = Listener.init;
+        assert(both.request(wire("_matter._tcp.local", kind), DNSType.PTR, old, Duration(), &watch.result));
+        run(both, time, 2.seconds);
+        assert(watch.records);
+        MDNSAdvert* leaving = both.open(old, &mine.event);
+        both.add_service(leaving, "leaving", "_matter._tcp", null, 5544, null, null, 120.seconds);
+        both.publish(leaving);
+        run(both, time, 2.seconds);
+        both.close(leaving);
+        assert(both.links.looped.length);
+        old.destroy();
+        both.close(advert);
+        Link replacement = Collection!Link().create("mdns-own-link");
+        both.links.zone = replacement.scope_id;
+        Listener fresh;
+        watching = both.request(wire("_matter._tcp.local", kind), DNSType.PTR, replacement, Duration(), &fresh.result);
+        both.tick(time);
+        run(both, time, 2.seconds);
+        assert(watch.finished == 1 && !fresh.records);
+        both.cancel(watching);
+        assert(!both.links);
+        replacement.destroy();
+    }
     {
         Responder offline;
         Harness net = create_harness("mdns-test-net", t);
