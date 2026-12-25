@@ -498,9 +498,7 @@ protected:
         if (uses_rdp || (_peer_flags & PeerFlags.transport_subscribed) || !_transport)
             return;
         _transport.subscribe(&on_transport_state);
-        // unknown = all types; the handler takes raw and udp frames, so one peer object
-        // sits on connected pipes and datagram transports alike
-        _transport.subscribe(&on_transport_packet, PacketFilter(PacketType.unknown, PacketDirection.incoming));
+        _transport.subscribe(&on_transport_packet, PacketFilter(PacketType.raw, PacketDirection.incoming));
         _peer_flags |= PeerFlags.transport_subscribed;
     }
 
@@ -1190,8 +1188,6 @@ private:
 
     void on_transport_packet(const(Packet)* p, BaseInterface, PacketDirection, void*) nothrow @nogc
     {
-        if (p.type != PacketType.raw && p.type != PacketType.udp)
-            return;
         deliver_frame(cast(const(ubyte)[])p.data);
     }
 
@@ -1823,6 +1819,10 @@ unittest
             _state = State.running;
             set_link(true);
         }
+        void receive(ref Packet packet)
+        {
+            incoming_packet(&packet);
+        }
         void reliable(bool on)
         {
             _caps = on ? cast(InterfaceCaps)(InterfaceCaps.reliable | InterfaceCaps.ordered) : InterfaceCaps.none;
@@ -1878,6 +1878,24 @@ unittest
     }
     peer._transport = link;
     peer._tx_waiter.handler = &peer.hold;
+
+    // a datagram link is refused, and only raw frames are the session's
+    {
+        peer.subscribe_transport();
+        scope (exit) peer.detach_transport();
+        ubyte[1] bytes = [Verb.hello];
+        StackPacket p;
+        p.init!RawFrame(bytes[]);
+        link.receive(p.packet);
+        assert(peer._pre_start.length == 1);
+        p.packet.type = PacketType.udp;
+        link.receive(p.packet);
+        assert(peer._pre_start.length == 1);
+        peer._pre_start.clear();
+        peer._pre_start_bytes = 0;
+        assert(peer.startup() == CompletionStatus.error);
+    }
+
     link.reliable(true);
     assert(link.mtu(200) is null && peer.send_limit == 200);
 

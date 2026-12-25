@@ -40,9 +40,6 @@ import router.iface;
 import router.iface.endpoint;
 import router.iface.ethernet;
 
-static if (has!"rdp")
-    import router.iface.rdp;
-
 nothrow @nogc:
 
 
@@ -113,11 +110,11 @@ enum ushort udp_carrier_ether = 14;
 
 final class UDPInterface : BaseInterface
 {
-    alias CommonProperties = AliasSeq!(Prop!("interface", iface),
-                                       Prop!("local-host", local_host),
-                                       Prop!("local-port", local_port),
-                                       Prop!("remote-host", remote_host),
-                                       Prop!("remote-port", remote_port));
+    alias Properties = AliasSeq!(Prop!("interface", iface),
+                                 Prop!("local-host", local_host),
+                                 Prop!("local-port", local_port),
+                                 Prop!("remote-host", remote_host),
+                                 Prop!("remote-port", remote_port));
 nothrow @nogc:
 
     ~this() {}
@@ -193,37 +190,6 @@ nothrow @nogc:
         restart();
     }
 
-    static if (has!"rdp")
-    {
-        final bool reliable() const pure
-            => _reliable;
-        final void reliable(bool value)
-        {
-            if (value == _reliable)
-                return;
-            _reliable = value;
-            mark_set!(typeof(this), "reliable")();
-            restart();
-        }
-
-        override ubyte tx_floor() const
-            => !_rdp || _remote.family == AddressFamily.unspecified ? 0 : _rdp.tx_floor(_remote);
-
-        override void abort(int msg_handle, MessageState reason = MessageState.aborted)
-        {
-            if (_rdp)
-                _rdp.abort(msg_handle, reason);
-        }
-
-        override MessageState msg_state(int msg_handle) const
-            => _rdp ? _rdp.msg_state(msg_handle) : MessageState.complete;
-
-        alias ReliableProperties = AliasSeq!(Prop!("reliable", reliable));
-    }
-    else
-        alias ReliableProperties = AliasSeq!();
-    alias Properties = AliasSeq!(CommonProperties, ReliableProperties);
-
     final void configure_broadcast(bool value)
     {
         if (_broadcast == value)
@@ -292,27 +258,6 @@ protected:
         }
 
         const(InetAddress)* peer = have_remote && !multidrop ? &_remote : null;
-        static if (has!"rdp")
-        {
-            if (_reliable)
-            {
-                if (multidrop)
-                {
-                    log.error("reliable needs a unicast remote-host, or none");
-                    return CompletionStatus.error;
-                }
-                _rdp = rdp_open(have_local ? &local : null, peer, &on_message, &on_rdp_event, bind_station);
-                if (!_rdp)
-                {
-                    log.error("failed to open RDP endpoint");
-                    return CompletionStatus.error;
-                }
-                _caps = cast(InterfaceCaps)(InterfaceCaps.reliable | InterfaceCaps.ordered);
-                set_l2mtu(rdp_max_message);
-                watch_station(bind_station);
-                return CompletionStatus.complete;
-            }
-        }
         _ep = udp_open(have_local ? &local : null, peer, &on_recv, bind_station);
         if (!_ep)
         {
@@ -366,14 +311,13 @@ protected:
         }
 
         set_l2mtu(family == AddressFamily.ipv6 ? default_payload_v6 : family == AddressFamily.ether ? default_payload_ether : default_payload_v4);
-        watch_station(bind_station);
-        return CompletionStatus.complete;
-    }
 
-    static if (has!"rdp")
-    {
-        override bool carrier() const
-            => !_rdp || _remote.family == AddressFamily.unspecified || _rdp.established(_remote);
+        if (_bound)
+        {
+            bind_station.subscribe(&iface_state_change);
+            _subscribed = true;
+        }
+        return CompletionStatus.complete;
     }
 
     override void online()
@@ -399,21 +343,13 @@ protected:
             _ep.close();
             _ep = null;
         }
-        static if (has!"rdp")
-        {
-            if (_rdp)
-            {
-                _rdp.close();
-                _rdp = null;
-                _caps = InterfaceCaps.none;
-            }
-        }
         _remote = InetAddress();
         return CompletionStatus.complete;
     }
 
     override int transmit(Packet* packet, MessageCallback callback = null, const(QueuePolicy)* queue_policy = null)
     {
+        scope (exit) packet_free(packet);
         InetAddress dst = _remote;
         if (packet.type == PacketType.udp)
         {
@@ -422,29 +358,18 @@ protected:
                 dst = frame.address;
         }
         else if (packet.type != PacketType.raw)
-            dst = InetAddress();
-
-        size_t length = packet.data.length;
-        int result = -1;
-        if (dst.family > AddressFamily.unspecified)
         {
-            static if (has!"rdp")
-            {
-                if (_rdp)
-                {
-                    result = _rdp.send(packet, dst, callback);
-                    packet = null;
-                }
-            }
-            if (packet && _ep && _ep.sendto(packet.data, dst) == length)
-                result = 0;
-        }
-        packet_free(packet);
-        if (result < 0)
             add_tx_drop();
-        else
-            add_tx_frame(length);
-        return result;
+            return -1;
+        }
+
+        if (!_ep || dst.family <= AddressFamily.unspecified || _ep.sendto(packet.data, dst) != packet.data.length)
+        {
+            add_tx_drop();
+            return -1;
+        }
+        add_tx_frame(packet.data.length);
+        return 0;
     }
 
 private:
@@ -461,20 +386,8 @@ private:
     ushort _local_port;
     ushort _remote_port;
     bool _broadcast;
-    static if (has!"rdp")
-        bool _reliable;
     InetAddress _remote;
     UDPEndpoint* _ep;
-    static if (has!"rdp")
-        RDPEndpoint* _rdp;
-
-    void watch_station(EthernetStation station)
-    {
-        if (!_bound)
-            return;
-        station.subscribe(&iface_state_change);
-        _subscribed = true;
-    }
 
     void iface_state_change(ActiveObject, StateSignal signal)
     {
@@ -516,25 +429,6 @@ private:
         packet.init!UDPFrame(data, info.rx_time).address = info.source;
         incoming_packet(&packet.packet);
     }
-
-    static if (has!"rdp")
-    {
-        void on_message(RDPEndpoint*, const(void)[] message, PCP lane, ref UDPReceiveInfo info)
-        {
-            StackPacket packet;
-            packet.init!UDPFrame(message, info.rx_time).address = info.source;
-            packet.pcp = lane;
-            incoming_packet(&packet.packet);
-        }
-
-        void on_rdp_event(RDPEndpoint*, ref const InetAddress peer, RDPEvent event)
-        {
-            if (event == RDPEvent.writable)
-                invite_tx();
-            else if (running && peer == _remote)
-                set_link(event == RDPEvent.established);
-        }
-    }
 }
 
 
@@ -573,4 +467,88 @@ unittest
         u.iface(null);
         assert(!u._bound);                      // the null-vs-detached ambiguity must not block the clear
     }
+}
+
+// Called from the manager's unittest because the sockets need a running application.
+version (unittest) static if (has!"ip_stack")
+public void test_udp_loopback(Application app)
+{
+    import manager.expression : NamedArgument;
+
+    static struct Sink
+    {
+    nothrow @nogc:
+        uint received, completed;
+        char[8] payload;
+        size_t length;
+        InetAddress source;
+        MessageState state;
+
+        void on_packet(const(Packet)* packet, BaseInterface, PacketDirection, void*)
+        {
+            ++received;
+            length = packet.data.length;
+            assert(length <= payload.length);
+            payload[0 .. length] = cast(const(char)[])packet.data;
+            source = packet.hdr!UDPFrame.address;
+        }
+
+        void on_complete(int, MessageState result)
+        {
+            ++completed;
+            state = result;
+        }
+    }
+
+    static bool wait_for(Application app, ref const uint value)
+    {
+        foreach (_; 0 .. 2000)
+        {
+            if (value)
+                return true;
+            app.wait_for_wake(getTime() + 1.msecs);
+            app.process_events();
+        }
+        return false;
+    }
+
+    // a broadcast remote makes a multi-drop listener on an ephemeral port; nothing here sends to it
+    auto udp = Collection!UDPInterface();
+    UDPInterface hub = udp.create("udp-loopback-hub", ObjectFlags.none, NamedArgument("local-host", "127.0.0.1"),
+        NamedArgument("remote-host", "255.255.255.255"), NamedArgument("remote-port", 9));
+    assert(hub && hub.running, "the listener did not start");
+    InetAddress hub_address = hub._ep.local;
+    UDPInterface node = udp.create("udp-loopback-node", ObjectFlags.none, NamedArgument("local-host", "127.0.0.1"),
+        NamedArgument("remote-host", "127.0.0.1"), NamedArgument("remote-port", hub_address._a.ipv4.port));
+    assert(node && node.running, "the connected end did not start");
+    InetAddress node_address = node._ep.local;
+
+    Sink at_hub, at_node;
+    assert(hub.subscribe(&at_hub.on_packet, PacketFilter(PacketType.udp, PacketDirection.incoming)));
+    assert(node.subscribe(&at_node.on_packet, PacketFilter(PacketType.udp, PacketDirection.incoming)));
+
+    StackPacket packet;
+    packet.init!RawFrame("ping");
+    assert(node.forward(&packet.packet, &at_node.on_complete) == 0);
+    assert(at_node.completed == 1 && at_node.state == MessageState.complete);
+    assert(node.status.tx_packets == 1 && node.status.tx_bytes == 4 && node.status.tx_dropped == 0);
+    assert(wait_for(app, at_hub.received), "the datagram did not arrive");
+    assert(at_hub.payload[0 .. at_hub.length] == "ping" && at_hub.source == node_address);
+    assert(hub.status.rx_packets == 1 && hub.status.rx_bytes == 4);
+
+    packet.init!UDPFrame("reply").address = at_hub.source;
+    assert(hub.forward(&packet.packet, &at_hub.on_complete) == 0);
+    assert(at_hub.completed == 1 && at_hub.state == MessageState.complete);
+    assert(wait_for(app, at_node.received), "the reply did not arrive");
+    assert(at_node.payload[0 .. at_node.length] == "reply" && at_node.source == hub_address);
+
+    // a packet the interface cannot carry is one drop and one failed completion
+    packet.init!Ethernet("frame");
+    assert(node.forward(&packet.packet, &at_node.on_complete) < 0);
+    assert(at_node.completed == 2 && at_node.state == MessageState.failed);
+    assert(node.status.tx_packets == 1 && node.status.tx_dropped == 1);
+
+    assert(at_hub.received == 1 && at_node.received == 1);
+    node.destroy();
+    hub.destroy();
 }
