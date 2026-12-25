@@ -1698,6 +1698,11 @@ static if (has!"automation" || has!"mqtt") unittest
         import protocol.dns.client : test_dns_client;
         test_dns_client();
     }
+    version (UseInternalIPStack) version (dns_server)
+    {
+        import protocol.dns.server : test_dns_server;
+        test_dns_server();
+    }
     version (UseInternalIPStack) version (inet6)
     {
         import protocol.ip : test_udp6_links;

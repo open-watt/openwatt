@@ -80,8 +80,8 @@ recoverable plaintext. Missing secrets must be re-entered.
   changing it restarts the listener. Example: `/protocol/telnet/server/add name=console port=23`.
 - Secret `services` and DNS-server `protocols` getters return arrays. Their setters accept
   comma-separated values; setting DNS protocols replaces the previous selection.
-- DNS-server `protocols` takes `dns`, `dot`, `doh`, `llmnr`, `nbns` and `wins`. The setter ignores
-  any other value without an error, including `mdns`, which the DNS server no longer serves: a
+- DNS-server `protocols` takes `dns`, `dot` and `doh`. The setter ignores
+  any other value without an error, including `llmnr`, `nbns` and `wins`, which nothing answers yet, and `mdns`, which the DNS server no longer serves: a
   server configured with only `protocols=mdns` now has an empty selection and answers nothing. Drop
   `mdns` from existing `/protocol/dns/server` lines. Use `/protocol/mdns/server add name=local` to enable multicast DNS.
 - Only one local mDNS server can exist. Set `interfaces` to a comma-separated list of interfaces
@@ -90,11 +90,8 @@ recoverable plaintext. Missing secrets must be re-entered.
   Restart the server after changing the system hostname. The server currently advertises
   IPv6 addresses only. Modules can register adverts before the server starts. When the server
   or link returns, it probes the names again before announcing them.
-- The DNS server ignores protocols unavailable in the build. UDP serves DNS and LLMNR on each
-  enabled IP family. NBNS and WINS require IPv4 and UDP. Multicast DNS requires IPv6 and UDP.
-  DNS over TCP, DoT and DoH use an IPv4 listener when IPv4 is enabled. In IPv6-only builds they
-  use IPv6 on native socket backends that support it. Windows and the internal stack support only
-  IPv4 TCP listeners. DoT also requires TLS and DoH requires the HTTP server.
+- The DNS server ignores protocols unavailable in the build. DNS over UDP answers on IPv4 and, when
+  built, IPv6. DNS over TCP, DoT and DoH listen on IPv4 only. DoT requires TLS and DoH the HTTP server.
 - TCP-client `remote` returns the configured hostname or the live typed network address.
 - TLS-stream `remote` returns and exports the configured hostname or numeric endpoint, including its port.
 - HTTP-server, MQTT-broker and TLS `certificates` getters return arrays of certificate names.
@@ -1494,6 +1491,32 @@ desktop hosts use the operating system's resolver for those.
 ```
 /protocol/dns/set servers=192.168.1.1,1.1.1.1
 /protocol/dns/lookup example.com
+```
+
+`/protocol/dns/server` answers other devices, using the servers above for names it does not know.
+Built with `dns_server`.
+
+| Property | Default | Meaning |
+|---|---|---|
+| `interface` | none | Answer only clients on this interface. Where the host's own IP stack is used, that leaves out TCP and `dot` clients, whose interface is unknown. Without it, private addresses and directly connected subnets are answered and everyone else is ignored. |
+| `protocols` | `dns` | `dns` (UDP and TCP port 53), `dot` (DNS over TLS, port 853), `doh` (DNS over HTTPS). |
+| `domain` | `lan` | Domain of the local names. |
+| `cache-size` | `128` | Replies kept, for as long as their records allow; 0 keeps none. |
+| `certificates` | none | Certificates for `dot`, which needs at least one. |
+| `doh-server` | none | HTTP server that carries `doh`, which needs one. Anyone who can reach it may ask. |
+| `doh-uri` | `/dns-query` | Path that answers. |
+
+These names are answered locally, forwards and in reverse: entries in `/protocol/dns/static`, the
+hostnames of DHCPv4 leases, this device's hostname and `localhost`. A name without dots belongs to
+`domain`, and is found with or without it. Unknown names in `domain`, single-label names, `.local` and
+the addresses of private networks are never sent to an outside server.
+
+- `/protocol/dns/static/add name=<name> hostname=<host> address=<address>` adds a local name.
+- `/protocol/dns/cache/print` lists the replies kept, and `/protocol/dns/cache/flush` drops them.
+
+```
+/protocol/dns/server/add name=dns interface=bridge1
+/protocol/dns/static/add name=nas hostname=nas address=192.168.1.20
 ```
 
 ### DHCPv4

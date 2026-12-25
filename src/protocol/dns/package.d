@@ -12,10 +12,12 @@ import manager;
 import manager.collection;
 import manager.console.command;
 import manager.console.session;
+import manager.console.table : Table, print_table;
 import manager.plugin;
 
 import protocol.dns.client;
 import protocol.dns.server;
+import protocol.dns.server_names;
 
 nothrow @nogc:
 
@@ -29,7 +31,12 @@ nothrow @nogc:
     void init()
     {
         version (dns_server)
+        {
             g_app.console.register_collection!DNSServer();
+            g_app.console.register_collection!DNSStatic();
+            g_app.console.register_command!(cache_print, "print")("/protocol/dns/cache", &this);
+            g_app.console.register_command!(cache_flush, "flush")("/protocol/dns/cache", &this);
+        }
         version (dns_client)
         {
             g_app.console.register_command!(set, "set")("/protocol/dns", &this);
@@ -41,6 +48,28 @@ nothrow @nogc:
     {
         version (dns_server)
             Collection!DNSServer().update_all();
+    }
+
+    version (dns_server)
+    {
+        CommandState cache_print(Session session)
+        {
+            Table table;
+            table.add_column("name");
+            table.add_column("type");
+            table.add_column("answers", Table.TextAlign.right);
+            table.add_column("ttl", Table.TextAlign.right);
+            table.add_column("server");
+            foreach (server; Collection!DNSServer().values)
+                server.list_cached(table);
+            return print_table(session, table);
+        }
+
+        void cache_flush(Session session)
+        {
+            foreach (server; Collection!DNSServer().values)
+                server.flush_cache();
+        }
     }
 
     version (dns_client):

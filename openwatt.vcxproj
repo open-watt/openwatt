@@ -232,6 +232,7 @@
     <DCompile Include="src\protocol\dns\mdns.d" />
     <DCompile Include="src\protocol\dns\package.d" />
     <DCompile Include="src\protocol\dns\server.d" />
+    <DCompile Include="src\protocol\dns\server_names.d" />
     <DCompile Include="src\protocol\esphome\binding.d" />
     <DCompile Include="src\protocol\esphome\client.d" />
     <DCompile Include="src\protocol\esphome\package.d" />

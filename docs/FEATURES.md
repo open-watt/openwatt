@@ -50,7 +50,7 @@ from the [README](../README.md); outstanding work is in [TODO.md](../TODO.md).
 | IP stack (IPv4 and IPv6) | Working | In-tree stack: addresses, routes, ARP and ND, ICMP and ICMPv6, IGMP and MLD membership, address pools, firewall, transit forwarding (`ip_forward`), Linux mirroring. `WITHOUT=inet6` builds without the v6 half. |
 | TCP and UDP streams | Working | Client and server endpoints on the in-tree stack. |
 | DHCP | Working | IPv4 client and server with a lease store. DHCPv6 message codec is built; the v6 client and server are WIP. |
-| DNS | Alpha | A client resolves host names, with servers set by hand or learned from DHCPv4. The server listens but does not answer yet; its engine, cache and DNS-over-HTTPS endpoint are built on the `ow/dns` branch, unmerged. |
+| DNS | Alpha | A client resolves host names, with servers set by hand or learned from DHCPv4. The server answers LAN clients over UDP, TCP, TLS and HTTPS: it forwards, caches, and serves local names from static entries and DHCPv4 leases. Not yet run on a device. |
 | mDNS responder | Alpha | `mdns` module: an API for protocols to publish hosts and DNS-SD services on one link over IPv6, with probing, conflict reporting, announcements and goodbyes. Configured at `/protocol/mdns/server`; unverified against other responders. |
 | NTP | Working | Time sync client; peer clock discipline over sync for nodes without NTP. |
 | TLS | Working | Windows/mbedTLS-backed streams, certificates, HTTPS server and client. |
