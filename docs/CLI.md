@@ -184,6 +184,17 @@ The mount requires exactly one source. Each flash filesystem driver owns
 one volume, and the same host directory cannot be mounted twice.
 `TINY` builds leave `mount` out.
 
+`make WITH=fs_fatfs` adds FatFs, for FAT12/16/32 volumes with UTF-8 long
+filenames. It has no rename and no exFAT, and mounts one volume at a time.
+A file open for writing cannot be opened again until it is closed, even to read.
+Mounting never formats. These builds also add:
+- `mountpoint=<prefix>` on `info` and `format`, to act on a mount other than the root.
+- `unmount mountpoint=<prefix>`, which refuses while files are open on the mount.
+
+On Linux it mounts an existing disk image with 512-byte sectors:
+
+    /system/fs/mount fs=fatfs path=/tmp/data.img mountpoint=fat/
+
 Every file path OpenWatt takes (`--config`, `--profile-path`, certificate and
 key files, pcap and `/stream/file` files, the file server's `root=`, `:run
 file=`) is relative to a mount: a leading `/` is dropped, and `:`, `\`, `.`
