@@ -144,7 +144,7 @@ element's live value at run time.
 Setting an element commands a device only when the target is writable and its binding subscribed
 it for write-back; setting a read-only sensor element just updates the local value. Actions are
 async `CommandState`s tracked per rule, and `shutdown()` requests cancellation of every in-flight
-run before the object goes down.
+run, which starts no further command, before the object goes down.
 
 ## Observability
 
