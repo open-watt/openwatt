@@ -88,6 +88,7 @@ enum CollectionType : ubyte
     telnet_server,
     bridge_port,
     mdns_server,
+    sdmmc,
     eth_switch, // last, so that a build without the module has no table for it
     count = has!"eth_switch" ? eth_switch + 1 : eth_switch
 }

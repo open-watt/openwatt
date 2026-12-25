@@ -577,6 +577,9 @@
     <DCompile Include="src\driver\rtc\pcf85063.d">
       <Filter>src\driver\rtc</Filter>
     </DCompile>
+    <DCompile Include="src\driver\sdmmc.d">
+      <Filter>src\driver</Filter>
+    </DCompile>
     <DCompile Include="src\driver\sfp.d">
       <Filter>src\driver</Filter>
     </DCompile>
