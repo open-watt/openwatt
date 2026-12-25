@@ -26,6 +26,7 @@ HOST_TARGETS = {
 ESP_TARGETS = {
     "smart-v30": "`esp-idf-build BOARD=smartevse-v30`.",
     "waveshare-s3-din": "`esp-idf-build BOARD=waveshare-esp32-s3-rs485-can COREDUMP=1`.",
+    "guition-4848s040": "`esp-idf-build BOARD=guition-4848s040`.",
     "esp32-c5": "`esp-idf-build PLATFORM=esp32-c5`.",
     "esp32-c6": "`esp-idf-build PLATFORM=esp32-c6`.",
     "wt99p4c5-s1": "`esp-idf-build BOARD=wt99p4c5-s1`.",

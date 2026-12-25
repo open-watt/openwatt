@@ -14,5 +14,6 @@ PRESERVE_NVS ?= 1
 FS_BACKEND := spiffs
 BOARD_OTA_FILENAME := firmware.bin
 
+BOARD_MODULES := display_st7565
 BOARD_WITHOUT := ecdsa
 BOARD_VERSIONS := SmartEVSE,SmartEVSE_v30,Iram8BitSlowMemory

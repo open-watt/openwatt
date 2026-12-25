@@ -34,6 +34,9 @@
     <Filter Include="src\driver\boards">
       <UniqueIdentifier>{92a553c9-b999-4bd1-9544-b4e0db7d1a8d}</UniqueIdentifier>
     </Filter>
+    <Filter Include="src\driver\touch">
+      <UniqueIdentifier>{37d5fca7-ed0d-4d43-8068-b12c3387af48}</UniqueIdentifier>
+    </Filter>
     <Filter Include="src\driver\esp32">
       <UniqueIdentifier>{2bf6c5e3-4b61-4d2c-9a5f-1e7d6c0ab9a8}</UniqueIdentifier>
     </Filter>
@@ -415,10 +418,16 @@
     <DCompile Include="src\driver\ble.d">
       <Filter>src\driver</Filter>
     </DCompile>
+    <DCompile Include="src\driver\boards\guition_4848s040.d">
+      <Filter>src\driver\boards</Filter>
+    </DCompile>
+    <DCompile Include="src\driver\boards\guition_touch.d">
+      <Filter>src\driver\boards</Filter>
+    </DCompile>
     <DCompile Include="src\driver\boards\smartevse\binding.d">
       <Filter>src\driver\boards\smartevse</Filter>
     </DCompile>
-    <DCompile Include="src\driver\boards\smartevse\display.d">
+    <DCompile Include="src\driver\boards\smartevse\st7565.d">
       <Filter>src\driver\boards\smartevse</Filter>
     </DCompile>
     <DCompile Include="src\driver\boards\smartevse\evse.d">
@@ -447,6 +456,15 @@
     </DCompile>
     <DCompile Include="src\driver\esp32\watchdog.d">
       <Filter>src\driver\esp32</Filter>
+    </DCompile>
+    <DCompile Include="src\driver\display.d">
+      <Filter>src\driver</Filter>
+    </DCompile>
+    <DCompile Include="src\driver\touch\gt911.d">
+      <Filter>src\driver\touch</Filter>
+    </DCompile>
+    <DCompile Include="src\driver\touch\package.d">
+      <Filter>src\driver\touch</Filter>
     </DCompile>
     <DCompile Include="src\driver\ethernet.d">
       <Filter>src\driver</Filter>

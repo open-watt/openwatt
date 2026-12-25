@@ -1792,6 +1792,23 @@ On supported platforms, `reboot-delay` sets the delay between a successful uploa
 the reboot. It defaults to `500ms`. Use `0s` for an immediate reboot. Negative delays
 are rejected when setting or restoring the configuration.
 
+### `/driver/boards/smartevse`
+
+Available in SmartEVSE builds. `start` and `stop` control charging on the named charger.
+`display` runs front panel diagnostics, and is absent when the [panel is left out of the build](BOARDS.md).
+
+| `display` argument | Effect |
+| --- | --- |
+| `backlight value=0\|1` | Switch the backlight. |
+| `font` | Draw every glyph. |
+| `cmd data=...`, `data data=...` | Send raw commands or pixels. |
+| `pins`, `reinit` | Read the panel pins, or restart the panel. Either one clears it and turns the backlight on. |
+| `bitbang` | Restart the panel without SPI, show a test pattern and turn the backlight on. |
+| `bbcmd data=...`, `bbdata data=...` | Send raw bytes without SPI. |
+
+Raw bytes, `cmd`, `data`, `bbcmd` and `bbdata`, can leave the panel in any state, and `bitbang`, `bbcmd` and
+`bbdata` also disconnect it from the driver. Run `reinit` afterwards to restore normal drawing.
+
 ### `/automation`
 
 A rule that runs a console script when a signal fires (see [AUTOMATION.md](AUTOMATION.md)).
