@@ -1297,6 +1297,7 @@ version (unittest) version (websocket)
 public void test_ws_upgrade()
 {
     import protocol.http.websocket : WebSocket, WebSocketServer;
+    import router.iface.bridge : BridgeInterface;
 
     HTTPServer http = Collection!HTTPServer().create("ws-test-http");
     WebSocketServer ws_server = Collection!WebSocketServer().create("ws-test", ObjectFlags.none, NamedArgument("http-server", http));
@@ -1326,6 +1327,7 @@ public void test_ws_upgrade()
             Collection!BaseInterface().update_all();
             Collection!Stream().update_all();
         }
+        assert(http._sessions.empty && Collection!Line().item_count == 0 && Collection!WebSocket().item_count == 0);
         return answer[];
     }
 
@@ -1333,6 +1335,11 @@ public void test_ws_upgrade()
     enum key = "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
     enum version_13 = "Sec-WebSocket-Version: 13\r\n";
     Array!char answer;
+
+    // an interface that holds the session's name costs that client its connection, and the next one is served
+    BridgeInterface holder = Collection!BridgeInterface().create("ws-test1");
+    assert(holder && request(http, tconcat(upgrade, key, version_13, "\r\n"), answer).empty);
+    holder.destroy();
 
     foreach (const(char)[] offer; ["", "permessage-deflate", "permessage-deflate; server_no_context_takeover", "x-unknown; a=\"b;c\", ;;,", ";"])
     {
