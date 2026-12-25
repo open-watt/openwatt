@@ -312,13 +312,26 @@ private:
 
     void stream_rx(Stream stream, const(void)[] data, MonoTime)
     {
-        if (_switched || parser.feed(cast(const(ubyte)[])data, stream) == 0 || !running || _switched)
+        if (_switched)
             return;
+        int result = parser.feed(cast(const(ubyte)[])data, stream);
+        if (!running || _switched)
+            return;
+        // whatever came behind a response, or with nothing asked, cannot answer a request that is still to be sent
+        if (result == 0 && (_sent || parser.idle))
+        {
+            if (!_sent && !requests.empty)
+                send_request(*requests[0]);
+            return;
+        }
         // what cannot be read does not show that a cancelled request's response is over
         if (_cancelled && !_conn.has_remote())
             reset_parser();
         else
+        {
+            log.warning("cannot read what the server sent, reconnecting");
             fail_response();
+        }
     }
 
     void fail_response()
@@ -370,13 +383,13 @@ private:
         if (head.empty)
             return;
         parser.request_method = request.method;
+        _sent = true; // a stream may deliver the response inside the send
         if (!stream.send_bytes(head[], request.content[]))
         {
             writeWarning("HTTP client: send failed for a ", head.length + request.content.length, "-byte request");
             restart();
             return;
         }
-        _sent = true;
 
         version (DebugHTTPMessageFlow)
         {
@@ -387,7 +400,7 @@ private:
 
     int headers_ready(ref const HTTPMessage response, out StreamingChunkHandler chunk_handler)
     {
-        if (requests.empty)
+        if (!_sent)
             return -1;
         if (!_cancelled)
         {
@@ -416,6 +429,9 @@ private:
         version (DebugHTTPMessageFlow)
             writeDebug("HTTP: response from ", _conn.host, " - ", response.status_code, " (", response.content.length, " bytes)");
 
+        if (!_sent)
+            return -1;
+
         // the server left HTTP, which was not asked for
         if (response.status_code == 101)
         {
@@ -426,9 +442,6 @@ private:
             }
             return -1;
         }
-
-        if (requests.empty)
-            return -1;
 
         bool should_close = requests[0].http_version == HTTPVersion.V1_0 || requests[0].header("Connection") == "close";
 
@@ -441,11 +454,7 @@ private:
             restart();
             return 1;
         }
-
-        if (requests.length > 0)
-            send_request(*requests[0]);
-
-        return running ? 0 : 1;
+        return 0;
     }
 }
 
@@ -725,11 +734,13 @@ unittest
         wire.push(reply);
         assert(wire.writes == 2 && later.calls == 3 && !later.timeout);
 
-        // even with nothing outstanding
+        // with nothing outstanding it is no switch, and the connection starts again
         wire.push("HTTP/1.1 101 Switching Protocols\r\n\r\n");
+        assert(!client.running && !wire.running);
+        reconnect();
         client.request(HTTPMethod.GET, "/fifth", &later.count);
-        client.update();
-        assert(client.running && wire.writes == 2 && later.calls == 4 && later.timeout);
+        wire.push(reply);
+        assert(client.running && wire.writes == 3 && later.calls == 4 && !later.timeout);
 
         client.destroy();
         wire.destroy();
@@ -919,7 +930,7 @@ unittest
                 wire.push(plain);
                 assert(second.completed == 1 && second.status == 200 && second.received[] == "0123456789");
                 wire.push("HTTP/1.1 101 Switching Protocols\r\n\r\n");
-                assert(client.running && client._switched, "even with nothing outstanding");
+                assert(!client.running && !client._switched, "nothing was outstanding");
 
                 client.destroy();
                 wire.destroy();
@@ -984,4 +995,57 @@ unittest
         Collection!HTTPClient().update_all();
         Collection!Stream().update_all();
     }
+
+    // what comes behind a response, or with nothing asked, answers no request, and the connection starts again
+    enum ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n";
+    foreach (method; [HTTPMethod.GET, HTTPMethod.HEAD])
+        foreach (const(char)[] surplus; [ok ~ "xy", ok ~ "x", ok, ok[0 .. 20], "HTTP/1.1 204 x\r\n\r\n", "HTTP/1.1 101 x\r\n\r\n", "\r\n", "x"])
+            foreach (own; [false, true])
+                foreach (idle; [false, true])
+                {
+                    TestStream wire = Collection!TestStream().alloc("http-surplus-wire");
+                    Collection!TestStream().add(wire);
+                    wire.activate();
+                    HTTPClient client = Collection!HTTPClient().alloc("http-surplus-client");
+                    Collection!HTTPClient().add(client);
+                    if (own)
+                    {
+                        client.remote(StringLit!"http://device");
+                        client._conn.attach(client, wire);
+                    }
+                    else
+                        client.stream(wire);
+                    Collection!HTTPClient().update_all();
+
+                    Answers first, second;
+                    client.request(method, "/first", &first.take);
+                    if (!idle)
+                        client.request(HTTPMethod.GET, "/second", &second.take, null, null, null, String(), String(), &second.chunk);
+                    const(char)[] response = method == HTTPMethod.HEAD ? ok : ok ~ "ab";
+                    if (idle)
+                    {
+                        wire.push(response);
+                        assert(client.running);
+                        wire.push(surplus);
+                    }
+                    else
+                        wire.push(tconcat(response, surplus));
+                    assert(!client.running && wire.writes == 1 && first.status[] == [200], surplus);
+                    assert(second.status.length == !idle && (idle || second.status[0] == 0) && second.text.empty, surplus);
+
+                    if (!own)
+                    {
+                        reconnect();
+                        Answers third;
+                        client.request(HTTPMethod.GET, "/third", &third.take);
+                        assert(wire.writes == 2);
+                        wire.push(ok ~ "cd");
+                        assert(client.running && third.status[] == [200] && third.text[] == "cd", surplus);
+                    }
+                    client.destroy();
+                    if (!own)
+                        wire.destroy();
+                    Collection!HTTPClient().update_all();
+                    Collection!Stream().update_all();
+                }
 }
