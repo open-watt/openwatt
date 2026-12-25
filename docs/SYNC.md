@@ -31,13 +31,18 @@ fails to start;
 `remote=<address>:<port>` (`ip:port`, `[ipv6]:port` or `[mac]:port`, port required) opens an RDP session the peer owns. `encoder=json|binary` selects the wire encoding, and
 `time-authority=yes` designates the remote as this node's clock source by hand.
 
-A session runs while its transport's link is up: a link that drops restarts it, and the next
-session opens when the link returns. Frames that arrive between sessions wait for the next one's
-`hello`, so a remote that speaks first loses nothing. Each side sends its HELLO without waiting,
-but automatic object introductions wait until a valid inbound Sync message proves the remote is
-receiving. A subscription also releases the barrier, preserving clients that do not send HELLO.
-The early handshake intake remains necessary for WebSocket and xram frames that can arrive before
-the local startup pass.
+A session runs while its transport's link is up, and each time the link comes up it carries one
+session. A link that drops restarts the session, and the next opens when the link returns. A session
+that restarts for its own reasons, or joins a link already up, restarts the link first, so the
+remote rebuilds too: a WebSocket client redials, one a server accepted closes for its client to
+reconnect, and xram goes down and comes back. A session that fails within ten seconds of opening
+counts as a failed start, and the next waits out the backoff. Both run from the moment the session
+opens on its link, not from when it began to wait for one. Frames that arrive between sessions wait
+for the next one's `hello`, so a remote that speaks first loses nothing. Each side sends its HELLO
+without waiting, but automatic object introductions wait until a valid inbound Sync message proves
+the remote is receiving. A subscription also releases the barrier, preserving clients that do not
+send HELLO. The early handshake intake remains necessary for WebSocket and xram frames that can
+arrive before the local startup pass.
 
 Listeners spawn peers. `/sync/udp-server` owns one listening RDP endpoint per selected local
 endpoint and spawns a dynamic peer for each session a remote opens; the peer is destroyed when its

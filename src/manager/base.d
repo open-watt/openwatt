@@ -1064,6 +1064,9 @@ protected:
     // set before returning error from startup(); shown through backoff; must be immortal (string literal)
     const(char)[] _fail_reason;
 
+    MonoTime _last_init_attempt;
+    ushort _backoff_ms = 0;
+
     final void set_state(State new_state)
         => set_state_impl(new_state, true);
 
@@ -1264,8 +1267,6 @@ package:
 
 private:
     Array!StateSignalHandler _subscribers;
-    MonoTime _last_init_attempt;
-    ushort _backoff_ms = 0;
 
     void signal_state_change(StateSignal signal)
     {

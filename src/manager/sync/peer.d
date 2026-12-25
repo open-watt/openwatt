@@ -186,6 +186,7 @@ nothrow @nogc:
             close_rdp();
             _transport = null;
             _peer_flags &= ~PeerFlags.owns_rdp;
+            _peer_flags |= PeerFlags.link_fresh;
             _rdp = endpoint;
             _remote = remote;
         }
@@ -204,14 +205,27 @@ nothrow @nogc:
             if (_peer_flags & PeerFlags.in_session)
                 arm_tx();
         }
-        else if (event == RDPEvent.closed)
+        else if (event == RDPEvent.established)
+            _peer_flags |= PeerFlags.link_fresh;
+        else
         {
+            _peer_flags &= ~PeerFlags.link_fresh;
             _pre_start.clear();
             _pre_start_bytes = 0;
             _pre_start_overflow = false;
             if (running)
-                restart();
+                fail_session();
         }
+    }
+
+    // a session that fails soon after it started is a failed start, so it waits out the backoff that running reset
+    final package void fail_session()
+    {
+        if (_state != State.running && _state != State.starting)
+            return;
+        if (_state == State.running && getTime() - _last_init_attempt < 10.seconds)
+            _backoff_ms = _start_backoff;
+        set_state(State.failure);
     }
 
     // the largest sync frame one message carries from here
@@ -508,6 +522,17 @@ protected:
             return CompletionStatus.error;
         }
 
+        // the remote learns that a session ended only from the link, so each link that comes up carries one
+        if (!(_peer_flags & PeerFlags.link_fresh))
+        {
+            _rdp.close_session(_remote);
+            return CompletionStatus.continue_;
+        }
+        _peer_flags &= ~PeerFlags.link_fresh;
+        // the wait for the link is no part of the session, nor of the backoff a failed one owes
+        _last_init_attempt = getTime();
+        _start_backoff = _backoff_ms;
+
         if (_pre_start_overflow)
         {
             _pre_start_overflow = false;
@@ -554,7 +579,8 @@ protected:
     override CompletionStatus shutdown()
     {
         _bundle.clear();
-        _peer_flags &= ~PeerFlags.bundle_closed;
+        // the next session's first frames can arrive while commands of this one still run
+        _peer_flags &= ~(PeerFlags.bundle_closed | PeerFlags.in_session);
         // the module's drain reaps the cancelled commands once they finish
         foreach (cmd; _commands)
         {
@@ -566,17 +592,9 @@ protected:
             return CompletionStatus.continue_;
 
         get_module!SyncModule.detach_peer(this);
-        _peer_flags &= ~PeerFlags.in_session;
-        // a session restart keeps its transport, and holds the next session's first frames for it
+        // a session restart keeps its endpoint, which holds the next session's first frames for it
         if (_state == State.stopping || _state == State.destroying)
             close_rdp();
-        else
-        {
-            // the RDP session ends with this one, so the remote rebuilds too; a dialled endpoint reopens itself
-            static if (has!"rdp")
-                if (owns_rdp && _rdp && _rdp.established(_remote))
-                    _rdp.close_session(_remote);
-        }
 
         // Peer-derived tap state dies with the stream; the desire to receive
         // (_want_*) persists so a reconnect re-subscribes.
@@ -813,7 +831,7 @@ package:
         if (slice.length == 0 || first == (_frag_rx.length != 0) || _frag_rx.length + slice.length > local_max_message)
         {
             log.warning("peer '", name[], "' sent a malformed fragment; restarting session");
-            restart();
+            fail_session();
             return;
         }
         _frag_rx ~= slice;
@@ -823,7 +841,7 @@ package:
         if (message[0] == Verb.fragment)
         {
             log.warning("peer '", name[], "' nested a fragment; restarting session");
-            restart();
+            fail_session();
             return;
         }
         encoder_for(_encoder).decode_and_dispatch(this, message[]);
@@ -979,6 +997,7 @@ private:
         bundle_closed        = 1 << 4,
         remote_ready         = 1 << 5,
         turn_owed            = 1 << 6,
+        link_fresh           = 1 << 7,
     }
 
     ObjectRef!BaseInterface _transport;
@@ -990,6 +1009,7 @@ private:
     ubyte[16]               _local_nonce;
     uint                    _frag_tx_sent;   // bytes of it submitted
     PeerFlags               _peer_flags;
+    ushort                  _start_backoff;  // as the session started
 
     pragma(inline, false)
     int raw_tx(const(ubyte)[] bytes, bool is_text, TxQueue queue)
@@ -1020,7 +1040,7 @@ private:
         if (_state == State.running)
         {
             log.warning("peer '", name[], "' control frame refused; restarting session");
-            restart();
+            fail_session();
         }
         return -1;
     }
@@ -1045,7 +1065,7 @@ private:
             {
                 log.warning("peer '", name[], "' segment fell to ", limit, " bytes mid-message; restarting session");
                 _frag_tx.clear();
-                restart();
+                fail_session();
                 return true;
             }
             if (!control_room())
@@ -1088,6 +1108,7 @@ private:
         if (_rdp && owns_rdp)
             _rdp.close();
         _rdp = null;
+        _peer_flags &= ~PeerFlags.link_fresh;
     }
 
     final package void deliver_frame(const(ubyte)[] frame)
@@ -2678,4 +2699,265 @@ unittest
     Collection!Capture().table.free_pending();
     binary.tick_dirty(d);
     json.tick_dirty(d);
+}
+
+
+unittest
+{
+    import manager.sync.binary_encoder : BinaryEncoder;
+
+    // one end of a point-to-point link, up while both ends run
+    static final class Wire : BaseInterface
+    {
+        enum type_name = "sync-test-wire";
+    nothrow @nogc:
+        ~this() {}
+        this(CID id, ObjectFlags flags = ObjectFlags.none)
+        {
+            super(collection_type_info!Wire, id, flags);
+            _caps = cast(InterfaceCaps)(InterfaceCaps.reliable | InterfaceCaps.ordered);
+        }
+        override bool carrier() const
+            => other && other.running;
+        override void online()
+        {
+            super.online();
+            if (other && other.running)
+                other.set_link(true);
+        }
+        override void offline()
+        {
+            super.offline();
+            inbox.clear();
+            if (other)
+                other.set_link(false);
+        }
+        override int transmit(Packet* packet, MessageCallback, const(QueuePolicy)*)
+        {
+            scope(exit) packet_free(packet);
+            Array!ubyte bytes;
+            bytes ~= cast(const(ubyte)[])packet.data;
+            if (spoil && bytes[0] == Verb.hello)
+            {
+                // the segment, a varint, ends the hello
+                bytes.resize(bytes.length - (actual_mtu < 1 << 14 ? 2 : 3));
+                bytes ~= ubyte(16);
+            }
+            other.inbox ~= bytes.move;
+            return 0;
+        }
+        override void update()
+        {
+            while (!inbox.empty)
+            {
+                Array!ubyte bytes = inbox[0].move;
+                inbox.remove(0);
+                StackPacket p;
+                p.init!RawFrame(bytes[]);
+                incoming_packet(&p.packet);
+            }
+        }
+        Wire other;
+        bool spoil;
+        Array!(Array!ubyte) inbox;
+    }
+
+    static final class Peer : SyncPeer
+    {
+    nothrow @nogc:
+        this(CID id) { super(id); }
+        ~this() {}
+        void turn() {}
+        bool met() const
+            => running && _remote_nonce_set;
+        void age(Duration d)
+        {
+            _last_init_attempt -= d;
+        }
+        void owe(ushort ms)
+        {
+            _backoff_ms = _start_backoff = ms;
+        }
+        bool owes(ushort ms) const
+            => _state != State.running && _backoff_ms == ms;
+        bool spawned;   // new for each session, so it has no failures to remember
+    }
+
+    static struct Pair
+    {
+    nothrow @nogc:
+        Wire[2] wires;
+        Peer[2] peers;
+        void settle()
+        {
+            foreach (_; 0 .. 12)
+            {
+                foreach (w; wires)
+                {
+                    ActiveObject o = w;
+                    o.do_update();
+                }
+                foreach (p; peers)
+                {
+                    if (p.spawned)
+                        p.owe(0);
+                    p.do_update();
+                }
+            }
+        }
+        // both ends hold a new session, met over one more bounce of the link
+        bool renewed(ref uint[2] gens, ref ulong downs)
+        {
+            foreach (p; peers)
+                p.age(60.seconds);
+            settle();
+            bool r = wires[0].link_downs == downs + 1;
+            downs = wires[0].link_downs;
+            foreach (i, p; peers)
+            {
+                r = r && p.met && p._session_gen != gens[i];
+                gens[i] = p._session_gen;
+            }
+            return r;
+        }
+    }
+
+    SyncEncoder saved = g_encoders[SyncEncoderKind.binary];
+    SyncModule* sync = get_module!SyncModule;
+    BinaryEncoder binary = alloc!BinaryEncoder(sync);
+    g_encoders[SyncEncoderKind.binary] = binary;
+    Pair pair;
+    foreach (i; 0 .. 2)
+    {
+        pair.wires[i] = Collection!Wire().create(i ? "sync-wire-b" : "sync-wire-a");
+        pair.peers[i] = alloc!Peer(CID(61 + i));
+    }
+    scope(exit)
+    {
+        foreach (p; pair.peers)
+        {
+            p.disabled(true);
+            p.do_update();
+            free(p);
+        }
+        pair.wires[0].destroy();
+        Collection!Wire().table.free_pending();
+        g_encoders[SyncEncoderKind.binary] = saved;
+        free(binary);
+    }
+    foreach (i, w; pair.wires)
+    {
+        w.other = pair.wires[1 - i];
+        w.restart();
+    }
+    foreach (i, p; pair.peers)
+        p.test_link(pair.wires[i], &p.turn);
+
+    pair.settle();
+    uint[2] gens;
+    foreach (i, p; pair.peers)
+    {
+        assert(p.met);
+        gens[i] = p._session_gen;
+    }
+    ulong downs = pair.wires[0].link_downs;
+    assert(downs == 0, "a link that comes up under its peer carries the session as it is");
+
+    pair.peers[0].restart();
+    assert(pair.renewed(gens, downs), "the remote of a restarted session rebuilds its own");
+    pair.settle();
+    assert(pair.wires[0].link_downs == downs, "and neither side restarts the other again");
+
+    pair.peers[1].disabled(true);
+    pair.settle();
+    assert(pair.wires[0].link_downs == downs && pair.peers[0].running);
+    pair.peers[1].disabled(false);
+    assert(pair.renewed(gens, downs), "a peer that joins a link already in use starts it afresh");
+
+    pair.wires[1].restart();
+    assert(pair.renewed(gens, downs), "a session lost with its link does not take the next link down");
+
+    // a command still running holds the old session in shutdown while the link comes back with the next one
+    {
+        import manager.sync : InboundCmd;
+        InboundCmd held;
+        foreach (p; pair.peers)
+            p.age(60.seconds);
+        pair.peers[0]._commands ~= &held;
+        pair.wires[1].restart();
+        pair.settle();
+        assert(!pair.peers[0].running && pair.peers[1].running, "the remote is already in its next session");
+        pair.peers[0]._commands.clear();
+        foreach (_; 0 .. 4)
+        {
+            foreach (p; pair.peers)
+                p.age(60.seconds);
+            pair.settle();
+        }
+        assert(pair.peers[0].running && pair.peers[1].running);
+        assert(pair.peers[1].met);
+        assert(pair.peers[0].met, "the next session's hello went to the old one");
+    }
+
+    // a remote whose hello is refused each time restarts the link at the pace of the backoff, not of the exchange
+    foreach (i; 0 .. 2)
+    {
+        pair.peers[1].spawned = i == 1;
+        downs = pair.wires[0].link_downs;
+        pair.wires[0].spoil = true;
+        pair.peers[0].restart();
+        foreach (_; 0 .. 8)
+            pair.settle();
+        assert(pair.wires[0].link_downs < downs + 6, "a session that fails at once is retried without a pause");
+        pair.wires[0].spoil = false;
+        foreach (_; 0 .. 4)
+        {
+            foreach (p; pair.peers)
+                p.age(60.seconds);
+            pair.settle();
+        }
+        assert(pair.peers[0].met && pair.peers[1].met);
+    }
+    pair.peers[1].spawned = false;
+    // and a session that lasted owes nothing to the failures before it
+    foreach (p; pair.peers)
+        p.age(60.seconds);
+    pair.wires[1].restart();
+    pair.settle();
+    assert(pair.peers[0].met && pair.peers[1].met);
+    downs = pair.wires[0].link_downs;
+
+    // a link slow to come up counts neither as time in session nor towards the backoff
+    pair.wires[1].disabled(true);
+    pair.settle();
+    foreach (p; pair.peers)
+        p.age(60.seconds);
+    pair.settle();
+    pair.peers[1].owe(10_000);
+    foreach (p; pair.peers)
+        p.age(60.seconds);
+    pair.wires[0].spoil = true;
+    pair.wires[1].disabled(false);
+    pair.settle();
+    assert(pair.peers[1].owes(10_000), "a session that failed at once forgot its backoff");
+    pair.wires[0].spoil = false;
+    foreach (_; 0 .. 4)
+    {
+        foreach (p; pair.peers)
+            p.age(60.seconds);
+        pair.settle();
+    }
+    assert(pair.peers[0].met && pair.peers[1].met);
+    downs = pair.wires[0].link_downs;
+
+    // a start that fails takes the link down only once its backoff has passed
+    pair.wires[0].mtu(20);
+    pair.peers[0].restart();
+    foreach (_; 0 .. 8)
+        pair.settle();
+    assert(!pair.peers[0].running && pair.wires[0].link_downs < downs + 6);
+
+    pair.wires[1].destroy();
+    pair.wires[0].other = null;
+    assert(!pair.peers[0].running && !pair.peers[1].running);
 }

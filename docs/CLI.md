@@ -1953,7 +1953,8 @@ endpoints can appear or disappear independently.
 `transport` binds a peer to an existing interface that delivers frames reliably
 and in order; a peer on any other interface fails to start. Alternatively,
 `remote` opens an RDP session owned by the peer. The last of `transport` and
-`remote` set wins.
+`remote` set wins. A transport serves one peer, and restarts with its session,
+as when `encoder` or `claim` changes.
 
 | Property | Values | Default | Description |
 | --- | --- | --- | --- |

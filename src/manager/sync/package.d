@@ -1438,7 +1438,7 @@ nothrow @nogc:
         if ((segment && segment < SyncPeer.min_segment) || (max_message && max_message < SyncPeer.min_segment))
         {
             log.warning("peer '", from.name[], "' advertised a limit below ", SyncPeer.min_segment, " bytes; restarting session");
-            from.restart();
+            from.fail_session();
             return;
         }
         from._remote_caps = caps;

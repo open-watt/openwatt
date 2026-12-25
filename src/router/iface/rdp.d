@@ -141,9 +141,12 @@ nothrow @nogc:
     // ack; zero never probes, and a dead or rebooted peer otherwise goes unnoticed while the session is idle
     Duration idle_probe = 15.seconds;
 
-    // the handler sees closed; without notify the peer hears nothing and its handshake backoff paces it
+    // the handler sees closed; without notify the peer hears nothing and its handshake backoff paces it; a link
+    // restarts, and its remote sees it go down
     void close_session(ref const InetAddress peer, bool notify = true)
     {
+        if (_link)
+            return _link.restart();
         enter();
         if (RDPSession* s = find(peer))
             if (s._phase != RDPSession.Phase.closed)
@@ -294,6 +297,8 @@ private:
 
     void on_link_state(ActiveObject, StateSignal signal)
     {
+        if (signal == StateSignal.link_up)
+            return event(InetAddress(), RDPEvent.established);
         if (signal == StateSignal.destroyed)
             _link = null;
         else if (signal != StateSignal.offline && signal != StateSignal.link_down)
