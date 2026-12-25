@@ -621,6 +621,16 @@ void copy_data(ref DNSWriter w, const(ubyte)[] msg, ref const DNSRecord rec)
         w.overrun();
 }
 
+// The restricted form of RFC 6762 section 6.1, which covers types below 256.
+bool nsec_denies(const(ubyte)[] msg, ref const DNSRecord rec, DNSType type)
+{
+    ByteReader r = ByteReader(msg[0 .. rec.data + rec.length], rec.data);
+    if (type > 255 || !skip_name(r) || r.buf.length - r.pos < 3 || r.buf[r.pos] != 0 || r.buf[r.pos + 1] != r.buf.length - r.pos - 2)
+        return false;
+    const(ubyte)[] map = r.buf[r.pos + 2 .. $];
+    return map.length && map.length <= 32 && (type / 8 >= map.length || !(map[type / 8] & (0x80 >> type % 8)));
+}
+
 bool put_label(ref ByteWriter w, const(char)[] label)
 {
     if (!label.length || label.length > 63)

@@ -507,7 +507,7 @@ enum Duration service_ttl = 4500.seconds;
 enum ubyte probe_count = 3;
 enum ubyte announce_count = 2;
 enum size_t max_message = 1440;
-enum size_t max_addresses = 32;
+enum size_t max_addresses = 31;
 enum size_t max_own_addresses = 16;
 enum size_t max_subtypes = 32 - UnitIndex.subtype;
 
@@ -583,6 +583,8 @@ enum uint services_ptr = 1u << UnitIndex.services;
 enum uint srv_unit = 1u << UnitIndex.srv;
 enum uint txt_unit = 1u << UnitIndex.txt;
 enum uint shared_units = ~(srv_unit | txt_unit);
+enum uint nsec_unit = 1u << 31; // of a host: the record that says which types it lacks
+enum size_t nsec_index = 1;      // when it was sent; its addresses all go out together, as 0
 
 struct Item
 {
@@ -1793,14 +1795,20 @@ private:
     void learn(Question* q, ref const DNSReader answers)
     {
         q.answered = false;
+        bool denied;
         DNSReader rd = answers;
         while (rd.more())
         {
             DNSRecord rec;
             rd.record(rec);
-            if (rec.class_ != DNSClass.IN || rec.section == DNSSection.authority || !q.matches(rd, rec))
+            if (rec.class_ != DNSClass.IN || rec.section == DNSSection.authority)
+                continue;
+            if (rec.type == DNSType.NSEC && rec.flush && rec.ttl && !q.answered && name_equal(rd.message, rec.name, q.name[]))
+                denied = nsec_denies(rd.message, rec, q.type);
+            if (!q.matches(rd, rec))
                 continue;
             q.answered = true;
+            denied = false;
             ubyte[max_rdata] buffer = void;
             // A flushed record completes its own type, but ANY may have others to come.
             if (rec.flush && rec.ttl && q.type != DNSType.ANY)
@@ -1808,6 +1816,11 @@ private:
             else if (q.interval && rec.section == DNSSection.answer)
                 q.remember(rec.type, record_data(rd.message, rec, buffer), rec.ttl, ticks);
         }
+        if (!denied)
+            return;
+        for (MDNSRequest* r = requests; r; r = r.next)
+            if (r.question is q && r.deadline)
+                r.deadline = ticks;
     }
 
     bool send_group(LinkState* ls, const(ubyte)[] message, uint families = family6 | family4)
@@ -1917,8 +1930,8 @@ private:
         for (Item* it = ls.items; it; it = it.next)
         {
             // A partial address set would flush the known addresses from the querier's cache.
-            if (it.kind == Kind.host && it.answer)
-                it.answer = all_units(it);
+            if (it.kind == Kind.host && (it.answer & ~nsec_unit))
+                it.answer |= all_units(it);
             if (it.answer)
                 marked = true;
             if (it.kind == Kind.service && (it.answer & shared_units))
@@ -1956,7 +1969,7 @@ private:
         {
             DNSRecord rec;
             rd.record(rec);
-            if (rec.class_ != DNSClass.IN || !(sections & (1 << rec.section)) || rec.ttl < min_ttl)
+            if (rec.class_ != DNSClass.IN || !(sections & (1 << rec.section)) || rec.ttl < min_ttl || (rec.type == DNSType.NSEC && action != Match.known))
                 continue;
             ubyte[max_name] name = void;
             ubyte[max_rdata] buffer = void;
@@ -1976,7 +1989,7 @@ private:
             // The system's own responder normally shares this device's name, and may list more of its addresses.
             if (action == Match.same_host && it is &ls.device.item)
                 continue;
-            bool named, typed, same;
+            bool named, typed, same, held;
             foreach (k; 0 .. units(it))
             {
                 Unit u = unit(it, k, buffer);
@@ -1988,7 +2001,7 @@ private:
                     if (u.type == type || type == DNSType.ANY)
                     {
                         it.answer |= 1u << k;
-                        any = true;
+                        held = any = true;
                     }
                 }
                 else if (action == Match.known)
@@ -2002,6 +2015,21 @@ private:
                     typed |= u.type == type;
                     same |= equal;
                 }
+            }
+            if (action == Match.question)
+            {
+                if (!held && missing_types(ls, it) && wire_equal(owner, it.name[]))
+                {
+                    it.answer |= nsec_unit;
+                    any = true;
+                }
+            }
+            else if (type == DNSType.NSEC && it.kind == Kind.host && wire_equal(owner, it.name[]) && ulong(ttl) * 2 >= it.ttl)
+            {
+                ubyte[6] map = void;
+                const(ubyte)[] types = type_map(it, map);
+                if (data.length > types.length && data[$ - types.length .. $] == types)
+                    it.answer &= ~nsec_unit;
             }
             if (!named || same || !(checking || typed))
                 continue;
@@ -2053,14 +2081,18 @@ private:
     {
         for (Item* it = ls.items; it; it = it.next)
         {
-            if (it.kind != Kind.service)
+            if (it.kind == Kind.host)
+            {
+                if (it.answer)
+                    it.additional = all_units(it) | missing_types(ls, it);
                 continue;
+            }
             uint answer = it.answer;
             if (answer & ~(services_ptr | srv_unit | txt_unit))
                 it.additional |= srv_unit | txt_unit;
             MDNSHost* h = service(it).host;
             if ((answer & ~(services_ptr | txt_unit)) && h && h.item.state == ItemState.live)
-                h.item.additional = all_units(&h.item);
+                h.item.additional = all_units(&h.item) | missing_types(ls, &h.item);
         }
     }
 
@@ -2069,15 +2101,17 @@ private:
         for (Item* it = ls.items; it; it = it.next)
         {
             uint blocked;
-            foreach (j; 0 .. it.sent.length)
-                if (recent(it.sent[j], ticks))
-                    blocked |= 1u << j;
-            if (it.kind == Kind.service)
+            if (it.kind == Kind.host)
+                blocked = (recent(it.sent[0], ticks) ? ~nsec_unit : 0) | (recent(it.sent[nsec_index], ticks) ? nsec_unit : 0);
+            else
+            {
+                foreach (j; 0 .. it.sent.length)
+                    if (recent(it.sent[j], ticks))
+                        blocked |= 1u << j;
                 foreach (j, when; service(it).subtype_sent[])
                     if (recent(when, ticks))
                         blocked |= 1u << (UnitIndex.subtype + j);
-            if (it.kind == Kind.host && (blocked & all_units(it)))
-                blocked = uint.max;
+            }
             it.answer &= ~blocked;
             it.additional &= ~blocked;
         }
@@ -2119,6 +2153,7 @@ private:
                 }
             }
             DNSWriter.Mark base = w.mark();
+            bool denied; // one-shot askers don't know NSEC; a reply without answers tells them
             foreach (pass; 0 .. 2)
             {
                 if (w.fail || (pass && !w.count[DNSSection.answer]))
@@ -2127,15 +2162,22 @@ private:
                 for (Item* it = ls.items; it; it = it.next)
                 {
                     uint bits = pass ? it.additional & ~it.answer : it.answer;
+                    if (it.kind == Kind.host && mode > Send.unicast)
+                    {
+                        denied |= mode == Send.legacy && !pass && (bits & nsec_unit);
+                        bits &= ~nsec_unit;
+                    }
                     uint k;
                     while (bits)
                     {
                         while (!(bits & (1u << k)))
                             ++k;
-                        uint mask = it.kind == Kind.host ? bits : 1u << k;
+                        uint mask = it.kind == Kind.host && k < 31 ? bits & ~nsec_unit : 1u << k;
                         DNSWriter.Mark mark = w.mark();
                         ushort count = w.count[section];
-                        if (it.kind == Kind.host)
+                        if (it.kind == Kind.host && k == 31)
+                            put_nsec(w, it, section);
+                        else if (it.kind == Kind.host)
                         {
                             foreach (j; 0 .. units(it))
                                 put_unit(w, it, j, section, mode);
@@ -2162,7 +2204,7 @@ private:
                     }
                 }
             }
-            if (w.count[DNSSection.answer])
+            if (w.count[DNSSection.answer] || denied)
                 send_packet(ls, to, w, mode);
         }
         for (Item* it = ls.items; it; it = it.next)
@@ -2196,19 +2238,26 @@ private:
             it.written = 0;
             if (!sent || !bits)
                 continue;
+            if (it.kind == Kind.host)
+            {
+                if (bits & ~nsec_unit)
+                    it.sent[0] = ticks;
+                if (bits & nsec_unit)
+                    it.sent[nsec_index] = ticks;
+                continue;
+            }
             foreach (j; 0 .. it.sent.length)
                 if (bits & (1u << j))
                     it.sent[j] = ticks;
-            if (it.kind == Kind.service && (bits & services_ptr))
+            if (bits & services_ptr)
             {
                 for (Item* t = ls.items; t; t = t.next)
                     if (same_type(t, service(it)))
                         t.sent[UnitIndex.services] = ticks;
             }
-            if (it.kind == Kind.service)
-                foreach (j, ref when; service(it).subtype_sent[])
-                    if (bits & (1u << (UnitIndex.subtype + j)))
-                        when = ticks;
+            foreach (j, ref when; service(it).subtype_sent[])
+                if (bits & (1u << (UnitIndex.subtype + j)))
+                    when = ticks;
         }
     }
 
@@ -2382,6 +2431,38 @@ void put_unit(ref DNSWriter w, Item* it, uint k, DNSSection section, Send mode)
     }
     else
         w.bytes(u.data);
+    w.end_record(section, at);
+}
+
+// Only for a name whose records are all ours. The host system may publish more addresses for this device's name.
+uint missing_types(LinkState* ls, Item* it)
+{
+    version (UseInternalIPStack) {} else
+        if (it is &ls.device.item)
+            return 0;
+    return it.kind == Kind.host && all_units(it) ? nsec_unit : 0;
+}
+
+const(ubyte)[] type_map(Item* it, return ref ubyte[6] map)
+{
+    map = 0;
+    ubyte[max_name] buffer = void;
+    foreach (k; 0 .. units(it))
+    {
+        uint type = unit(it, k, buffer).type;
+        map[2 + type / 8] |= 0x80 >> type % 8;
+        if (map[1] <= type / 8)
+            map[1] = cast(ubyte)(1 + type / 8);
+    }
+    return map[0 .. 2 + map[1]];
+}
+
+void put_nsec(ref DNSWriter w, Item* it, DNSSection section)
+{
+    ubyte[6] map = void;
+    size_t at = w.record(it.name[], DNSType.NSEC, DNSClass.IN | 0x8000, it.ttl);
+    w.put_name(it.name[]);
+    w.bytes(type_map(it, map));
     w.end_record(section, at);
 }
 
@@ -4104,12 +4185,12 @@ unittest
         InetAddress group4 = InetAddress(mdns_address4, mdns_port);
         InetAddress group6 = InetAddress(mdns_address, mdns_port, 0, link_a.scope_id);
 
-        size_t ask(InetAddress from, InetAddress to, bool qu = false)
+        size_t ask(InetAddress from, InetAddress to, bool qu = false, DNSType type = DNSType.A)
         {
             ubyte[512] buffer;
             ubyte[max_name] owner;
             DNSWriter w = DNSWriter(buffer[], 77, 0);
-            w.question(wire("OpenWatt.local", owner), DNSType.A, cast(ushort)(DNSClass.IN | (qu ? 0x8000 : 0)));
+            w.question(wire("OpenWatt.local", owner), type, cast(ushort)(DNSClass.IN | (qu ? 0x8000 : 0)));
             size_t before = both4.sent.length;
             v4.receive(w.message(), from, to, link_a, time);
             return before;
@@ -4309,6 +4390,129 @@ unittest
         claims.close(one);
         Collection!IPAddress().remove(here);
         free(here);
+    }
+    {
+        MonoTime time = t;
+        Harness none = create_harness("mdns-nsec", time);
+        scope(exit) free(none);
+        Responder lacks = Responder(none);
+        static immutable ubyte[] only_a = [ 0, 1, 0x40 ], only_aaaa = [ 0, 4, 0, 0, 0, 8 ];
+        InetAddress[1] four = [ InetAddress(IPAddrLit!"10.1.2.3", 0) ], six = [ InetAddress(IPv6AddrLit!"fd00::3", 0) ];
+        MDNSAdvert* hosts = lacks.open(link_a, &none.event);
+        assert(lacks.add_host(hosts, "four", four[], 120.seconds) && lacks.add_host(hosts, "six", six[], 120.seconds));
+        assert(lacks.add_service(hosts, "lamp", "_matter._tcp", null, 5540, null, null, 120.seconds) && lacks.publish(hosts));
+        run(lacks, time, 5.seconds);
+
+        // the record of one type that packet `reply` carries for `name`
+        bool find(size_t reply, const(char)[] name, DNSType type, out DNSRecord found)
+        {
+            ubyte[max_name] owner;
+            const(ubyte)[] wanted = wire(name, owner);
+            DNSReader rd;
+            assert(rd.open(none.sent[reply].message[]) && rd.skip_questions());
+            while (rd.more())
+            {
+                rd.record(found);
+                if (found.type == type && name_equal(rd.message, found.name, wanted))
+                    return true;
+            }
+            return false;
+        }
+        bool lists(size_t reply, const(char)[] name, const(ubyte)[] map)
+        {
+            DNSRecord rec;
+            if (!find(reply, name, DNSType.NSEC, rec))
+                return false;
+            const(ubyte)[] data = none.sent[reply].message[][rec.data .. rec.data + rec.length];
+            return rec.flush && rec.ttl == 120 && data.length == 2 + map.length && data[2 .. $] == map;
+        }
+        DNSRecord rec;
+        size_t reply = query(lacks, none, link_a, time, "four.local", DNSType.A);
+        assert(none.sent.length == reply + 1 && find(reply, "four.local", DNSType.A, rec) && rec.section == DNSSection.answer && lists(reply, "four.local", only_a));
+        run(lacks, time, 1100.msecs);
+        none.sent.clear();
+        reply = query(lacks, none, link_a, time, "four.local", DNSType.AAAA);
+        assert(none.sent.length == reply + 1 && lists(reply, "four.local", only_a) && find(reply, "four.local", DNSType.NSEC, rec) && rec.section == DNSSection.answer);
+        assert(find(reply, "four.local", DNSType.A, rec) && rec.section == DNSSection.additional);
+        Array!ubyte denial = none.sent[reply].message;
+        reply = query(lacks, none, link_a, time, "four.local", DNSType.AAAA);
+        assert(none.sent.length == reply, "said a moment ago");
+        run(lacks, time, 1100.msecs);
+        reply = query(lacks, none, link_a, time, "six.local", DNSType.A);
+        assert(none.sent.length == reply + 1 && lists(reply, "six.local", only_aaaa));
+        reply = query(lacks, none, link_a, time, "OpenWatt.local", DNSType.HTTPS);
+        version (UseInternalIPStack) {} else
+            assert(none.sent.length == reply, "the host system may publish more for this name");
+
+        // a one-shot asker gets an ordinary reply without answers
+        reply = query(lacks, none, link_a, time, "four.local", DNSType.AAAA, 40000);
+        assert(none.sent.length == reply + 1 && none.sent[reply].dst.port == 40000);
+        static immutable ubyte[] nothing = cast(immutable(ubyte)[])"\x00\x4D\x84\x00\x00\x01\x00\x00\x00\x00\x00\x00\x04four\x05local\x00\x00\x1C\x00\x01";
+        assert(none.sent[reply].message[] == nothing);
+        reply = query(lacks, none, link_a, time, "four.local", DNSType.A, 40000);
+        assert(none.sent.length == reply + 1 && find(reply, "four.local", DNSType.A, rec) && !find(reply, "four.local", DNSType.NSEC, rec));
+        reply = query(lacks, none, link_a, time, "five.local", DNSType.AAAA, 40000);
+        assert(none.sent.length == reply, "not our name");
+
+        // an address that went out a moment ago, or that the asker lists, does not silence the denial
+        run(lacks, time, 1100.msecs);
+        for (Item* it = lacks.links.items; it; it = it.next)
+            it.sent[0] = time.ticks;
+        reply = query(lacks, none, link_a, time, "four.local", DNSType.AAAA);
+        assert(none.sent.length == reply + 1 && lists(reply, "four.local", only_a) && !find(reply, "four.local", DNSType.A, rec));
+        foreach (listed; [ DNSType.A, DNSType.NSEC ])
+        {
+            run(lacks, time, 1100.msecs);
+            ubyte[512] buffer;
+            ubyte[max_name] owner;
+            const(ubyte)[] name = wire("four.local", owner);
+            DNSWriter w = DNSWriter(buffer[], 0, 0);
+            w.question(name, DNSType.AAAA, DNSClass.IN);
+            size_t start = w.record(name, listed, DNSClass.IN, 120);
+            if (listed == DNSType.NSEC)
+                w.put_name(name);
+            static immutable ubyte[4] address = [ 10, 1, 2, 3 ];
+            w.bytes(listed == DNSType.A ? address[] : only_a);
+            w.end_record(DNSSection.answer, start);
+            reply = none.sent.length;
+            lacks.receive(w.message(), InetAddress(IPv6AddrLit!"fe80::99", mdns_port, 0, link_a.scope_id), InetAddress(mdns_address, mdns_port, 0, link_a.scope_id), link_a, time);
+            assert(none.sent.length == reply + (listed == DNSType.A), "only a listed NSEC does");
+        }
+
+        ubyte[max_name] whom;
+        InetAddress neighbour = InetAddress(IPv6AddrLit!"fe80::9", mdns_port, 0, link_a.scope_id), everyone = InetAddress(mdns_address, mdns_port, 0, link_a.scope_id);
+        Listener absent, watching;
+        assert(lacks.request(wire("four.local", whom), DNSType.AAAA, link_a, 3.seconds, &absent.result));
+        auto watcher = lacks.request(wire("four.local", whom), DNSType.AAAA, link_a, Duration(), &watching.result);
+        lacks.receive(denial[], neighbour, everyone, link_a, time);
+        lacks.tick(time);
+        assert(absent.finished == 1 && !absent.records && !watching.finished, "a denial ends a lookup but not a watch");
+        lacks.cancel(watcher);
+
+        // maps that are empty, too long, cut short or for another window say nothing
+        static immutable ubyte[16] zeros;
+        foreach (map; [ zeros[0 .. 2], only_a[0 .. 2], cast(immutable(ubyte)[])"\x00\x21\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00", cast(immutable(ubyte)[])"\x01\x01\x40" ])
+        {
+            ubyte[512] buffer;
+            const(ubyte)[] name = wire("lone.local", whom);
+            DNSWriter w = DNSWriter(buffer[], 0, DNSFlags.QR | DNSFlags.AA);
+            size_t start = w.record(name, DNSType.NSEC, DNSClass.IN | 0x8000, 120);
+            w.put_name(name);
+            w.bytes(map);
+            w.end_record(DNSSection.answer, start);
+            Listener waits;
+            auto lookup = lacks.request(name, DNSType.AAAA, link_a, 3.seconds, &waits.result);
+            lacks.receive(w.message(), neighbour, everyone, link_a, time);
+            lacks.tick(time);
+            assert(!waits.finished && !waits.records);
+            start = w.record(name, DNSType.AAAA, DNSClass.IN | 0x8000, 120);
+            w.bytes(zeros[0 .. 16]);
+            w.end_record(DNSSection.answer, start);
+            lacks.receive(w.message(), neighbour, everyone, link_a, time);
+            assert(waits.records == 1, "the address beside it still counts");
+            lacks.cancel(lookup);
+        }
+        lacks.close(hosts);
     }
     {
         MonoTime time = t;
