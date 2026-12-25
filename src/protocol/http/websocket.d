@@ -390,8 +390,9 @@ private:
             }
 
             // every header is judged before its payload is buffered: control frames are whole and at most 125 bytes
-            // (RFC 6455 5.5), and an unknown opcode or a reserved bit fails the connection
-            if (rsv || (opcode >= 8 ? opcode > 10 || !fin || payload_len > 125 : opcode > 2))
+            // (RFC 6455 5.5), and an unknown opcode or a reserved bit fails the connection, as does a client's frame
+            // unmasked or a server's masked (5.1)
+            if (rsv || mask != _is_server || (opcode >= 8 ? opcode > 10 || !fin || payload_len > 125 : opcode > 2))
             {
                 add_rx_drop();
                 restart();
@@ -405,7 +406,6 @@ private:
                 return;
             }
 
-            // if a mask was included
             if (mask)
             {
                 if (msg.length < offset + 4)
@@ -905,6 +905,8 @@ unittest
     WebSocket ws = alloc!WebSocket(CID(1));
     scope (exit) free(ws);
 
+    ws._is_server = true;
+
     // a header alone, declaring a 64-bit length: read as the parser would see it, with nothing behind
     ulong parse(ulong len, ubyte first = 0x82)
     {
@@ -931,6 +933,22 @@ unittest
     assert(parse(125, 0x89) == 0 && ws._message.length == 14);
     // a reserved bit belongs to an extension, and none is ever agreed
     assert(parse(1, 0xC2) == 1 && parse(1, 0xA2) == 1 && parse(1, 0x92) == 1 && parse(1, 0xC9) == 1);
+    // a client masks every frame, and a server none
+    {
+        ubyte[6] masked = [0x82, 0x81, 1, 2, 3, 4];
+        ubyte[2] bare = [0x82, 1];
+        ulong refused(bool is_server, const(ubyte)[] header)
+        {
+            ws._is_server = is_server;
+            ws._message.clear();
+            ws._message ~= header;
+            ulong dropped = ws.rx_dropped;
+            ws.parse_frames(MonoTime());
+            return ws.rx_dropped - dropped;
+        }
+        assert(refused(true, bare[]) == 1 && refused(true, masked[]) == 0);
+        assert(refused(false, masked[]) == 1 && refused(false, bare[]) == 0);
+    }
     ws._message.clear();
 
     // an unmasked first fragment waits for the rest of its message
