@@ -41,6 +41,7 @@ public static import router.iface.bridge;
 public static import router.iface.endpoint;
 public static import router.iface.ethernet;
 public static import router.iface.group;
+public static import router.iface.sixlowpan;
 public static import router.iface.udp;
 public static import router.iface.vlan;
 public static import router.iface.wifi;
@@ -72,6 +73,7 @@ enum PacketDirection : ubyte
     ordered  = 1 << 2, // frames are delivered in transmit order
     hw_timestamp = 1 << 3, // creation_time of a received packet is when the MAC saw it, not when software did
     tx_checksum = 1 << 4, // the MAC completes a TCP or UDP checksum left pending
+    lowpan = 1 << 5, // takes bare IPv6 datagrams as LowpanFrame, and finds the link address itself
 }
 
 enum MessageState
