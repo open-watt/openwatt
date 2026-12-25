@@ -188,9 +188,12 @@ nothrow @nogc:
             return session;
         }
 
-    void destroy_session(Session session)
+    // an unfinished command goes with the session, which cancels it and frees it once it has stopped
+    void destroy_session(Session session, CommandState unfinished = null)
     {
         assert(session._console is &this, "Session does not belong to this console instance.");
+        if (unfinished)
+            session.current_command = unfinished;
         session.request_destroy();
     }
 
@@ -224,23 +227,8 @@ nothrow @nogc:
         return ctx;
     }
 
-    CommandState execute(Session session, ref const Script body_, out Variant result)
-    {
-        assert(session.current_command is null, "TODO: gotta do something about concurrent command execution...");
-
-        if (body_.empty)
-            return null;
-
-        Context ctx = alloc!Context(session, root, script_scope, body_, &session._session_locals, Context.FrameKind.function_);
-        auto state = ctx.update();
-        if (state >= CommandCompletionState.finished)
-        {
-            result = ctx.result.move;
-            free(ctx);
-            return null;
-        }
-        return ctx;
-    }
+    CommandState create_command(Session session, ref const Script body_)
+        => alloc!Context(session, root, script_scope, body_, &session._session_locals, Context.FrameKind.function_);
 
     bool execute_script(Session session, Array!char source)
     {

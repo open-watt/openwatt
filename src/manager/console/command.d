@@ -236,9 +236,11 @@ nothrow @nogc:
 
     override CommandCompletionState update()
     {
-        // the command being dispatched may close or stop whatever runs this script, which updates it again
-        if (session._executing_context is this)
+        // a command may close or stop whatever runs this script, which updates it again
+        if (_updating)
             return CommandCompletionState.in_progress;
+        _updating = true;
+        scope(exit) _updating = false;
 
         while (true)
         {
@@ -344,6 +346,7 @@ nothrow @nogc:
 private:
     State _state = State.next_stmt;
     bool _cancelled;
+    bool _updating;
     size_t _stmt = 0;
     CommandState _waiting_on;
 
