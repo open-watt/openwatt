@@ -148,9 +148,7 @@ protected:
 
     override CompletionStatus startup()
     {
-        if (!_iface)
-            restart();
-        if (!_iface.running)
+        if (!_iface || !_iface.running)
             return CompletionStatus.continue_;
 
         if (_address == 0)

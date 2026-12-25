@@ -181,7 +181,7 @@ protected:
 
     override CompletionStatus startup()
     {
-        if (!_ezsp_client.running)
+        if (!_ezsp_client || !_ezsp_client.running)
             return CompletionStatus.continue_;
 
         if (!_subscribed)

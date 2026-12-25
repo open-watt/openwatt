@@ -3002,6 +3002,10 @@ private void test_lost_transport()
             _asked = true;
             return data.length;
         }
+        void deliver(const(void)[] data)
+        {
+            incoming(data, getTime());
+        }
         // an ASH RSTACK, then an ELM327 prompt
         override void update()
         {
@@ -3025,14 +3029,16 @@ private void test_lost_transport()
         {
             super(collection_type_info!LostTestStation, id, flags);
         }
+        override CompletionStatus startup()
+            => sources_ready ? CompletionStatus.complete : CompletionStatus.continue_;
         override void medium_tx(Packet* packet) { packet_free(packet); }
     }
 
     static void pump(T)()
     {
-        static if (is(T : Stream))
+        static if (T.collection_id == Stream.collection_id)
             Collection!Stream().update_all();
-        else static if (is(T : BaseInterface))
+        else static if (T.collection_id == BaseInterface.collection_id)
             Collection!BaseInterface().update_all();
         else
             Collection!T().update_all();
@@ -3200,6 +3206,114 @@ private void test_lost_transport()
         }
         check!(LostTestWLAN, LostTestRadio, "radio")(Reach.waiting, NamedArgument("ssid", "x"));
         check!(LostTestWLAN, LostTestRadio, "radio")(Reach.running, NamedArgument("ssid", "x"));
+    }
+
+    // where a protocol is a TODO beyond this point, all it can do is go on waiting
+    static void check_startup(T, S, string prop)(bool recovers, scope const NamedArgument[] config...)
+    {
+        sources_ready = false;
+        S source = Collection!S().create("lost-test-source");
+        T user = Collection!T().create("lost-test-user", ObjectFlags.none, NamedArgument(prop, source));
+        foreach (ref arg; config)
+            assert(!user.set(arg.name, arg.value).failed);
+        settle!(S, T)();
+        assert(!(user.flags & ObjectFlags.invalid) && !user.running, T.type_name);
+        source.destroy();
+        settle!(S, T)();
+        assert(!user.running);
+
+        sources_ready = recovers;
+        source = Collection!S().create("lost-test-source");
+        settle!(S, T)();
+        assert(!(user.flags & ObjectFlags.invalid) && user.running == recovers, T.type_name);
+        user.destroy();
+        source.destroy();
+        settle!(S, T)();
+    }
+    version (telnet)
+        check_startup!(TelnetStream, LostTestStream, "transport")(true);
+    version (modbus)
+        check_startup!(ModbusNode, LostTestStation, "interface")(true);
+    version (ppp)
+    {
+        import protocol.ppp.client : PPPClient, PPPoEClient;
+        import protocol.ppp.server : PPPoEServer, PPPServer;
+        check_startup!(PPPClient, LostTestStream, "stream")(false);
+        check_startup!(PPPServer, LostTestStream, "stream")(false);
+        check_startup!(PPPoEClient, LostTestStation, "interface")(true, NamedArgument("protocol", "PPPoE"));
+        check_startup!(PPPoEServer, LostTestStation, "interface")(false);
+        check!(PPPoEClient, LostTestStation, "interface")(Reach.running, NamedArgument("protocol", "PPPoE"));
+
+        static bool hears(PPPoEClient user, BaseInterface source)
+        {
+            foreach (ref s; __traits(getMember, source, "_subscribers"))
+                if (s.recv_packet.ptr is cast(void*)user)
+                    return true;
+            return false;
+        }
+
+        // replaced under its name while the client waits for it, then while the client runs on it
+        sources_ready = false;
+        auto source = Collection!LostTestStation().create("lost-test-source");
+        auto user = Collection!PPPoEClient().create("lost-test-user", ObjectFlags.none, NamedArgument("protocol", "PPPoE"), NamedArgument("interface", source));
+        settle!PPPoEClient();
+        assert(!user.running);
+        sources_ready = true;
+        foreach (_; 0 .. 2)
+        {
+            source.destroy();
+            source = Collection!LostTestStation().create("lost-test-source");
+            settle!PPPoEClient();
+            assert(user.running && hears(user, source), "running, but deaf");
+        }
+        user.disabled = true;
+        settle!PPPoEClient();
+        assert(!hears(user, source));
+        user.destroy();
+        source.destroy();
+        settle!PPPoEClient();
+    }
+    version (zigbee)
+    {
+        import protocol.ezsp.ashv2 : ASHInterface;
+        import protocol.ezsp.client : EZSPClient;
+        import protocol.zigbee.coordinator : ZigbeeCoordinator;
+        import protocol.zigbee.iface : ZigbeeInterface;
+
+        static bool serves(EZSPClient client, ZigbeeInterface user)
+            => __traits(getMember, client, "_message_handler").ptr is cast(void*)user;
+
+        sources_ready = true;
+        auto ncp = Collection!LostTestStream().create("lost-test-ncp");
+        auto client = Collection!EZSPClient().create("lost-test-source", ObjectFlags.none, NamedArgument("ash-stream", ncp));
+        auto radio = Collection!ZigbeeInterface().create("lost-test-user", ObjectFlags.none, NamedArgument("ezsp-client", client));
+        // never started: the test says when its network is up
+        auto coordinator = Collection!ZigbeeCoordinator().alloc("lost-test-coordinator");
+        assert(coordinator.iface(radio).succeeded);
+        settle!(LostTestStream, EZSPClient, ZigbeeInterface)();
+        assert(!client.running && !serves(client, radio));
+
+        client.destroy();
+        settle!(LostTestStream, EZSPClient, ZigbeeInterface)();
+        assert(!(radio.flags & ObjectFlags.running) && radio.status_message == "Starting");
+
+        client = Collection!EZSPClient().create("lost-test-source", ObjectFlags.none, NamedArgument("ash-stream", ncp));
+        settle!(LostTestStream, EZSPClient, ZigbeeInterface)();
+        assert(!client.running && !serves(client, radio));
+        // the ASH frame that answers the version request: protocol 13, a coordinator
+        ncp.deliver("\x1A\x01\x42\xA1\xA8\x59\x28\x15\xC6\xAB\x04\x7E");
+        settle!(LostTestStream, EZSPClient, ZigbeeInterface)();
+        assert(client.running && serves(client, radio) && !radio.running, "did not take up the new client");
+        __traits(getMember, coordinator, "_ready") = true;
+        settle!(LostTestStream, EZSPClient, ZigbeeInterface)();
+        assert(radio.running);
+
+        radio.destroy();
+        settle!ZigbeeInterface();
+        free(coordinator);
+        client.destroy();
+        ncp.destroy();
+        settle!(LostTestStream, EZSPClient, ASHInterface)();
     }
 
     // an interface made for a stream goes with it, and one the user supplied stays

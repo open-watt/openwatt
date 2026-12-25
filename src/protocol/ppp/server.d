@@ -76,7 +76,7 @@ protected:
 
     final override CompletionStatus startup()
     {
-        if (!_stream.running)
+        if (!_stream || !_stream.running)
             return CompletionStatus.continue_;
         return CompletionStatus.complete;
     }
@@ -179,11 +179,7 @@ nothrow @nogc:
         => _interface !is null;
 
     final override CompletionStatus startup()
-    {
-        if (!_interface.running)
-            return CompletionStatus.continue_;
-        return CompletionStatus.continue_;
-    }
+        => CompletionStatus.continue_;
 
     final override CompletionStatus shutdown()
     {

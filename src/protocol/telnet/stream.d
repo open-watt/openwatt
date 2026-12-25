@@ -157,7 +157,7 @@ protected:
 
     override CompletionStatus startup()
     {
-        if (!_inner.running)
+        if (!_inner || !_inner.running)
             return CompletionStatus.continue_;
 
         final switch (_role)
