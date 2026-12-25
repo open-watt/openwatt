@@ -1688,6 +1688,12 @@ static if (has!"automation" || has!"mqtt") unittest
     auto app = create_application();
     scope(exit) shutdown_application();
     version (automation) test_timer_release(app);
+    {
+        import router.stream.console : test_console_rx;
+        import router.stream.memory : test_memory_rx;
+        test_console_rx(app);
+        test_memory_rx(app);
+    }
     version (mqtt)
     {
         import protocol.mqtt.ha_discovery : test_ha_discovery;

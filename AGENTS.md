@@ -180,7 +180,8 @@ timers, and completion callbacks:
   delivers data the moment it arrives. It is the only way bytes leave a stream, and bytes that
   arrive with no handler installed are not kept: TCP holds them in its window, a device drops
   them. A filter installs its handler on the inner stream only while it has a consumer itself. A
-  source with no receive event overrides `rx_poll_interval()` and `poll_rx()`.
+  source starts and stops its own receive event from `startup()`, `shutdown()` and
+  `rx_handler_changed()`.
 - **Packets push**: subscribe to the interface with a `PacketFilter`; handlers fire on dispatch.
 - **State pushes**: subscribe `StateSignal` handlers; never poll `dependency.running` (see
   ObjectRef section below).

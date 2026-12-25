@@ -418,7 +418,6 @@ nothrow @nogc:
         _status.rate.rebase();
         mark_set!(typeof(this), [ "link-status", "last-status-change-time" ])();
         tx_handler_changed();
-        arm_rx_poll();
     }
 
     final override void offline()
@@ -432,11 +431,6 @@ nothrow @nogc:
         page_unwait(&_tx_waiter);
         release_tx_queue();
         cancel_tx_continuation();
-        if (_rx_polling)
-        {
-            _rx_polling = false;
-            g_app.cancel(&rx_poll_due);
-        }
         _status.link_status = LinkStatus.down;
         _status.link_status_change_time = getSysTime();
         ++_status.link_downs;
@@ -450,7 +444,6 @@ nothrow @nogc:
     {
         _incoming = handler;
         rx_handler_changed();
-        arm_rx_poll();
     }
     final RecvHandler rx_handler() const pure
         => _incoming;
@@ -461,7 +454,6 @@ nothrow @nogc:
             return;
         _incoming = null;
         rx_handler_changed();
-        arm_rx_poll();
     }
 
     final void tx_handler(SendHandler handler)
@@ -560,14 +552,6 @@ nothrow @nogc:
     }
 
 protected:
-
-    // a source with no receive event is read through poll_rx, at this interval, while a handler takes its bytes
-    Duration rx_poll_interval() const
-        => Duration.zero;
-
-    void poll_rx(MonoTime now)
-    {
-    }
 
     void rx_handler_changed()
     {
@@ -792,7 +776,6 @@ private:
     bool _pumping_tx;
     bool _tx_retrying;
     bool _tx_continuing;
-    bool _rx_polling;
     bool _line_failed;
 
     void tx_retry(MonoTime)
@@ -854,27 +837,6 @@ private:
             return;
         _tx_continuing = false;
         g_app.cancel(&tx_continue);
-    }
-
-    final void arm_rx_poll()
-    {
-        bool want = _incoming && running && rx_poll_interval != Duration.zero;
-        if (want == _rx_polling)
-            return;
-        _rx_polling = want;
-        if (want)
-            g_app.schedule(getTime() + rx_poll_interval, &rx_poll_due);
-        else
-            g_app.cancel(&rx_poll_due);
-    }
-
-    void rx_poll_due(MonoTime)
-    {
-        _rx_polling = false;
-        if (!_incoming || !running)
-            return;
-        poll_rx(getTime());
-        arm_rx_poll();
     }
 }
 

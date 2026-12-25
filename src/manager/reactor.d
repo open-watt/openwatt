@@ -21,7 +21,7 @@ else version (linux)
 {
     import urt.internal.stdc.errno : EAGAIN, EWOULDBLOCK, EINTR;
     import urt.internal.sys.posix;
-    import urt.result : errno_result;
+    import urt.result : InternalResult, Result, errno_result;
 
     enum bool has_reactor_io = true;
     alias OsFile = int;
@@ -393,13 +393,13 @@ nothrow @nogc:
         }
         else
         {
-            bool watch_fd(int fd, bool want_write, IoReadyHandler on_ready)
+            Result watch_fd(int fd, bool want_write, IoReadyHandler on_ready)
             {
                 if (_epoll < 0)
-                    return false;
+                    return InternalResult.failed;
                 WatchEntry* e = alloc!WatchEntry();
                 if (!e)
-                    return false;
+                    return InternalResult.no_memory;
                 e.file = fd;
                 e.on_ready = on_ready;
                 epoll_event ev;
@@ -407,11 +407,12 @@ nothrow @nogc:
                 ev.data.ptr = e;
                 if (epoll_ctl(_epoll, EPOLL_CTL_ADD, fd, &ev) != 0)
                 {
+                    Result r = errno_result();
                     free(e);
-                    return false;
+                    return r;
                 }
                 _watches ~= e;
-                return true;
+                return Result.success;
             }
 
             void modify_fd(int fd, bool want_write, bool want_read = true)
@@ -881,6 +882,12 @@ unittest
         r.set_pool_drain(null);
         close(pool.a[0]); close(pool.a[1]);
         close(pool.b[0]); close(pool.b[1]);
+
+        // a watch that fails before it reaches epoll gives its own reason, not an old errno
+        import urt.internal.stdc.errno : EPERM, errno;
+        Reactor closed;
+        errno = EPERM;
+        assert(closed.watch_fd(0, false, null).system_code == InternalResult.failed.system_code);
     }
 
     r.destroy();
