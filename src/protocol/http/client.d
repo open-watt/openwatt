@@ -34,7 +34,8 @@ final class HTTPClient : ActiveObject
 {
     alias Properties = AliasSeq!(Prop!("remote", remote),
                                  Prop!("stream", stream),
-                                 Prop!("timeout", timeout));
+                                 Prop!("timeout", timeout),
+                                 Prop!("max-response-body", max_response_body));
 nothrow @nogc:
 
     ~this() {}
@@ -110,11 +111,25 @@ nothrow @nogc:
         mark_set!(typeof(this), "timeout")();
     }
 
+    size_t max_response_body() const pure
+        => _max_response_body;
+    void max_response_body(size_t value)
+    {
+        _max_response_body = value;
+        mark_set!(typeof(this), "max-response-body")();
+        parser.max_buffered_body = value;
+    }
+
     // API...
 
-    HTTPMessage* request(HTTPMethod method, const(char)[] resource, HTTPMessageHandler response_handler, const void[] content = null, HTTPParam[] params = null, HTTPParam[] additional_headers = null, String username = null, String password = null)
+    // With a body_handler, the body is passed to it as it arrives and response_handler receives the
+    // completed response without content. A non-zero return from it fails the request.
+    // A request that times out, or whose response is malformed, refused or too large, completes with a
+    // status_code of 0. Unless it was still queued, that also restarts the client, and a stream it was
+    // given: the rest of the response could otherwise be read as the answer to a later request.
+    HTTPMessage* request(HTTPMethod method, const(char)[] resource, HTTPMessageHandler response_handler, const void[] content = null, HTTPParam[] params = null, HTTPParam[] additional_headers = null, String username = null, String password = null, HTTPBodyHandler body_handler = null)
     {
-        if (!running)
+        if (!running || _failing)
             return null;
 
         HTTPMessage* request = alloc!HTTPMessage();
@@ -127,6 +142,7 @@ nothrow @nogc:
         request.headers = additional_headers.move;
         request.query_params = params.move;
         request.response_handler = response_handler;
+        request.body_handler = body_handler;
         request.timestamp = getSysTime();
 
         requests ~= request;
@@ -145,7 +161,9 @@ nothrow @nogc:
             if (i == 0 && _sent)
             {
                 r.response_handler = null; // its response must still be read
+                r.body_handler = null;
                 _cancelled = true;
+                parser.divert_body(&body_chunk);
                 return false;
             }
             requests.remove(i);
@@ -163,7 +181,7 @@ protected:
 
     override CompletionStatus startup()
     {
-        parser = HTTPParser(&dispatch_message);
+        reset_parser();
         if (!_stream && _conn.has_remote())
         {
             ushort default_port = _tls ? 443 : 80;
@@ -205,63 +223,62 @@ protected:
 
     override void update()
     {
-        if (requests.empty)
-            return;
-
-        bool sendNext = false;
-        // check for request timeouts...
         MonoTime now = getTime();
         // a handler may add a request, which waits for the next update
         for (size_t i = 0, count = requests.length; count > 0 && i < requests.length; --count)
         {
-            HTTPMessage* r = requests[i];
-            if (_unanswered || _switched || now - r.timestamp > _timeout)
+            if (!_unanswered && !_switched && now - requests[i].timestamp <= _timeout)
             {
-                if (i == 0 && _cancelled && !_switched)
+                ++i;
+                continue;
+            }
+            if (i == 0 && !_switched)
+            {
+                // A late response could be taken for the next request's. A new connection rules that out,
+                // but restarting a stream we were given may not, so there a cancelled one must arrive first.
+                if (_cancelled && !_conn.has_remote())
                 {
-                    // A late response could be taken for the next request's. A new connection rules that out,
-                    // but restarting a stream we were given may not, so there it must arrive first.
-                    if (_conn.has_remote())
-                    {
-                        restart();
-                        return;
-                    }
                     if (!_unanswered)
                         log.warning("a cancelled request is unanswered, and others fail until its response arrives; restart stream '", _stream.name, "' if it does not");
                     _unanswered = true;
                     ++i;
                     continue;
                 }
-                sendNext |= i == 0;
-                HTTPMessage empty;
-                complete_request(i, empty);
-                if (!running)
-                    return;
+                fail_response();
+                return;
             }
-            else
-                ++i;
+            HTTPMessage empty;
+            complete_request(i, empty);
+            if (!running)
+                return;
         }
-
-        if (sendNext && requests.length > 0)
-            send_request(*requests[0]);
     }
 
 private:
     ObjectRef!Stream _stream;
     IPClient _conn;
     Duration _timeout = 5.seconds;
+    size_t _max_response_body = 64 * 1024;
     bool _tls;
     bool _dispatching;
     bool _sent;     // the first of the requests was
     bool _cancelled; // and then it was cancelled
     bool _unanswered; // and has timed out
     bool _switched; // the server left HTTP, on a stream we were given
+    bool _failing;
     bool _subscribed;
 
     HTTPVersion server_version = HTTPVersion.V1_1;
 
     HTTPParser parser;
     Array!(HTTPMessage*) requests;
+
+    void reset_parser()
+    {
+        parser = HTTPParser(&dispatch_message);
+        parser.headers_ready_handler = &headers_ready;
+        parser.max_buffered_body = _max_response_body;
+    }
 
     void drop_stream()
     {
@@ -297,9 +314,28 @@ private:
             return;
         // what cannot be read does not show that a cancelled request's response is over
         if (_cancelled && !_conn.has_remote())
-            parser = HTTPParser(&dispatch_message);
+            reset_parser();
         else
+            fail_response();
+    }
+
+    void fail_response()
+    {
+        if (!requests.empty)
+        {
+            _failing = true;
+            scope (exit) _failing = false;
+            HTTPMessage empty;
+            complete_request(0, empty);
+        }
+        if (running)
             restart();
+        if (!_conn.has_remote())
+        {
+            Stream s = _stream;
+            if (s && s.running)
+                s.restart_deferred();
+        }
     }
 
     void complete_request(size_t index, ref const HTTPMessage response)
@@ -344,6 +380,34 @@ private:
             import urt.meta.enuminfo;
             writeDebug("HTTP: request to ", _conn.host, " - ", enum_key_from_value!HTTPMethod(request.method), " ", request.request_target, " (", request.content.length, " bytes)");
         }
+    }
+
+    int headers_ready(ref const HTTPMessage response, out StreamingChunkHandler chunk_handler)
+    {
+        if (response.status_code < 200)
+            return 0;
+        if (requests.empty)
+            return -1;
+        if (!_cancelled)
+        {
+            if (!requests[0].body_handler)
+                return 0;
+            String encoding = response.header("Content-Encoding");
+            if (!encoding.empty && encoding[] != "identity")
+                return -1;
+        }
+        chunk_handler = &body_chunk;
+        return 0;
+    }
+
+    int body_chunk(ref const HTTPMessage response, const(ubyte)[] chunk, bool final_chunk, ref Stream)
+    {
+        if (final_chunk)
+            return dispatch_message(response);
+        if (_cancelled)
+            return 0;
+        int result = requests[0].body_handler(response, chunk);
+        return result != 0 || !running ? -1 : 0;
     }
 
     int dispatch_message(ref const HTTPMessage response)
@@ -397,13 +461,34 @@ unittest
         enum type_name = "http-test-stream";
         uint writes;
         bool fail_write;
+        Array!char in_transit;  // lost when the stream restarts
         this(CID id, ObjectFlags flags = ObjectFlags.none) { super(collection_type_info!TestStream, id, flags); }
         void activate() { set_state(State.running); }
         void push(const(char)[] text) { incoming(text, getTime()); }
+        void arrive()
+        {
+            Array!char data = in_transit.move;
+            if (!data.empty)
+                push(data[]);
+        }
+        override CompletionStatus shutdown()
+        {
+            in_transit.clear();
+            return super.shutdown();
+        }
         override ptrdiff_t transmit(const(void)[] data)
         {
             ++writes;
             return fail_write ? -1 : data.length;
+        }
+    }
+
+    static void reconnect()
+    {
+        foreach (i; 0 .. 2)
+        {
+            Collection!Stream().update_all();
+            Collection!HTTPClient().update_all();
         }
     }
 
@@ -433,7 +518,7 @@ unittest
         {
             ++calls;
             assert(client.requests.empty);
-            assert(client.request(HTTPMethod.GET, "/next", null) !is null);
+            assert(!client.request(HTTPMethod.GET, "/next", null) == timeout, "a client about to restart cannot take a request");
             return 0;
         }
     }
@@ -471,7 +556,7 @@ unittest
             assert(handler.calls == 1 && wire.writes == 1 && client.requests.empty && !client.running);
             if (!destroy_client)
             {
-                Collection!HTTPClient().update_all();
+                reconnect();
                 assert(client.running);
                 client.update();
                 assert(handler.calls == 1);
@@ -491,13 +576,19 @@ unittest
         Collection!HTTPClient().add(client);
         client.stream(wire);
         Collection!HTTPClient().update_all();
-        Handler handler = Handler(client);
+        Handler handler = Handler(client, timeout);
         auto request = client.request(HTTPMethod.GET, "/first", &handler.enqueue);
         if (timeout)
             request.timestamp = getSysTime() - 10.seconds;
         else
             wire.push("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
         client.update();
+        if (timeout)
+        {
+            assert(handler.calls == 1 && wire.writes == 1 && client.requests.empty && !client.running);
+            reconnect();
+            assert(client.request(HTTPMethod.GET, "/next", null));
+        }
         assert(handler.calls == 1 && wire.writes == 2 && client.requests.length == 1);
         client.request(HTTPMethod.GET, "/expired-queued", null).timestamp = getSysTime() - 10.seconds;
         client.update();
@@ -544,9 +635,8 @@ unittest
             assert(!client.cancel(request));
         request.timestamp = getSysTime() - 10.seconds;
         client.update();
-        assert(client.running && wire.running);
-        assert(wire.writes == (cancel ? 1 : 2), "a request without a handler was not cancelled");
-        assert(second.calls == cancel && second.timeout == cancel && warnings == cancel);
+        assert(client.running == cancel && wire.running == cancel, "a request without a handler was not cancelled");
+        assert(wire.writes == 1 && second.calls == cancel && second.timeout == cancel && warnings == cancel);
         if (cancel)
         {
             client.request(HTTPMethod.GET, "/third", &third.count);
@@ -664,4 +754,160 @@ unittest
         Collection!HTTPClient().update_all();
         Collection!Stream().update_all();
     }
+
+    static struct Sink
+    {
+    nothrow @nogc:
+        HTTPClient client;
+        Array!char received;
+        uint completed;
+        ushort status;
+        size_t content;
+        bool refuse;
+        int chunk(ref const HTTPMessage response, const(ubyte)[] data)
+        {
+            assert(response.status_code == 200 && !completed);
+            received ~= cast(const(char)[])data;
+            return refuse ? -1 : 0;
+        }
+        int complete(ref const HTTPMessage response)
+        {
+            ++completed;
+            status = response.status_code;
+            content = response.content.length;
+            return 0;
+        }
+    }
+
+    static struct Case
+    {
+        string response;
+        string received;    // what a sink is given
+        ushort status;
+        bool sink;
+        bool refuse;
+        bool stall;         // the response never finishes
+    }
+
+    enum plain = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123456789";
+    enum chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n0123\r\n6\r\n456789\r\n0\r\n\r\n";
+    enum encoded = "HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nContent-Length: 2\r\n\r\nxx";
+    static immutable Case[9] cases = [
+        Case(plain, "0123456789", 200, true),
+        Case(chunked, "0123456789", 200, true),
+        Case("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", "", 200, true),
+        Case(plain, "0", 0, true, true),
+        Case(plain[0 .. $ - 4], "012345", 0, true, false, true),
+        Case(encoded, "", 0, true),
+        Case(encoded, "", 0),
+        Case(plain, "", 0),
+        Case(chunked, "", 0),
+    ];
+    foreach (ref c; cases)
+    {
+        TestStream wire = Collection!TestStream().alloc("http-sink-wire");
+        Collection!TestStream().add(wire);
+        wire.activate();
+        HTTPClient client = Collection!HTTPClient().alloc("http-sink-client");
+        Collection!HTTPClient().add(client);
+        client.stream(wire);
+        client.max_response_body = 9;
+        Collection!HTTPClient().update_all();
+
+        Sink sink = Sink(client);
+        sink.refuse = c.refuse;
+        auto request = client.request(HTTPMethod.GET, "/", &sink.complete, null, null, null, String(), String(), c.sink ? &sink.chunk : null);
+        size_t headers = c.response[].findFirst("\r\n\r\n") + 4;
+        wire.push(c.response[0 .. headers]);
+        foreach (i; headers .. c.response.length)
+            wire.push(c.response[i .. i + 1]);
+        if (c.stall)
+        {
+            assert(!sink.completed);
+            request.timestamp = getSysTime() - 10.seconds;
+            client.update();
+        }
+        assert(sink.completed == 1 && sink.status == c.status && sink.content == 0 && sink.received[] == c.received, c.response);
+        assert(client.running == (c.status == 200), "a failed response leaves the connection out of step");
+
+        client.destroy();
+        wire.destroy();
+        Collection!HTTPClient().update_all();
+        Collection!Stream().update_all();
+    }
+
+    // a reply that comes after its request timed out is not given to the next request
+    foreach (started; [false, true])
+    {
+        TestStream wire = Collection!TestStream().alloc("http-late-wire");
+        Collection!TestStream().add(wire);
+        wire.activate();
+        HTTPClient client = Collection!HTTPClient().alloc("http-late-client");
+        Collection!HTTPClient().add(client);
+        client.stream(wire);
+        Collection!HTTPClient().update_all();
+
+        enum late = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nlate";
+        Sink first = Sink(client), second = Sink(client);
+        auto request = client.request(HTTPMethod.GET, "/first", &first.complete, null, null, null, String(), String(), &first.chunk);
+        if (started)
+            wire.push(late[0 .. 10]);
+        wire.in_transit ~= started ? late[10 .. $] : late;
+        request.timestamp = getSysTime() - 10.seconds;
+        client.update();
+        assert(first.completed == 1 && first.status == 0 && !client.running && !wire.running);
+
+        wire.arrive();
+        reconnect();
+        assert(client.running && wire.running);
+        assert(client.request(HTTPMethod.GET, "/second", &second.complete, null, null, null, String(), String(), &second.chunk));
+        wire.arrive();
+        assert(!second.completed && second.received.empty);
+        wire.push("HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecond");
+        assert(second.completed == 1 && second.status == 200 && second.received[] == "second" && first.received.empty);
+
+        client.destroy();
+        wire.destroy();
+        Collection!HTTPClient().update_all();
+        Collection!Stream().update_all();
+    }
+
+    // a cancelled response is read to its end, even one that would have been refused
+    foreach (sink; [true, false])
+        foreach (response; [plain, chunked, encoded])
+            foreach (started; [false, true])
+            {
+                if (started && response == (sink ? encoded : plain))
+                    continue; // already refused
+
+                TestStream wire = Collection!TestStream().alloc("http-part-wire");
+                Collection!TestStream().add(wire);
+                wire.activate();
+                HTTPClient client = Collection!HTTPClient().alloc("http-part-client");
+                Collection!HTTPClient().add(client);
+                client.stream(wire);
+                client.max_response_body = 9;
+                Collection!HTTPClient().update_all();
+
+                Sink first = Sink(client), second = Sink(client);
+                auto request = client.request(HTTPMethod.GET, "/first", &first.complete, null, null, null, String(), String(), sink ? &first.chunk : null);
+                client.request(HTTPMethod.GET, "/second", &second.complete, null, null, null, String(), String(), &second.chunk);
+                size_t cut = started ? response.findFirst("\r\n\r\n") + 5 : 0;
+                wire.push(response[0 .. cut]);
+                assert(!client.cancel(request));
+                assert(wire.writes == 1);
+                wire.push(response[cut .. $]);
+                assert(client.running && wire.running && wire.writes == 2 && !first.completed, response);
+                assert(first.received.length == (started && response == plain), "nothing is delivered once cancelled");
+                wire.push("HTTP/1.1 103 Early Hints\r\n\r\n");
+                wire.push(plain);
+                assert(second.completed == 1 && second.status == 200 && second.received[] == "0123456789");
+                wire.push("HTTP/1.1 101 Switching Protocols\r\n\r\n");
+                assert(client.running && client._switched, "even with nothing outstanding");
+
+                client.destroy();
+                wire.destroy();
+                Collection!HTTPClient().update_all();
+                Collection!Stream().update_all();
+            }
 }
