@@ -50,8 +50,8 @@ from the [README](../README.md); outstanding work is in [TODO.md](../TODO.md).
 | IP stack (IPv4 and IPv6) | Working | In-tree stack: addresses, routes, ARP and ND, ICMP and ICMPv6, IGMP and MLD membership, address pools, firewall, transit forwarding (`ip_forward`), Linux mirroring. `WITHOUT=inet6` builds without the v6 half. |
 | TCP and UDP streams | Working | Client and server endpoints on the in-tree stack. |
 | DHCP | Working | IPv4 client and server with a lease store. DHCPv6 message codec is built; the v6 client and server are WIP. |
-| DNS | Alpha | Listeners and message codec on master; the server, resolver, cache and DNS-over-HTTPS endpoint are built on the `ow/dns` branch, unmerged. |
-| mDNS responder | Alpha | `mdns` module: an API for protocols to publish hosts and DNS-SD services on one link over IPv6, with probing, conflict reporting, announcements and goodbyes. Configured at `/protocol/mdns/server`; unverified against other responders. |
+| DNS | Alpha | A client resolves host names, with servers set by hand or learned from DHCPv4. The server answers LAN clients over UDP, TCP, TLS and HTTPS: it forwards, caches, and serves local names from static entries, DHCPv4 leases and mDNS. Entries can also block names, alias them, or send a domain to its own server. Not yet run on a device. |
+| mDNS | Alpha | `mdns` module: an API for protocols to publish hosts and DNS-SD services on one link over IPv4 and IPv6, with probing, conflict reporting, announcements and goodbyes. Protocols can also look up records and browse services on a link. Users can announce their own services at `/protocol/mdns/service`. Configured at `/protocol/mdns/server`. Checked with avahi on Linux, python-zeroconf on Windows, and lookups on an ESP32-C6. |
 | NTP | Working | Time sync client; peer clock discipline over sync for nodes without NTP. |
 | TLS | Working | Windows/mbedTLS-backed streams, certificates, HTTPS server and client. |
 | WebSocket | Working | Server, used by the sync channel and the web app. |

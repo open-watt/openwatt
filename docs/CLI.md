@@ -80,16 +80,20 @@ recoverable plaintext. Missing secrets must be re-entered.
   changing it restarts the listener. Example: `/protocol/telnet/server/add name=console port=23`.
 - Secret `services` and DNS-server `protocols` getters return arrays. Their setters accept
   comma-separated values; setting DNS protocols replaces the previous selection.
-- DNS-server `protocols` takes `dns`, `dot`, `doh`, `llmnr`, `nbns` and `wins`. The setter ignores
-  any other value without an error, including `mdns`, which the DNS server no longer serves: a
+- DNS-server `protocols` takes `dns`, `dot` and `doh`. The setter ignores
+  any other value without an error, including `llmnr`, `nbns` and `wins`, which nothing answers yet, and `mdns`, which the DNS server no longer serves: a
   server configured with only `protocols=mdns` now has an empty selection and answers nothing. Drop
   `mdns` from existing `/protocol/dns/server` lines. Use `/protocol/mdns/server add name=local` to enable multicast DNS.
 - Only one local mDNS server can exist. Set `interfaces` to a comma-separated list of interfaces
   or leave it empty to allow any interface used by an advert. Set `hostname` to the device label
   without `.local`. Leaving it empty uses the system hostname when the server starts.
-  Restart the server after changing the system hostname. The server currently advertises
-  IPv6 addresses only. Modules can register adverts before the server starts. When the server
-  or link returns, it probes the names again before announcing them.
+  Restart the server after changing the system hostname. The server uses IPv6 on every link, and IPv4
+  on links that have an address at `/protocol/ip/address`. Windows and Linux builds don't fill that in
+  from the system, so add the interface's IPv4 address there for IPv4. Modules can register adverts
+  before the server starts. When the server or link returns, it probes the names again before
+  announcing them.
+- The DNS server ignores protocols unavailable in the build. DNS over UDP answers on IPv4 and, when
+  built, IPv6. DNS over TCP, DoT and DoH listen on IPv4 only. DoT requires TLS and DoH the HTTP server.
 - TCP-client `remote` returns the configured hostname or the live typed network address.
 - TLS-stream `remote` returns and exports the configured hostname or numeric endpoint, including its port.
 - HTTP-server, MQTT-broker and TLS `certificates` getters return arrays of certificate names.
@@ -1378,6 +1382,50 @@ service 0000FFF0-0000-1000-8000-00805F9B34FB  handles 0x0008-0xFFFF
   0x000D  0x000C  -       --CW----  0000FFF2-0000-1000-8000-00805F9B34FB
 ```
 
+### `/protocol/mdns/service`
+
+Announces a DNS-SD service on one link, on behalf of this device. It needs a running
+`/protocol/mdns/server` that covers the interface.
+
+| Property | Meaning |
+|---|---|
+| `interface` | Link to announce on. Required. |
+| `service-type` | Service type without `.local`, ending in `._tcp` or `._udp`. Required. |
+| `port` | Port the service listens on. Required. |
+| `instance` | Name people see. Defaults to the system hostname. |
+| `txt` | Comma-separated `key=value` strings that describe the service. |
+
+An entry is running once its name is accepted, and stops running while the server or the link is down.
+If the name is already in use, on this device or another, the status says so and the entry tries again
+later. Set a different `instance` to resolve it.
+
+```
+/protocol/mdns/service/add name=web interface=eth0 instance="Garage controller" service-type=_http._tcp port=80 txt=path=/
+```
+
+### `/protocol/mdns/adverts`
+
+Lists every host and service this device announces, including those added by other modules such as
+Matter, with its interface, status, port and host. The status is `announced`, `probing` while the name
+is being checked, `conflict` if it is already in use, or `waiting` if the server or link is down.
+
+### `/protocol/mdns/browse`
+
+`/protocol/mdns/browse type=<service> interface=<interface> [timeout=<duration>]` lists the instances
+of a DNS-SD service type, given without `.local`.
+
+Each record prints as it arrives, with its name, remaining lifetime in seconds, type and value. A
+lifetime of `0` means the record is being withdrawn. Records a device adds to its reply are shown as
+well, so one browse often gives the host, port and addresses too. Repeated answers print again.
+
+The command ends after `timeout`, which defaults to `3s`. `timeout=0s` keeps listening until Ctrl+C.
+It needs a running `/protocol/mdns/server` that covers the interface, and waits until the timeout if
+there is none.
+
+```
+/protocol/mdns/browse type=_matterc._udp interface=eth0
+```
+
 ### `/protocol/ip/*`
 
 IP configuration for the in-tree network stack. On desktop hosts the kernel's
@@ -1468,6 +1516,80 @@ and retries. Retaining local configuration does not establish upstream reachabil
 /ping address=fe80::1 iface=eth0
 /protocol/ip/pool6/add name=upstream prefix=fd00:12:34::/48
 /protocol/ip/pool6/add name=site pool=upstream prefix=::/56
+```
+
+### `/protocol/dns`
+
+Resolves host names. Built with `dns_client`, which needs IPv4. On the in-tree IP stack, TCP
+clients such as MQTT, HTTP and Modbus TCP use it when their remote is a name;
+desktop hosts use the operating system's resolver for those.
+
+- `set servers=<address>[,<address>...]` names up to four DNS servers, IPv4 or
+  IPv6, each with an optional port. They replace any learned from DHCPv4, which
+  keeps the first two of each lease. Put it
+  in the startup configuration to keep it.
+- `lookup <hostname> [ipv6=yes]` prints the addresses of a name. It asks each
+  server in turn, twice, waiting 2 seconds for a reply the first time and 4 the
+  second. Servers that let a query time out in the last 5 minutes are asked last.
+
+`.local` names are asked for over multicast DNS instead, on every running Ethernet-like interface for up
+to 3 seconds. This needs a `/protocol/mdns/server` but no DNS server, and only finds devices that use
+multicast DNS over IPv6; they may still answer with an IPv4 address.
+
+```
+/protocol/dns/set servers=192.168.1.1,1.1.1.1
+/protocol/dns/lookup example.com
+```
+
+`/protocol/dns/server` answers other devices, using the servers above for names it does not know.
+Built with `dns_server`.
+
+| Property | Default | Meaning |
+|---|---|---|
+| `interface` | none | Answer only clients on this interface. Where the host's own IP stack is used, that leaves out TCP and `dot` clients, whose interface is unknown. Without it, private addresses and directly connected subnets are answered and everyone else is ignored. |
+| `protocols` | `dns` | `dns` (UDP and TCP port 53), `dot` (DNS over TLS, port 853), `doh` (DNS over HTTPS). |
+| `domain` | `lan` | Domain of the local names. |
+| `cache-size` | `128` | Replies kept, for as long as their records allow; 0 keeps none. |
+| `certificates` | none | Certificates for `dot`, which needs at least one. |
+| `doh-server` | none | HTTP server that carries `doh`, which needs one. Anyone who can reach it may ask. |
+| `doh-uri` | `/dns-query` | Path that answers. |
+
+These names are answered locally, forwards and in reverse: entries in `/protocol/dns/static`, the
+hostnames of DHCPv4 leases, this device's hostname and `localhost`. A name without dots belongs to
+`domain`, and is found with or without it. Unknown names in `domain`, single-label names, `.local` and
+the addresses of private networks are never sent to an outside server.
+
+With `/protocol/mdns/server` running, other `.local` names are asked for over multicast DNS, so devices
+that only speak plain DNS can find them. Only the client's own network is asked. A DoH client's network
+is not known, so it is answered from all of them. Link-local IPv6 addresses are left out, and a name
+nobody answers within 3 seconds gets an empty reply. So does a question for anything but an address.
+
+Each `/protocol/dns/static` entry takes a `hostname` and one of these:
+
+| Property | Meaning |
+|---|---|
+| `address` | The name has this IPv4 or IPv6 address. Add an entry for each address. |
+| `alias` | The name is another name for this one, which may be local, `.local` or public. |
+| `server` | Ask this DNS server about the name, on port 53 unless another is given. Add an entry for each server, up to four. |
+| `blocked` | With `yes`, the name does not exist. |
+
+`subdomains=yes` makes the entry cover every name below `hostname` as well. An entry for exactly the
+name asked for decides first, then DHCP leases and this device's own names, then the entry with the
+longest `hostname` above it. This device's own lookups follow these entries too, except on desktop
+hosts, where only `/protocol/dns/lookup` does.
+
+A kept reply is only reused while the same `server` entries apply to its name. Replies from the servers
+in `/protocol/dns/set` stay when that list changes; flush the cache to drop them.
+
+- `/protocol/dns/cache/print` lists the replies kept, and `/protocol/dns/cache/flush` drops them.
+
+```
+/protocol/dns/server/add name=dns interface=bridge1
+/protocol/dns/static/add name=nas hostname=nas address=192.168.1.20
+/protocol/dns/static/add name=files hostname=files alias=nas
+/protocol/dns/static/add name=ads hostname=ads.example subdomains=yes blocked=yes
+/protocol/dns/static/add name=office hostname=corp.example subdomains=yes server=10.0.0.53
+/protocol/dns/static/add name=office-reverse hostname=10.in-addr.arpa subdomains=yes server=10.0.0.53
 ```
 
 ### DHCPv4

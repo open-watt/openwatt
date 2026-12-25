@@ -21,6 +21,14 @@ import manager.console;
 
 import protocol.ip;
 
+// The in-tree stack has no system resolver to call.
+version (UseInternalIPStack) version (dns_client) version = OwnResolver;
+version (OwnResolver)
+{
+    import protocol.dns.client;
+    import protocol.ip.client : parse_host_port;
+}
+
 import router.iface : BaseInterface;
 public import router.stream;
 
@@ -124,6 +132,9 @@ nothrow @nogc:
 
     // API...
 
+    final inout(BaseInterface) ingress_iface() inout pure
+        => _conn ? _conn.ingress_iface : null;
+
     // a TCP connection has no rate of its own; the first hop bounds it, so report the egress link
     final override ulong tx_link_speed() const
     {
@@ -165,20 +176,33 @@ nothrow @nogc:
         {
             assert(_host, "No remote set for TCP stream!");
 
-            AddressInfo addr_info;
-            addr_info.family = AddressFamily.ipv4;
-            addr_info.sock_type = SocketType.stream;
-            addr_info.protocol = Protocol.tcp;
-            AddressInfoResolver results;
-            get_address_info(_host[], _port ? _port.tstring : null, &addr_info, results);
-            if (!results.next_address(addr_info))
+            version (OwnResolver)
+            {
+                SysTime now = getSysTime();
+                if (_resolve || now < _last_retry + seconds(5))
+                    return CompletionStatus.continue_;
+                _last_retry = now;
+                ushort port;
+                _resolve = dns_resolve(parse_host_port(_host[], port), AddressFamily.ipv4, &on_resolved);
                 return CompletionStatus.continue_;
-            _remote = addr_info.address;
+            }
+            else
+            {
+                AddressInfo addr_info;
+                addr_info.family = AddressFamily.ipv4;
+                addr_info.sock_type = SocketType.stream;
+                addr_info.protocol = Protocol.tcp;
+                AddressInfoResolver results;
+                get_address_info(_host[], _port ? _port.tstring : null, &addr_info, results);
+                if (!results.next_address(addr_info))
+                    return CompletionStatus.continue_;
+                _remote = addr_info.address;
 
-            // apply explicit port if assigned
-            if (_port != 0)
-                update_port(_remote, _port);
-            mark_set!(typeof(this), "remote_address")();
+                // apply explicit port if assigned
+                if (_port != 0)
+                    update_port(_remote, _port);
+                mark_set!(typeof(this), "remote_address")();
+            }
         }
 
         // initiate the connection; completion arrives asynchronously via on_event
@@ -203,6 +227,12 @@ nothrow @nogc:
 
     final override CompletionStatus shutdown()
     {
+        version (OwnResolver)
+        {
+            if (_resolve)
+                dns_cancel(_resolve);
+            _resolve = null;
+        }
         if (_host)
         {
             _remote = InetAddress();
@@ -264,11 +294,31 @@ private:
     ushort _port;
     SysTime _last_retry;
     String _host;
+    version (OwnResolver)
+        DNSRequest* _resolve;
 
     bool _keep_enable = false;
     int _keep_count = 10;
     Duration _keep_idle;
     Duration _keep_interval;
+
+    version (OwnResolver)
+    void on_resolved(const(InetAddress)[] addresses)
+    {
+        _resolve = null;
+        if (!addresses.length)
+        {
+            log.warning("no address found for ", _host);
+            return;
+        }
+        ushort port = _port;
+        if (!port)
+            parse_host_port(_host[], port);
+        _remote = addresses[0];
+        update_port(_remote, port);
+        mark_set!(typeof(this), "remote_address")();
+        _last_retry = SysTime(); // startup connects on its next pass
+    }
 
     Page* provide_tx_page(ref const TxRequest req, out TxStatus status)
     {
