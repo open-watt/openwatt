@@ -1682,11 +1682,12 @@ private Variant device_display_value(const(Element)* e)
     return value;
 }
 
-static if (has!"automation" || has!"mqtt") unittest
+unittest
 {
     // A second application startup fails on Windows, regardless of test order.
     auto app = create_application();
     scope(exit) shutdown_application();
+    test_record_stage(app.devices);
     version (automation) test_timer_release(app);
     version (mqtt)
     {

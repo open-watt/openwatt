@@ -135,6 +135,199 @@ private:
 CommitScope open_commit()
     => CommitScope(0);
 
+// records of several elements held apart from their stores until they publish together; add an element's records consecutively
+struct RecordStage
+{
+nothrow @nogc:
+
+    @disable this(this);
+
+    ~this()
+    {
+        clear();
+    }
+
+    // memory ran short: add dropped all it held, or publish left an element unknown. Add no more until clear()
+    bool failed() const pure
+        => _failed;
+
+    // a null v is a gap from t; returns why v was refused, null = held or failed
+    const(char)[] add(Element* e, ref const Variant v, SysTime t)
+    {
+        Scalar s;
+        const(void)[] record;
+        bool gap = v.isNull;
+        if (!gap)
+        {
+            if (const(char)[] error = unbox_record(v, *e.data_format, s, record))
+                return error;
+        }
+        if (!_held)
+            _held = alloc!Held();
+        Held* h = _held;
+        // the most one record takes, checked before anything changes
+        if (!h || !reserve(h.times, h.count + 1) || !reserve(h.data, h.used + run_words + words_through(0, record.length, true)))
+        {
+            clear();
+            _failed = true;
+            return null;
+        }
+
+        EID node = e.ensure_eid();
+        Run* run = cast(Run*)(h.data.ptr + h.run);
+        if (!h.used || gap || !run.words || run.count == ushort.max || run.node != node || run.format != e.format)
+        {
+            h.run = h.used;
+            run = cast(Run*)(h.data.ptr + h.run);
+            run.node.raw = node.raw;
+            run.words = 0;
+            run.count = 0;
+            run.format = e.format;
+        }
+
+        bool text = !gap && e.data_format.is_text;
+        size_t at = text ? run.words * ulong.sizeof : run.count * record.length;
+        ++run.count;
+        run.words = words_through(at, record.length, text);
+        h.used = cast(uint)(h.run + run_words) + run.words;
+        h.times[h.count++] = t.ticks;
+        ubyte* p = cast(ubyte*)(run + 1) + at;
+        if (text)
+        {
+            *cast(uint*)p = cast(uint)record.length;
+            p += uint.sizeof;
+        }
+        p[0 .. record.length] = cast(const(ubyte)[])record;
+        return null;
+    }
+
+    // every record applies before any subscriber runs; those their element does not admit are dropped.
+    // a text or wide value that finds no memory leaves its element unknown, never at an older value beside newer ones
+    void publish(Subscriber who = null)
+    {
+        import manager : resolve_element;
+
+        if (!_held)
+            return;
+        Held* held = _held;
+        held.next = g_lent;
+        g_lent = held;
+        _held = null;
+
+        begin_commit();
+        const(SysTime)* time = cast(const(SysTime)*)held.times.ptr;
+        Element* advanced;
+        for (size_t at = 0; at < held.used; )
+        {
+            const(Run)* run = cast(const(Run)*)(held.data.ptr + at);
+            at += run_words + run.words;
+            const(SysTime)[] times = time[0 .. run.count];
+            time += run.count;
+
+            Element* e = resolve_element(run.node);
+            if (!e || e.format != run.format)
+                continue;
+            // once one record is newer the rest follow it: times may step back, and the wire's are too coarse to order them
+            size_t stale;
+            if (e !is advanced)
+                while (stale < times.length && !e.admits(times[stale]))
+                    ++stale;
+            if (stale == times.length)
+                continue;
+            advanced = e;
+
+            bool stored = true;
+            const(void)* records = run + 1;
+            if (!run.words)
+                e.invalidate(times[0], who);
+            else if (e.data_format.is_text)
+            {
+                for (size_t i = 0; stored && i < times.length; ++i)
+                {
+                    uint length = *cast(const(uint)*)records;
+                    if (i >= stale)
+                        stored = e.write_text_sample((cast(const(char)*)records)[uint.sizeof .. uint.sizeof + length], times[i], who);
+                    records += words_through(0, length, true) * ulong.sizeof;
+                }
+            }
+            else
+            {
+                size_t stride = e.data_format.stride;
+                stored = e.store_changes(records[stale * stride .. times.length * stride], times[stale .. $], who) || e.data_format.is_scalar;
+            }
+            if (!stored)
+            {
+                // from its last update, so the lost value is admitted when it comes again
+                e.invalidate(e.last_update, who);
+                e._status |= Element.Flags.unrecorded;
+                _failed = true;
+            }
+        }
+        end_commit();
+    }
+
+    void clear()
+    {
+        if (_held)
+            free(_held);
+        _held = null;
+        _failed = false;
+    }
+
+private:
+    // heads its records in Held.data: none for a gap, fixed strides packed, text as a uint length and the characters from an 8-byte boundary
+    struct Run
+    {
+        EID node;
+        uint words;
+        ushort count;
+        FormatId format;
+    }
+
+    enum run_words = Run.sizeof / ulong.sizeof;
+
+    struct Held
+    {
+        ulong[] data;
+        ulong[] times;          // SysTime ticks
+        uint used;              // of data
+        uint count;             // of times
+        uint run;               // the last run's place in data
+        Held* next;
+
+    nothrow @nogc:
+        ~this()
+        {
+            free(data);
+            free(times);
+        }
+    }
+
+    Held* _held;
+    bool _failed;
+
+    // an Array cannot report that it failed to grow
+    static bool reserve(ref ulong[] buffer, size_t need)
+    {
+        if (need <= buffer.length)
+            return true;
+        version (unittest)
+        {
+            if (g_fail_stage_alloc)
+                return false;
+        }
+        size_t capacity = buffer.length * 2;
+        void[] grown = realloc(buffer, (capacity < need ? need : capacity) * ulong.sizeof);
+        if (!grown.ptr)
+            return false;
+        buffer = cast(ulong[])grown;
+        return true;
+    }
+
+    static uint words_through(size_t at, size_t length, bool text) pure
+        => cast(uint)((at + length + (text ? uint.sizeof : 0) + ulong.sizeof - 1) / ulong.sizeof);
+}
+
 struct Subscription
 {
     Subscriber callback;
@@ -429,9 +622,16 @@ nothrow @nogc:
         }
     }
 
+    // Whether a remote's record from t supersedes what is held. Only a lost value may come again at last_update itself, as it
+    // may share that time with the last record stored. A gap the source reported refuses it: accepting there would let
+    // peers that relay in a ring pass one value and gap around for ever.
+    bool admits(SysTime t) const pure
+        => t > last_update || (t == last_update && !has_value && (_status & Flags.unrecorded));
+
     // The value stops being known at `t`: history ends there, and the element reads as unset until its next sample.
     void invalidate(SysTime t = getSysTime(), Subscriber who = null)
     {
+        _status &= ~Flags.unrecorded;
         if (!has_value && _last_update != SysTime())
             return;     // already unknown, since _last_update
         if (has_value && !_history && _sync_peers)
@@ -445,7 +645,7 @@ nothrow @nogc:
             _history.end_tail(data_format.clock ? data_format.clock.from_wall(_last_update) : unix_time_ns(_last_update) / 1000);
         release_register();
         _latest.u = 0;
-        _status = cast(ubyte)((_status & ~Flags.unrecorded) | Flags.unset);
+        _status |= Flags.unset;
         mark_dirty();
 
         SampleUpdate update;
@@ -633,23 +833,8 @@ public:
     bool store_record(const(void)[] record, SysTime t = getSysTime(), Subscriber who = null)
     {
         debug assert(record.length == data_format.stride);
-        if (data_format.is_scalar)
-        {
-            Scalar s;
-            s.u = 0;
-            s.raw[0 .. data_format.stride] = cast(const(ubyte)[])record;
-            if (held_repeat(s.raw == _latest.raw, t))
-                return true;
-        }
-        else
-        {
-            assert(data_format.is_wide, "dynamic and non-pod records need their own entry");
-            if (held_repeat(tail_equals(record), t))
-                return true;
-        }
         SysTime[1] time = t;
-        SampleUpdate update = SampleUpdate(&this, record, time[], null, who);
-        return commit_update(update, false) != 0;
+        return store_changes(record, time[], who);
     }
 
     size_t store_samples(T, TB)(const(T)[] samples, const(TB)[] times, Subscriber who = null)
@@ -1014,7 +1199,7 @@ private:
     {
         unset        = 1 << 5,  // no value: never had one if _last_update is unset, else unknown since then
         dirty_listed = 1 << 6,
-        unrecorded   = 1 << 7,  // the scalar register holds a value history could not record
+        unrecorded   = 1 << 7,  // history could not record the latest value: a scalar register holds it, or with unset it is lost
     }
 
     ubyte[max_bindings] _bindings;
@@ -1048,31 +1233,17 @@ private:
     }
 
     // returns as write_sample does; a value the element cannot hold sets `error`, and trying it again would not help
+    pragma(inline, false)
     bool update_typed_series(ref const Variant v, SysTime timestamp, Subscriber who, out const(char)[] error)
     {
-        if (data_format.is_text)
-        {
-            if (v.isString)
-                return store_sample(v.asString(), timestamp, who);
-            error = "incompatible value";
-            return true;
-        }
-        if (data_format.is_wide)
-        {
-            if (v.isBuffer)
-            {
-                const(void)[] b = v.asBuffer;
-                if (b.length == data_format.stride)
-                    return store_record(b, timestamp, who);
-            }
-            error = "incompatible value";
-            return true;
-        }
         Scalar s;
-        error = unbox_scalar_checked(v, *data_format, s);
+        const(void)[] record;
+        error = unbox_record(v, *data_format, s, record);
         if (error)
             return true;
-        return store_record(s.raw[0 .. data_format.stride], timestamp, who);
+        if (data_format.is_text)
+            return store_sample(cast(const(char)[])record, timestamp, who);
+        return store_record(record, timestamp, who);
     }
 
     // Boxed values only serve subscriber payloads; unwatched elements never box.
@@ -1116,10 +1287,34 @@ private:
         return true;
     }
 
-    bool tail_equals(const(void)[] record) const pure
+    bool is_latest(const(void)[] record) const pure
     {
-        const(void)[] tail = tail_record();
-        return tail && cast(const(ubyte)[])tail == cast(const(ubyte)[])record;
+        const(void)[] latest = data_format.is_scalar ? _latest.raw[0 .. record.length] : tail_record();
+        return cast(const(ubyte)[])latest == cast(const(ubyte)[])record;
+    }
+
+    // records after the first are changes already; false when an allocation kept some out of history
+    bool store_changes(const(void)[] records, const(SysTime)[] times, Subscriber who)
+    {
+        size_t stride = data_format.stride;
+        if (held_repeat(is_latest(records[0 .. stride]), times[0]))
+        {
+            records = records[stride .. $];
+            times = times[1 .. $];
+            if (times.empty)
+                return true;
+        }
+        // when history cuts them short the rest is offered again, so a scalar still ends at the newest value
+        size_t stored;
+        do
+        {
+            SampleUpdate update = SampleUpdate(&this, records, times, null, who);
+            stored = commit_update(update, times.length > 1);
+            records = records[stored * stride .. $];
+            times = times[stored .. $];
+        }
+        while (stored && !times.empty);
+        return times.empty;
     }
 
     size_t commit_update(ref SampleUpdate update, bool batch)
@@ -1213,7 +1408,7 @@ private:
             set_text_register(handle ? handle.move : v.make_string());
             mark_dirty();
         }
-        _status &= ~Flags.unset;
+        _status &= ~(Flags.unset | Flags.unrecorded);
         _last_update = t;
 
         SampleUpdate update;
@@ -1666,6 +1861,25 @@ private:
     }
 }
 
+// v as the record f describes, or a text's characters; it borrows v, or s for a scalar. Null = accepted
+pragma(inline, false)
+private const(char)[] unbox_record(ref const Variant v, ref const DataFormat f, ref Scalar s, out const(void)[] record)
+{
+    if (f.is_scalar)
+    {
+        const(char)[] error = unbox_scalar_checked(v, f, s);
+        record = s.raw[0 .. f.stride];
+        return error;
+    }
+    if (f.is_text && v.isString)
+        record = v.asString;
+    else if (f.is_wide && v.isBuffer && v.asBuffer.length == f.stride)
+        record = v.asBuffer;
+    else
+        return "incompatible value";
+    return null;
+}
+
 bool sample_to_double(ref const Variant v, out double value)
 {
     if (v.isBool)
@@ -1744,6 +1958,7 @@ __gshared Array!ElementLifecycleHandler _on_element_lifecycle;
 __gshared Array!(Element*) g_historical_elements;
 __gshared uint g_commit_depth;
 __gshared Array!SampleUpdate g_pending_updates;
+__gshared RecordStage.Held* g_lent;         // published stages, borrowed by pending updates until they deliver
 __gshared Delivery* g_delivery;
 
 struct Delivery
@@ -1807,6 +2022,11 @@ void flush_pending(SampleUpdate* immediate = null)
     }
     --g_commit_depth;
     g_delivery = null;
+    while (RecordStage.Held* held = g_lent)
+    {
+        g_lent = held.next;
+        free(held);
+    }
 }
 
 void notify_owner(ref SampleUpdate update)
@@ -1913,6 +2133,7 @@ version (unittest)
 {
     private __gshared bool g_fail_heap_grow;
     private __gshared bool g_fail_bucket_alloc;
+    private __gshared bool g_fail_stage_alloc;
 
     // byte-level RLE test codec: [run u8][value u8]*; enough to exercise pack/reconstitute
     private __gshared bool g_rle_codec_on;
@@ -3126,6 +3347,276 @@ unittest
     changing.teardown();
 
     // TODO: regular-series test returns once regular write_records() and rate-aware tick() are built
+}
+
+version (unittest)
+package void test_record_stage(ref DeviceTable devices)
+{
+    import urt.time : from_unix_time_ns;
+
+    static immutable DataFormat f64_held = DataFormat(ValueType.f64, SeriesKind.held);
+    DataFormat text_held = DataFormat(ValueType.char_, SeriesKind.held);
+    text_held.count = 0;
+    DataFormat key_held = DataFormat(ValueType.u8, SeriesKind.held);
+    key_held.count = 32;
+
+    static SysTime ms(long t)
+        => from_unix_time_ns(t * 1_000_000);
+
+    Element* power, energy, label, key;
+    {
+        DeviceBuilder builder = devices.create("stage-test");
+        power = builder.element("power", register_format(f64_held));
+        energy = builder.element("energy", register_format(f64_held));
+        label = builder.element("label", register_format(text_held));
+        key = builder.element("key", register_format(key_held));
+    }
+
+    static struct Observer
+    {
+    nothrow @nogc:
+        Element* power, energy;
+        RecordStage* stage;
+        double expect_power, expect_energy;
+        double[8] seen;
+        double previous;
+        uint updates, records, gaps;
+
+        void receive(ref const SampleUpdate update)
+        {
+            ++updates;
+            if (update.event == SeriesEvent.gap)
+            {
+                ++gaps;
+                return;
+            }
+            assert(power.latest_record.f64_ == expect_power && energy.latest_record.f64_ == expect_energy);
+            previous = update.previous.isNull ? -1 : update.previous.asDouble;
+            foreach (i; 0 .. update.count)
+                seen[records++] = update.box(i).asDouble;
+            if (stage)
+                stage.clear();
+        }
+
+        void expect(double p, double e)
+        {
+            expect_power = p;
+            expect_energy = e;
+            updates = records = gaps = 0;
+        }
+    }
+    Observer observer = Observer(power, energy);
+    power.subscribe(&observer.receive);
+    energy.subscribe(&observer.receive);
+
+    RecordStage stage;
+    static void hold(T)(ref RecordStage stage, Element* e, T v, long t)
+    {
+        Variant boxed = Variant(v);
+        const(char)[] error = stage.add(e, boxed, ms(t));
+        assert(error is null);
+    }
+
+    observer.expect(1, 10);
+    begin_commit();
+    power.write_sample(1.0, ms(1));
+    energy.write_sample(10.0, ms(1));
+    end_commit();
+
+    // held records are visible nowhere, and dropping them leaves nothing behind
+    uint swept;
+    void count_swept(ref Element) nothrow @nogc { ++swept; }
+    sweep_dirty(&count_swept);
+    swept = 0;
+    power.ensure_history();
+    Cursor feed = power.open_series_cursor(1);
+    observer.expect(1, 10);
+    hold(stage, power, 2.0, 2);
+    hold(stage, energy, 20.0, 2);
+    assert(power.latest_record.f64_ == 1 && power.last_update == ms(1) && power.record_count == 1 && !feed.pending);
+    assert(energy.latest_record.f64_ == 10 && !energy.has_history && observer.updates == 0);
+    stage.clear();
+    stage.publish();
+    sweep_dirty(&count_swept);
+    assert(observer.updates == 0 && swept == 0 && power.record_count == 1);
+
+    // every element advances before any subscriber runs, each with one update carrying its slice;
+    // a repeat of the current value records nothing, and an element without a store gains none
+    Variant refused = Variant("volts");
+    assert(stage.add(power, refused, ms(2)) == "incompatible value");
+    hold(stage, power, 1.0, 2);
+    hold(stage, power, 2.0, 3);
+    hold(stage, power, 3.0, 3);
+    hold(stage, label, "a label longer than a Variant embeds", 3);
+    hold(stage, label, "b", 3);
+    ubyte[32] bytes = 7;
+    hold(stage, key, cast(const(void)[])bytes[], 3);
+    hold(stage, energy, 30.0, 3);
+    observer.expect(3, 30);
+    observer.stage = &stage;    // a session may die under delivery; what it published is still lent
+    stage.publish();
+    observer.stage = null;
+    assert(observer.updates == 2 && observer.records == 3);
+    assert(power.record_count == 3 && power.last_update == ms(3) && !energy.has_history);
+    assert(label.text_value == "b" && cast(const(ubyte)[])key.tail_record() == bytes[]);
+    RecordBlock fed = feed.next(8);
+    assert(fed.count == 2 && fed.get!double(0) == 2.0 && fed.get!double(1) == 3.0);
+    power.close_series_cursor(feed);
+
+    // inside a caller's scope the slices stay lent until that scope closes
+    begin_commit();
+    hold(stage, power, 4.0, 4);
+    hold(stage, power, 5.0, 5);
+    observer.expect(5, 30);
+    stage.publish();
+    hold(stage, power, 99.0, 99);
+    stage.clear();
+    assert(observer.updates == 0 && power.latest_record.f64_ == 5);
+    assert(g_pending_updates[0].records.ptr is &g_lent.data[2]);
+    end_commit();
+    assert(observer.updates == 1 && observer.records == 2 && observer.seen[0] == 4 && observer.seen[1] == 5);
+    assert(observer.previous == 3);
+
+    // a gap keeps its place, and a value in the same millisecond still follows it
+    Variant unknown;
+    hold(stage, power, 6.0, 6);
+    stage.add(power, unknown, ms(7));
+    hold(stage, power, 7.0, 7);
+    observer.expect(7, 30);
+    stage.publish();
+    assert(observer.updates == 3 && observer.gaps == 1 && power.latest_record.f64_ == 7);
+    SysTime gap_start;
+    assert(power.record_count == 7 && power.gap_before(6, gap_start) && gap_start == ms(7));
+
+    // a local write made meanwhile lands at once; what the stage holds from before it is dropped
+    hold(stage, power, 8.0, 8);
+    hold(stage, power, 9.0, 10);
+    observer.expect(50, 30);
+    power.write_sample(50.0, ms(9));
+    assert(observer.updates == 1);
+    observer.expect(9, 30);
+    stage.publish();
+    assert(observer.updates == 1 && observer.records == 1 && observer.seen[0] == 9 && observer.previous == 50);
+    assert(power.record_count == 9);
+
+    // an armed element takes its store and enlists on publish; a slice past the bucket and the
+    // ceiling evicts as any write does, and a lapped cursor says so
+    power.retention(0, 300);
+    Cursor lapped = power.open_series_cursor(ulong.max, true);
+    ulong before = power.record_count;
+    energy.sync_arm();
+    foreach (i; 0 .. 200)
+        hold(stage, power, 100.0 + i, 100 + i);
+    hold(stage, energy, 31.0, 100);
+    power.unsubscribe(&observer.receive);
+    sweep_dirty(&count_swept);
+    swept = 0;
+    observer.expect(299, 31);
+    stage.publish();
+    foreach (i; 200 .. 600)
+        hold(stage, power, 100.0 + i, 100 + i);
+    sweep_dirty(&count_swept);
+    assert(swept == 2 && energy.has_history && energy.record_count == 2);
+    stage.publish();
+    assert(power.record_count == before + 600 && power.latest_record.f64_ == 699);
+    RecordBlock late = lapped.next(1);
+    assert(late.lost && late.get!double(0) == 100.0 + late.lost);
+    power.close_series_cursor(lapped);
+    energy.sync_disarm();
+
+    // a run past what its count holds goes on in another
+    before = power.record_count;
+    foreach (i; 0 .. 70_000)
+        hold(stage, power, 700.0 + i, 700 + i);
+    hold(stage, label, "stale", 2);
+    hold(stage, label, "after a stale one", 700);
+    stage.publish();
+    assert(power.record_count == before + 70_000 && power.latest_record.f64_ == 70_699 && label.text_value == "after a stale one");
+
+    // times that step back inside a stage all land, across a gap too, and a record from before it began does not
+    before = power.record_count;
+    hold(stage, power, 1.0, 100_000);
+    stage.publish();
+    static immutable long[6] walk = [99_000, 100_100, 100_050, 100_020, 100_010, 100_200];
+    foreach (i, t; walk)
+    {
+        if (i == 4)
+            stage.add(power, unknown, ms(100_100));
+        hold(stage, power, 2.0 + i, t);
+    }
+    stage.publish();
+    assert(power.record_count == before + 6 && power.latest_record.f64_ == 7 && power.last_update == ms(100_200));
+    foreach (i, t; walk[1 .. $])
+    {
+        RecordBlock landed = power.read_records(before + 1 + i, 1);
+        assert(landed.get!double(0) == 3.0 + i && landed.time(0) == ms(t));
+    }
+    assert(power.gap_before(before + 4, gap_start) && gap_start == ms(100_100));
+
+    // cut short by a failed allocation: history keeps a prefix, a scalar ends at its newest value, and text and wide values at none
+    static immutable long[4] apart = [200_000, 200_001, 9_000_000, 200_002];
+    label.ensure_history();
+    before = power.record_count;
+    ulong labels = label.record_count;
+    static immutable string[4] words = ["one", "two", "three", "four"];
+    power.subscribe(&observer.receive);
+    observer.expect(4, 31);
+    foreach (i, t; apart)
+        hold(stage, power, 1.0 + i, t);
+    foreach (i, t; apart)
+        hold(stage, label, words[i], t);
+    key.ensure_history();
+    ubyte[32] other = 8;
+    hold(stage, key, cast(const(void)[])other[], apart[2]);
+    g_fail_bucket_alloc = true;
+    stage.publish();
+    g_fail_bucket_alloc = false;
+    assert(power.record_count == before + 2 && power.latest_record.f64_ == 4 && power.last_update == ms(200_002));
+    assert(observer.records == 4 && observer.seen[0 .. 4] == [1.0, 2.0, 3.0, 4.0]);
+    assert(label.record_count == labels + 2 && !label.has_value && label.last_update == ms(200_001));
+    assert(stage.failed && !key.has_value && key.last_update == ms(3));
+    // only a lost value is admitted at the last update, until something lands or the source reports a gap
+    assert(label.admits(ms(200_001)) && !label.admits(ms(200_000)) && key.admits(ms(3)) && !power.admits(ms(200_002)));
+    label.invalidate(ms(200_001));
+    assert(!label.admits(ms(200_001)) && label.admits(ms(200_002)));
+    // sent again, what was lost lands
+    stage.clear();
+    hold(stage, label, words[3], 200_002);
+    hold(stage, key, cast(const(void)[])other[], apart[2]);
+    stage.publish();
+    assert(!stage.failed && label.text_value == "four" && cast(const(ubyte)[])key.tail_record() == other[]);
+    hold(stage, power, 4.0, 200_003);
+    stage.publish();
+    assert(power.record_count == before + 3 && observer.records == 5);
+
+    // out of memory while holding: all of it goes, whichever element met the shortage
+    hold(stage, energy, 40.0, 300_000);
+    g_fail_stage_alloc = true;
+    for (uint i; !stage.failed; ++i)
+    {
+        assert(i < 100);
+        hold(stage, power, 41.0 + i, 300_000 + i);
+    }
+    g_fail_stage_alloc = false;
+    stage.publish();
+    assert(stage.failed && observer.records == 5 && energy.latest_record.f64_ == 31 && power.latest_record.f64_ == 4);
+    stage.clear();
+    power.unsubscribe(&observer.receive);
+
+    // an element that dies or changes format loses its own records and nobody else's
+    hold(stage, label, "stale", 10_000_000);
+    hold(stage, power, 1.0, 10_000_000);
+    hold(stage, energy, 32.0, 10_000_000);
+    label.format = register_format(f64_held);
+    EID dead = power.eid;
+    power.teardown();
+    devices.container(dead.container).element_ids.release(dead.index);
+    observer.expect(0, 32);
+    energy.unsubscribe(&observer.receive);
+    stage.publish();
+    assert(!label.has_value && energy.latest_record.f64_ == 32);
+    assert(!g_lent);
+    sweep_dirty(&count_swept);
 }
 
 unittest

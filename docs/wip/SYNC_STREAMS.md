@@ -83,15 +83,21 @@ reads, where a point read is the latest record and a held window starts with the
 - Sync rides RDP sessions, so every transport is reliable and ordered and a lost frame is the
   layer's to repair. The shared pin advances when the layer reports the increment's closing `res`
   delivered, never when a frame is merely accepted for sending.
-- The receiver stages an increment's records in each element's store past a published head, which
-  every reader (cursors, walks, `index_for_time`, the register, the dirty sweep) treats as the end.
-  Staged writes neither notify nor enlist in the dirty sweep, so a relay never forwards a partial
-  increment and a reader never sees one torn across elements. The closing `res` publishes: the head
-  advances over the staged records, the elements enlist, and one batch `SampleUpdate` per touched
-  element, carrying the increment's records, is delivered inside `open_commit()`. `previous` is the
-  record before the slice. A mirror element without a store gets a sync store to stage into.
-- A session that dies mid-increment truncates the staged records; the new session's first
-  increment carries the current state.
+- The receiver holds an increment's records in the peer's `RecordStage`, apart from the elements,
+  so no reader, sweep or container can meet a partial one and a mirror needs no store to receive.
+  The closing `res` publishes: inside one commit scope every record goes through the normal write
+  path, then subscribers run. Each element gets one batch `SampleUpdate` carrying its slice, with
+  `previous` the record before it; a gap splits the slice, and text arrives as one update per record.
+- A session that dies mid-increment clears the stage; the new session's first increment carries the
+  current state.
+- Memory can run out. A stage that cannot grow drops all it held and reports itself failed. Publishing
+  reserves nothing ahead, so a scalar still reaches its newest value, though history may lack records,
+  and a text or wide value that cannot be stored leaves its element unknown instead of at its old value.
+- A local write to a mirrored element meanwhile lands at once: its caller reads it back and it is
+  forwarded without waiting for the `res`. Publishing drops held records no newer than it, the rule
+  `merge_remote_value` applies today.
+- The stage holds a whole increment in memory (time plus record, 16 bytes for an f64), so the sender
+  bounds an increment's size, and a long backfill spans several.
 - Clients without stores (web, droid) buffer an increment's samples and apply them on its `res`.
 
 Increments do not depend on on-demand production (TODO.md, "Sync produces on demand"); they work
@@ -115,7 +121,7 @@ Each phase is one PR.
 | B1b | Held elements stream through cursors like point series; subscribing arms one record before the latest and marks the element touched, and `add` carries no value for an armed node. sync stores on first change with the sync ceiling; every new store over a held value starts with it as record 0; the shared pin; gaps sent as a null at their start; eviction below every pin when there are no floors. `encode_val` stays for a store-less element's register, and the val-queue repair rewinds held positions to their latest record (B2 deletes it). | `_pending_vals` coalescing, the value in armed `add`s, the re-push of every armed node |
 | B1c | Counters for sync stores (live, peak, created, freed, grown, bytes) on the `system` device once #849 lands; `lost` on `/sync/peer`. | |
 | B2a | One value path: a `once` sub answers each match with `val`s carrying the request's `seq`, bundled on the control plane, from one sample-frame encoder per encoding; a point read is the latest record, `from`/`to` a range from the record holding at `from`, `points` its span means. An armed sub's `from` seeds its position. `index_for_time` is exact. Protocol version 3. | `history_req`/`history` and the `history` capability, the value in `add`, `send_backfill` and the parked live cursor, the unarmed value retry, `SampleAggregator` |
-| B2b | Increments: the increment id in `seq` closed by `res`, the store's published head and staging, held delivery on receivers and clients, the pin advancing on delivery. | |
+| B2b | Increments: the increment id in `seq` closed by `res`, the receiver's `RecordStage`, held delivery on receivers and clients, the pin advancing on delivery. | |
 | B3 | Sync store release, the freelist and demotion, if B1c's counters justify the first two. | |
 | C | Logs as a text series, `LogSink` on a cursor, merged reads. | `log.d` retention and consumers, log sub verbs |
 
@@ -132,9 +138,8 @@ Each phase is one PR.
 
 ## Open
 
-- A local write to a mirrored element while an increment is staged appends after the staged
-  records and publishes with them, until a mirror forwards local writes to its authority instead
-  (the TODO at `merge_remote_value`).
+- How large an increment may grow before the sender closes it, and what a receiver does with one
+  that exceeds it.
 - Whether `res` for `model_set` keeps carrying the applied value, or only the outcome and the
   record's position, leaving the value to the feed.
 - The sync lag ceiling per platform.
