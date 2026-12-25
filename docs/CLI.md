@@ -369,12 +369,17 @@ seven commands:
 | `list` | `<scope>/list` | Returns an array containing every item name. |
 | `print` | `<scope>/print [--watch\|-w] [--json]` | Prints all items as a table, opens a live view, or returns structured output. |
 | `remove` | `<scope>/remove <name>` | Destroys an item. |
-| `reset` | `<scope>/reset [<name>] [<property> ...]` | Restores properties to defaults. With no item name, it applies across the collection. |
+| `reset` | `<scope>/reset [<name>] [<property> ...]` | Restores properties to defaults, on one item or across the collection. |
 | `set` | `<scope>/set <name> <property>=<value> [<property>=<value> ...]` | Changes one or more properties on an existing item. |
 
 The item name for `get`, `remove`, `reset`, and `set` is positional. For
 example, use `/log/sink/set serial disabled=true`, not
 `/log/sink/set name=serial disabled=true`.
+
+If the first word after `reset` is the name of an item, only that item is reset: the properties
+that follow, or all of them if there are none. Otherwise every word is a property, reset on each
+item that has it; a property of the collection's own type or of any item in it will do. An unknown
+word stops the whole command before anything changes.
 
 A removed item can take a while to shut down. Until it has, it is still listed and
 its name stays taken, but `set`, `reset`, and `remove` report `No such item`.

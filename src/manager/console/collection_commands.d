@@ -333,18 +333,36 @@ CommandState collection_reset_exec(ref Command, Session session, Scope* _scope, 
         }
     }
 
-    // TODO: first arg may not be an item name; it may be a property name applied to all items...
+    BaseObject item;
     if (args.length > 0 && collection.get(args[0].asString()))
     {
-        BaseObject item = find_item(session, collection, args[0].asString());
+        item = find_item(session, collection, args[0].asString());
         if (!item)
             return null;
-        reset_item(item, args[1 .. $]);
     }
+
+    const Variant[] names = args[item ? 1 : 0 .. $];
+    foreach (ref arg; names)
+    {
+        size_t index;
+        const(char)[] name = arg.asString();
+        bool known = (item ? item.properties() : collection.type_info.properties).find(name, index) !is null;
+        // an item may be of a type with more properties than the collection's
+        if (!known && !item) foreach (i; collection.values)
+            known |= i.properties().find(name, index) !is null;
+        if (!known)
+        {
+            session.write_line("No such item or property: ", name);
+            return null;
+        }
+    }
+
+    if (item)
+        reset_item(item, names);
     else
     {
         foreach (i; collection.values)
-            reset_item(i, args[0 .. $]);
+            reset_item(i, names);
     }
     g_app.config_dirty = true;
     return null;

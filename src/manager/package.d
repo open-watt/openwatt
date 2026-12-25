@@ -2061,6 +2061,80 @@ private void test_action_release(Application app)
         assert(Collection!Session().item_count == sessions + 1);
     }
 
+    // a mistyped name or property resets nothing
+    {
+        StringSession other = app.console.createSession!StringSession();
+        scope(exit) app.console.destroy_session(other);
+        run("set ", other, " comment=kept");
+        app.config_dirty = false;
+        static immutable string[5] mistyped = [ "othr comment", "comment coment", "coment", "coment comment", "\"\"" ];
+        foreach (args; mistyped)
+        {
+            Variant result2;
+            assert(!app.console.execute(operator, tconcat("/console/session/reset ", args), result2));
+            assert(operator.takeOutput().length, args);
+        }
+        run("reset ", other, " comment coment");
+        assert(operator.takeOutput()[].contains("No such item or property: coment"));
+        assert(other.comment[] == "kept" && !app.config_dirty);
+        run("reset ", other, " comment");
+        assert(other.comment.empty && app.config_dirty);
+    }
+
+    // a property that only some items have can be reset across the collection, one item after another
+    static if (has!"serial")
+    {{
+        import manager.element : Element, SampleUpdate;
+        import router.stream : Stream;
+        import router.stream.bridge : BridgeStream;
+        import router.stream.serial : SerialStream;
+
+        static struct Order
+        {
+            const(Element)*[8] seen;
+            size_t count;
+            void changed(ref const SampleUpdate update) nothrow @nogc
+            {
+                seen[count++] = update.element;
+            }
+        }
+        void stream_reset(const(char)[] args)
+        {
+            Variant result2;
+            assert(!app.console.execute(operator, tconcat("/stream/reset ", args), result2));
+        }
+        BridgeStream plain = Collection!BridgeStream().create("reset-plain", ObjectFlags.disabled, NamedArgument("comment", "kept"));
+        Order order;
+        SerialStream[2] ports;
+        Element*[4] changes;
+        foreach (i, ref port; ports)
+        {
+            port = Collection!SerialStream().create(i ? "reset-port2" : "reset-port1", ObjectFlags.disabled, NamedArgument("baud-rate", 115200), NamedArgument("data-bits", 7));
+            foreach (j; 0 .. 2)
+            {
+                size_t index;
+                port.properties().find(j ? "data-bits" : "baud-rate", index);
+                changes[i * 2 + j] = &port.prop_element(index);
+                changes[i * 2 + j].subscribe(&order.changed);
+            }
+        }
+        stream_reset("baud-rate data-bits baud-rte");
+        assert(operator.takeOutput()[].contains("No such item or property: baud-rte"));
+        assert(order.count == 0 && ports[0].baud_rate == 115200 && plain.comment[] == "kept");
+        stream_reset("baud-rate data-bits");
+        assert(operator.takeOutput().empty && ports[1].baud_rate == 9600 && plain.comment[] == "kept");
+        immutable size_t first = order.seen[0] is changes[0] ? 0 : 2;
+        assert(order.count == 4);
+        foreach (i; 0 .. 4)
+            assert(order.seen[i] is changes[i ^ first]);
+        foreach (i; 0 .. 4)
+            changes[i].unsubscribe(&order.changed);
+        plain.destroy();
+        foreach (port; ports)
+            port.destroy();
+        Collection!Stream().update_all();
+    }}
+
     // a change that ends a temporary session leaves the rest of the command nothing to change
     StringSession live = app.console.createSession!StringSession();
     run("set ", live, " history=first initial-command=second disabled=false");
