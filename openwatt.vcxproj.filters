@@ -418,7 +418,7 @@
     <DCompile Include="src\driver\boards\smartevse\binding.d">
       <Filter>src\driver\boards\smartevse</Filter>
     </DCompile>
-    <DCompile Include="src\driver\boards\smartevse\display.d">
+    <DCompile Include="src\driver\boards\smartevse\st7565.d">
       <Filter>src\driver\boards\smartevse</Filter>
     </DCompile>
     <DCompile Include="src\driver\boards\smartevse\evse.d">
@@ -447,6 +447,9 @@
     </DCompile>
     <DCompile Include="src\driver\esp32\watchdog.d">
       <Filter>src\driver\esp32</Filter>
+    </DCompile>
+    <DCompile Include="src\driver\display.d">
+      <Filter>src\driver</Filter>
     </DCompile>
     <DCompile Include="src\driver\ethernet.d">
       <Filter>src\driver</Filter>
