@@ -69,20 +69,21 @@ A peer's feed is a sequence of increments. Increment k covers, for each touched 
 (position, head at T_k]. Opening one records the heads; the pins already hold the records, so
 nothing is copied.
 
-Subscribing is arming at a position and marking the element touched; the first increment carries
-the current state. A held element arms one record before its latest (a store-less one at its
-register, which becomes the store's first record if one is created before the increment), an event
-series at head, and a subscription with backfill at `index_for_time(from)`. `add` carries schema
+Subscribing is arming at a position and marking the element touched once its whole request is
+introduced; the request's first increment carries the current state. A held element arms one record
+before its latest (a store-less one at its register, which becomes the store's first record if one
+is created before the increment), an event series at head, and a subscription with backfill at `index_for_time(from)`. `add` carries schema
 only. Values travel in exactly two ways, both as `val`: increments to subscribers, and replies to
 reads, where a point read is the latest record and a held window starts with the record holding at
 `from`. A `val` group's `seq` names the read or the increment it belongs to.
 
 - An increment is a fixed slice: records (position, head at T_k] for every touched element,
   however many frames it spans. Its `val`s carry the increment id in `seq`, and `res {seq}`
-  closes it. One increment is in flight per peer; the next opens from where it ended.
+  closes it. One increment is in flight per peer; the next opens from where it ended. Sessions are
+  ordered, so the id is a constant no request uses; a single record needs neither id nor `res`.
 - Sync rides RDP sessions, so every transport is reliable and ordered and a lost frame is the
-  layer's to repair. The shared pin advances when the layer reports the increment's closing `res`
-  delivered, never when a frame is merely accepted for sending.
+  layer's to repair or the session's end. The shared pin advances as records are sent: the next
+  session starts from the current state, so nothing would read records kept for a delivery report.
 - The receiver holds an increment's records in the peer's `RecordStage`, apart from the elements,
   so no reader, sweep or container can meet a partial one and a mirror needs no store to receive.
   The closing `res` publishes: inside one commit scope every record goes through the normal write
@@ -93,11 +94,15 @@ reads, where a point read is the latest record and a held window starts with the
 - Memory can run out. A stage that cannot grow drops all it held and reports itself failed. Publishing
   reserves nothing ahead, so a scalar still reaches its newest value, though history may lack records,
   and a text or wide value that cannot be stored leaves its element unknown instead of at its old value.
+- A failed stage condemns its session: the peer takes no more `val`s from it and restarts it, no
+  sooner than 10 seconds after it began.
 - A local write to a mirrored element meanwhile lands at once: its caller reads it back and it is
   forwarded without waiting for the `res`. Publishing drops held records no newer than it, the rule
   `merge_remote_value` applies today.
 - The stage holds a whole increment in memory (time plus record, 16 bytes for an f64), so the sender
-  bounds an increment's size, and a long backfill spans several.
+  bounds an increment's size at the remote's `max_frame` and a long backfill spans several. A
+  receiver held to three times its own publishes early. Elements either side of a split are not
+  atomic with each other.
 - Clients without stores (web, droid) buffer an increment's samples and apply them on its `res`.
 
 Increments do not depend on on-demand production (TODO.md, "Sync produces on demand"); they work
@@ -121,7 +126,7 @@ Each phase is one PR.
 | B1b | Held elements stream through cursors like point series; subscribing arms one record before the latest and marks the element touched, and `add` carries no value for an armed node. sync stores on first change with the sync ceiling; every new store over a held value starts with it as record 0; the shared pin; gaps sent as a null at their start; eviction below every pin when there are no floors. `encode_val` stays for a store-less element's register, and the val-queue repair rewinds held positions to their latest record (B2 deletes it). | `_pending_vals` coalescing, the value in armed `add`s, the re-push of every armed node |
 | B1c | Counters for sync stores (live, peak, created, freed, grown, bytes) on the `system` device once #849 lands; `lost` on `/sync/peer`. | |
 | B2a | One value path: a `once` sub answers each match with `val`s carrying the request's `seq`, bundled on the control plane, from one sample-frame encoder per encoding; a point read is the latest record, `from`/`to` a range from the record holding at `from`, `points` its span means. An armed sub's `from` seeds its position. `index_for_time` is exact. Protocol version 3. | `history_req`/`history` and the `history` capability, the value in `add`, `send_backfill` and the parked live cursor, the unarmed value retry, `SampleAggregator` |
-| B2b | Increments: the increment id in `seq` closed by `res`, the receiver's `RecordStage`, held delivery on receivers and clients, the pin advancing on delivery. | |
+| B2b | Increments: the increment id in `seq` closed by `res`, the receiver's `RecordStage`, held delivery on receivers; clients follow. | |
 | B3 | Sync store release, the freelist and demotion, if B1c's counters justify the first two. | |
 | C | Logs as a text series, `LogSink` on a cursor, merged reads. | `log.d` retention and consumers, log sub verbs |
 
@@ -138,8 +143,11 @@ Each phase is one PR.
 
 ## Open
 
-- How large an increment may grow before the sender closes it, and what a receiver does with one
-  that exceeds it.
+- Wire time is in milliseconds and a receiver drops a record no newer than its last, so of two
+  records in one millisecond the second is lost when they fall in different increments. Within one
+  increment both arrive. So a value lost to memory and restored within the millisecond of the record
+  before it does not pass on to the receiver's own mirrors, which were told of a gap then. Finer wire time would fix it and changes every client. Likewise records
+  whose times step back are lost when they open an increment and all arrive inside one.
 - Whether `res` for `model_set` keeps carrying the applied value, or only the outcome and the
   record's position, leaving the value to the feed.
 - The sync lag ceiling per platform.
@@ -149,8 +157,7 @@ Each phase is one PR.
 
 ## Obligations
 
-- [SYNC.md](../SYNC.md) changes in B1 and B2. The web client is a receiver and must hold
-  notification per increment: a migration action in [UX_TODO.md](UX_TODO.md) with B2, clients
-  ship first.
+- The web and droid clients are receivers and must hold an increment until its `res`: the migration
+  action is in [UX_TODO.md](UX_TODO.md).
 - STREAMING.md (#805), "Atomic source views", points here; TODO.md's "Sync produces on demand"
   loses its copy-on-write sentence to this model.

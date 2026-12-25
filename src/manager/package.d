@@ -1688,6 +1688,10 @@ unittest
     auto app = create_application();
     scope(exit) shutdown_application();
     test_record_stage(app.devices);
+    {
+        import manager.sync.peer : test_increments;
+        test_increments(app.devices);
+    }
     version (automation) test_timer_release(app);
     version (mqtt)
     {

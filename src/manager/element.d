@@ -147,6 +147,9 @@ nothrow @nogc:
         clear();
     }
 
+    size_t bytes() const pure
+        => _held ? (_held.used + _held.count) * ulong.sizeof : 0;
+
     // memory ran short: add dropped all it held, or publish left an element unknown. Add no more until clear()
     bool failed() const pure
         => _failed;
@@ -2131,9 +2134,9 @@ unittest
 
 version (unittest)
 {
-    private __gshared bool g_fail_heap_grow;
-    private __gshared bool g_fail_bucket_alloc;
-    private __gshared bool g_fail_stage_alloc;
+    package(manager) __gshared bool g_fail_heap_grow;
+    package(manager) __gshared bool g_fail_bucket_alloc;
+    package(manager) __gshared bool g_fail_stage_alloc;
 
     // byte-level RLE test codec: [run u8][value u8]*; enough to exercise pack/reconstitute
     private __gshared bool g_rle_codec_on;

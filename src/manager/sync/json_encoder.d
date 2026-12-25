@@ -540,12 +540,12 @@ nothrow @nogc:
             open_samples(h, lost + 1, seq);
             _buf ~= ",\"s\":[]";
         }
-        return send_frame(peer, seq ? TxQueue.control : TxQueue.val, true) < 0 ? 0 : count;
+        return send_frame(peer, samples_queue(seq), true) < 0 ? 0 : count;
     }
 
-    override void encode_res(SyncPeer peer, uint seq)
+    override bool encode_res(SyncPeer peer, uint seq)
     {
-        encode_seq_only(peer, "res", seq);
+        return encode_seq_only(peer, "res", seq);
     }
 
     override void encode_res(SyncPeer peer, uint seq, ref const Variant value)
@@ -964,6 +964,7 @@ nothrow @nogc:
 
             case "val":
             {
+                uint seq = reader.optional_uint("seq");
                 SyncHandle h = reader.require_handle("h");
                 Variant* smp = json.getMember("s");
                 if (!smp || !smp.isArray)
@@ -982,7 +983,7 @@ nothrow @nogc:
                 for (size_t i = 0; i < smp.length(); ++i)
                 {
                     ref Variant pair = (*smp)[i];
-                    sync.inbound_val(peer, h, pair[1], pair[0].asUlong());
+                    sync.inbound_val(peer, seq, h, pair[1], pair[0].asUlong());
                 }
                 break;
             }
@@ -1203,11 +1204,12 @@ private:
         send_frame(peer);
     }
 
-    void encode_seq_only(SyncPeer peer, const(char)[] verb, uint seq)
+    bool encode_seq_only(SyncPeer peer, const(char)[] verb, uint seq)
     {
         begin_frame(verb);
         _buf.append(",\"seq\":", seq);
-        send_frame(peer);
+        immutable bool increment = seq == increment_seq;
+        return send_frame(peer, increment ? TxQueue.val : TxQueue.control, increment) >= 0;
     }
 
     void encode_text_command(SyncPeer peer, const(char)[] verb, uint seq, const(char)[] text)
