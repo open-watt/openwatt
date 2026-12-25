@@ -114,9 +114,9 @@ Session's input processing is split into clear methods:
 
 Input belongs to whoever is currently consuming it:
 
-- **Active command running**: Input is buffered raw. The command has agency over the display and the input stream — it may read interactively (scroll, confirm), or ignore input entirely. Session does not echo, parse ANSI, or edit during this time.
-- **Ctrl+C (break)**: Cancels the current command. Input before the break was "for" that command and is discarded. Input after the break goes to the next consumer.
-- **Script execution**: Multiple commands from a script execute sequentially. Each command gets its turn at the input. Break cancels the current command; the next command starts and may consume further input. A second break cancels the second command.
+- **Active command running**: Input is buffered raw. The command has agency over the display and the input stream — it may read interactively (scroll, confirm), or ignore input entirely. Session does not echo, parse ANSI, or edit during this time. A terminal passthrough (`/tools/telnet`, a sync peer's console) returns true from `consumes_input` and is handed every byte as it arrives, Ctrl+C and the terminal interrupt included; it ends on its own escape key, Ctrl+].
+- **Ctrl+C (break)**: Cancels the current command. Input before the break was "for" that command and is discarded. Input after the break goes to the next consumer. The session takes the break, so a command that reads its input never sees one.
+- **Script execution**: Multiple commands from a script execute sequentially. Each command gets its turn at the input. Break cancels the whole script: the running command is asked to stop, no other starts at any nesting level, and the script ends `cancelled`. A command that ends by itself (a view closed with `q`, a `:wait` that times out) does not cancel the script.
 - **No active command**: Input flows through `append_input` for line editing with full ANSI parsing, cursor movement, echo, and history. Line submit (`\r`/`\n`) triggers command execution.
 - **After command completes**: Any remaining buffered input (including raw ANSI sequences accumulated during execution) is fed back through `receive_input` for normal processing.
 

@@ -17,6 +17,12 @@ For example, the command `/system/log-level level=debug` sets the log level of t
 - `log-level` is a command within the `system` group.
 - `level=debug` is an argument to the `log-level` command.
 
+Commands joined by `;`, or given in a block or a file, form a script and run in order. Ctrl+C
+cancels the whole script: the running command stops and no other starts, including the rest of any
+enclosing `:if`, `:while`, `:run` or `[...]`. Closing the session, stopping an automation, or
+dropping the API request or sync peer that sent the script does the same. `/tools/telnet` and
+`/sync/console` forward Ctrl+C to the far end instead; Ctrl+] leaves them and the script goes on.
+
 In quoted values, `\n`, `\r`, and `\t` insert a newline, carriage return, and tab. Use `\\` for a literal backslash.
 
 ### Command Hierarchy
@@ -227,7 +233,7 @@ must be set before profiles load and cannot be empty; a command-line override wi
 command says so.
 
 `/system/sleep <duration>` pauses the session for the given duration. It is latent, so
-Ctrl-C cancels it, which makes it useful for pacing a startup script.
+Ctrl-C cancels it and the script it is part of, which makes it useful for pacing a startup script.
 
 `/system/reboot [bootloader=<n>] [netboot=<bool>] [crash=<bool>] [hang=<bool>]` restarts the
 node. Without arguments it performs a normal restart. `crash=true` aborts the process instead, which the
@@ -331,7 +337,7 @@ prints up to `max` matching history records, releases that private copy, then
 prints new matching records without retaining them in the view. It emits no cursor movement,
 screen clearing, or status footer, making it suitable as the initial command
 for a serial console session. Press `q` or Ctrl+C to stop either mode and return
-to the console.
+to the console; within a script, `q` moves on to the next command and Ctrl+C cancels the script.
 
 ### `/log/history`
 
@@ -363,12 +369,20 @@ seven commands:
 | `list` | `<scope>/list` | Returns an array containing every item name. |
 | `print` | `<scope>/print [--watch\|-w] [--json]` | Prints all items as a table, opens a live view, or returns structured output. |
 | `remove` | `<scope>/remove <name>` | Destroys an item. |
-| `reset` | `<scope>/reset [<name>] [<property> ...]` | Restores properties to defaults. With no item name, it applies across the collection. |
+| `reset` | `<scope>/reset [<name>] [<property> ...]` | Restores properties to defaults, on one item or across the collection. |
 | `set` | `<scope>/set <name> <property>=<value> [<property>=<value> ...]` | Changes one or more properties on an existing item. |
 
 The item name for `get`, `remove`, `reset`, and `set` is positional. For
 example, use `/log/sink/set serial disabled=true`, not
 `/log/sink/set name=serial disabled=true`.
+
+If the first word after `reset` is the name of an item, only that item is reset: the properties
+that follow, or all of them if there are none. Otherwise every word is a property, reset on each
+item that has it; a property of the collection's own type or of any item in it will do. An unknown
+word stops the whole command before anything changes.
+
+A removed item can take a while to shut down. Until it has, it is still listed and
+its name stays taken, but `set`, `reset`, and `remove` report `No such item`.
 
 All managed items also have these common properties:
 
@@ -452,6 +466,9 @@ Configuration properties:
 | `profile` | `dumb`, `nvt`, `vt100`, `ansi`, `xterm`, `windows` | required | Terminal capability standard used for line endings, editing, cursor control, text attributes, colour, and related features. |
 | `history` | file path | empty | Optional persistent command-history file. |
 | `initial-command` | CLI command | empty | Command started whenever the session is created. Ctrl+C uses the command's normal cancellation path and returns to the CLI. |
+
+Removing a session cancels the command running in it. A script that removes its
+own session ends there, as with `:exit`.
 
 The configured profile supplies terminal capabilities even when the selected
 stream has no terminal side-channel, as with raw serial and duplex streams.

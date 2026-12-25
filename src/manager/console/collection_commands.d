@@ -177,12 +177,9 @@ CommandState collection_remove_exec(ref Command, Session session, Scope* _scope,
         return null;
     }
 
-    BaseObject item = _scope.collection.get(args[0].asString());
+    BaseObject item = find_item(session, _scope.collection, args[0].asString());
     if (!item)
-    {
-        session.write_line("No such item: ", args[0].asString());
         return null;
-    }
 
     item.destroy();
     g_app.config_dirty = true;
@@ -262,12 +259,9 @@ CommandState collection_set_exec(ref Command, Session session, Scope* _scope, co
         return null;
     }
 
-    BaseObject item = collection.get(args[0].asString());
+    BaseObject item = find_item(session, collection, args[0].asString());
     if (!item)
-    {
-        session.write_line("No item '", args[0].asString(), '\'');
         return null;
-    }
 
     {
         // one frame for the whole command: element-backed properties coalesce their
@@ -339,14 +333,36 @@ CommandState collection_reset_exec(ref Command, Session session, Scope* _scope, 
         }
     }
 
-    // TODO: first arg may not be an item name; it may be a property name applied to all items...
-    BaseObject item = args.length > 0 ? collection.get(args[0].asString()) : null;
+    BaseObject item;
+    if (args.length > 0 && collection.get(args[0].asString()))
+    {
+        item = find_item(session, collection, args[0].asString());
+        if (!item)
+            return null;
+    }
+
+    const Variant[] names = args[item ? 1 : 0 .. $];
+    foreach (ref arg; names)
+    {
+        size_t index;
+        const(char)[] name = arg.asString();
+        bool known = (item ? item.properties() : collection.type_info.properties).find(name, index) !is null;
+        // an item may be of a type with more properties than the collection's
+        if (!known && !item) foreach (i; collection.values)
+            known |= i.properties().find(name, index) !is null;
+        if (!known)
+        {
+            session.write_line("No such item or property: ", name);
+            return null;
+        }
+    }
+
     if (item)
-        reset_item(item, args[1 .. $]);
+        reset_item(item, names);
     else
     {
         foreach (i; collection.values)
-            reset_item(i, args[0 .. $]);
+            reset_item(i, names);
     }
     g_app.config_dirty = true;
     return null;
@@ -524,6 +540,15 @@ private:
 }
 
 private:
+
+BaseObject find_item(Session session, BaseCollection collection, const(char)[] name)
+{
+    BaseObject item = collection.get(name);
+    if (item && !is_destroyed(item))
+        return item;
+    session.write_line("No such item: ", name);
+    return null;
+}
 
 void populate_collection_table(ref Table table, BaseCollection collection)
 {
