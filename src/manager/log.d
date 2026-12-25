@@ -21,73 +21,69 @@ import manager.console.live_view;
 import manager.console.session;
 import manager.plugin;
 import manager.syslog;
+import manager.system : hostname;
 
 import router.stream;
 
 
-struct RetainedLogMessage
+// The text follows the lengths, so this is only ever allocated by create().
+private struct RetainedLogMessage
 {
     SysTime timestamp;
-    uint tag_length;
-    uint object_name_length;
     uint message_length;
-    uint hostname_length;
+    ushort tag_length;
+    ushort object_name_length;
+    ushort hostname_length;
     Severity severity;
+    bool own_hostname;
+    char[0] text;
 nothrow @nogc:
 
-    ~this()
+    static void[] create(scope ref const LogMessage msg, size_t prefix = 0)
     {
-        if (_data)
-            free(_data[0 .. _data_capacity]);
-    }
+        static const(char)[] clip(const(char)[] s)
+            => s.length > ushort.max ? s[0 .. ushort.max] : s;
 
-    void assign(scope ref const LogMessage msg)
-    {
-        tag_length = cast(uint)msg.tag.length;
-        object_name_length = cast(uint)msg.object_name.length;
-        message_length = cast(uint)msg.message.length;
-        hostname_length = cast(uint)msg.hostname.length;
-        severity = msg.severity;
-        timestamp = msg.timestamp;
+        const(char)[] tag = clip(msg.tag);
+        const(char)[] object_name = clip(msg.object_name);
+        bool own_hostname = msg.hostname is hostname[];
+        const(char)[] host = own_hostname ? null : clip(msg.hostname);
 
-        uint total = tag_length + object_name_length + message_length + hostname_length;
-        if (total > _data_capacity)
+        void[] mem = alloc(prefix + text.offsetof + tag.length + object_name.length + msg.message.length + host.length, MemFlags.slow);
+        if (!mem.ptr)
+            return null;
+
+        auto r = cast(RetainedLogMessage*)(mem.ptr + prefix);
+        r.timestamp = msg.timestamp;
+        r.message_length = cast(uint)msg.message.length;
+        r.tag_length = cast(ushort)tag.length;
+        r.object_name_length = cast(ushort)object_name.length;
+        r.hostname_length = cast(ushort)host.length;
+        r.severity = msg.severity;
+        r.own_hostname = own_hostname;
+
+        char* t = r.text.ptr;
+        const(char)[][4] parts = [tag, object_name, msg.message, host];
+        foreach (part; parts)
         {
-            if (_data)
-                free(_data[0 .. _data_capacity]);
-            _data = cast(char*)alloc(total, MemFlags.slow).ptr;
-            _data_capacity = total;
+            t[0 .. part.length] = part[];
+            t += part.length;
         }
-        size_t o = 0;
-        _data[o .. o + tag_length] = msg.tag[];            o += tag_length;
-        _data[o .. o + object_name_length] = msg.object_name[]; o += object_name_length;
-        _data[o .. o + message_length] = msg.message[];    o += message_length;
-        _data[o .. o + hostname_length] = msg.hostname[];
+        return mem;
     }
 
-    void clear()
-    {
-        if (_data)
-            free(_data[0 .. _data_capacity]);
-        _data = null;
-        _data_capacity = 0;
-        tag_length = object_name_length = message_length = hostname_length = 0;
-    }
+    void[] allocation(size_t prefix = 0)
+        => (cast(void*)&this - prefix)[0 .. prefix + text.offsetof + tag_length + object_name_length + message_length + hostname_length];
 
+    pragma(inline, false)
     LogMessage message()
     {
-        size_t tag_end = tag_length;
-        size_t object_end = tag_end + object_name_length;
-        size_t message_end = object_end + message_length;
-        size_t hostname_end = message_end + hostname_length;
-        assert(hostname_end <= _data_capacity);
-
-        return LogMessage(severity, _data[0 .. tag_end], _data[tag_end .. object_end], _data[object_end .. message_end], _data[message_end .. hostname_end], timestamp);
+        const(char)* object_name = text.ptr + tag_length;
+        const(char)* message = object_name + object_name_length;
+        const(char)* host = message + message_length;
+        return LogMessage(severity, text.ptr[0 .. tag_length], object_name[0 .. object_name_length], message[0 .. message_length],
+                          own_hostname ? hostname[] : host[0 .. hostname_length], timestamp);
     }
-
-private:
-    uint _data_capacity;
-    char* _data;
 }
 
 struct LogConsumerHandle
@@ -101,18 +97,21 @@ nothrow @nogc:
 
 private struct StoredLogMessage
 {
-    RetainedLogMessage message;
     StoredLogMessage* previous;
     StoredLogMessage* next;
     void* source;
-    uint pending;
+    ushort pending;
     bool historical;
-}
+    RetainedLogMessage message;     // must be last: its text runs on past the struct
+nothrow @nogc:
 
-private struct LogHistoryCursor
-{
-private:
-    void* record;
+    static assert(LogModule.max_consumers <= pending.sizeof * 8);
+
+    static StoredLogMessage* create(scope ref const LogMessage msg)
+        => cast(StoredLogMessage*)RetainedLogMessage.create(msg, message.offsetof).ptr;
+
+    void[] allocation()
+        => message.allocation(message.offsetof);
 }
 
 private struct LogConsumerSlot
@@ -166,7 +165,6 @@ nothrow @nogc:
         g_app.register_enum!LogLineEnding();
         g_app.console.register_collection!LogSink();
 
-        resize_history(_history_limit);
         _ingress_sink = register_log_sink(&ingress, cast(void*)&this, LogFilter(Severity.trace));
         recalc_ingress_filter();
 
@@ -177,7 +175,6 @@ nothrow @nogc:
     void update()
     {
         Collection!LogSink().update_all();
-        trim_history();
     }
 
     void deinit()
@@ -191,7 +188,7 @@ nothrow @nogc:
         while (_records_head)
         {
             StoredLogMessage* next = _records_head.next;
-            free(_records_head);
+            free(_records_head.allocation);
             _records_head = next;
         }
         _records_tail = null;
@@ -343,20 +340,19 @@ nothrow @nogc:
     uint history_count() const pure
         => _history_count;
 
-    private bool next_history(ref LogHistoryCursor cursor, out LogMessage msg)
+    private bool next_history(ref StoredLogMessage* cursor, out LogMessage msg)
     {
-        StoredLogMessage* record = cursor.record ? (cast(StoredLogMessage*)cursor.record).next : _history_head;
-        while (record && !record.historical)
-            record = record.next;
+        StoredLogMessage* record = cursor ? next_historical(cursor.next) : _history_head;
         if (!record)
             return false;
-        cursor.record = record;
+        cursor = record;
         msg = record.message.message();
         return true;
     }
 
     void history_get(Session session)
     {
+        trim_history();
         session.write_line("max-messages=", _history_limit,
                            " max-age=", _history_max_age,
                            " max-severity=", severity_names[_history_max_severity],
@@ -377,6 +373,8 @@ nothrow @nogc:
         if (tag)
             _history_tag = tag.value.make_string();
 
+        if (max_severity || tag)
+            filter_history();
         trim_history();
         recalc_ingress_filter();
     }
@@ -426,18 +424,18 @@ private:
         if (!pending && !historical)
             return;
 
-        StoredLogMessage* record = alloc!StoredLogMessage(MemFlags.slow);
+        StoredLogMessage* record = StoredLogMessage.create(msg);
         if (!record)
         {
             // Can't report the failure: reporting logs, and logging allocates down this path.
             ++_delivery_dropped;
             return;
         }
-        record.message.assign(msg);
         record.source = pending ? _source : null;
-        record.pending = pending;
+        record.pending = cast(ushort)pending;
         record.historical = historical;
         record.previous = _records_tail;
+        record.next = null;
         if (_records_tail)
             _records_tail.next = record;
         else
@@ -509,7 +507,7 @@ private:
             record.next.previous = record.previous;
         else
             _records_tail = record.previous;
-        free(record);
+        free(record.allocation);
     }
 
     void recalc_ingress_filter()
@@ -547,20 +545,28 @@ private:
 
     void trim_history()
     {
+        // copying a line out allocates, which can log and land here under the reader's cursor
+        if (_history_reading)
+            return;
+
         while (_history_count > _history_limit)
             drop_oldest_history();
 
-        bool expire = _history_max_age > Duration.zero;
-        SysTime cutoff;
-        if (expire)
-            cutoff = getSysTime() - _history_max_age;
+        if (_history_max_age <= Duration.zero)
+            return;
+        SysTime now = getSysTime();
+        while (_history_head && _history_head.message.timestamp < now && now - _history_head.message.timestamp > _history_max_age)
+            drop_oldest_history();
+    }
 
+    void filter_history()
+    {
         StoredLogMessage* record = _history_head;
         while (record)
         {
             StoredLogMessage* next = next_historical(record.next);
             LogMessage msg = record.message.message();
-            if (!matches_history(msg) || (expire && msg.timestamp < cutoff))
+            if (!matches_history(msg))
                 drop_history(record);
             record = next;
         }
@@ -572,6 +578,7 @@ private:
         drop_history(_history_head);
     }
 
+    pragma(inline, false)
     void drop_history(StoredLogMessage* record)
     {
         assert(record && record.historical);
@@ -858,7 +865,6 @@ void retire_bootstrap_log_sink()
 // a record relayed from another node is stamped with its origin; local records are not
 const(char)[] origin_of(scope ref const LogMessage msg)
 {
-    import manager.system : hostname;
     if (msg.hostname.length == 0 || msg.hostname[] == hostname[])
         return null;
     return msg.hostname;
@@ -950,6 +956,127 @@ Array!String log_print_suggest(bool is_value, const(char)[] name, const(char)[])
     return result;
 }
 
+version (unittest) void test_idle_history_expiry(Application app)
+{
+    auto session = app.console.createSession!StringSession();
+    scope (exit) app.console.destroy_session(session);
+    LogModule* logs = get_module!LogModule;
+    LogFilter filter = LogFilter(Severity.trace, "expiry");
+
+    static void age_one(LogModule* logs)
+    {
+        logs.clear_history();
+        LogMessage msg = LogMessage(Severity.info, "expiry", null, "aged", null, getSysTime());
+        logs.enqueue(msg);
+        assert(logs.history_count == 1);
+        logs._history_head.message.timestamp = SysTime(0);
+    }
+
+    logs._history_max_age = 3600.seconds;
+    scope (exit) logs._history_max_age = Duration.zero;
+
+    age_one(logs);
+    logs.history_get(session);
+    assert(session.getOutput().contains(" retained=0 "));
+
+    age_one(logs);
+    auto view = alloc!LogFollowState(session, filter, null, 8, false);
+    assert(view._count == 0);
+    free(view);
+
+    logs._history_max_age = Duration.zero;
+    age_one(logs);
+    view = alloc!LogFollowState(session, filter, null, 8, false);
+    assert(view._count == 1);
+    free(view);
+
+    // copying a line out logs more lines, which follow the snapshot whether or not history keeps them
+    static void log_lines(size_t)
+    {
+        log_info("expiry", "nested 0");
+        log_debug("expiry", "nested 1");
+        log_info("other", "nested");
+        log_info("expiry", "nested 2");
+    }
+
+    uint limit = logs._history_limit;
+    logs.resize_history(3);
+    scope (exit) logs.resize_history(limit);
+    char[2000] text = 'x';
+    const(char)[][6] lines = [text[], "second", "third", "nested 0", "nested 1", "nested 2"];
+
+    LogFollowState open_view(Session session, bool stream)
+    {
+        logs.clear_history();
+        foreach (line; lines[0 .. 3])
+        {
+            LogMessage msg = LogMessage(Severity.info, "expiry", null, line, null, getSysTime());
+            logs.enqueue(msg);
+        }
+        // the view's own allocations stay under this, so it fires on the first line copied
+        assert(register_memory_threat(&log_lines, memory_in_use() + text.length / 2, 0));
+        auto r = alloc!LogFollowState(session, filter, null, 8, stream);
+        unregister_memory_threat(&log_lines);
+        assert(logs.history_count == 3 && logs._records_tail.message.message().message == "nested 2");
+        return r;
+    }
+
+    view = open_view(session, false);
+    assert(view._count == 3);
+    foreach (_; 0 .. 2)
+    {
+        view.poll();
+        assert(view._count == lines.length, "each line once");
+        LogMessage msg;
+        foreach (i, line; lines)
+            assert(view.get_message(cast(uint)i, msg) && msg.message == line);
+    }
+    foreach (_; 0 .. LogModule.delivery_queue_size + 1)
+        log_info("expiry", "burst");
+    view.poll();
+    assert(view._dropped == 1 + LogModule.delivery_queue_size - 2, "lines the queue dropped count with those the view did");
+    free(view);
+
+    // a session that holds a page takes no more of the snapshot, and is told so before the lines that follow it
+    static final class HeldSession : Session
+    {
+    nothrow @nogc:
+        bool held = true;
+        MutableString!0 output;
+
+        ~this() {}
+
+        this(CID id, ObjectFlags flags, ref Console console)
+        {
+            super(id, flags, console);
+        }
+
+        override bool write_output(const(char)[] text, bool)
+        {
+            output ~= text;
+            return true;
+        }
+
+        override void pull_output()
+        {
+            if (!held)
+                super.pull_output();
+        }
+    }
+
+    auto slow = app.console.createSession!HeldSession();
+    scope (exit) app.console.destroy_session(slow);
+    view = open_view(slow, true);
+    view.poll();
+    slow.held = false;
+    slow.pull_output();
+    view.poll();
+    view.poll();
+    enum tail = "x\n[log: 2 lines lost]\n[Info] expiry: nested 0\n[Debug] expiry: nested 1\n[Info] expiry: nested 2\n";
+    assert(slow.output.length == "[Info] expiry: ".length + text.length - 1 + tail.length && slow.output[$ - tail.length .. $] == tail);
+    free(view);
+}
+
 
 private:
 
@@ -1001,42 +1128,44 @@ nothrow @nogc:
         _log_module = get_module!LogModule;
         _tag = filter.tag_prefix.make_string();
         _match = match.make_string();
-        filter.tag_prefix = _tag[];
-        _filter = filter;
+        _filter = LogFilter(filter.max_severity, _tag[]);
         _limit = limit;
         _stream = stream;
         _follow = true;
 
+        // nothing logs between here and taking the count, so every later line is delivered live
+        _consumer = _log_module.register_consumer(_filter);
         if (_log_module.history_enabled)
         {
+            _log_module.trim_history();
             _log_module._history_reading = true;
-            scope (exit) _log_module._history_reading = false;
-            LogHistoryCursor cursor;
+            StoredLogMessage* cursor;
             LogMessage msg;
-            while (_log_module.next_history(cursor, msg))
+            foreach (_; 0 .. _log_module.history_count)
             {
-                if (matches(msg))
+                if (_log_module.next_history(cursor, msg) && matches(msg))
                     push(msg);
             }
+            _log_module._history_reading = false;
+            _log_module.trim_history();
         }
         if (_stream)
         {
             foreach (i; 0 .. _count)
             {
                 LogMessage msg;
-                if (get_message(i, msg))
-                    write_stream_message(msg);
+                if (get_message(i, msg) && !write_stream_message(msg))
+                    _log_module.record_lost(_consumer);
             }
-            _messages.clear();
-            _count = 0;
+            release_messages();
             _stream_ready = true;
         }
-        _consumer = _log_module.register_consumer(filter);
     }
 
     ~this()
     {
         close_consumer();
+        release_messages();
     }
 
     override CommandCompletionState update()
@@ -1191,9 +1320,11 @@ protected:
     {
         if (uint lost = _log_module.lost(_consumer))
         {
-            if (_stream_ready && !session.offer_output(tconcat("[log: ", lost, " lines lost]"), true))
+            if (!_stream)
+                _dropped += lost;
+            else if (!session.offer_output(tconcat("[log: ", lost, " lines lost]"), true))
                 return;
-            _log_module.clear_lost(_consumer);
+            _log_module.clear_lost(_consumer, lost);
         }
         LogMessage msg;
         while (_log_module.next_message(_consumer, msg))
@@ -1207,7 +1338,7 @@ protected:
 private:
     LogModule* _log_module;
     LogConsumerHandle _consumer;
-    Array!RetainedLogMessage _messages;
+    Array!(RetainedLogMessage*) _messages;
     String _tag;
     String _match;
     LogFilter _filter;
@@ -1236,21 +1367,24 @@ private:
         if (_stream_ready)
             return write_stream_message(msg);
 
-        uint slot;
+        auto copy = cast(RetainedLogMessage*)RetainedLogMessage.create(msg).ptr;
+        if (!copy)
+        {
+            ++_dropped;
+            return true;
+        }
         if (_count == _limit)
         {
-            slot = _head;
-            _messages[slot].clear();
+            free(_messages[_head].allocation);
+            _messages[][_head] = copy;
             _head = (_head + 1) % _limit;
             ++_dropped;
         }
         else
         {
-            _messages ~= RetainedLogMessage.init;
-            slot = _count;
+            _messages ~= copy;
             ++_count;
         }
-        _messages[slot].assign(msg);
         if (!_stream)
             request_redraw();
         return true;
@@ -1266,6 +1400,14 @@ private:
 
     bool write_stream_message(scope ref const LogMessage msg)
         => session.offer_output(format_log_for_session(msg, session.features), true);
+
+    void release_messages()
+    {
+        foreach (m; _messages)
+            free(m.allocation);
+        _messages.clear();
+        _count = 0;
+    }
 
     void close_consumer()
     {
@@ -1333,8 +1475,8 @@ unittest
     char[5] source = "hello";
     LogMessage input = LogMessage(Severity.warning, "test", "object", source[], "host", SysTime(123));
 
-    RetainedLogMessage retained;
-    retained.assign(input);
+    auto retained = cast(RetainedLogMessage*)RetainedLogMessage.create(input).ptr;
+    scope (exit) free(retained.allocation);
     source[] = "xxxxx";
 
     LogMessage restored = retained.message();
@@ -1349,10 +1491,16 @@ unittest
     assert(plain == "[Warning] host test 'object': hello");
 
     // a record this node produced itself carries no origin
-    import manager.system : hostname;
     String was = hostname;
     hostname = StringLit!"host";
     assert(format_log_for_session(restored, ClientFeatures.vt100) == "[Warning] test 'object': hello");
+
+    input.hostname = hostname[];
+    auto own = cast(RetainedLogMessage*)RetainedLogMessage.create(input).ptr;
+    assert(own.allocation.length == retained.allocation.length - "host".length);
+    hostname = StringLit!"renamed";
+    assert(own.message().hostname == "renamed" && retained.message().hostname == "host");
+    free(own.allocation);
     hostname = was;
 
     const(char)[] decorated = format_log_for_session(restored, ClientFeatures.xterm);
@@ -1409,7 +1557,7 @@ unittest
 
     module_.resize_history(1);
     assert(module_.history_count == 1);
-    LogHistoryCursor cursor;
+    StoredLogMessage* cursor;
     assert(module_.next_history(cursor, delivered));
     assert(delivered.message == "release");
 
@@ -1417,7 +1565,7 @@ unittest
     queued.message = "history-only";
     module_.enqueue(queued);
     assert(module_._delivery_count == 0);
-    cursor = LogHistoryCursor.init;
+    cursor = null;
     assert(module_.next_history(cursor, delivered));
     assert(delivered.message == "history-only");
 
@@ -1426,10 +1574,9 @@ unittest
     queued.message = "history-error";
     module_.enqueue(queued);
     assert(module_.history_count == 2);
-    module_._history_max_severity = Severity.warning;
-    module_.trim_history();
+    module_.history_set(null, Nullable!uint(), Nullable!Duration(), Nullable!Severity(Severity.warning), Nullable!(const(char)[])());
     assert(module_.history_count == 1);
-    cursor = LogHistoryCursor.init;
+    cursor = null;
     assert(module_.next_history(cursor, delivered));
     assert(delivered.message == "history-error");
 
@@ -1442,6 +1589,59 @@ unittest
 
     module_.clear_history();
     assert(module_._records_head is null);
+
+    // expiry works from the oldest end, and leaves a line its reader has yet to take
+    module_.resize_history(8);
+    module_._history_max_age = 3600.seconds;
+    first = module_.register_consumer(all);
+    queued.timestamp = getSysTime();
+    queued.message = "current";
+    module_.enqueue(queued);
+    queued.timestamp = SysTime(0);
+    queued.message = "slow-clock";
+    module_.enqueue(queued);
+    assert(module_.history_count == 2, "an older clock waits for the lines ahead of it");
+    assert(module_.next_message(first, delivered) && delivered.message == "current");
+    module_._history_head.message.timestamp = SysTime(0);
+    module_.trim_history();
+    assert(module_.history_count == 0 && module_._delivery_count == 2);
+    assert(module_.next_message(first, delivered) && delivered.message == "current");
+    module_.acknowledge(first);
+    assert(module_.next_message(first, delivered) && delivered.message == "slow-clock");
+    module_.acknowledge(first);
+    assert(module_._records_head is null);
+    module_.unregister_consumer(first);
+
+    static bool kept(LogModule* m, SysTime stamp, Duration max_age)
+    {
+        LogMessage msg = LogMessage(Severity.warning, "age", null, "line", null, stamp);
+        m._history_max_age = max_age;
+        m.enqueue(msg);
+        bool r = m.history_count == 1;
+        m.clear_history();
+        return r;
+    }
+    SysTime now = getSysTime();
+    assert(kept(module_, now - 3540.seconds, 3600.seconds) && !kept(module_, now - 3601.seconds, 3600.seconds));
+    assert(kept(module_, now, Duration.max) && kept(module_, SysTime(1), Duration.max));
+    assert(kept(module_, now + 7200.seconds, 3600.seconds) && kept(module_, SysTime(ulong.max), 3600.seconds), "a line from the future waits");
+    assert(kept(module_, SysTime(ulong.max), Duration.max));
+    module_._history_max_age = Duration.zero;
+
+    // a line logged while history is being read must not free the record under the cursor
+    module_.resize_history(1);
+    queued.message = "under-cursor";
+    module_.enqueue(queued);
+    cursor = null;
+    module_._history_reading = true;
+    assert(module_.next_history(cursor, delivered));
+    queued.message = "nested";
+    module_.enqueue(queued);
+    assert(module_.history_count == 2 && delivered.message == "under-cursor");
+    assert(module_.next_history(cursor, delivered) && delivered.message == "nested");
+    module_._history_reading = false;
+    module_.trim_history();
+    assert(module_.history_count == 1 && module_._history_head is cursor);
 
     module_.resize_history(0);
     queued.severity = Severity.info;
