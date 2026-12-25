@@ -26,7 +26,8 @@ command named here.
 
 A session is a `/sync/peer`. It binds to a link one of two ways, the last set winning:
 `transport=<interface>` takes an interface that delivers raw frames reliably and in order (a
-WebSocket, `/interface/xram`), and a peer on any other interface fails to start;
+WebSocket, `/interface/xram`) and is dedicated to this one peer; a peer on any other interface
+fails to start;
 `remote=<address>:<port>` (`ip:port`, `[ipv6]:port` or `[mac]:port`, port required) opens an RDP session the peer owns. `encoder=json|binary` selects the wire encoding, and
 `time-authority=yes` designates the remote as this node's clock source by hand.
 
@@ -288,8 +289,10 @@ with a new peer.
 
 ## The link contract
 
-`SyncPeer.transport` is any interface delivering raw frames; the encoder calls `transmit_frame` and
-never sees the link. A link adapter provides:
+A session always runs on an `RDPEndpoint`; the encoder calls `transmit_frame` and never sees the
+link. `remote=` gives the endpoint an RDP session to an address. `transport=` attaches it to an
+interface delivering raw frames, where a frame travels as it stands, with nothing added, and the
+session is established while the link is up. The interface serves that peer alone and provides:
 
 1. **Frame delimiting.** One protocol frame per packet. Datagrams get this free; byte streams need
    framing.
@@ -338,13 +341,12 @@ Settled design that is not built, tracked in [TODO.md](../TODO.md) under *Sync a
   having seen a name.
 - **Backpressure as a channel property.** Producers ask for room and suspend; control rides PCP >=
   ca with DEI=0.
-  The bulk control walks (registry introduction, model introduction, live re-arm) run as the
-  peer's transmit waiter on the transport: the interface invites the peer, the walk asks `tx_ready`
-  before every frame and returns whether it wants another invitation, and a bounded transport such
-  as the websocket re-invites as its queue drains. Admission is the transport's answer about its own
-  queue, framing included, so the producer keeps no byte account that could drift from it. The
-  unit of suspension is one frame: a feed or a read parks between frames and resumes at the
-  record it stopped on, and template refreshes ride the same feed.
+  The bulk control walks (registry introduction, model introduction, live re-arm) run on the
+  endpoint's `writable` event: the walk asks `tx_ready` before every frame, a refusal earns the next
+  event, and a bounded transport such as the websocket raises it as its queue drains. Admission is
+  the transport's answer about its own queue, framing included, so the producer keeps no byte
+  account that could drift from it. The unit of suspension is one frame: a feed or a read parks
+  between frames and resumes at the record it stopped on, and template refreshes ride the same feed.
 - **The designed transports** in the table above, and `stream=` on `/sync/peer` materialising the
   CPC stack over a byte stream. RS485 is settled: the envelope is a valid Modbus RTU frame with a
   user-space function code so coexistence with foreign slaves is by construction, the master's poll

@@ -31,12 +31,9 @@ import manager.sync.encoder;
 import manager.sync.peering : SyncPeeringModule;
 
 import router.iface;
-import router.iface.endpoint : UDPReceiveInfo;
 import router.iface.packet;
+import router.iface.rdp;
 import router.stream : max_tx_page;
-
-static if (has!"rdp")
-    import router.iface.rdp;
 
 nothrow @nogc:
 
@@ -91,33 +88,28 @@ nothrow @nogc:
     this(CID id, ObjectFlags flags = ObjectFlags.none)
     {
         super(collection_type_info!SyncPeer, id, flags);
-        _tx_waiter = TxWaiter(&produce_tx);
     }
 
-    // subscriptions outlive the session, so destruction from any state releases them
+    // the endpoint outlives the session, so destruction from any state releases it
     ~this()
     {
-        detach_transport();
         close_rdp();
     }
 
     // Properties
 
     final inout(BaseInterface) transport() inout pure
-        => uses_rdp ? null : _transport.get;
+        => _transport.get;
     final void transport(BaseInterface value)
     {
-        if (!uses_rdp && _transport is value)
+        if (_transport is value && _remote.port == 0)
             return;
-        detach_transport();
         close_rdp();
-        _peer_flags &= ~(PeerFlags.uses_rdp | PeerFlags.owns_rdp);
+        _peer_flags |= PeerFlags.owns_rdp;
         _transport = value;
+        _remote = InetAddress();
         static if (has!"rdp")
-        {
-            _remote = InetAddress();
             mark_set!(typeof(this), [ "transport", "remote" ])();
-        }
         else
             mark_set!(typeof(this), "transport")();
         restart();
@@ -131,13 +123,12 @@ nothrow @nogc:
         {
             if (value.family == AddressFamily.unspecified || value.addr_any || value.port == 0)
                 return "remote needs a non-wildcard address and port";
-            if (uses_rdp && owns_rdp && value == _remote)
+            if (owns_rdp && value == _remote)
                 return null;
 
-            detach_transport();
             close_rdp();
             _transport = null;
-            _peer_flags |= PeerFlags.uses_rdp | PeerFlags.owns_rdp;
+            _peer_flags |= PeerFlags.owns_rdp;
             _remote = value;
             mark_set!(typeof(this), [ "transport", "remote" ])();
             restart();
@@ -192,42 +183,41 @@ nothrow @nogc:
         final package void bind_rdp_session(RDPEndpoint* endpoint, ref const InetAddress remote)
         {
             assert(endpoint);
-            detach_transport();
             close_rdp();
-            _peer_flags |= PeerFlags.uses_rdp;
+            _transport = null;
             _peer_flags &= ~PeerFlags.owns_rdp;
             _rdp = endpoint;
             _remote = remote;
         }
+    }
 
-        final package void on_rdp_message(RDPEndpoint*, const(void)[] message, PCP, ref UDPReceiveInfo)
-        {
-            deliver_frame(cast(const(ubyte)[])message);
-        }
+    final package void on_rdp_message(RDPEndpoint*, ref const InetAddress, const(void)[] message, PCP)
+    {
+        deliver_frame(cast(const(ubyte)[])message);
+    }
 
-        final package void on_rdp_event(RDPEndpoint*, ref const InetAddress, RDPEvent event)
+    final package void on_rdp_event(RDPEndpoint*, ref const InetAddress, RDPEvent event)
+    {
+        if (event == RDPEvent.writable)
         {
-            if (event == RDPEvent.writable)
+            // room earned by an ended session is not the next one's
+            if (_peer_flags & PeerFlags.in_session)
                 arm_tx();
-            else if (event == RDPEvent.closed)
-            {
-                _pre_start.clear();
-                _pre_start_bytes = 0;
-                _pre_start_overflow = false;
-                if (running)
-                    restart();
-            }
+        }
+        else if (event == RDPEvent.closed)
+        {
+            _pre_start.clear();
+            _pre_start_bytes = 0;
+            _pre_start_overflow = false;
+            if (running)
+                restart();
         }
     }
 
     // the largest sync frame one message carries from here
     final uint local_segment()
     {
-        static if (has!"rdp")
-            if (uses_rdp)
-                return _rdp ? _rdp.message_limit(_remote) : rdp_max_message;
-        BaseInterface transport = _transport;
-        return transport ? transport.actual_mtu : 0;
+        return _rdp ? _rdp.message_limit(_remote) : rdp_max_message;
     }
 
     // what this side reassembles from fragments, never less than one segment
@@ -238,6 +228,7 @@ nothrow @nogc:
     }
 
     // the largest frame both ends carry in one packet
+    pragma(inline, false)
     final uint send_limit()
     {
         uint limit = local_segment;
@@ -487,34 +478,33 @@ nothrow @nogc:
 protected:
 
     override bool validate() const pure
-        => uses_rdp || _transport !is null;
+        => _remote.port != 0 || _transport !is null;
 
-    // Idempotent; WS-spawned peers call this at accept time, because the client's
-    // first frames can arrive before our first startup tick and unsubscribed
-    // packets are dropped. Held across session restarts, until the transport is
-    // destroyed or the peer stops.
-    final package void subscribe_transport()
+    // Idempotent; WS-spawned peers call this at accept time, because the client's first frames can arrive before our
+    // first startup tick and unheard packets are dropped. The endpoint is held across session restarts, until the
+    // peer stops; a recreated transport attaches at the next startup.
+    final package bool open_session()
     {
-        if (uses_rdp || (_peer_flags & PeerFlags.transport_subscribed) || !_transport)
-            return;
-        _transport.subscribe(&on_transport_state);
-        _transport.subscribe(&on_transport_packet, PacketFilter(PacketType.raw, PacketDirection.incoming));
-        _peer_flags |= PeerFlags.transport_subscribed;
+        BaseInterface link = _transport;
+        if (!_rdp && owns_rdp)
+            _rdp = rdp_open(null, link ? null : &_remote, &on_rdp_message, &on_rdp_event);
+        if (_rdp && link)
+            return _rdp.attach_link(link);
+        return _rdp || !owns_rdp;
     }
 
     override CompletionStatus startup()
     {
-        static if (has!"rdp")
-            if (owns_rdp && !_rdp && !open_rdp())
-                return CompletionStatus.error;
-        subscribe_transport();
+        if (!open_session())
+            return CompletionStatus.error;
         if (!transport_ready)
             return CompletionStatus.continue_;
 
         enum promised = InterfaceCaps.reliable | InterfaceCaps.ordered;
-        if (!uses_rdp && (_transport.caps & promised) != promised)
+        BaseInterface link = _transport;
+        if (link && (link.caps & promised) != promised)
         {
-            log.error("peer '", name[], "': transport '", _transport.name[], "' is not reliable and ordered; use remote= for a session over it");
+            log.error("peer '", name[], "': transport '", link.name[], "' is not reliable and ordered; use remote= for a session over it");
             return CompletionStatus.error;
         }
 
@@ -579,13 +569,9 @@ protected:
         _peer_flags &= ~PeerFlags.in_session;
         // a session restart keeps its transport, and holds the next session's first frames for it
         if (_state == State.stopping || _state == State.destroying)
-        {
-            detach_transport();
             close_rdp();
-        }
         else
         {
-            _tx_waiter.cancel();
             // the RDP session ends with this one, so the remote rebuilds too; a dialled endpoint reopens itself
             static if (has!"rdp")
                 if (owns_rdp && _rdp && _rdp.established(_remote))
@@ -738,12 +724,7 @@ package:
 
     // producers stop at bulk's floor, so the session's control frames always find room above it
     final bool control_room()
-    {
-        static if (has!"rdp")
-            if (uses_rdp)
-                return _rdp && _rdp.tx_ready(_remote, PCP.be);
-        return _transport.tx_ready;
-    }
+        => _rdp && _rdp.tx_ready(_remote, PCP.be);
 
     // a pending fragmented message holds the control plane until its last fragment is submitted
     final bool tx_blocked()
@@ -757,16 +738,23 @@ package:
     final bool bundle_kept() const pure
         => (_peer_flags & PeerFlags.bundle_closed) != 0;
 
-    final bool produce_tx(BaseInterface)
+    // a kept bundle stops the producer even with room to spare, and then no writable event restarts it
+    final bool turn_owed() const pure
+        => (_peer_flags & PeerFlags.turn_owed) != 0;
+
+    final void produce_tx()
     {
+        _peer_flags &= ~PeerFlags.turn_owed;
+        version (unittest)
+            if (_test_produce)
+                return _test_produce();
         _peer_flags |= PeerFlags.tx_producing;
         scope (exit) _peer_flags &= ~PeerFlags.tx_producing;
         if (!pump_fragments() || flush_bundle() < 0)
-            return tx_full();
-        bool console_waiting = produce_console();
-        bool more = get_module!SyncModule.produce(this);
+            return;
+        produce_console();
+        get_module!SyncModule.produce(this);
         flush_bundle();
-        return more || console_waiting;
     }
 
     // Value and log messages of one queue share a frame of up to a page, which goes before any other frame. One the
@@ -804,24 +792,18 @@ package:
             _bundle.clear();
             _peer_flags &= ~PeerFlags.bundle_closed;
         }
+        else
+            _peer_flags |= PeerFlags.turn_owed;
         return r;
     }
 
-    // remote consoles and commands drain while the plane has room, and hold the producer while the transport is full
-    final bool produce_console()
+    // remote consoles and commands drain while the plane has room
+    final void produce_console()
     {
-        bool waiting;
         if (SyncConsoleStream stream = _console_session ? dyn_cast!SyncConsoleStream(_console_session.stream) : null)
-            waiting = drain_console(stream);
+            stream.room_returned();
         foreach (cmd; _commands)
-            waiting |= drain_console(cmd.stream);
-        return waiting;
-    }
-
-    private final bool drain_console(SyncConsoleStream stream)
-    {
-        stream.room_returned();
-        return stream.tx_queued() && tx_full();
+            cmd.stream.room_returned();
     }
 
     // fragments arrive in order and once each, on the session's control stream; a framing error resets the session
@@ -851,10 +833,8 @@ package:
     {
         if ((_peer_flags & PeerFlags.tx_producing) || !transport_ready)
             return;
-        if (!uses_rdp)
-            _transport.wait_tx(_tx_waiter);
-        else if (control_room())
-            produce_tx(null);
+        if (control_room())
+            produce_tx();
     }
 
     // burst protocol: begin_burst, send, check send_ok after every send; refusal or teardown ends it
@@ -948,6 +928,20 @@ package:
     uint _console_seq;
     Array!(InboundCmd*) _commands;
 
+    version (unittest)
+    {
+        void delegate() nothrow @nogc _test_produce;
+
+        // binds without the restart a property set brings
+        void test_link(BaseInterface link, void delegate() nothrow @nogc producer)
+        {
+            _transport = link;
+            _peer_flags |= PeerFlags.owns_rdp;
+            _test_produce = producer;
+            assert(open_session());
+        }
+    }
+
 private:
     PeerBinding model_binding(Device device)
     {
@@ -978,25 +972,18 @@ private:
     @bitfield enum PeerFlags : ubyte
     {
         none                 = 0,
-        transport_subscribed = 1 << 0,
-        uses_rdp             = 1 << 1,
-        owns_rdp             = 1 << 2,
-        tx_producing         = 1 << 3,
-        claims               = 1 << 4,
-        in_session           = 1 << 5,
-        bundle_closed        = 1 << 6,
-        remote_ready         = 1 << 7,
+        owns_rdp             = 1 << 0,
+        tx_producing         = 1 << 1,
+        claims               = 1 << 2,
+        in_session           = 1 << 3,
+        bundle_closed        = 1 << 4,
+        remote_ready         = 1 << 5,
+        turn_owed            = 1 << 6,
     }
 
-    union
-    {
-        ObjectRef!BaseInterface _transport;
-        static if (has!"rdp")
-            RDPEndpoint* _rdp;
-    }
-    TxWaiter                _tx_waiter;
-    version (rdp)
-        InetAddress         _remote;
+    ObjectRef!BaseInterface _transport;
+    RDPEndpoint*            _rdp;
+    InetAddress             _remote;         // unspecified on a transport
     Array!ubyte             _frag_tx;        // the pending fragmented message, behind two spare bytes
     Array!ubyte             _frag_rx;        // the message being reassembled
     Array!(Array!ubyte)     _frag_hold;      // control frames offered while the train is pending, in order
@@ -1004,20 +991,14 @@ private:
     uint                    _frag_tx_sent;   // bytes of it submitted
     PeerFlags               _peer_flags;
 
+    pragma(inline, false)
     int raw_tx(const(ubyte)[] bytes, bool is_text, TxQueue queue)
     {
         StackPacket p;
         ref hdr = p.init!RawFrame(bytes);
-        static if (has!"rdp")
-        {
-            if (uses_rdp)
-            {
-                p.pcp = queue == TxQueue.log ? log_lane : model_lane;
-                return _rdp.send(&p.packet, _remote) < 0 ? -1 : 0;
-            }
-        }
         hdr.is_text = is_text;
-        return _transport.forward(&p.packet);
+        p.pcp = queue == TxQueue.log ? log_lane : model_lane;
+        return _rdp.send(&p.packet, _remote) < 0 ? -1 : 0;
     }
 
     void clear_log_sink()
@@ -1099,51 +1080,14 @@ private:
         return !_frag_tx.length;
     }
 
-    void detach_transport()
-    {
-        _tx_waiter.cancel();
-        // the endpoint shares the transport's storage
-        if (uses_rdp)
-            return;
-        BaseInterface transport = _transport;
-        if (!(_peer_flags & PeerFlags.transport_subscribed))
-            return;
-        if (transport)
-        {
-            transport.unsubscribe(&on_transport_state);
-            transport.unsubscribe(&on_transport_packet);
-        }
-        _peer_flags &= ~PeerFlags.transport_subscribed;
-    }
-
     bool transport_ready()
-    {
-        static if (has!"rdp")
-            if (uses_rdp)
-                return _rdp && _rdp.established(_remote);
-        return _transport && _transport.link_up;
-    }
-
-    static if (has!"rdp")
-    {
-        bool open_rdp()
-        {
-            _rdp = rdp_open(null, &_remote, &on_rdp_message, &on_rdp_event);
-            return _rdp !is null;
-        }
-    }
+        => _rdp && _rdp.established(_remote);
 
     void close_rdp()
     {
-        static if (has!"rdp")
-        {
-            if (uses_rdp && _rdp)
-            {
-                if (owns_rdp)
-                    _rdp.close();
-                _rdp = null;
-            }
-        }
+        if (_rdp && owns_rdp)
+            _rdp.close();
+        _rdp = null;
     }
 
     final package void deliver_frame(const(ubyte)[] frame)
@@ -1185,23 +1129,6 @@ private:
         _frag_hold.clear();
         _frag_tx_sent = 0;
     }
-
-    void on_transport_packet(const(Packet)* p, BaseInterface, PacketDirection, void*) nothrow @nogc
-    {
-        deliver_frame(cast(const(ubyte)[])p.data);
-    }
-
-    // a recreated transport is a new object, so a destroyed one takes the subscriptions with it
-    void on_transport_state(ActiveObject, StateSignal sig) nothrow @nogc
-    {
-        if (sig == StateSignal.destroyed)
-            _peer_flags &= ~PeerFlags.transport_subscribed;
-        else if ((sig == StateSignal.offline || sig == StateSignal.link_down) && running)
-            restart();
-    }
-
-    bool uses_rdp() const pure
-        => (_peer_flags & PeerFlags.uses_rdp) != 0;
 
     bool owns_rdp() const pure
         => (_peer_flags & PeerFlags.owns_rdp) != 0;
@@ -1365,6 +1292,10 @@ unittest
         assert(d._pre_start.length == 1 && d._pre_start[0][] == reopened[] && d._pre_start_bytes == reopened.length,
                "no frame of the closed session reaches the next");
         assert(!c._pre_start_overflow && c._pre_start.length == 1, "the closed session's overflow does not refuse the next");
+
+        assert(d.remote(dialled) is null && d.validate());
+        d.transport(null);
+        assert(d.remote == InetAddress() && !d.validate(), "an empty transport replaces the remote");
     }
 }
 
@@ -1527,7 +1458,13 @@ unittest
         link.destroy();
         Collection!Narrow().table.free_pending();
     }
-    peer._transport = link;
+    // producing needs the sync module
+    static struct Unfed
+    {
+        void turn() nothrow @nogc {}
+    }
+    Unfed unfed;
+    peer.test_link(link, &unfed.turn);
 
     DeviceTable devices;
     Element* power;
@@ -1823,6 +1760,10 @@ unittest
         {
             incoming_packet(&packet);
         }
+        void link(bool up)
+        {
+            set_link(up);
+        }
         void reliable(bool on)
         {
             _caps = on ? cast(InterfaceCaps)(InterfaceCaps.reliable | InterfaceCaps.ordered) : InterfaceCaps.none;
@@ -1862,9 +1803,12 @@ unittest
             return CompletionStatus.complete;
         }
         uint resets;
-        // producing needs the sync module, so a turn only holds the producer armed
-        bool hold(BaseInterface)
-            => true;
+        // producing needs the sync module, so a turn is only counted
+        void hold()
+        {
+            ++turns;
+        }
+        uint turns;
     }
 
     Capture link = Collection!Capture().create("sync-test-capture");
@@ -1876,13 +1820,10 @@ unittest
         link.destroy();
         Collection!Capture().table.free_pending();
     }
-    peer._transport = link;
-    peer._tx_waiter.handler = &peer.hold;
+    peer.test_link(link, &peer.hold);
 
     // a datagram link is refused, and only raw frames are the session's
     {
-        peer.subscribe_transport();
-        scope (exit) peer.detach_transport();
         ubyte[1] bytes = [Verb.hello];
         StackPacket p;
         p.init!RawFrame(bytes[]);
@@ -1894,6 +1835,54 @@ unittest
         peer._pre_start.clear();
         peer._pre_start_bytes = 0;
         assert(peer.startup() == CompletionStatus.error);
+    }
+
+    // the session follows its link: down restarts it, up revives it, and a recreated link attaches at the next start
+    {
+        Capture carrier = Collection!Capture().create("sync-test-carrier");
+        Live rider = alloc!Live(CID(13));
+        rider.test_link(carrier, &rider.hold);
+        rider.live(true);
+        ubyte[1] bytes = [Verb.hello];
+        StackPacket p;
+        p.init!RawFrame(bytes[]);
+        carrier.receive(p.packet);
+        assert(rider._pre_start.length == 1);
+        carrier.link(false);
+        assert(rider.resets == 1 && !rider.transport_ready && rider._pre_start.empty);
+        carrier.link(true);
+        assert(rider.transport_ready);
+
+        // room that returns after the session ended invites nothing, and a live session's does
+        foreach (live; [false, true])
+        {
+            if (live)
+                rider._peer_flags |= SyncPeer.PeerFlags.in_session;
+            carrier.room = 0;
+            assert(rider.tx_full());
+            carrier.room = size_t.max;
+            carrier.invite_tx();
+            assert(rider.turns == live);
+        }
+        rider._peer_flags &= ~SyncPeer.PeerFlags.in_session;
+
+        rider.live(true);
+        carrier.destroy();
+        Collection!Capture().table.free_pending();
+        assert(rider.resets == 2 && !rider.transport_ready && rider.tx_full() && rider.transmit_frame(bytes[]) < 0);
+
+        carrier = Collection!Capture().create("sync-test-carrier");
+        assert(rider.open_session() && rider.open_session() && rider.transport_ready);
+        carrier.receive(p.packet);
+        assert(rider._pre_start.length == 1);
+        assert(rider.transmit_frame(bytes[]) == 0 && carrier.frames.length == 1 && carrier.frames[0][] == bytes[]);
+
+        rider.live(false);
+        free(rider);
+        carrier.receive(p.packet);
+        carrier.link(false);
+        carrier.destroy();
+        Collection!Capture().table.free_pending();
     }
 
     link.reliable(true);
@@ -2049,7 +2038,10 @@ unittest
         assert(peer.flush_bundle() < 0 && peer._bundle.length == 2 * 41 + 1);
         assert(peer.bundle(msg[], TxQueue.val) < 0 && peer.bundle(msg[], TxQueue.log) < 0);
         assert(peer.send_ok(burst) && peer.tx_blocked() && peer.tx_full(), "backpressure holds the producer armed; the session stands");
-        assert(peer.produce_tx(link) && peer.bundle_kept(), "the room callback retries the kept bundle first, and stays armed while it is refused");
+        peer._test_produce = null;
+        peer.produce_tx();
+        peer._test_produce = &peer.hold;
+        assert(peer.tx_full() && peer.bundle_kept(), "the room callback retries the kept bundle first, and stays armed while it is refused");
         link.refuse = false;
         assert(peer.bundle(msg[], TxQueue.val) == 0 && link.frames.length == 1 && link.frames[0].length == 2 * 41 + 1);
         assert(peer.flush_bundle() == 0 && link.frames.length == 2 && !peer.tx_blocked());
@@ -2135,8 +2127,7 @@ unittest
     g_encoders[peer._encoder] = enc;
     scope (exit) g_encoders[peer._encoder] = previous;
 
-    remote._transport = link_b;
-    remote._tx_waiter.handler = &remote.hold;
+    remote.test_link(link_b, &remote.hold);
     link_b.reliable(true);
     peer._remote_segment = 0;
     assert(link_b.mtu(200) is null && peer.send_limit == 200 && remote.send_limit == 200);
@@ -2192,14 +2183,18 @@ unittest
 
         // a full transport invites the peer back, and the peer keeps its turn until the console drains
         link.frames.clear();
-        peer._tx_waiter.cancel();
         link.room = 0;
+        uint turns = peer.turns;
         assert(stream.send_bytes(text[]) && link.frames.length == 0);
-        assert(peer._tx_waiter.waiting, "a full transport arms the peer");
+        assert(peer.turns == turns);
         link.room = 4;
-        assert(peer.produce_console() && link.frames.length == 4);
+        link.invite_tx();
+        assert(peer.turns > turns, "a full transport arms the peer");
+        peer.produce_console();
+        assert(stream.tx_queued() && peer.tx_full() && link.frames.length == 4);
         link.room = size_t.max;
-        assert(!peer.produce_console() && stream.tx_queued() == 0);
+        peer.produce_console();
+        assert(!peer.tx_full() && stream.tx_queued() == 0);
 
         // a code point cut between pages goes out whole, though the line is full when it completes
         char[2 + 3 * 100] euros = void;
@@ -2211,7 +2206,8 @@ unittest
         link.room = 1;
         assert(stream.send_bytes(euros[150 .. 152]) && link.frames.length == 1 && stream.tx_queued() == 2);
         link.room = size_t.max;
-        assert(!peer.produce_console() && stream.tx_queued() == 0 && link.frames.length == 2);
+        peer.produce_console();
+        assert(!peer.tx_full() && stream.tx_queued() == 0 && link.frames.length == 2);
         assert(stream.send_bytes(euros[152 .. $]) && stream.tx_queued() == 0);
         Array!char relayed;
         foreach (ref f; link.frames[])
@@ -2402,7 +2398,7 @@ unittest
         ~this() {}
         void stop() { _state = State.disabled; }
         void drain() { _state = State.stopping; }
-        bool invited(BaseInterface) { ++invitations; return false; }
+        void invited() { ++invitations; }
         uint invitations;
     }
 
@@ -2451,16 +2447,15 @@ unittest
 
     foreach (i; 0 .. 72)
         objects ~= Collection!Capture().create(tconcat("hello-order-", i));
-    authority._transport = objects[0];
-    member._transport = objects[1];
-    authority._tx_waiter.handler = &authority.invited;
-    member._tx_waiter.handler = &member.invited;
+    authority.test_link(objects[0], &authority.invited);
+    member.test_link(objects[1], &member.invited);
     sync.attach_peer(authority);
     sync.attach_peer(member);
 
     foreach (p; [authority, member])
     {
-        assert(!sync.produce(p));
+        sync.produce(p);
+        assert(!p.tx_full());
         assert(p._introduced.empty && p._introducing);
     }
     sync.fan_out_add_name(objects[2]);
@@ -2472,7 +2467,8 @@ unittest
     assert(authority.invitations > invited);
     assert(authority._peer_flags & SyncPeer.PeerFlags.remote_ready);
     assert(authority._remote_caps == 0);
-    assert(!sync.produce(authority) && !authority._introducing);
+    sync.produce(authority);
+    assert(!authority.tx_full() && !authority._introducing);
     assert(objects[0].frames.length >= 72);
     assert(member._introducing && objects[1].frames.empty);
 
@@ -2508,7 +2504,8 @@ unittest
     invited = member.invitations;
     json.decode_and_dispatch(member, cast(const(ubyte)[])`{"kind":"sub","pattern":"hello-order-capture:*"}`);
     assert(member.remote_ready && member.invitations > invited && member._remote_caps == 0);
-    assert(!sync.produce(member) && !member._introducing && !member._binding);
+    sync.produce(member);
+    assert(!member.tx_full() && !member._introducing && !member._binding);
     assert(member.handle_of(proxy) != SyncPeer.invalid_handle);
     bool proxy_bound;
     foreach (obj; member._bound[])
@@ -2526,14 +2523,16 @@ unittest
     sync.peers.remove(1);
     sync.attach_peer(member);
     before = objects[1].frames.length;
-    assert(!sync.produce(member) && objects[1].frames.length == before);
+    sync.produce(member);
+    assert(!member.tx_full() && objects[1].frames.length == before);
     ubyte[1] truncated_fragment = [cast(ubyte)Verb.fragment];
     binary.decode_and_dispatch(member, truncated_fragment[]);
     assert(!member.remote_ready);
     ubyte[2] unsub = [cast(ubyte)Verb.unsub, 0];
     binary.decode_and_dispatch(member, unsub[]);
     assert(member.remote_ready);
-    assert(!sync.produce(member) && !member._introducing);
+    sync.produce(member);
+    assert(!member.tx_full() && !member._introducing);
     assert(objects[1].frames.length > before && member.handle_of(proxy) != SyncPeer.invalid_handle);
 
     // An upstream detach destroys its proxies without receiving an explicit unbind.
@@ -2559,23 +2558,24 @@ unittest
     foreach (i; 0 .. 3)
     {
         Peer p = alloc!Peer(CID(cast(uint)(44 + i)));
-        p._transport = objects[3 + i];
-        p._tx_waiter.handler = &p.invited;
+        p.test_link(objects[3 + i], &p.invited);
         others ~= p;
         sync.attach_peer(p);
-        assert(!sync.produce(p) && p.handle_of(primary) == SyncPeer.invalid_handle);
+        sync.produce(p);
+        assert(!p.tx_full() && p.handle_of(primary) == SyncPeer.invalid_handle);
         json.decode_and_dispatch(p, cast(const(ubyte)[])`{"kind":"hello","caps":[]}`);
-        assert(!sync.produce(p) && p.handle_of(primary) != SyncPeer.invalid_handle,
+        sync.produce(p);
+        assert(!p.tx_full() && p.handle_of(primary) != SyncPeer.invalid_handle,
                "a late peer learns an existing proxy without echoing it to its authority");
         assert(sync.bind_to_peer(p, primary));
     }
     Peer explicit_client = alloc!Peer(CID(47));
-    explicit_client._transport = objects[6];
-    explicit_client._tx_waiter.handler = &explicit_client.invited;
+    explicit_client.test_link(objects[6], &explicit_client.invited);
     others ~= explicit_client;
     sync.attach_peer(explicit_client);
     sync.inbound_sub(explicit_client, "hello-order-capture:hello-order-0".make_string());
-    assert(!sync.produce(explicit_client));
+    sync.produce(explicit_client);
+    assert(!explicit_client.tx_full());
     assert(!explicit_client.remote_ready && explicit_client._introducing && !explicit_client._binding);
     assert(explicit_client._bound.length == 1, "explicit queued responses do not wait for automatic introductions");
 
@@ -2634,8 +2634,7 @@ unittest
     json.tick_dirty(d);
 
     Peer requester = alloc!Peer(CID(48));
-    requester._transport = objects[7];
-    requester._tx_waiter.handler = &requester.invited;
+    requester.test_link(objects[7], &requester.invited);
     others ~= requester;
     sync.attach_peer(requester);
     Capture x = Collection!Capture().create("hello-order-correlated-x", ObjectFlags.remote);
@@ -2646,6 +2645,22 @@ unittest
     requester._authoritative ~= y;
     assert(sync.bind_to_peer(requester, x) && sync.bind_to_peer(d, x));
     assert(sync.bind_to_peer(authority, y));
+
+    // a bundle refused with room to spare costs the producer its turn, which returns once the bundle goes by any road
+    foreach (ahead_of_control; [false, true])
+    {
+        ubyte[2] value = [Verb.val, 0];
+        assert(d.bundle(value[], TxQueue.val) == 0);
+        objects[4].refuse = &d.invited;
+        assert(d.flush_bundle() < 0 && d.bundle_kept() && d.control_room());
+        if (ahead_of_control)
+            assert(d.transmit_frame(value[]) == 0 && !d.bundle_kept());
+        invited = d.invitations;
+        sync.update();
+        assert(!d.bundle_kept() && d.invitations == invited + 1, "the producer was never invited again");
+        sync.update();
+        assert(d.invitations == invited + 1);
+    }
     sync.pending_forwards[123u] = PendingForward(requester, 91, PendingKind.destroy, authority);
     Refusal correlated = Refusal(sync, requester, authority, objects[7], y);
     objects[7].refuse = &correlated.earlier;

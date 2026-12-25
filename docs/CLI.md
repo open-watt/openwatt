@@ -1957,7 +1957,7 @@ and in order; a peer on any other interface fails to start. Alternatively,
 
 | Property | Values | Default | Description |
 | --- | --- | --- | --- |
-| `transport` | interface | none | A reliable, ordered interface delivering raw frames (a WebSocket, `/interface/xram`). |
+| `transport` | interface | none | A reliable, ordered interface delivering raw frames (a WebSocket, `/interface/xram`), dedicated to this peer. |
 | `remote` | `address:port`, `[ipv6]:port`, `[mac]:port` | none | Remote RDP peer, port 4827 for another node's server. The address and port are both required. Needs RDP in the build. |
 | `encoder` | `json`, `binary` | `binary` | Wire encoding for this session. |
 | `time-authority` | `yes`/`no` | `no` | Take this peer as the local clock source. A peering claim sets it on the member for its first claimant. |

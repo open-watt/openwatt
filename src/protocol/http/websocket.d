@@ -70,7 +70,16 @@ final class WebSocket : BaseInterface
                                  Prop!("stream", stream));
 nothrow @nogc:
 
-    ~this() {}
+    // one destroyed before it started had no shutdown to give up its stream
+    ~this()
+    {
+        if (Stream s = _stream)
+        {
+            s.release_rx_handler(&stream_rx);
+            if (_is_server && s.running)
+                s.destroy();
+        }
+    }
 
     enum type_name = "websocket";
     enum path = "/interface/websocket";
@@ -1007,4 +1016,32 @@ unittest
         assert(!ws.tx_ready, "a page queued holds the producer until TCP takes it");
         ws.free_tx_queue();
     }
+}
+
+
+unittest
+{
+    static final class Line : Stream
+    {
+        enum type_name = "ws-test-line";
+    nothrow @nogc:
+        ~this() {}
+        this(CID id, ObjectFlags flags = ObjectFlags.none)
+        {
+            super(collection_type_info!Line, id, flags);
+        }
+        override ptrdiff_t transmit(const(void)[] data)
+            => data.length;
+    }
+
+    // an accepted socket destroyed before it starts still closes its connection
+    ObjectRef!Line line = Collection!Line().create("ws-test-line");
+    WebSocket ws = Collection!WebSocket().create("ws-test-unstarted", ObjectFlags.dynamic);
+    ws._stream = line.get;
+    ws._is_server = true;
+    line.rx_handler(&ws.stream_rx);
+    ws.destroy();
+    Collection!BaseInterface().update_all();
+    assert(!line.get, "the connection outlived its socket");
+    Collection!Stream().update_all();
 }
