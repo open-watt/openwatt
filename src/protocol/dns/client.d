@@ -21,6 +21,7 @@ version (mdns)
 {
     import urt.string : ieq;
     import protocol.dns.mdns;
+    import router.iface : BaseInterface;
     import router.iface.ethernet : EthernetStation;
 }
 version (tcp)
@@ -59,7 +60,7 @@ DNSRequest* dns_resolve(const(char)[] name, AddressFamily family, DNSHandler han
     version (mdns)
     {
         if (name.length > 6 && name[$ - 6 .. $].ieq(".local"))
-            return ask_links(query.message(), handler);
+            return dns_ask_links(query.message(), null, false, handler);
     }
     InetAddress[max_dns_servers] servers = void;
     if (!dns_servers(servers))
@@ -76,6 +77,32 @@ DNSRequest* dns_forward(const(ubyte)[] query, DNSReplyHandler handler)
     DNSRequest* request = start(query);
     request._on_reply = handler;
     return request;
+}
+
+// Looks one question's name up over mDNS, on `link` or on every link. Null when there is nowhere to ask.
+// With `routable`, link-local IPv6 addresses don't count as an answer.
+version (mdns)
+DNSRequest* dns_ask_links(const(ubyte)[] query, BaseInterface link, bool routable, DNSHandler handler)
+{
+    DNSRequest* request = alloc!DNSRequest();
+    request._query[0 .. query.length] = query[];
+    request._length = cast(ushort)query.length;
+    request._on_addresses = handler;
+    request._routable = routable;
+    foreach_ether_station((EthernetStation station)
+    {
+        if (!station.running || (link && station !is link))
+            return;
+        LinkLookup* l = alloc!LinkLookup();
+        l.owner = request;
+        l.request = mdns.request(query[12 .. $ - 4], cast(DNSType)query[$ - 3], station, local_timeout, &l.result);
+        l.next = request._lookups;
+        request._lookups = l;
+    });
+    if (request._lookups)
+        return request;
+    free(request);
+    return null;
 }
 
 void dns_cancel(DNSRequest* request)
@@ -119,6 +146,7 @@ private:
         LinkLookup* _lookups;
         InetAddress[max_addresses] _found;
         ubyte _num_found;
+        bool _routable;
     }
 
     void next_attempt(MonoTime)
@@ -220,6 +248,8 @@ private:
             if (result.type == DNSType.AAAA)
             {
                 IPv6Addr a = read_aaaa(result.data);
+                if (_routable && a.is_link_local)
+                    return;
                 address = InetAddress(a, 0, 0, a.is_link_local ? result.link.scope_id : 0);
             }
             else if (result.data.length == 4)
@@ -390,28 +420,6 @@ version (mdns)
             owner.link_ended();
         }
     }
-
-    DNSRequest* ask_links(const(ubyte)[] query, DNSHandler handler)
-    {
-        DNSRequest* request = alloc!DNSRequest();
-        request._query[0 .. query.length] = query[];
-        request._length = cast(ushort)query.length;
-        request._on_addresses = handler;
-        foreach_ether_station((EthernetStation station)
-        {
-            if (!station.running)
-                return;
-            LinkLookup* l = alloc!LinkLookup();
-            l.owner = request;
-            l.request = mdns.request(query[12 .. $ - 4], cast(DNSType)query[$ - 3], station, local_timeout, &l.result);
-            l.next = request._lookups;
-            request._lookups = l;
-        });
-        if (request._lookups)
-            return request;
-        free(request);
-        return null;
-    }
 }
 
 enum ushort dns_port = 53;
@@ -569,7 +577,7 @@ nothrow @nogc:
         const(ubyte)[] data = cast(const(ubyte)[])packet.data;
         if (packet.eth.ether_type == EtherType.arp)
             arp_request = data;
-        else if (packet.eth.ether_type == EtherType.ip4 && data[9] != IPProtocol.icmp)
+        else if (packet.eth.ether_type == EtherType.ip4 && data[9] != IPProtocol.icmp && data[16] < 224)
             frame = data;
         packet_free(packet);
     }

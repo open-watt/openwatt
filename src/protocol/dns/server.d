@@ -326,6 +326,8 @@ private:
         DNSServer server;
         DNSRequest* request;
         Client client;
+        version (mdns)
+            Array!ubyte question;
 
         void replied(const(ubyte)[] reply)
         {
@@ -336,6 +338,12 @@ private:
         {
             if (signal == StateSignal.offline || signal == StateSignal.destroyed)
                 server.cancel(&this);
+        }
+
+        version (mdns)
+        void resolved(const(InetAddress)[] addresses)
+        {
+            server.resolved(&this, addresses);
         }
     }
 
@@ -450,6 +458,7 @@ private:
         size_t at = w.record(null, DNSType.OPT, max_udp_reply, client.dnssec ? edns_dnssec : 0);
         w.end_record(DNSSection.additional, at);
         const(ubyte)[] upstream = w.message();
+        bool ask_links;
 
         ubyte[max_local_reply] room = void;
         DNSWriter local = DNSWriter(room[], 0, DNSFlags.QR | DNSFlags.AA);
@@ -457,11 +466,16 @@ private:
         DNSRCode code;
         if (answer_locally(owner, q.type, _domain[], client.link.get, local, code))
         {
-            const(ubyte)[] found = local.message();
-            room[3] = code;
-            return reply(client, found, found, 0);
+            version (mdns)
+                ask_links = code == DNSRCode.name_error && (q.type == DNSType.A || q.type == DNSType.AAAA) && is_dot_local(owner);
+            if (!ask_links)
+            {
+                const(ubyte)[] found = local.message();
+                room[3] = code;
+                return reply(client, found, found, 0);
+            }
         }
-        if (CachedReply* hit = client.unchecked ? null : cached(upstream, client.dnssec))
+        if (CachedReply* hit = client.unchecked || ask_links ? null : cached(upstream, client.dnssec))
             return reply(client, hit.message, upstream, cast(uint)(getTime() - hit.stored).as!"seconds");
 
         if (_pending.length == max_pending)
@@ -472,10 +486,38 @@ private:
         Pending* p = alloc!Pending();
         p.server = this;
         p.client = client;
-        p.request = dns_forward(upstream, &p.replied);
         _pending ~= p;
         if (Stream stream = client.stream.get)
             stream.subscribe(&p.client_changed);
+        version (mdns)
+        {
+            if (ask_links)
+            {
+                p.question = upstream[0 .. question_end(upstream)];
+                p.request = dns_ask_links(p.question[], client.link.get, true, &p.resolved);
+                if (!p.request)
+                    resolved(p, null);
+                return;
+            }
+        }
+        p.request = dns_forward(upstream, &p.replied);
+    }
+
+    // Silence does not prove that a name is absent, so nobody answering is an empty reply rather than an error.
+    version (mdns)
+    void resolved(Pending* pending, const(InetAddress)[] addresses)
+    {
+        Client client = pending.client;
+        Array!ubyte asked = pending.question.move;
+        remove(pending);
+        ubyte[max_local_reply] buffer = void;
+        DNSWriter w = DNSWriter(buffer[], 0, DNSFlags.QR);
+        const(ubyte)[] question = asked[];
+        const(ubyte)[] owner = question[12 .. $ - 4];
+        w.question(owner, cast(DNSType)question[$ - 3], DNSClass.IN);
+        foreach (ref a; addresses)
+            put_address(w, owner, a, link_name_ttl);
+        reply(client, w.message(), question, 0);
     }
 
     void cancel(Pending* pending)
@@ -750,6 +792,8 @@ enum ushort min_udp_reply = 512;
 enum ushort max_udp_reply = 1232; // the most that crosses any IPv6 link in one piece
 enum uint edns_dnssec = 0x8000;
 enum uint max_ttl = 86_400;
+version (mdns)
+    enum uint link_name_ttl = 10; // RFC 8766 section 5.5.1: the device may leave at any time
 enum size_t max_pending = 64;
 version (http_server)
     enum dns_message = StringLit!"application/dns-message";
@@ -1152,6 +1196,72 @@ public void test_dns_server()
         wait(() => server._pending.length == 1);
         client.destroy();
         wait(() { Collection!HTTPServer().update_all(); return server._pending.length == 0; });
+    }
+    version (mdns)
+    {
+        import manager.system : system_hostname = hostname;
+        import protocol.dns.mdns;
+
+        MDNSServer responder = Collection!MDNSServer().create("dns-server-test");
+        wait(() { Collection!MDNSServer().update_all(); return responder.running; });
+        static immutable ubyte[] lamp = cast(immutable(ubyte)[])"\xAB\xD4\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x04Lamp\x05local\x00\x00\x01\x00\x01";
+        static immutable ubyte[] lamp6 = cast(immutable(ubyte)[])"\xAB\xD5\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x04lamp\x05local\x00\x00\x1C\x00\x01";
+        static immutable ubyte[] reply4 = cast(immutable(ubyte)[])"\x00\x00\x84\x00\x00\x00\x00\x01\x00\x00\x00\x00\x04lamp\x05local\x00\x00\x01\x80\x01\x00\x00\x00\x78\x00\x04\xC0\x00\x02\x09";
+        static immutable ubyte[] reply6 = cast(immutable(ubyte)[])"\x00\x00\x84\x00\x00\x00\x00\x01\x00\x00\x00\x00\x04lamp\x05local\x00\x00\x1C\x80\x01\x00\x00\x00\x78\x00\x10\xFE\x80\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x09";
+        InetAddress device = InetAddress(IPv6Addr(0xfe80, 0, 0, 0, 0, 0, 0, 9), mdns_port), group = InetAddress(mdns_address, mdns_port);
+
+        assert(!ask(lamp).length, "nobody has answered yet");
+        link.send_udp(reply4, device, group);
+        assert(answered(sent(), "\xAB\xD4\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00\x04Lamp") && link.frame[$ - 4 .. $] == [ 192, 0, 2, 9 ]);
+
+        ubyte[reply6.length] routable = reply6[];
+        routable[$ - 16] = 0xFD;
+        assert(!ask(lamp6).length);
+        link.send_udp(reply6, device, group);
+        assert(!sent().length, "a link-local address is no use through a server");
+        link.send_udp(routable[], device, group);
+        assert(answered(sent(), "\xAB\xD5\x81\x80\x00\x01\x00\x01") && link.frame[$ - 16 .. $] == routable[$ - 16 .. $]);
+        assert(!ask(lamp6).length);
+        link.send_udp(reply6, device, group);
+        MonoTime asked_at = getTime();
+        while (!sent().length)
+        {
+            assert(getTime() - asked_at < 10.seconds);
+            sleep(10.msecs);
+        }
+        assert(getTime() - asked_at > 2.seconds && answered(link.frame[], "\xAB\xD5\x81\x80\x00\x01\x00\x00"), "it waits for a better one");
+
+        DNSTestLink beside = Collection!DNSTestLink().create("dns-server-test-beside");
+        IPAddress beside_address = Collection!IPAddress().create("dns-server-test-beside", ObjectFlags.none, NamedArgument("address", IPNetworkAddress(IPAddrLit!"198.51.100.2", 24)), NamedArgument("interface", cast(BaseInterface)beside));
+        static struct Everywhere
+        {
+            size_t found;
+
+            void result(const(InetAddress)[] addresses) nothrow @nogc
+            {
+                found = addresses.length;
+            }
+        }
+        Everywhere everywhere;
+        assert(dns_resolve("lamp.local", AddressFamily.ipv4, &everywhere.result));
+        assert(!ask(lamp).length);
+        beside.send_udp(reply4, device, group);
+        assert(!sent().length && everywhere.found == 1, "only a device on the client's own network answers it");
+        link.send_udp(reply4, device, group);
+        assert(answered(sent(), "\xAB\xD4\x81\x80\x00\x01\x00\x01"));
+
+        ubyte[max_query] own_name = void;
+        ubyte[max_name] own_wire = void;
+        ByteWriter own = ByteWriter(own_wire[]);
+        put_labels(own, tconcat(system_hostname[], ".local"));
+        own.put(0);
+        DNSWriter self = DNSWriter(own_name[], 0xABD6, DNSFlags.RD);
+        self.question(own.data, DNSType.A, DNSClass.IN);
+        assert(answered(ask(self.message()), "\xAB\xD6\x85\x80\x00\x01\x00\x01") && link.frame[$ - 4 .. $] == here.b, "this device's own name, at its address on that network");
+        beside_address.destroy();
+        beside.destroy();
+        responder.destroy();
+        Collection!MDNSServer().update_all();
     }
     far_tcp.destroy();
     far_udp.close();

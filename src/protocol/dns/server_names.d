@@ -4,6 +4,7 @@ version (dns_server):
 
 import urt.inet;
 import urt.lifetime;
+import urt.mem.temp : tconcat;
 import urt.string;
 
 import manager.base;
@@ -108,24 +109,30 @@ bool answer_locally(const(ubyte)[] name, DNSType type, const(char)[] domain, Bas
         bool ipv6 = address.family == AddressFamily.ipv6;
         if (type != (ipv6 ? DNSType.AAAA : DNSType.A) || answers == max_local_answers)
             return;
-        size_t at = w.record(name, type, DNSClass.IN, local_ttl);
-        if (ipv6)
-        {
-            foreach (word; address._a.ipv6.addr.s)
-            {
-                w.put(word >> 8);
-                w.put(cast(ubyte)word);
-            }
-        }
-        else
-            w.bytes(address._a.ipv4.addr.b);
-        w.end_record(DNSSection.answer, at);
+        put_address(w, name, address, local_ttl);
         ++answers;
     });
     if (answers || known)
         return true;
     code = DNSRCode.name_error;
     return reverse ? is_private(wanted) : never_public(name, type, domain);
+}
+
+void put_address(ref DNSWriter w, const(ubyte)[] name, ref const InetAddress address, uint ttl)
+{
+    bool ipv6 = address.family == AddressFamily.ipv6;
+    size_t at = w.record(name, ipv6 ? DNSType.AAAA : DNSType.A, DNSClass.IN, ttl);
+    if (ipv6)
+    {
+        foreach (word; address._a.ipv6.addr.s)
+        {
+            w.put(word >> 8);
+            w.put(cast(ubyte)word);
+        }
+    }
+    else
+        w.bytes(address._a.ipv4.addr.b);
+    w.end_record(DNSSection.answer, at);
 }
 
 bool is_private(ref const InetAddress a)
@@ -151,17 +158,30 @@ void foreach_local(BaseInterface link, scope void delegate(const(char)[] host, I
             if (lease.hostname.length && !lease.declined)
                 sink(lease.hostname[], InetAddress(lease.address, 0));
     }
+    void device(InetAddress address)
+    {
+        sink(system_hostname[], address);
+        version (mdns)
+            sink(tconcat(system_hostname[], ".local"), address);
+    }
     foreach (own; Collection!IPAddress().values)
         if (!link || own.iface is link)
-            sink(system_hostname[], InetAddress(own.address.addr, 0));
+            device(InetAddress(own.address.addr, 0));
     static if (has!"inet6")
     {
         foreach (own; Collection!IPv6Address().values)
             if ((!link || own.iface is link) && !own.address.addr.is_link_local)
-                sink(system_hostname[], InetAddress(own.address.addr, 0));
+                device(InetAddress(own.address.addr, 0));
     }
     sink("localhost", InetAddress(IPAddr.loopback, 0));
     sink("localhost", InetAddress(IPv6Addr.loopback, 0));
+}
+
+version (mdns)
+package(protocol.dns) bool is_dot_local(const(ubyte)[] name)
+{
+    static immutable ubyte[] local = cast(immutable(ubyte)[])"\x05local\x00";
+    return name.length > local.length && name[$ - local.length] == 5 && wire_equal(name[$ - local.length .. $], local);
 }
 
 const(ubyte)[] host_name(const(char)[] host, const(char)[] domain, return ref ubyte[max_name] wire)

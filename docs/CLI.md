@@ -1530,6 +1530,11 @@ hostnames of DHCPv4 leases, this device's hostname and `localhost`. A name witho
 `domain`, and is found with or without it. Unknown names in `domain`, single-label names, `.local` and
 the addresses of private networks are never sent to an outside server.
 
+With `/protocol/mdns/server` running, other `.local` names are asked for over multicast DNS, so devices
+that only speak plain DNS can find them. Only the client's own network is asked. A DoH client's network
+is not known, so it is answered from all of them. Link-local IPv6 addresses are left out, and a name
+nobody answers within 3 seconds gets an empty reply.
+
 - `/protocol/dns/static/add name=<name> hostname=<host> address=<address>` adds a local name.
 - `/protocol/dns/cache/print` lists the replies kept, and `/protocol/dns/cache/flush` drops them.
 
