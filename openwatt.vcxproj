@@ -136,6 +136,7 @@
     <DCompile Include="src\driver\power\hardware.d" />
     <DCompile Include="src\driver\power\regulator.d" />
     <DCompile Include="src\driver\rtc\pcf85063.d" />
+    <DCompile Include="src\driver\sdmmc.d" />
     <DCompile Include="src\driver\sfp.d" />
     <DCompile Include="src\driver\system.d" />
     <DCompile Include="src\driver\watchdog.d" />

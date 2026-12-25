@@ -15,13 +15,23 @@ public import urt.file : DirEntry, FileAttributeFlag, FileAttributes, FileOpenFl
 version (fs_host)
     import driver.fs.host : host_backend;
 version (fs_fatfs)
-    import driver.fs.fatfs : fatfs_image_backend;
+{
+    import driver.fs.fatfs : fatfs_backend;
+    version (fs_host)
+        import driver.fs.fatfs : fatfs_image_backend;
+}
 version (fs_littlefs)
     import driver.fs.littlefs : littlefs_backend;
 version (fs_spiffs)
     import driver.fs.spiffs : spiffs_backend;
 version (fs_tuya_uf)
     import driver.fs.tuya_uf : tuya_uf_backend;
+
+version (sdmmc)
+{
+    import driver.block : BlockSource;
+    import driver.sdmmc : find_card_region;
+}
 
 version (FreeRTOS) {}
 else version (Beken)
@@ -33,6 +43,11 @@ else version (CortexMPreemptibleWorker)
 {
     version = PreemptibleFileWorker;
     import urt.driver.cortex_m.preempt_worker : preemptible_worker_port;
+}
+else version (BL618)
+{
+    version = PreemptibleFileWorker;
+    import urt.driver.bl618.preempt_worker : preemptible_worker_port;
 }
 version (PreemptibleFileWorker)
     import urt.async : PreemptibleWorker;
@@ -81,7 +96,7 @@ FileBackend find_file_backend(const(char)[] name, const(char)[] region, const(ch
         version (fs_host)
             if (name == "host")
                 return host_backend(path);
-        version (fs_fatfs)
+        version (fs_fatfs) version (fs_host)
             if (name == "fatfs")
                 return fatfs_image_backend(path);
         return FileBackend();
@@ -91,6 +106,12 @@ FileBackend find_file_backend(const(char)[] name, const(char)[] region, const(ch
     version (fs_littlefs)
         if (name == "littlefs")
             return littlefs_backend(region);
+    version (fs_fatfs) version (sdmmc)
+        if (name == "fatfs")
+        {
+            BlockSource source;
+            return find_card_region(region, source) ? fatfs_backend(source) : FileBackend();
+        }
     version (fs_spiffs)
         if (name == "spiffs")
             return spiffs_backend(region);
@@ -536,7 +557,8 @@ __gshared ubyte _doorbell = ubyte.max;
 
 version (PreemptibleFileWorker)
 {
-    enum worker_stack = 2560;
+    version (fs_fatfs) enum worker_stack = 8192;
+    else               enum worker_stack = 2560;
     __gshared PreemptibleWorker _worker;
 }
 

@@ -193,6 +193,22 @@ On Linux it mounts an existing disk image with 512-byte sectors:
 
     /system/fs/mount fs=fatfs path=/tmp/data.img mountpoint=fat/
 
+On BL618, ESP32, ESP32-S3 and ESP32-P4 it mounts an SD card. Add the slot first; these
+are the Sipeed M0P Dock's pins:
+
+    /driver/sdmmc add name=sd0 port=0 clk-gpio=12 cmd-gpio=13 d0-gpio=11 d1-gpio=10 d2-gpio=15 d3-gpio=14 cd-gpio=14
+    /system/fs/mount fs=fatfs region=sd0p1 mountpoint=sd/
+
+`bus-width` is 4 unless set to 1. `cd-gpio` names an active-low card-detect line. On
+BL618 it can instead repeat the `d3-gpio` pin, to sense the card itself on a board without a
+pull-up there. Without `cd-gpio` the card is checked once a second.
+The regions are the card's primary MBR partitions, `sd0p1` to `sd0p4`, or `sd0` for a
+card without a partition table; `regions` lists them. A GPT card has none.
+
+The slot is `running` while it has a usable card. The mount can be made before the card
+is inserted. Removing the card fails every open file and loses unflushed writes; when a
+card returns, the next access recognises its volume.
+
 Every file path OpenWatt takes (`--config`, `--profile-path`, certificate and
 key files, pcap and `/stream/file` files, the file server's `root=`, `:run
 file=`) is relative to a mount: a leading `/` is dropped, and `:`, `\`, `.`
