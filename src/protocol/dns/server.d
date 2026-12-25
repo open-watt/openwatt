@@ -478,10 +478,11 @@ private:
         bool ask_links;
         if (!known && !local.servers.length && never_public(owner, q.type, _domain[]))
         {
-            version (mdns)
-                ask_links = (q.type == DNSType.A || q.type == DNSType.AAAA) && is_dot_local(owner);
+            bool link_name = has!"mdns" && is_dot_local(owner);
+            ask_links = link_name && (q.type == DNSType.A || q.type == DNSType.AAAA);
             known = !ask_links;
-            local.code = DNSRCode.name_error;
+            if (!link_name)
+                local.code = DNSRCode.name_error;
         }
         if (known)
         {
@@ -1474,6 +1475,10 @@ public void test_dns_server()
         assert(!ask(lamp).length, "nobody has answered yet");
         link.send_udp(reply4, device, group);
         assert(answered(sent(), "\xAB\xD4\x85\x80\x00\x01\x00\x01\x00\x00\x00\x00\x04Lamp") && link.frame[$ - 4 .. $] == [ 192, 0, 2, 9 ]);
+
+        ubyte[lamp.length] service = lamp[];
+        service[$ - 3] = DNSType.HTTPS;
+        assert(answered(ask(service[]), "\xAB\xD4\x85\x80\x00\x01\x00\x00"), "the name may exist all the same");
 
         ubyte[reply6.length] routable = reply6[];
         routable[$ - 16] = 0xFD;

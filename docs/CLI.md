@@ -1533,7 +1533,7 @@ the addresses of private networks are never sent to an outside server.
 With `/protocol/mdns/server` running, other `.local` names are asked for over multicast DNS, so devices
 that only speak plain DNS can find them. Only the client's own network is asked. A DoH client's network
 is not known, so it is answered from all of them. Link-local IPv6 addresses are left out, and a name
-nobody answers within 3 seconds gets an empty reply.
+nobody answers within 3 seconds gets an empty reply. So does a question for anything but an address.
 
 Each `/protocol/dns/static` entry takes a `hostname` and one of these:
 
