@@ -45,6 +45,9 @@ enum SyncEncoderKind : ubyte
 
 enum uint model_protocol_version = 3;   // 3: reads answer with seq-tagged vals
 
+// the seq of every increment's vals, as a session has one open at a time; no request takes it, and it fits a signed int
+enum uint increment_seq = int.max;
+
 enum SyncConsoleEvent : ubyte
 {
     open,
@@ -277,7 +280,7 @@ nothrow @nogc:
     // `templates` is the root-first '/'-joined component template of every node the path crosses
     abstract void encode_add(SyncPeer peer, SyncHandle h, const(char)[] path, const(char)[] node_class, const(char)[] templates, uint ft, Element* e, ulong peer_id);
 
-    // an element's leading samples the send limit holds, tagged with the read's seq when they answer one; 0 when refused for now (an unsendable sample goes as lost)
+    // an element's leading samples the send limit holds, tagged with the seq of the read or increment they belong to; 0 when refused for now (an unsendable sample goes as lost)
     abstract uint encode_samples(SyncPeer peer, SyncHandle h, ulong lost, uint available, scope SampleAt sample, uint seq = 0);
 
     final uint encode_val_block(SyncPeer peer, SyncHandle h, ref const RecordBlock blk, uint seq = 0)
@@ -307,7 +310,8 @@ nothrow @nogc:
         return encode_val(peer, h, v, e.last_update, seq);
     }
 
-    abstract void encode_res(SyncPeer peer, uint seq);
+    // with an increment's seq, closes it behind its vals; false when refused for now
+    abstract bool encode_res(SyncPeer peer, uint seq);
     abstract void encode_res(SyncPeer peer, uint seq, ref const Variant value);
     abstract void encode_err(SyncPeer peer, uint seq, const(char)[] code, const(char)[] text);
 
@@ -334,6 +338,10 @@ nothrow @nogc:
     abstract void tick_dirty(SyncPeer peer);
 
 protected:
+    // a read's vals go on the control plane, a feed's wait behind it
+    static TxQueue samples_queue(uint seq) pure
+        => seq && seq != increment_seq ? TxQueue.control : TxQueue.val;
+
     final void warn_unsendable(SyncPeer peer, SyncHandle h)
     {
         import urt.mem.temp : tconcat;
