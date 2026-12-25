@@ -107,6 +107,71 @@ unittest
     }
 }
 
+unittest
+{
+    import manager.console.console : Console;
+    import manager.console.session : StringSession;
+
+    Console* console = alloc!Console(null, StringLit!"test.modbus-reply");
+    scope(exit) free(console);
+    StringSession session = console.createSession!StringSession();
+    scope(exit)
+    {
+        console.destroy_session(session);
+        Collection!Session().update_all();
+    }
+
+    void answer(ref ModbusPDU request, ubyte code, const(ubyte)[] data)
+    {
+        ModbusRequestState state = alloc!ModbusRequestState(session, "1");
+        scope(exit) free(state);
+        ModbusPDU response = ModbusPDU(cast(FunctionCode)code, data);
+        session.clearOutput();
+        state.response_handler(request, response, MonoTime(), MonoTime());
+        assert(state.update() == CommandCompletionState.finished);
+    }
+    bool prints(const(char)[] text)
+        => session.getOutput()[].contains(text);
+
+    // a device's reply may hold less than it claims, or nothing
+    static struct Case
+    {
+        ubyte code;
+        immutable(ubyte)[] reply;
+        string complete;
+    }
+    static immutable Case[5] cases = [Case(FunctionCode.read_coils, [4, 0, 1, 0, 2], "  25: ON"),
+                                      Case(FunctionCode.read_holding_registers, [4, 0, 1, 0, 2], "0001_0002"),
+                                      Case(FunctionCode.write_single_register, [0, 0, 0, 32], "  0: 0020"),
+                                      Case(FunctionCode.write_multiple_registers, [0, 0, 0, 32], "32 written"),
+                                      Case(0x83, [2], "code: illegal_data_address")];
+    foreach (ref c; cases)
+    {
+        ubyte[4] fields = [0, 0, 0, c.code == FunctionCode.read_holding_registers ? 2 : 32];
+        ModbusPDU request = ModbusPDU(cast(FunctionCode)(c.code & 0x7F), fields[]);
+        foreach (n; 0 .. c.reply.length)
+        {
+            answer(request, c.code, c.reply[0 .. n]);
+            assert(prints("Incomplete response"));
+        }
+        answer(request, c.code, c.reply);
+        assert(prints(c.complete) && !prints("Incomplete"));
+
+        // a raw request too short to describe the reply, and a reply to another function, are only shown
+        if (c.code & 0x80)
+            continue;
+        foreach (n; 0 .. 4)
+        {
+            request = ModbusPDU(cast(FunctionCode)c.code, fields[0 .. n]);
+            answer(request, c.code, c.reply);
+            assert(prints("Response from 1") && !prints(c.complete));
+        }
+        request = ModbusPDU(FunctionCode.diagnostics, fields[]);
+        answer(request, c.code, c.reply);
+        assert(prints("Response from 1") && !prints(c.complete));
+    }
+}
+
 struct ModbusProtocolModule
 {
     mixin DeclareStaticModule!"protocol.mb";
@@ -555,17 +620,27 @@ nothrow @nogc:
         if (response.function_code & 0x80)
         {
             import urt.meta.enuminfo : enum_key_from_value;
-            session.write_line("Exception response from ", slave[], ", code: ", enum_key_from_value!ExceptionCode(response.data[0]));
+            if (response.data.length == 0)
+                session.write_line("Incomplete response...");
+            else
+                session.write_line("Exception response from ", slave[], ", code: ", enum_key_from_value!ExceptionCode(response.data[0]));
         }
         else
         {
             session.write_line("Response from ", slave[], " in ", (response_time - request_time).as!"msecs", "ms: ", toHexString(response.data));
-            switch (response.function_code)
+            // the raw command sends requests of any shape
+            immutable bool known = response.function_code == request.function_code && request.data.length >= 4;
+            switch (known ? response.function_code : ubyte(0))
             {
                 case FunctionCode.read_coils:
                 case FunctionCode.read_discrete_inputs:
                 case FunctionCode.read_input_registers:
                 case FunctionCode.read_holding_registers:
+                    if (response.data.length == 0 || response.data.length <= response.data[0])
+                    {
+                        session.write_line("Incomplete response...");
+                        break;
+                    }
                     ubyte byteCount = response.data[0];
                     ushort first = request.data[0..2].bigEndianToNative!ushort;
                     ushort count = request.data[2..4].bigEndianToNative!ushort;
@@ -612,6 +687,11 @@ nothrow @nogc:
                     break;
                 case FunctionCode.write_single_coil:
                 case FunctionCode.write_single_register:
+                    if (response.data.length < 4)
+                    {
+                        session.write_line("Incomplete response...");
+                        break;
+                    }
                     ushort reg = request.data[0..2].bigEndianToNative!ushort;
                     ushort value = request.data[2..4].bigEndianToNative!ushort;
                     session.writef("  {0}: {1, 04x} ({2})\n", reg, value, value);
@@ -620,7 +700,7 @@ nothrow @nogc:
                 case FunctionCode.write_multiple_registers:
                     if (response.data.length < 4)
                     {
-                        session.write_line("Invalid write response...");
+                        session.write_line("Incomplete response...");
                         break;
                     }
                     ushort start = response.data[0..2].bigEndianToNative!ushort;
