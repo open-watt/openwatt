@@ -271,6 +271,7 @@
     <DCompile Include="src\protocol\ip\tcp.d" />
     <DCompile Include="src\protocol\ip\tcp_stream.d" />
     <DCompile Include="src\protocol\ip\udp.d" />
+    <DCompile Include="src\protocol\matter\adoption.d" />
     <DCompile Include="src\protocol\matter\binding.d" />
     <DCompile Include="src\protocol\matter\bluetooth.d" />
     <DCompile Include="src\protocol\matter\btp.d" />

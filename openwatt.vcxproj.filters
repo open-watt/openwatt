@@ -973,6 +973,9 @@
     <DCompile Include="src\protocol\ip\udp.d">
       <Filter>src\protocol\ip</Filter>
     </DCompile>
+    <DCompile Include="src\protocol\matter\adoption.d">
+      <Filter>src\protocol\matter</Filter>
+    </DCompile>
     <DCompile Include="src\protocol\matter\binding.d">
       <Filter>src\protocol\matter</Filter>
     </DCompile>
