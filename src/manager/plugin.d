@@ -223,9 +223,10 @@ ModuleRegistration[] collect_modules()
     result ~= collect_module!(driver.baremetal.eth_switch)();
     result ~= collect_module!(driver.sfp)();
 
-    import driver.power.regulator, driver.rtc.pcf85063;
+    import driver.power.regulator, driver.rtc.pcf85063, driver.sdmmc;
     result ~= collect_module!(driver.power.regulator)();
     result ~= collect_module!(driver.rtc.pcf85063)();
+    result ~= collect_module!(driver.sdmmc)();
 
     import driver.ble, driver.can;
     import protocol.ble, protocol.can, protocol.cpc, protocol.dhcp, protocol.dns, protocol.esphome, protocol.ezsp,
