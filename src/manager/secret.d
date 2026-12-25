@@ -561,18 +561,35 @@ void store_secret_material(const(ubyte)[] hash, const(ubyte)[] plain)
     String key = tconcat_hex(hash).make_string();
     if (Array!ubyte* p = key in g_secret_store)
     {
-        if ((*p)[] == plain[])
-            return;
-        *p = plain[];
+        if ((*p)[] != plain[])
+        {
+            *p = plain[];
+            g_secret_store_dirty = true;
+        }
     }
     else
     {
         Array!ubyte v = plain[];
         g_secret_store.insert(key.move, v.move);
+        g_secret_store_dirty = true;
     }
-    g_secret_store_dirty = true;
     static if (has!"fs")
         write_secret_store();
+}
+
+// Whether anything is kept over a reboot at all.
+bool secret_store_loaded()
+    => g_secret_store_loaded;
+
+// Whether what was stored has been written, still is being, or could not be.
+CompletionStatus secret_store_status()
+{
+    static if (has!"fs")
+    {
+        if (g_secret_io)
+            return CompletionStatus.continue_;
+    }
+    return g_secret_store_dirty ? CompletionStatus.error : CompletionStatus.complete;
 }
 
 static if (has!"fs")

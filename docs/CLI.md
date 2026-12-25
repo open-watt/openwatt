@@ -1111,9 +1111,9 @@ by mDNS, so hosts there find a Thread device as they would any other. That needs
 `/protocol/mdns/server` that covers the uplink. Registrations are not kept over a restart; the devices
 make them again.
 
-It adds a link-local and a mesh-local IPv6 address while it runs. The link-local one is new each time it is
-created. The mesh-local one stays the same for a device on the same network. It sets the radio's
-`extended-address` and `short-address` itself.
+It adds a link-local and a mesh-local IPv6 address while it runs. Both stay the same for a device on the same
+network. The link-local one is new after a restart if it could not be saved, or the device has no storage. It sets
+the radio's `extended-address` and `short-address` itself.
 
 Devices that sleep can join a network that this interface leads. What is sent to one waits until it wakes and asks,
 for 20 seconds at most, and no more than four datagrams for one device. Multicast does not reach them yet.

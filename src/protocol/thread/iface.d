@@ -170,25 +170,30 @@ protected:
         }
         if (!_radio.running)
             return CompletionStatus.continue_;
+        if (ulong device = node_id())
+        {
+            ubyte[8] iid = thread_mesh_iid(_network_key, device ^ fnv1a64(cast(const(ubyte)[])_radio.name[]));
+            if (_mesh_iid != iid)
+                _address = EUI64.init;      // another network
+            _mesh_iid = iid;
+        }
         if (!_address.ul)
         {
-            // Nothing keeps the frame counters over a reboot, and one used twice under the same key and address would
-            // expose what it protects. So the address is new each time.
-            ubyte[16] random = void;
-            if (crypto_random_bytes(random[]).failed)
+            if (recall())
+                save();
+            else if (!renew())
                 return CompletionStatus.continue_;
-            _address.b = random[0 .. 8];
-            _address.b[0] = _address.b[0] & 0xFC | 0x02;
-            _mesh_iid = random[8 .. 16];
         }
+        else if (spent() && !renew())
+            return CompletionStatus.continue_;
+        if (!may_use(max(_mac_counter, _mle_counter)))
+            return CompletionStatus.continue_;
         if (_radio.extended_address != _address)
         {
             _radio.extended_address = _address;
             return CompletionStatus.continue_;
         }
         _keys = thread_keys(_network_key, _sequence);
-        if (ulong device = node_id())
-            _mesh_iid = thread_mesh_iid(_network_key, device ^ fnv1a64(cast(const(ubyte)[])_radio.name[]));
 
         _radio.subscribe(&radio_packet, PacketFilter(type: PacketType.wpan), null);
         _radio.subscribe(&radio_state_change);
@@ -306,6 +311,9 @@ private:
     enum size_t max_children = 32;
     enum uint routable_context = 1;     // what stands for this network's own routable prefix in compressed headers
     enum ubyte leader_weight = 64;
+    enum ubyte no_router = 63;
+    enum uint counters_kept = 0x10000;      // at a time, to spare the flash
+    enum uint counters_end = uint.max - 2 * counters_kept;
 
     struct Peer
     {
@@ -332,6 +340,17 @@ private:
         bool registers;             // its addresses, the mesh-local one first, and leaves the rest to its parent
         ubyte address_count;
         ubyte[16][6] addresses;     // link-local, by its short address, then those it registers or answers for
+    }
+
+    // What is kept of a network over a reboot. Others go on where they were when they hear the same address again, but take
+    // nothing from it with a frame counter that they have seen, which would also expose what it protects.
+    struct Identity
+    {
+        EUI64 address;
+        uint counters;              // it uses none from here on
+        uint sequence;
+        uint partition;             // that it led last,
+        uint router;                // and as which router
     }
 
     // a datagram on its way out
@@ -398,6 +417,8 @@ private:
     uint _sequence;
     uint _mac_counter;
     uint _mle_counter;
+    uint _counter_limit;                    // both stay below this,
+    uint _counter_asked;                    // and may go up to this once that is stored
     uint _partition;
     size_t _resume;                         // where the frame that the radio has started
     ushort _rloc16 = wpan_no_short_address;
@@ -420,6 +441,7 @@ private:
     ushort _srp_port;                       // where it takes services too, or 0
     ushort _listed_srp_port;                // what the network data says of this border router: where it takes services,
     ubyte _listed;                          // and what it is the way to, or 0
+    ubyte _router = no_router;              // which it was when it led last
     bool _pumping;
     bool _asked;                            // some child has
     bool _expiring;                         // a timer is set for unfinished datagrams
@@ -530,6 +552,67 @@ private:
             return;
         _sequence = sequence;
         _keys = thread_keys(_network_key, sequence);
+        save();
+    }
+
+    bool recall()
+    {
+        Array!ubyte kept = lookup_secret_material(_mesh_iid[]);
+        if (kept.length != Identity.sizeof)
+            return false;
+        Identity id = void;
+        (cast(ubyte*)&id)[0 .. Identity.sizeof] = kept[];
+        if (id.counters > counters_end)
+            return false;
+        _address = id.address;
+        _mac_counter = _mle_counter = _counter_limit = id.counters;
+        _sequence = id.sequence;
+        _partition = id.partition;
+        _router = cast(ubyte)id.router;
+        return true;
+    }
+
+    void save()
+    {
+        if (!node_id() || !secret_store_loaded())
+        {
+            _counter_limit = _counter_asked = uint.max;
+            return;
+        }
+        _counter_asked = min(max(_mac_counter, _mle_counter), uint.max - counters_kept) + counters_kept;
+        Identity id = Identity(_address, _counter_asked, _sequence, _partition, _router);
+        store_secret_material(_mesh_iid[], (cast(const(ubyte)*)&id)[0 .. Identity.sizeof]);
+    }
+
+    // Starts afresh, as a device that the network has not met.
+    bool renew()
+    {
+        ubyte[16] random = void;
+        if (crypto_random_bytes(random[]).failed)
+            return false;
+        _address.b = random[0 .. 8];
+        _address.b[0] = _address.b[0] & 0xFC | 0x02;
+        if (!node_id())
+            _mesh_iid = random[8 .. 16];
+        _mac_counter = _mle_counter = _sequence = _partition = 0;
+        _router = no_router;
+        save();
+        _counter_limit = _counter_asked;        // nothing less was ever stored for this address
+        return true;
+    }
+
+    bool may_use(uint counter)
+    {
+        if (counter >= _counter_limit && secret_store_status() == CompletionStatus.complete)
+            _counter_limit = _counter_asked;
+        return counter < _counter_limit;
+    }
+
+    // It has to go on as another device, before a counter comes round again or is used that it might use after a reboot.
+    bool spent()
+    {
+        uint next = max(_mac_counter, _mle_counter);
+        return next > counters_end || !may_use(next) && secret_store_status() == CompletionStatus.error;
     }
 
     ref const(ubyte[32]) keys_for(uint sequence, return ref ubyte[32] other) const
@@ -565,6 +648,13 @@ private:
 
     void on_timer(MonoTime)
     {
+        if (_phase != Phase.leaving)
+        {
+            if (spent())
+                return restart();
+            if (!may_use(max(_mac_counter, _mle_counter) + counters_kept / 2))
+                save();
+        }
         if (_phase == Phase.leader)
             advertise();
         else if (_phase == Phase.attached)
@@ -709,10 +799,14 @@ private:
             return false;
         // A device that lost its leader moves to a greater partition as soon as it hears one, and to a lesser one only after
         // minutes. So go above any heard of, and leave room to do so again. Nothing is above the greatest: start over.
+        // One that was a child here only sees that it no longer is by the leader being another router than before.
         uint chosen = random[0 .. 4].bigEndianToNative!uint, above = min(uint.max - _partition, 0x10000);
         _partition = _partition && above ? _partition + 1 + chosen % above : chosen >> 1;
         _phase = Phase.leader;
-        ushort rloc16 = cast(ushort)(random[4] % 63 << 10);
+        uint router = random[4] % 62;
+        _router = cast(ubyte)(router + (router >= _router));
+        save();
+        ushort rloc16 = cast(ushort)(_router << 10);
         const(ubyte)[] mesh_local = mle_find(_dataset[], DatasetTlv.mesh_local_prefix);
         _contexts.prefix[0] = mesh_local[0 .. 8];
         _network_data.clear();
@@ -1399,7 +1493,7 @@ private:
     // Holds what is for a child that sleeps, unless there is someone to tell, done, how it went.
     bool send_mle(ref Message m, FrameControl control, ref const EUI64 to, MessageCallback done = null)
     {
-        if (m.overflow)
+        if (m.overflow || !may_use(_mle_counter))
             return false;
         ubyte[] d = m.bytes[0 .. m.length + thread_mic_length];
         d[0 .. MleField.control] = 0;
@@ -1633,6 +1727,8 @@ private:
         size_t mic;
         if (control & FrameControl.security)
         {
+            if (!may_use(_mac_counter))
+                return not_offered;
             frame[start] = mac_control;
             frame[start + 1 .. start + 5] = _mac_counter.nativeToLittleEndian;
             frame[start + 5] = thread_key_index(_sequence);
@@ -1959,6 +2055,43 @@ private:
 
 unittest
 {
+    static if (has!"fs")
+    {
+        import urt.file : create_directory, remove_directory;
+        import urt.mem : free;
+        import driver.fs.host : host_backend;
+        import manager.config_revision;
+        import manager.fs;
+
+        // what is stored goes to a directory of its own
+        enum store = "thread_test.tmp";
+        ConfigRevisions job;
+        void wait()
+        {
+            process_file_completions(() => !job.pending && secret_store_status() != CompletionStatus.continue_);
+        }
+        wait();
+        assert(create_directory(store) && mount_filesystem("conf", host_backend(store)));
+        static struct Loaded
+        {
+            bool done;
+            nothrow @nogc void settled(Result)
+            {
+                done = true;
+            }
+        }
+        Loaded loaded;
+        load_secret_store(&loaded.settled);
+        process_file_completions(() => loaded.done);
+        scope (exit)
+        {
+            wait();
+            erase_config_revisions(job, secret_store_file);
+            wait();
+            assert(unmount_filesystem("conf") && remove_directory(store));
+        }
+    }
+
     static final class Radio : WpanInterface
     {
         enum type_name = "thread-test-radio";
@@ -2090,6 +2223,16 @@ unittest
     Secret key = Collection!Secret().create("thread-test-key", ObjectFlags.none, NamedArgument("password", "00112233445566778899aabbccddeeff"),
                                             NamedArgument("services", "thread"));
     ThreadInterface child = Collection!ThreadInterface().create("thread-test-child", ObjectFlags.none, NamedArgument("radio", near), NamedArgument("secret", key));
+    void settle()
+    {
+        foreach (_; 0 .. 8)
+        {
+            Collection!BaseInterface().update_all();
+            static if (has!"fs")
+                wait();
+        }
+    }
+
     // a second interface plays the router: the test tells it what to say
     ThreadInterface router = Collection!ThreadInterface().create("thread-test-router", ObjectFlags.none, NamedArgument("radio", far), NamedArgument("secret", key));
     assert(near && far && key && child && router);
@@ -2103,11 +2246,9 @@ unittest
         near.destroy();
         far.destroy();
         key.destroy();
-        foreach (_; 0 .. 4)
-            Collection!BaseInterface().update_all();
+        settle();
     }
-    foreach (_; 0 .. 8)
-        Collection!BaseInterface().update_all();
+    settle();
     assert(child.running && router.running && !child.link_up && near.count == 1 && near.extended_address == child._address);
 
     // the request goes to every router, under the extended address, unsecured at the MAC
@@ -2263,11 +2404,6 @@ unittest
     Uplink way_out = Collection!Uplink().create("thread-test-way-out");
     scope (exit)
         way_out.destroy();
-    void settle()
-    {
-        foreach (_; 0 .. 8)
-            Collection!BaseInterface().update_all();
-    }
     settle();
     way_out.plug(true);
     child.uplink = way_out;
@@ -2433,6 +2569,35 @@ unittest
         answer_with(null, 9, version_);
         assert(asks() == Asked.all);
     }
+    // One whose frame counters are nearly used up goes on as another device, but not before that. If it may send nothing more,
+    // it can't ask either.
+    foreach (asks_first; [true, false])
+    {
+        EUI64 former = child._address;
+        child._mac_counter = ThreadInterface.counters_end + 1;
+        child._counter_limit = child._counter_asked = child._mac_counter + (asks_first ? 100 : 0);
+        near.count = 0;
+        child.on_timer(MonoTime.init);
+        settle();
+        assert(child._address == former && !child.link_up && child.rloc16 != wpan_no_short_address && (near.count != 0) == asks_first);
+        if (asks_first)
+        {
+            ubyte[16] place = void;
+            place[0 .. 8] = child._contexts.prefix[0];
+            place[8 .. 16] = child._mesh_iid;
+            ubyte[2] token = child._request.nativeToBigEndian;
+            router.send_tmf(TmfMessage(CoapType.non_confirmable, CoapCode.changed, 77, token[]), place, tmf_port);
+            carry(far, near);
+        }
+        else foreach (_; 0 .. 4)
+            child.on_timer(MonoTime.init);
+        settle();
+        assert(child.running && child._address != former && child._mac_counter < 100);
+        router._parent.mac_next = router._parent.mle_next = 0;
+        join();
+        answer_with(null, 9, version_);
+        assert(asks() == Asked.all);
+    }
     // it does not wait for one it can't reach
     child.radio = far;
     assert(child.rloc16 == wpan_no_short_address);
@@ -2522,12 +2687,10 @@ unittest
         near.held(1, MessageState.complete);
         assert(near.count == 1 && other.count == 0 && outcome.count == 1);
         child.disabled = false;
-        foreach (_; 0 .. 8)
-            Collection!BaseInterface().update_all();
+        settle();
         assert(child.running && near.count + other.count == 2 && other.count == move);
         child.radio = near;
-        foreach (_; 0 .. 8)
-            Collection!BaseInterface().update_all();
+        settle();
         join();
     }
 
@@ -2542,8 +2705,7 @@ unittest
     scope (exit)
         uplink.destroy();
     router.uplink = uplink;
-    foreach (_; 0 .. 8)
-        Collection!BaseInterface().update_all();
+    settle();
     foreach (_; 0 .. 2)
         router.on_timer(MonoTime.init);
     assert(router._phase == ThreadInterface.Phase.seeking);
@@ -2720,8 +2882,7 @@ unittest
     // the network outlives a restart of the radio
     far.restart();
     assert(!router.link_up);
-    foreach (_; 0 .. 8)
-        Collection!BaseInterface().update_all();
+    settle();
     assert(router.link_up && router.rloc16 == leader);
 
     // a child keeps its place by asking after its parent, and one that has lost it is told so
@@ -2911,5 +3072,145 @@ unittest
         router._attempts = 3;
         router.seek();
         assert(router.link_up && (heard == uint.max ? router._partition <= int.max : router._partition > heard && router._partition - heard <= 0x10000));
+    }
+
+    // One that starts again is known by its address, uses no frame counter twice, and leads as another router, in a greater
+    // partition. In another network it is another device.
+    foreach (_; 0 .. 70)
+    {
+        EUI64 former = router._address;
+        uint counters = max(router._mac_counter, router._mle_counter), partition = router._partition;
+        ubyte place = router._router;
+        router._address = EUI64.init;
+        router._mac_counter = router._mle_counter = router._partition = 0;
+        router._router = ThreadInterface.no_router;
+        assert(router.recall() && router._address == former && router._mac_counter >= counters && router._mle_counter >= counters);
+        assert(router._mac_counter - counters <= 2 * ThreadInterface.counters_kept);
+        router.save();
+        settle();
+        router._attempts = 3;
+        router.seek();
+        assert(router.link_up && router._partition > partition && router._router != place && router._router < 63 && router.rloc16 == router._router << 10);
+        far.count = 0;
+    }
+    // but not once its counters are nearly used up
+    uint used = router._mac_counter;
+    router._mac_counter = ThreadInterface.counters_end;
+    router.save();
+    assert(!router.recall());
+    router._mac_counter = used;
+    router.save();
+    assert(router.recall());
+    router._mesh_iid[0] ^= 1;
+    assert(!router.recall());
+    router._mesh_iid[0] ^= 1;
+
+    static if (has!"fs")
+    {
+        // what the storage holds is above all counters used, or is not for this address
+        void check()
+        {
+            wait();
+            load_config_revision(job, secret_store_file);
+            wait();
+            assert(job.result && job.data);
+            bool found;
+            foreach (i; 0 .. job.data.length)
+            {
+                ubyte[8] iid = void;
+                ThreadInterface.Identity id = void;
+                if (i + 17 + 2 * id.sizeof > job.data.length || job.data[i + 16] != ':' || hex_decode(job.data[i .. i + 16], iid[]) != 8 || iid != router._mesh_iid)
+                    continue;
+                assert(hex_decode(job.data[i + 17 .. i + 17 + 2 * id.sizeof], (cast(ubyte*)&id)[0 .. id.sizeof]) == id.sizeof);
+                assert(id.address != router._address || id.counters >= max(router._mac_counter, router._mle_counter));
+                found = true;
+            }
+            assert(found);
+            free(job.data);
+            job.data = null;
+        }
+        // after the last possible revision nothing can be written
+        void write_protect(bool on)
+        {
+            FileTransfer file;
+            FileRequest request;
+            if (on)
+                save_file(file, secret_store_file ~ ".2147483647", "");
+            else
+                delete_file(request, secret_store_file ~ ".2147483647");
+            process_file_completions(() => !file.pending && !request.pending);
+        }
+        // as after a loss of power, up to where the storage is asked to write
+        void reboot()
+        {
+            router.disabled = true;
+            settle();
+            router._address = EUI64.init;
+            router._mac_counter = router._mle_counter = router._counter_limit = router._counter_asked = 0;
+            far.count = 0;
+            router.disabled = false;
+            foreach (_; 0 .. 4)
+                Collection!BaseInterface().update_all();
+            assert(!router.running && !far.count);
+        }
+
+        router.save();
+        settle();
+        EUI64 former = router._address;
+        used = max(router._mac_counter, router._mle_counter);
+        reboot();
+        settle();
+        assert(router.running && router._address == former && far.count && min(router._mac_counter, router._mle_counter) >= used);
+        check();
+        // while it runs, it does not go beyond what is stored either
+        foreach (fails; [false, true])
+        {
+            router._attempts = 3;
+            router.seek();
+            settle();
+            check();
+            write_protect(fails);
+            uint limit = router._counter_asked;
+            router._mac_counter = router._mle_counter = limit - 1;
+            far.count = 0;
+            router.on_timer(MonoTime.init);
+            assert(router.link_up && far.count == 1);
+            router.advertise();
+            assert(far.count == 1 && router._mle_counter == limit);
+            settle();
+            router.advertise();
+            assert(far.count == (fails ? 1 : 2) && router._address == former);
+            if (!fails)
+                check();
+        }
+        router.on_timer(MonoTime.init);
+        settle();
+        assert(router.running && router._address != former && router._mac_counter < 100 && far.count == 2);
+        write_protect(false);
+        router.save();
+        settle();
+        check();
+        // nothing lower is stored near the end, whatever it is stored for, and it is not taken up again
+        former = router._address;
+        router._mac_counter = router._mle_counter = uint.max - 10;
+        router.set_sequence(router._sequence + 1);
+        check();
+        router._attempts = 3;
+        router.seek();
+        check();
+        router.disabled = true;
+        settle();
+        router._address = EUI64.init;
+        router.disabled = false;
+        settle();
+        assert(router.running && router._address != former && router._mac_counter < 100);
+        check();
+        // nor does it start as what it was if that can't be stored
+        former = router._address;
+        write_protect(true);
+        reboot();
+        settle();
+        assert(router.running && router._address != former && far.count);
+        write_protect(false);
     }
 }
