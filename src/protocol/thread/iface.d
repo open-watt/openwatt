@@ -124,10 +124,10 @@ nothrow @nogc:
 
     override void abort(int msg_handle, MessageState reason = MessageState.aborted)
     {
-        foreach (ref tag; _held)
+        foreach (ref held; _held)
         {
-            if (tag == msg_handle)
-                tag = 0;
+            if (held.tag == msg_handle)
+                held.tag = 0;
         }
         _queue.abort(cast(ubyte)msg_handle, reason);
     }
@@ -284,6 +284,8 @@ private:
 
         // what the bits of those mean
         security = 0x0008,
+        more = 0x0010,          // to come for the same device
+        acknowledged = 0x0020,
         extended_destination = 0x0400,
         extended_source = 0x4000,
     }
@@ -296,6 +298,9 @@ private:
     enum ubyte device_mode = 0x0D;      // awake, secures its data requests, wants all the network data
     enum uint child_timeout = 240;
     enum Duration lookup_timeout = 3.seconds;
+    enum Duration sleep_timeout = 20.seconds;
+    enum size_t max_held_asleep = 4;    // for one child, or an absent one would keep all the room
+    enum ubyte data_request = 4;        // the MAC command of a device that woke, and listens for a frame
     enum int not_offered = int.min;
     enum ushort leader_anycast = 0xFC00;
     enum size_t mle_unsecured = 140;    // the longest MLE datagram sure to fit one frame, which is all that goes unsecured
@@ -321,9 +326,22 @@ private:
         MonoTime heard;
         uint timeout;               // seconds
         bool joined;
+        bool sleeps;                // so what it is sent waits until it asks
+        bool asked;
+        bool pending;               // the radio tells it that something waits
+        bool outdated;              // it has not been told how the network data changed, and hears no advertisements
         bool registers;             // its addresses, the mesh-local one first, and leaves the rest to its parent
         ubyte address_count;
         ubyte[16][6] addresses;     // link-local, by its short address, then those it registers or answers for
+    }
+
+    // a datagram on its way out
+    struct Outgoing
+    {
+        ubyte tag;
+        ushort hop;                 // the short address it goes to next, kept so that it is looked up once
+        ushort number;              // which its fragments carry
+        size_t sent;
     }
 
     struct Message
@@ -367,12 +385,14 @@ private:
     LowpanContexts _contexts;
     Peer _parent;
     Array!Child _children;                  // each at its child ID, less one
-    ubyte[4] _held;                         // the tags of datagrams that wait while the network is asked who has their destinations
+    Outgoing[8] _held;                      // those that wait while the network is asked who has their destinations, or for a
+                                            // child to wake
+    Outgoing _current;
+    Outgoing* _out;                         // the one of those that the radio has a frame of
     Array!ubyte _dataset;                   // but for its timestamp, or empty where only the key is known
     Array!ubyte _network_data;              // that a leader gives out
     ubyte[8] _timestamp;
     EUI64 _address;
-    EUI64 _destination;                     // of the datagram being sent, a short address
     ubyte[8] _mesh_iid;
     ubyte[16] _network_key;
     ubyte[8] _routable;                     // the prefix this device gives out addresses in when it is the border router
@@ -382,14 +402,14 @@ private:
     uint _mac_counter;
     uint _mle_counter;
     uint _partition;
-    size_t _sent;                           // of the datagram being sent
+    size_t _resume;                         // where the frame that the radio has started
     ushort _rloc16 = wpan_no_short_address;
     ushort _former_rloc16;                  // whose entries in the network data this border router left before a restart
-    ushort _tag;
+    ushort _number;                         // of the last fragmented datagram
     ushort _request;                        // the number of the last one made of another device
     ubyte _frame_number;
+    ushort _telling;                        // the child that is being told of new network data, or 0
     ubyte _in_radio;
-    ubyte _sending;                         // that datagram's tag
     ubyte _attempts;
     ubyte _misses;
     ubyte _route_sequence;
@@ -403,15 +423,21 @@ private:
     ushort _srp_port;                       // where it takes services too, or 0
     ushort _listed_srp_port;                // what the network data says of this border router: where it takes services,
     ubyte _listed;                          // and what it is the way to, or 0
-    bool _fragment_out;                     // the radio has a frame of it
     bool _pumping;
+    bool _asked;                            // some child has
+    bool _holding;                          // until the radio knows that nothing is held
     bool _expiring;                         // a timer is set for unfinished datagrams
 
     void radio_state_change(ActiveObject, StateSignal signal)
     {
         // a network outlives a restart of its leader's radio
         if (_phase == Phase.leader && signal != StateSignal.destroyed)
+        {
             set_link(carrier);
+            foreach (ref c; _children[])
+                c.pending = false;
+            show_waiting();
+        }
         else if (signal == StateSignal.offline || signal == StateSignal.destroyed)
         {
             if (_phase == Phase.leaving)
@@ -435,6 +461,9 @@ private:
         _network_data[0 .. 22] = thread_network_data(_contexts.prefix[routable_context], routable_context, _rloc16, up);
         ++_data_version;
         advertise();
+        foreach (ref c; _children[])
+            c.outdated = true;
+        show_waiting();
     }
 
     // The secret is the network key alone, or the active dataset, which also places the network.
@@ -603,9 +632,11 @@ private:
     // Carries nothing more for others.
     void halt()
     {
+        foreach (ref c; _children[])
+            release(c);
         _children.clear();
         cancel(&drop_held);
-        _held = 0;
+        _held = Outgoing.init;
         stop_serving();
         _receiver.reset();
         cancel(&expire_fragments);
@@ -783,8 +814,9 @@ private:
         foreach (ref c; _children[])
         {
             if (c.peer.address.ul && now - c.heard > c.timeout.seconds)
-                c = Child.init;
+                release(c);
         }
+        resolve();
         ++_route_sequence;
         auto m = Message(MleCommand.advertisement);
         put_leader(m);
@@ -881,6 +913,7 @@ private:
             }
             entries = entries[length .. $];
         }
+        resolve();
     }
 
     // Answers what children, and devices that may become children, send to the leader.
@@ -910,13 +943,13 @@ private:
         else if (command == MleCommand.parent_request)
         {
             const(ubyte)[] mask = mle_find(tlvs, MleTlv.scan_mask);
-            // TODO: a child that sleeps needs its frames held until it asks for them
-            if (!challenge || mode.length != 1 || !(mode[0] & 0x08) || mask.length != 1 || !(mask[0] & 0x80))
+            if (!challenge || mask.length != 1 || !(mask[0] & 0x80))
                 return;
             child = child_at(sender);
             if (!child || crypto_random_bytes(child.peer.challenge[]).failed)
                 return;
             child.peer.challenge_length = 8;
+            child.sleeps = false;       // not until it has joined
             child.peer.mle_next = stamp + 1;
             child.heard = getTime();
             m.bytes[MleField.command] = MleCommand.parent_response;
@@ -934,6 +967,8 @@ private:
             child.peer.challenge_length = 0;
             child.peer.mac_next = stamp >> 32 << 32 | counter[0 .. 4].bigEndianToNative!uint;
             child.joined = true;
+            child.outdated = false;
+            child.sleeps = mode.length == 1 && !(mode[0] & 0x08);
             child.address_count = 2;
             child.addresses[0][0 .. 8] = link_local;
             lowpan_link_iid(child.addresses[0][8 .. 16], sender.b[]);
@@ -954,8 +989,11 @@ private:
             {
                 register(*child, tlvs);
                 put_requested(m, *child, requested);
-                if (mode)
+                if (mode.length == 1)
+                {
+                    child.sleeps = !(mode[0] & 0x08);
                     m.put(MleTlv.mode, mode);
+                }
                 m.put(MleTlv.timeout, child.timeout.nativeToBigEndian);
                 if (const(ubyte)[] registered = mle_find(tlvs, MleTlv.address_registration))
                     m.put(MleTlv.address_registration, registered);
@@ -970,6 +1008,8 @@ private:
         }
         else
             return;
+        if (child)
+            show_waiting(*child);
         send_mle(m, FrameControl.mle, sender);
     }
 
@@ -1017,29 +1057,43 @@ private:
         return i < _children.length && _children[i].peer.address.ul ? &_children[i] : null;
     }
 
-    // Asks the network who has a datagram's destination, which no child has registered. Returns false if it can't wait for that.
-    bool hold(const(QueuedFrame)* datagram)
+    void release(ref Child child)
     {
-        const(ubyte)[] target = destination(datagram.packet);
-        if (!is_ours(target) || target[8 .. 14] == short_iid[])
+        child.sleeps = false;
+        show_waiting(child);
+        child = Child.init;
+    }
+
+    // Keeps a datagram until its destination wakes, or asks the network who has one that no child has registered. Returns
+    // false if it can't wait for that.
+    bool hold(ref const Outgoing o)
+    {
+        const(ubyte)[] target = destination(_queue.find_in_flight(o.tag).packet);
+        bool asleep = sleeps(o.hop);
+        if (!asleep && (!is_ours(target) || target[8 .. 14] == short_iid[]))
             return false;
-        ubyte* free;
+        Outgoing* free;
         bool asked;
-        foreach (ref tag; _held)
+        size_t waiting;
+        foreach (ref held; _held)
         {
-            if (!tag)
+            if (!held.tag)
             {
-                if (!free)
-                    free = &tag;
+                if (!free && &held !is _out)
+                    free = &held;
             }
-            else if (destination(_queue.find_in_flight(tag).packet) == target)
+            else if (held.hop != o.hop)
+                continue;
+            else if (asleep)
+                ++waiting;
+            else if (destination(_queue.find_in_flight(held.tag).packet) == target)
                 asked = true;
         }
-        if (!free)
+        if (!free || waiting >= max_held_asleep)
             return false;
-        *free = datagram.tag;
+        *free = o;
         schedule_drop();
-        if (!asked)
+        if (!asleep && !asked)
         {
             ubyte[18] query = void;
             query[0] = TmfTlv.target;
@@ -1073,10 +1127,57 @@ private:
         return false;
     }
 
-    // when a datagram has waited long enough for its destination, or for its sender
-    static MonoTime held_until(const(QueuedFrame)* datagram, out MessageState state)
+    bool sleeps(ushort rloc16) const
     {
-        MonoTime due = datagram.dispatch_time + lookup_timeout;
+        const(Child)* child = find_child(rloc16);
+        return child && child.sleeps;
+    }
+
+    // what a child that has woken gets next, or gets after another: the rest of what it has a part of, or the oldest
+    Outgoing* waiting_for(ref const Child child, const(Outgoing)* after = null)
+    {
+        Outgoing* first;
+        MonoTime since;
+        foreach (ref held; _held)
+        {
+            if (!held.tag || &held is after || held.hop != child.peer.rloc16)
+                continue;
+            if (held.sent)
+                return &held;
+            MonoTime time = _queue.find_in_flight(held.tag).dispatch_time;
+            if (!first || time < since)
+            {
+                first = &held;
+                since = time;
+            }
+        }
+        return first;
+    }
+
+    void show_waiting()
+    {
+        foreach (ref c; _children[])
+            show_waiting(c);
+    }
+
+    void show_waiting(ref Child child)
+    {
+        bool waits = child.sleeps && (child.outdated || waiting_for(child));
+        if (waits == child.pending)
+            return;
+        // it asks by its extended address until it has learnt the other
+        EUI64 rloc16;
+        rloc16.ul = child.peer.rloc16;
+        bool shown = _radio.set_frame_pending(child.peer.address, WpanAddressMode.extended, waits);
+        if (_radio.set_frame_pending(rloc16, WpanAddressMode.short_, waits) && shown)
+            child.pending = waits;
+    }
+
+    // when a datagram has waited long enough for its destination, or for its sender
+    MonoTime held_until(ref const Outgoing held, out MessageState state) const
+    {
+        const(QueuedFrame)* datagram = _queue.find_in_flight(held.tag);
+        MonoTime due = datagram.dispatch_time + (sleeps(held.hop) ? sleep_timeout : lookup_timeout);
         state = MessageState.timeout;
         if (datagram.deadline_after)
         {
@@ -1094,11 +1195,11 @@ private:
     {
         foreach (ref held; _held)
         {
-            ubyte tag = held;
+            ubyte tag = held.tag;
             MessageState state;
-            if (!tag || held_until(_queue.find_in_flight(tag), state) > now)
+            if (!tag || held_until(held, state) > now)
                 continue;
-            held = 0;
+            held.tag = 0;
             add_tx_drop();
             _queue.complete(tag, state);
         }
@@ -1108,15 +1209,17 @@ private:
     void schedule_drop()
     {
         MonoTime next;
-        foreach (tag; _held)
+        foreach (ref held; _held)
         {
-            if (!tag)
+            if (!held.tag)
                 continue;
             MessageState state;
-            MonoTime due = held_until(_queue.find_in_flight(tag), state);
+            MonoTime due = held_until(held, state);
             if (!next || due < next)
                 next = due;
         }
+        show_waiting();
+        _holding = !!next;
         cancel(&drop_held);
         if (next)
             schedule(next, &drop_held);
@@ -1129,6 +1232,7 @@ private:
         if (child.address_count == child.addresses.length)
             --child.address_count;
         child.addresses[child.address_count++] = target[0 .. 16];
+        resolve();
         send_next();
     }
 
@@ -1169,21 +1273,25 @@ private:
         d[44 .. 46] = d[4 .. 6];
         complete_checksum(d[0 .. length], EtherType.ip6);
         if (_subscribed)
-            return send_datagram(d[0 .. length]);
+        {
+            send_datagram(d[0 .. length]);
+            return;
+        }
         // the last word, for which the queue has no time
         EUI64 parent;
         parent.ul = _parent.rloc16;
-        size_t sent;
-        send_frame(d[0 .. length], sent, FrameControl.data, parent, PCP.nc, &mle_sent);
+        Outgoing o;
+        send_frame(d[0 .. length], o, FrameControl.data, parent, PCP.nc, &mle_sent);
     }
 
-    void send_datagram(const(ubyte)[] bytes)
+    bool send_datagram(const(ubyte)[] bytes, PCP pcp = PCP.be)
     {
         Packet* p = alloc_packet!LowpanFrame(bytes);
         if (!p)
-            return;
+            return false;
         p.hdr!LowpanFrame = LowpanFrame.init;
-        transmit(p, null, null);
+        p.pcp = pcp;
+        return transmit(p, null, null) >= 0;
     }
 
     // Takes a request of the network's own, and returns whether it was one.
@@ -1274,6 +1382,20 @@ private:
         return d[44 .. 46] == d[4 .. 6] && d[46 .. 48] == checksum[];
     }
 
+    // Looks up again where datagrams that were looked up go, as the addresses of children have changed.
+    void resolve()
+    {
+        resolve(_current);
+        foreach (ref held; _held)
+            resolve(held);
+    }
+
+    void resolve(ref Outgoing o)
+    {
+        if (const(QueuedFrame)* datagram = _queue.find_in_flight(o.tag))
+            o.hop = next_hop(destination(datagram.packet));
+    }
+
     // the short address of the neighbour that a datagram goes to next, or wpan_no_short_address
     ushort next_hop(const(ubyte)[] destination) const
     {
@@ -1292,7 +1414,8 @@ private:
         return wpan_no_short_address;
     }
 
-    bool send_mle(ref Message m, FrameControl control, ref const EUI64 to)
+    // Holds what is for a child that sleeps, unless there is someone to tell, done, how it went.
+    bool send_mle(ref Message m, FrameControl control, ref const EUI64 to, MessageCallback done = null)
     {
         if (m.overflow)
             return false;
@@ -1304,12 +1427,12 @@ private:
         d[7] = 255;
         d[8 .. 10] = nativeToBigEndian(ushort(0xFE80));
         lowpan_link_iid(d[16 .. 24][0 .. 8], _address.b[]);
-        if (control == FrameControl.mle)
+        if (control & FrameControl.extended_destination)
         {
             d[24 .. 26] = d[8 .. 10];
             lowpan_link_iid(d[32 .. 40][0 .. 8], to.b[]);
             if (d.length > mle_unsecured)
-                control = FrameControl.mle_secured;
+                control |= FrameControl.security;
         }
         else
         {
@@ -1326,11 +1449,14 @@ private:
         if (!mle_crypt(_keys[0 .. 16], _address.b, d, false))
             return false;
         complete_checksum(d, EtherType.ip6);
-        size_t sent;
+        const(Child)* child = find_child(to);
+        if (!done && child && child.sleeps)
+            return send_datagram(d, PCP.nc);
+        Outgoing o;
         int result;
         do
-            result = send_frame(d, sent, control, to, PCP.nc, &mle_sent);
-        while (result >= 0 && sent < d.length);
+            result = send_frame(d, o, control, to, PCP.nc, done ? done : &mle_sent);
+        while (result >= 0 && o.sent < d.length);
         return result >= 0;
     }
 
@@ -1346,74 +1472,149 @@ private:
         if (_pumping)
             return;
         _pumping = true;
-        while (!_fragment_out)
+        while (!_out)
         {
-            const(QueuedFrame)* datagram = _queue.find_in_flight(_sending);
+            if (answer())
+                continue;
+            const(QueuedFrame)* datagram = _queue.find_in_flight(_current.tag);
             if (!datagram)
             {
-                datagram = next_datagram();
-                if (!datagram)
+                _current = next_datagram();
+                if (!_current.tag)
                     break;
-                _sending = datagram.tag;
-                _sent = 0;
+                datagram = _queue.find_in_flight(_current.tag);
             }
-            _fragment_out = true;
-            FrameControl control = _destination.ul == wpan_broadcast_short ? FrameControl.data_broadcast : FrameControl.data;
-            if (_destination.ul == wpan_no_short_address ||
-                send_frame(cast(const(ubyte)[])datagram.packet.data, _sent, control, _destination, datagram.pcp, &fragment_sent) == not_offered)
+            EUI64 to;
+            to.ul = _current.hop;
+            FrameControl control = to.ul == wpan_broadcast_short ? FrameControl.data_broadcast : FrameControl.data;
+            _out = &_current;
+            if (must_wait(_current.hop) ||
+                send_frame(cast(const(ubyte)[])datagram.packet.data, _current, control, to, datagram.pcp, &fragment_sent) == not_offered)
             {
-                _fragment_out = false;
-                datagram_sent(MessageState.failed);
+                _out = null;
+                datagram_sent(_current, MessageState.failed);
             }
         }
         _pumping = false;
     }
 
-    // Finds where the next one goes, too. One whose address was found goes before those that have not been looked at.
-    const(QueuedFrame)* next_datagram()
+    // Sends one frame to a child that has woken and asked, before anything else: it does not listen for long. Returns false
+    // when none has.
+    bool answer()
     {
-        if (_held != typeof(_held).init)
-            drop_held(getTime());
-        const(QueuedFrame)* datagram;
-        foreach (ref tag; _held)
+        if (!_asked)
+            return false;
+        drop_held(getTime());
+        _asked = false;
+        foreach (ref c; _children[])
         {
-            if (!tag)
+            if (!c.asked)
                 continue;
-            datagram = _queue.find_in_flight(tag);
-            _destination.ul = next_hop(destination(datagram.packet));
-            if (_destination.ul != wpan_no_short_address)
+            if (c.outdated && _telling)
             {
-                tag = 0;
-                return datagram;
+                _asked = true;      // after the one before it
+                continue;
+            }
+            c.asked = false;
+            _asked = true;
+            Outgoing* waiting = waiting_for(c);
+            if (c.outdated)
+            {
+                // it is not kept with the rest, which may run out of time or have no room for it
+                c.outdated = false;
+                _telling = c.peer.rloc16;
+                auto m = Message(MleCommand.data_response);
+                put_leader(m);
+                m.put(MleTlv.network_data, _network_data[]);
+                FrameControl control = FrameControl.mle;
+                if (waiting)
+                    control |= FrameControl.more;
+                if (!send_mle(m, control, c.peer.address, &told))
+                {
+                    c.outdated = true;
+                    _telling = 0;
+                }
+                return true;
+            }
+            if (!waiting)
+                return true;
+            const(ubyte)[] d = cast(const(ubyte)[])_queue.find_in_flight(waiting.tag).packet.data;
+            EUI64 to;
+            to.ul = c.peer.rloc16;
+            FrameControl control = FrameControl.data;
+            if (d[24] == 0xFE && d[6] == 17 && d[42 .. 44] == mle_port.nativeToBigEndian)
+            {
+                to = c.peer.address;
+                control = d.length > mle_unsecured ? FrameControl.mle_secured : FrameControl.mle;
+            }
+            if (waiting_for(c, waiting))
+                control |= FrameControl.more;
+            _out = waiting;
+            _resume = waiting.sent;
+            if (send_frame(d, *waiting, control, to, PCP.nc, &fragment_sent) == not_offered)
+                _out = null;
+            return true;
+        }
+        return false;
+    }
+
+    void told(int, MessageState state)
+    {
+        --_in_radio;
+        Child* child = find_child(_telling);
+        _telling = 0;
+        if (child && state != MessageState.complete)
+            child.outdated = true;
+        show_waiting();
+        if (_asked)
+            send_next();
+    }
+
+    // What goes next, or one without a tag. One whose address was found goes before those that have not been looked at.
+    Outgoing next_datagram()
+    {
+        if (_holding)
+            drop_held(getTime());
+        foreach (ref held; _held)
+        {
+            if (held.tag && !must_wait(held.hop))
+            {
+                auto o = Outgoing(held.tag, held.hop);
+                held.tag = 0;
+                return o;
             }
         }
         _queue.timeout_stale(getTime());
-        do
+        while (const(QueuedFrame)* datagram = _queue.dequeue())
         {
-            datagram = _queue.dequeue();
-            if (!datagram)
-                return null;
-            _destination.ul = next_hop(destination(datagram.packet));
+            auto o = Outgoing(datagram.tag, next_hop(destination(datagram.packet)));
+            if (!must_wait(o.hop) || !hold(o))
+                return o;
         }
-        while (_destination.ul == wpan_no_short_address && hold(datagram));
-        return datagram;
+        return Outgoing.init;
     }
+
+    bool must_wait(ushort hop) const
+        => hop == wpan_no_short_address || sleeps(hop);
 
     void fragment_sent(int, MessageState state)
     {
         --_in_radio;
-        _fragment_out = false;
+        Outgoing* o = _out;
+        _out = null;
         // null when the datagram was aborted
-        const(QueuedFrame)* datagram = _queue.find_in_flight(_sending);
-        if (!datagram || state != MessageState.complete || _sent == datagram.packet.length)
-            datagram_sent(state);
+        const(QueuedFrame)* datagram = _queue.find_in_flight(o.tag);
+        if (o !is &_current && state != MessageState.complete)
+            o.sent = _resume;       // for when it asks again
+        else if (!datagram || state != MessageState.complete || o.sent == datagram.packet.length)
+            datagram_sent(*o, state);
         send_next();
     }
 
-    void datagram_sent(MessageState state)
+    void datagram_sent(ref Outgoing o, MessageState state)
     {
-        ubyte tag = _sending;
-        _sending = 0;
+        ubyte tag = o.tag;
+        o = Outgoing.init;
         if (const(QueuedFrame)* datagram = _queue.find_in_flight(tag))
         {
             if (state == MessageState.complete)
@@ -1427,16 +1628,15 @@ private:
             check_parent();
     }
 
-    // Sends what one frame holds of a datagram, from offset on. Returns the radio's answer, or not_offered, for which alone
+    // Sends what the next frame holds of a datagram. Returns the radio's answer, or not_offered, for which alone
     // done is not told.
-    int send_frame(const(ubyte)[] datagram, ref size_t offset, FrameControl control, ref const EUI64 to, PCP pcp, MessageCallback done)
+    int send_frame(const(ubyte)[] datagram, ref Outgoing o, FrameControl control, ref const EUI64 to, PCP pcp, MessageCallback done)
     {
         ubyte[max_frame] frame = void;
         ubyte[2] short_source = _rloc16.nativeToBigEndian, short_destination = (cast(ushort)to.ul).nativeToBigEndian;
         const(ubyte)[] source = control & FrameControl.extended_source ? _address.b[] : short_source;
         const(ubyte)[] destination = control & FrameControl.extended_destination ? to.b[] : short_destination;
 
-        frame[0 .. 2] = (cast(ushort)control).nativeToLittleEndian;
         frame[2] = _frame_number++;
         frame[3 .. 5] = _radio.pan_id.nativeToLittleEndian;
         size_t start = 5;
@@ -1454,11 +1654,15 @@ private:
             mic = thread_mic_length;
         }
 
-        if (offset == 0)
-            ++_tag;
-        size_t length = lowpan_frame(datagram, offset, frame[start .. $ - mic], source, destination, _contexts, _tag);
+        if (o.sent == 0)
+            o.number = ++_number;
+        size_t next = o.sent;
+        size_t length = lowpan_frame(datagram, next, frame[start .. $ - mic], source, destination, _contexts, o.number);
         if (!length)
             return not_offered;
+        if (control & FrameControl.acknowledged && next < datagram.length)
+            control |= FrameControl.more;
+        frame[0 .. 2] = (cast(ushort)control).nativeToLittleEndian;
         const(ubyte)[] sealed = frame[0 .. start + length + mic];
         if (mic && !thread_crypt(_keys[16 .. 32], _address.b, _mac_counter++, frame[0 .. sealed.length], start, false))
             return not_offered;
@@ -1468,6 +1672,7 @@ private:
         p.hdr!WpanFrame = WpanFrame.init;
         p.hdr!WpanFrame.parse(sealed);
         p.pcp = pcp;
+        o.sent = next;
         ++_in_radio;
         return _radio.forward(p, done);
     }
@@ -1478,7 +1683,8 @@ private:
         WpanFrame h;
         size_t start = h.parse(frame);
         enum ushort information_elements = 0x0200;
-        if (!start || h.frame_type != WpanFrameType.data || h.frame_control & information_elements || h.dst_pan != _radio.pan_id)
+        bool command = h.frame_type == WpanFrameType.command;
+        if (!start || !command && h.frame_type != WpanFrameType.data || h.frame_control & information_elements || h.dst_pan != _radio.pan_id)
             return;
         bool short_source = h.src_mode == WpanAddressMode.short_, short_destination = h.dst_mode == WpanAddressMode.short_;
         if (short_destination ? h.dst.ul != wpan_broadcast_short && h.dst.ul != _rloc16 : h.dst != _address)
@@ -1496,7 +1702,7 @@ private:
             Peer* peer = child ? &child.peer : &_parent;
             if (leading ? !child : !_parent.challenge_length || (short_source ? h.src.ul != _parent.rloc16 : h.src != _parent.address))
                 return;
-            size_t text = start + mac_security;
+            size_t text = start + mac_security + command;   // which command it is goes in the clear
             if (frame.length > clear.length || frame.length < text + thread_mic_length || frame[start] != mac_control)
                 return;
             // the index holds the low bits of the sequence, which is taken to be the one nearest ours
@@ -1514,6 +1720,15 @@ private:
                 child.heard = getTime();
             if (sequence > _sequence)
                 set_sequence(sequence);
+            if (command)
+            {
+                if (child && frame[text - 1] == data_request)
+                {
+                    child.asked = _asked = true;
+                    send_next();
+                }
+                return;
+            }
             payload = clear[text .. frame.length - thread_mic_length];
 
             // a frame from further off, in a mesh header (RFC 4944 5.2) between short addresses
@@ -1529,7 +1744,7 @@ private:
                 payload = payload[at + 4 .. $];
             }
         }
-        else if (payload.length && payload[0] & 0x80)
+        else if (command || payload.length && payload[0] & 0x80)
             return;     // only one frame's worth is taken unsecured
 
         Packet* datagram = _receiver.receive(payload, source, destination, _contexts);
@@ -1552,6 +1767,7 @@ private:
                 if (d[7] > 1 && d[24] == 0xFF && (d[25] & 0x0F) > 2)
                 {
                     // multicast for more than this link goes to every child
+                    // TODO: but not to those that sleep: each needs a copy that waits for it
                     --d[7];
                     send_datagram(d);
                 }
@@ -1770,6 +1986,7 @@ unittest
         MessageCallback held;
         uint failures;
         size_t depth;
+        uint pending;               // addresses with something waiting
 
         ~this() {}
         this(CID id, ObjectFlags flags = ObjectFlags.none)
@@ -1802,6 +2019,11 @@ unittest
                 return 0;
             callback(1, MessageState.delivery_failed);
             return 1;
+        }
+        override bool set_frame_pending(ref const EUI64, WpanAddressMode, bool value)
+        {
+            pending += value ? 1 : -1;
+            return true;
         }
         void hear(scope const(ubyte)[] frame, byte rssi = -50)
         {
@@ -2352,7 +2574,7 @@ unittest
         child.on_timer(MonoTime.init);
         carry(near, far);
         // the dataset takes more than a frame, and so goes secured
-        assert(far.count > 1 && far.frames[0][0] == 0x69);
+        assert(far.count > 1 && far.frames[0][0] == 0x79);
         carry(far, near);
         assert(child.link_up && child.rloc16 == leader + 1 && child._addresses[1].get.address == mesh_local);
         // it takes an address to be reached at from beyond the mesh, and tells the leader
@@ -2406,10 +2628,20 @@ unittest
     carry(near, far);
     assert(at_router.count == served + 1);
 
+    bool holds()
+    {
+        foreach (ref held; router._held)
+        {
+            if (held.tag)
+                return true;
+        }
+        return false;
+    }
+
     // one for an address that no child has registered waits while the network is asked, and goes to the child that answers
     static immutable ubyte[8] elsewhere = [1, 2, 3, 4, 5, 6, 7, 8];
     address(child._contexts.prefix[0], elsewhere[]);
-    Outcome[6] waits;
+    Outcome[9] waits;
     send(router, 200, &waits[0].take);
     send(router, 60, &waits[1].take);
     assert(far.count == 1 && far.frames[0][0 .. 2] == cast(const(ubyte)[2])[0x49, 0x98] && waits[0].count + waits[1].count == 0);
@@ -2431,22 +2663,22 @@ unittest
     foreach (ref w; waits[0 .. 2])
         assert(w.count == 1 && w.state == MessageState.complete);
 
-    // four can wait for one question, until the time is up or their sender takes them back
+    // several can wait for one question, until the time is up or their sender takes them back
     datagram[39] = 9;
     ulong dropped = router.tx_dropped;
     waits[] = Outcome.init;
-    foreach (ref w; waits[0 .. 5])
+    foreach (ref w; waits)
         send(router, 60, &w.take);
-    assert(far.count == 1 && waits[4].count == 1 && waits[4].state == MessageState.failed && router.tx_dropped == dropped + 1);
-    router.abort(router._held[1]);
-    assert(waits[1].count == 1 && waits[1].state == MessageState.aborted && !router._held[1]);
+    assert(far.count == 1 && waits[8].count == 1 && waits[8].state == MessageState.failed && router.tx_dropped == dropped + 1);
+    router.abort(router._held[1].tag);
+    assert(waits[1].count == 1 && waits[1].state == MessageState.aborted && !router._held[1].tag);
     router.drop_held(getTime());
-    assert(waits[0].count + waits[2].count + waits[3].count == 0);
+    foreach (i, ref w; waits[0 .. 8])
+        assert(w.count == (i == 1));
     router.drop_held(getTime() + ThreadInterface.lookup_timeout);
-    static immutable ubyte[3] kept = [0, 2, 3];
-    foreach (i; kept)
-        assert(waits[i].count == 1 && waits[i].state == MessageState.timeout);
-    assert(router._held == typeof(router._held).init && router.tx_dropped == dropped + 4);
+    foreach (i, ref w; waits[0 .. 8])
+        assert(w.count == 1 && (w.state == MessageState.timeout) == (i != 1));
+    assert(!holds() && router.tx_dropped == dropped + 8);
     far.count = 0;
 
     // one that waits past its sender's deadline is not sent, though the answer comes
@@ -2457,11 +2689,11 @@ unittest
     router.drop_held(getTime());
     assert(far.count == 1 && waits[0].count == 0);
     far.count = 0;
-    router._queue.find_in_flight(router._held[0]).packet.creation_time -= 1.seconds;
+    router._queue.find_in_flight(router._held[0].tag).packet.creation_time -= 1.seconds;
     answer[2 .. 18] = datagram[24 .. 40];
     child.send_tmf(TmfMessage(CoapType.confirmable, CoapCode.post, 10, null, "an", answer[]), leader_address, tmf_port);
     carry(near, far);
-    assert(waits[0].count == 1 && waits[0].state == MessageState.expired && router._held == typeof(router._held).init);
+    assert(waits[0].count == 1 && waits[0].state == MessageState.expired && !holds());
     received = at_child.count;
     carry(far, near);
     assert(at_child.count == received);
@@ -2520,10 +2752,133 @@ unittest
     assert(!child.link_up);
     meet();
 
-    // a child that would sleep is not answered, nor a request for this child's place without the challenge it was given
-    static immutable ubyte[16] sleepy = [MleTlv.mode, 1, 0x05, MleTlv.scan_mask, 1, 0x80, MleTlv.challenge, 8, 1, 2, 3, 4, 5, 6, 7, 8];
+    // what a child that sleeps is sent waits until it asks, and then goes a frame at a time
+    void ask()
+    {
+        static immutable ubyte[9] header = [0x6B, 0x98, 0, 0xCE, 0xFA, 0, 0, 0, 0];
+        ubyte[20] frame = void;
+        frame[0 .. 9] = header[];
+        frame[5 .. 7] = leader.nativeToLittleEndian;
+        frame[7 .. 9] = child.rloc16.nativeToLittleEndian;
+        frame[9] = ThreadInterface.mac_control;
+        frame[10 .. 14] = child._mac_counter.nativeToLittleEndian;
+        frame[14] = thread_key_index(child._sequence);
+        frame[15] = ThreadInterface.data_request;
+        assert(thread_crypt(child._keys[16 .. 32], child._address.b, child._mac_counter++, frame[], 16, false));
+        far.count = 0;
+        far.hear(frame[]);
+    }
+    static immutable ubyte[3] sleepy = [MleTlv.mode, 1, 0x05], awake = [MleTlv.mode, 1, 0x0D];
+    router.serve(child._address, &router._children[0], MleCommand.child_update_request, sleepy[], 0, -50);
+    assert(far.count == 0 && far.pending == 2);
+    waits[] = Outcome.init;
+    address(child._contexts.prefix[0], child._mesh_iid);
+    send(router, 200, &waits[0].take);
+    send(router, 60, &waits[1].take);
+    ask();
+    assert(far.count == 1 && far.frames[0][0 .. 2] == cast(const(ubyte)[2])[0x71, 0xDC] && far.pending == 2);
+    ask();
+    assert(far.count == 1 && far.frames[0][0 .. 2] == cast(const(ubyte)[2])[0x79, 0x98] && !waits[0].count);
+    received = at_child.count;
+    carry(far, near);
+    // a frame that it missed goes again
+    far.deaf = true;
+    ask();
+    far.deaf = false;
+    assert(far.count == 1 && !waits[0].count);
+    // others are sent meanwhile, and the rest of its datagram is still one
+    router.advertise();
+    while (!waits[0].count)
+    {
+        ask();
+        assert(far.count == 1 && far.frames[0][0] == 0x79);
+        carry(far, near);
+    }
+    assert(at_child.count == received + 1 && at_child.length == 200 && at_child.last[40 .. 200] == datagram[40 .. 200] && far.pending == 2);
+    ask();
+    assert(far.count == 1 && far.frames[0][0] == 0x69 && waits[1].count == 1 && far.pending == 0);
+    ask();
+    assert(far.count == 0);
+    // an absent one does not take all the room, nor for ever
+    waits[] = Outcome.init;
+    foreach (ref w; waits[0 .. 5])
+        send(router, 60, &w.take);
+    assert(waits[4].count == 1 && waits[4].state == MessageState.failed);
+    router.drop_held(getTime() + ThreadInterface.lookup_timeout);
+    assert(!waits[0].count);
+    router.drop_held(getTime() + ThreadInterface.sleep_timeout);
+    assert(waits[0].count == 1 && waits[0].state == MessageState.timeout && !holds() && far.pending == 0);
+    // nor is it sent what is too old when it asks
+    waits[0] = Outcome.init;
+    send(router, 60, &waits[0].take, &hurry);
+    foreach (ref held; router._held)
+    {
+        if (held.tag)
+            router._queue.find_in_flight(held.tag).packet.creation_time -= 1.seconds;
+    }
+    ask();
+    assert(far.count == 0 && waits[0].count == 1 && waits[0].state == MessageState.expired && !holds() && far.pending == 0);
+    // it hears of new network data once, however much else waits, and again if it missed that
+    waits[] = Outcome.init;
+    foreach (ref w; waits[0 .. 4])
+        send(router, 60, &w.take);
+    foreach (up; [false, true])
+    {
+        uplink.plug(up);
+        assert(far.pending == 2);
+        far.deaf = true;
+        ask();
+        far.deaf = false;
+        assert(far.count == 1 && far.pending == 2);
+        ask();
+        assert(far.count == 1 && (far.frames[0][0] & 0x10) && child._data_version != router._data_version);
+        carry(far, near);
+        assert(child._data_version == router._data_version && waits[0].count == up);
+        ask();
+        assert(far.count == 1 && waits[0].count == 1);
+    }
+    foreach (_; 0 .. 2)
+        ask();
+    foreach (ref w; waits[0 .. 4])
+        assert(w.count == 1 && w.state == MessageState.complete);
+    assert(far.pending == 0);
+    // nor does what waits go before that, when another is just being told
+    waits[] = Outcome.init;
+    send(router, 60, &waits[0].take);
+    ThreadInterface.Child* second = router.child_at(EUI64(2, 0, 0, 0, 0, 0, 0, 2));
+    second.joined = second.sleeps = true;
+    second.heard = getTime();
+    uplink.plug(false);
+    assert(far.pending == 4);
+    far.count = 0;
+    far.holding = true;
+    second.asked = router._asked = true;
+    router.send_next();
+    assert(far.count == 1 && !(far.frames[0][0] & 0x10));
+    far.holding = false;
+    ask();
+    assert(far.count == 0 && !waits[0].count);
+    far.held(1, MessageState.complete);
+    assert(far.count == 1 && (far.frames[0][0] & 0x10) && !waits[0].count);
+    carry(far, near);
+    assert(child._data_version == router._data_version && far.pending == 2);
+    ask();
+    assert(far.count == 1 && waits[0].count == 1 && far.pending == 0);
+    router._children.pop_back();
+    uplink.plug(true);
+    ask();
+    carry(far, near);
+    assert(child._data_version == router._data_version && far.pending == 0);
+    near.count = 0;
+    // one that stays awake again is sent what waited
+    send(router, 60, &waits[6].take);
+    router.serve(child._address, &router._children[0], MleCommand.child_update_request, awake[], 0, -50);
+    router.send_next();
+    assert(waits[6].count == 1 && waits[6].state == MessageState.complete && far.pending == 0);
+    far.count = 0;
+
+    // a request for this child's place without the challenge it was given is not answered
     EUI64 stranger = EUI64(2, 0, 0, 0, 0, 0, 0, 1);
-    router.serve(stranger, null, MleCommand.parent_request, sleepy[], 0, -50);
     static immutable ubyte[6] unproven = [MleTlv.link_frame_counter, 4, 0, 0, 0, 0];
     ulong next = router._children[0].peer.mac_next;
     router.serve(child._address, &router._children[0], MleCommand.child_id_request, unproven[], 0, -50);
@@ -2555,14 +2910,14 @@ unittest
     assert(router.link_up);
     address(router._contexts.prefix[0], stale[]);
     send(router, 60, &waits[5].take);
-    assert(!waits[5].count && router._held != typeof(router._held).init);
+    router.serve(child._address, &router._children[0], MleCommand.child_update_request, sleepy[], 0, -50);
+    assert(!waits[5].count && holds() && far.pending == 2);
     other_leader[6] += 2;
     router.serve(stranger, null, MleCommand.advertisement, other_leader[], 0, -50);
     assert(!router.link_up && router._phase == ThreadInterface.Phase.seeking);
-    assert(waits[5].count == 1 && waits[5].state == MessageState.aborted && router._held == typeof(router._held).init);
+    assert(waits[5].count == 1 && waits[5].state == MessageState.aborted && !holds() && far.pending == 0);
 
-    // and what it leads next stands above what it left
-    // unless nothing does
+    // and what it leads next stands above what it left, unless nothing does
     foreach (heard; [0x8000_0000, uint.max - 2, uint.max - 1, uint.max])
     {
         router._partition = heard;

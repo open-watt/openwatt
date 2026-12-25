@@ -6,6 +6,7 @@ static if (num_wpan > 0)
 {
 
 import urt.atomic;
+import urt.endian;
 import urt.log;
 import urt.mem.page : Page;
 import urt.mem.pagepool : page_free;
@@ -83,6 +84,13 @@ nothrow @nogc:
 
     final override ubyte tx_floor() const
         => _queue.floor();
+
+    final override bool set_frame_pending(ref const EUI64 address, WpanAddressMode mode, bool pending)
+    {
+        ubyte[2] short_address = (cast(ushort)address.ul).nativeToBigEndian;
+        const(ubyte)[] bytes = mode == WpanAddressMode.short_ ? short_address[] : address.b[];
+        return _wpan.is_open && wpan_set_frame_pending(_wpan, bytes, pending).succeeded;
+    }
 
 protected:
 
