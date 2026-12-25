@@ -436,9 +436,11 @@ nothrow @nogc:
             return;     // already unknown, since _last_update
         if (has_value && !_history && _sync_peers)
             create_sync_store();    // before _last_update moves: it seeds record 0 with the value's own time
+        // _last_update may trail last_update once the clock steps back; the gap follows the value's own time
+        if (t > _last_update)
+            _last_update = t;
         if (t > last_update)
             last_update = t;
-        _last_update = last_update;
         if (!has_value)
             return;     // never had a value: now unknown since t
         if (_history)
@@ -452,7 +454,8 @@ nothrow @nogc:
         update.element = &this;
         update.who = who;
         update.event = SeriesEvent.gap;
-        update.timestamp = _last_update;
+        if (!gap_before(record_count, update.timestamp))
+            update.timestamp = _last_update;
         submit(update, false);
     }
 
@@ -1516,6 +1519,8 @@ private:
         ulong min_age_ticks = h.min_age ? to_ticks(h.min_age) : 0;
         ulong max_age_ticks = h.max_age ? to_ticks(h.max_age) : 0;
         ulong floor = h.pin_floor;
+        ulong newest = h.buckets[$-1].last_tick;
+        Bucket* step;
         for (size_t i = 0; i + 1 < h.buckets.length; )
         {
             Bucket* front = h.buckets[i];
@@ -1527,9 +1532,22 @@ private:
             }
             if (!front.sealed)
                 break;
-            ulong newest = h.buckets[$-1].last_tick;
+            ulong end = front.last_tick;
+            if (end > newest && (h.min_age || h.max_age))
+            {
+                // the clock stepped back past this bucket: it ages from the start of the first bucket after the last such one
+                if (!step)
+                {
+                    size_t n = h.buckets.length;
+                    do
+                        step = h.buckets[--n];
+                    while (h.buckets[n - 1].last_tick <= newest);
+                }
+                end = step.first_tick;
+            }
+            ulong age = newest - end;
             bool forced = (h.max_records && h.head - front.first_index > h.max_records)
-                       || (max_age_ticks && newest - front.last_tick > max_age_ticks);
+                       || (max_age_ticks && age > max_age_ticks);
             if (!forced)
             {
                 // with no floor a bucket goes once every pin is past the record after it, keeping a pin's unsent gap
@@ -1539,7 +1557,7 @@ private:
                     break;
                 if (h.min_records && h.head - front.first_index - front.count < h.min_records)
                     break;
-                if (min_age_ticks && newest - front.last_tick <= min_age_ticks)
+                if (min_age_ticks && age <= min_age_ticks)
                     break;
             }
             if (flushed)
@@ -1962,10 +1980,12 @@ private final class UpdateCounter
 nothrow @nogc:
 
     uint calls, records;
+    SysTime time;
 
     void receive(ref const SampleUpdate update)
     {
         ++calls;
+        time = update.timestamp;
         records = update.count;
     }
 }
@@ -2476,6 +2496,67 @@ unittest
     a.write_sample(9.0, from_unix_time_ns(3_000_000_000L));
     assert(a._history.first_index == 3);
     a.teardown();
+
+    // a step back adds to no bucket's age, once, twice or recovered: one left ahead ages from the bucket after the last such
+    static immutable ushort[6][3] seconds_at = [[500, 501, 100, 105, 110, 112], [790, 200, 800, 300, 310, 312], [500, 100, 105, 505, 510, 511]];
+    static immutable ubyte[3] kept_at_last = [3, 4, 3];
+    foreach (run, ref times_at; seconds_at)
+    {
+        foreach (ceiling; [false, true])
+        {
+            Element stepped;
+            stepped.format = register_format(f64_held);
+            if (ceiling)
+                stepped.retention(1000.seconds, 10.seconds);
+            else
+                stepped.retention(10.seconds);
+            foreach (i, at; times_at)
+            {
+                SysTime t = from_unix_time_ns(at * 1_000_000_000L);
+                stepped.write_sample(double(i), t);
+                assert(stepped._history.first_index == (i == 5 ? kept_at_last[run] : 0));
+                if (at != 200)  // 200 and 800 share a bucket
+                    stepped.invalidate(t);
+            }
+            stepped.teardown();
+        }
+    }
+
+    // steps back inside the open bucket leave its end at its latest time, so they age nothing either
+    static immutable ushort[7] open_at = [790, 200, 800, 300, 700, 250, 801];
+    Element reopened;
+    reopened.format = register_format(f64_held);
+    reopened.retention(1000.seconds, 10.seconds);
+    foreach (i, at; open_at)
+    {
+        SysTime t = from_unix_time_ns(at * 1_000_000_000L);
+        reopened.write_sample(double(i), t);
+        assert(reopened._history.first_index == (i == 6 ? 1 : 0));
+        if (i == 0)
+            reopened.invalidate(t);
+    }
+    assert(reopened.bucket_count == 1);
+    reopened.teardown();
+
+    // a gap's event carries the time its history has, whether the step back rolled a bucket or stayed inside one
+    static immutable ushort[2] before_step = [500, 50];
+    UpdateCounter gaps = alloc!UpdateCounter();
+    foreach (first; before_step)
+    {
+        Element ending;
+        ending.format = register_format(f64_held);
+        ending.ensure_history();
+        ending.subscribe(&gaps.receive);
+        ending.write_sample(1.0, from_unix_time_ns(first * 1_000_000_000L));
+        ending.write_sample(2.0, from_unix_time_ns(500_000_000_000));
+        ending.write_sample(3.0, from_unix_time_ns(100_000_000_000));
+        ending.invalidate(from_unix_time_ns(105_000_000_000));
+        SysTime gap_at;
+        assert(ending.gap_before(3, gap_at) && gap_at == from_unix_time_ns(first == 500 ? 105_000_000_000 : 500_000_000_000));
+        assert(gaps.time == gap_at && ending.last_update == from_unix_time_ns(500_000_000_000));
+        ending.teardown();
+    }
+    free(gaps);
 
     // wide records: fixed vectors don't fit the Scalar register. With no history the register
     // owns one buffer that every write overwrites in place, so a value rewritten forever
