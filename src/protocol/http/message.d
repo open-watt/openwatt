@@ -840,3 +840,23 @@ Array!char format_message_head(ref HTTPMessage message, const(char)[] host, bool
 
     return msg;
 }
+
+unittest
+{
+    // an unsent body holds the parser after the headers, where the credentials can be read
+    static void login(const(char)[] credentials, const(char)[] username, const(char)[] password)
+    {
+        HTTPParser parser = HTTPParser(null);
+        Array!char request;
+        request.append("GET / HTTP/1.1\r\nContent-Length: 1\r\nAuthorization: Basic ", credentials, "\r\n\r\n");
+        assert(parser.feed(cast(const(ubyte)[])request[], null) == 0);
+        assert(parser.state == HTTPParser.ParseState.ReadingBody);
+        assert(parser.message.username[] == username);
+        assert(parser.message.password[] == password);
+    }
+
+    login("YWRtaW46c2VjcmV0", "admin", "secret");
+    login("QTpC", "A", "B");
+    foreach (n; [1, 2, 3, 5])
+        login("QTpCQTpC"[0 .. n], null, null);
+}
