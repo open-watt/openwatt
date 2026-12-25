@@ -1,7 +1,7 @@
 # NiceMCU WB5E
 
 Run `make BOARD=nicemcu-wb5e CONFIG=release` from the repository root with the
-pinned uRT submodule, LDC, arm-none-eabi GCC and picolibc installed. Wi-Fi is
+pinned uRT submodule, LDC, arm-none-eabi GCC and picolibc installed. The radio is
 built from Beken's IDK, which is not part of this repository. Fetch it once with
 `sh third_party/urt/tools/fetch_beken_idk.sh third_party/urt/.bk-idk`, or add
 `BK7258_WLAN=0` to build without a radio.
@@ -11,13 +11,13 @@ offset 0x11000: it already carries the CRC the flash controller checks behind
 every 32 bytes.
 
 OpenWatt replaces the factory application and keeps the factory bootloader. It
-runs on the first of the three cores. Bluetooth is not supported yet.
+runs on the first of the three cores.
 
 ## Radio
 
-One radio serves Wi-Fi on 2.4 GHz, one channel at a time. A station and an access
-point can run together. Networks are open or WPA2 with a password of 8 to 63
-characters. WPA3 is not supported.
+One radio serves Wi-Fi on 2.4 GHz, one channel at a time, and Bluetooth LE. A
+station, an access point and Bluetooth can run together. Networks are open or WPA2
+with a password of 8 to 63 characters. WPA3 is not supported.
 
 - `channel` accepts 1 to 13, for the access point. The default is 1.
 - When the station joins a network on another channel, the access point moves
