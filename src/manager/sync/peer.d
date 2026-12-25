@@ -3067,7 +3067,7 @@ package(manager) void test_increments(ref DeviceTable devices)
             }
             assert(!near.tx._pending_subs.empty);
             near.tx._model_subs.clear();
-            sync.rebuild_live_nodes(near.tx);
+            sync.disarm_withdrawn(near.tx, null);
             near.link.room = size_t.max;
             sync.produce(near.tx);
             near.feed();
@@ -3432,8 +3432,18 @@ package(manager) void test_increments(ref DeviceTable devices)
             subscribe(".y.c");
             check([false, false, true]);
 
-            subscribe(".x.*");
+            // another subscription going does not arm what a queued one has yet to reach, so its range stands
+            ulong from_ms = src[1].last_update.unix_time_ns / 1_000_000 - 10_000;
+            near.link.frames.clear();
+            near.link.room = 1;
+            subscribe(".x.*", from_ms);
+            assert(!tx._pending_subs.empty && !live(1));
             unsubscribe(".y.c");
+            assert(!live(1) && !live(2));
+            near.link.room = size_t.max;
+            sync.produce(tx);
+            assert(tx._pending_subs.empty && live(1).position == src[1].index_for_time(from_unix_time_ns(from_ms * 1_000_000)));
+            assert(live(1).position < SyncModule.live_start(src[1]));
             check([true, true, false]);
 
             // a destroyed element leaves with its subscription, and one created at its path has its own handle

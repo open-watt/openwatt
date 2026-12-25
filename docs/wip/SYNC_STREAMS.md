@@ -55,7 +55,7 @@ across pulls keeps its cursor position and reads again; it never holds a block.
 
 `Element._sync_peers`, in the padding byte after `_status`, counts the peers that have the node
 armed. It changes by one wherever a node enters or leaves a peer's `_live_nodes` (`track_live`,
-`rebuild_live_nodes`, peer detach, per-node removal), so disarm never scans other peers, and the
+`disarm_withdrawn`, peer detach, per-node removal), so disarm never scans other peers, and the
 number of sessions holding live patterns is capped at admission. The write path tests
 `!_history && _sync_peers`.
 

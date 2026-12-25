@@ -1573,15 +1573,6 @@ role from a concrete deployment need before implementing or advertising it.
   kept-bundle refusal path and its flush points.
 - **Lossless, untorn sync streams**: the plan and its phases are in
   [docs/wip/SYNC_STREAMS.md](docs/wip/SYNC_STREAMS.md).
-- **Unsubscribing re-walks every remaining pattern**: `rebuild_live_nodes` walks the device tree once
-  per pattern the peer still holds and builds a map of everything matched, to find what one removed
-  pattern released. UIs hold many small overlapping patterns (one per widget), so with ~200
-  patterns over ~7,000 elements an unsubscribe visits ~1.4M elements. Count per node how many of
-  the peer's patterns match it (`LiveNode.refs`): a subscribe walk increments, an unsubscribe walks
-  only the removed pattern's matches and decrements, and a node created later or re-armed by the
-  overflow rescan sets its count from the peer's patterns rather than adding to it. An
-  unsubscribe that arrives while the same pattern's resumable subscribe walk is still pending must
-  cancel the walk and decrement only what it reached. A future `move` recounts the moved node.
 
 The built surface is documented in [docs/SYNC.md](docs/SYNC.md) and [docs/PEERING.md](docs/PEERING.md);
 this is what remains.

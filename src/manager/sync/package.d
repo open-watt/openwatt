@@ -60,7 +60,7 @@ import manager.device : Device, DeviceBuilder, DeviceLifecycleEvent, register_de
 import manager.element : Access, Cursor, Element, ElementLifecycleEvent, RecordStage, register_element_lifecycle_handler,
                          sample_from_double, SampleUpdate, Subscriber, sweep_dirty;
 import manager.id : EID;
-import manager.path : Address, match_path, pattern_matches, walk_elements, walk_elements_until;
+import manager.path : Address, match_path, pattern_matches, walk_elements_until;
 import manager.series : Constraint, DataFormat, format_info, FormatId, RecordBlock, register_format, Scalar,
                         SeriesKind, unbox_scalar, valid, value_compatible, ValueType;
 import manager.console;
@@ -1679,7 +1679,7 @@ nothrow @nogc:
                 req.arm = held;
             }
             from._rescan_cursor = 0;
-            rebuild_live_nodes(from);
+            disarm_withdrawn(from, patterns);
         }
     }
 
@@ -2754,43 +2754,48 @@ nothrow @nogc:
         return fresh;
     }
 
-    // Recomputes the armed set from the surviving patterns, so a node stays armed while any
-    // pattern still matches it and no arm count has to be maintained. Survivors keep their
-    // cursor: re-seeding record_count would skip everything recorded but not yet sent.
-    void rebuild_live_nodes(SyncPeer from)
+    static bool covers(const(char)[] pattern, const(char)[] path)
     {
-        Map!(ulong, bool) matched;
-        foreach (ref pat; from._model_subs[])
-        {
-            Address a = Address.parse(pat[]);
-            if (!a.valid || !wildcard_match(a.ns, "device"))
-                continue;
-            foreach (dev; g_app.devices.values)
-            {
-                if (!dev.cid || dev.private_)
-                    continue;
-                walk_elements(dev, a.subject, (Element* e, const(char)[] path) {
-                    if (authored_by(from, e))
-                        return;
-                    EID node = e.ensure_eid();
-                    if (!node)
-                        return;
-                    matched.insert(node.raw, true);
-                    from.arm(e, node, live_start(e));
-                });
-            }
-        }
+        Address a = Address.parse(pattern);
+        return a.valid && wildcard_match(a.ns, "device") && match_path(a.subject, path);
+    }
 
-        Array!ulong doomed;
-        foreach (k; from._live_nodes.keys)
+    static bool model_subscribed(SyncPeer p, const(char)[] path)
+    {
+        foreach (ref pat; p._model_subs[])
+            if (covers(pat[], path))
+                return true;
+        return false;
+    }
+
+    // Disarms what the withdrawn patterns match and no surviving one does, so no arm count has to be maintained.
+    // Survivors keep their cursor: re-seeding record_count would skip everything recorded but not yet sent.
+    void disarm_withdrawn(SyncPeer from, const(char[])[] patterns)
+    {
+        Array!EID doomed;
+        Array!char path;
+        path.resize(256);
+        foreach (raw; from._live_nodes.keys)
         {
-            if (!matched.exists(k))
-                doomed ~= k;
+            EID node = EID(raw);
+            if (Element* e = resolve_element(node))
+            {
+                size_t len = e.full_path(path[]);
+                if (len > path.length)
+                {
+                    path.resize(len);
+                    e.full_path(path[]);
+                }
+                bool withdrawn = from._model_subs.empty;
+                foreach (pat; patterns)
+                    withdrawn = withdrawn || covers(pat, path[0 .. len]);
+                if (!withdrawn || model_subscribed(from, path[0 .. len]))
+                    continue;
+            }
+            doomed ~= node;
         }
-        foreach (k; doomed[])
+        foreach (node; doomed[])
         {
-            EID node;
-            node.raw = k;
             Element* e = resolve_element(node);
             from.disarm(e, node);
             if (e)
@@ -2823,16 +2828,11 @@ nothrow @nogc:
         each_running_peer((SyncPeer p) {
             if (authored_by(p, e))
                 return;
-            foreach (ref pat; p._model_subs[])
-            {
-                Address a = Address.parse(pat[]);
-                if (!a.valid || !wildcard_match(a.ns, "device") || !match_path(a.subject, path))
-                    continue;
-                track_live(p, e);
-                if (EID node = e.ensure_eid())
-                    queue_live_intro(p, node);
-                break;
-            }
+            if (!model_subscribed(p, path))
+                return;
+            track_live(p, e);
+            if (EID node = e.ensure_eid())
+                queue_live_intro(p, node);
         });
     }
 
