@@ -363,6 +363,15 @@ nothrow @nogc:
         b[4 .. 12] = 0;
     }
 
+    // Continues a message that another writer made.
+    this(ubyte[] buffer, const(ubyte)[] message)
+    {
+        w = ByteWriter(buffer);
+        w.bytes(message);
+        foreach (i, ref c; count)
+            c = message[4 + i * 2 .. 6 + i * 2][0 .. 2].bigEndianToNative!ushort;
+    }
+
     Mark mark() const pure
         => Mark(w.length, labels);
 
@@ -518,6 +527,12 @@ bool wire_equal(const(ubyte)[] a, const(ubyte)[] b) pure
     return true;
 }
 
+bool is_dot_local(const(ubyte)[] name)
+{
+    static immutable ubyte[] local = cast(immutable(ubyte)[])"\x05local\x00";
+    return name.length > local.length && name[$ - local.length] == 5 && wire_equal(name[$ - local.length .. $], local);
+}
+
 // Both take a message whose only question is not compressed.
 size_t question_end(const(ubyte)[] msg)
 {
@@ -554,6 +569,56 @@ const(ubyte)[] record_data(const(ubyte)[] msg, ref const DNSRecord rec, ref ubyt
     if (!n || r.pos != rec.data + rec.length)
         return null;
     return buf[0 .. fixed + n];
+}
+
+// Copies a record's data into another message, where its compressed names would point at the wrong place.
+void copy_data(ref DNSWriter w, const(ubyte)[] msg, ref const DNSRecord rec)
+{
+    size_t fixed, names;
+    switch (rec.type)
+    {
+        case DNSType.NS, DNSType.MD, DNSType.MF, DNSType.CNAME, DNSType.MB, DNSType.MG, DNSType.MR, DNSType.PTR, DNSType.NXT, DNSType.DNAME:
+            names = 1;
+            break;
+        case DNSType.SOA, DNSType.MINFO, DNSType.RP:
+            names = 2;
+            break;
+        case DNSType.MX, DNSType.AFSDB, DNSType.RT:
+            fixed = 2;
+            names = 1;
+            break;
+        case DNSType.PX:
+            fixed = 2;
+            names = 2;
+            break;
+        case DNSType.SRV:
+            fixed = 6;
+            names = 1;
+            break;
+        case DNSType.SIG:
+            fixed = 18;
+            names = 1;
+            break;
+        case DNSType.NAPTR:
+            fixed = 4;
+            foreach (_; 0 .. 3)
+                if (fixed < rec.length)
+                    fixed += 1 + msg[rec.data + fixed];
+            names = 1;
+            break;
+        default:
+            break;
+    }
+    ByteReader r = ByteReader(msg[0 .. rec.data + rec.length], rec.data);
+    w.bytes(r.bytes(fixed));
+    foreach (_; 0 .. names)
+    {
+        ubyte[max_name] name = void;
+        w.put_name(name[0 .. read_name(r, name[])], rec.type <= DNSType.MX);
+    }
+    w.bytes(r.bytes(r.buf.length - r.pos));
+    if (r.fail)
+        w.overrun();
 }
 
 bool put_label(ref ByteWriter w, const(char)[] label)

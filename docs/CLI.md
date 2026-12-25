@@ -1535,12 +1535,32 @@ that only speak plain DNS can find them. Only the client's own network is asked.
 is not known, so it is answered from all of them. Link-local IPv6 addresses are left out, and a name
 nobody answers within 3 seconds gets an empty reply.
 
-- `/protocol/dns/static/add name=<name> hostname=<host> address=<address>` adds a local name.
+Each `/protocol/dns/static` entry takes a `hostname` and one of these:
+
+| Property | Meaning |
+|---|---|
+| `address` | The name has this IPv4 or IPv6 address. Add an entry for each address. |
+| `alias` | The name is another name for this one, which may be local, `.local` or public. |
+| `server` | Ask this DNS server about the name, on port 53 unless another is given. Add an entry for each server, up to four. |
+| `blocked` | With `yes`, the name does not exist. |
+
+`subdomains=yes` makes the entry cover every name below `hostname` as well. An entry for exactly the
+name asked for decides first, then DHCP leases and this device's own names, then the entry with the
+longest `hostname` above it. This device's own lookups follow these entries too, except on desktop
+hosts, where only `/protocol/dns/lookup` does.
+
+A kept reply is only reused while the same `server` entries apply to its name. Replies from the servers
+in `/protocol/dns/set` stay when that list changes; flush the cache to drop them.
+
 - `/protocol/dns/cache/print` lists the replies kept, and `/protocol/dns/cache/flush` drops them.
 
 ```
 /protocol/dns/server/add name=dns interface=bridge1
 /protocol/dns/static/add name=nas hostname=nas address=192.168.1.20
+/protocol/dns/static/add name=files hostname=files alias=nas
+/protocol/dns/static/add name=ads hostname=ads.example subdomains=yes blocked=yes
+/protocol/dns/static/add name=office hostname=corp.example subdomains=yes server=10.0.0.53
+/protocol/dns/static/add name=office-reverse hostname=10.in-addr.arpa subdomains=yes server=10.0.0.53
 ```
 
 ### DHCPv4

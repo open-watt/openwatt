@@ -307,6 +307,7 @@ private:
         ObjectRef!Stream stream;
         ObjectRef!BaseInterface link;
         InetAddress address;
+        size_t route; // hash of the servers a static entry chose
         version (http_server)
         {
             bool http;
@@ -326,8 +327,8 @@ private:
         DNSServer server;
         DNSRequest* request;
         Client client;
-        version (mdns)
-            Array!ubyte question;
+        Array!ubyte aliases; // the reply so far, up to the name that `request` looks up
+        ushort target;       // where that name is in it
 
         void replied(const(ubyte)[] reply)
         {
@@ -340,7 +341,6 @@ private:
                 server.cancel(&this);
         }
 
-        version (mdns)
         void resolved(const(InetAddress)[] addresses)
         {
             server.resolved(&this, addresses);
@@ -350,6 +350,7 @@ private:
     struct CachedReply
     {
         ubyte[] message;
+        size_t route;
         MonoTime stored;
         uint ttl;
         bool dnssec;
@@ -451,6 +452,22 @@ private:
             return refuse(client, rd.flags, DNSRCode.refused);
 
         const(ubyte)[] owner = name[0 .. name_at(message, q.name, name[])];
+        LocalAnswer local;
+        ubyte[max_local_reply] room = void;
+        DNSWriter answer = DNSWriter(room[], 0, DNSFlags.QR | DNSFlags.AA);
+        answer.question(owner, q.type, q.class_);
+        bool known;
+        ushort target;
+        for (uint aliases; ; ++aliases)
+        {
+            known = answer_locally(owner, q.type, _domain[], client.link.get, answer, local);
+            if (answer.fail || aliases > max_aliases)
+                return refuse(client, rd.flags, DNSRCode.server_failure);
+            if (!local.target)
+                break;
+            target = local.target;
+            owner = name[0 .. name_at(answer.data, target, name[])];
+        }
         client.unchecked = (rd.flags & DNSFlags.CD) != 0;
         ubyte[max_query] buffer = void;
         DNSWriter w = DNSWriter(buffer[], 0, cast(ushort)(DNSFlags.RD | (client.unchecked ? DNSFlags.CD : 0)));
@@ -459,24 +476,24 @@ private:
         w.end_record(DNSSection.additional, at);
         const(ubyte)[] upstream = w.message();
         bool ask_links;
-
-        ubyte[max_local_reply] room = void;
-        DNSWriter local = DNSWriter(room[], 0, DNSFlags.QR | DNSFlags.AA);
-        local.question(owner, q.type, q.class_);
-        DNSRCode code;
-        if (answer_locally(owner, q.type, _domain[], client.link.get, local, code))
+        if (!known && !local.servers.length && never_public(owner, q.type, _domain[]))
         {
             version (mdns)
-                ask_links = code == DNSRCode.name_error && (q.type == DNSType.A || q.type == DNSType.AAAA) && is_dot_local(owner);
-            if (!ask_links)
-            {
-                const(ubyte)[] found = local.message();
-                room[3] = code;
-                return reply(client, found, found, 0);
-            }
+                ask_links = (q.type == DNSType.A || q.type == DNSType.AAAA) && is_dot_local(owner);
+            known = !ask_links;
+            local.code = DNSRCode.name_error;
         }
-        if (CachedReply* hit = client.unchecked || ask_links ? null : cached(upstream, client.dnssec))
-            return reply(client, hit.message, upstream, cast(uint)(getTime() - hit.stored).as!"seconds");
+        if (known)
+        {
+            const(ubyte)[] found = answer.message();
+            room[3] = local.code;
+            return reply(client, found, found, 0);
+        }
+        foreach (ref server; local.servers[])
+            client.route = client.route * 31 + server.toHash();
+        const(ubyte)[] aliases = target ? answer.message() : null;
+        if (CachedReply* hit = client.unchecked || ask_links ? null : cached(upstream, client))
+            return reply(client, aliases, hit.message, upstream, cast(uint)(getTime() - hit.stored).as!"seconds");
 
         if (_pending.length == max_pending)
             return refuse(client, rd.flags, DNSRCode.server_failure);
@@ -489,35 +506,36 @@ private:
         _pending ~= p;
         if (Stream stream = client.stream.get)
             stream.subscribe(&p.client_changed);
+        p.aliases = aliases;
         version (mdns)
         {
             if (ask_links)
             {
-                p.question = upstream[0 .. question_end(upstream)];
-                p.request = dns_ask_links(p.question[], client.link.get, true, &p.resolved);
+                p.aliases = answer.message();
+                p.target = target ? target : 12;
+                p.request = dns_ask_links(upstream[0 .. question_end(upstream)], client.link.get, true, &p.resolved);
                 if (!p.request)
                     resolved(p, null);
                 return;
             }
         }
-        p.request = dns_forward(upstream, &p.replied);
+        p.request = dns_forward(upstream, local.servers[], &p.replied);
     }
 
     // Silence does not prove that a name is absent, so nobody answering is an empty reply rather than an error.
-    version (mdns)
     void resolved(Pending* pending, const(InetAddress)[] addresses)
     {
         Client client = pending.client;
-        Array!ubyte asked = pending.question.move;
-        remove(pending);
         ubyte[max_local_reply] buffer = void;
-        DNSWriter w = DNSWriter(buffer[], 0, DNSFlags.QR);
-        const(ubyte)[] question = asked[];
-        const(ubyte)[] owner = question[12 .. $ - 4];
-        w.question(owner, cast(DNSType)question[$ - 3], DNSClass.IN);
+        ubyte[max_name] wire = void;
+        DNSWriter w = DNSWriter(buffer[], pending.aliases[]);
+        const(ubyte)[] owner = wire[0 .. name_at(w.data, pending.target, wire[])];
+        remove(pending);
         foreach (ref a; addresses)
             put_address(w, owner, a, link_name_ttl);
-        reply(client, w.message(), question, 0);
+        if (w.fail)
+            return refuse(client, 0, DNSRCode.server_failure);
+        reply(client, w.message(), w.message(), 0);
     }
 
     void cancel(Pending* pending)
@@ -537,14 +555,40 @@ private:
     void replied(Pending* pending, const(ubyte)[] message)
     {
         Client client = pending.client;
+        Array!ubyte aliases = pending.aliases.move;
         remove(pending);
 
         Array!ubyte copy = message;
         uint ttl;
         message = copy[][0 .. without_edns(copy[], ttl)];
         if (ttl && !client.unchecked)
-            store(message, ttl, client.dnssec);
-        reply(client, message, message, 0);
+            store(message, ttl, client);
+        reply(client, aliases[], message, message, 0);
+    }
+
+    // Adds what `message` says about the last of the `aliases` to them.
+    void reply(ref Client client, const(ubyte)[] aliases, const(ubyte)[] message, const(ubyte)[] question, uint age)
+    {
+        if (!aliases.length)
+            return reply(client, message, question, age);
+        Array!ubyte buffer;
+        DNSWriter w = DNSWriter(buffer.extend(aliases.length + max_name + 2 * message.length), aliases);
+        w.buf[3] |= message[3] & DNSFlags.RCODE;
+        DNSReader rd;
+        rd.open(message);
+        rd.skip_questions();
+        foreach (_; 0 .. rd.count[DNSSection.answer] + rd.count[DNSSection.authority])
+        {
+            DNSRecord rec;
+            ubyte[max_name] owner = void;
+            rd.record(rec);
+            size_t at = w.record(owner[0 .. name_at(message, rec.name, owner[])], rec.type, rec.class_, rec.ttl > age ? rec.ttl - age : 0);
+            copy_data(w, message, rec);
+            w.end_record(rec.section, at);
+        }
+        if (w.fail)
+            return refuse(client, 0, DNSRCode.server_failure);
+        reply(client, w.message(), aliases, 0);
     }
 
     // `question` holds the name as this client spelled it.
@@ -613,12 +657,12 @@ private:
         }
     }
 
-    CachedReply* cached(const(ubyte)[] query, bool dnssec)
+    CachedReply* cached(const(ubyte)[] query, ref const Client client)
     {
         const(ubyte)[] question = query[12 .. question_end(query)];
         foreach (i, ref c; _cache[])
         {
-            if (c.dnssec != dnssec || !same_question(c.message, question))
+            if (c.dnssec != client.dnssec || c.route != client.route || !same_question(c.message, question))
                 continue;
             if (getTime() - c.stored < c.ttl.seconds)
                 return &c;
@@ -628,7 +672,7 @@ private:
         return null;
     }
 
-    void store(const(ubyte)[] message, uint ttl, bool dnssec)
+    void store(const(ubyte)[] message, uint ttl, ref const Client client)
     {
         if (!_cache_size || message.length > max_udp_reply)
             return;
@@ -643,7 +687,7 @@ private:
         }
         ubyte[] copy = cast(ubyte[])alloc(message.length);
         copy[] = message[];
-        _cache ~= CachedReply(copy, now, ttl, dnssec);
+        _cache ~= CachedReply(copy, client.route, now, ttl, client.dnssec);
     }
 
     void drop_cached(size_t i)
@@ -783,17 +827,23 @@ private:
     }
 }
 
+// The domain of this device's own short names.
+const(char)[] local_domain()
+{
+    foreach (server; Collection!DNSServer().values)
+        return server.domain[];
+    return null;
+}
+
 
 private:
 
-enum ushort dns_port = 53;
 enum ushort dot_port = 853;
 enum ushort min_udp_reply = 512;
 enum ushort max_udp_reply = 1232; // the most that crosses any IPv6 link in one piece
 enum uint edns_dnssec = 0x8000;
 enum uint max_ttl = 86_400;
-version (mdns)
-    enum uint link_name_ttl = 10; // RFC 8766 section 5.5.1: the device may leave at any time
+enum uint link_name_ttl = 10; // RFC 8766 section 5.5.1: the device may leave at any time
 enum size_t max_pending = 64;
 version (http_server)
     enum dns_message = StringLit!"application/dns-message";
@@ -952,6 +1002,36 @@ public void test_dns_server()
     static bool answered(const(ubyte)[] d, string start)
         => d.length >= 28 + start.length && d[16 .. 24] == [ 192, 0, 2, 99, 0, 53, 0x13, 0x88 ] && d[28 .. 28 + start.length] == cast(const(ubyte)[])start;
 
+    // Whether each record of the last reply belongs to the name that the one before it leads to.
+    static bool leads(DNSTestLink link, string names)
+    {
+        const(ubyte)[] m = link.frame[28 .. $];
+        MutableString!0 text;
+        ubyte[max_name] owner = void;
+        size_t length = name_at(m, 12, owner[]);
+        name_text(owner[0 .. length], text);
+        DNSReader rd;
+        rd.open(m);
+        rd.skip_questions();
+        while (rd.more())
+        {
+            DNSRecord rec;
+            if (!rd.record(rec) || !name_equal(m, rec.name, owner[0 .. length]))
+                return false;
+            text ~= ' ';
+            if (rec.type == DNSType.CNAME)
+            {
+                length = name_at(m, rec.data, owner[]);
+                MutableString!0 next;
+                name_text(owner[0 .. length], next);
+                text ~= next[];
+            }
+            else
+                text ~= rec.type == DNSType.A ? "A" : "?";
+        }
+        return text[] == names;
+    }
+
     assert(!ask(query, IPAddrLit!"203.0.113.9").length, "a stranger");
     assert(!ask(query[0 .. 8]).length);
     assert(answered(ask(query[0 .. $ - 1]), "\xAB\xCD\x81\x01"));
@@ -1096,6 +1176,187 @@ public void test_dns_server()
     client.destroy();
     restrict(null);
 
+    static struct Lookup
+    {
+    nothrow @nogc:
+        uint calls;
+        size_t found;
+        InetAddress first;
+
+        void resolved(const(InetAddress)[] addresses)
+        {
+            ++calls;
+            found = addresses.length;
+            if (found)
+                first = addresses[0];
+        }
+    }
+    static DNSStatic rule(const(char)[] host, bool subdomains, NamedArgument action)
+        => Collection!DNSStatic().create(host, ObjectFlags.none, NamedArgument("hostname", host), NamedArgument("subdomains", subdomains), action);
+    static immutable ubyte[] ad = cast(immutable(ubyte)[])"\xAB\xE0\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x01x\x02ad\x04test\x00\x00\x01\x00\x01";
+    static immutable ubyte[] good = cast(immutable(ubyte)[])"\xAB\xE1\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x04good\x02ad\x04test\x00\x00\x01\x00\x01";
+    static immutable ubyte[] files = cast(immutable(ubyte)[])"\xAB\xE2\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x05files\x00\x00\x01\x00\x01";
+    static immutable ubyte[] work = cast(immutable(ubyte)[])"\xAB\xE3\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x01a\x04work\x03lan\x00\x00\x01\x00\x01";
+    static immutable ubyte[] away = cast(immutable(ubyte)[])"\xAB\xE4\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x04away\x00\x00\x01\x00\x01";
+    static immutable ubyte[] front = cast(immutable(ubyte)[])"\xAB\xE7\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x05front\x00\x00\x01\x00\x01";
+    static immutable ubyte[] ring = cast(immutable(ubyte)[])"\xAB\xE8\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x04ring\x00\x00\x01\x00\x01";
+    static immutable ubyte[] net10 = cast(immutable(ubyte)[])"\xAB\xE5\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x011\x012\x013\x0210\x07in-addr\x04arpa\x00\x00\x0C\x00\x01";
+    enum IPAddr office = IPAddrLit!"192.0.2.54";
+    DNSStatic[9] rules = [
+        rule("ad.test", true, NamedArgument("blocked", true)),
+        rule("good.ad.test", true, NamedArgument("address", InetAddress(IPAddrLit!"192.0.2.8", 0))),
+        rule("files", false, NamedArgument("alias", "nas")),
+        rule("work.lan", true, NamedArgument("server", InetAddress(office, 0))),
+        rule("10.in-addr.arpa", true, NamedArgument("server", InetAddress(office, 0))),
+        rule("away", false, NamedArgument("alias", "b.work.lan")),
+        rule("front", false, NamedArgument("alias", "files")),
+        rule("ring", false, NamedArgument("alias", "ring2")),
+        rule("ring2", false, NamedArgument("alias", "ring")) ];
+    foreach (r; rules)
+        assert(r && !(r.flags & ObjectFlags.invalid));
+    assert(answered(ask(ad), "\xAB\xE0\x85\x83\x00\x01\x00\x00"));
+    assert(answered(ask(good), "\xAB\xE1\x85\x80\x00\x01\x00\x01") && link.frame[$ - 4 .. $] == [ 192, 0, 2, 8 ], "the longer entry decides");
+    assert(answered(ask(files), "\xAB\xE2\x85\x80\x00\x01\x00\x02") && link.frame[$ - 4 .. $] == [ 192, 0, 2, 7 ] && leads(link, "files nas.lan A"));
+    assert(answered(ask(front), "\xAB\xE7\x85\x80\x00\x01\x00\x03") && leads(link, "front files.lan nas.lan A"));
+    assert(answered(ask(ring), "\xAB\xE8\x81\x02"), "aliases that go round in a circle");
+    assert(ask(net10)[16 .. 20] == office.b);
+    link.reply(3, null, office);
+    assert(answered(sent(), "\xAB\xE5\x81\x83"));
+    ask(work);
+    assert(sent()[16 .. 20] == office.b);
+    link.reply(0, answer, office);
+    assert(answered(sent(), "\xAB\xE3\x81\x80\x00\x01\x00\x01") && link.frame[$ - 4 .. $] == [ 192, 0, 2, 80 ]);
+    ask(away);
+    assert(sent()[16 .. 20] == office.b && link.frame[40 .. 53] == cast(const(ubyte)[])"\x01b\x04work\x03lan\x00\x00", "an alias follows the rule for its target");
+    static immutable ubyte[] onwards = cast(immutable(ubyte)[])"\xC0\x0C\x00\x05\x00\x01\x00\x00\x00\x3C\x00\x04\x01c\xC0\x0E";
+    link.reply(0, onwards, office);
+    assert(answered(sent(), "\xAB\xE4\x85\x80\x00\x01\x00\x02") && leads(link, "away b.work.lan c.work.lan"));
+    server.flush_cache();
+    ask(away);
+    link.reply(0, answer, office);
+    assert(answered(sent(), "\xAB\xE4\x85\x80\x00\x01\x00\x02") && link.frame[$ - 4 .. $] == [ 192, 0, 2, 80 ] && leads(link, "away b.work.lan A"));
+    link.frame.clear();
+    assert(answered(ask(away), "\xAB\xE4\x85\x80\x00\x01\x00\x02") && leads(link, "away b.work.lan A"), "the reply about the target was kept");
+
+    // other types follow an alias too, and an absence keeps the record that says how long it lasts
+    static immutable ubyte[] away_text = cast(immutable(ubyte)[])"\xAB\xE9\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x04away\x00\x00\x10\x00\x01";
+    static immutable ubyte[] away_alias = cast(immutable(ubyte)[])"\xAB\xEA\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x04away\x00\x00\x05\x00\x01";
+    static immutable ubyte[] text = cast(immutable(ubyte)[])"\xC0\x0C\x00\x10\x00\x01\x00\x00\x00\x3C\x00\x03\x02hi";
+    ask(away_text);
+    assert(sent()[16 .. 20] == office.b && link.frame[52 .. 56] == [ 0, 16, 0, 1 ]);
+    link.reply(0, text, office);
+    assert(answered(sent(), "\xAB\xE9\x85\x80\x00\x01\x00\x02") && leads(link, "away b.work.lan ?") && link.frame[$ - 3 .. $] == cast(const(ubyte)[])"\x02hi");
+    assert(answered(ask(away_alias), "\xAB\xEA\x85\x80\x00\x01\x00\x01") && leads(link, "away b.work.lan"));
+
+    server.flush_cache();
+    ask(away);
+    static immutable ubyte[] soa = cast(immutable(ubyte)[])"\xC0\x0E\x00\x06\x00\x01\x00\x00\x0E\x10\x00\x21\x02ns\xC0\x0E\x05admin\xC0\x0E\x00\x00\x00\x01\x00\x00\x00\x02\x00\x00\x00\x03\x00\x00\x00\x04\x00\x00\x00\x1E";
+    link.reply(3, soa, office, DNSSection.authority);
+    static bool absent(const(ubyte)[] frame, uint age)
+    {
+        const(ubyte)[] m = frame[28 .. $];
+        DNSReader rd;
+        DNSRecord rec;
+        if (!rd.open(m) || rd.validate() != m.length || !rd.open(m) || rd.count != [ 1, 1, 1, 0 ])
+            return false;
+        rd.skip_questions();
+        rd.record(rec);
+        uint alias_ttl = rec.ttl;
+        rd.record(rec);
+        static immutable ubyte[] zone = cast(immutable(ubyte)[])"\x04work\x03lan\x00";
+        static immutable ubyte[] master = cast(immutable(ubyte)[])"\x02ns\x04work\x03lan\x00";
+        static immutable ubyte[] mailbox = cast(immutable(ubyte)[])"\x05admin\x04work\x03lan\x00";
+        ByteReader r = ByteReader(m, rec.data);
+        ubyte[max_name] name = void;
+        return alias_ttl == local_ttl && rec.type == DNSType.SOA && rec.ttl == 3600 - age && name_equal(m, rec.name, zone) && name[0 .. read_name(r, name[])] == master
+            && name[0 .. read_name(r, name[])] == mailbox && r.bytes(20) == soa[$ - 20 .. $] && r.pos == rec.data + rec.length;
+    }
+    assert(answered(sent(), "\xAB\xE4\x85\x83\x00\x01\x00\x01\x00\x01") && absent(link.frame[], 0));
+    server._cache[0].stored = getTime() - 10.seconds;
+    link.frame.clear();
+    assert(answered(ask(away), "\xAB\xE4\x85\x83\x00\x01\x00\x01\x00\x01") && absent(link.frame[], 10), "kept, and only the other server's record has aged");
+    server.flush_cache();
+
+    static immutable ubyte[] away_minfo = cast(immutable(ubyte)[])"\xAB\xEB\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x04away\x00\x00\x0E\x00\x01";
+    static immutable ubyte[] minfo = cast(immutable(ubyte)[])"\xC0\x0C\x00\x0E\x00\x01\x00\x00\x00\x3C\x00\x0A\x02rm\xC0\x0E\x02em\xC0\x0E";
+    static immutable ubyte[] minfo_names = cast(immutable(ubyte)[])"\x02rm\x04work\x03lan\x00\x02em\x04work\x03lan\x00";
+    ask(away_minfo);
+    link.reply(0, minfo, office);
+    assert(answered(sent(), "\xAB\xEB\x85\x80\x00\x01\x00\x02") && leads(link, "away b.work.lan ?"));
+    {
+        const(ubyte)[] m = link.frame[28 .. $];
+        DNSReader rd;
+        DNSRecord rec;
+        rd.open(m);
+        rd.skip_questions();
+        rd.record(rec);
+        rd.record(rec);
+        ByteReader r = ByteReader(m, rec.data);
+        ubyte[2 * max_name] names = void;
+        size_t n = read_name(r, names[]);
+        n += read_name(r, names[n .. $]);
+        assert(names[0 .. n] == minfo_names && r.pos == rec.data + rec.length, "both names were moved");
+    }
+
+    enum IPAddr moved = IPAddrLit!"192.0.2.55";
+    rules[3].server = InetAddress(moved, 0);
+    ask(work);
+    assert(sent()[16 .. 20] == moved.b, "a reply from the entry's old server is not reused");
+    link.reply(0, answer, moved);
+    assert(answered(sent(), "\xAB\xE3\x81\x80\x00\x01\x00\x01"));
+
+    DNSStatic fallback = Collection!DNSStatic().create("fallback", ObjectFlags.none, NamedArgument("hostname", "work.lan"), NamedArgument("subdomains", true), NamedArgument("server", InetAddress(office, 0)));
+    ask(work);
+    assert(sent()[16 .. 20] == moved.b);
+    link.reply(2, null, moved);
+    assert(sent()[16 .. 20] == office.b);
+    link.reply(0, answer, office);
+    assert(answered(sent(), "\xAB\xE3\x81\x80\x00\x01\x00\x01"));
+    assert(answered(ask(work), "\xAB\xE3\x81\x80\x00\x01\x00\x01"), "kept while the same servers would be asked");
+    fallback.server = InetAddress(upstream, 0);
+    ask(work);
+    assert(sent()[16 .. 20] == moved.b, "the answer came from a server that is no longer used");
+    link.reply(0, answer, moved);
+    fallback.destroy();
+
+    static immutable ubyte[] gone = cast(immutable(ubyte)[])"\xAB\xE6\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x04gone\x00\x00\x01\x00\x01";
+    DNSStatic nowhere = rule("gone", false, NamedArgument("alias", "missing.lan"));
+    ask(gone);
+    assert(answered(sent(), "\xAB\xE6\x85\x83\x00\x01\x00\x01"), "only the alias; its target never leaves");
+    nowhere.destroy();
+
+    Lookup own;
+    void resolve(const(char)[] name)
+    {
+        uint calls = own.calls;
+        assert(dns_resolve(name, AddressFamily.ipv4, &own.resolved) && own.calls == calls);
+        g_app.process_due();
+        assert(own.calls == calls + 1);
+    }
+    resolve("files.lan");
+    assert(own.found == 1 && own.first == InetAddress(IPAddrLit!"192.0.2.7", 0));
+    resolve("x.ad.test");
+    assert(own.found == 0);
+    resolve("ring");
+    assert(own.found == 0, "aliases that go round in a circle");
+    assert(dns_resolve("c.work.lan", AddressFamily.ipv4, &own.resolved));
+    assert(sent()[16 .. 20] == moved.b, "this device follows the entries too");
+    link.reply(0, answer, moved);
+    assert(own.found == 1 && own.first == InetAddress(IPAddrLit!"192.0.2.80", 0));
+    version (dhcp_server)
+    {
+        lease = Collection!DHCPLease().create("dns-server-test", ObjectFlags.none, NamedArgument("hostname", "cam"), NamedArgument("address", IPAddrLit!"192.0.2.8"));
+        resolve("cam");
+        assert(own.found == 1 && own.first == InetAddress(IPAddrLit!"192.0.2.8", 0));
+        DNSStatic taken = rule("cam", false, NamedArgument("server", InetAddress(office, 0)));
+        assert(ask(cam)[16 .. 20] == office.b, "an entry for exactly this name comes before a lease");
+        link.reply(3, null, office);
+        taken.destroy();
+        lease.destroy();
+    }
+    foreach (r; rules)
+        r.destroy();
+
     // over TCP from this device, in pieces, to an upstream whose UDP reply is always cut short
     static struct Upstream
     {
@@ -1212,7 +1473,7 @@ public void test_dns_server()
 
         assert(!ask(lamp).length, "nobody has answered yet");
         link.send_udp(reply4, device, group);
-        assert(answered(sent(), "\xAB\xD4\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00\x04Lamp") && link.frame[$ - 4 .. $] == [ 192, 0, 2, 9 ]);
+        assert(answered(sent(), "\xAB\xD4\x85\x80\x00\x01\x00\x01\x00\x00\x00\x00\x04Lamp") && link.frame[$ - 4 .. $] == [ 192, 0, 2, 9 ]);
 
         ubyte[reply6.length] routable = reply6[];
         routable[$ - 16] = 0xFD;
@@ -1220,7 +1481,7 @@ public void test_dns_server()
         link.send_udp(reply6, device, group);
         assert(!sent().length, "a link-local address is no use through a server");
         link.send_udp(routable[], device, group);
-        assert(answered(sent(), "\xAB\xD5\x81\x80\x00\x01\x00\x01") && link.frame[$ - 16 .. $] == routable[$ - 16 .. $]);
+        assert(answered(sent(), "\xAB\xD5\x85\x80\x00\x01\x00\x01") && link.frame[$ - 16 .. $] == routable[$ - 16 .. $]);
         assert(!ask(lamp6).length);
         link.send_udp(reply6, device, group);
         MonoTime asked_at = getTime();
@@ -1229,34 +1490,29 @@ public void test_dns_server()
             assert(getTime() - asked_at < 10.seconds);
             sleep(10.msecs);
         }
-        assert(getTime() - asked_at > 2.seconds && answered(link.frame[], "\xAB\xD5\x81\x80\x00\x01\x00\x00"), "it waits for a better one");
+        assert(getTime() - asked_at > 2.seconds && answered(link.frame[], "\xAB\xD5\x85\x80\x00\x01\x00\x00"), "it waits for a better one");
 
         DNSTestLink beside = Collection!DNSTestLink().create("dns-server-test-beside");
         IPAddress beside_address = Collection!IPAddress().create("dns-server-test-beside", ObjectFlags.none, NamedArgument("address", IPNetworkAddress(IPAddrLit!"198.51.100.2", 24)), NamedArgument("interface", cast(BaseInterface)beside));
-        static struct Everywhere
-        {
-            size_t found;
-
-            void result(const(InetAddress)[] addresses) nothrow @nogc
-            {
-                found = addresses.length;
-            }
-        }
-        Everywhere everywhere;
-        assert(dns_resolve("lamp.local", AddressFamily.ipv4, &everywhere.result));
+        Lookup everywhere;
+        assert(dns_resolve("lamp.local", AddressFamily.ipv4, &everywhere.resolved));
         assert(!ask(lamp).length);
         beside.send_udp(reply4, device, group);
         assert(!sent().length && everywhere.found == 1, "only a device on the client's own network answers it");
         link.send_udp(reply4, device, group);
-        assert(answered(sent(), "\xAB\xD4\x81\x80\x00\x01\x00\x01"));
+        assert(answered(sent(), "\xAB\xD4\x85\x80\x00\x01\x00\x01"));
+        DNSStatic light = rule("gone", false, NamedArgument("alias", "lamp.local"));
+        assert(!ask(gone).length);
+        beside.send_udp(reply4, device, group);
+        assert(!sent().length, "nor through an alias");
+        link.send_udp(reply4, device, group);
+        assert(answered(sent(), "\xAB\xE6\x85\x80\x00\x01\x00\x02") && link.frame[$ - 4 .. $] == [ 192, 0, 2, 9 ]);
+        light.destroy();
 
         ubyte[max_query] own_name = void;
         ubyte[max_name] own_wire = void;
-        ByteWriter own = ByteWriter(own_wire[]);
-        put_labels(own, tconcat(system_hostname[], ".local"));
-        own.put(0);
         DNSWriter self = DNSWriter(own_name[], 0xABD6, DNSFlags.RD);
-        self.question(own.data, DNSType.A, DNSClass.IN);
+        self.question(host_name(tconcat(system_hostname[], ".local"), null, own_wire), DNSType.A, DNSClass.IN);
         assert(answered(ask(self.message()), "\xAB\xD6\x85\x80\x00\x01\x00\x01") && link.frame[$ - 4 .. $] == here.b, "this device's own name, at its address on that network");
         beside_address.destroy();
         beside.destroy();

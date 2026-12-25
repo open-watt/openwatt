@@ -19,9 +19,7 @@ import manager.features : has;
 import protocol.dns.message;
 version (mdns)
 {
-    import urt.string : ieq;
     import protocol.dns.mdns;
-    import router.iface : BaseInterface;
     import router.iface.ethernet : EthernetStation;
 }
 version (tcp)
@@ -30,12 +28,24 @@ version (tcp)
     import protocol.ip : IPEvent, tcp_connect, TCPConnection;
 }
 
+import router.iface : BaseInterface;
 import router.iface.endpoint;
+
+version (dns_server)
+{
+    import protocol.dns.server : local_domain;
+    import protocol.dns.server_names;
+}
+
+version (mdns) version = LocalNames;
+version (dns_server) version = LocalNames;
 
 nothrow @nogc:
 
 
+enum ushort dns_port = 53;
 enum size_t max_dns_servers = 4;
+enum size_t max_aliases = 8;
 enum size_t max_query = 12 + max_name + 4 + 11; // one question and an OPT record
 
 alias DNSHandler = void delegate(const(InetAddress)[] addresses) nothrow @nogc;
@@ -54,27 +64,55 @@ DNSRequest* dns_resolve(const(char)[] name, AddressFamily family, DNSHandler han
     if (!put_labels(w, name) || w.length == max_name)
         return null;
     w.put(0);
+    const(ubyte)[] owner = w.data;
+    DNSType type = family == AddressFamily.ipv6 ? DNSType.AAAA : DNSType.A;
+    version (dns_server)
+    {
+        LocalAnswer local;
+        for (uint aliases; ; ++aliases)
+        {
+            ubyte[max_local_reply] room = void;
+            DNSWriter answer = DNSWriter(room[], 0, DNSFlags.QR);
+            answer.question(owner, type, DNSClass.IN);
+            if (!answer_locally(owner, type, local_domain(), null, answer, local))
+                break;
+            if (!local.target || aliases == max_aliases)
+            {
+                DNSRequest* done = alloc!DNSRequest();
+                done._on_addresses = handler;
+                if (!local.target)
+                    done._num_found = cast(ubyte)done.read_addresses(answer.message(), done._found);
+                g_app.schedule(getTime(), &done.found);
+                return done;
+            }
+            owner = wire[0 .. name_at(answer.data, local.target, wire[])];
+        }
+    }
+
     ubyte[max_query] buffer = void;
     DNSWriter query = DNSWriter(buffer[], 0, DNSFlags.RD);
-    query.question(w.data, family == AddressFamily.ipv6 ? DNSType.AAAA : DNSType.A, DNSClass.IN);
+    query.question(owner, type, DNSClass.IN);
+    const(InetAddress)[] chosen;
+    version (dns_server)
+        chosen = local.servers[];
     version (mdns)
     {
-        if (name.length > 6 && name[$ - 6 .. $].ieq(".local"))
+        if (!chosen.length && is_dot_local(owner))
             return dns_ask_links(query.message(), null, false, handler);
     }
     InetAddress[max_dns_servers] servers = void;
-    if (!dns_servers(servers))
+    if (!chosen.length && !dns_servers(servers))
         return null;
-    DNSRequest* request = start(query.message());
+    DNSRequest* request = start(query.message(), chosen);
     request._on_addresses = handler;
     return request;
 }
 
 // Sends a message of one uncompressed question. The rules for `handler` are those of dns_resolve; its reply is well
-// formed and repeats the question, or is a server failure when no server answered.
-DNSRequest* dns_forward(const(ubyte)[] query, DNSReplyHandler handler)
+// formed and repeats the question, or is a server failure when no server answered. It asks `servers` if there are any.
+DNSRequest* dns_forward(const(ubyte)[] query, const(InetAddress)[] servers, DNSReplyHandler handler)
 {
-    DNSRequest* request = start(query);
+    DNSRequest* request = start(query, servers);
     request._on_reply = handler;
     return request;
 }
@@ -108,8 +146,8 @@ DNSRequest* dns_ask_links(const(ubyte)[] query, BaseInterface link, bool routabl
 void dns_cancel(DNSRequest* request)
 {
     g_app.cancel(&request.next_attempt);
-    version (mdns)
-        g_app.cancel(&request.links_done);
+    version (LocalNames)
+        g_app.cancel(&request.found);
     request.release();
 }
 
@@ -141,20 +179,28 @@ private:
         TCPConnection* _connection;
         Array!ubyte _received;
     }
-    version (mdns)
+    version (dns_server)
+        Array!InetAddress _servers;
+    version (LocalNames)
     {
-        LinkLookup* _lookups;
         InetAddress[max_addresses] _found;
         ubyte _num_found;
         bool _routable;
     }
+    version (mdns)
+        LinkLookup* _lookups;
 
     void next_attempt(MonoTime)
     {
         close();
 
-        InetAddress[max_dns_servers] servers = void;
-        size_t count = dns_servers(servers);
+        InetAddress[max_dns_servers] known = void;
+        const(InetAddress)[] servers;
+        version (dns_server)
+            servers = _servers[];
+        if (!servers.length)
+            servers = known[0 .. dns_servers(known)];
+        size_t count = servers.length;
         if (_attempt >= count * max_rounds)
             return fail();
         InetAddress server = servers[_attempt % count];
@@ -261,7 +307,7 @@ private:
                     return;
             _found[_num_found++] = address;
             if (_num_found == 1)
-                g_app.schedule(getTime(), &links_done); // the rest of this packet may hold more
+                g_app.schedule(getTime(), &found); // the rest of this packet may hold more
         }
 
         void link_ended()
@@ -270,17 +316,18 @@ private:
                 if (l.request)
                     return;
             if (!_num_found)
-                g_app.schedule(getTime(), &links_done);
+                g_app.schedule(getTime(), &found);
         }
+    }
 
-        void links_done(MonoTime)
-        {
-            InetAddress[max_addresses] found = _found;
-            size_t n = _num_found;
-            DNSHandler handler = _on_addresses;
-            release();
-            handler(found[0 .. n]);
-        }
+    version (LocalNames)
+    void found(MonoTime)
+    {
+        InetAddress[max_addresses] addresses = _found;
+        size_t n = _num_found;
+        DNSHandler handler = _on_addresses;
+        release();
+        handler(addresses[0 .. n]);
     }
 
     void complete(const(ubyte)[] reply)
@@ -422,23 +469,23 @@ version (mdns)
     }
 }
 
-enum ushort dns_port = 53;
 enum uint max_rounds = 2;
 enum uint first_timeout = 2; // seconds; doubles each time round the servers
 enum Duration tcp_timeout = 5.seconds;
 enum Duration local_timeout = 3.seconds;
 enum uint max_port_draws = 8; // the host may use or reserve a port
 enum size_t max_addresses = 4;
-enum size_t max_aliases = 8;
 enum ptrdiff_t server_failed = -1;
 enum ptrdiff_t unrelated = -2;
 
 __gshared InetAddress[max_dns_servers] _servers;
 __gshared ubyte _num_servers;
 
-DNSRequest* start(const(ubyte)[] query)
+DNSRequest* start(const(ubyte)[] query, const(InetAddress)[] servers)
 {
     DNSRequest* request = alloc!DNSRequest();
+    version (dns_server)
+        request._servers = servers;
     request._query[0 .. query.length] = query[];
     request._length = cast(ushort)query.length;
     g_app.schedule(getTime(), &request.next_attempt); // a server on this device replies from inside send
@@ -612,7 +659,7 @@ nothrow @nogc:
     IPAddr server()
         => IPAddr(datagram()[16 .. 20][0 .. 4]);
 
-    void reply(ubyte rcode, scope const(ubyte)[] answer, IPAddr from)
+    void reply(ubyte rcode, scope const(ubyte)[] answer, IPAddr from, DNSSection section = DNSSection.answer)
     {
         const(ubyte)[] datagram = datagram();
         const(ubyte)[] query = datagram[28 .. $];
@@ -623,7 +670,7 @@ nothrow @nogc:
         b[2] = 0x81;
         b[3] = 0x80 | rcode;
         b[6 .. 12] = 0;
-        b[7] = answer.length != 0;
+        b[5 + 2 * section] = answer.length != 0;
         send_udp(b[0 .. end + answer.length], InetAddress(from, dns_port), InetAddress(IPAddr(datagram[12 .. 16][0 .. 4]), datagram[20 .. 22][0 .. 2].bigEndianToNative!ushort));
     }
 

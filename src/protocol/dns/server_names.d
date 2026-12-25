@@ -2,6 +2,7 @@ module protocol.dns.server_names;
 
 version (dns_server):
 
+import urt.array;
 import urt.inet;
 import urt.lifetime;
 import urt.mem.temp : tconcat;
@@ -12,6 +13,7 @@ import manager.collection;
 import manager.features : has;
 import manager.system : system_hostname = hostname;
 
+import protocol.dns.client : dns_port, max_dns_servers;
 import protocol.dns.message;
 import protocol.ip.address;
 version (dhcp_server)
@@ -25,7 +27,11 @@ nothrow @nogc:
 final class DNSStatic : BaseObject
 {
     alias Properties = AliasSeq!(Prop!("hostname", hostname),
-                                 Prop!("address", address));
+                                 Prop!("subdomains", subdomains),
+                                 Prop!("address", address),
+                                 Prop!("alias", target),
+                                 Prop!("server", server),
+                                 Prop!("blocked", blocked));
 nothrow @nogc:
 
     ~this() {}
@@ -43,13 +49,19 @@ nothrow @nogc:
         => _hostname;
     const(char)[] hostname(String value)
     {
-        ubyte[max_name] wire = void;
-        ByteWriter w = ByteWriter(wire[]);
-        if (!put_labels(w, value[]) || w.length == max_name)
+        if (!is_hostname(value[]))
             return "invalid hostname";
         _hostname = value.move;
         mark_set!(typeof(this), "hostname")();
         return null;
+    }
+
+    bool subdomains() const pure
+        => _subdomains;
+    void subdomains(bool value)
+    {
+        _subdomains = value;
+        mark_set!(typeof(this), "subdomains")();
     }
 
     InetAddress address() const pure
@@ -64,58 +76,164 @@ nothrow @nogc:
         return null;
     }
 
+    ref const(String) target() const pure
+        => _target;
+    const(char)[] target(String value)
+    {
+        if (!is_hostname(value[]))
+            return "invalid hostname";
+        _target = value.move;
+        mark_set!(typeof(this), "alias")();
+        return null;
+    }
+
+    InetAddress server() const pure
+        => _server;
+    const(char)[] server(InetAddress value)
+    {
+        if (value.family != AddressFamily.ipv4 && value.family != AddressFamily.ipv6)
+            return "server must be an IPv4 or IPv6 address";
+        if (value.port == 0)
+            value.port = dns_port;
+        _server = value;
+        mark_set!(typeof(this), "server")();
+        return null;
+    }
+
+    bool blocked() const pure
+        => _blocked;
+    void blocked(bool value)
+    {
+        _blocked = value;
+        mark_set!(typeof(this), "blocked")();
+    }
+
 protected:
 
     override bool validate() const pure
-        => _hostname.length && _address != InetAddress();
+        => _hostname.length && has_address + (_target.length != 0) + has_server + _blocked == 1;
 
 private:
     String _hostname;
+    String _target;
     InetAddress _address;
+    InetAddress _server;
+    bool _subdomains;
+    bool _blocked;
+
+    bool has_address() const pure
+        => _address != InetAddress();
+
+    bool has_server() const pure
+        => _server != InetAddress();
 }
 
 
 package(protocol.dns):
 
+enum uint local_ttl = 60;
 enum size_t max_local_reply = 12 + max_name + 4 + max_local_answers * 28;
 
-bool answer_locally(const(ubyte)[] name, DNSType type, const(char)[] domain, BaseInterface link, ref DNSWriter w, out DNSRCode code)
+struct LocalAnswer
 {
+    DNSRCode code;
+    ushort target; // where in the message is the name whose records complete the answer, if there is one
+    Array!InetAddress servers;
+}
+
+bool answer_locally(const(ubyte)[] name, DNSType type, const(char)[] domain, BaseInterface link, ref DNSWriter w, ref LocalAnswer result)
+{
+    result.target = 0;
     InetAddress wanted;
     bool reverse = reverse_address(name, wanted);
     size_t answers;
     bool known;
-    foreach_local(link, (const(char)[] host, InetAddress address)
+
+    size_t longest; // the entry that names most of the question decides
+    DNSStatic rule;
+    foreach (entry; Collection!DNSStatic().values)
     {
-        ubyte[max_name] wire = void;
-        const(ubyte)[] full = host_name(host, domain, wire);
-        if (reverse)
+        size_t length = entry.validate() ? covered(name, entry.hostname[], domain, entry.subdomains) : 0;
+        if (length > longest || (length && length == longest && (entry.blocked || (entry.target.length && !rule.blocked))))
         {
-            if (answers || !address.same_addr(wanted) || !full.length)
-                return;
-            known = true;
-            if (type != DNSType.PTR)
-                return;
-            size_t at = w.record(name, DNSType.PTR, DNSClass.IN, local_ttl);
-            w.put_name(full);
-            w.end_record(DNSSection.answer, at);
-            ++answers;
-            return;
+            longest = length;
+            rule = entry;
         }
-        ubyte[max_name] bare = void;
-        if (!wire_equal(name, full) && !wire_equal(name, host_name(host, null, bare)))
-            return;
+    }
+
+    void found(ref const InetAddress address)
+    {
         known = true;
-        bool ipv6 = address.family == AddressFamily.ipv6;
-        if (type != (ipv6 ? DNSType.AAAA : DNSType.A) || answers == max_local_answers)
+        if (type != (address.family == AddressFamily.ipv6 ? DNSType.AAAA : DNSType.A) || answers == max_local_answers)
             return;
         put_address(w, name, address, local_ttl);
         ++answers;
-    });
-    if (answers || known)
-        return true;
-    code = DNSRCode.name_error;
-    return reverse ? is_private(wanted) : never_public(name, type, domain);
+    }
+
+    void local(const(char)[] host, InetAddress address)
+    {
+        if (!reverse)
+        {
+            if (covered(name, host, domain, false))
+                found(address);
+            return;
+        }
+        ubyte[max_name] wire = void;
+        const(ubyte)[] full = host_name(host, domain, wire);
+        if (answers || !address.same_addr(wanted) || !full.length)
+            return;
+        known = true;
+        if (type != DNSType.PTR)
+            return;
+        size_t at = w.record(name, DNSType.PTR, DNSClass.IN, local_ttl);
+        w.put_name(full);
+        w.end_record(DNSSection.answer, at);
+        ++answers;
+    }
+
+    if (longest < name.length)
+    {
+        foreach (entry; Collection!DNSStatic().values)
+            if (entry.validate() && entry.has_address && !entry.subdomains)
+                local(entry.hostname[], entry.address);
+        foreach_local(link, &local);
+        if (answers || known)
+            return true;
+        if (!rule)
+            return false;
+    }
+
+    if (rule.blocked)
+        result.code = DNSRCode.name_error;
+    else if (rule.target.length)
+    {
+        ubyte[max_name] wire = void;
+        const(ubyte)[] target = host_name(rule.target[], domain, wire);
+        if (!target.length)
+        {
+            result.code = DNSRCode.server_failure; // too long with the domain added
+            return true;
+        }
+        size_t at = w.record(name, DNSType.CNAME, DNSClass.IN, local_ttl);
+        w.put_name(target);
+        w.end_record(DNSSection.answer, at);
+        if (type != DNSType.CNAME && type != DNSType.ANY)
+            result.target = cast(ushort)at;
+    }
+    else
+    {
+        foreach (entry; Collection!DNSStatic().values)
+        {
+            if (!entry.validate() || covered(name, entry.hostname[], domain, entry.subdomains) != longest)
+                continue;
+            if (entry.has_address)
+                found(entry._address);
+            else if (result.servers.length < max_dns_servers)
+                result.servers ~= entry.server;
+        }
+        return known;
+    }
+    return true;
 }
 
 void put_address(ref DNSWriter w, const(ubyte)[] name, ref const InetAddress address, uint ttl)
@@ -142,16 +260,49 @@ bool is_private(ref const InetAddress a)
     return a._a.ipv6.addr.is_unique_local || a._a.ipv6.addr.is_link_local || a._a.ipv6.addr == IPv6Addr.loopback;
 }
 
+// Asking the internet about these can only leak them, or bring back a stranger's address.
+bool never_public(const(ubyte)[] name, DNSType type, const(char)[] domain)
+{
+    InetAddress address;
+    if (reverse_address(name, address))
+        return is_private(address);
+
+    ubyte[max_name] wire = void;
+    size_t depth;
+    size_t last;
+    for (size_t i = 0; name[i] != 0; i += 1 + name[i])
+    {
+        if (domain.length && wire_equal(name[i .. $], host_name(domain, null, wire)))
+            return true;
+        last = i;
+        ++depth;
+    }
+    // a resolver behind this one walks the top level domains to check signatures
+    if (depth == 1 && type != DNSType.NS && type != DNSType.SOA && type != DNSType.DS && type != DNSType.DNSKEY)
+        return true;
+    static immutable string[4] reserved = [ "local", "localhost", "invalid", "onion" ]; // RFC 6761, 6762 and 7686
+    foreach (tld; reserved)
+        if (depth && wire_equal(name[last .. $], host_name(tld, null, wire)))
+            return true;
+    return false;
+}
+
+const(ubyte)[] host_name(const(char)[] host, const(char)[] domain, return ref ubyte[max_name] wire)
+{
+    ByteWriter w = ByteWriter(wire[]);
+    if (!put_labels(w, host) || (domain.length && !host.contains('.') && !put_labels(w, domain)))
+        return null;
+    w.put(0);
+    return w.fail ? null : w.data;
+}
+
 
 private:
 
-enum uint local_ttl = 60;
 enum size_t max_local_answers = 16;
 
 void foreach_local(BaseInterface link, scope void delegate(const(char)[] host, InetAddress address) nothrow @nogc sink)
 {
-    foreach (entry; Collection!DNSStatic().values)
-        sink(entry.hostname[], entry.address);
     version (dhcp_server)
     {
         foreach (lease; Collection!DHCPLease().values)
@@ -177,43 +328,27 @@ void foreach_local(BaseInterface link, scope void delegate(const(char)[] host, I
     sink("localhost", InetAddress(IPv6Addr.loopback, 0));
 }
 
-version (mdns)
-package(protocol.dns) bool is_dot_local(const(ubyte)[] name)
-{
-    static immutable ubyte[] local = cast(immutable(ubyte)[])"\x05local\x00";
-    return name.length > local.length && name[$ - local.length] == 5 && wire_equal(name[$ - local.length .. $], local);
-}
-
-const(ubyte)[] host_name(const(char)[] host, const(char)[] domain, return ref ubyte[max_name] wire)
-{
-    ByteWriter w = ByteWriter(wire[]);
-    if (!put_labels(w, host) || (domain.length && !host.contains('.') && !put_labels(w, domain)))
-        return null;
-    w.put(0);
-    return w.fail ? null : w.data;
-}
-
-// Asking the internet about these can only leak them, or bring back a stranger's address.
-bool never_public(const(ubyte)[] name, DNSType type, const(char)[] domain)
+bool is_hostname(const(char)[] value)
 {
     ubyte[max_name] wire = void;
-    size_t depth;
-    size_t last;
-    for (size_t i = 0; name[i] != 0; i += 1 + name[i])
+    return host_name(value, null, wire).length != 0;
+}
+
+// The length of the part of `name` that is `host`, or 0. With `subdomains`, `name` may continue below it.
+size_t covered(const(ubyte)[] name, const(char)[] host, const(char)[] domain, bool subdomains)
+{
+    ubyte[max_name] a = void, b = void;
+    const(ubyte)[] full = host_name(host, domain, a);
+    const(ubyte)[] bare = host_name(host, null, b);
+    while (name.length)
     {
-        if (domain.length && wire_equal(name[i .. $], host_name(domain, null, wire)))
-            return true;
-        last = i;
-        ++depth;
+        if (wire_equal(name, full) || wire_equal(name, bare))
+            return name.length;
+        if (!subdomains)
+            break;
+        name = name[1 + name[0] .. $];
     }
-    // a resolver behind this one walks the top level domains to check signatures
-    if (depth == 1 && type != DNSType.NS && type != DNSType.SOA && type != DNSType.DS && type != DNSType.DNSKEY)
-        return true;
-    static immutable string[4] reserved = [ "local", "localhost", "invalid", "onion" ]; // RFC 6761, 6762 and 7686
-    foreach (tld; reserved)
-        if (depth && wire_equal(name[last .. $], host_name(tld, null, wire)))
-            return true;
-    return false;
+    return 0;
 }
 
 bool reverse_address(const(ubyte)[] name, out InetAddress address)
@@ -278,4 +413,27 @@ unittest
     assert(never_public(wire("\x01x\x03LAN\x00"), DNSType.TXT, "lan") && never_public(wire("\x01x\x05local\x00"), DNSType.A, "lan"));
     assert(!never_public(wire("\x03lan\x07example\x00"), DNSType.A, "lan") && !never_public(wire("\x00"), DNSType.NS, "lan"));
     assert(is_private(InetAddress(IPAddr(172, 20, 0, 1), 0)) && !is_private(InetAddress(IPAddr(172, 32, 0, 1), 0)));
+}
+
+unittest
+{
+    char[63] label = 'b';
+    char[190] parent = 'p';
+    parent[63] = '.';
+    parent[127] = '.';
+    DNSStatic entry = Collection!DNSStatic().create("dns-names-test", ObjectFlags.none, NamedArgument("hostname", "far.test"), NamedArgument("alias", label[]));
+    ubyte[max_local_reply] room = void;
+    bool alias_for(const(char)[] domain, ref LocalAnswer result)
+    {
+        DNSWriter w = DNSWriter(room[], 0, DNSFlags.QR);
+        static immutable ubyte[] far = cast(immutable(ubyte)[])"\x03far\x04test\x00";
+        w.question(far, DNSType.A, DNSClass.IN);
+        return answer_locally(far, DNSType.A, domain, null, w, result) && w.message().length && w.count[DNSSection.answer] == 1;
+    }
+    LocalAnswer result;
+    assert(alias_for(parent[0 .. 189], result) && result.target && result.code == DNSRCode.no_error);
+    ubyte[max_name] name = void;
+    assert(name_at(room[], result.target, name[]) == max_name, "the longest name there is");
+    assert(!alias_for(parent[], result) && !result.target && result.code == DNSRCode.server_failure, "one more is too many");
+    entry.destroy();
 }
