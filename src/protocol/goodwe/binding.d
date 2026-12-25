@@ -289,11 +289,18 @@ private:
             if (e.control != request.control_code || e.fn != request.function_code)
                 continue;
 
+            if (e.offset + e.length > response.length)
+            {
+                // a constant that was left out is due again in a minute
+                if (e.sample_time_ms == 0)
+                    e.last_update = response_time + 60.seconds;
+                continue;
+            }
+
             // if the value is constant, and we received a valid response, then we won't ask again
             if (e.sample_time_ms == 0)
                 e.flags |= 2;
 
-            assert(e.offset + e.length <= response.length, "response too small for element data?!");
             const(void)[] wire = response[e.offset .. e.offset + e.length];
             SysTime t = cast(SysTime)response_time;
 
@@ -414,7 +421,7 @@ private:
 
         if (!aa55_section_kind)
             aa55_section_kind = register_profile_section("aa55", alloc!GoodWeModule());
-        Profile* profile = parse_profile("elements:\n\taa55: 1, 0, u8\tdesc: level\n", "goodwe-first-sample");
+        Profile* profile = parse_profile("elements:\n\taa55: 1, 0, u8\tdesc: level\n\taa55: 1, 1, u8\tdesc: model, , const\n", "goodwe-first-sample");
         assert(profile);
         scope(exit) free(profile);
         GoodWeBinding binding = alloc!GoodWeBinding(CID(1));
@@ -422,15 +429,29 @@ private:
         binding._profile_data = profile;
         binding._quiet_limit = Duration.zero;
 
-        Element level;
+        Element level, model;
         assert(binding.add_handler(null, &level, profile.element_desc(0), 0).valid);
+        assert(binding.add_handler(null, &model, profile.element_desc(1), 0).valid);
         assert(!level.has_value && level.record_update() == SysTime());
 
         AA55Request request;
         request.control_code = GoodWeControlCode.read;
         request.function_code = GoodWeFunctionCode.running_info;
-        ubyte[1] zero;
-        binding.response_handler(true, request, getTime(), zero[], null);
+        // the inverter decides how long a reply is
+        MonoTime now = getTime();
+        ubyte[2] reply = [0, 7];
+        binding.response_handler(true, request, now, reply[0 .. 1], null);
         assert(level.has_value && level.record_value().asLong == 0);
+        ref omitted = binding.elements[1];
+        assert(!model.has_value && !(omitted.flags & 2) && omitted.last_update == now + 60.seconds);
+
+        reply[0] = 3;
+        binding.response_handler(true, request, now + 1.seconds, reply[0 .. 0], null);
+        assert(level.record_value().asLong == 0 && level.record_update() == cast(SysTime)now);
+
+        binding.response_handler(true, request, now + 61.seconds, reply[], null);
+        assert(level.record_value().asLong == 3 && model.record_value().asLong == 7 && (omitted.flags & 2));
+        binding.response_handler(true, request, now + 62.seconds, reply[0 .. 1], null);
+        assert(model.record_value().asLong == 7);
     }
 }
