@@ -80,8 +80,8 @@ recoverable plaintext. Missing secrets must be re-entered.
   changing it restarts the listener. Example: `/protocol/telnet/server/add name=console port=23`.
 - Secret `services` and DNS-server `protocols` getters return arrays. Their setters accept
   comma-separated values; setting DNS protocols replaces the previous selection.
-- DNS-server `protocols` takes `dns`, `dot`, `doh`, `llmnr`, `nbns` and `wins`. The setter ignores
-  any other value without an error, including `mdns`, which the DNS server no longer serves: a
+- DNS-server `protocols` takes `dns`, `dot` and `doh`. The setter ignores
+  any other value without an error, including `llmnr`, `nbns` and `wins`, which nothing answers yet, and `mdns`, which the DNS server no longer serves: a
   server configured with only `protocols=mdns` now has an empty selection and answers nothing. Drop
   `mdns` from existing `/protocol/dns/server` lines. Use `/protocol/mdns/server add name=local` to enable multicast DNS.
 - Only one local mDNS server can exist. Set `interfaces` to a comma-separated list of interfaces
@@ -90,6 +90,8 @@ recoverable plaintext. Missing secrets must be re-entered.
   Restart the server after changing the system hostname. The server currently advertises
   IPv6 addresses only. Modules can register adverts before the server starts. When the server
   or link returns, it probes the names again before announcing them.
+- The DNS server ignores protocols unavailable in the build. DNS over UDP answers on IPv4 and, when
+  built, IPv6. DNS over TCP, DoT and DoH listen on IPv4 only. DoT requires TLS and DoH the HTTP server.
 - TCP-client `remote` returns the configured hostname or the live typed network address.
 - TLS-stream `remote` returns and exports the configured hostname or numeric endpoint, including its port.
 - HTTP-server, MQTT-broker and TLS `certificates` getters return arrays of certificate names.
@@ -1470,6 +1472,53 @@ and retries. Retaining local configuration does not establish upstream reachabil
 /protocol/ip/pool6/add name=site pool=upstream prefix=::/56
 ```
 
+### `/protocol/dns`
+
+Resolves host names. Built with `dns_client`, which needs IPv4. On the in-tree IP stack, TCP
+clients such as MQTT, HTTP and Modbus TCP use it when their remote is a name;
+desktop hosts use the operating system's resolver for those.
+
+- `set servers=<address>[,<address>...]` names up to four DNS servers, IPv4 or
+  IPv6, each with an optional port. They replace any learned from DHCPv4, which
+  keeps the first two of each lease. Put it
+  in the startup configuration to keep it.
+- `lookup <hostname> [ipv6=yes]` prints the addresses of a name. It asks each
+  server in turn, twice, waiting 2 seconds for a reply the first time and 4 the
+  second.
+
+`.local` names are not looked up over multicast.
+
+```
+/protocol/dns/set servers=192.168.1.1,1.1.1.1
+/protocol/dns/lookup example.com
+```
+
+`/protocol/dns/server` answers other devices, using the servers above for names it does not know.
+Built with `dns_server`.
+
+| Property | Default | Meaning |
+|---|---|---|
+| `interface` | none | Answer only clients on this interface. Where the host's own IP stack is used, that leaves out TCP and `dot` clients, whose interface is unknown. Without it, private addresses and directly connected subnets are answered and everyone else is ignored. |
+| `protocols` | `dns` | `dns` (UDP and TCP port 53), `dot` (DNS over TLS, port 853), `doh` (DNS over HTTPS). |
+| `domain` | `lan` | Domain of the local names. |
+| `cache-size` | `128` | Replies kept, for as long as their records allow; 0 keeps none. |
+| `certificates` | none | Certificates for `dot`, which needs at least one. |
+| `doh-server` | none | HTTP server that carries `doh`, which needs one. Anyone who can reach it may ask. |
+| `doh-uri` | `/dns-query` | Path that answers. |
+
+These names are answered locally, forwards and in reverse: entries in `/protocol/dns/static`, the
+hostnames of DHCPv4 leases, this device's hostname and `localhost`. A name without dots belongs to
+`domain`, and is found with or without it. Unknown names in `domain`, single-label names, `.local` and
+the addresses of private networks are never sent to an outside server.
+
+- `/protocol/dns/static/add name=<name> hostname=<host> address=<address>` adds a local name.
+- `/protocol/dns/cache/print` lists the replies kept, and `/protocol/dns/cache/flush` drops them.
+
+```
+/protocol/dns/server/add name=dns interface=bridge1
+/protocol/dns/static/add name=nas hostname=nas address=192.168.1.20
+```
+
 ### DHCPv4
 
 #### `/protocol/dhcp/client`
@@ -1497,6 +1546,11 @@ addresses come from a `pool`; without one the server answers static leases
 only. A server answers for the static leases in its subnet and for the dynamic
 leases its pool allocated, and stays silent on an INIT-REBOOT or broadcast
 REBINDING from a client it holds no lease for.
+
+When this device's `/protocol/dns/server` serves the interface, clients are told
+to use it (option 6) and its `domain` (option 15). An option 6 in `options`
+replaces both, and an option 15 replaces only the domain. A reply without room
+for these defaults leaves them out.
 
 | Property | Values | Default | Description |
 | --- | --- | --- | --- |
@@ -1538,13 +1592,13 @@ which the address is neither offered nor matched to any client.
 #### `/protocol/dhcp/option`
 
 A named option value the server appends to its replies, referenced from the
-server's `options` list. Built with `dhcp_server`. The value is parsed according to `type`; `auto`
+server's `options` list. Built with `dhcp_server`. The value is parsed according to `value-type`; `auto`
 infers the type for well-known codes and falls back to raw hex bytes.
 
 | Property | Values | Default | Description |
 | --- | --- | --- | --- |
 | `code` | `1` to `254` | required | Option code. |
-| `type` | `auto`, `bytes`, `ip`, `ip_list`, `u8`, `u16`, `u32`, `string`, `bool` | `auto` | How `value` is encoded. |
+| `value-type` | `auto`, `bytes`, `ip`, `ip_list`, `u8`, `u16`, `u32`, `string`, `bool` | `auto` | How `value` is encoded. |
 | `value` | text | | Value in the form the type expects; `ip_list` is comma-separated, `bytes` is hex. |
 
 ```
@@ -1609,7 +1663,7 @@ and `GATEWAY=1`; on desktop hosts the kernel owns the router role.
 | `preferred-lifetime` | duration <= `valid-lifetime` | `7d` | Prefix preferred lifetime; capped the same way. |
 | `managed` | `yes`/`no` | `no` | M flag: clients should use DHCPv6 for addresses. |
 | `other-config` | `yes`/`no` | `no` | O flag: clients should use DHCPv6 for other config. |
-| `dns` | IPv6 addresses | empty | RDNSS servers advertised. |
+| `dns` | IPv6 addresses | empty | RDNSS servers advertised, up to 8. When empty, this device's own `/protocol/dns/server` if it serves the interface. |
 
 Solicited advertisements are delayed by up to 500ms and never sent within 3s of
 the previous one. Use `min` for minutes (`30min`); a bare `m` suffix denotes metres.

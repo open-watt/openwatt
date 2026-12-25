@@ -47,6 +47,7 @@ enum DhcpOption : ubyte
     router             = 3,
     dns                = 6,
     hostname           = 12,
+    domain             = 15,
     broadcast_address  = 28,
     requested_address  = 50,
     lease_time         = 51,
@@ -142,10 +143,14 @@ nothrow @nogc:
     DhcpHeader* hdr()
         => cast(DhcpHeader*)(buf.ptr + IPv4Header.sizeof + UdpHeader.sizeof);
 
-    // Every option lands through here; it keeps one byte back for the END marker.
+    // One byte is kept back for the END marker.
+    bool fits(size_t length) const
+        => !failed && length <= 255 && opt_offset + 2 + length <= DhcpBuildBufSize - 1;
+
+    // Every option lands through here.
     bool add_raw_option(ubyte code, const(ubyte)[] data)
     {
-        if (failed || data.length > 255 || opt_offset + 2 + data.length > DhcpBuildBufSize - 1)
+        if (!fits(data.length))
         {
             failed = true;
             return false;
@@ -311,6 +316,16 @@ nothrow @nogc:
     bool router(out IPAddr a) { return addr_option(DhcpOption.router, a); }
     bool requested_address(out IPAddr a) { return addr_option(DhcpOption.requested_address, a); }
 
+    ubyte dns_servers(ref IPAddr[2] servers)
+    {
+        const(ubyte)[] v;
+        ubyte n;
+        if (find(DhcpOption.dns, v))
+            for (; n < servers.length && v.length >= 4; v = v[4 .. $])
+                servers[n++].b = v[0 .. 4];
+        return n;
+    }
+
     bool uint_option(DhcpOption opt, out uint value)
     {
         const(ubyte)[] v;
@@ -462,4 +477,14 @@ unittest
     assert(!parse() && parse(true));
     f[IPv4Header.sizeof + 6 .. IPv4Header.sizeof + 8] = 0;
     assert(parse() && dhcp.length == 300);
+}
+
+unittest
+{
+    static immutable ubyte[] options = [ 1, 4, 255, 255, 255, 0, 6, 12, 192, 0, 2, 1, 192, 0, 2, 2, 192, 0, 2, 3, 255 ];
+    IPAddr[2] servers;
+    assert(DhcpParse(options).dns_servers(servers) == 2 && servers == [ IPAddr(192, 0, 2, 1), IPAddr(192, 0, 2, 2) ]);
+    assert(DhcpParse(options[0 .. 6]).dns_servers(servers) == 0);
+    static immutable ubyte[] odd = [ 6, 5, 192, 0, 2, 9, 1, 255 ];
+    assert(DhcpParse(odd).dns_servers(servers) == 1 && servers[0] == IPAddr(192, 0, 2, 9));
 }
