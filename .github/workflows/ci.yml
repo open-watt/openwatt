@@ -15,10 +15,10 @@ jobs:
     strategy:
       matrix:
         target:
-        - name: esp32-c5
+        - name: esp32-c6
           arch: riscv
         boot:
-        - old
+        - new
       fail-fast: false
     env:
       IDF_REF: v6.1
