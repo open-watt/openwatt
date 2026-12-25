@@ -1196,6 +1196,34 @@ every `debounce`.
 - PWM blocks: ESP32 LEDC, RP2350 slices, STM32 TIM1-4 and TIM8, and the BL808's two PWM blocks.
   The MT7621 has none.
 
+### `/binding/matter`
+
+Presents a `/protocol/matter/node` as a device. It subscribes to the node, so changes arrive as they
+happen, and setting a writable element sends the matching command. Each endpoint of the node becomes a
+component; its number is added to the name from endpoint 2 on, as in `switch2`.
+
+| Property | Values | Default | Description |
+| --- | --- | --- | --- |
+| `node` | node name | required | The node to present. A node has one binding. |
+| `device` | device id | required | The device to create or add to. |
+
+| Component | Elements | From |
+| --- | --- | --- |
+| `light` | `switch`, `level`, `cct` (all writable) | On/Off, Level Control and Color Control, on a light |
+| `switch` | `switch` (writable) | On/Off, on anything else |
+| `contact` | `open` | Boolean State, on a contact sensor |
+| `sensor` | `temperature`, `humidity`, `illuminance`, `occupied` | the measurement clusters |
+| `battery` | `soc` | Power Source |
+| `meter` | `voltage`, `current`, `power`, `frequency`, `import`, `export` | the electrical measurement clusters |
+| `hvac` | `temperature`, `target_temperature` (writable; the heating setpoint) | Thermostat |
+| `shutter` | `position`, `target_position` (writable); 0% is open | Window Covering |
+
+Other attributes are read with `/protocol/matter/read`.
+
+```
+/binding/matter/add name=lamp node=lamp device=lamp
+```
+
 ### `/binding/obd`
 
 An OBD binding polls a vehicle through an OBD interface and materialises the
