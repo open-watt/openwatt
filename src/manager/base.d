@@ -961,12 +961,9 @@ nothrow @nogc:
         assert(!(_state & _destroyed), "destroy() called twice - bookkeeping bug");
 
         bool was_running = _state == State.running;
-        bool was_valid = (_state & _valid) != 0;
+        bool stops = (_state & _valid) && !is_remote;   // a proxy runs no shutdown
 
-        _state |= _disabled | _destroyed;
-        _state &= ~(_start | _fail);
-        if (was_valid)
-            _state |= _stop;    // -> destroying; state machine will run shutdown then transition to destroyed
+        _state = stops ? State.destroying : State.destroyed;
         write_status();
 
         if (was_running)
@@ -977,7 +974,7 @@ nothrow @nogc:
         signal_state_change(StateSignal.destroyed);
         _subscribers.clear();
 
-        if (!was_valid)
+        if (!stops)
             super.destroy();    // no shutdown to run; detach and queue now
         else if (dispatch)
             do_update();        // start the teardown now; an async shutdown() continues on the state machine
@@ -2517,6 +2514,16 @@ unittest
     assert(td.shutdowns == 0 && td._state == ActiveObject.State.destroying);
     td.do_update();
     assert(td.shutdowns == 1 && td._state == ActiveObject.State.destroyed);
+
+    // a proxy has no shutdown to wait for, so it frees its name at once, online or not
+    LifecycleTestObject online_proxy = alloc!LifecycleTestObject(table.allocate("lifecycle-proxy", 0), ObjectFlags.remote);
+    table.bind(online_proxy.id, online_proxy);
+    online_proxy.set_remote_state(StateSignal.online);
+    Watcher wp;
+    online_proxy.subscribe(&wp.on_signal);
+    online_proxy.destroy();
+    assert(wp.count == 2 && wp.seen[0] == StateSignal.offline && wp.seen[1] == StateSignal.destroyed);
+    assert(!table.get(online_proxy.id) && online_proxy.shutdowns == 0);
 
     // a temporary that ends itself in online() is destroyed there, and never announced online
     LifecycleTestObject early = alloc!LifecycleTestObject(table.allocate("lifecycle-early", 0), ObjectFlags.temporary);
