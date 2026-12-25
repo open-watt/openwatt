@@ -183,6 +183,8 @@ nothrow @nogc:
     {
         None = 0,
         Chunked = 1,
+        NoBody = 2,
+        Interim = 4,
     }
 
     HTTPMessage message;
@@ -199,6 +201,7 @@ nothrow @nogc:
     Flags flags;
 
     size_t max_buffered_body;
+    HTTPMethod request_method;      // what the next response answers
 
     private StreamingChunkHandler _chunk_handler;
 
@@ -272,6 +275,14 @@ nothrow @nogc:
 
                 if (state == ParseState.ReadingTailHeaders || message.method == HTTPMethod.HEAD)
                     goto message_done;
+
+                // RFC 9112 6.3: these end with their headers, whatever length those give
+                if (!message.is_request && (request_method == HTTPMethod.HEAD || message.status_code < 200 || message.status_code == 204 || message.status_code == 304))
+                {
+                    // 101 is final: what follows it is another protocol
+                    flags = message.status_code < 200 && message.status_code != 101 ? Flags.Interim : Flags.NoBody;
+                    goto message_done;
+                }
 
                 if (message.header("Transfer-Encoding") == "chunked")
                 {
@@ -388,14 +399,15 @@ nothrow @nogc:
                 message.timestamp = getSysTime();
 
                 int handler_result;
-                if (_chunk_handler !is null)
+                if (flags == Flags.Interim) {}
+                else if (_chunk_handler !is null)
                 {
                     handler_result = _chunk_handler(message, null, true, stream);
                     _chunk_handler = null;
                 }
                 else
                 {
-                    if (handle_encoding() != 0)
+                    if (flags != Flags.NoBody && handle_encoding() != 0)
                         return -1;
 
                     current_leftover = cast(const(ubyte)[])msg;
@@ -453,6 +465,7 @@ private:
             return false;
 
         msg = msg[http.length..$];
+        const(char)[] text = msg;
 
         bool success;
         int major = msg.parse_int_fast(success);
@@ -467,7 +480,7 @@ private:
 
         if (major >= 16 || minor >= 16)
         {
-            writeError("Error writing session history.");
+            writeError("HTTP version ", text[0 .. $ - msg.length], " is not supported");
             return false;
         }
 

@@ -984,6 +984,30 @@ HTTPServer.Session* session_of(Stream stream)
 }
 
 
+version (unittest)
+package(protocol) final class Line : Stream
+{
+nothrow @nogc:
+    enum type_name = "http-test-line";
+    ~this() {}
+    this(CID id, ObjectFlags flags = ObjectFlags.none)
+    {
+        super(collection_type_info!Line, id, flags);
+    }
+    override size_t tx_request() const
+        => room;
+    override void queue_tx_page(Page* page)
+    {
+        room -= page.length;
+        output ~= cast(const(char)[])page.data;
+        page_free(page);
+    }
+    void activate() { set_state(State.running); }
+    void deactivate() { set_state(State.disabled); }
+    size_t room = size_t.max;
+    Array!char output;
+}
+
 unittest
 {
     static struct Text
@@ -1041,28 +1065,6 @@ unittest
         page = chunked.produce(req, status);
         output.clear();
         assert(status == TxStatus.end && take(page, output) == "0\r\n\r\n");
-    }
-
-    static class Line : Stream
-    {
-    nothrow @nogc:
-        enum type_name = "http-test-line";
-        ~this() {}
-        this(CID id, ObjectFlags flags = ObjectFlags.none)
-        {
-            super(collection_type_info!Line, id, flags);
-        }
-        override size_t tx_request() const
-            => room;
-        override void queue_tx_page(Page* page)
-        {
-            room -= page.length;
-            take(page, output);
-        }
-        void activate() { set_state(State.running); }
-        void deactivate() { set_state(State.disabled); }
-        size_t room = size_t.max;
-        Array!char output;
     }
 
     HTTPServer server = alloc!HTTPServer(CID(1));

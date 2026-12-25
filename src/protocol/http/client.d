@@ -278,6 +278,8 @@ private:
         parser = HTTPParser(&dispatch_message);
         parser.headers_ready_handler = &headers_ready;
         parser.max_buffered_body = _max_response_body;
+        if (!requests.empty)
+            parser.request_method = requests[0].method;
     }
 
     void drop_stream()
@@ -367,6 +369,7 @@ private:
         Array!char head = format_message_head(request, _conn.host[], body_included(request), request.content.length);
         if (head.empty)
             return;
+        parser.request_method = request.method;
         if (!stream.send_bytes(head[], request.content[]))
         {
             writeWarning("HTTP client: send failed for a ", head.length + request.content.length, "-byte request");
@@ -384,8 +387,6 @@ private:
 
     int headers_ready(ref const HTTPMessage response, out StreamingChunkHandler chunk_handler)
     {
-        if (response.status_code < 200)
-            return 0;
         if (requests.empty)
             return -1;
         if (!_cancelled)
@@ -428,9 +429,6 @@ private:
 
         if (requests.empty)
             return -1;
-
-        if (response.status_code < 200)
-            return 0; // the response is still to come
 
         bool should_close = requests[0].http_version == HTTPVersion.V1_0 || requests[0].header("Connection") == "close";
 
@@ -519,6 +517,24 @@ unittest
             ++calls;
             assert(client.requests.empty);
             assert(!client.request(HTTPMethod.GET, "/next", null) == timeout, "a client about to restart cannot take a request");
+            return 0;
+        }
+    }
+
+    static struct Answers
+    {
+    nothrow @nogc:
+        Array!ushort status;
+        Array!char text;
+        int take(ref const HTTPMessage response)
+        {
+            status ~= response.status_code;
+            text ~= cast(const(char)[])response.content[];
+            return 0;
+        }
+        int chunk(ref const HTTPMessage, const(ubyte)[] data)
+        {
+            text ~= cast(const(char)[])data;
             return 0;
         }
     }
@@ -910,4 +926,62 @@ unittest
                 Collection!HTTPClient().update_all();
                 Collection!Stream().update_all();
             }
+
+    // a response with no body ends at its headers whatever they say, and is not decoded
+    {
+        TestStream wire = Collection!TestStream().alloc("http-bodyless-wire");
+        Collection!TestStream().add(wire);
+        wire.activate();
+        HTTPClient client = Collection!HTTPClient().alloc("http-bodyless-client");
+        Collection!HTTPClient().add(client);
+        client.stream(wire);
+        Collection!HTTPClient().update_all();
+
+        enum ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nab";
+        static struct Bodyless
+        {
+            HTTPMethod method;
+            ushort status;
+        }
+        foreach (answer; [Bodyless(HTTPMethod.HEAD, 200), Bodyless(HTTPMethod.HEAD, 404), Bodyless(HTTPMethod.GET, 204), Bodyless(HTTPMethod.GET, 304)])
+            foreach (const(char)[] fields; ["", "Content-Length: 5\r\n", "Content-Length: 4000000000\r\n", "Transfer-Encoding: chunked\r\n",
+                                            "Content-Encoding: gzip\r\nContent-Length: 29\r\n", "Content-Encoding: br\r\n"])
+                foreach (sink; [false, true])
+                {
+                    Answers answers;
+                    wire.writes = 0;
+                    client.request(answer.method, "/a", &answers.take, null, null, null, String(), String(), sink ? &answers.chunk : null);
+                    client.request(HTTPMethod.GET, "/b", &answers.take);
+                    wire.push(tconcat("HTTP/1.1 ", answer.status, " x\r\n", fields, "\r\n"));
+                    assert(answers.status[] == [answer.status] && wire.writes == 2, fields);
+                    wire.push(ok);
+                    assert(client.running && answers.status[] == [answer.status, 200] && answers.text[] == "ab", fields);
+                }
+
+        // an interim response answers nothing, however many come and whatever their headers say
+        foreach (method; [HTTPMethod.GET, HTTPMethod.HEAD])
+        {
+            Answers answers;
+            client.request(method, "/a", &answers.take);
+            wire.push("HTTP/1.1 100 Continue\r\n\r\n");
+            wire.push("HTTP/1.1 102 Processing\r\nContent-Length: 5\r\n\r\nHTTP/1.1 103 Early Hints\r\nContent-Encoding: br\r\n");
+            assert(answers.status.empty && client.requests.length == 1);
+            wire.push(tconcat("\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n", method == HTTPMethod.HEAD ? "" : "ab"));
+            assert(client.running && client.requests.empty && answers.status[] == [200] && answers.text[] == (method == HTTPMethod.HEAD ? "" : "ab"));
+        }
+
+        // nor does the parser forget the method when it starts again on a cancelled request
+        Answers answers;
+        assert(!client.cancel(client.request(HTTPMethod.HEAD, "/a", &answers.take)));
+        client.request(HTTPMethod.GET, "/b", &answers.take);
+        wire.push("not HTTP\r\n");
+        wire.push("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n");
+        wire.push(ok);
+        assert(client.running && answers.status[] == [200] && answers.text[] == "ab");
+
+        client.destroy();
+        wire.destroy();
+        Collection!HTTPClient().update_all();
+        Collection!Stream().update_all();
+    }
 }
