@@ -10,6 +10,11 @@ through them and remove sections as they are absorbed.
 - `drive` is `io` or `ws2812`. `pwm` and `rgb` are gone: every light on a platform with PWM has
   `level`, and a light with more than one line has `colour`. `channels` can now be `RG`.
 
+## 2026-12-25: a sync `hello` may carry no nonce
+
+- A node with no secure random source (hEX S, hAP ax2, RP2-02) leaves `nonce` out of the JSON
+  `hello`, and sends it with zero length in the binary one. Do not require it.
+
 ## 2026-12-12 IPv4 connected routes
 
 - Show dynamic connected rows in the IPv4 route table for manual and DHCP

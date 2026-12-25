@@ -20,7 +20,7 @@ import manager.plugin;
 import manager.sync : SyncModule;
 import manager.sync.discovery;
 import manager.sync.encoder : encoder_for, SyncEncoderKind;
-import manager.sync.peer : SyncPeer;
+import manager.sync.peer : draw_random, SyncPeer;
 
 static if (has!"fs")
 {
@@ -195,13 +195,9 @@ nothrow @nogc:
 
     void claim_over(SyncPeer p, MonoTime now)
     {
-        if (!p.running || p._remote_role != PeerRole.member)
+        if (!claimable(p))
             return;
         ulong node_id = p._remote_node_id;
-        if (!node_id)
-            return;
-        if (node_id in _issued)
-            return;
 
         Neighbor* n = node_id in get_module!SyncDiscoveryModule.neighbors;
         if (!n)
@@ -212,26 +208,22 @@ nothrow @nogc:
             return;
 
         bool handover = !n.adopted;
-        if (handover && !_secret.length)
-        {
-            if (_allegiance_unknown)
-                return;
-            mint_fleet_key();
-        }
+        if (handover && !_secret.length && (_allegiance_unknown || !mint_fleet_key()))
+            return;
 
-        if (issue_claim(p, node_id, now, handover ? _secret[] : null))
-            log.info("claiming node ", hex_id(node_id)[], " ('", n.name, "') over its session", handover ? " (adoption)" : "");
+        issue_claim(p, node_id, now, handover ? _secret[] : null);
+        log.info("claiming node ", hex_id(node_id)[], " ('", n.name, "') over its session", handover ? " (adoption)" : "");
     }
 
     // A claim= peer is a fixed pair: no neighbour table, claim filter or key handover.
     void claim_sibling(SyncPeer p, MonoTime now)
     {
         prune_issued();
-        ulong node_id = p._remote_node_id;
-        if (!p.running || p._remote_role != PeerRole.member || !node_id || node_id in _issued)
+        if (!claimable(p))
             return;
-        if (issue_claim(p, node_id, now, null))
-            log.info("claiming node ", hex_id(node_id)[], " over '", p.name[], "'");
+        ulong node_id = p._remote_node_id;
+        issue_claim(p, node_id, now, null);
+        log.info("claiming node ", hex_id(node_id)[], " over '", p.name[], "'");
     }
 
     // An inbound session is the member's to keep alive; when it goes, so does the claim.
@@ -379,6 +371,11 @@ nothrow @nogc:
         {
             log.warning("claim from '", from.name[], "' which did not announce as an authority; refused");
             enc.encode_err(from, seq, "access_denied", "not an authority");
+            return;
+        }
+        if (!from.local_nonce().length)
+        {
+            enc.encode_err(from, seq, "access_denied", "no session nonce");
             return;
         }
         if (_secret.length)
@@ -595,23 +592,21 @@ private:
         return id;
     }
 
-    bool issue_claim(SyncPeer p, ulong node_id, MonoTime now, const(char)[] key)
+    // both ends must have drawn a session nonce, though the proof only uses the member's
+    bool claimable(SyncPeer p)
+        => p.running && p._remote_role == PeerRole.member && p._remote_nonce_set && p._local_nonce_set &&
+           p._remote_node_id && p._remote_node_id !in _issued;
+
+    void issue_claim(SyncPeer p, ulong node_id, MonoTime now, const(char)[] key)
     {
         char[64] auth = void;
-        bool have_auth = false;
-        if (_secret.length)
-        {
-            if (!p._remote_nonce_set)
-                return false;   // the claim proves the key against their hello nonce
-            have_auth = claim_auth(p._remote_nonce[], _cluster[], auth);
-        }
+        bool have_auth = _secret.length && claim_auth(p._remote_nonce[], _cluster[], auth);
 
         IssuedClaim* c = _issued.insert(node_id, IssuedClaim());
         c.peer = p;
         c.seq = get_module!SyncModule.alloc_seq();
         c.sent_at = now;
         encoder_for(p._encoder).encode_claim(p, c.seq, _cluster[], _priority, have_auth ? auth[] : null, key);
-        return true;
     }
 
     // claim auth: hex(HMAC-SHA256(secret, member_nonce || cluster)). the nonce is fresh per
@@ -648,18 +643,25 @@ private:
     // an authority writes it when it mints the fleet key at first adoption.
     // TODO: micros without a filesystem need an NVS backing for this and node.id.
 
-    void mint_fleet_key()
+    bool mint_fleet_key()
     {
-        import urt.crypto.random : crypto_random_bytes;
         import urt.encoding : hex_encode;
+        import manager.secret : secure_zero;
 
         ubyte[32] key = void;
-        crypto_random_bytes(key);
         char[64] hex = void;
+        scope(exit)
+        {
+            secure_zero(key[]);
+            secure_zero(cast(ubyte[])hex[]);
+        }
+        if (!draw_random(key))
+            return false;
         hex_encode(key[], hex[]);
         _secret = hex[].make_string();
         persist_allegiance();
         log.notice("minted the fleet key for cluster '", _cluster, "'");
+        return true;
     }
 
     void load_allegiance()
@@ -968,6 +970,7 @@ unittest
                 _state = State.running;
                 _remote_node_id = 0xA;
                 _remote_role = PeerRole.member;
+                _remote_nonce_set = _local_nonce_set = true;
             }
             void set_live(bool v) { _state = v ? State.running : State.disabled; }
         }
@@ -1029,6 +1032,95 @@ unittest
         m._issued.insert(0xA, SyncPeeringModule.IssuedClaim(old_peer, 44));
         m.claim_sibling(old_peer, now);
         assert((0xA in m._issued).seq == 44);
+    }
+
+    // without a random source an authority mints, saves and claims nothing; a configured secret needs no mint
+    {
+        import manager.sync.encoder : g_encoders;
+        import manager.sync.binary_encoder : BinaryEncoder;
+        import manager.sync.peer : fail_random;
+
+        static class Claimable : SyncPeer
+        {
+        nothrow @nogc:
+
+            ~this() {}
+            this(CID id)
+            {
+                super(id);
+                _state = State.running;
+                _remote_node_id = 0xA;
+                _remote_role = PeerRole.member;
+                _remote_nonce_set = _local_nonce_set = true;
+            }
+            void stop() { _state = State.disabled; }
+        }
+        static void count_errors(void* context, scope ref const LogMessage msg)
+        {
+            if (msg.severity == Severity.error)
+                ++*cast(uint*)context;
+        }
+
+        uint errors;
+        auto sink = register_log_sink(&count_errors, &errors);
+        scope(exit) unregister_log_sink(sink);
+        auto saved_encoder = g_encoders[SyncEncoderKind.binary];
+        BinaryEncoder encoder = alloc!BinaryEncoder(null);
+        g_encoders[SyncEncoderKind.binary] = encoder;
+        auto disco = get_module!SyncDiscoveryModule;
+        disco.neighbors.insert(0xA, Neighbor(0xA));
+        SyncPeeringModule* m = alloc!SyncPeeringModule();
+        m.pre_init();
+        Claimable p = alloc!Claimable(CID(1));
+        scope(exit)
+        {
+            fail_random = false;
+            p.stop();
+            free(p);
+            free(m);
+            disco.neighbors.remove(0xA);
+            g_encoders[SyncEncoderKind.binary] = saved_encoder;
+            free(encoder);
+        }
+        // a request in flight holds every save off the disk, where it shows as dirty
+        static if (has!"fs")
+        {
+            import manager.fs : process_file_completions;
+
+            delete_file(m._allegiance_erase, "conf/peering-test-missing");
+            assert(m._allegiance_erase.pending);
+            scope(exit) process_file_completions(() => !m._allegiance_erase.pending);
+        }
+
+        MonoTime now = MonoTime() + 100.seconds;
+        fail_random = true;
+        foreach (i; 0 .. 3)
+            m.claim_over(p, now);
+        assert(!m._secret.length && m._issued.length == 0 && errors == 1);
+        static if (has!"fs")
+            assert(!m._allegiance_dirty);
+
+        m._secret = "configured".make_string();
+        m.claim_over(p, now);
+        assert(m._secret[] == "configured" && (0xA in m._issued) !is null);
+        m._secret = String();
+        m._issued.remove(0xA);
+
+        fail_random = false;
+        m.claim_over(p, now);
+        assert(m._secret.length == 64 && (0xA in m._issued) !is null && errors == 1);
+        static if (has!"fs")
+            assert(m._allegiance_dirty);
+
+        String first = m._secret;
+        m._secret = String();
+        m._issued.remove(0xA);
+        fail_random = true;
+        m.claim_over(p, now);
+        assert(!m._secret.length && m._issued.length == 0 && errors == 2, "a later outage is reported again");
+        fail_random = false;
+        m.claim_over(p, now);
+        assert(m._secret.length == 64 && m._secret[] != first[]);
     }
 
     {
