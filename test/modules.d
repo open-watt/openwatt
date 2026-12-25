@@ -22,6 +22,7 @@ int main(string[] args)
     make = [environment.get("MAKE", "make"), "--no-print-directory", "-s"] ~ args[1 .. $];
 
     expect("default", [], ["full", "mqtt", "tcp", "shell"]);
+    expect("display API only", ["MODULES=display"], ["display"]);
     expect("closure", ["MODULES=mqtt"], ["mqtt", "tcp", "profile", "ip_stack"], ["http_server", "inet", "shell"], null,
            "module tcp adapts to inet or inet6 and none is selected; it does nothing");
     expect("carried", ["MODULES=mqtt inet"], ["tcp", "ip_stack"]);
