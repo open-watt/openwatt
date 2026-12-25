@@ -47,6 +47,7 @@ enum DhcpOption : ubyte
     router             = 3,
     dns                = 6,
     hostname           = 12,
+    domain             = 15,
     broadcast_address  = 28,
     requested_address  = 50,
     lease_time         = 51,
@@ -142,10 +143,14 @@ nothrow @nogc:
     DhcpHeader* hdr()
         => cast(DhcpHeader*)(buf.ptr + IPv4Header.sizeof + UdpHeader.sizeof);
 
-    // Every option lands through here; it keeps one byte back for the END marker.
+    // One byte is kept back for the END marker.
+    bool fits(size_t length) const
+        => !failed && length <= 255 && opt_offset + 2 + length <= DhcpBuildBufSize - 1;
+
+    // Every option lands through here.
     bool add_raw_option(ubyte code, const(ubyte)[] data)
     {
-        if (failed || data.length > 255 || opt_offset + 2 + data.length > DhcpBuildBufSize - 1)
+        if (!fits(data.length))
         {
             failed = true;
             return false;

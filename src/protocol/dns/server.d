@@ -53,6 +53,14 @@ enum NSProtocol : ubyte
     wins,
 }
 
+DNSServer local_dns_server(const BaseInterface link, bool ipv6 = false)
+{
+    foreach (DNSServer server; Collection!DNSServer().values)
+        if ((ipv6 ? server._udp6 : server._udp4) && (!server._restricted || server._interface.get is link))
+            return server;
+    return null;
+}
+
 final class DNSServer : ActiveObject
 {
     version (tls)
@@ -900,7 +908,7 @@ public void test_dns_server()
     {
         for (uint i = 0; !done(); ++i)
         {
-            assert(i < 300);
+            assert(i < 500);
             sleep(10.msecs);
             pump();
         }
@@ -954,7 +962,8 @@ public void test_dns_server()
     {
         import protocol.dhcp.lease : DHCPLease;
 
-        DHCPLease lease = Collection!DHCPLease().create("dns-server-test", ObjectFlags.none, NamedArgument("hostname", "cam"), NamedArgument("address", IPAddrLit!"192.0.2.8"));
+        DHCPLease lease;
+        lease = Collection!DHCPLease().create("dns-server-test", ObjectFlags.none, NamedArgument("hostname", "cam"), NamedArgument("address", IPAddrLit!"192.0.2.8"));
         static immutable ubyte[] cam = cast(immutable(ubyte)[])"\xAB\xD8\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x03cam\x03lan\x00\x00\x01\x00\x01";
         assert(answered(ask(cam), "\xAB\xD8\x85\x80\x00\x01\x00\x01") && link.frame[$ - 4 .. $] == [ 192, 0, 2, 8 ]);
         lease.destroy();
@@ -982,6 +991,120 @@ public void test_dns_server()
     {
         server.iface = to;
         wait(() { Collection!DNSServer().update_all(); return server.running; });
+    }
+
+    version (dhcp_server)
+    {
+        import protocol.dhcp.message : BootpRequest, DhcpHeader, DhcpMessageType, DhcpOption, DhcpParse, HType_Ethernet;
+        import protocol.dhcp.option : DHCPOption;
+        import protocol.dhcp.server : DHCPServer;
+
+        DHCPServer dhcp = Collection!DHCPServer().create("dns-server-test", ObjectFlags.none, NamedArgument("interface", cast(BaseInterface)link));
+        lease = Collection!DHCPLease().create("dns-server-test-dhcp", ObjectFlags.none, NamedArgument("mac", DNSTestLink.peer), NamedArgument("address", IPAddrLit!"192.0.2.9"));
+        wait(() { Collection!DHCPServer().update_all(); return dhcp.running; });
+
+        // the DNS servers and domain a client is told to use
+        const(char)[] offered(out IPAddr[2] servers)
+        {
+            static immutable ubyte[4] kind = [ DhcpOption.message_type, 1, DhcpMessageType.discover, DhcpOption.end ];
+            ubyte[DhcpHeader.sizeof + 4] discover = 0;
+            auto header = cast(DhcpHeader*)discover.ptr;
+            header.op = BootpRequest;
+            header.htype = HType_Ethernet;
+            header.hlen = 6;
+            header.chaddr[0 .. 6] = DNSTestLink.peer.b[];
+            header.magic = [ 0x63, 0x82, 0x53, 0x63 ];
+            discover[$ - 4 .. $] = kind[];
+            link.frame.clear();
+            link.send_udp(discover[], InetAddress(IPAddr.any, 68), InetAddress(IPAddr.broadcast, 67));
+            assert(link.frame.length > 28 + DhcpHeader.sizeof);
+            DhcpParse options = DhcpParse(link.frame[28 + DhcpHeader.sizeof .. $]);
+            const(ubyte)[] suffix;
+            options.dns_servers(servers);
+            options.find(DhcpOption.domain, suffix);
+            return cast(const(char)[])suffix;
+        }
+        IPAddr[2] told;
+        assert(offered(told) == "lan" && told[0] == here);
+        restrict(other);
+        assert(!offered(told) && told[0] == IPAddr.any, "it only answers another interface");
+        restrict(null);
+
+        static DHCPOption option(const(char)[] name, ubyte code, const(char)[] value)
+            => Collection!DHCPOption().create(name, ObjectFlags.none, NamedArgument("code", code), NamedArgument("value-type", "string"), NamedArgument("value", value));
+        DHCPOption domain = option("dns-server-test-domain", DhcpOption.domain, "home.test");
+        dhcp.options = domain;
+        assert(offered(told) == "home.test" && told[0] == here);
+        DHCPOption chosen = Collection!DHCPOption().create("dns-server-test-dns", ObjectFlags.none, NamedArgument("code", ubyte(DhcpOption.dns)), NamedArgument("value", "192.0.2.20"));
+        dhcp.options = chosen;
+        assert(!offered(told) && told == [ IPAddrLit!"192.0.2.20", IPAddr.any ]);
+        char[143] filler = 'x';
+        DHCPOption[2] full = [ option("dns-server-test-a", 224, filler[]), option("dns-server-test-b", 225, filler[]) ];
+        dhcp.options = full[];
+        assert(!offered(told) && told[0] == IPAddr.any, "a full reply goes out without the defaults");
+        const(ubyte)[] last;
+        assert(DhcpParse(link.frame[28 + DhcpHeader.sizeof .. $]).find(225, last) && last.length == filler.length);
+        dhcp.options = null;
+        foreach (o; [ domain, chosen, full[0], full[1] ])
+            o.destroy();
+        dhcp.destroy();
+        lease.destroy();
+    }
+    version (ipv6_ra)
+    {
+        import protocol.ip.ra : RAService;
+
+        enum IPv6Addr link_local = IPv6AddrLit!"fe80::2";
+        IPv6Address router = Collection!IPv6Address().create("dns-server-test-ra", ObjectFlags.none, NamedArgument("address", IPv6NetworkAddress(link_local, 64)), NamedArgument("interface", cast(BaseInterface)link));
+        enum size_t without_dns = 40 + 16 + 8 + 32;
+        static immutable ubyte[8] offer = [ 25, 3, 0, 0, 0, 0, 1200 >> 8, 1200 & 0xFF ], farewell = [ 25, 3, 0, 0, 0, 0, 0, 0 ];
+        enum IPv6Addr set_by_hand = IPv6AddrLit!"2001:db8::53";
+        static immutable ubyte[16] by_hand = [ 0x20, 0x01, 0x0D, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x53 ];
+
+        RAService advertise(const(IPv6Addr)[] dns)
+        {
+            link.router_advert.clear();
+            RAService ra = Collection!RAService().create("dns-server-test", ObjectFlags.none, NamedArgument("interface", cast(BaseInterface)link), NamedArgument("prefix", IPv6NetworkAddress(IPv6AddrLit!"2001:db8:2::", 64)));
+            if (dns.length)
+                ra.dns = dns[0];
+            wait(() { Collection!RAService().update_all(); return link.router_advert.length != 0; });
+            assert(link.router_advert.length == without_dns + 24 && link.router_advert[without_dns .. without_dns + 8] == offer[]);
+            return ra;
+        }
+        RAService ra = advertise(null);
+        assert(link.router_advert[$ - 16 .. $] == link.router_advert[8 .. 24]);
+        ra.dns = set_by_hand;
+        link.router_advert.clear();
+        link.refused = 0;
+        link.refusing = true;
+        ra.solicited();
+        wait(() => link.refused != 0);
+        link.refusing = false;
+        ra.solicited();
+        wait(() => link.router_advert.length != 0);
+        const(ubyte)[] both = link.router_advert[without_dns .. $];
+        assert(both.length == 48 && both[0 .. 8] == offer[] && both[8 .. 24] == by_hand[]);
+        assert(both[24 .. 32] == farewell[] && both[32 .. 48] == link.router_advert[8 .. 24], "withdrawn again, as the link refused the first try");
+        ra.dns = null;
+        restrict(other);
+        link.router_advert.clear();
+        link.refused = 0;
+        link.refusing = true;
+        ra.destroy();
+        wait(() { Collection!RAService().update_all(); return link.refused != 0; });
+        link.refusing = false;
+        wait(() { Collection!RAService().update_all(); return link.router_advert.length != 0; });
+        assert(link.router_advert.length == without_dns + 24 && link.router_advert[without_dns .. without_dns + 8] == farewell[]);
+        assert(link.router_advert[$ - 16 .. $] == by_hand[], "what clients were given, though it is no longer offered");
+        restrict(null);
+        static immutable IPv6Addr[1] mine = [ set_by_hand ];
+        ra = advertise(mine[]);
+        assert(link.router_advert[$ - 16 .. $] == by_hand[]);
+        link.plug(false); // with the link up, a farewell would keep it for seconds
+        ra.destroy();
+        Collection!RAService().update_all();
+        link.plug(true);
+        router.destroy();
     }
     restrict(link);
 

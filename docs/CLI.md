@@ -1547,6 +1547,11 @@ only. A server answers for the static leases in its subnet and for the dynamic
 leases its pool allocated, and stays silent on an INIT-REBOOT or broadcast
 REBINDING from a client it holds no lease for.
 
+When this device's `/protocol/dns/server` serves the interface, clients are told
+to use it (option 6) and its `domain` (option 15). An option 6 in `options`
+replaces both, and an option 15 replaces only the domain. A reply without room
+for these defaults leaves them out.
+
 | Property | Values | Default | Description |
 | --- | --- | --- | --- |
 | `interface` | interface name | | Interface to serve on; must carry an `address`. |
@@ -1658,7 +1663,7 @@ and `GATEWAY=1`; on desktop hosts the kernel owns the router role.
 | `preferred-lifetime` | duration <= `valid-lifetime` | `7d` | Prefix preferred lifetime; capped the same way. |
 | `managed` | `yes`/`no` | `no` | M flag: clients should use DHCPv6 for addresses. |
 | `other-config` | `yes`/`no` | `no` | O flag: clients should use DHCPv6 for other config. |
-| `dns` | IPv6 addresses | empty | RDNSS servers advertised. |
+| `dns` | IPv6 addresses | empty | RDNSS servers advertised, up to 8. When empty, this device's own `/protocol/dns/server` if it serves the interface. |
 
 Solicited advertisements are delayed by up to 500ms and never sent within 3s of
 the previous one. Use `min` for minutes (`30min`); a bare `m` suffix denotes metres.

@@ -425,7 +425,7 @@ version (unittest) version (UseInternalIPStack)
     import manager.base : CID, ObjectFlags;
     import manager.collection : collection_type_info;
     import protocol.ip : IPProtocol;
-    import router.iface : LinkStatus;
+    import router.iface : LinkStatus, MessageCallback;
     import router.iface.ethernet : EthernetStation;
     import router.iface.mac : MACAddress;
     import router.iface.packet;
@@ -440,6 +440,9 @@ nothrow @nogc:
 
     Array!ubyte arp_request;
     Array!ubyte frame;
+    Array!ubyte router_advert;
+    uint refused; // router advertisements
+    bool refusing;
 
     ~this() {}
     this(CID id, ObjectFlags flags = ObjectFlags.none)
@@ -448,6 +451,13 @@ nothrow @nogc:
         _state = State.running;
         _status.link_status = LinkStatus.up;
     }
+    override int transmit(Packet* packet, MessageCallback callback, const(QueuePolicy)* policy)
+    {
+        if (!refusing || !is_router_advert(packet))
+            return super.transmit(packet, callback, policy);
+        ++refused;
+        return drop_tx(packet);
+    }
     override void medium_tx(Packet* packet)
     {
         const(ubyte)[] data = cast(const(ubyte)[])packet.data;
@@ -455,7 +465,20 @@ nothrow @nogc:
             arp_request = data;
         else if (packet.eth.ether_type == EtherType.ip4 && data[9] != IPProtocol.icmp)
             frame = data;
+        else if (is_router_advert(packet))
+            router_advert = data;
         packet_free(packet);
+    }
+
+    static bool is_router_advert(Packet* packet)
+    {
+        const(ubyte)[] data = cast(const(ubyte)[])packet.data;
+        return packet.eth.ether_type == EtherType.ip6 && data[6] == IPProtocol.icmp6 && data[40] == 134;
+    }
+
+    void plug(bool up)
+    {
+        set_link(up);
     }
 
     void receive(ubyte[] data, EtherType type)
