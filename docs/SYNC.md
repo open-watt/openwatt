@@ -76,7 +76,7 @@ frame that introduced or unbound its handle. A bundle the transport refuses is k
 once there is room.
 `max_frame` is the largest message the sender takes and `segment` the largest frame it takes in one
 message: its transport's `actual-mtu`, or over an RDP session the session's message limit (at most
-1200 bytes).
+1200 bytes, at least 128).
 `max_frame` is the receiver's reassembly budget, 64 KiB (8 KiB on tiny targets) and never less than
 its `segment`. Each side sends no frame larger than the smaller of its own segment and the remote's
 `segment`. A hello
