@@ -330,9 +330,12 @@ nothrow @nogc:
         _buf.append(",\"node\":\"", id[], '\"');
 
         import urt.encoding : hex_encode;
-        char[32] nonce = void;
-        hex_encode(peer.local_nonce(), nonce[]);
-        _buf.append(",\"nonce\":\"", nonce[], '\"');
+        if (const(ubyte)[] local_nonce = peer.local_nonce())
+        {
+            char[32] nonce = void;
+            hex_encode(local_nonce, nonce[]);
+            _buf.append(",\"nonce\":\"", nonce[], '\"');
+        }
         PeerRole role = peer.claim ? PeerRole.authority : get_module!SyncDiscoveryModule.local_role;
         if (role != PeerRole.none)
             _buf.append(",\"role\":\"", role_name(role), '\"');
