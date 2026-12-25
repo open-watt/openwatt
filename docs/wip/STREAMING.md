@@ -17,6 +17,25 @@ cannot carry. Three efforts, each justified and landable on its own, in dependen
 
 Plus **D. Streaming parsers**, independent of the three.
 
+## Status at 2026-12-25
+
+Checked against master 11fa060b. Where the tables below and this section disagree, this section is right.
+
+| Item | State |
+| --- | --- |
+| Tracks S and M | done |
+| R2 | the serial retry tick is gone. Console stdin, ESP32 USB serial and MemoryStream still poll; in progress |
+| Y4 | what is left serves only the peers that ride an interface directly. RDP peers segment and retransmit in RDP, so the fragment buffers go with that path (#926) |
+| C0, C1 | superseded: sync over UDP runs on RDP sessions (#870, #915) and its own reliability sublayer is deleted. RDP's follow-ups are in TODO.md |
+| D1 | urt #374, in review |
+| D2 to D5 | in progress |
+| E3 | #928, in review. With an 80-byte default a full Modbus PDU and a 1500-byte datagram fit their page classes, so per-interface framing room would save no memory; dropped |
+| E4r, E5a, E5b, E5c | done (#912, #878, #881, #931, #965). CPC still copies once per send: its ARQ keeps the payload and restamps the ack on every retransmit |
+| E5d | done without a patch of its own. TWC escapes straight into the page it sends, WebSocket writes header and body into its packed tail page (#827), and `dispatch()` hands the IP stack a packet nobody else holds |
+| E2, stream parsers | CPC's 4 KB and ASH's receive buffers; in progress |
+| E2, Ethernet | hosted drivers stay as they are: pcap lends its buffer, and a Linux raw socket delivers merged frames up to 16 KB, so a page would need a spill path to save one copy. On MT7621 a forwarded frame is still copied twice; that needs a page-swapping ring and hardware to test it |
+| E4v | deferred, last |
+
 ## The fault
 
 Senders build whole messages and push them into sinks that never refuse, and nothing above L2
@@ -736,12 +755,12 @@ Each step leaves the tree no worse than before it and deletes what it replaces.
 | E4b5 (#868, merged) | the remaining tests; no page-less packet is left | E4b2 to E4b4 | `init!T(buffer)`, `mutable_flag`/`page_flag`, #692 (closed as superseded) |
 | E3 | interfaces state their framing room; producers ask their egress for it. Settle the 128-byte default against the page classes first: a default-headroom request is payload + 207 on 64-bit (Packet 48, Page 24, 7 of alignment), so the largest payload that fits is 145/1425 at 128 bytes of headroom, 259/1539 at 14 and 255/1535 at 18 (352/1632 classes; STM32F4 157/1437, 271/1551, 267/1547; Tiny 344/1624 149/1429, 263/1543, 259/1539). Keeping 128 for MTU frames needs 1712-1728 byte pages. Callers still reserving the default: the copy-on-write gates in `router/iface/package.d` (incoming, dispatch, slave, admit, forward), VLAN `medium_tx` and the bridge's `cpu_port_incoming` (shared pages only); `packet_retain` of a lent packet; `packet_keep` in `neighbour.d`, `rdp.d` (`rdp.d:769` allocates every DATA frame at full room) and the default `PriorityPacketQueue.enqueue`; ICMPv6 echo replies | E4b5 | the default headroom on paths that know their framing; heap pages for full-MTU copies |
 | E4c (#873, #876, merged) | Modbus keeps the function code and count it checks, not the request; the radio keeps no reference to its frame, since `wpan_tx` copies it | E4b5 | the request page Modbus held until its response; `_on_air` |
-| E4r (#912) | no writer is torn down inside its own send: a line that fails beneath its writer (`drain_tx`, a synchronous IOCP `send_page` failure) calls `restart_next_pass()`, stops its own I/O at once and announces offline on the next pass; abort reaches the producer through its queue's retirement callback. Taps stay before the handoff (TODO) | E4c | the Modbus re-lookup after `frame_and_send` that #876 first carried |
+| E4r (#912, merged) | no writer is torn down inside its own send: a line that fails beneath its writer (`drain_tx`, a synchronous IOCP `send_page` failure) calls `restart_next_pass()`, stops its own I/O at once and announces offline on the next pass; abort reaches the producer through its queue's retirement callback. Taps stay before the handoff (TODO) | E4c | the Modbus re-lookup after `frame_and_send` that #876 first carried |
 | E4v (deferred, last) | a kept view holds its parent: `init_view` records the source page in its header's `link`, and `packet_retain` of such a view allocates a header-only page referencing the parent instead of copying the bytes | E4b5 | the per-member copy when a flooded frame is queued; low value, since flooding is rare and the bridge usually knows the port |
 | E5a (#878, merged) | Ethernet egress in place: `medium_tx` prepends the header into headroom (`packet_mutable` with headroom); `frame_and_send` reframes the IP datagram; `station_egress` builds the OW frame in a page | E4c | the 1522-byte `medium_tx` copy, `station_egress`'s 1518-byte buffer, `frame_and_send`'s view |
-| E5b (#881, after #885) | Modbus framing in place: RTU address and CRC, MBAP header, ASCII; `packet_page` hands a packet's page to a stream with room around its bytes | E5a | `frame_and_send`'s copy |
-| E5c (after E3) | ASH and CPC keep the producer's packet instead of `Message.buffer`, once EZSPClient and CPCEndpoint build their payloads in pages. Both are ARQs that restamp the control byte (ASH also re-randomises and re-stuffs) on every retransmit, so framing is a copy per send by construction. While producers lend, keeping the packet only moves the copy into a pool page per outstanding message (#917, withdrawn) | E3 | ASH's and CPC's `Message.buffer` |
-| E5d | TWC SLIP and WebSocket headers in place; the IP stack's TTL and VLAN edits through `packet_mutable` | E5a | the remaining framing buffers, the const-cast writes in `stack.d` |
+| E5b (#881, merged) | Modbus framing in place: RTU address and CRC, MBAP header, ASCII; `packet_page` hands a packet's page to a stream with room around its bytes | E5a | `frame_and_send`'s copy |
+| E5c (#931, #965, merged) | ASH and CPC keep the producer's packet instead of `Message.buffer`, once EZSPClient and CPCEndpoint build their payloads in pages. Both are ARQs that restamp the control byte (ASH also re-randomises and re-stuffs) on every retransmit, so framing is a copy per send by construction. While producers lend, keeping the packet only moves the copy into a pool page per outstanding message (#917, withdrawn) | E3 | ASH's and CPC's `Message.buffer` |
+| E5d (done) | TWC SLIP and WebSocket headers in place; the IP stack's TTL and VLAN edits through `packet_mutable` | E5a | the remaining framing buffers, the const-cast writes in `stack.d` |
 
 E4 no longer waits for E2: a `StackPage!0` lends a ring or a local without a copy, so a borrowed
 ingress stays as cheap as it is today, and E2 then removes copies the packet path no longer
@@ -941,8 +960,8 @@ Independent. B.1 records the definitions #810 implements.
 | Y3 (#851, merged) | value and log bundling: a JSON array, or `val` and `log` records repeated to the frame end; a refused bundle is kept and blocks the producers | Y2b | one frame per value and per log line |
 | Y4 | sync encodes into pages | Y2b, S1 | encoder `_buf` growth, `_rel_buf`, `SentFrame.bytes` copies, the `_frag_tx` copy and `_frag_rx` buffer |
 | Y5 (#865, merged) | `history` retired | Y2b, UX migration | single-frame `history`, `max_history_points` |
-| C0 | reliability and congestion specification (document only) | Y2b | |
-| C1 onward | per the specification | C0 | refold, epochs, fixed timers |
+| C0 (superseded by RDP) | reliability and congestion specification (document only) | Y2b | |
+| C1 onward (superseded by RDP) | per the specification | C0 | refold, epochs, fixed timers |
 
 - **Y1** only rides compatible hello tail fields: no wire break. Limits are stored and honoured
   for refusal before a frame is sequenced, which ends the restart loop; frames that cannot fit are
