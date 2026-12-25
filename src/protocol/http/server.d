@@ -984,8 +984,12 @@ HTTPServer.Session* session_of(Stream stream)
 }
 
 
+// gzip, 29 bytes
 version (unittest)
-final class Line : Stream
+enum zeros_1000 = "\x1F\x8B\x08\x00\x00\x00\x00\x00\x02\x0A\x63\x60\x18\x05\xA3\x60\x14\x0C\x77\x00\x00\x80\x17\x0B\x06\xE8\x03\x00\x00";
+
+version (unittest)
+package final class Line : Stream
 {
 nothrow @nogc:
     enum type_name = "http-test-line";
@@ -1252,6 +1256,34 @@ unittest
     assert(parse("HTTP/1.1 200 OK\r\nTransfer-Encoding: identity\r\nContent-Length: 3\r\n\r\nabc") == 0 && sink.messages == 1 && sink.length == 3);
     foreach (const(char)[] bad; ["Content-Length: -1\r\n", "Content-Length: 3\r\nContent-Length: 4\r\n", "Transfer-Encoding: gzip, chunked\r\n"])
         assert(parse("HTTP/1.1 200 OK\r\n", bad, "\r\nabc") < 0 && sink.messages == 0, bad);
+
+    // a header line that never ends and a reason too long for a String are refused
+    char[1000] filler = 'x';
+    assert(parse(post, filler[], filler[], filler[], filler[], filler[], filler[], filler[], filler[], filler[]) < 0);
+    Array!char reply;
+    reply ~= "HTTP/1.1 200 ";
+    foreach (_; 0 .. 33)
+        reply ~= filler[];
+    reply ~= "\r\n\r\n";
+    assert(parse(reply[]) < 0);
+
+    // with no limit on the body, a gzip trailer that claims more than deflate could hold is refused before the buffer is allocated
+    {
+        import urt.mem.reclaim : memory_in_use, register_memory_threat, unregister_memory_threat;
+
+        static struct Watch
+        {
+            bool fired;
+            void on(size_t) nothrow @nogc { fired = true; }
+        }
+        Watch watch;
+        size_t used = memory_in_use();
+        assert(register_memory_threat(&watch.on, used + 0x80000, used + 0x40000));
+        scope (exit) unregister_memory_threat(&watch.on);
+        enum gzipped = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 29\r\n\r\n";
+        assert(parse(gzipped, zeros_1000) == 0 && sink.messages == 1 && sink.length == 1000);
+        assert(parse(gzipped, zeros_1000[0 .. $ - 4], "\0\0\x10\0") < 0 && sink.messages == 0 && !watch.fired);
+    }
 }
 
 // an upgrade is answered whatever the client offers with it, and nothing it sends reaches an assert
@@ -1315,7 +1347,6 @@ public void test_ws_upgrade()
     // a body the parser cannot decode, or one that would outgrow the limit, closes the connection
     foreach (const(char)[] encoding; ["deflate", "br", "x-unknown"])
         assert(request(http, tconcat(upgrade, key, version_13, "Content-Encoding: ", encoding, "\r\n\r\n"), answer).empty);
-    enum zeros_1000 = "\x1F\x8B\x08\x00\x00\x00\x00\x00\x02\x0A\x63\x60\x18\x05\xA3\x60\x14\x0C\x77\x00\x00\x80\x17\x0B\x06\xE8\x03\x00\x00";
     http.max_request_body = 100;
     assert(request(http, tconcat(upgrade, key, version_13, "Content-Encoding: gzip\r\nContent-Length: 29\r\n\r\n", zeros_1000), answer).empty);
     http.max_request_body = 1000;

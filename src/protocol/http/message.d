@@ -515,7 +515,7 @@ private:
             return -1;
 
         const size_t newline = msg.findFirst('\n');
-        if (newline == msg.length)
+        if (newline == msg.length || newline > max_line_length)
             return -1;
 
         const size_t end_of_reason = msg[newline - 1] == '\r' ? newline - 1 : newline;
@@ -618,7 +618,8 @@ private:
 
                 if (!gzip_uncompressed_length(message.content[], uncompressedLen))
                     return -1;
-                if (max_buffered_body != 0 && uncompressedLen > max_buffered_body)
+                // deflate expands at most 1032 times, whatever length the trailer claims
+                if (uncompressedLen / 1032 > message.content.length || (max_buffered_body != 0 && uncompressedLen > max_buffered_body))
                     return -1;
                 uncompressed.resize(uncompressedLen);
                 if (!gzip_uncompress(message.content[], uncompressed[], uncompressedLen))
@@ -651,7 +652,7 @@ private:
         {
             size_t newline = msg.findFirst("\r\n");
             if (newline == msg.length)
-                return 0;
+                return newline > max_line_length ? -1 : 0;
 
             const(char)[] line = msg[0 .. newline];
             msg = msg[newline + 2 .. $];

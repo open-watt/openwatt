@@ -1691,7 +1691,9 @@ static if (has!"automation" || has!"mqtt") unittest
     version (http_server) version (websocket)
     {
         import protocol.http.server : test_ws_upgrade;
+        import protocol.http.websocket : test_ws_handshake;
         test_ws_upgrade();
+        test_ws_handshake();
     }
     version (mqtt)
     {

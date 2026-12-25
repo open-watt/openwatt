@@ -181,6 +181,7 @@ protected:
             arm_tx();
 
             _handshake_parser = alloc!HTTPParser(&handshake_response);
+            _handshake_parser.max_buffered_body = 1024;
         }
 
         if (_handshake_parser)
@@ -1002,4 +1003,55 @@ unittest
         assert(!ws.tx_ready, "a page queued holds the producer until TCP takes it");
         ws.free_tx_queue();
     }
+}
+
+// the answer to a client's upgrade needs no body and may hold a small one; the frames behind it are the session's
+version (unittest)
+public void test_ws_handshake()
+{
+    import protocol.http.server : Line;
+
+    // the frames received by a client whose upgrade is answered with this, or -1 if it did not upgrade
+    static int answer(scope const(char)[][] parts...)
+    {
+        static void update()
+        {
+            foreach (_; 0 .. 4)
+            {
+                Collection!BaseInterface().update_all();
+                Collection!Stream().update_all();
+            }
+        }
+
+        Line line = Collection!Line().create("ws-test-line");
+        WebSocket ws = Collection!WebSocket().create("ws-test-client", ObjectFlags.none, NamedArgument("stream", line));
+        assert(line && ws);
+        update();
+
+        enum field = "Sec-WebSocket-Key: ";
+        size_t at;
+        assert(line.output[].contains(field, &at));
+        const(char)[] key = line.output[at + field.length .. $].takeLine;
+
+        Array!char text;
+        text.append("HTTP/1.1 101 Switching Protocols\r\nSec-WebSocket-Accept: ", ws_accept_key(key)[], "\r\n");
+        foreach (part; parts)
+            text ~= part;
+        line.rx_handler()(line, text[], MonoTime());
+        update();
+        int frames = ws.running ? cast(int)ws.rx_packets : -1;
+
+        ws.destroy();
+        line.destroy();
+        update();
+        assert(Collection!Line().item_count == 0 && Collection!WebSocket().item_count == 0);
+        return frames;
+    }
+
+    enum frame = "\x82\x01x";
+    char[1025] filler = 'x';
+    assert(answer("\r\n") == 0);
+    assert(answer("\r\n", frame, frame) == 2);
+    assert(answer("Content-Length: 1024\r\n\r\n", filler[0 .. 1024], frame) == 1);
+    assert(answer("Content-Length: 1025\r\n\r\n", filler[], frame) == -1);
 }
