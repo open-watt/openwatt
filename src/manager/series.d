@@ -654,6 +654,24 @@ nothrow @nogc:
     ulong first_index() const pure
         => buckets.length ? buckets[0].first_index : head;
 
+    // RAM allocated to the store: its descriptors and every resident copy of its records, without heap overhead
+    size_t resident_bytes() const
+    {
+        size_t bytes = SeriesStore.sizeof + buckets.capacity * (Bucket*).sizeof + buckets.length * Bucket.sizeof + cursors.capacity * CursorSlot.sizeof;
+        foreach (b; buckets[])
+        {
+            if (b.packed)
+                bytes += b.packed_bytes;
+            if (!b.samples)
+                continue;
+            if (b.sealed)
+                bytes += b.image_bytes;
+            else
+                bytes += b.capacity * (format_info(b.format).stride + (b.offsets ? uint.sizeof : 0)) + b.heap_capacity;
+        }
+        return bytes;
+    }
+
     ulong pin_floor() const pure
     {
         ulong floor = ulong.max;

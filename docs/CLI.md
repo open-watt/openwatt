@@ -214,6 +214,22 @@ deepest non-zero word, against the thread's reservation or `RLIMIT_STACK`. A dee
 of zero reads as unused, so hosts can under-report by the tail of the deepest frame. With
 no stack limit, Linux prints the peak alone.
 
+On all but `TINY` builds, the `system` device reports the histories (sync stores) that sync keeps so
+subscribed peers receive every change:
+
+| Element | Description |
+| --- | --- |
+| `system.mem.sync.live` | Number of elements holding a sync store. |
+| `system.mem.sync.bytes` | RAM allocated to those stores, in bytes. |
+
+A store is counted by its retention policy, not by what created it: a ceiling of exactly 1024 records,
+no minimum, no age limits and no recording container. A history explicitly configured with that same
+policy is therefore counted too, and one given any other retention, or recorded, is not. Both values
+are recounted every second. `bytes` includes the store and bucket descriptors, the allocated capacity
+of the bucket and cursor lists and of the open bucket (used or not), and every raw or compressed copy
+of sealed buckets in RAM. It excludes heap overhead (including each list's length prefix), the
+elements themselves and the state each peer session keeps.
+
 `/system/uptime` prints time since start, and `/system/time` the current date and time.
 `/system/sysinfo time` marks it `(unsynchronised)` until wall time is set.
 

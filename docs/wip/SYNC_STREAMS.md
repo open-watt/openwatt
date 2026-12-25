@@ -41,7 +41,8 @@ sync. It has no floors and no container; its ceiling is the per-platform sync la
 - Configuring retention or attaching a container takes it over: the configured policy replaces the
   sync ceiling and the open bucket keeps growing to the configured size. Nothing else changes.
 - Releasing a sync store, and demoting a configured store back to one when its policy is removed,
-  need to know which stores exist only for sync; that marker arrives with B3, which uses it.
+  need to know for certain which stores exist only for sync; that marker arrives with B3, which
+  uses it. Counting them reads the policy instead, so an explicit policy identical to sync's counts.
 - Reads never promote: opening a cursor must not create or claim a store.
 - Any store created on an element that holds a value starts with that value as record 0, for every
   format (text and wide already do; scalars join in B1b), so "one record before the latest" exists
@@ -113,10 +114,10 @@ Each phase is one PR.
 |---|---|---|
 | B1a | `Element._sync_peers` counts the peers that have the element armed, kept by `SyncPeer.arm`/`disarm`; a write enlists in the dirty sweep only when its element is armed. | `add_feed_listener`, `remove_feed_listener`, `g_feed_listeners` |
 | B1b | Held elements stream through cursors like point series; subscribing arms one record before the latest and marks the element touched, and `add` carries no value for an armed node. sync stores on first change with the sync ceiling; every new store over a held value starts with it as record 0; the shared pin; gaps sent as a null at their start; eviction below every pin when there are no floors. `encode_val` stays for a store-less element's register, and the val-queue repair rewinds held positions to their latest record (B2 deletes it). | `_pending_vals` coalescing, the value in armed `add`s, the re-push of every armed node |
-| B1c | Counters for sync stores (live, peak, created, freed, grown, bytes) on the `system` device once #849 lands; `lost` on `/sync/peer`. | |
+| B1c | `system.mem.sync.live` and `.bytes`: the sync stores and the RAM allocated to them, on all but Tiny targets. Only these two ship now; peak, created, freed and grown wait until stores can be released (B3), since until then a store leaves the count only by take-over or with its element. A store is recognised by its policy, not its origin: the sync ceiling, no floor or age, no container. Still to do: `lost` on `/sync/peer`. | |
 | B2a | One value path: a `once` sub answers each match with `val`s carrying the request's `seq`, bundled on the control plane, from one sample-frame encoder per encoding; a point read is the latest record, `from`/`to` a range from the record holding at `from`, `points` its span means. An armed sub's `from` seeds its position. `index_for_time` is exact. Protocol version 3. | `history_req`/`history` and the `history` capability, the value in `add`, `send_backfill` and the parked live cursor, the unarmed value retry, `SampleAggregator` |
 | B2b | Increments: the increment id in `seq` closed by `res`, the store's published head and staging, held delivery on receivers and clients, the pin advancing on delivery. | |
-| B3 | Sync store release, the freelist and demotion, if B1c's counters justify the first two. | |
+| B3 | Sync store release and demotion, if B1c's counters justify the release, with the peak, created, freed and grown counters; the freelist only if those then show the churn. | |
 | C | Logs as a text series, `LogSink` on a cursor, merged reads. | `log.d` retention and consumers, log sub verbs |
 
 ## Candidates waiting on measurement
