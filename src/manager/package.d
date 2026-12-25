@@ -1698,6 +1698,11 @@ static if (has!"automation" || has!"mqtt") unittest
         import protocol.tls.stream : test_tls_handshake_deadline;
         test_tls_handshake_deadline();
     }
+    version (mqtt_broker) version (tls)
+    {
+        import protocol.mqtt.connection : test_mqtt_tls_failure;
+        test_mqtt_tls_failure();
+    }
     version (telnet)
     {
         import protocol.telnet.server : test_telnet_shutdown;
