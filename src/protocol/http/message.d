@@ -420,7 +420,8 @@ nothrow @nogc:
                 if (handler_result > 0 && !deferred)
                     return 1; // the handler took the connection, with any leftover bytes, or closed it
 
-                if (!stream.running)
+                // a handler may have closed it, but none ran for an interim response
+                if (flags != Flags.Interim && (!stream || !stream.running))
                     msg = null;
 
                 message = HTTPMessage();

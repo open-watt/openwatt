@@ -196,6 +196,12 @@ nothrow @nogc:
         _stream = null;
     }
 
+    // the owner watches the stream for itself from here
+    void disown()
+    {
+        _owner = null;
+    }
+
     // the next start() uses this instead of connecting
     version (unittest) void attach(ActiveObject owner, Stream stream)
     {

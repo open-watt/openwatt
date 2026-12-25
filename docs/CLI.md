@@ -1646,12 +1646,16 @@ kernel's tables (address, MAC, state, interface) in place of the internal cache.
 An HTTP client issues requests to one origin over its own connection, or over an externally
 supplied stream. `https://` origins use TLS when it is built.
 
+Requests go out one at a time, each once the one before it is answered. Whatever the server sends
+beyond an answer, or without being asked, restarts the connection or stream. A request that is lost
+with its connection, queued or sent, completes with an empty response.
+
 | Property | Values | Default | Description |
 | --- | --- | --- | --- |
 | `remote` | `http[s]://host[:port]` | empty | Origin to connect to. |
-| `stream` | stream name | empty | Byte stream to speak HTTP over instead of connecting. If a request is cancelled and its answer does not come within `timeout`, the client logs a warning and fails every request until the final answer arrives or the stream is restarted. Restarting only the client also ends this, but a late answer can then be taken for the answer to another request. If the server switches to another protocol, every request fails until the stream itself is restarted. |
-| `timeout` | duration | `5s` | Maximum request age from submission, including queue time; expiration completes the callback with an empty response. Changes also apply to pending requests. If the request was already sent, its connection or stream restarts and any queued requests are dropped. A serial port can still receive the late answer after that, and it is then taken for the answer to the next request. |
-| `max-response-body` | bytes | `65536` | Maximum response body held in memory; `0` removes the limit. A larger response fails. Consumers that take the body as it arrives are not limited by it. |
+| `stream` | stream name | empty | Byte stream to speak HTTP over instead of connecting. If a request is cancelled and its answer does not come within `timeout`, the client logs a warning and fails every request until the final answer arrives or the stream is restarted. Restarting only the client also ends this, but a late answer can then be taken for the answer to another request. If the server answers a request by switching to another protocol, every request fails until the stream itself is restarted. |
+| `timeout` | duration | `5s` | Maximum request age from submission, including queue time; expiration completes the callback with an empty response. Changes also apply to pending requests. If the request was already sent, its connection or stream restarts and any queued requests fail with it. A serial port can still receive the late answer after that, and it is then taken for the answer to the next request. |
+| `max-response-body` | bytes | `65536` | Maximum response body held in memory; `0` removes the limit. A larger response fails. Consumers that take the body as it arrives are not limited by it, except for what a stream delivers while the request is still being written to it. |
 
 ### `/protocol/http/server`
 

@@ -367,6 +367,12 @@ protected:
         }
     }
 
+    // runs without a listener
+    version (unittest) public void activate()
+    {
+        set_state(State.running);
+    }
+
 private:
     struct Handler
     {
