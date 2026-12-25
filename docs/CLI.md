@@ -1668,21 +1668,22 @@ the previous one. Use `min` for minutes (`30min`); a bare `m` suffix denotes met
 ### `/protocol/matter/*`
 
 OpenWatt as a Matter controller: it adds devices to a fabric of its own over IPv6, and reads, writes
-and commands them. The device must already be on the network and in pairing mode, and is found by its
-address. The maker's certificate in the device is not checked, so pair only devices you hold.
+and commands them. The device must already be on the network and in pairing mode. The maker's
+certificate in the device is not checked, so pair only devices you hold.
 
 `/protocol/matter/controller` owns the fabric and UDP port 5540:
 
 | Property | Values | Default | Description |
 | --- | --- | --- | --- |
 | `secret` | `/secret` name | required | Every key of the fabric is made from its password, which must be stored as plain text and have 16 characters or more. Whoever has the password controls the devices, and changing it loses them all until they are reset and paired again. |
+| `interface` | interface name | | The network to find devices on by mDNS. Needs a running `/protocol/mdns/server` that covers it. |
 
 `/protocol/matter/node` is a device on the fabric:
 
 | Property | Values | Default | Description |
 | --- | --- | --- | --- |
 | `controller` | controller name | required | The fabric that the device belongs to. |
-| `address` | `"[address%interface]:port"` | required | The device's IPv6 address, in quotes. A link-local address needs the interface. The port is 5540 if left out. |
+| `address` | `"[address%interface]:port"` | | The device's IPv6 address, in quotes. A link-local address needs the interface. The port is 5540 if left out. Leave the address out to find the device each time on the controller's `interface`, by its setup code until it has joined. |
 | `code` | string | | The setup code: 11 or 21 digits, or the text of the QR code (`MT:...`), in quotes. It is cleared once the device has joined. |
 | `node-id` | number | | The device's identifier on the fabric, set when it joins. Save the configuration then: without it the device has to be reset and paired again. |
 
@@ -1694,8 +1695,9 @@ address. The maker's certificate in the device is not checked, so pair only devi
 
 ```
 /secret/add name=fabric password="a long password of your own"
-/protocol/matter/controller/add name=home secret=fabric
-/protocol/matter/node/add name=lamp controller=home address="[fe80::1234%eth0]" code="3497-011-2332"
+/protocol/mdns/server/add name=local
+/protocol/matter/controller/add name=home secret=fabric interface=eth0
+/protocol/matter/node/add name=lamp controller=home code="3497-011-2332"
 /protocol/matter/invoke node=lamp endpoint=1 cluster=6 command=2
 /protocol/matter/read node=lamp endpoint=1 cluster=6 attribute=0
 ```
