@@ -1447,11 +1447,9 @@ nothrow @nogc:
         from._remote_segment = segment;
         from._remote_node_id = node_id;
         from._remote_role = role;
-        if (nonce.length == from._remote_nonce.length)
-        {
+        from._remote_nonce_set = nonce.length == from._remote_nonce.length;
+        if (from._remote_nonce_set)
             from._remote_nonce[] = nonce[];
-            from._remote_nonce_set = true;
-        }
 
         char[16] nid = void;
         if (node_id)
