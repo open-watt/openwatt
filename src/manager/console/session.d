@@ -238,7 +238,7 @@ nothrow @nogc:
         => _started && !close_requested;
 
     final bool close_requested() const pure
-        => _close_requested || _destroy_requested;
+        => _close_requested || destroyed;
 
     final bool is_attached() const pure
         => attached();
@@ -259,7 +259,6 @@ nothrow @nogc:
         }
 
         _close_requested = false;
-        _destroy_requested = false;
         _closing = false;
         _started = true;
         _show_prompt = false;
@@ -311,6 +310,9 @@ nothrow @nogc:
             free(_current_command);
             _current_command = null;
         }
+
+        if (held && disabled)
+            return CompletionStatus.continue_;
 
         release_history();
         _buffer.clear();
@@ -392,10 +394,8 @@ nothrow @nogc:
 
     final void request_destroy()
     {
-        if (_destroy_requested)
-            return;
-        _destroy_requested = true;
-        destroy();
+        if (!destroyed)
+            destroy();
     }
 
     final ushort width() const pure
@@ -916,7 +916,6 @@ private:
     bool _started = false;
     bool _closing = false;
     bool _close_requested = false;
-    bool _destroy_requested = false;
     bool _nvt_input = false;
     bool _stream_subscribed = false;
     bool _features_override = false;
@@ -1445,6 +1444,7 @@ package:
     Map!(String, Variant) _session_locals;
     Variant _return_value;
     bool _returning = false;
+    bool held;      // its creator runs commands on it, and ends it with destroy_session
 
     final ref CommandState current_command() => _current_command;
 }

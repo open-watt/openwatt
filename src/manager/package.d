@@ -1692,6 +1692,11 @@ static if (has!"automation" || has!"mqtt") unittest
         test_timer_release(app);
         test_action_release(app);
     }
+    version (telnet)
+    {
+        import protocol.telnet.server : test_removed_session;
+        test_removed_session(app);
+    }
     version (mqtt)
     {
         import protocol.mqtt.ha_discovery : test_ha_discovery;
@@ -1761,6 +1766,7 @@ private __gshared
     uint g_latent_live;
     uint g_latent_release;
     void delegate() nothrow @nogc g_latent_wake;
+    Session g_latent_session;
 }
 
 version (unittest) version (automation)
@@ -1780,12 +1786,15 @@ private CommandState latent(Session session)
             Variant[latent_result] big;
             result = Variant(big[]);
             _bit = 1u << g_latent_started++ % 32;
+            _session_id = session.id;
+            g_latent_session = session;
             ++g_latent_live;
         }
 
         override CommandCompletionState update()
         {
             assert(!_updating, "a command is not updated from its own update");
+            assert(get_item(_session_id) is session, "a command is not updated after its session has gone");
             if (!(g_latent_release & _bit) && !_cancelled)
                 return CommandCompletionState.in_progress;
             _updating = true;
@@ -1802,6 +1811,7 @@ private CommandState latent(Session session)
 
     private:
         uint _bit;
+        CID _session_id;
         bool _cancelled;
         bool _updating;
     }
@@ -1979,6 +1989,103 @@ private void test_action_release(Application app)
         rule.destroy();
         poll(0);
     }
+
+    StringSession operator = app.console.createSession!StringSession();
+    void run(const(char)[] verb, Session session, const(char)[] args = null)
+    {
+        MutableString!0 line;
+        line.append("/console/session/", verb, session.name[], args);
+        Variant result;
+        assert(!app.console.execute(operator, line[], result));
+    }
+    void remove_session(Session session)
+    {
+        run("remove ", session);
+    }
+
+    // removing a run's session ends the run
+    rule = start("/system/sleep; /system/sleep");
+    signal.fire();
+    remove_session(g_latent_session);
+    foreach (_; 0 .. 3)
+        poll(0);
+    assert(g_latent_started == 1 && !g_latent_live && !app._timers.front && rule.running);
+    assert(Collection!Session().item_count == sessions + 1);
+    rule.destroy();
+    poll(0);
+
+    // so does removing one whose creator holds the command, and it lasts until the creator lets go
+    foreach (disable; 0 .. 2)
+    {
+        g_latent_started = 0;
+        ProducerSession held = app.console.createSession!ProducerSession();
+        Variant result;
+        CommandState command = app.console.execute(held, "/system/sleep; /system/sleep", result);
+        if (disable)
+        {
+            held.disabled = true;
+            poll(0);
+        }
+        remove_session(held);
+        remove_session(held);
+        assert(operator.takeOutput().length, "a session is removed once");
+
+        // nor does it take changes, or give up its name, while it waits
+        app.config_dirty = false;
+        static immutable string[4] changes = [ " disabled=false", " history=late", " name=late", " initial-command=late disabled=true" ];
+        foreach (change; changes)
+        {
+            run("set ", held, change);
+            assert(operator.takeOutput()[].contains("No such item"), change);
+        }
+        foreach (args; [ "", " disabled", " history" ])
+        {
+            run("reset ", held, args);
+            assert(operator.takeOutput()[].contains("No such item"));
+        }
+        run("add name=", held);
+        assert(operator.takeOutput()[].contains("already exists") && !app.config_dirty);
+        Variant result2;
+        assert(!app.console.execute(operator, "/console/session/reset disabled", result2));
+        assert(held.destroyed && held.disabled && !operator.disabled && held.history.empty && held.initial_command.empty);
+        foreach (_; 0 .. 3)
+            poll(0);
+        assert(command.update() == CommandCompletionState.cancelled && g_latent_started == 1);
+        poll(0);
+        assert(get_item(held.id) is held);
+        held.release();
+        app.console.destroy_session(held);
+        free(command);
+        assert(!g_latent_live);
+        poll(0);
+        assert(Collection!Session().item_count == sessions + 1);
+    }
+
+    // a change that ends a temporary session leaves the rest of the command nothing to change
+    StringSession live = app.console.createSession!StringSession();
+    run("set ", live, " history=first initial-command=second disabled=false");
+    assert(operator.takeOutput()[].contains("removed") && live.destroyed && live.disabled && live.initial_command.empty);
+    app.console.destroy_session(live);
+    poll(0);
+    assert(Collection!Session().item_count == sessions + 1);
+
+    // a script that removes its own session ends there, before or after its first wait
+    foreach (waits; 0 .. 2) foreach (open; nested)
+    {
+        g_latent_started = 0;
+        StringSession own = app.console.createSession!StringSession();
+        MutableString!0 line;
+        line.append(open, waits ? "/system/sleep; " : "", "/console/session/remove ", own.name[], open.length ? "; /system/sleep }" : "", "; /system/sleep\n");
+        own.feed_input(line[]);
+        foreach (_; 0 .. 3)
+            poll(1);
+        assert(g_latent_started == waits && !g_latent_live && !own.attached && own.is_idle, line[]);
+        app.console.destroy_session(own);
+        poll(0);
+        assert(Collection!Session().item_count == sessions + 1);
+    }
+    app.console.destroy_session(operator);
+    poll(0);
 }
 
 unittest

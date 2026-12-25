@@ -183,6 +183,8 @@ nothrow @nogc:
             SessionType session = alloc!SessionType(id, flags, this);
             if (stream)
                 session.stream(stream);
+            else
+                session.held = true;
             sessions.add(session);
             session.do_update();
             return session;
@@ -194,6 +196,7 @@ nothrow @nogc:
         assert(session._console is &this, "Session does not belong to this console instance.");
         if (unfinished)
             session.current_command = unfinished;
+        session.held = false;
         session.request_destroy();
     }
 

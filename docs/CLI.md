@@ -376,6 +376,9 @@ The item name for `get`, `remove`, `reset`, and `set` is positional. For
 example, use `/log/sink/set serial disabled=true`, not
 `/log/sink/set name=serial disabled=true`.
 
+A removed item can take a while to shut down. Until it has, it is still listed and
+its name stays taken, but `set`, `reset`, and `remove` report `No such item`.
+
 All managed items also have these common properties:
 
 | Property | Access | Description |
@@ -458,6 +461,9 @@ Configuration properties:
 | `profile` | `dumb`, `nvt`, `vt100`, `ansi`, `xterm`, `windows` | required | Terminal capability standard used for line endings, editing, cursor control, text attributes, colour, and related features. |
 | `history` | file path | empty | Optional persistent command-history file. |
 | `initial-command` | CLI command | empty | Command started whenever the session is created. Ctrl+C uses the command's normal cancellation path and returns to the CLI. |
+
+Removing a session cancels the command running in it. A script that removes its
+own session ends there, as with `:exit`.
 
 The configured profile supplies terminal capabilities even when the selected
 stream has no terminal side-channel, as with raw serial and duplex streams.

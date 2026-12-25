@@ -242,6 +242,9 @@ nothrow @nogc:
         _updating = true;
         scope(exit) _updating = false;
 
+        if (session.close_requested && !_cancelled)
+            request_cancel();
+
         while (true)
         {
             if (session._returning)
@@ -660,6 +663,7 @@ unittest
     g_latent_release = true;
     s.feed_input(":if cond=1 then={ :exit; :put no }; :put no\n");
     assert(!s.attached && s.getOutput().length == 0);
+    console.destroy_session(s);
 
     s = console.createSession!StringSession();
     g_latent_release = false;
@@ -667,8 +671,20 @@ unittest
     g_latent_release = true;
     s.update();
     assert(!s.attached && s.is_idle && s.getOutput().length == 0);
+    console.destroy_session(s);
     g_latent_release = false;
     Collection!Session().update_all();
+
+    // a removed session still waiting for its command to stop can be let go by its creator
+    s = console.createSession!StringSession();
+    CID id = s.id;
+    s.feed_input("/latent; :put no\n");
+    s.destroy();
+    assert(!s.is_idle);
+    console.destroy_session(s);
+    foreach (_; 0 .. 4)
+        Collection!Session().update_all();
+    assert(!get_item(id));
 }
 
 unittest
