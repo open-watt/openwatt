@@ -8,4 +8,6 @@ BOARD_FS_END := 0x7C0000
 FS_BACKEND := littlefs
 BOARD_PSRAM_SIZE := 0MB
 FEATURES ?= switch-ip
-BOARD_MODULES := gpio
+# Wi-Fi needs Beken's driver, from third_party/urt/tools/fetch_beken_idk.sh.
+BK7258_WLAN ?= 1
+BOARD_MODULES := gpio $(if $(filter 1,$(BK7258_WLAN)),ble)

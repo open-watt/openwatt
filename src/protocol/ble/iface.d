@@ -477,6 +477,7 @@ protected:
             }
         }
 
+        free(session.chars);
         free(session);
     }
 
@@ -602,13 +603,12 @@ struct BLESession
     MACAddress client;        // the internal endpoint that owns this connection
     MACAddress peer;          // the BLE device address
     uint transport = uint.max; // backend-private correlation tag (driver conn id, socket fd, ...)
-    GattCharacteristic[32] chars;
-    ubyte num_chars;
+    GattCharacteristic[] chars;
     bool active;
 
     GattCharacteristic* find_char(ushort handle) nothrow @nogc
     {
-        foreach (ref c; chars[0 .. num_chars])
+        foreach (ref c; chars[])
         {
             if (c.handle == handle)
                 return &c;
