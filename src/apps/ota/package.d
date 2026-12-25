@@ -4,6 +4,9 @@ version (ota):
 
 import driver.system;
 
+version (unittest)
+    private enum has_ota = true;    // staged in memory, so a test runs on any host and touches no slot
+
 static if (!has_ota)
     pragma(msg, "Warning: OTA not supported on platform!");
 
@@ -62,14 +65,12 @@ nothrow @nogc:
         => _http_server.get();
     final void http_server(HTTPServer value)
     {
-        if (_http_server is value)
+        // compared as references, since one whose server is gone reads as null but still names it
+        ObjectRef!HTTPServer server = value;
+        if (_http_server == server)
             return;
-        if (_subscribed)
-        {
-            _http_server.unsubscribe(&server_state_change);
-            _subscribed = false;
-        }
-        _http_server = value;
+        shutdown();
+        _http_server = server;
         mark_set!(typeof(this), "http-server")();
         restart();
     }
@@ -141,9 +142,8 @@ protected:
             log.error("failed to register handler at ", _uri);
             return CompletionStatus.error;
         }
-        _registered = true;
         _http_server.subscribe(&server_state_change);
-        _subscribed = true;
+        _registered = true;
 
         ota_push_policy(cast(uint)_commit_time.as!"seconds", cast(uint)_watchdog.as!"msecs", _max_fail);
         return CompletionStatus.complete;
@@ -151,14 +151,10 @@ protected:
 
     override CompletionStatus shutdown()
     {
-        if (_subscribed)
-        {
-            _http_server.unsubscribe(&server_state_change);
-            _subscribed = false;
-        }
         if (_registered)
         {
-            _http_server.remove_uri_handler(_method, &begin_request);
+            _http_server.unsubscribe(&server_state_change);
+            _http_server.remove_uri_handler(HTTPMethodSet.any, &begin_request);
             _registered = false;
         }
         if (_handle != 0)
@@ -181,7 +177,6 @@ private:
     Duration _watchdog;
     uint _max_fail;
     bool _registered;
-    bool _subscribed;
     Indication _upgrading;
     uint _handle;
     size_t _total;
@@ -310,14 +305,18 @@ nothrow @nogc:
     }
 }
 
-unittest
+
+version (unittest):
+
+import urt.array : Array;
+import urt.mem.pagepool : Page, page_free;
+import urt.string.format : tconcat;
+
+public void test_ota(Application app)
 {
     import apps.automation : Automation;
     import manager.expression : EvalContext, free_expression, parse_expression;
     import urt.variant : Variant;
-
-    auto app = create_application();
-    scope(exit) shutdown_application();
 
     auto updater = Collection!OTAUpdater().alloc("test-ota");
     scope(exit) free(updater);
@@ -360,4 +359,168 @@ unittest
         assert(!rule.set("schedule", interval));
         assert(view.on()[0] == "every:5s");
     }
+
+    test_binding();
+}
+
+private:
+
+struct Staged
+{
+    uint handle, last;
+    size_t size, received;
+    bool bootable;
+}
+
+__gshared Staged g_staged;
+
+bool ota_supported()
+    => true;
+
+size_t ota_partition_size()
+    => 100;
+
+void ota_push_policy(uint, uint, uint)
+{
+}
+
+int ota_begin(size_t image_size, ref uint handle)
+{
+    if (g_staged.handle)
+        return -1;
+    handle = ++g_staged.last;
+    g_staged = Staged(handle, handle, image_size);
+    return 0;
+}
+
+int ota_write(uint handle, const(ubyte)[] data)
+{
+    if (!handle || handle != g_staged.handle)
+        return -1;
+    g_staged.received += data.length;
+    return 0;
+}
+
+int ota_end(uint handle)
+{
+    if (!handle || handle != g_staged.handle)
+        return -1;
+    g_staged.handle = 0;
+    g_staged.bootable = g_staged.received == g_staged.size;
+    return g_staged.bootable ? 0 : -1;
+}
+
+void ota_abort(uint handle)
+{
+    if (handle == g_staged.handle)
+        g_staged.handle = 0;
+}
+
+final class Line : Stream
+{
+nothrow @nogc:
+    enum type_name = "ota-test-line";
+    ~this() {}
+    this(CID id, ObjectFlags flags = ObjectFlags.none)
+    {
+        super(collection_type_info!Line, id, flags);
+    }
+    override size_t tx_request() const
+        => size_t.max;
+    override void queue_tx_page(Page* page)
+    {
+        output ~= cast(const(char)[])page.data;
+        page_free(page);
+    }
+    void receive(const(char)[] text)
+    {
+        incoming(text, getTime());
+    }
+    Array!char output;
+}
+
+Line connect(HTTPServer server, const(char)[] text)
+{
+    Line line = Collection!Line().create(Collection!Line().generate_name("ota-test-line"));
+    assert(line && line.running);
+    server.test_serve(line);
+    line.receive(text);
+    return line;
+}
+
+HTTPServer serve(const(char)[] name)
+{
+    HTTPServer server = Collection!HTTPServer().create(name);
+    server.test_serve(null);
+    assert(server.running);
+    return server;
+}
+
+void settle()
+{
+    foreach (_; 0 .. 4)
+    {
+        Collection!OTAUpdater().update_all();
+        Collection!HTTPServer().update_all();
+        Collection!Stream().update_all();
+    }
+}
+
+// whether a request reaches the updater, which refuses one with no body
+bool claimed(HTTPServer server, const(char)[] method = "PUT")
+{
+    Line line = connect(server, tconcat(method, " /ota HTTP/1.1\r\nHost: x\r\n\r\n"));
+    bool taken = line.output[].startsWith("HTTP/1.1 411 ");
+    assert(taken || line.output[].startsWith("HTTP/1.1 404 "));
+    line.destroy();
+    settle();
+    return taken;
+}
+
+void test_binding()
+{
+    HTTPServer server = serve("ota-test-http");
+    HTTPServer other = serve("ota-test-other");
+    OTAUpdater updater = Collection!OTAUpdater().create("ota-test", ObjectFlags.none, NamedArgument("http-server", server), NamedArgument("uri", "/ota"));
+    settle();
+    assert(updater.running && claimed(server) && !claimed(other));
+
+    updater.http_server = other;
+    settle();
+    assert(updater.running && !claimed(server) && claimed(other));
+
+    updater.method = HTTPMethod.POST;
+    settle();
+    assert(updater.running && claimed(other, "POST") && !claimed(other, "PUT"));
+    updater.method = HTTPMethod.PUT;
+
+    updater.reset("http-server");
+    settle();
+    assert(!updater.running && !claimed(other));
+
+    // the shutdown of an object being disabled comes after the binding has changed
+    updater.http_server = server;
+    settle();
+    assert(claimed(server));
+    updater.disabled = true;
+    updater.http_server = null;
+    settle();
+    assert(!claimed(server));
+    updater.disabled = false;
+
+    // a binding cleared while its server is gone does not come back with the server
+    updater.http_server = server;
+    settle();
+    server.destroy();
+    settle();
+    assert(!updater.running && !updater.http_server);
+    updater.http_server = null;
+    server = serve("ota-test-http");
+    settle();
+    assert(!updater.running && !claimed(server));
+
+    updater.destroy();
+    server.destroy();
+    other.destroy();
+    settle();
 }
