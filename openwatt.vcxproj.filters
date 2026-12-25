@@ -16,6 +16,9 @@
     <Filter Include="src\apps\api">
       <UniqueIdentifier>{8e7eb135-c8b1-4d1c-9b24-0b1b9e1f0f07}</UniqueIdentifier>
     </Filter>
+    <Filter Include="src\apps\adoption">
+      <UniqueIdentifier>{b169308b-432e-4a24-8866-44fe56f9bd81}</UniqueIdentifier>
+    </Filter>
     <Filter Include="src\apps\automation">
       <UniqueIdentifier>{c7a2f1b3-9d64-4e28-8a51-2f6b7c0d9e34}</UniqueIdentifier>
     </Filter>
@@ -313,6 +316,9 @@
     <DCompile Include="src\apps\api\package.d">
       <Filter>src\apps\api</Filter>
     </DCompile>
+    <DCompile Include="src\apps\adoption\package.d">
+      <Filter>src\apps\adoption</Filter>
+    </DCompile>
     <DCompile Include="src\apps\automation\automation.d">
       <Filter>src\apps\automation</Filter>
     </DCompile>
@@ -603,6 +609,9 @@
     </DCompile>
     <DCompile Include="src\main.d">
       <Filter>src</Filter>
+    </DCompile>
+    <DCompile Include="src\manager\adoption.d">
+      <Filter>src\manager</Filter>
     </DCompile>
     <DCompile Include="src\manager\base.d">
       <Filter>src\manager</Filter>
