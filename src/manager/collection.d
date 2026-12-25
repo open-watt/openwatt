@@ -684,3 +684,39 @@ package(manager) CID make_cid(uint type_idx, uint slot) pure
     debug assert(type_idx < 1 << CID.type_bits, "collection type outside the CID type field");
     return CID((type_idx << CID.id_bits) | slot);
 }
+
+unittest
+{
+    static final class Port : BaseObject
+    {
+    nothrow @nogc:
+        enum type_name = "singleton-test";
+        enum path = "/singleton-test";
+        enum collection_id = cast(CollectionType)0;
+        enum singleton = true;
+
+        this(CID id, ObjectFlags flags = ObjectFlags.none)
+        {
+            super(collection_type_info!Port(), id, flags);
+        }
+
+        ~this() {}
+    }
+
+    auto ports = Collection!Port();
+    Port first = ports.alloc("port-1");
+    ports.add(first);
+    assert(!ports.alloc("port-2"), "one local object holds the port");
+    Port proxy = ports.alloc("port-3", ObjectFlags.remote);
+    assert(proxy, "a proxy does not need it");
+    ports.add(proxy);
+
+    first.destroy();
+    item_table(0).free_pending();
+    Port next = ports.alloc("port-2");
+    assert(next, "the port is free once its object has gone");
+    ports.add(next);
+    next.destroy();
+    proxy.destroy();
+    item_table(0).free_pending();
+}
