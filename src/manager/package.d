@@ -1717,6 +1717,11 @@ static if (has!"api" || has!"automation" || has!"mqtt" || has!"sync") unittest
         test_get_long_path();
     }
     version (automation) test_timer_release(app);
+    version (http_server) version (websocket)
+    {
+        import protocol.http.server : test_ws_upgrade;
+        test_ws_upgrade();
+    }
     version (mqtt)
     {
         import protocol.mqtt.ha_discovery : test_ha_discovery;
