@@ -1774,8 +1774,6 @@ Step 5 boxed the clean modules and compiles all of `src/`; these are what it lef
   `tesla_vehicle` build without `tesla_twc` still carries TWC, as master does. Drop the exclusions
   when they land. `tools/protobuf` (used by esphome and tesla_vehicle) has no key and builds
   everywhere; give it one with the tesla split.
-- **DNS listeners**: the v6 and LLMNR listeners in `protocol/dns/server.d` have no `inet6`
-  gate. DoT and DoH adapt to `tls` and `http_server`.
 - **Registry rows still loose**: `http_files` should require `fs`; `ppp` requires `inet` but IPCP is
   a TODO; `goodwe` opens a UDP socket and polls it every frame; `telnet` should require `shell`; `tcp` should carry `ethernet`,
   `wifi_sta` and `wifi_ap`; `spi` and `aes_gcm` own no D code.
