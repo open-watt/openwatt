@@ -1353,6 +1353,10 @@ decisions are in [docs/wip/SYSTEM_IO.draft.md](docs/wip/SYSTEM_IO.draft.md). The
   format is still moving; once it settles, an older file must migrate (with a commit boundary,
   such as writing a converted copy before switching) or be refused, never silently lost.
 
+- **Time searches miss records in old recordings after a clock step back**: `.ows` blocks written
+  before the end became the latest record's time store the last record's (`last_tick`), and
+  `index_for_time` trusts it. Take the end from the time plane on adoption.
+
 - **Minimise `Bucket`'s layout**: it is held per bucket of every stored element. `capacity` only
   means anything while a bucket is open (a sealed one has `capacity == count`), `_bits` has a spare
   bit and the struct four bytes of tail padding, and the residency pointers (`samples`, `offsets`,
