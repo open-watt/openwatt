@@ -423,7 +423,6 @@ private:
     bool _subscribed;
     bool _snooping;
     bool _serving_active;
-    bool _writing_from_poll;
     bool _elements_subscribed;
     bool _has_dirty;
 
@@ -553,6 +552,7 @@ private:
             return;
         }
 
+        CommitScope frame = open_commit();
         report_poll(true);
 
         version (DebugModbusBinding)
@@ -580,23 +580,18 @@ private:
             if (kind <= 1)
             {
                 bool value = ((data[offset >> 3] >> (offset & 7)) & 1) != 0;
-                _writing_from_poll = true;
-                e.element.value(Variant(value), cast(SysTime)response_time);
-                _writing_from_poll = false;
+                e.element.value(Variant(value), cast(SysTime)response_time, &element_changed);
             }
             else
-            {
-                _writing_from_poll = true;
-                sample_element(e, data[byte_offset .. byte_offset + e.length], cast(SysTime)response_time);
-                _writing_from_poll = false;
-            }
+                sample_element(e, data[byte_offset .. byte_offset + e.length], cast(SysTime)response_time, &element_changed);
+            bound_commit();
 
             version (DebugModbusBindingRegs)
                 log.tracef("Got reg {0,04x}: {1} = {2}", e.register, e.element.id, e.element.value);
         }
     }
 
-    bool sample_element(ref SampleElement e, const(void)[] wire, SysTime timestamp)
+    bool sample_element(ref SampleElement e, const(void)[] wire, SysTime timestamp, Subscriber who = null)
     {
         const(DataFormat)* fmt = e.desc.fmt;
         if (fmt.is_scalar)
@@ -606,21 +601,21 @@ private:
             if (!sample_record(wire, e.desc, scalar.raw[0 .. fmt.stride]))
                 return false;
             if (e.element.format == e.desc.format)
-                e.element.write_record(scalar.raw[0 .. fmt.stride], timestamp);
+                e.element.write_record(scalar.raw[0 .. fmt.stride], timestamp, who);
             else
-                e.element.value(box_record(scalar.raw.ptr, *fmt), timestamp);
+                e.element.value(box_record(scalar.raw.ptr, *fmt), timestamp, who);
             return true;
         }
         if (fmt.is_text)
         {
             char[256] buffer = void;
-            e.element.value(Variant(sample_text(wire, e.desc, buffer)), timestamp);
+            e.element.value(Variant(sample_text(wire, e.desc, buffer)), timestamp, who);
             return true;
         }
         ubyte[256] record = void;
         if (fmt.stride > record.length || !sample_record(wire, e.desc, record[0 .. fmt.stride]))
             return false;
-        e.element.value(box_record(record.ptr, *fmt), timestamp);
+        e.element.value(box_record(record.ptr, *fmt), timestamp, who);
         return true;
     }
 
@@ -982,7 +977,7 @@ private:
 
     void element_changed(ref const SampleUpdate update)
     {
-        if (_writing_from_poll)
+        if (!update.value_ready)
             return;
         if (!_node.get || !_slave_server)
             return;
@@ -1198,6 +1193,356 @@ private:
         MonoTime now = getTime();
         binding.response_handler(request, response, now, now);
         assert(level.has_value && level.record_value().asLong == 0);
+    }
+    unittest
+    {
+        import urt.mem : alloc, free;
+        import router.iface;
+        import protocol.modbus.iface : ModbusFrame, ModbusFrameType;
+
+        // a device behind an interface: it answers what it was sent when told to, in the way `reply` says
+        static final class ModbusTestDevice : BaseInterface
+        {
+            enum type_name = "modbus-poll-test-interface";
+        nothrow @nogc:
+
+            enum Reply : ubyte { accept, clamp, exception, timeout }
+
+            Reply reply;
+            uint writes;
+            ushort[2] last_write;       // register and value
+            ushort[200] registers;
+            ubyte[25] coils;
+
+            ~this() {}
+            this(CID id, ObjectFlags flags = ObjectFlags.none)
+            {
+                super(collection_type_info!ModbusTestDevice, id, flags);
+            }
+            void start()
+            {
+                set_state(State.running);
+            }
+            override CompletionStatus startup()
+                => CompletionStatus.complete;
+            override int transmit(Packet* packet, MessageCallback callback, const(QueuePolicy)*)
+            {
+                const(ubyte)[] pdu = cast(const(ubyte)[])packet.data;
+                assert(_waiting < _requests.length && pdu.length == 5);
+                Request* request = &_requests[_waiting++];
+                request.header = packet.hdr!ModbusFrame();
+                request.pdu[] = pdu[0 .. 5];
+                request.callback = callback;
+                request.tag = ++_tag;
+                if (pdu[0] == FunctionCode.write_single_register)
+                {
+                    ++writes;
+                    last_write[0] = pdu[1 .. 3].bigEndianToNative!ushort;
+                    last_write[1] = pdu[3 .. 5].bigEndianToNative!ushort;
+                }
+                packet_free(packet);
+                return request.tag;
+            }
+
+            void answer()
+            {
+                Request[8] requests = _requests;
+                uint waiting = _waiting;
+                _waiting = 0;
+                foreach (ref request; requests[0 .. waiting])
+                    answer(request);
+            }
+
+        private:
+            struct Request
+            {
+                ModbusFrame header;
+                ubyte[5] pdu;
+                int tag;
+                MessageCallback callback;
+            }
+
+            Request[8] _requests;
+            uint _waiting;
+            ubyte _tag;
+
+            void answer(ref Request request)
+            {
+                ubyte[252] pdu = void;
+                size_t length = 5;
+                pdu[0 .. 5] = request.pdu[];
+                immutable ushort first = request.pdu[1 .. 3].bigEndianToNative!ushort;
+                immutable ushort value = request.pdu[3 .. 5].bigEndianToNative!ushort;
+                if (request.pdu[0] == FunctionCode.write_single_register)
+                {
+                    if (reply == Reply.timeout)
+                        return request.callback(request.tag, MessageState.timeout);
+                    if (reply == Reply.exception)
+                    {
+                        pdu[0] = FunctionCode.write_single_register | 0x80;
+                        pdu[1] = ExceptionCode.illegal_data_value;
+                        length = 2;
+                    }
+                    else
+                        registers[first] = reply == Reply.clamp && value > 45 ? 45 : value;
+                }
+                else if (request.pdu[0] == FunctionCode.read_coils)
+                {
+                    pdu[1] = cast(ubyte)((value + 7) / 8);
+                    length = 2 + pdu[1];
+                    pdu[2 .. length] = coils[0 .. pdu[1]];
+                }
+                else
+                {
+                    pdu[1] = cast(ubyte)(value * 2);
+                    length = 2 + pdu[1];
+                    foreach (i; 0 .. value)
+                        pdu[2 + i * 2 .. 4 + i * 2][0 .. 2] = registers[first + i].nativeToBigEndian;
+                }
+                Packet* packet = alloc_packet!ModbusFrame(cast(const(void)[])pdu[0 .. length]);
+                ref ModbusFrame header = packet.hdr!ModbusFrame();
+                header = request.header;
+                header.type = ModbusFrameType.response;
+                header.function_code = pdu[0];
+                header.src_address = request.header.dst_address;
+                header.dst_address = request.header.src_address;
+                dispatch(packet);
+            }
+        }
+
+        static struct Observer
+        {
+            Element* voltage, current, limit;
+            uint calls, torn;
+
+            void receive(ref const SampleUpdate) nothrow @nogc
+            {
+                ++calls;
+                if (!current.has_value || current.read!ushort() != voltage.read!ushort() + 1)
+                    ++torn;
+                limit.write_sample(voltage.read!ushort());
+            }
+        }
+
+        if (!modbus_reg_section_kind)
+            modbus_reg_section_kind = register_profile_section("reg", alloc!ModbusProtocolModule());
+        Profile* profile = parse_profile("elements:\n\treg: 40000, u16, RW\tdesc: voltage\n\treg: 40001, u16, RW\tdesc: broken\n\treg: 40002, u16, RW\tdesc: current\n\treg: 40010, u16, RW\tdesc: limit\n\treg: 0, bool, RW\tdesc: relay\n\treg: 40020, u16, RW\tdesc: low\n\treg: 40022, u16, RW\tdesc: high\n", "modbus-one-step");
+        assert(profile);
+        scope(exit) free(profile);
+
+        alias Reply = ModbusTestDevice.Reply;
+        ModbusTestDevice wire = Collection!ModbusTestDevice().alloc("modbus-poll-wire");
+        Collection!ModbusTestDevice().add(wire);
+        wire.start();
+        ModbusNode node = Collection!ModbusNode().create("modbus-poll-node");
+        node.iface = wire;
+        foreach (i; 0 .. 5)
+            Collection!ModbusNode().update_all();
+        assert(node.running);
+        ModbusBinding binding = alloc!ModbusBinding(CID(1));
+        binding._profile_data = profile;
+        binding._quiet_limit = Duration.zero;
+        binding._slave_server = &binding._local_slave;
+        binding._local_slave.universal_address = 1;
+        binding._node = node;
+
+        Element voltage, broken, current, limit, relay, low, high, plain_a, plain_b;
+        foreach (i, e; [&voltage, &broken, &current, &limit, &relay, &low, &high])
+            assert(binding.add_handler(null, e, profile.element_desc(i), 0).valid);
+        binding.elements[1].length = 0;     // fails to decode between the other two
+        binding.subscribe_writable_elements();
+
+        // one turn of the main loop: the device answers what it was asked, and the binding writes what changed
+        void turn()
+        {
+            wire.answer();
+            binding.flush_pending_writes();
+        }
+        void poll(RegisterType type, ushort first, ushort count)
+        {
+            ModbusPDU request = createMessage_Read(type, first, count);
+            assert(node.sendRequest(1, request, &binding.response_handler, &binding.error_handler));
+            turn();
+        }
+
+        // polled values are not written back
+        static immutable ushort[3] first = [10, 0, 11], second = [20, 0, 21];
+        wire.registers[0 .. 3] = first[];
+        wire.coils[0] = 1;
+        poll(RegisterType.holding_register, 0, 3);
+        poll(RegisterType.coil, 0, 1);
+        assert(voltage.read!ushort() == 10 && current.read!ushort() == 11 && relay.read!bool() && !broken.has_value);
+        assert(wire.writes == 0);
+
+        // an observer sees the whole response, and what it writes in reaction reaches the device
+        Observer observer = Observer(&voltage, &current, &limit);
+        voltage.subscribe(&observer.receive);
+        wire.registers[0 .. 3] = second[];
+        poll(RegisterType.holding_register, 0, 3);
+        assert(observer.calls == 1 && observer.torn == 0);
+        assert(wire.writes == 1 && wire.last_write == [10, 20]);
+        turn();
+        assert(wire.writes == 1 && wire.registers[10] == 20);
+
+        // no scope is left open: the next write is delivered at once and goes to the device
+        voltage.write_sample(ushort(30));
+        assert(observer.calls == 2);
+        voltage.unsubscribe(&observer.receive);
+        turn();
+        turn();
+        assert(wire.writes == 3 && wire.registers[0] == 30 && wire.registers[10] == 30);
+
+        // whatever becomes of an outstanding write, later commands wait for it and only the newest follows, once
+        foreach (reply; [Reply.accept, Reply.exception, Reply.timeout])
+        {
+            wire.reply = reply;
+            wire.writes = 0;
+            voltage.write_sample(ushort(31));
+            binding.flush_pending_writes();
+            foreach (ushort v; 32 .. 34)
+            {
+                voltage.write_sample(v);
+                binding.flush_pending_writes();
+            }
+            assert(wire.writes == 1 && wire.last_write == [0, 31]);
+            wire.answer();
+            assert(wire.registers[0] == (reply == Reply.accept ? 31 : 33));
+            wire.reply = Reply.accept;
+            foreach (i; 0 .. 3)
+                turn();
+            assert(wire.writes == 2 && wire.last_write == [0, 33] && wire.registers[0] == 33);
+        }
+
+        // a poll into history kept in an older format announces the change, which is not a write
+        wire.writes = 0;
+        current.ensure_history();
+        current.format = register_value_format!uint();
+        wire.registers[2] = 11;
+        poll(RegisterType.holding_register, 0, 3);
+        wire.registers[2] = 21;
+        poll(RegisterType.holding_register, 0, 3);
+        assert(current.record_count == 3 && current.read!uint() == 21 && wire.writes == 0);
+
+        ElementLink link;
+        link.tupleof[0].set_element(&high);
+        link.tupleof[1].set_element(&low);
+        link.resolve();
+
+        // polls the linked registers and expects each poll to cause at most one write, as {register, value}
+        void expect_writes(Reply reply, ushort low_value, ushort high_value, const(ushort[2])[] expected)
+        {
+            wire.reply = reply;
+            wire.registers[20] = low_value;
+            wire.registers[22] = high_value;
+            foreach (i; 0 .. 4)
+            {
+                wire.writes = 0;
+                poll(RegisterType.holding_register, 20, 3);
+                turn();
+                turn();
+                assert(wire.writes == (i < expected.length));
+                assert(i >= expected.length || wire.last_write == expected[i]);
+            }
+        }
+
+        // registers that differ settle on the higher one, and a change to either on the device crosses
+        static immutable ushort[2][1] settle = [[20, 20]], low_changed = [[22, 30]], high_changed = [[20, 40]], recovered = [[20, 6]];
+        expect_writes(Reply.accept, 10, 20, settle[]);
+        assert(low.read!ushort() == 20 && high.read!ushort() == 20);
+        expect_writes(Reply.accept, 30, 20, low_changed[]);
+        expect_writes(Reply.accept, 30, 40, high_changed[]);
+
+        // a device that stores another value has that carried back
+        static immutable ushort[2][2] clamped = [[20, 60], [22, 45]];
+        expect_writes(Reply.clamp, 40, 60, clamped[]);
+        assert(low.read!ushort() == 45 && high.read!ushort() == 45);
+
+        // the policy for a device that refuses: written again on every poll, back and forth
+        static immutable ushort[2][4] refused_policy = [[20, 70], [22, 50], [20, 70], [22, 50]];
+        expect_writes(Reply.exception, 50, 70, refused_policy[]);
+        expect_writes(Reply.accept, 5, 6, recovered[]);
+        expect_writes(Reply.timeout, 50, 70, refused_policy[]);
+        link.unlink();
+        wire.reply = Reply.accept;
+
+        // a poll into a ring settles with one write to each register that differed
+        static struct RingWatch
+        {
+            uint calls;
+
+            void receive(ref const SampleUpdate) nothrow @nogc
+            {
+                // fails instead of hanging when values go round the ring
+                assert(++calls < 100);
+            }
+        }
+        RingWatch watch;
+        plain_a.subscribe(&watch.receive);
+        ElementLink[7] ring;
+        Element*[7] ends = [&voltage, &current, &limit, &low, &high, &plain_a, &plain_b];
+        plain_a.format = register_value_format!ushort();
+        plain_b.format = plain_a.format;
+        foreach (i, ref l; ring)
+        {
+            l.tupleof[0].set_element(ends[i]);
+            l.tupleof[1].set_element(ends[(i + 1) % 7]);
+            l.resolve();
+        }
+        foreach (i; 0 .. 20)
+            turn();
+        wire.writes = 0;
+        wire.registers[0] = 1;
+        wire.registers[2] = 2;
+        wire.registers[10] = 3;
+        wire.registers[20] = 4;
+        wire.registers[22] = 5;
+        poll(RegisterType.holding_register, 0, 23);
+        foreach (i; 0 .. 8)
+            turn();
+        assert(wire.writes == 4);
+        foreach (r; [0, 2, 10, 20, 22])
+            assert(wire.registers[r] == 5);
+        foreach (e; ends)
+            assert(e.value == Variant(5));
+        foreach (ref l; ring)
+            l.unlink();
+        plain_a.teardown();
+
+        // a response larger than the queue is delivered in more than one step
+        static struct CoilCounter
+        {
+            Element* last;
+            uint calls, early;
+
+            void receive(ref const SampleUpdate) nothrow @nogc
+            {
+                ++calls;
+                if (!last.has_value)
+                    ++early;
+            }
+        }
+        Element[200] relays;
+        CoilCounter coils = CoilCounter(&relays[$ - 1]);
+        foreach (i, ref e; relays)
+        {
+            assert(binding.add_handler(null, &e, profile.element_desc(4), 0).valid);
+            binding.elements[$ - 1].register = cast(ushort)i;
+            e.subscribe(&coils.receive);
+        }
+        poll(RegisterType.coil, 0, 200);
+        assert(coils.calls == 200 && coils.early > 0 && coils.early < 200);
+        foreach (ref e; relays)
+            e.teardown();
+        binding.elements.resize(7);
+
+        binding.unsubscribe_writable_elements();
+        binding._node = null;
+        node.destroy();
+        wire.destroy();
+        free(binding);
+        current.teardown();
+        Collection!ModbusNode().update_all();
+        Collection!BaseInterface().update_all();
     }
 }
 
