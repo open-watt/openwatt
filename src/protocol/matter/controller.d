@@ -106,6 +106,31 @@ nothrow @nogc:
             return "This build has no Bluetooth";
     }
 
+    // API...
+
+    // Looks for devices that are on the fabric but have no node here. The handler gets the identifier of each, maybe more
+    // than once, and 0 at the end. One search runs at a time: false when there is one already, or no way to look.
+    bool find_unknown(Browser.Handler handler)
+    {
+        if (_browser || !running || !_iface.get || !_iface.get.running)
+            return false;
+        _browser = alloc!Browser();
+        _on_unknown = handler;
+        if (_browser.start(_iface.get, _fabric.compressed, &on_browsed))
+            return true;
+        stop_finding();
+        return false;
+    }
+
+    // The handler is not called again.
+    void stop_finding()
+    {
+        if (_browser)
+            free(_browser);
+        _browser = null;
+        _on_unknown = null;
+    }
+
 protected:
 
     override bool validate() const pure
@@ -137,6 +162,8 @@ protected:
             _endpoint.close();
             _endpoint = null;
         }
+        if (_browser)
+            on_browsed(0);
         _fabric = Fabric.init;
         return CompletionStatus.complete;
     }
@@ -165,6 +192,21 @@ private:
     ObjectRef!BaseInterface _bluetooth;
     Fabric _fabric;
     ushort _session;
+    Browser* _browser;
+    Browser.Handler _on_unknown;
+
+    void on_browsed(ulong found)
+    {
+        auto handler = _on_unknown;
+        if (!found)
+            stop_finding();
+        foreach (node; Collection!MatterNode().values)
+        {
+            if (found && node._controller.get is this && node.peer_id == found)
+                return;
+        }
+        handler(found);
+    }
 
     void receive(UDPEndpoint*, const(void)[] data, ref UDPReceiveInfo info)
     {

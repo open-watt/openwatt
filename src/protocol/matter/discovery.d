@@ -4,6 +4,7 @@ module protocol.matter.discovery;
 version (matter):
 
 import urt.array;
+import urt.encoding : hex_decode;
 import urt.endian : bigEndianToNative;
 import urt.hash : fnv1a;
 import urt.inet;
@@ -149,6 +150,53 @@ private:
     }
 }
 
+// Hears which nodes of a fabric are on a link.
+struct Browser
+{
+    // Called with each node, maybe more than once, and with 0 at the end. The handler may free this.
+    alias Handler = void delegate(ulong node) nothrow @nogc;
+
+nothrow @nogc:
+    @disable this(this);
+
+    ~this()
+    {
+        mdns.cancel(_request);
+    }
+
+    // False, and no call, when it cannot ask.
+    bool start(BaseInterface link, ref const ubyte[8] fabric, Handler handler)
+    {
+        _fabric = fabric;
+        _handler = handler;
+        ubyte[max_name] name = void;
+        ByteWriter w = ByteWriter(name);
+        write_fabric_name(w, fabric);
+        _request = mdns.request(w.data, DNSType.PTR, link, browse_time, &on_result);
+        return _request !is null;
+    }
+
+private:
+    enum browse_time = 5.seconds;
+
+    MDNSRequest* _request;
+    Handler _handler;
+    ubyte[8] _fabric;
+
+    void on_result(const(MDNSResult)* r)
+    {
+        if (!r)
+        {
+            _request = null;
+            return _handler(0);
+        }
+        if (r.type != DNSType.PTR || !r.ttl)
+            return;
+        if (const ulong node = read_node_name(r.data, _fabric))
+            _handler(node);
+    }
+}
+
 
 private:
 
@@ -168,6 +216,28 @@ void write_new_name(ref ByteWriter w, ref const SetupCode code)
     put_label(w, label[n .. $]);
     put_labels(w, "_sub._matterc._udp.local");
     w.put(0);
+}
+
+void write_fabric_name(ref ByteWriter w, ref const ubyte[8] fabric)
+{
+    char[18] label = "_I";
+    foreach (i; 0 .. 16)
+        label[2 + i] = hex_digits[fabric[i / 2] >> (i & 1 ? 0 : 4) & 15];
+    put_label(w, label);
+    put_labels(w, "_sub._matter._tcp.local");
+    w.put(0);
+}
+
+// The node of an instance name, or 0 when it is not one of this fabric.
+ulong read_node_name(const(ubyte)[] name, ref const ubyte[8] fabric)
+{
+    if (name.length < 34 || name[0] != 33 || name[17] != '-')
+        return 0;
+    ubyte[8] id = void;
+    const label = cast(const(char)[])name[1 .. 34];
+    if (hex_decode(label[0 .. 16], id[]) != 8 || id != fabric || hex_decode(label[17 .. 33], id[]) != 8)
+        return 0;
+    return id.bigEndianToNative!ulong;
 }
 
 void write_node_name(ref ByteWriter w, ref const ubyte[8] fabric, ulong node)
@@ -203,6 +273,15 @@ unittest
     w = ByteWriter(buffer);
     write_node_name(w, fabric, 0x8FC7772401CD0696);
     assert(w.data == cast(const(ubyte)[])"\x212906C908D115D362-8FC7772401CD0696\x07_matter\x04_tcp\x05local\0");
+    assert(read_node_name(w.data, fabric) == 0x8FC7772401CD0696);
+    buffer[1] = '3';
+    assert(!read_node_name(w.data, fabric), "another fabric");
+    buffer[1] = '2';
+    buffer[33] = 'x';
+    assert(!read_node_name(w.data, fabric) && !read_node_name(w.data[0 .. 33], fabric));
+    w = ByteWriter(buffer);
+    write_fabric_name(w, fabric);
+    assert(w.data == cast(const(ubyte)[])"\x12_I2906C908D115D362\x04_sub\x07_matter\x04_tcp\x05local\0");
 }
 
 unittest
