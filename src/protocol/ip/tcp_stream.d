@@ -132,6 +132,9 @@ nothrow @nogc:
 
     // API...
 
+    final inout(BaseInterface) ingress_iface() inout pure
+        => _conn ? _conn.ingress_iface : null;
+
     // a TCP connection has no rate of its own; the first hop bounds it, so report the egress link
     final override ulong tx_link_speed() const
     {

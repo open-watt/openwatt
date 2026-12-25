@@ -655,6 +655,15 @@ nothrow @nogc:
             return null;
     }
 
+    // null unless a peer on another host opened this connection through our own IP stack
+    inout(BaseInterface) ingress_iface() inout pure
+    {
+        version (UseInternalIPStack)
+            return _pcb ? _pcb.ingress.get : null;
+        else
+            return null;
+    }
+
     size_t tx_request() const pure
     {
         if (_phase != Phase.open)
