@@ -7,9 +7,11 @@ import urt.array;
 import urt.endian;
 import urt.hash;
 import urt.inet;
+import urt.lifetime : move;
 import urt.log;
 import urt.time;
 
+import manager : g_app;
 import manager.collection;
 import manager.features : has;
 
@@ -440,7 +442,7 @@ private:
             r = RouteResult(RouteResult.Kind.local, iface, IPAddr(ip.dst));
         else
             r = route_lookup_v4(pkt);
-        dispatch(pkt, r, firewall_v4, true);
+        dispatch(pkt, r, firewall_v4, iface);
     }
 
     static if (has!"inet6")
@@ -495,7 +497,7 @@ private:
         dispatch_v6(pkt, r, iface);
     }
 
-    void dispatch(Packet* pkt, ref RouteResult r, ref FirewallChains fw, bool transit = false)
+    void dispatch(Packet* pkt, ref RouteResult r, ref FirewallChains fw, BaseInterface in_iface = null)
     {
         final switch (r.kind)
         {
@@ -509,22 +511,30 @@ private:
             case RouteResult.Kind.local:
                 if (fw.run(HookPoint.input, pkt) == Verdict.drop)
                     return packet_free(pkt);
-                deliver_local(pkt, r.out_iface);
+                if (!in_iface && (cast(const(IPv4Header)*)pkt.data.ptr).protocol == IPProtocol.tcp)
+                {
+                    // our own reply to a segment must not reach the connection that is still sending it
+                    if (_local_tcp.empty)
+                        g_app.schedule(getTime(), &deliver_local_tcp);
+                    _local_tcp ~= pkt;
+                    return;
+                }
+                deliver_local(pkt, in_iface ? in_iface : r.out_iface);
                 return;
             case RouteResult.Kind.forward:
             {
                 static if (!has!"ip_forward")
-                    if (transit)
+                    if (in_iface)
                         return packet_free(pkt);
                 if (pkt.data.length < IPv4Header.sizeof)
                     return packet_free(pkt);
                 auto ip = cast(IPv4Header*)pkt.data.ptr;
-                if (transit && ip.ttl <= 1)
+                if (in_iface && ip.ttl <= 1)
                 {
                     icmp_send_error(this, IcmpType.time_exceeded, 0, pkt);
                     return packet_free(pkt);
                 }
-                if (transit)
+                if (in_iface)
                 {
                     --ip.ttl;
                     // Incremental checksum update (RFC 1624): TTL sits in the
@@ -841,7 +851,7 @@ private:
                 .igmp_input(pkt, iface);
                 break;
             case IPProtocol.tcp:
-                .tcp_input(this, pkt);
+                .tcp_input(this, pkt, iface);
                 break;
             case IPProtocol.udp:
                 .udp_input(this, pkt, iface, group_destination);
@@ -852,6 +862,13 @@ private:
         }
     }
 
+
+    void deliver_local_tcp(MonoTime)
+    {
+        Array!(Packet*) packets = _local_tcp.move;
+        foreach (pkt; packets[])
+            deliver_local(pkt);
+    }
 
     void v4_send_request(IPAddr target, BaseInterface iface)
     {
@@ -878,6 +895,7 @@ private:
         }
     }
 
+    Array!(Packet*) _local_tcp;
     NeighbourCache!IPAddr neighbour_v4;
     FirewallChains firewall_v4;
     static if (has!"inet6")
