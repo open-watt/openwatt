@@ -308,6 +308,10 @@ jobs:
         if: matrix.platform == 'rtl8720'
         run: sh third_party/urt/tools/fetch_ameba_sdk.sh third_party/urt/.ameba-sdk
 
+      - name: Fetch Beken IDK files
+        if: matrix.platform == 'bk7258'
+        run: sh third_party/urt/tools/fetch_beken_idk.sh third_party/urt/.bk-idk
+
       - name: Build and measure image
         id: measure
         shell: bash
