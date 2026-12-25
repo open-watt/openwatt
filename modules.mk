@@ -25,6 +25,8 @@ $(call module, shell,         )
 $(call module, sync,          )
 $(call module, profile,       )
 $(call module, automation,    )
+$(call module, adoption,      )
+$(call module, adoption_cli,  adoption)
 $(call module, fs,            )
 $(call module, fs_host,       fs)
 $(call module, fs_littlefs,   fs)
@@ -111,6 +113,7 @@ $(call umbrella, full,        $(addsuffix ?,$(filter-out $(MOD_UMBRELLAS),$(MODU
 # reports any row a convention already covers; each remaining row goes with a planned move or rename.
 
 $(call owns, shell,         manager/console/live_view.d manager/console/graph.d manager/console/tree_view.d manager/console/bitmap.d)
+$(call owns, adoption_cli,  apps/adoption/)
 $(call owns, serial,        router/stream/usb_serial.d)
 $(call owns, pcap_binary,   router/pcap.d router/pcap_server.d)
 $(call owns, sfp,           router/iface/sff8472.d)

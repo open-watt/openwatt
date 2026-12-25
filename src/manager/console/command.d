@@ -588,6 +588,17 @@ unittest
     assert(r.isNull);
     assert(out_[] == "hello\n");
 
+    // text quoted for a saved script reads back as one value, whatever it holds
+    {
+        import manager.base : append_config_value;
+        MutableString!0 saved;
+        saved.append(":put ");
+        Variant hostile = Variant("a\"; :put $x\n:put b \\");
+        append_config_value(saved, hostile);
+        run_script(*console, saved[], out_, r);
+        assert(out_[] == "a\"; :put $x\n:put b \\\n");
+    }
+
     // :return unwinds the enclosing function frame, setting its result.
     run_script(*console, ":return 42", out_, r);
     assert(r.asLong == 42);

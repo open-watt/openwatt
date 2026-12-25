@@ -1871,6 +1871,20 @@ then explicitly reset. Reset restarts the session and discards pending controls.
 Encrypted vehicle responses remain required. Legacy firmware support requires
 development and acceptance testing with an old offline car.
 
+### `/apps/adoption`
+
+Adds a device that needs something done before it can be used, such as pairing. The commands that
+create the device are then run, and saved to `conf/adopt.d/<device>.conf`, which runs at every start.
+Delete the file to forget the device. `/system/config save` also writes what these files created, so
+do not use both.
+
+| Command | Arguments | Description |
+| --- | --- | --- |
+| `kinds` | | List the kinds of device that can be added, with the arguments each takes. Optional ones are in brackets. |
+| `add` | `<kind> [code=] [network=] [address=] [via=] [device=]` | Start adding a device, one at a time. `via` names the interface or controller to use when there is a choice. `device` is a name of up to 32 letters, digits, `_` and `-`; one is made up if left out. |
+| `print` | | Show how the last `add` is going. `error` tells why it ended. A device that is not found is looked for until a time limit, so it can be switched on after `add`. |
+| `stop` | | Give up on the device being added. |
+
 ### `/apps/energy/appliance`
 
 With `vin=<VIN>` and no explicit `device`, the appliance uses the VIN-rooted

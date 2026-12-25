@@ -111,6 +111,11 @@ ModuleRegistration[] collect_modules()
     result ~= collect_module!(manager.object_signal)();
     result ~= collect_module!(manager.panel)();
     result ~= collect_module!(manager.record)();
+    static if (has!"adoption")
+    {
+        import manager.adoption;
+        result ~= collect_module!(manager.adoption)();
+    }
     static if (has!"sync")
     {
         import manager.sync, manager.sync.discovery, manager.sync.peering;
@@ -280,6 +285,11 @@ ModuleRegistration[] collect_modules()
     result ~= collect_module!(apps.automation)();
     result ~= collect_module!(apps.energy)();
     result ~= collect_module!(apps.ota)();
+    static if (has!"adoption_cli")
+    {
+        import apps.adoption;
+        result ~= collect_module!(apps.adoption)();
+    }
     return result;
 }
 

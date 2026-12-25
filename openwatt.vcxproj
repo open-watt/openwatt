@@ -52,6 +52,7 @@
   </ItemGroup>
   <ItemGroup>
     <DCompile Include="src\apps\api\package.d" />
+    <DCompile Include="src\apps\adoption\package.d" />
     <DCompile Include="src\apps\automation\automation.d" />
     <DCompile Include="src\apps\automation\package.d" />
     <DCompile Include="src\apps\energy\accounts.d" />
@@ -148,6 +149,7 @@
     <DCompile Include="src\driver\windows\wlanapi.d" />
     <DCompile Include="src\driver\wpan.d" />
     <DCompile Include="src\main.d" />
+    <DCompile Include="src\manager\adoption.d" />
     <DCompile Include="src\manager\base.d" />
     <DCompile Include="src\manager\binding.d" />
     <DCompile Include="src\manager\bootguard.d" />

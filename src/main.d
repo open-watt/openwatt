@@ -30,6 +30,9 @@ static if (has!"fs")
     import manager.secret : load_secret_store;
 }
 
+static if (has!"adoption")
+    import manager.adoption : AdoptionModule;
+
 import driver.watchdog;
 
 import driver.system : reboot_pending;
@@ -325,7 +328,7 @@ private:
     else
         enum default_conf = "";
 
-    enum Stage : ubyte { newest, startup, guard, saved, secrets, system, configuration, defaults, user, finish }
+    enum Stage : ubyte { newest, startup, guard, saved, secrets, system, configuration, defaults, user, adopted, finish }
 
     static if (has!"fs")
     {
@@ -463,8 +466,16 @@ private:
                         return;
                     break;
 
-                case Stage.finish:
+                case Stage.adopted:
                     append(take());
+                    static if (has!"adoption" && has!"fs")
+                    {
+                        if (!decision.one_shot)
+                            return AdoptionModule.module_state.load(combined_config, &resume);
+                    }
+                    break;
+
+                case Stage.finish:
                     version (Embedded) {}
                     else if (interactive_mode)
                         activate_interactive_session(combined_config);
