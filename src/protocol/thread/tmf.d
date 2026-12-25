@@ -30,6 +30,7 @@ enum TmfTlv : ubyte
     rloc16 = 2,
     mesh_iid = 3,
     status = 4,
+    network_data = 10,
 }
 
 struct TmfMessage
