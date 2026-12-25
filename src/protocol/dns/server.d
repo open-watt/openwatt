@@ -329,10 +329,16 @@ private:
         Client client;
         Array!ubyte aliases; // the reply so far, up to the name that `request` looks up
         ushort target;       // where that name is in it
+        Array!ubyte stale;   // an expired reply, for when the servers don't answer
 
         void replied(const(ubyte)[] reply)
         {
             server.replied(&this, reply);
+        }
+
+        void overdue(MonoTime)
+        {
+            server.use_stale(&this);
         }
 
         void client_changed(ActiveObject, StateSignal signal)
@@ -352,6 +358,7 @@ private:
         ubyte[] message;
         size_t route;
         MonoTime stored;
+        MonoTime retry; // the servers failed; use this reply until then, expired or not
         uint ttl;
         bool dnssec;
     }
@@ -493,8 +500,11 @@ private:
         foreach (ref server; local.servers[])
             client.route = client.route * 31 + server.toHash();
         const(ubyte)[] aliases = target ? answer.message() : null;
-        if (CachedReply* hit = client.unchecked || ask_links ? null : cached(upstream, client))
-            return reply(client, aliases, hit.message, upstream, cast(uint)(getTime() - hit.stored).as!"seconds");
+        MonoTime now = getTime();
+        CachedReply* hit = client.unchecked || ask_links ? null : cached(upstream, client);
+        uint age = hit ? cast(uint)(now - hit.stored).as!"seconds" : 0;
+        if (hit && (age < hit.ttl || now < hit.retry))
+            return reply(client, aliases, hit.message, upstream, age);
 
         if (_pending.length == max_pending)
             return refuse(client, rd.flags, DNSRCode.server_failure);
@@ -519,6 +529,13 @@ private:
                     resolved(p, null);
                 return;
             }
+        }
+        if (hit && hit.message[7] && age < hit.ttl + max_stale)
+        {
+            p.stale = hit.message;
+            p.stale[12 .. question_end(upstream)] = upstream[12 .. question_end(upstream)];
+            age_records(p.stale[], age);
+            g_app.schedule(now + stale_delay, &p.overdue);
         }
         p.request = dns_forward(upstream, local.servers[], &p.replied);
     }
@@ -547,14 +564,40 @@ private:
 
     void remove(Pending* pending)
     {
-        if (Stream stream = pending.client.stream.get)
-            stream.unsubscribe(&pending.client_changed);
+        detach(pending);
         _pending.removeFirstSwapLast(pending);
         free(pending);
     }
 
+    void detach(Pending* pending)
+    {
+        g_app.cancel(&pending.overdue);
+        if (Stream stream = pending.client.stream.get)
+            stream.unsubscribe(&pending.client_changed);
+        pending.client.stream = null;
+        pending.client.endpoint = null;
+    }
+
+    // Answers the client; the request goes on, to have a new reply for the next one.
+    void use_stale(Pending* pending)
+    {
+        Client client = pending.client;
+        Array!ubyte aliases = pending.aliases.move;
+        Array!ubyte stale = pending.stale.move;
+        detach(pending);
+        if (CachedReply* kept = cached(stale[], client))
+            kept.retry = getTime() + stale_retry;
+        reply(client, aliases[], stale[], stale[], 0);
+    }
+
     void replied(Pending* pending, const(ubyte)[] message)
     {
+        bool failed = (message[3] & DNSFlags.RCODE) == DNSRCode.server_failure;
+        if (failed && pending.stale.length)
+        {
+            use_stale(pending);
+            return remove(pending);
+        }
         Client client = pending.client;
         Array!ubyte aliases = pending.aliases.move;
         remove(pending);
@@ -562,7 +605,7 @@ private:
         Array!ubyte copy = message;
         uint ttl;
         message = copy[][0 .. without_edns(copy[], ttl)];
-        if (ttl && !client.unchecked)
+        if (!failed && !client.unchecked)
             store(message, ttl, client);
         reply(client, aliases[], message, message, 0);
     }
@@ -583,7 +626,7 @@ private:
             DNSRecord rec;
             ubyte[max_name] owner = void;
             rd.record(rec);
-            size_t at = w.record(owner[0 .. name_at(message, rec.name, owner[])], rec.type, rec.class_, rec.ttl > age ? rec.ttl - age : 0);
+            size_t at = w.record(owner[0 .. name_at(message, rec.name, owner[])], rec.type, rec.class_, time_left(rec.ttl, age));
             copy_data(w, message, rec);
             w.end_record(rec.section, at);
         }
@@ -661,21 +704,17 @@ private:
     CachedReply* cached(const(ubyte)[] query, ref const Client client)
     {
         const(ubyte)[] question = query[12 .. question_end(query)];
-        foreach (i, ref c; _cache[])
-        {
-            if (c.dnssec != client.dnssec || c.route != client.route || !same_question(c.message, question))
-                continue;
-            if (getTime() - c.stored < c.ttl.seconds)
+        foreach (ref c; _cache[])
+            if (c.dnssec == client.dnssec && c.route == client.route && same_question(c.message, question))
                 return &c;
-            drop_cached(i);
-            break;
-        }
         return null;
     }
 
     void store(const(ubyte)[] message, uint ttl, ref const Client client)
     {
-        if (!_cache_size || message.length > max_udp_reply)
+        if (CachedReply* old = cached(message, client))
+            drop_cached(old - &_cache[0]);
+        if (!ttl || !_cache_size || message.length > max_udp_reply)
             return;
         MonoTime now = getTime();
         if (_cache.length >= _cache_size)
@@ -687,8 +726,10 @@ private:
             drop_cached(first);
         }
         ubyte[] copy = cast(ubyte[])alloc(message.length);
+        if (!copy.length)
+            return;
         copy[] = message[];
-        _cache ~= CachedReply(copy, client.route, now, ttl, client.dnssec);
+        _cache ~= CachedReply(copy, client.route, now, MonoTime(), ttl, client.dnssec);
     }
 
     void drop_cached(size_t i)
@@ -844,6 +885,10 @@ enum ushort min_udp_reply = 512;
 enum ushort max_udp_reply = 1232; // the most that crosses any IPv6 link in one piece
 enum uint edns_dnssec = 0x8000;
 enum uint max_ttl = 86_400;
+enum uint max_stale = 86_400; // RFC 8767 section 5 suggests these four
+enum uint stale_ttl = 30;
+enum Duration stale_delay = 1800.msecs;
+enum Duration stale_retry = 30.seconds;
 enum uint link_name_ttl = 10; // RFC 8766 section 5.5.1: the device may leave at any time
 enum size_t max_pending = 64;
 version (http_server)
@@ -912,9 +957,12 @@ void age_records(ubyte[] message, uint age)
     {
         DNSRecord rec;
         rd.record(rec);
-        message[rec.data - 6 .. rec.data - 2][0 .. 4] = nativeToBigEndian(rec.ttl > age ? rec.ttl - age : 0);
+        message[rec.data - 6 .. rec.data - 2][0 .. 4] = nativeToBigEndian(time_left(rec.ttl, age));
     }
 }
+
+uint time_left(uint ttl, uint age)
+    => ttl > age ? ttl - age : stale_ttl;
 
 unittest
 {
@@ -932,7 +980,7 @@ unittest
     size_t n = without_edns(b[0 .. reply.length], ttl);
     assert(n == reply.length - 11 && b[11] == 1 && ttl == 10);
     age_records(b[0 .. n], 15);
-    assert(b[28] == 45 && b[42] == 0, "a record past its life reads 0, not a huge number");
+    assert(b[28] == 45 && b[44] == stale_ttl, "a record past its life gets a short one");
 
     b[0 .. absent.length] = absent[];
     assert(without_edns(b[0 .. absent.length], ttl) == absent.length && ttl == 30);
@@ -1276,6 +1324,63 @@ public void test_dns_server()
     server._cache[0].stored = getTime() - 10.seconds;
     link.frame.clear();
     assert(answered(ask(away), "\xAB\xE4\x85\x83\x00\x01\x00\x01\x00\x01") && absent(link.frame[], 10), "kept, and only the other server's record has aged");
+    server.flush_cache();
+
+    // expired, and nobody has anything newer
+    static immutable ubyte[] fresh = cast(immutable(ubyte)[])"\xC0\x0C\x00\x01\x00\x01\x00\x00\x00\x3C\x00\x04\xC0\x00\x02\x51";
+    static bool old_address(DNSTestLink link, uint ttl)
+        => link.frame.length > 40 && link.frame[$ - 4 .. $] == [ 192, 0, 2, 80 ] && link.frame[$ - 10 .. $ - 6] == nativeToBigEndian(ttl);
+    void expire()
+    {
+        server._cache[0].stored = getTime() - 100.seconds;
+        server._cache[0].retry = MonoTime();
+    }
+    void fail()
+    {
+        while (server._pending.length && link.server == upstream)
+        {
+            link.reply(2, null, upstream);
+            sent();
+        }
+    }
+    ask(query);
+    link.reply(0, answer, upstream);
+    sent();
+    expire();
+    assert(ask(query)[16 .. 20] == upstream.b, "the servers come first");
+    fail();
+    assert(answered(sent(), "\xAB\xCD\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00\x04hOsT") && old_address(link, stale_ttl) && !server._pending.length);
+    assert(answered(ask(with_edns), "\xAB\xCE\x81\x80\x00\x01\x00\x01"), "not every client has to wait for the servers to fail again");
+    expire();
+    ask(query);
+    Array!ubyte refresh = link.frame;
+    server._pending[0].overdue(getTime());
+    assert(answered(sent(), "\xAB\xCD\x81\x80\x00\x01\x00\x01") && old_address(link, stale_ttl) && server._pending.length == 1);
+    link.frame = refresh[];
+    link.reply(0, fresh, upstream);
+    link.frame.clear();
+    assert(!sent().length && !server._pending.length, "the client has its answer");
+    assert(answered(ask(query), "\xAB\xCD\x81\x80\x00\x01\x00\x01") && link.frame[$ - 1] == 0x51 && server._cache.length == 1);
+    expire();
+    ask(query);
+    link.reply(3, null, upstream);
+    assert(answered(sent(), "\xAB\xCD\x81\x83") && !server._cache.length, "the name is gone, so the old reply is too");
+    ask(query);
+    link.reply(0, answer, upstream);
+    sent();
+    server._cache[0].stored = getTime() - (max_stale + 61).seconds;
+    ask(query);
+    fail();
+    assert(answered(sent(), "\xAB\xCD\x81\x82"), "too old");
+    server.flush_cache();
+    ask(away);
+    link.reply(0, answer, office);
+    sent();
+    expire();
+    ask(away);
+    server._pending[0].overdue(getTime());
+    assert(answered(sent(), "\xAB\xE4\x85\x80\x00\x01\x00\x02") && leads(link, "away b.work.lan A") && old_address(link, stale_ttl));
+    server.cancel(server._pending[0]);
     server.flush_cache();
 
     static immutable ubyte[] away_minfo = cast(immutable(ubyte)[])"\xAB\xEB\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x04away\x00\x00\x0E\x00\x01";

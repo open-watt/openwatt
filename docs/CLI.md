@@ -1596,6 +1596,10 @@ for it with the `server` to ask. To read a changed file, disable the entry and e
 100,000 names take about 1.1 MB of memory, plus about 60 bytes for each address given to a name. Loading
 briefly needs a few KB more.
 
+When the servers fail, or take longer than 1.8 seconds, a reply that has expired is used again for up to a
+day, so that names keep working while the internet connection is down. Clients are told to keep it for 30
+seconds, and the servers are asked again after that.
+
 A kept reply is only reused while the same `server` entries apply to its name. Replies from the servers
 in `/protocol/dns/set` stay when that list changes; flush the cache to drop them.
 
