@@ -192,7 +192,7 @@ protected:
 
         _tx_seq = _rx_seq = 0;
         _tx_ack = 0;
-        _rx_offset = 0;
+        discard_frame(false);
         _rx_accum = 0;
 
         Message* next;
@@ -308,7 +308,7 @@ private:
     enum ASH_TIMEOUT            = -1;
     enum ASH_MAX_LENGTH         = 131;
     enum ASH_MAX_MSG_LENGTH     = 128;
-    enum ASH_MAX_ENCODED_LENGTH = ASH_MAX_LENGTH * 2 + 1;
+    enum ASH_MAX_CONTROL_LENGTH = 5;
 
     enum max_tx_queue = 64;
 
@@ -370,9 +370,12 @@ private:
     bool _reject_condition;
     uint _tx_retired;   // frames acked; unlike _tx_ack, nested acks cannot bring it back to a value a caller saved
 
-    size_t _rx_offset;
+    Packet* _rx_frame;  // the DATA frame being received; any other fits _rx_control, so an ack needs no page
     uint _rx_accum;     // stream bytes seen since the last completed frame (rx-rate stats)
-    ubyte[ASH_MAX_ENCODED_LENGTH] _rx_buffer;
+    ubyte _rx_length;
+    bool _rx_escape;
+    bool _rx_error;     // the frame is lost, and passed over up to its flag
+    ubyte[ASH_MAX_CONTROL_LENGTH] _rx_control;
 
     void stream_state_change(ActiveObject, StateSignal signal)
     {
@@ -396,110 +399,113 @@ private:
             _rx_sample_len += cast(ubyte)take;
         }
 
-        while (input.length)
+        foreach (b; input)
         {
-            size_t space = _rx_buffer.length - _rx_offset;
-            if (space == 0)
+            ++_rx_accum;
+            switch (b)
             {
-                add_rx_drop();
-                reject_frame();
-                _rx_offset = 0;
-                space = _rx_buffer.length;
+                case ASH_XON_BYTE:
+                case ASH_XOFF_BYTE:
+                    break;
+                case ASH_CANCEL_BYTE:
+                    discard_frame(false);
+                    break;
+                case ASH_SUBSTITUTE_BYTE:
+                    discard_frame(true);
+                    break;
+                case ASH_FLAG_BYTE:
+                    end_frame(rx_time);
+                    if (!_subscribed)
+                        return; // torn down beneath the callback; the rest of the input is no longer ours
+                    break;
+                case ASH_ESCAPE_BYTE:
+                    if (!_rx_escape)
+                    {
+                        _rx_escape = true;
+                        break;
+                    }
+                    goto default;
+                default:
+                    append_byte(_rx_escape ? b ^ 0x20 : b);
+                    _rx_escape = false;
             }
-            size_t take = input.length < space ? input.length : space;
-            _rx_buffer[_rx_offset .. _rx_offset + take] = input[0 .. take];
-            input = input[take .. $];
-            parse_buffer(take, rx_time);
         }
     }
 
-    void parse_buffer(size_t new_bytes, MonoTime now)
+    void append_byte(ubyte b)
     {
-        _rx_accum += cast(uint)new_bytes;
-
-        // skip any XON/XOFF bytes
-        size_t rxLen = _rx_offset;
-        for (size_t i = _rx_offset; i < _rx_offset + new_bytes; ++i)
+        if (_rx_error)
+            return;
+        if (_rx_length == 0 && (b & 0x80) == 0)
         {
-            if (_rx_buffer[i] == ASH_XON_BYTE || _rx_buffer[i] == ASH_XOFF_BYTE)
-                continue;
-            _rx_buffer[rxLen++] = _rx_buffer[i];
+            _rx_frame = alloc_packet!RawFrame(ASH_MAX_LENGTH, 0);
+            if (!_rx_frame)
+                return discard_frame(true);
         }
-
-        // parse frames from stream delimited by 0x7E bytes
-        size_t start = 0;
-        size_t end = 0;
-        bool inputError = false;
-        outer: for (; end < rxLen; ++end)
-        {
-            if (_rx_buffer[end] == ASH_SUBSTITUTE_BYTE)
-                inputError = true;
-            else if (_rx_buffer[end] == ASH_CANCEL_BYTE)
-            {
-                start = end + 1;
-                inputError = false;
-            }
-
-            if (_rx_buffer[end] != ASH_FLAG_BYTE)
-                continue;
-
-            if (inputError)
-            {
-                inputError = false;
-                start = end + 1;
-                add_rx_drop();
-                reject_frame();
-                continue;
-            }
-
-            // remove byte-stuffing from the frame
-            size_t frameLen = unstuff_bytes(_rx_buffer[], start, end);
-            if (frameLen == size_t.max)
-            {
-                start = end + 1;
-                add_rx_drop();
-                reject_frame();
-                continue outer;
-            }
-
-            size_t frameStart = start;
-            start = end + 1;
-
-            if (frameLen < 3)
-            {
-                if (frameLen != 0)
-                    add_rx_drop();
-                continue;
-            }
-
-            // validate the frame
-            size_t frameEnd = frameStart + frameLen - 2;
-            ubyte[] frame = _rx_buffer[frameStart .. frameEnd];
-
-            // check the crc
-            const ushort crc = frame.ezsp_crc();
-            if (_rx_buffer[frameEnd .. frameEnd + 2][0..2].bigEndianToNative!ushort != crc)
-            {
-                add_rx_drop();
-                reject_frame();
-                continue;
-            }
-
-            add_rx_frame(_rx_accum);
-            _rx_accum = 0;
-            process_frame(frame, now);
-        }
-
-        // shuffle any tail bytes (incomplete frames) to the start of the buffer...
-        _rx_offset = rxLen - start;
-        if (start > 0)
-        {
-            import urt.mem : memmove;
-            memmove(_rx_buffer.ptr, _rx_buffer.ptr + start, _rx_offset);
-        }
+        ubyte[] frame = rx_bytes(_rx_frame);
+        if (_rx_length == frame.length)
+            return discard_frame(true);
+        frame[_rx_length++] = b;
     }
 
-    void process_frame(ubyte[] frame, MonoTime timestamp)
+    ubyte[] rx_bytes(Packet* packet)
+        => packet ? cast(ubyte[])packet.payload : _rx_control[];
+
+    void discard_frame(bool error)
+    {
+        packet_free(_rx_frame);
+        _rx_frame = null;
+        _rx_length = 0;
+        _rx_escape = false;
+        _rx_error = error;
+    }
+
+    void end_frame(MonoTime rx_time)
+    {
+        Packet* packet = _rx_frame;
+        size_t length = _rx_length;
+        bool lost = _rx_error || _rx_escape;
+        _rx_frame = null;
+        discard_frame(false);
+
+        if (!lost && length < 3)
+        {
+            packet_free(packet);
+            if (length != 0)
+                add_rx_drop();
+            return;
+        }
+        ubyte[] frame = rx_bytes(packet)[0 .. length];
+        if (lost || frame[0 .. $ - 2].ezsp_crc() != frame[$ - 2 .. $][0 .. 2].bigEndianToNative!ushort)
+        {
+            packet_free(packet);
+            add_rx_drop();
+            reject_frame();
+            return;
+        }
+
+        add_rx_frame(_rx_accum);
+        _rx_accum = 0;
+        if (!process_frame(frame[0 .. $ - 2], rx_time))
+        {
+            packet_free(packet);
+            return;
+        }
+
+        packet.consume_prefix(1);
+        packet.truncate(length - 3);
+        packet.creation_time = rx_time;
+        ubyte[] data = cast(ubyte[])packet.payload;
+        randomise(data, data);
+
+        version (DebugASHMessageFlow)
+            log.tracef("<-- DATA: {0}", cast(void[])data);
+
+        incoming_packet(packet);
+    }
+
+    // true for a DATA frame to deliver
+    bool process_frame(const(ubyte)[] frame, MonoTime timestamp)
     {
         ubyte control = frame.popFront;
 
@@ -523,11 +529,11 @@ private:
                 }
                 else
                     log.warning("connection failed; unsupported ASH version=", _ash_version, " code=", code);
-                return;
+                return false;
             }
         }
         if (!_connected)
-            return;
+            return false;
 
         // check for ERROR
         if (control == 0xC2)
@@ -539,7 +545,7 @@ private:
                 log.warning("received ERROR frame, code=", code);
             }
             _stream.restart();
-            return;
+            return false;
         }
 
         bool data_frame = (control & 0x80) == 0;
@@ -548,7 +554,7 @@ private:
         if (!data_frame && !ack_frame && !nak_frame)
         {
             reject_frame();
-            return;
+            return false;
         }
 
         ubyte ack_num = control & 7;
@@ -556,7 +562,7 @@ private:
         if (ack_ahead > tx_ahead())
         {
             reject_frame();
-            return;
+            return false;
         }
 
         // ackNum is independent from the DATA payload and frmNum. It remains valid even when the
@@ -568,7 +574,7 @@ private:
             version (DebugASHMessageFlow)
                 log.tracef("<-- ACK [{0,02x}]", control);
             send_queued_messages();
-            return;
+            return false;
         }
         if (nak_frame)
         {
@@ -580,14 +586,14 @@ private:
                 resend_in_flight(getTime());
             }
             send_queued_messages();
-            return;
+            return false;
         }
 
         // DATA frame
-        if (frame.length < 3 || frame.length > ASH_MAX_MSG_LENGTH)
+        if (frame.length < 3)
         {
             reject_frame();
-            return;
+            return false;
         }
 
         ubyte frm_num = (control >> 4) & 7;
@@ -597,34 +603,19 @@ private:
         {
             case DataAction.acknowledge_duplicate:
                 ash_ack(_rx_seq, false);
-                return;
+                return false;
             case DataAction.reject:
                 reject_frame();
-                return;
+                return false;
             case DataAction.accept:
                 break;
         }
-
-        ubyte[] data = void;
-        ubyte[ASH_MAX_LENGTH] tmp = void;
-        data = tmp[0 .. frame.length];
-
-        randomise(frame, data);
-
-        version (DebugASHMessageFlow)
-            log.tracef("<-- [x{0, 02x}]: {1}", control, cast(void[])data);
 
         _rx_seq = (_rx_seq + 1) & 7;
         _reject_condition = false;
         ash_ack(_rx_seq, false);
         send_queued_messages();
-
-        if (data.length > 0)
-        {
-            StackPacket p;
-            p.init!RawFrame(data, timestamp);
-            incoming_packet(&p.packet);
-        }
+        return true;
     }
 
     // a send can deliver an ack that retires frames and queues new ones, so an ack ends the pass and the timer resends what is still due
@@ -806,23 +797,6 @@ private:
         return retransmit ? DataAction.acknowledge_duplicate : DataAction.reject;
     }
 
-    static size_t unstuff_bytes(ubyte[] buffer, size_t start, size_t end) pure
-    {
-        size_t len;
-        for (size_t i = start; i < end; ++i)
-        {
-            ubyte b = buffer[i];
-            if (b == ASH_ESCAPE_BYTE)
-            {
-                if (++i == end)
-                    return size_t.max;
-                b = buffer[i] ^ 0x20;
-            }
-            buffer[start + len++] = b;
-        }
-        return len;
-    }
-
     static void randomise(const(ubyte)[] data, ubyte[] buffer) pure
     {
         ubyte rand = 0x42;
@@ -837,6 +811,25 @@ private:
 
 unittest
 {
+    static size_t unstuff_bytes(ubyte[] buffer, size_t start, size_t end) pure
+    {
+        size_t len;
+        for (size_t i = start; i < end; ++i)
+        {
+            ubyte b = buffer[i];
+            if (b == ASHInterface.ASH_ESCAPE_BYTE)
+            {
+                if (++i == end)
+                    return size_t.max;
+                b = buffer[i] ^ 0x20;
+            }
+            buffer[start + len++] = b;
+        }
+        return len;
+    }
+
+    enum max_encoded_length = ASHInterface.ASH_MAX_LENGTH * 2 + 1;
+
     immutable ubyte[6] reserved = [ 0x7E, 0x7D, 0x11, 0x13, 0x18, 0x1A ];
     ubyte[131] original;
     foreach (i, ref b; original)
@@ -846,12 +839,12 @@ unittest
     size_t encoded_len = ASHInterface.stuff_bytes(original[], encoded[]);
     assert(encoded_len == original.length * 2);
 
-    size_t decoded_len = ASHInterface.unstuff_bytes(encoded[], 0, encoded_len);
+    size_t decoded_len = unstuff_bytes(encoded[], 0, encoded_len);
     assert(decoded_len == original.length);
     assert(encoded[0 .. decoded_len] == original[]);
 
     encoded[0] = 0x7D;
-    assert(ASHInterface.unstuff_bytes(encoded[], 0, 1) == size_t.max);
+    assert(unstuff_bytes(encoded[], 0, 1) == size_t.max);
 
     assert(ASHInterface.data_action(3, 3, false) == ASHInterface.DataAction.accept);
     assert(ASHInterface.data_action(2, 3, true) == ASHInterface.DataAction.acknowledge_duplicate);
@@ -912,7 +905,7 @@ unittest
                 wire[0 .. line.output.length] = line.output[];
                 foreach (b; wire[0 .. line.output.length - 1])
                     assert(b == ASHInterface.ASH_ESCAPE_BYTE || !ASHInterface.needs_escape(b));
-                size_t length = ASHInterface.unstuff_bytes(wire[], 0, line.output.length - 1);
+                size_t length = unstuff_bytes(wire[], 0, line.output.length - 1);
                 assert(length == 3 && wire[0] == (0x80 | (nak ? 0x20 : 0) | (ready << 3) | ack));
                 assert(wire[1 .. 3] == wire[0 .. 1].ezsp_crc().nativeToBigEndian);
             }
@@ -925,7 +918,7 @@ unittest
         import protocol.ezsp.client : EZSPClient;
         import protocol.ezsp.commands : EZSP_GetConfigurationValue, EzspConfigId, EzspStatus;
 
-        static void ncp_frame(Line wire, ubyte control, const(ubyte)[] data)
+        static void put(ref Array!ubyte wire, ubyte control, const(ubyte)[] data)
         {
             ubyte[ASHInterface.ASH_MAX_LENGTH] raw = void;
             raw[0] = control;
@@ -935,16 +928,23 @@ unittest
                 ASHInterface.randomise(data, raw[1 .. $]);
             size_t n = 1 + data.length;
             raw[n .. n + 2] = raw[0 .. n].ezsp_crc().nativeToBigEndian;
-            ubyte[ASHInterface.ASH_MAX_ENCODED_LENGTH] stuffed = void;
+            ubyte[max_encoded_length] stuffed = void;
             size_t m = ASHInterface.stuff_bytes(raw[0 .. n + 2], stuffed[]);
             stuffed[m++] = ASHInterface.ASH_FLAG_BYTE;
-            wire.push(stuffed[0 .. m]);
+            wire ~= stuffed[0 .. m];
+        }
+
+        static void ncp_frame(Line wire, ubyte control, const(ubyte)[] data)
+        {
+            Array!ubyte frame;
+            put(frame, control, data);
+            wire.push(frame[]);
         }
 
         static size_t host_data(Line wire, ref ubyte control, ubyte[] payload, size_t nth = size_t.max, bool clear = true)
         {
             size_t found, start, k;
-            ubyte[ASHInterface.ASH_MAX_ENCODED_LENGTH] frame = void;
+            ubyte[max_encoded_length] frame = void;
             foreach (i, b; wire.output[])
             {
                 if (b == ASHInterface.ASH_CANCEL_BYTE)
@@ -954,7 +954,7 @@ unittest
                 size_t n = i - start;
                 frame[0 .. n] = wire.output[start .. i];
                 start = i + 1;
-                n = ASHInterface.unstuff_bytes(frame[], 0, n);
+                n = unstuff_bytes(frame[], 0, n);
                 if (n < 3 || (frame[0] & 0x80) || frame[n - 2 .. n] != frame[0 .. n - 2].ezsp_crc().nativeToBigEndian)
                     continue;
                 if (nth != size_t.max && k++ != nth)
@@ -1231,5 +1231,158 @@ unittest
                 assert(m.packet && m.retries == 0, "frames queued under a retransmit go out fresh, though their sequence numbers wrap onto the batch's");
             assert(acker.sent == acks && fresh == 8 - acks && !link2._tx_queue_len);
         }
+
+        static struct Receiver
+        {
+        nothrow @nogc:
+            void received(const(Packet)* packet, BaseInterface, PacketDirection, void*)
+            {
+                ++frames;
+                bytes ~= cast(const(ubyte)[])packet.data;
+                if (keep)
+                {
+                    kept = packet_retain(packet);
+                    shared_page = kept is packet;
+                    keep = false;
+                }
+                if (teardown)
+                    teardown.restart();
+            }
+            uint frames;
+            Array!ubyte bytes;
+            Packet* kept;
+            bool keep, shared_page;
+            ASHInterface teardown;
+        }
+        Receiver receiver;
+        PacketFilter incoming;
+        incoming.type = PacketType.raw;
+        link2.subscribe(&receiver.received, incoming);
+        scope (exit) link2.unsubscribe(&receiver.received);
+
+        ubyte[256] data = void;
+        foreach (i, ref b; data)
+            b = cast(ubyte)i;
+        Array!ubyte bytes;
+        void begin()
+        {
+            reconnect();
+            receiver.frames = 0;
+            receiver.bytes.clear();
+            line2.output.clear();
+            bytes.clear();
+        }
+
+        begin();
+        put(bytes, 0x00, reserved[]);
+        put(bytes, 0x80, null);
+        size_t first_flag;
+        while (bytes[first_flag] != ASHInterface.ASH_FLAG_BYTE)
+            ++first_flag;
+        foreach (split; 0 .. bytes.length + 1)
+        {
+            link2._rx_seq = 0;
+            receiver.frames = 0;
+            receiver.bytes.clear();
+            line2.push(bytes[0 .. split]);
+            assert((link2._rx_frame !is null) == (split > 0 && split <= first_flag), "a page is held only while a DATA frame is partly received");
+            line2.push(bytes[split .. $]);
+            assert(receiver.frames == 1 && receiver.bytes[] == reserved[] && !link2._rx_frame && !link2._rx_length);
+        }
+
+        foreach (bytewise; [false, true])
+        {
+            begin();
+            foreach (ubyte i; 0 .. 4)
+                put(bytes, cast(ubyte)(i << 4), data[i * 64 .. (i + 1) * 64]);
+            if (bytewise)
+            {
+                foreach (ref b; bytes[])
+                    line2.push((&b)[0 .. 1]);
+            }
+            else
+                line2.push(bytes[]);
+            assert(receiver.frames == 4 && receiver.bytes[] == data[]);
+        }
+
+        begin();
+        ulong dropped = link2.rx_dropped;
+        immutable ubyte[13] noise = [ 0x55, 0xAA, 0x33, 0x44, 0x7E, 0x01, 0x02, 0x1A, 0x03, 0x18, 0x7E, 0x7D, 0x7E ];
+        bytes ~= noise[];
+        size_t start = bytes.length;
+        put(bytes, 0x00, data[0x20 .. 0x30]);
+        bytes.insert(start + 3, cast(ubyte)ASHInterface.ASH_XOFF_BYTE);
+        line2.push(bytes[]);
+        assert(receiver.frames == 1 && receiver.bytes[] == data[0x20 .. 0x30]);
+        assert(link2.rx_dropped == dropped + 3);
+
+        begin();
+        put(bytes, 0x00, data[0 .. ASHInterface.ASH_MAX_MSG_LENGTH]);
+        line2.push(bytes[]);
+        assert(receiver.frames == 1 && receiver.bytes[] == data[0 .. ASHInterface.ASH_MAX_MSG_LENGTH]);
+        foreach (ubyte lead; [ 0x15, 0xFF ])
+        {
+            begin();
+            dropped = link2.rx_dropped;
+            foreach (_; 0 .. ASHInterface.ASH_MAX_LENGTH + 1)
+                bytes ~= lead;
+            line2.push(bytes[]);
+            assert(link2._rx_error && !link2._rx_frame && line2.output.length == 0);
+            bytes.clear();
+            bytes ~= cast(ubyte)ASHInterface.ASH_FLAG_BYTE;
+            put(bytes, 0x00, reserved[]);
+            line2.push(bytes[]);
+            assert(link2.rx_dropped == dropped + 1 && receiver.frames == 1 && receiver.bytes[] == reserved[]);
+        }
+
+        begin();
+        put(bytes, 0x00, reserved[]);
+        line2.push(bytes[0 .. 4]);
+        assert(link2._rx_frame);
+        immutable ubyte[1] substitute = [ ASHInterface.ASH_SUBSTITUTE_BYTE ];
+        line2.push(substitute[]);
+        assert(!link2._rx_frame && link2._rx_error);
+        line2.push(bytes[4 .. $]);
+        assert(receiver.frames == 0 && line2.output[0] == 0xA0);
+        line2.output.clear();
+        line2.push(bytes[]);
+        assert(receiver.frames == 1 && receiver.bytes[] == reserved[] && line2.output[0] == 0x81);
+
+        // the pool cannot be made to refuse a page, so this sets the state a refusal leaves
+        begin();
+        assert(link2.forward(alloc_packet!RawFrame(request[])) == 0);
+        line2.output.clear();
+        put(bytes, 0x00, reserved[]);
+        line2.push(bytes[0 .. 1]);
+        link2.discard_frame(true);
+        line2.push(bytes[1 .. $]);
+        assert(receiver.frames == 0 && link2._reject_condition && line2.output[0] == 0xA0);
+        ncp_frame(line2, 0x81, null);
+        assert(!link2._tx_in_flight);
+        ncp_frame(line2, 0x09, reserved[]);
+        assert(receiver.frames == 1 && receiver.bytes[] == reserved[] && !link2._reject_condition);
+
+        begin();
+        receiver.keep = true;
+        put(bytes, 0x00, data[0 .. 16]);
+        put(bytes, 0x10, data[16 .. 32]);
+        line2.push(bytes[]);
+        assert(receiver.frames == 2 && receiver.shared_page);
+        assert(cast(const(ubyte)[])receiver.kept.data == data[0 .. 16] && receiver.kept.payload.ptr);
+        packet_free(receiver.kept);
+
+        begin();
+        receiver.teardown = link2;
+        put(bytes, 0x00, reserved[]);
+        put(bytes, 0x10, reserved[]);
+        line2.push(bytes[]);
+        assert(receiver.frames == 1 && !link2._subscribed && !link2._rx_frame && !link2._rx_length);
+        receiver.teardown = null;
+        begin();
+        put(bytes, 0x00, reserved[]);
+        line2.push(bytes[0 .. 4]);
+        assert(link2._rx_frame);
+        link2.restart();
+        assert(!link2._rx_frame && !link2._rx_length);
     }
 }
