@@ -1125,7 +1125,10 @@ offline once three consecutive polls have failed (timeouts, exceptions, and
 malformed or error responses all count) and no poll has succeeded for thirty
 seconds, and online again on the first successful sample. A partially failing
 device stays online while any of its data still samples; the dead elements
-simply stop updating. Event-driven bindings mark the device online on incoming
+simply stop updating. For the HTTP binding, a write that the device accepts
+is a successful poll too, and brings the device online without a sample, if
+no element reads from its response. Its request's `success` check must pass
+if it has one. Event-driven bindings mark the device online on incoming
 data and offline when their transport drops. Bindings that drive local hardware
 (`/binding/gpio`, `/driver/power/regulator`) mark the device online once the
 hardware is claimed and offline when it faults. A binding retracts its
@@ -1646,7 +1649,7 @@ supplied stream. `https://` origins use TLS when it is built.
 | Property | Values | Default | Description |
 | --- | --- | --- | --- |
 | `remote` | `http[s]://host[:port]` | empty | Origin to connect to. |
-| `stream` | stream name | empty | Byte stream to speak HTTP over instead of connecting. |
+| `stream` | stream name | empty | Byte stream to speak HTTP over instead of connecting. If a request is cancelled and its answer does not come within `timeout`, the client logs a warning and fails every request until the final answer arrives or the stream is restarted. Restarting only the client also ends this, but a late answer can then be taken for the answer to another request. If the server switches to another protocol, every request fails until the stream itself is restarted. |
 | `timeout` | duration | `5s` | Maximum request age from submission, including queue time; expiration completes the callback with an empty response. Changes also apply to pending requests. |
 
 ### `/protocol/http/server`
