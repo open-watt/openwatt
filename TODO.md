@@ -1,10 +1,10 @@
 # TODO
 
-- **CI is held off release compilers by dlang/dmd#23605**: on 32-bit x86, a D-declared subclass of
+- **CI is held off LDC x86 by dlang/dmd#23605**: on 32-bit x86, a D-declared subclass of
   an `extern(C++)` root gets its generated `__aggrDtor` with D linkage while the virtual call uses
   the C++ convention, so the destructor receives the vtbl pointer as `this` (fixed by #23606 in
-  2.114). Host CI builds DMD with `dmd-master` and excludes LDC x86, since LDC is still on the 2.113
-  frontend. Restore the release DMD and the LDC x86 jobs once both releases carry the fix.
+  2.114). Host CI excludes LDC x86, since LDC is still on the 2.113 frontend. Restore the LDC x86
+  jobs once its release carries the fix.
 
 ## URGENT: undo at the next compiler update
 
@@ -635,23 +635,20 @@ from the build's backend in `FileSystemModule.init`.
 Windows, retransmit, backoff and rate machinery is reimplemented per protocol. Each cluster wants
 one primitive (most belong in urt) and its copies deleted:
 
-- **Wraparound sequence compare**: `seq_lt/le/gt/ge` in `protocol/ip/tcp.d`, inline
-  `cast(ubyte)(ack - x) < 128` in `manager/sync/peer.d` (`release_control`, `release_data`),
+- **Wraparound sequence compare**: `seq_lt/le/gt/ge` in `protocol/ip/tcp.d`,
   hand-rolled mod-8 in `protocol/ezsp/ashv2.d` and `protocol/cpc/package.d`, and
   `cast(int)(l - r) < 0` in urt's `driver/esp32/ble.d`. One serial-number template over the bit
   width (3, 8, 32).
 - **Capped exponential backoff**: `min(base << n, cap)` in `manager/base.d` (restart), sync
   `peering.d`, `tesla/vehicle_retry.d`, `zigbee/controller.d`, `dhcp/client.d` and `client6.d`,
-  `tls/certificate.d`, `ip/linux_mirror.d`; retransmit timers in tcp.d (RTO), ashv2.d, cpc and
-  sync `peer.d` (bounded only by `max_retries`, so its last interval is 64 s). One `Backoff`
-  (base, cap, attempt, `next`, `reset`).
+  `tls/certificate.d`, `ip/linux_mirror.d`; retransmit timers in tcp.d (RTO), ashv2.d and
+  cpc. One `Backoff` (base, cap, attempt, `next`, `reset`).
 - **Debounce and pacers**: automation and `protocol/gpio` each schedule their own debounce;
   automation also holds the only throttle and token bucket. Share them as general pacers.
-- **Window with reserve** (limit, in flight, headroom): TCP's free window, sync `max_unacked` with
-  `control_reserve`, `PriorityPacketQueue` `_max_in_flight` with `_reserved_slots`, and the
-  in-flight caps in BLE GATT, `driver/baremetal/ble.d`, `tesla/vehicle_session.d`. Sync channel
-  credit is the next instance.
-- **Go-back-N ARQ**: ASHv2, CPC (near copy of ASH) and the sync control plane each keep an
+- **Window with reserve** (limit, in flight, headroom): TCP's free window,
+  `PriorityPacketQueue` `_max_in_flight` with `_reserved_slots`, and the
+  in-flight caps in BLE GATT, `driver/baremetal/ble.d`, `tesla/vehicle_session.d`.
+- **Go-back-N ARQ**: ASHv2 and CPC (near copy of ASH) each keep an
   in-flight list, cumulative ack and doubling ack timeout. One engine built on the three above;
   ASH and CPC need a dongle smoke before it lands.
 - **Bounded tx byte queues**: Stream `tx_queue_limit` (repeated in `router/stream/serial.d`),
@@ -1262,10 +1259,10 @@ decisions are in [docs/wip/SYSTEM_IO.draft.md](docs/wip/SYSTEM_IO.draft.md). The
   - Nesting a builder asserts, in release too, by choice: find misuse early. Revisit once the
     esphome, goodwe, zigbee, SunSpec, MQTT discovery and SmartEVSE paths have run under it; none of
     them were exercised on the bench.
-  - `open_commit()` (element.d) has no callers: every multi-element write still delivers per
+  - Few producers use `open_commit()` (element.d): most multi-element writes still deliver per
     element, so a subscriber can run between two fields of one frame and the topology watch can
-    rebuild mid-frame. Wrap each frame boundary in a `CommitScope`: the TWC push, the Modbus,
-    SunSpec, GoodWe and Zigbee response handlers, the MQTT publish path, the tesla vehicle
+    rebuild mid-frame. Wrap each frame boundary in a `CommitScope`: the Modbus, SunSpec,
+    GoodWe and Zigbee response handlers, the MQTT publish path, the tesla vehicle
     publish functions, the energy publishers, and the sync inbound value path.
   - `components` / `elements` return writable slices, so a caller can still overwrite a slot without
     the builder; closing it needs a slot-immutable view type.
@@ -1407,17 +1404,11 @@ decisions are in [docs/wip/SYSTEM_IO.draft.md](docs/wip/SYSTEM_IO.draft.md). The
   replacing the delivered value.
 
 - **Recorder durable-holder cutover**: `RecordStream` (`src/manager/record.d`) keys its intake off
-  a raw `Element*` plus a transient pinned `Cursor`, so a destroyed-and-recreated element leaves the
-  stream dangling. Move it onto the durable `EID` (deref-and-heal). This already landed on the
-  `sample-transactions` line, where the recorder reads via `eid.deref`; it rides in when that work
-  rebases on top. Fold the remaining `ElementCursor` decision into that cutover:
-
-  - `ElementCursor.next()` (`src/manager/element.d`) reuses a cursor bit claimed on the *previous*
-    element after an EID heal, so it null-derefs a fresh series or corrupts another cursor's pin.
-    Either make it re-register on the resolved element, or delete it in favour of the bare-EID
-    approach the recorder already took.
-  - `open_series_cursor` aborts with `assert(false, "out of cursors")` on the 17th concurrent
-    cursor; return an invalid cursor instead of aborting in release.
+  a raw `Element*`, so a destroyed-and-recreated element leaves the stream dangling. Move it onto
+  the durable `EID` (deref-and-heal). This already landed on the `sample-transactions` line, where
+  the recorder reads via `eid.deref`; it rides in when that work rebases on top. Separately,
+  `open_series_cursor` aborts ("out of cursors") on the 17th concurrent cursor; return an invalid
+  cursor instead of aborting in release.
 
 - **Sync arm counts across element recreation**: a peer's `_live_nodes` keys by EID while the
   element counts its arming peers (`Element.sync_arm`). If an element is destroyed and another
@@ -1618,10 +1609,6 @@ this is what remains.
   O(elements x handles), once per event. Fine at fleet scale and only at configuration time; a
   keyed handle lookup fixes it if a device ever churns templates.
 
-- **The sync capability byte is full**: `templates` took bit 7 of `SyncCaps`, which is a `ubyte`
-  on the wire (binary `hello`) and in `SyncPeer._remote_caps`. The next capability needs the field
-  widened first; JSON names capabilities as strings and has no such limit.
-
 - **Intern the `add` frame's template chain**: `tmpl` repeats the same short chain on every
   element of a component, so a full intro pays for it once per element rather than once per
   component. Formats and enum dictionaries already intern per session (`to.ft_of`,
@@ -1643,9 +1630,9 @@ this is what remains.
   The user's provisional default order is MAC > IPv6 > IPv4 > high-bandwidth serial > radio >
   low-bandwidth serial. Settle how that order combines physical-medium cost with encapsulation,
   operator overrides, health and recovery hysteresis. IPv6 discovery is not implemented today.
-  Collect RTT per link from acknowledged exchanges (Karn-filtered) to drive the retransmit clock
-  and demote degraded paths. Bind additional paths to the same established remote/session before
-  transferring traffic, and distinguish link failure from a remote reboot/session epoch change.
+  Use the RTT each RDP session measures to demote degraded paths. Bind additional paths to the same
+  established remote/session before transferring traffic, and distinguish link failure from a
+  remote reboot/session epoch change.
   Beacons stay link-local; reachability through the fabric is a separate propagation mechanism.
 
 - **The Pi trips the 5s supervisor watchdog on first boot after an OTA**: observed 2026-09-16,
@@ -1662,13 +1649,13 @@ this is what remains.
   live re-arm, history backfill, template refresh) now run as the peer's transmit waiter and ask
   `tx_ready` before every frame, so a model larger than the websocket's 128 KB bound mirrors
   instead of restarting the session, and a paced queue holds 16 KB plus one frame.
-  Every other emitter still pushes: the `val` and `log` queues (`flush_pending_vals` drains an
+  Other emitters still push: the `val` and `log` queues (`flush_pending_vals` drains an
   armed event series until the val backlog is full, then retries from the next tick), `tick_dirty`,
-  the `model_sub`/`sub` fan-out, lifecycle fan-out, `result` and `history`, and on a reliable
-  transport a refused push is dropped with no retry path. Move them onto the same feed, and let
-  control frames ride PCP >= ca with DEI=0 on the underlying packets. `BaseInterface`'s
-  handler slot is single-owner like `Stream`'s, which suits the one-peer websocket; a shared
-  bounded interface would need per-peer arbitration.
+  the lifecycle fan-out, and forwarded command replies (`inbound_result` and `inbound_error` encode
+  at once and drop the pending forward even when the origin cannot take it). Move them onto the
+  same feed, and let control frames ride PCP >= ca with DEI=0 on the underlying packets.
+  `BaseInterface`'s handler slot is single-owner like `Stream`'s, which suits the one-peer
+  websocket; a shared bounded interface would need per-peer arbitration.
 - **Viewing a peer's console loses output the local stream cannot drain**: `PeerConsoleCommand`
   writes received output with `Session.write_raw`, which drops what its stream does not take, and
   sync's acks report receipt, not consumption. Over a 115200 serial console an S3 viewing the Pi
@@ -1683,23 +1670,20 @@ this is what remains.
   forwards them). NTP versus peer discipline needs an owner.
 
 - **Finish claimed device mirroring**: acknowledged claims already subscribe to `device:**`.
-  The remaining model work needs node-scoped naming for remote
-  devices (flat `g_app.devices` collides on `energy`/`system`; a colliding `add_name` adopts onto
-  the local CID), offline/gone on detach (remote devices persist forever with stale values), a paced
-  `model_sub` burst, one quiet skip per unknown type per session, and write routing to the authority;
-  until that lands a console `set` on a proxy diverges it silently.
+  What remains: a colliding `add_name` adopts onto the local CID; offline/gone on detach (remote
+  devices persist forever with stale values); and a write gate, since a console `set` on a mirror
+  is forwarded but also stored locally, so a refused write leaves it diverged (`on_mirror_write`).
 
 - **Finish the model plane**: `model_sub` takes patterns, `once`, a `from`/`to` window and
   `points`, nothing else. Still to build: `meta`/`depth` structure browsing, `rate`/`deadband`/`mode` (tightest wins
   when patterns overlap), `move` and `gone`, `call` with the signature form of `type` (lands with
   the first callable node; `cancel` reserved), constraint min/max/step on the format block together
   with element-write enforcement, echo suppression for `set` writers via `SampleUpdate.who`,
-  a pin for a read parked between frames (eviction while it waits arrives as `lost`), bundling a read's
-  `add`s with its `val`s (a first read sends each `add` as its own control frame, which closes the
-  bundle; binary needs a mixed-verb frame), and an
-  element lifecycle hook that carries the element. Formats failing `ows.container_serialisable` are
+  a pin for a read parked between frames (eviction while it waits arrives as `lost`), and bundling a
+  read's `add`s with its `val`s (a first read sends each `add` as its own control frame, which closes the
+  bundle; binary needs a mixed-verb frame). Formats failing `ows.container_serialisable` are
   skipped with a log rather than answered `err`, because per-node errors inside a glob burst are
-  unresolved. Confirm `device` is registered as a namespace in `g_app.types`.
+  unresolved.
 
 - **Converge the object mirror into the model plane**: `add_name`/`bind`/`unbind` become
   `add`/`sub`/`unsub` on object subtrees, property `set` becomes `set` on projected elements,
@@ -1735,11 +1719,10 @@ this is what remains.
   schema fingerprints across mixed-version fleets, first-class node-scoped name syntax, and
   config-plane authn/authz.
 
-- **Log sync residue**: render origin hostname and producer timestamp in the text sink, and cap the
+- **Log sync residue**: render the producer timestamp in the text sink, and cap the
   severity a remote can raise on ingress (both left from `#582`). Parked with owners elsewhere: a
-  module-level sync test harness (the decoder is unit-testable in isolation),
-  an allocation-flag placement API for `Array`/`MutableString`, and pool-backed packet buffers
-  (`#518`).
+  module-level sync test harness (the decoder is unit-testable in isolation), and
+  an allocation-flag placement API for `Array`/`MutableString`.
 
 - **Re-announce an element whose access changes**: `access` is emitted once, at model-add time
   (`src/manager/sync/json_encoder.d:551`). A provider that becomes writable later - a Tesla vehicle
@@ -1964,13 +1947,7 @@ Step 5 boxed the clean modules and compiles all of `src/`; these are what it lef
     event's `arm_tx` never reaches `flush_pending_vals`. Drive it from the room event.
   - A partial val frame re-reads a 256-record block after `seek`, about 25 times the reads on a
     200-byte segment. Advance within the block already read.
-  - A bounded backfill whose range holds no record no longer commits the live cursor to the first
-    block; decide whether records between `to` and arm time should stream.
   - No test decodes a two-byte val count or the JSON paths.
-  - The console relay still cuts output at 8 KB and sends each part at once, so output past one
-    fragmented message is refused while the first is pending, and a burst can fill the session's
-    queue. Size it to the segment once session output is pulled (S4): the console stream then
-    grants by room and resumes on the room event, with a bounded buffer that splits on code points.
 
 - **Interface sizes the MTU work left open** (2026-10-06): `l2mtu` should be writable on Ethernet,
   where jumbo frames make it meaningful, and read-only elsewhere, with `max-l2mtu` (the largest
@@ -2045,19 +2022,12 @@ Step 5 boxed the clean modules and compiles all of `src/`; these are what it lef
   diagnostic override or should enforce the same write contract as clients (found in #718).
 
 - **Finish the remaining fixes from PR #833 after a second review**: the trivial subset
-  is split out. The subscriber tombstones lose a resubscribe when all eight slots are occupied;
-  the energy patch clears the utility anomaly flag but leaves rogue provenance and residuals;
+  is split out. The energy patch clears the utility anomaly flag but leaves rogue provenance and
+  residuals;
   the ESPHome patch still trusts truncated protobuf fields and continues the outer RX loop
   after requesting a deferred restart. Resolve those before landing. Separately review the
   Telnet overflow state, Ethernet duplex, resolved endpoint reporting, Linux switch-tier gates,
   Windows UDP/uRT changes, and the remaining CLI documentation.
-
-- **Unsubscribe during packet dispatch walks a stale slice**: `BaseInterface.fire_subscribers`
-  and `send` iterate `_subscribers[0 .. _num_subscribers]` captured before the loop, and
-  `unsubscribe` swap-removes into that range. A handler that calls `restart()` (the dhcp6
-  client's declined-reply path, any offline handler) unsubscribes and re-subscribes inside the
-  walk, so the moved-in and re-added entries can receive the same packet again. Snapshot the
-  subscriber set or defer removals until the walk ends.
 
 - **Make clock-sensitive unittests hermetic**: tests that leave a `MonoTime` member at
   `MonoTime.init` and then compare it against a real `getTime()` only pass once the monotonic
@@ -2081,24 +2051,16 @@ Step 5 boxed the clean modules and compiles all of `src/`; these are what it lef
   Drain stderr during execution and terminate before waiting for EOF; the
   current shutdown reads stderr before stopping the process and can hang.
 
-- **`assert(classref)` still segfaults LDC debug builds**: under `--fno-rtti`, `assert(o)` on a
-  class reference runs the invariant, and urt's `_d_invariant_impl` walks `typeid(o)`, which is
-  gone. #710 moved the two `device.d` sites to `!is null`, but others remain: `debug assert(s)`
-  in `ModbusInterface.startup` (`src/protocol/modbus/iface.d`) kills any debug instance whose
-  startup script creates a Modbus interface. Sweeping every site is whack-a-mole; having
-  `_d_invariant_impl` skip the ClassInfo walk when RTTI is compiled out fixes them all at once.
-
 - **Move Xtensa to LDC 1.43 when esp-clang reaches LLVM 22**: LDC 1.43 emits LLVM 22 bitcode,
   which no esp-clang yet reads (the latest, esp-21.1.3, is LLVM 21), so Xtensa firmware is
   pinned to LDC 1.42 and the makefile refuses a newer one. Espressif has shipped a major every
   six months or so; re-check when the next esp-clang lands.
 
 - **Harden bindings against malformed remote input**: the `ow/dm` review found protocol
-  bindings that abort or deref on data an attacker controls, and these survive. MQTT's
-  `desc_by_index(mqtt.desc)` (`src/protocol/mqtt/binding.d:216`) has no `desc == ushort.max`
-  check. `ows.load` still reads `first_index`/`last_index`/`stride` off disk unvalidated
-  (`src/manager/ows.d:59`), so a corrupt or hostile container is trusted. External state
-  rejects, it does not assert.
+  bindings that abort or deref on data an attacker controls, and one survives:
+  `SeriesContainer.open_` (`src/manager/ows.d`) adopts block headers off disk (counts, sizes,
+  format) unvalidated, so a corrupt or hostile container is trusted. External state rejects, it
+  does not assert.
 
 - **Close the descriptor grammar gaps**: `strN` widths parse but are ignored entirely, so any
   `N` compiles unvalidated while the span comes from the register map
@@ -2108,15 +2070,10 @@ Step 5 boxed the clean modules and compiles all of `src/`; these are what it lef
   while the encode side accepts it (`src/manager/sample/package.d:154`), breaking the
   encode/decode symmetry. Confirm each is intended before closing.
 
-- **Settle the remaining binding asymmetries**: Tesla's `materialise` fires
-  `notify_element_created` per element but never `tree_changed` or `online`
-  (`src/protocol/tesla/binding.d:291`), where SunSpec does (`sunspec.d:1160`); consumers that
-  rebuild on `tree_changed` miss Tesla devices. MQTT accepts `ip6addr` and other non-scalar
+- **Settle the remaining binding asymmetries**: MQTT accepts `ip6addr` and other non-scalar
   user types it cannot then sample (`src/protocol/mqtt/package.d:112`), and reverse-projects a
-  `SysTime` into `MonoTime` by cast. `held_repeat` sets `_last_update` unconditionally on an
-  out-of-order equal sample (`src/manager/element.d:974`), regressing record time. Expression
-  format inference runs `Type.call` intrinsics against exemplar values
-  (`src/manager/expression.d`), which executes code to infer a type.
+  `SysTime` into `MonoTime` by cast. Expression format inference runs `Type.call` intrinsics
+  against exemplar values (`src/manager/expression.d`), which executes code to infer a type.
 
 - **Finish identity follow-ups**:
 
@@ -2169,14 +2126,6 @@ Step 5 boxed the clean modules and compiles all of `src/`; these are what it lef
 - **One SLIP codec for TWC and PPP**: TWC escapes and unescapes RFC 1055 SLIP by hand in
   `protocol/tesla/iface.d`, and PPP's SLIP mode decodes the same scheme but is unfinished. When PPP
   needs it, share one codec (escaped length, escape, unescape) between them.
-
-- **A rebooted sync authority waits for its members to notice**: after the Pi restarts, a member's
-  UDP session stays `Running`, sending on a session the Pi no longer has; the Pi's UDP server drops
-  any datagram from an unknown session that is not a fresh `hello`, without a reply. A member only
-  declares its session dead when a control frame exhausts its retransmits, which an idle session
-  never sends, so on 2026-10-12 the shed and bench nodes took 9 minutes to rejoin and their devices
-  (`twc_6820`, `water_heater`) were absent meanwhile. Answer a stale session's datagram with a
-  frame from the new session, so the member sees a new remote stream and restarts at once.
 
 - **Fix the HTTP binding request-state wedge**: reproduce with request tracing, then replace
   FIFO response correlation with request handles. A rejected or timed-out submission must
@@ -2310,13 +2259,6 @@ Step 5 boxed the clean modules and compiles all of `src/`; these are what it lef
   ships over sync only once peered, and the Pi is not ingesting the node's AF_ETHERNET beacon
   either (`/sync/neighbor print` is empty while the `0x88b5` beacon lands on `eth0` every 30 s,
   although the same beacon produced `appeared via ether2` earlier).
-
-- **A stalled sync log subscriber blinds local logging**: the log router holds each record in its
-  128-record delivery queue until every consumer acks, and a `log_sub` peer whose transport has
-  stopped draining never acks, so new records are dropped at ingress for every sink, including
-  stderr and history. Verified on Windows with a stalled WebSocket subscriber: the transport's own
-  `tx overflow` warning never reached the log. Evict or bypass a consumer that holds the queue past
-  a bound rather than dropping for everyone.
 
 - **Symbolised traces are garbage on DMD/Windows**: `_resolve_batch` resolves every frame to
   `RtlUserThreadStart` with vctools file names, in crash traces and in `capture_trace` callers
