@@ -54,6 +54,59 @@ unittest
     assert(!translate_legacy_byte_type("u16", buffer, length));
 }
 
+unittest
+{
+    import manager.console.console : Console;
+    import manager.console.session : StringSession;
+
+    Console* console = alloc!Console(null, StringLit!"test.modbus-request");
+    scope(exit) free(console);
+    StringSession session = console.createSession!StringSession();
+    scope(exit)
+    {
+        console.destroy_session(session);
+        Collection!Session().update_all();
+    }
+    ModbusProtocolModule* mb = &ModbusProtocolModule.module_state;
+
+    // a count in range gets as far as looking for the client
+    bool in_range()
+    {
+        scope(exit) session.clearOutput();
+        return session.getOutput() == "Client 'none' doesn't exist\n";
+    }
+    static struct Limit
+    {
+        string type;
+        ushort most;
+    }
+    static immutable Limit[4] reads = [Limit("coil", 2000), Limit("discrete", 2000), Limit("input", 125), Limit("holding", 125)];
+    foreach (ref l; reads)
+    {
+        foreach (count; [0, 1, l.most, l.most + 1])
+        {
+            assert(!mb.request_read(session, "none", "1", l.type, 0, Nullable!ushort(cast(ushort)count), Nullable!(const(char)[])()));
+            assert(in_range() == (count >= 1 && count <= l.most));
+        }
+    }
+    static immutable Limit[4] writes = [Limit("holding", 123), Limit("coil", 1968), Limit("discrete", 0), Limit("input", 0)];
+    ushort[1969] values;
+    foreach (ref l; writes)
+    {
+        foreach (count; [0, 1, l.most, l.most + 1])
+        {
+            assert(!mb.request_write(session, "none", "1", l.type, 0, Nullable!ushort(), Nullable!(ushort[])(values[0 .. count])));
+            assert(in_range() == (count >= 1 && count <= l.most));
+        }
+    }
+    ubyte[254] message;
+    foreach (count; [0, 1, 253, 254])
+    {
+        assert(!mb.request_raw(session, "none", "1", message[0 .. count]));
+        assert(in_range() == (count == 1 || count == 253));
+    }
+}
+
 struct ModbusProtocolModule
 {
     mixin DeclareStaticModule!"protocol.mb";
@@ -328,9 +381,9 @@ nothrow @nogc:
 
     ModbusRequestState request_raw(Session session, const(char)[] client, const(char)[] slave, ubyte[] message)
     {
-        if (message.length == 0)
+        if (message.length < 1 || message.length > 1 + ModbusMessageDataMaxLength)
         {
-            session.write_line("Message must contain at least one byte (function code).");
+            session.write_line("One message takes 1 to ", 1 + ModbusMessageDataMaxLength, " bytes, the first being the function code");
             return null;
         }
         ModbusPDU msg = ModbusPDU(cast(FunctionCode)message[0], message[1..$]);
@@ -346,7 +399,15 @@ nothrow @nogc:
             return null;
         }
 
-        ModbusPDU msg = createMessage_Read(ty, register, count ? count.value : 1);
+        immutable ushort n = count ? count.value : 1;
+        immutable ushort most = ty < RegisterType.input_register ? 2000 : 125;
+        if (n < 1 || n > most)
+        {
+            session.write_line("One request reads 1 to ", most, " of register type '", reg_type, "'");
+            return null;
+        }
+
+        ModbusPDU msg = createMessage_Read(ty, register, n);
         return sendRequest(session, client, slave, msg);
     }
 
@@ -359,13 +420,21 @@ nothrow @nogc:
         }
 
         RegisterType ty = parseRegisterType(reg_type);
-        if (ty == RegisterType.invalid)
+        if (ty != RegisterType.coil && ty != RegisterType.holding_register)
         {
             session.write_line("Invalid register type '", reg_type, "'");
             return null;
         }
 
-        ModbusPDU msg = createMessage_Write(ty, register, values ? values.value : (&value.value)[0..1]);
+        ushort[] data = values ? values.value : (&value.value)[0..1];
+        immutable ushort most = ty == RegisterType.coil ? 1968 : 123;
+        if (data.length < 1 || data.length > most)
+        {
+            session.write_line("One request writes 1 to ", most, " of register type '", reg_type, "'");
+            return null;
+        }
+
+        ModbusPDU msg = createMessage_Write(ty, register, data);
         return sendRequest(session, client, slave, msg);
     }
 

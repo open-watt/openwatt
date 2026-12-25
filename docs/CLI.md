@@ -1735,6 +1735,34 @@ preflights and normal responses use the effective policy.
 /protocol/http/fileserver add name=files http-server=webserver uri=/files root="conf" access=webdav allowed-origin=http://192.168.0.5:8080
 ```
 
+### `/protocol/modbus/node/request`
+
+Sends one Modbus request from a console and prints the answer. `client` is a
+`/protocol/modbus/node` name, and `slave` a remote server's name or its address, 1 to 247.
+
+| Command | Syntax | Description |
+| --- | --- | --- |
+| `read` | `read <client> <slave> <reg-type> <register> [count=<n>]` | Reads `count` coils or registers, one if omitted. |
+| `write` | `write <client> <slave> <reg-type> <register> value=<n>` or `values=<n>,<n>,...` | Writes one or more consecutive coils or holding registers. |
+| `raw` | `raw <client> <slave> message=<byte>,<byte>,...` | Sends the bytes as they are. The first is the function code. |
+
+One request carries a limited number of values; a count outside the range is refused:
+
+| `reg-type` | `read` | `write` |
+| --- | --- | --- |
+| `coil` or `0` | 1 to 2000 | 1 to 1968 |
+| `discrete` or `1` | 1 to 2000 | read-only |
+| `input` or `3` | 1 to 125 | read-only |
+| `holding` or `4` | 1 to 125 | 1 to 123 |
+
+`raw` takes 1 to 253 bytes, including the function code.
+
+```text
+/protocol/modbus/node/request read inverters goodwe holding 35100 count=4
+/protocol/modbus/node/request write inverters 247 holding 47510 value=100
+/protocol/modbus/node/request raw inverters 247 message=0x03,0x89,0x1c,0x00,0x04
+```
+
 ### `/protocol/tesla/session`
 
 Tesla vehicle BLE commands exist only with an AES-GCM/ECDH P-256 backend (Windows CNG or mbedTLS). Omit scanner and session configuration on other builds.
