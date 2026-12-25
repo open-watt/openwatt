@@ -3,6 +3,7 @@ module protocol.dns.message;
 version (dns_message):
 
 import urt.endian : bigEndianToNative, nativeToBigEndian;
+import urt.inet : IPv6Addr;
 import urt.string;
 import urt.traits : is_trivial;
 
@@ -466,6 +467,14 @@ bool skip_name(ref ByteReader r)
 {
     ubyte[max_name] wire = void;
     return read_name(r, wire[]) != 0;
+}
+
+IPv6Addr read_aaaa(const(ubyte)[] data) pure
+{
+    IPv6Addr a;
+    foreach (i, ref word; a.s)
+        word = data[i * 2 .. i * 2 + 2][0 .. 2].bigEndianToNative!ushort;
+    return a;
 }
 
 size_t name_at(const(ubyte)[] msg, size_t at, ubyte[] wire)
