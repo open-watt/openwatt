@@ -1687,7 +1687,16 @@ static if (has!"automation" || has!"mqtt") unittest
     // A second application startup fails on Windows, regardless of test order.
     auto app = create_application();
     scope(exit) shutdown_application();
-    version (automation) test_timer_release(app);
+    version (automation)
+    {
+        test_timer_release(app);
+        test_action_release(app);
+    }
+    version (telnet)
+    {
+        import protocol.telnet.server : test_removed_session;
+        test_removed_session(app);
+    }
     version (mqtt)
     {
         import protocol.mqtt.ha_discovery : test_ha_discovery;
@@ -1748,6 +1757,335 @@ private void test_timer_release(Application app)
     assert(daily.run_count == 1 && !rules.get("daily"));
     assert(!app._timers.front && app._wallclock_handlers.length == listeners);
     rules.update_all();
+}
+
+version (unittest) version (automation)
+private __gshared
+{
+    uint g_latent_started;
+    uint g_latent_live;
+    uint g_latent_release;
+    void delegate() nothrow @nogc g_latent_wake;
+    Session g_latent_session;
+}
+
+version (unittest) version (automation)
+private enum latent_result = 256;
+
+version (unittest) version (automation)
+private CommandState latent(Session session)
+{
+    static final class TestSleepState : CommandState
+    {
+    nothrow @nogc:
+        ~this() { --g_latent_live; }
+
+        this(Session session)
+        {
+            super(session);
+            Variant[latent_result] big;
+            result = Variant(big[]);
+            _bit = 1u << g_latent_started++ % 32;
+            _session_id = session.id;
+            g_latent_session = session;
+            ++g_latent_live;
+        }
+
+        override CommandCompletionState update()
+        {
+            assert(!_updating, "a command is not updated from its own update");
+            assert(get_item(_session_id) is session, "a command is not updated after its session has gone");
+            if (!(g_latent_release & _bit) && !_cancelled)
+                return CommandCompletionState.in_progress;
+            _updating = true;
+            if (auto wake = g_latent_wake)
+            {
+                g_latent_wake = null;
+                wake();
+            }
+            _updating = false;
+            return CommandCompletionState.finished;
+        }
+
+        override void request_cancel() { _cancelled = true; }
+
+    private:
+        uint _bit;
+        CID _session_id;
+        bool _cancelled;
+        bool _updating;
+    }
+
+    return alloc!TestSleepState(session);
+}
+
+version (unittest) version (automation)
+private void test_action_release(Application app)
+{
+    import apps.automation : Automation;
+    import manager.base : ObjectFlags;
+    import manager.console.command : Command;
+    import manager.console.function_command : function_command_desc;
+    import manager.expression : NamedArgument, make_script;
+    import urt.mem.reclaim : memory_in_use;
+
+    static final class TestSub : SignalSub
+    {
+    nothrow @nogc:
+        ~this() {}
+        override ISignalProvider provider()
+            => g_app.find_signal_provider("test");
+    }
+
+    static struct TestSignal
+    {
+    nothrow @nogc:
+        SignalSink sink;
+        TestSub sub;
+
+        StringResult validate(ref const SignalUri)
+            => StringResult.success;
+        StringResult subscribe(ref const SignalUri, SignalSink sink, out SignalSub handle)
+        {
+            this.sink = sink;
+            handle = sub;
+            return StringResult.success;
+        }
+        void unsubscribe(SignalSub) { sink = null; }
+        SysTime next_run(SignalSub)
+            => SysTime();
+
+        void fire()
+        {
+            g_latent_release = 0;
+            SignalEvent event;
+            sink(getTime(), event);
+        }
+    }
+
+    auto pending = app._timers;
+    app._timers = typeof(app._timers).init;
+    scope(exit) app._timers = pending;
+
+    TestSignal signal;
+    signal.sub = alloc!TestSub();
+    app.register_signal_provider(StringLit!"test", signal_provider(&signal));
+    scope(exit)
+    {
+        app.signal_providers.remove("test");
+        free(signal.sub);
+    }
+
+    // the console takes no new command by now, so this one stands in for sleep
+    Command* sleep = app.console.find_scope_path("/system").find_command(app.console, "sleep");
+    Command real_sleep = *sleep;
+    *sleep = Command(&function_command_desc!(latent, "sleep")(), null);
+    scope(exit) *sleep = real_sleep;
+
+    auto rules = Collection!Automation();
+    Automation start(const(char)[] action)
+    {
+        g_latent_started = 0;
+        return rules.create("rule", ObjectFlags.none, NamedArgument("on", "test:"), NamedArgument("do", make_script(action)));
+    }
+    void poll(uint release)
+    {
+        g_latent_release = release;
+        if (app._timers.front)
+            app.process_due(app._timers.deadline());
+        rules.update_all();
+        Collection!Session().update_all();
+    }
+
+    Automation rule = start("/system/sleep");
+    size_t in_use = memory_in_use();
+    foreach (_; 0 .. 200)
+    {
+        signal.fire();
+        poll(0);
+        assert(g_latent_live == 1);
+        poll(uint.max);
+        assert(!g_latent_live);
+    }
+    version (Tiny) {} else
+        assert(memory_in_use() < in_use + 100 * latent_result * Variant.sizeof, "a finished run is freed with its result");
+
+    signal.fire();
+    signal.fire();
+    assert(g_latent_live == 2);
+    rule.destroy();
+    foreach (_; 0 .. 3)
+        poll(0);
+    assert(!g_latent_live && !app._timers.front, "removing a rule frees its runs");
+
+    // the second of two runs edits the rule, which stops the first
+    rule = start("/system/sleep; /automation/set rule on=test:edited; /system/sleep");
+    signal.fire();
+    signal.fire();
+    poll(2);
+    foreach (_; 0 .. 3)
+        poll(0);
+    assert(g_latent_started == 2 && !g_latent_live && !app._timers.front && rule.running);
+    rule.destroy();
+    poll(0);
+
+    uint sessions = Collection!Session().item_count;
+
+    // an action that stops its own rule ends there, before or after its first wait
+    static immutable string[3] stops = ["/automation/remove rule", "/automation/set rule on=test:edited", "/automation/set rule disabled=yes"];
+    static immutable string[2] nested = ["", ":if cond=1 then={ "];
+    foreach (stop; stops) foreach (waits; 0 .. 2) foreach (open; nested)
+    {
+        const(char)[] tail = open.length ? "; /system/sleep }; /system/sleep" : "; /system/sleep";
+        MutableString!0 action;
+        action.append(open, waits ? "/system/sleep; " : "", stop, tail);
+        rule = start(action[]);
+        signal.fire();
+        assert(waits || !g_latent_started, action[]);
+        assert(rules.get("rule") || !app._timers.front, "a removed rule schedules nothing");
+        if (!waits && stop is stops[2])
+        {
+            signal.fire();
+            assert(rule.disabled && rule.run_count == 1, "a disabled rule does not run");
+        }
+        poll(1);
+        assert(g_latent_started == waits && !g_latent_live, action[]);
+        foreach (_; 0 .. 3)
+            poll(1);
+        assert(g_latent_started == waits && !g_latent_live && !app._timers.front, action[]);
+        assert(Collection!Session().item_count == sessions, action[]);
+        if (stop is stops[0])
+            assert(!rules.get("rule"));
+        else
+        {
+            assert(rule.disabled || rule.running);
+            rule.destroy();
+            poll(0);
+        }
+    }
+
+    // so does one whose rule is stopped from inside the command it waits on
+    rule = start("/system/sleep; /system/sleep");
+    signal.fire();
+    g_latent_wake = &rule.destroy;
+    foreach (_; 0 .. 3)
+        poll(1);
+    assert(g_latent_started == 1 && !g_latent_live && !app._timers.front && !rules.get("rule"));
+    assert(Collection!Session().item_count == sessions);
+
+    // the last of several runs sets off one more as it resumes, whatever room the list has
+    foreach (runs; 1 .. 18)
+    {
+        rule = start("/system/sleep");
+        foreach (_; 0 .. runs)
+            signal.fire();
+        g_latent_wake = &signal.fire;
+        poll(1u << (runs - 1));
+        assert(rule.run_count == runs + 1 && g_latent_started == runs + 1 && g_latent_live == runs, "only the resumed run has ended");
+        poll(uint.max);
+        assert(!g_latent_live && !app._timers.front && Collection!Session().item_count == sessions);
+        poll(uint.max);
+        assert(g_latent_started == runs + 1 && rule.run_count == runs + 1 && !g_latent_live && !app._timers.front);
+        rule.destroy();
+        poll(0);
+    }
+
+    StringSession operator = app.console.createSession!StringSession();
+    void run(const(char)[] verb, Session session, const(char)[] args = null)
+    {
+        MutableString!0 line;
+        line.append("/console/session/", verb, session.name[], args);
+        Variant result;
+        assert(!app.console.execute(operator, line[], result));
+    }
+    void remove_session(Session session)
+    {
+        run("remove ", session);
+    }
+
+    // removing a run's session ends the run
+    rule = start("/system/sleep; /system/sleep");
+    signal.fire();
+    remove_session(g_latent_session);
+    foreach (_; 0 .. 3)
+        poll(0);
+    assert(g_latent_started == 1 && !g_latent_live && !app._timers.front && rule.running);
+    assert(Collection!Session().item_count == sessions + 1);
+    rule.destroy();
+    poll(0);
+
+    // so does removing one whose creator holds the command, and it lasts until the creator lets go
+    foreach (disable; 0 .. 2)
+    {
+        g_latent_started = 0;
+        ProducerSession held = app.console.createSession!ProducerSession();
+        Variant result;
+        CommandState command = app.console.execute(held, "/system/sleep; /system/sleep", result);
+        if (disable)
+        {
+            held.disabled = true;
+            poll(0);
+        }
+        remove_session(held);
+        remove_session(held);
+        assert(operator.takeOutput().length, "a session is removed once");
+
+        // nor does it take changes, or give up its name, while it waits
+        app.config_dirty = false;
+        static immutable string[4] changes = [ " disabled=false", " history=late", " name=late", " initial-command=late disabled=true" ];
+        foreach (change; changes)
+        {
+            run("set ", held, change);
+            assert(operator.takeOutput()[].contains("No such item"), change);
+        }
+        foreach (args; [ "", " disabled", " history" ])
+        {
+            run("reset ", held, args);
+            assert(operator.takeOutput()[].contains("No such item"));
+        }
+        run("add name=", held);
+        assert(operator.takeOutput()[].contains("already exists") && !app.config_dirty);
+        Variant result2;
+        assert(!app.console.execute(operator, "/console/session/reset disabled", result2));
+        assert(held.destroyed && held.disabled && !operator.disabled && held.history.empty && held.initial_command.empty);
+        foreach (_; 0 .. 3)
+            poll(0);
+        assert(command.update() == CommandCompletionState.cancelled && g_latent_started == 1);
+        poll(0);
+        assert(get_item(held.id) is held);
+        held.release();
+        app.console.destroy_session(held);
+        free(command);
+        assert(!g_latent_live);
+        poll(0);
+        assert(Collection!Session().item_count == sessions + 1);
+    }
+
+    // a change that ends a temporary session leaves the rest of the command nothing to change
+    StringSession live = app.console.createSession!StringSession();
+    run("set ", live, " history=first initial-command=second disabled=false");
+    assert(operator.takeOutput()[].contains("removed") && live.destroyed && live.disabled && live.initial_command.empty);
+    app.console.destroy_session(live);
+    poll(0);
+    assert(Collection!Session().item_count == sessions + 1);
+
+    // a script that removes its own session ends there, before or after its first wait
+    foreach (waits; 0 .. 2) foreach (open; nested)
+    {
+        g_latent_started = 0;
+        StringSession own = app.console.createSession!StringSession();
+        MutableString!0 line;
+        line.append(open, waits ? "/system/sleep; " : "", "/console/session/remove ", own.name[], open.length ? "; /system/sleep }" : "", "; /system/sleep\n");
+        own.feed_input(line[]);
+        foreach (_; 0 .. 3)
+            poll(1);
+        assert(g_latent_started == waits && !g_latent_live && !own.attached && own.is_idle, line[]);
+        app.console.destroy_session(own);
+        poll(0);
+        assert(Collection!Session().item_count == sessions + 1);
+    }
+    app.console.destroy_session(operator);
+    poll(0);
 }
 
 unittest
