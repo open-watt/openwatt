@@ -1619,6 +1619,42 @@ the previous one. Use `min` for minutes (`30min`); a bare `m` suffix denotes met
 /protocol/ip/pool6/add name=site prefix=2001:db8:40::/56
 /protocol/ip/ra/add name=lan interface=eth1 pool=site dns="2001:db8:40::53"
 ```
+
+### `/protocol/matter/*`
+
+OpenWatt as a Matter controller: it adds devices to a fabric of its own over IPv6, and reads, writes
+and commands them. The device must already be on the network and in pairing mode, and is found by its
+address. The maker's certificate in the device is not checked, so pair only devices you hold.
+
+`/protocol/matter/controller` owns the fabric and UDP port 5540:
+
+| Property | Values | Default | Description |
+| --- | --- | --- | --- |
+| `secret` | `/secret` name | required | Every key of the fabric is made from its password, which must be stored as plain text and have 16 characters or more. Whoever has the password controls the devices, and changing it loses them all until they are reset and paired again. |
+
+`/protocol/matter/node` is a device on the fabric:
+
+| Property | Values | Default | Description |
+| --- | --- | --- | --- |
+| `controller` | controller name | required | The fabric that the device belongs to. |
+| `address` | `"[address%interface]:port"` | required | The device's IPv6 address, in quotes. A link-local address needs the interface. The port is 5540 if left out. |
+| `code` | string | | The setup code: 11 or 21 digits, or the text of the QR code (`MT:...`), in quotes. It is cleared once the device has joined. |
+| `node-id` | number | | The device's identifier on the fabric, set when it joins. Save the configuration then: without it the device has to be reset and paired again. |
+
+| Command | Description |
+| --- | --- |
+| `/protocol/matter/read node=<name> [endpoint=] [cluster=] [attribute=]` | Print attributes as `endpoint/cluster/attribute = value`. What is left out matches everything. |
+| `/protocol/matter/write node=<name> endpoint= cluster= attribute= value= [signed=yes]` | Write one attribute. Set `signed` when the attribute is a signed number, such as a temperature. |
+| `/protocol/matter/invoke node=<name> endpoint= cluster= command= [signed=yes] [<field>...]` | Send a command, with its fields in order. `signed` makes its whole numbers signed. |
+
+```
+/secret/add name=fabric password="a long password of your own"
+/protocol/matter/controller/add name=home secret=fabric
+/protocol/matter/node/add name=lamp controller=home address="[fe80::1234%eth0]" code="3497-011-2332"
+/protocol/matter/invoke node=lamp endpoint=1 cluster=6 command=2
+/protocol/matter/read node=lamp endpoint=1 cluster=6 attribute=0
+```
+
 ### Linux kernel data plane (`/system/linux`, `/system/netlink`)
 
 Linux builds without the in-tree IP stack let the kernel forward. OpenWatt mirrors its
