@@ -157,11 +157,12 @@ protected:
             _http_server.remove_uri_handler(HTTPMethodSet.any, &begin_request);
             _registered = false;
         }
-        if (_handle != 0)
+        if (_upload)
         {
-            ota_abort(_handle);
-            _handle = 0;
-            end_indication(_upgrading);
+            // the session must not deliver the rest to an updater that may be gone
+            Stream stream = _upload;
+            abort_upload();
+            stream.destroy();
         }
         return CompletionStatus.complete;
     }
@@ -178,6 +179,7 @@ private:
     uint _max_fail;
     bool _registered;
     Indication _upgrading;
+    Stream _upload;
     uint _handle;
     size_t _total;
     size_t _received;
@@ -192,9 +194,32 @@ private:
             restart();
     }
 
+    // whatever cuts a request short, its session closes the stream
+    void upload_state_change(ActiveObject, StateSignal signal)
+    {
+        if (signal != StateSignal.offline)
+            return;
+        log.warning("upload cut short at ", _received, "/", _total, " bytes");
+        abort_upload();
+    }
+
+    void abort_upload()
+    {
+        ota_abort(_handle);
+        end_upload();
+        end_indication(_upgrading);
+    }
+
+    void end_upload()
+    {
+        _upload.unsubscribe(&upload_state_change);
+        _upload = null;
+        _handle = 0;
+    }
+
     StreamingChunkHandler begin_request(ref const HTTPMessage req, ref Stream stream)
     {
-        if (_handle != 0)
+        if (_upload)
             return reject(stream, req, 503, "OTA already in progress");
 
         size_t partition = ota_partition_size();
@@ -210,6 +235,8 @@ private:
             return reject(stream, req, 500, "ota_begin failed");
         }
 
+        _upload = stream;
+        stream.subscribe(&upload_state_change);
         _upgrading = indicate(Gesture.upgrading);
         _total = req.contentLength;
         _received = 0;
@@ -230,9 +257,7 @@ private:
             if (err != 0)
             {
                 log.error("ota_write failed: ", err);
-                ota_abort(_handle);
-                _handle = 0;
-                end_indication(_upgrading);
+                abort_upload();
                 send_response(stream, req, 500, "ota_write failed");
                 return -1;
             }
@@ -255,7 +280,7 @@ private:
         if (final_chunk)
         {
             int err = ota_end(_handle);
-            _handle = 0;
+            end_upload();
             if (err != 0)
             {
                 immutable message = err == ota_activation_unknown
@@ -308,6 +333,7 @@ nothrow @nogc:
 
 version (unittest):
 
+import manager.panel : indicating;
 import urt.array : Array;
 import urt.mem.pagepool : Page, page_free;
 import urt.string.format : tconcat;
@@ -361,6 +387,7 @@ public void test_ota(Application app)
     }
 
     test_binding();
+    test_interrupted_upload();
 }
 
 private:
@@ -369,7 +396,7 @@ struct Staged
 {
     uint handle, last;
     size_t size, received;
-    bool bootable;
+    bool bootable, fail_write;
 }
 
 __gshared Staged g_staged;
@@ -395,7 +422,7 @@ int ota_begin(size_t image_size, ref uint handle)
 
 int ota_write(uint handle, const(ubyte)[] data)
 {
-    if (!handle || handle != g_staged.handle)
+    if (!handle || handle != g_staged.handle || g_staged.fail_write)
         return -1;
     g_staged.received += data.length;
     return 0;
@@ -523,4 +550,102 @@ void test_binding()
     server.destroy();
     other.destroy();
     settle();
+}
+
+void test_interrupted_upload()
+{
+    import apps.automation : Automation;
+
+    enum head = "PUT /ota HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\n";
+    enum Cut { client, fault, updater_disabled, updater_changed, server_changed, server_cleared, updater_destroyed, server_disabled, server_destroyed }
+
+    foreach (cut; Cut.min .. cast(Cut)(Cut.max + 1))
+    {
+        HTTPServer server = serve("ota-test-http");
+        HTTPServer other = serve("ota-test-other");
+        HTTPServer bound = server;
+        // the reboot an accepted image schedules must never come
+        OTAUpdater updater = Collection!OTAUpdater().create("ota-test", ObjectFlags.none, NamedArgument("http-server", server), NamedArgument("uri", "/ota"), NamedArgument("reboot-delay", 3600.seconds));
+        settle();
+        assert(updater.running);
+
+        Line first = connect(server, tconcat(head, "abcd"));
+        assert(g_staged.handle && g_staged.received == 4 && indicating(updater._upgrading));
+
+        // one refused beside it takes nothing from it, coming or going
+        Line second = connect(server, tconcat(head, "wxyz"));
+        assert(second.output[].startsWith("HTTP/1.1 503 "));
+        settle();
+        assert(Collection!Line().item_count == 1 && g_staged.handle && g_staged.received == 4);
+
+        final switch (cut)
+        {
+            case Cut.client:
+                first.destroy();
+                break;
+            case Cut.fault:
+                g_staged.fail_write = true;
+                first.receive("ef");
+                assert(first.output[].startsWith("HTTP/1.1 500 "));
+                break;
+            case Cut.updater_disabled:
+                updater.disabled = true;
+                Collection!OTAUpdater().update_all();
+                break;
+            case Cut.updater_changed:
+                updater.uri = "/ota";
+                break;
+            case Cut.server_changed:
+                updater.http_server = bound = other;
+                break;
+            case Cut.server_cleared:
+                updater.reset("http-server");
+                break;
+            case Cut.updater_destroyed:
+                updater.destroy();
+                break;
+            case Cut.server_disabled:
+                server.disabled = true;
+                break;
+            case Cut.server_destroyed:
+                server.destroy();
+                break;
+        }
+        assert(!g_staged.handle && !g_staged.bootable, "the staged image outlives its upload");
+
+        if (cut < Cut.updater_destroyed)
+        {
+            assert(!indicating(updater._upgrading));
+            updater.disabled = false;
+            if (cut == Cut.server_cleared)
+            {
+                Collection!OTAUpdater().update_all();
+                assert(!updater.running);
+                updater.http_server = bound = other;
+            }
+            foreach (_; 0 .. 4)
+                Collection!OTAUpdater().update_all();
+            Line next = connect(bound, tconcat(head, "abcd"));
+            assert(g_staged.handle, "an upload cut short refuses the next");
+            first.receive("ef");
+            assert(g_staged.received == 4, "bytes of the upload cut short reach the next");
+            next.receive("efghij");
+            assert(next.output[].startsWith("HTTP/1.1 200 ") && g_staged.bootable && !g_staged.handle);
+            foreach (reboot; Collection!Automation().values)
+                reboot.destroy();
+            Collection!Automation().update_all();
+            next.destroy();
+            assert(g_staged.bootable);
+            end_indication(updater._upgrading);
+        }
+        assert(cut == Cut.fault || !first.running, "the connection outlives the updater it feeds");
+        assert(bound is server || !claimed(server), "the old server keeps the route");
+        if (cut != Cut.updater_destroyed)
+            updater.destroy();
+        if (cut != Cut.server_destroyed)
+            server.destroy();
+        other.destroy();
+        settle();
+        assert(Collection!Line().item_count == 0);
+    }
 }

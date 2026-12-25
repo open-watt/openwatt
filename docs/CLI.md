@@ -1792,6 +1792,10 @@ On supported platforms, `reboot-delay` sets the delay between a successful uploa
 the reboot. It defaults to `500ms`. Use `0s` for an immediate reboot. Negative delays
 are rejected when setting or restoring the configuration.
 
+One upload runs at a time, and another is answered 503. An upload cut short, or one in progress when the
+updater or its HTTP server stops, is discarded. A retry can start once the server has noticed that the
+client is gone. After a stop, the updater and its HTTP server must both be running again first.
+
 ### `/automation`
 
 A rule that runs a console script when a signal fires (see [AUTOMATION.md](AUTOMATION.md)).
