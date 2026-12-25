@@ -46,6 +46,7 @@ enum NDOption : ubyte
     prefix_info      = 3,
     redirected_hdr   = 4,
     mtu              = 5,
+    route_info       = 24,
 }
 
 
@@ -234,6 +235,12 @@ void on_router_advert(ref IPStack stack, ref const IPv6Header ip, const(ubyte)[]
                 if (length == 32)
                     ra_prefix(stack, station, options[0 .. 32], now);
                 break;
+            case NDOption.route_info:
+                uint lifetime;
+                IPv6NetworkAddress destination;
+                if (read_route_info(options[0 .. length], destination, lifetime))
+                    ra_route(station, destination, router, lifetime, now);
+                break;
             default:
                 break;
         }
@@ -345,6 +352,7 @@ private:
 enum ubyte max_rtr_solicitations     = 3;
 enum Duration rtr_solicitation_interval = 4.seconds;
 enum Duration dad_window             = 1.seconds;
+enum size_t max_routes               = 16;
 enum uint max_lifetime_s             = 0x00FF_FFFF;     // clamp; routers re-advertise long before this
 enum Duration valid_floor            = 7200.seconds;    // RFC 4862 5.5.3(e): unauthenticated RAs cannot cut below this
 
@@ -443,6 +451,12 @@ void ra_route(EthernetStation iface, IPv6NetworkAddress destination, IPv6Addr ga
     }
     if (lifetime == 0)
         return;
+    // each is an object, and any host on the link can advertise
+    if (_slaac_routes.length >= max_routes)
+    {
+        log.warning("ignoring route ", destination, " from ", gateway, ": too many already");
+        return;
+    }
 
     SlaacRoute state;
     state.destination = destination;
@@ -459,7 +473,7 @@ void ra_route(EthernetStation iface, IPv6NetworkAddress destination, IPv6Addr ga
     if (gateway == IPv6Addr.any)
         log.info("on-link ", destination, " on ", iface.name, " (lifetime ", lifetime, "s)");
     else
-        log.info("default route via ", gateway, " on ", iface.name, " (lifetime ", lifetime, "s)");
+        log.info("route to ", destination, " via ", gateway, " on ", iface.name, " (lifetime ", lifetime, "s)");
 }
 
 IPv6Route create_slaac_route(EthernetStation iface, IPv6NetworkAddress destination, IPv6Addr gateway)
@@ -475,6 +489,24 @@ void remove_slaac_route(size_t index)
     if (IPv6Route route = _slaac_routes[index].route.get)
         route.destroy();
     _slaac_routes.removeSwapLast(index);
+}
+
+// RFC 4191 2.3
+bool read_route_info(const(ubyte)[] option, out IPv6NetworkAddress destination, out uint lifetime)
+{
+    size_t given = option.length - 8;
+    ubyte prefix_length = option[2];
+    if (prefix_length > 128 || given * 8 < prefix_length || given > 16)
+        return false;
+    // TODO: honour the preference between two routers for one destination; the reserved value voids the option
+    if ((option[3] & 0x18) == 0x10)
+        return false;
+    align(ushort.sizeof) ubyte[16] prefix = 0;
+    prefix[0 .. given] = option[8 .. $];
+    destination = IPv6NetworkAddress(load_ipv6_address(prefix.ptr), prefix_length);
+    destination.addr = destination.get_network;
+    lifetime = min(option[4 .. 8].bigEndianToNative!uint, max_lifetime_s);
+    return !destination.addr.is_link_local && !destination.addr.is_multicast;
 }
 
 void ra_prefix(ref IPStack stack, EthernetStation iface, const(ubyte)[] option, MonoTime now)
@@ -887,4 +919,24 @@ unittest
     options[16] = NDOption.source_link_addr;
     assert(!valid_options(options[]));
     assert(find_option(options[], NDOption.target_link_addr) == mac.b[]);
+
+    // a route is given in as many eights as its prefix needs, or more
+    ubyte[24] route = [NDOption.route_info, 2, 64, 0, 0, 0, 7, 8, 0xFD, 0, 0, 1, 0, 2, 0, 3, 0xFF, 0, 0, 0, 0, 0, 0, 0];
+    IPv6NetworkAddress destination;
+    uint lifetime;
+    foreach (length; 0 .. 3)
+    {
+        bool whole = length > 0;
+        assert(read_route_info(route[0 .. 8 + length * 8], destination, lifetime) == whole);
+        if (whole)
+            assert(destination == IPv6NetworkAddress(IPv6Addr(0xFD00, 1, 2, 3, 0, 0, 0, 0), 64) && lifetime == 0x708);
+    }
+    route[2] = 0;
+    route[4] = 0xFF;
+    assert(read_route_info(route[0 .. 8], destination, lifetime) && destination.prefix_len == 0 && lifetime == max_lifetime_s);
+    route[2] = 129;
+    assert(!read_route_info(route[], destination, lifetime));
+    route[2] = 64;
+    route[3] = 0x10;
+    assert(!read_route_info(route[], destination, lifetime));
 }

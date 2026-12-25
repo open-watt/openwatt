@@ -180,6 +180,20 @@ nothrow @nogc:
         mark_set!(typeof(this), "dns")();
     }
 
+    // Tells hosts that this node is the way to a /64 on another of its links, or no longer is, for IPv6NetworkAddress().
+    // A host holds one router lifetime for each router, so what sits beside a service for its link gives it the route, and
+    // does not advertise for itself.
+    final void set_route(IPv6NetworkAddress value)
+    {
+        debug assert(value.prefix_len == 64 || value.prefix_len == 0);
+        if (_routes[0] == value)
+            return;
+        _routes[1] = _routes[0];
+        _routes[0] = value;
+        _initial_left = max_initial_rtr_adverts;
+        solicited();
+    }
+
     // RFC 4861 6.2.6: a solicited advertisement is delayed at random and never within MIN_DELAY_BETWEEN_RAS of the last
     final void solicited()
     {
@@ -196,7 +210,7 @@ nothrow @nogc:
 protected:
 
     override bool validate() const pure
-        => _iface !is null && (_pool !is null || _static_prefix.prefix_len == 64)
+        => _iface !is null && (_pool !is null || _static_prefix.prefix_len == 64 || _routes[0].prefix_len == 64)
            && (_router_lifetime == Duration.zero || _router_lifetime >= _interval)
            && _preferred_lifetime <= _valid_lifetime;
 
@@ -234,7 +248,7 @@ protected:
         s.subscribe(&iface_state_change);
         _subscribed = true;
 
-        log.info("advertising ", _prefix, " on ", s.name, " every ", _interval.as!"seconds", "s");
+        log.info("advertising ", _prefix.prefix_len ? _prefix : _routes[0], " on ", s.name, " every ", _interval.as!"seconds", "s");
 
         _initial_left = max_initial_rtr_adverts;
         MonoTime now = getTime();
@@ -246,14 +260,8 @@ protected:
     override CompletionStatus shutdown()
     {
         g_app.cancel(&on_timer);
-        if (_subscribed)
-        {
-            _station.unsubscribe(&iface_state_change);
-            _subscribed = false;
-        }
-
         EthernetStation s = _station.get;
-        if (_prefix.prefix_len)
+        if (_subscribed)
         {
             MonoTime now = getTime();
             if (s && s.link_up)
@@ -263,7 +271,12 @@ protected:
                 send_ra(s, now, 0, true);
             }
             if (s)
-                slaac_withdraw(get_module!IPModule.stack, s, _prefix, now);
+            {
+                s.unsubscribe(&iface_state_change);
+                if (_prefix.prefix_len)
+                    slaac_withdraw(get_module!IPModule.stack, s, _prefix, now);
+            }
+            _subscribed = false;
             if (IPv6Pool p = _lease.get)
             {
                 p.unsubscribe(&pool_state_change);
@@ -300,6 +313,7 @@ private:
     ObjectRef!IPv6Pool _lease;
     IPv6NetworkAddress _static_prefix;
     IPv6NetworkAddress _prefix;
+    IPv6NetworkAddress[2] _routes;              // the one advertised, and the last, which the next few advertisements withdraw
     Duration _interval;
     Duration _router_lifetime;
     Duration _valid_lifetime;
@@ -353,13 +367,15 @@ private:
         if (IPv6Pool p = _lease.get)
             p.bounds(_preferred_until, _valid_until);
         send_ra(s, now, cast(ushort)_router_lifetime.as!"seconds", false);
-        slaac_apply(get_module!IPModule.stack, s, _prefix, capped(_valid_lifetime, _valid_until, now), capped(_preferred_lifetime, _preferred_until, now), now);
+        if (_prefix.prefix_len)
+            slaac_apply(get_module!IPModule.stack, s, _prefix, capped(_valid_lifetime, _valid_until, now), capped(_preferred_lifetime, _preferred_until, now), now);
         long max_ms = _interval.as!"msecs";
         long min_ms = max_ms >= 9000 ? max_ms / 3 : max_ms;
         Duration next = (min_ms + rand() % (max_ms - min_ms + 1)).msecs;
         if (_initial_left)
         {
-            --_initial_left;
+            if (--_initial_left == 0)
+                _routes[1] = IPv6NetworkAddress();
             if (next > max_initial_interval)
                 next = max_initial_interval;
         }
@@ -384,9 +400,9 @@ private:
         uint valid = withdraw ? 0 : capped(_valid_lifetime, _valid_until, now);
         uint preferred = withdraw ? 0 : capped(_preferred_lifetime, _preferred_until, now);
 
-        align(size_t.sizeof) ubyte[IPv6Header.sizeof + 16 + 8 + 32 + 8 + 16 * 8] buffer = void;
+        align(size_t.sizeof) ubyte[IPv6Header.sizeof + 16 + 8 + 32 + 2 * 16 + 8 + 16 * 8] buffer = void;
         size_t dns_count = _dns.length > 8 ? 8 : _dns.length;
-        size_t message_length = 16 + 8 + 32 + (dns_count ? 8 + 16 * dns_count : 0);
+        size_t message_length = 16 + 8 + (_prefix.prefix_len ? 32 : 0) + (_routes[0].prefix_len ? 16 : 0) + (_routes[1].prefix_len ? 16 : 0) + (dns_count ? 8 + 16 * dns_count : 0);
 
         auto header = cast(IPv6Header*)buffer.ptr;
         header.ver_tc_flow[] = 0;
@@ -410,14 +426,31 @@ private:
         option[2 .. 8] = s.mac.b[];
         option += 8;
 
-        option[0] = NDOption.prefix_info;
-        option[1] = 4;
-        option[2] = 64;
-        option[3] = 0xC0;
-        storeBigEndian(cast(uint*)(option + 4), valid);
-        storeBigEndian(cast(uint*)(option + 8), preferred);
-        store_ipv6_address(option + 16, _prefix.addr);
-        option += 32;
+        if (_prefix.prefix_len)
+        {
+            option[0] = NDOption.prefix_info;
+            option[1] = 4;
+            option[2] = 64;
+            option[3] = 0xC0;
+            storeBigEndian(cast(uint*)(option + 4), valid);
+            storeBigEndian(cast(uint*)(option + 8), preferred);
+            store_ipv6_address(option + 16, _prefix.addr);
+            option += 32;
+        }
+
+        foreach (i, ref route; _routes)
+        {
+            if (!route.prefix_len)
+                continue;
+            option[0] = NDOption.route_info;
+            option[1] = 2;
+            option[2] = 64;
+            if (i == 0 && !withdraw)
+                storeBigEndian(cast(uint*)(option + 4), cast(uint)(_interval.as!"seconds" * 3));
+            foreach (w; 0 .. 4)
+                storeBigEndian(cast(ushort*)(option + 8) + w, route.addr.s[w]);
+            option += 16;
+        }
 
         if (dns_count)
         {
