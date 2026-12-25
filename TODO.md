@@ -3204,4 +3204,5 @@ report, tuya-datapoint, read-response and priming paths.
 
 - **Matter controller**: check the device attestation certificate; send timed requests, which locks need;
   use the retry intervals a sleepy device asks for; run the curve work in slices on slow chips, where
-  connecting blocks the main loop.
+  connecting blocks the main loop; look again as soon as a device announces itself, not at the next retry;
+  give Wi-Fi devices their network over Bluetooth, as Thread devices get theirs.

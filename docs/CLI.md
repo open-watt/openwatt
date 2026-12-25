@@ -775,7 +775,7 @@ A BLE interface is one Bluetooth LE radio. It scans for advertisements, which fe
 | --- | --- | --- | --- | --- |
 | `port` | read/write | `0` to radio count | `0` | Platform radio index. |
 | `max-in-flight` | read/write | `1` to `255` | `4` | Concurrent unacknowledged frames; must be non-zero. |
-| `background-scan` | read/write | `yes`/`no` | `yes`, but `no` on boards with an 802.15.4 radio | Scan all the time. With `no`, the radio scans only while something needs it: a client looking for its peer, or a Tesla vehicle scanner. |
+| `background-scan` | read/write | `yes`/`no` | `yes`, but `no` on boards with an 802.15.4 radio | Scan all the time. With `no`, the radio scans only while something needs it: a client looking for its peer, a Matter node looking for its device, or a Tesla vehicle scanner. |
 
 The ESP32-C5 and C6 have one radio for Bluetooth, Thread, Zigbee and WiFi, and lose
 many Thread frames while they scan. A Tesla vehicle scanner keeps them scanning, and
@@ -1674,8 +1674,9 @@ the previous one. Use `min` for minutes (`30min`); a bare `m` suffix denotes met
 ### `/protocol/matter/*`
 
 OpenWatt as a Matter controller: it adds devices to a fabric of its own over IPv6, and reads, writes
-and commands them. The device must already be on the network and in pairing mode. The maker's
-certificate in the device is not checked, so pair only devices you hold.
+and commands them. The device must be in pairing mode, and either on the network already or a Thread
+device in reach of Bluetooth. The maker's certificate in the device is not checked, so pair only
+devices you hold.
 
 `/protocol/matter/controller` owns the fabric and UDP port 5540:
 
@@ -1683,6 +1684,7 @@ certificate in the device is not checked, so pair only devices you hold.
 | --- | --- | --- | --- |
 | `secret` | `/secret` name | required | Every key of the fabric is made from its password, which must be stored as plain text and have 16 characters or more. Whoever has the password controls the devices, and changing it loses them all until they are reset and paired again. |
 | `interface` | interface name | | The network to find devices on by mDNS. Needs a running `/protocol/mdns/server` that covers it. |
+| `bluetooth` | interface name | | The Bluetooth interface to reach devices through that have no network yet. |
 
 `/protocol/matter/node` is a device on the fabric:
 
@@ -1691,6 +1693,7 @@ certificate in the device is not checked, so pair only devices you hold.
 | `controller` | controller name | required | The fabric that the device belongs to. |
 | `address` | `"[address%interface]:port"` | | The device's IPv6 address, in quotes. A link-local address needs the interface. The port is 5540 if left out. Leave the address out to find the device each time on the controller's `interface`, by its setup code until it has joined. |
 | `code` | string | | The setup code: 11 or 21 digits, or the text of the QR code (`MT:...`), in quotes. It is cleared once the device has joined. |
+| `network` | `/secret` name | | The Thread network to add the device to, for a device that has none. The secret holds the network's active dataset in hex digits, and allows the `thread` service. The device is paired over the controller's `bluetooth`, joins the network, and must then be found on the controller's `interface` through the network's border router. Not used once the device has joined. |
 | `node-id` | number | | The device's identifier on the fabric, set when it joins. Save the configuration then: without it the device has to be reset and paired again. |
 | `last-failure` | read-only | | Why the device could not be reached, kept while the next attempt runs. A search that finds nothing does not replace what went wrong with the device itself. Empty once the node is running. |
 
@@ -1707,6 +1710,13 @@ certificate in the device is not checked, so pair only devices you hold.
 /protocol/matter/node/add name=lamp controller=home code="3497-011-2332"
 /protocol/matter/invoke node=lamp endpoint=1 cluster=6 command=2
 /protocol/matter/read node=lamp endpoint=1 cluster=6 attribute=0
+```
+
+A Thread device that is new, or has been reset, is given a network as it is paired:
+
+```
+/protocol/matter/controller/set home bluetooth=ble1
+/protocol/matter/node/add name=switch controller=home code="3497-011-2332" network=mesh
 ```
 
 ### Linux kernel data plane (`/system/linux`, `/system/netlink`)

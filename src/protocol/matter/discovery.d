@@ -45,8 +45,10 @@ nothrow @nogc:
         start(link, w, DNSType.PTR, handler);
     }
 
-    void find_node(BaseInterface link, ref const ubyte[8] fabric, ulong node, Handler handler)
+    // `timeout` is for a node that is still joining the network.
+    void find_node(BaseInterface link, ref const ubyte[8] fabric, ulong node, Handler handler, Duration timeout = answer_timeout)
     {
+        _timeout = timeout;
         ByteWriter w = ByteWriter(_name);
         write_node_name(w, fabric, node);
         start(link, w, DNSType.SRV, handler);
@@ -66,6 +68,7 @@ private:
     BaseInterface _link;
     Handler _handler;
     DNSType _type;
+    Duration _timeout = answer_timeout;
     ushort _port;
     uint _instance;
     const(uint)[] _skip;
@@ -85,7 +88,7 @@ private:
     {
         mdns.cancel(_request);
         _type = type;
-        _request = mdns.request(_name[0 .. _length], type, _link, type == DNSType.AAAA ? address_timeout : answer_timeout, &on_result);
+        _request = mdns.request(_name[0 .. _length], type, _link, type == DNSType.AAAA ? address_timeout : _timeout, &on_result);
         if (!_request)
             _handler(null);
     }

@@ -967,6 +967,12 @@
     <DCompile Include="src\protocol\matter\binding.d">
       <Filter>src\protocol\matter</Filter>
     </DCompile>
+    <DCompile Include="src\protocol\matter\bluetooth.d">
+      <Filter>src\protocol\matter</Filter>
+    </DCompile>
+    <DCompile Include="src\protocol\matter\btp.d">
+      <Filter>src\protocol\matter</Filter>
+    </DCompile>
     <DCompile Include="src\protocol\matter\case_.d">
       <Filter>src\protocol\matter</Filter>
     </DCompile>

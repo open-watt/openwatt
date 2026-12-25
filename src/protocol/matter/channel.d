@@ -81,7 +81,8 @@ nothrow @nogc:
     MessageHandler on_message;
 
     // Starts afresh without encryption, for the handshake that agrees keys.
-    bool open()
+    // A transport that is `lossless` needs no repeats and no acknowledgements.
+    bool open(bool lossless = false)
     {
         ubyte[14] random = void;
         if (!_packet)
@@ -89,6 +90,7 @@ nothrow @nogc:
         if (!_packet || !crypto_random_bytes(random))
             return false;
         reset(0, 0);
+        _lossless = lossless;
         _local_node = load!ulong(random, 0) >> 1 | 1;
         _counter = load!uint(random, 8) >> 4;
         _exchange = load!ushort(random, 12);
@@ -139,12 +141,12 @@ nothrow @nogc:
         }
         _continue = false;
         _ack_owed = false;
-        const(ubyte)[] sent = encode(_packet, _exchange, ExchangeFlag.initiator | ExchangeFlag.reliable | (_answering ? ExchangeFlag.ack : 0),
+        const(ubyte)[] sent = encode(_packet, _exchange, ExchangeFlag.initiator | (_lossless ? 0 : ExchangeFlag.reliable) | (_answering ? ExchangeFlag.ack : 0),
                                       _ack, protocol, opcode, length);
         _start = cast(ushort)(header_space - _header);
         _length = cast(ushort)sent.length;
         _open = true;
-        _tries = 1;
+        _tries = _lossless ? 0 : 1;
         _backoff = retry_interval;
         _pending = _counter;
         _response_deadline = now + channel_response_timeout;
@@ -193,7 +195,7 @@ nothrow @nogc:
         }
         message.payload = packet[at .. $];
 
-        const bool reliable = (flags & ExchangeFlag.reliable) != 0;
+        const bool reliable = !_lossless && (flags & ExchangeFlag.reliable);
         const bool fresh = accept(counter);
         // the peer may move, but a late packet from its old address must not move it back
         if (fresh && _local_session && counter == _peer_counter)
@@ -293,12 +295,13 @@ private:
     uint _peer_seen;            // which of the 32 counters before that have been used
     bool _peer_synced;
 
+    bool _lossless;
     bool _open;
     bool _continue;             // the exchange goes on if the handler sends
     bool _ack_owed;
     bool _answering;            // our next message has the acknowledgement again, in case the first was lost
     ushort _exchange;
-    ubyte _tries;               // 0 once acknowledged
+    ubyte _tries;               // 0 once acknowledged, or when there is nothing to wait for
     ubyte _header;
     ushort _start, _length;
     uint _ack;

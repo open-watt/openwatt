@@ -517,3 +517,27 @@ unittest
     d.channel.send(Protocol.interaction, IMOpcode.invoke, 3, d.now);
     assert(d.packets == before_closing && !d.channel.busy);
 }
+
+unittest
+{
+    // over a transport that loses nothing, there are no repeats and no acknowledgements
+    TestDevice d;
+    d.start();
+    assert(d.channel.open(true));
+    d.channel.send(Protocol.secure_channel, SecureOpcode.pbkdf_request, 3, d.now);
+    assert(d.request_flags == TestDevice.opens);
+    MonoTime when;
+    assert(d.channel.next_deadline(when) && when == d.now + channel_response_timeout);
+    d.now += 20.seconds;
+    assert(d.channel.tick(d.now) && d.packets == 1);
+    // a device that asks for an acknowledgement all the same does not get one
+    d.answer(Protocol.secure_channel, SecureOpcode.pbkdf_response, null, TestDevice.reliable);
+    assert(d.delivered == 1 && d.packets == 1 && !d.channel.busy);
+    d.channel.send(Protocol.secure_channel, SecureOpcode.pake1, 3, d.now);
+    assert(d.request_flags == TestDevice.opens && d.packets == 2);
+    assert(!d.channel.tick(d.now + channel_response_timeout));
+    // and a network is a network again
+    assert(d.channel.open());
+    d.channel.send(Protocol.secure_channel, SecureOpcode.sigma1, 3, d.now);
+    assert(d.request_flags == (TestDevice.opens | TestDevice.reliable));
+}

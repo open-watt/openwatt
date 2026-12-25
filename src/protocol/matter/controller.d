@@ -5,6 +5,7 @@ version (matter):
 import urt.array;
 import urt.crypto.p256 : P256Point;
 import urt.crypto.random;
+import urt.encoding : hex_decode;
 import urt.inet;
 import urt.lifetime : move;
 import urt.mem;
@@ -15,8 +16,16 @@ import urt.time;
 import manager : g_app;
 import manager.base;
 import manager.collection;
+import manager.features : has;
 import manager.secret : Secret, secure_zero;
 
+static if (has!"ble")
+{
+    import urt.driver.wpan : num_wpan;
+
+    import protocol.ble.iface : BLEInterface;
+    import protocol.matter.bluetooth;
+}
 import protocol.matter.case_;
 import protocol.matter.channel;
 import protocol.matter.discovery;
@@ -36,7 +45,8 @@ nothrow @nogc:
 final class MatterController : ActiveObject
 {
     alias Properties = AliasSeq!(Prop!("secret", secret),
-                                 Prop!("interface", iface));
+                                 Prop!("interface", iface),
+                                 Prop!("bluetooth", bluetooth));
 nothrow @nogc:
 
     enum type_name = "matter";
@@ -73,6 +83,26 @@ nothrow @nogc:
             return;
         _iface = value;
         mark_set!(typeof(this), "interface")();
+    }
+
+    // How to reach a new device that a node adds to a network.
+    final inout(BaseInterface) bluetooth() inout pure
+        => _bluetooth.get;
+    final const(char)[] bluetooth(BaseInterface value)
+    {
+        static if (has!"ble")
+        {
+            if (value && !dyn_cast!BLEInterface(value))
+                return "Not a Bluetooth interface";
+            if (_bluetooth.get !is value)
+            {
+                _bluetooth = value;
+                mark_set!(typeof(this), "bluetooth")();
+            }
+            return null;
+        }
+        else
+            return "This build has no Bluetooth";
     }
 
 protected:
@@ -131,6 +161,7 @@ private:
     ObjectRef!Secret _secret;
     UDPEndpoint* _endpoint;
     ObjectRef!BaseInterface _iface;
+    ObjectRef!BaseInterface _bluetooth;
     Fabric _fabric;
     ushort _session;
 
@@ -162,6 +193,7 @@ final class MatterNode : ActiveObject
     alias Properties = AliasSeq!(Prop!("controller", controller),
                                  Prop!("address", address),
                                  Prop!("code", code),
+                                 Prop!("network", network),
                                  Prop!("node-id", node_id),
                                  Elem!("last-failure", String, ReadOnly));
 nothrow @nogc:
@@ -187,6 +219,7 @@ nothrow @nogc:
     {
         if (_controller.get is value)
             return;
+        pause_scan(Duration.zero);
         _controller = value;
         mark_set!(typeof(this), "controller")();
         restart();
@@ -227,6 +260,21 @@ nothrow @nogc:
         if (!_node_id)
             restart();
         return null;
+    }
+
+    // The dataset of the Thread network to add a new device to. Without one, the device must be on a network already.
+    final inout(Secret) network() inout pure
+        => _network.get;
+    final void network(Secret value)
+    {
+        if (_network.get is value)
+            return;
+        _network = value;
+        _code_refused = false;
+        mark_set!(typeof(this), "network")();
+        set_last_failure(null);
+        if (!_node_id)
+            restart();
     }
 
     final ulong node_id() const pure
@@ -279,7 +327,12 @@ nothrow @nogc:
 protected:
 
     override bool validate() const pure
-        => _controller.get !is null && (_address.family == AddressFamily.ipv6 || _controller.get.iface) && (_node_id || (_passcode && !_code_refused));
+    {
+        const controller = _controller.get;
+        if (!controller || (_address.family != AddressFamily.ipv6 && !controller.iface))
+            return false;
+        return _node_id || (_passcode && !_code_refused && (!_network.get || (controller.bluetooth && controller.iface)));
+    }
 
     override const(char)[] status_detail() const pure
     {
@@ -296,6 +349,10 @@ protected:
                 return "Looking for the device";
             case Step.parameters, Step.hashing, Step.pake, Step.proof, Step.arm, Step.signing_request, Step.root, Step.certificate:
                 return "Pairing";
+            case Step.add_network, Step.join_network:
+                return "Giving the device its network";
+            case Step.appearing:
+                return "Waiting for the device to join the network";
             case Step.sigma1, Step.sigma3, Step.complete:
                 return "Connecting";
             case Step.failed:
@@ -310,7 +367,9 @@ protected:
             if (!_controller.get || !_controller.get.running)
                 return CompletionStatus.continue_;
             _fabric = _controller.get.fabric.id;
-            if (_address.family == AddressFamily.ipv6)
+            if (_network.get && !_node_id)
+                begin_bluetooth();
+            else if (_address.family == AddressFamily.ipv6)
                 begin(_address);
             else
                 search();
@@ -323,6 +382,7 @@ protected:
     override CompletionStatus shutdown()
     {
         g_app.cancel(&on_timer);
+        pause_scan(Duration.zero);
         _channel.close();
         _silence = 0;
         release();
@@ -354,6 +414,7 @@ private:
         searching,
         parameters, hashing, pake, proof,               // PASE
         arm, signing_request, root, certificate,        // joining the fabric
+        add_network, join_network, appearing,           // only over Bluetooth
         sigma1, sigma3,                                 // CASE
         complete,
         ready,
@@ -361,6 +422,13 @@ private:
     }
 
     enum fail_safe_seconds = 60;
+    enum network_fail_safe_seconds = 150;               // it also has to join, and be found
+    enum network_timeout = 60.seconds;
+    enum join_time = 45.seconds;                        // a Bluetooth sensor is taken for lost after 60
+
+    static immutable string controller_stopped = "The controller has stopped";
+    static immutable string no_interface = "The controller has no interface to look on";
+    static immutable string bad_dataset = "The network's secret is not the dataset of a Thread network";
     enum ushort test_vendor = 0xFFF1;
 
     struct Request
@@ -374,6 +442,7 @@ private:
     InetAddress _address;
     String _code;
     uint _passcode;
+    ObjectRef!Secret _network;
     bool _code_refused;     // by the device at `address`
     Array!uint _refused;    // instances that were found instead
     uint _instance;
@@ -385,6 +454,8 @@ private:
     ulong _new_node_id;     // while the device is joining
     P256Point _key;         // the device's, while it is joining
     Finder* _finder;
+    static if (has!"ble")
+        BluetoothLink* _link;
     Pase* _pase;
     Case* _case;
     Array!Request _requests;
@@ -397,7 +468,7 @@ private:
     {
         BaseInterface link = _controller.get.iface;
         if (!link || !link.running)
-            return fail("The controller has no interface to look on");
+            return fail(no_interface);
         enter(Step.searching);
         _finder = alloc!Finder();
         if (_node_id)
@@ -413,9 +484,9 @@ private:
     void on_found(const(InetAddress)* address)
     {
         if (!has_fabric)
-            return fail("The controller has stopped");
+            return fail(controller_stopped);
         if (!address)
-            return fail(_node_id ? "The device is not on the network" : _refused.empty ? "No device with this setup code is in pairing mode" : "The setup code is wrong, or the device is not in pairing mode");
+            return fail(_step == Step.appearing ? "The device did not join the network" : _node_id ? "The device is not on the network" : not_found);
         const InetAddress peer = *address;
         _instance = _finder.instance;
         release();
@@ -425,19 +496,100 @@ private:
 
     void begin(InetAddress peer)
     {
+        pause_scan(Duration.zero);
         _channel.peer = peer;
-        if (_node_id)
+        if (_node_id || _step == Step.appearing)
             connect();
         else
             pair();
         arm_timer();
     }
 
+    const(char)[] not_found() const pure
+        => _refused.empty ? "No device with this setup code is in pairing mode" : "The setup code is wrong, or the device is not in pairing mode";
+
+    // A device without a network is paired over Bluetooth, and then looked for on the network we gave it.
+    void begin_bluetooth()
+    {
+        static if (has!"ble")
+        {
+            auto radio = dyn_cast!BLEInterface(_controller.get.bluetooth);
+            if (!radio || !radio.running)
+                return fail("The Bluetooth interface is not running");
+            // a device that has begun to join is out of reach for a while when it fails, so look for our own mistakes first
+            BaseInterface link = _controller.get.iface;
+            if (!link || !link.running)
+                return fail(no_interface);
+            ubyte[max_dataset] dataset = void;
+            const bool valid = read_dataset(dataset) != 0;
+            secure_zero(dataset);
+            if (!valid)
+                return fail(bad_dataset);
+            SetupCode code;
+            parse_setup_code(_code[], code);
+            enter(Step.searching);
+            _link = alloc!BluetoothLink();
+            if (!_link.open(radio, code, _refused[], not_found, &on_link, &on_link_message))
+                fail("The Bluetooth interface has too many users");
+        }
+    }
+
+    static if (has!"ble")
+    {
+        void on_link(const(char)[] failure)
+        {
+            if (!has_fabric)
+                return fail(controller_stopped);
+            // a device may have to leave Bluetooth to join the network
+            if (failure && _step == Step.join_network)
+                return await_device();
+            if (failure)
+                return fail(failure);
+            _instance = _link.instance;
+            log.info("found over Bluetooth");
+            pair();
+            arm_timer();
+        }
+
+        void on_link_message(ubyte[] packet)
+        {
+            if (!has_fabric)
+                return fail(controller_stopped);
+            if (packet.length <= max_packet && valid_packet(packet) && _channel.matches(packet))
+                receive(packet, _channel.peer);
+        }
+    }
+
+    void await_device()
+    {
+        release();
+        _channel.close();
+        if (!has_fabric)
+            return fail(controller_stopped);
+        BaseInterface link = _controller.get.iface;
+        if (!link || !link.running)
+            return fail(no_interface);
+        enter(Step.appearing);
+        _finder = alloc!Finder();
+        _finder.find_node(link, _controller.get.fabric.compressed, _new_node_id, &on_found, network_timeout);
+    }
+
+    // A device that is joining a network cannot get through to a radio that also scans for Bluetooth.
+    void pause_scan(Duration time)
+    {
+        static if (has!"ble")
+        {
+            auto c = _controller.get;
+            if (auto radio = num_wpan > 0 && c ? dyn_cast!BLEInterface(c.bluetooth) : null)
+                radio.pause_scan(cast(void*)this, time);
+        }
+    }
+
     void pair()
     {
         // the console reads numbers as doubles, which hold an identifier exactly when its low half is zero
         ubyte[8] random = 0;
-        if (!crypto_random_bytes(random[0 .. 4]) || !_channel.open())
+        if (!crypto_random_bytes(random[0 .. 4]) || !_channel.open(on_bluetooth))
             return fail("No random numbers");
         _new_node_id = .node_id(random);
         _local_session = _controller.get.new_session();
@@ -455,6 +607,14 @@ private:
              _case.sigma1(_controller.get.fabric, peer_id, _local_session, _channel.payload));
     }
 
+    bool on_bluetooth() const pure
+    {
+        static if (has!"ble")
+            return _link !is null;
+        else
+            return false;
+    }
+
     // Whether the controller is still on the fabric that we started with. Another secret makes it another fabric.
     bool has_fabric() const pure
         => _controller.get && _controller.get.running && _controller.get.fabric.id == _fabric;
@@ -467,12 +627,28 @@ private:
         if (_finder)
             free(_finder);
         _finder = null;
+        static if (has!"ble")
+        {
+            if (_link)
+                free(_link);
+            _link = null;
+        }
+        release_keys();
+    }
+
+    void release_keys()
+    {
         wipe(_pase);
         wipe(_case);
     }
 
     bool send_packet(ref const InetAddress peer, const(ubyte)[] packet)
     {
+        static if (has!"ble")
+        {
+            if (_link)
+                return _link.send(packet);
+        }
         auto c = _controller.get;
         return c && c.send(peer, packet);
     }
@@ -515,7 +691,13 @@ private:
             set_last_failure(reason);
             _reached = _step > Step.searching;
         }
+        static if (has!"ble")
+        {
+            if (_link)
+                _link.close();
+        }
         _channel.close();
+        pause_scan(Duration.zero);
         enter(Step.failed);
         if (_state == State.running)
             restart_deferred();
@@ -526,7 +708,12 @@ private:
         if (message.unsolicited)
         {
             if (message.protocol == Protocol.secure_channel && message.opcode == SecureOpcode.status)
-                fail("The device closed the session");
+            {
+                if (_step == Step.join_network)
+                    await_device();
+                else
+                    fail("The device closed the session");
+            }
             else if (message.protocol == Protocol.interaction && message.opcode == IMOpcode.report && _silence)
             {
                 _silent = getTime() + _silence.seconds;
@@ -558,7 +745,7 @@ private:
                 if (!_pase.keys(keys))
                     return fail("The device did not prove the setup code");
                 _channel.secure(keys, _local_session, _pase.peer_session, 0, 0);
-                release();
+                release_keys();
                 arm_fail_safe();
             }
             else
@@ -592,7 +779,7 @@ private:
                 output[0 .. 8] = invalid_parameter;
                 _channel.send(Protocol.secure_channel, SecureOpcode.status, 8, getTime());
                 // a short code may have found somebody else's device
-                if (_address.family == AddressFamily.ipv6)
+                if (!on_bluetooth && _address.family == AddressFamily.ipv6)
                     _code_refused = true;
                 else
                     _refused ~= _instance;
@@ -611,7 +798,7 @@ private:
     {
         ubyte[8] buffer = void;
         TLVWriter w = TLVWriter(buffer);
-        w.unsigned(0, fail_safe_seconds);
+        w.unsigned(0, on_bluetooth ? network_fail_safe_seconds : fail_safe_seconds);
         w.unsigned(1, 0);
         invoke(Step.arm, 0x30, 0x00, w);
     }
@@ -659,7 +846,7 @@ private:
         if (status)
         {
             log.warning("the device refused a commissioning command, with status ", status);
-            return fail("The device refused to join the fabric");
+            return fail(_step == Step.add_network || _step == Step.join_network ? "The device could not join the network" : "The device refused to join the fabric");
         }
 
         auto fabric = &_controller.get.fabric();
@@ -680,6 +867,27 @@ private:
             w.unsigned(4, test_vendor);
             invoke(Step.certificate, 0x3E, 0x06, w);
         }
+        else if (_step == Step.certificate && on_bluetooth)
+        {
+            ubyte[max_dataset] dataset = void;
+            const size_t length = read_dataset(dataset);
+            if (!length)
+                return fail(bad_dataset);
+            w.bytes(0, dataset[0 .. length]);
+            invoke(Step.add_network, 0x31, 0x03, w);
+            secure_zero(dataset);
+            secure_zero(buffer);
+        }
+        else if (_step == Step.add_network)
+        {
+            ubyte[max_dataset] dataset = void;
+            w.bytes(0, find_tlv(dataset[0 .. read_dataset(dataset)], dataset_name));
+            secure_zero(dataset);
+            pause_scan(join_time);
+            invoke(Step.join_network, 0x31, 0x06, w);
+        }
+        else if (_step == Step.join_network)
+            await_device();
         else if (_step == Step.certificate)
         {
             _channel.acknowledge_now();
@@ -696,6 +904,18 @@ private:
         }
         else
             fail("The device gave an answer we did not ask for");
+    }
+
+    size_t read_dataset(ref ubyte[max_dataset] dataset)
+    {
+        const secret = _network.get;
+        if (!secret || !secret.allow_service("thread") || secret.plaintext.length > 2 * max_dataset)
+            return 0;
+        const ptrdiff_t length = hex_decode(secret.plaintext, dataset[]);
+        if (length > 0 && find_tlv(dataset[0 .. length], dataset_name).length == 8 && find_tlv(dataset[0 .. length], dataset_key).length == 16)
+            return length;
+        secure_zero(dataset);
+        return 0;
     }
 
     void on_reply(ref Message message)
@@ -779,6 +999,8 @@ private:
         }
         else if (_channel.tick(now) && !(_silence && now >= _silent))
             arm_timer();
+        else if (_step == Step.join_network)
+            await_device();
         else
             fail("The device does not answer");
     }
@@ -786,6 +1008,22 @@ private:
 
 
 private:
+
+// of a Thread network, as a list of TLVs
+enum max_dataset = 254;
+enum ubyte dataset_name = 2;    // the extended PAN identifier, by which the device knows the network
+enum ubyte dataset_key = 5;
+
+const(ubyte)[] find_tlv(const(ubyte)[] tlvs, ubyte type) pure
+{
+    while (tlvs.length >= 2 && tlvs.length - 2 >= tlvs[1])
+    {
+        if (tlvs[0] == type)
+            return tlvs[2 .. 2 + tlvs[1]];
+        tlvs = tlvs[2 + tlvs[1] .. $];
+    }
+    return null;
+}
 
 void wipe(T)(ref T* secrets)
 {
