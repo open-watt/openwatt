@@ -4,6 +4,9 @@ version (ota):
 
 import driver.system;
 
+version (unittest)
+    private enum has_ota = true;    // staged in memory, so a test runs on any host and touches no slot
+
 static if (!has_ota)
     pragma(msg, "Warning: OTA not supported on platform!");
 
@@ -62,14 +65,12 @@ nothrow @nogc:
         => _http_server.get();
     final void http_server(HTTPServer value)
     {
-        if (_http_server is value)
+        // compared as references, since one whose server is gone reads as null but still names it
+        ObjectRef!HTTPServer server = value;
+        if (_http_server == server)
             return;
-        if (_subscribed)
-        {
-            _http_server.unsubscribe(&server_state_change);
-            _subscribed = false;
-        }
-        _http_server = value;
+        shutdown();
+        _http_server = server;
         mark_set!(typeof(this), "http-server")();
         restart();
     }
@@ -141,9 +142,8 @@ protected:
             log.error("failed to register handler at ", _uri);
             return CompletionStatus.error;
         }
-        _registered = true;
         _http_server.subscribe(&server_state_change);
-        _subscribed = true;
+        _registered = true;
 
         ota_push_policy(cast(uint)_commit_time.as!"seconds", cast(uint)_watchdog.as!"msecs", _max_fail);
         return CompletionStatus.complete;
@@ -151,21 +151,18 @@ protected:
 
     override CompletionStatus shutdown()
     {
-        if (_subscribed)
-        {
-            _http_server.unsubscribe(&server_state_change);
-            _subscribed = false;
-        }
         if (_registered)
         {
-            _http_server.remove_uri_handler(_method, &begin_request);
+            _http_server.unsubscribe(&server_state_change);
+            _http_server.remove_uri_handler(HTTPMethodSet.any, &begin_request);
             _registered = false;
         }
-        if (_handle != 0)
+        if (_upload)
         {
-            ota_abort(_handle);
-            _handle = 0;
-            end_indication(_upgrading);
+            // the session must not deliver the rest to an updater that may be gone
+            Stream stream = _upload;
+            abort_upload();
+            stream.destroy();
         }
         return CompletionStatus.complete;
     }
@@ -181,8 +178,8 @@ private:
     Duration _watchdog;
     uint _max_fail;
     bool _registered;
-    bool _subscribed;
     Indication _upgrading;
+    Stream _upload;
     uint _handle;
     size_t _total;
     size_t _received;
@@ -197,9 +194,32 @@ private:
             restart();
     }
 
+    // whatever cuts a request short, its session closes the stream
+    void upload_state_change(ActiveObject, StateSignal signal)
+    {
+        if (signal != StateSignal.offline)
+            return;
+        log.warning("upload cut short at ", _received, "/", _total, " bytes");
+        abort_upload();
+    }
+
+    void abort_upload()
+    {
+        ota_abort(_handle);
+        end_upload();
+        end_indication(_upgrading);
+    }
+
+    void end_upload()
+    {
+        _upload.unsubscribe(&upload_state_change);
+        _upload = null;
+        _handle = 0;
+    }
+
     StreamingChunkHandler begin_request(ref const HTTPMessage req, ref Stream stream)
     {
-        if (_handle != 0)
+        if (_upload)
             return reject(stream, req, 503, "OTA already in progress");
 
         size_t partition = ota_partition_size();
@@ -215,6 +235,8 @@ private:
             return reject(stream, req, 500, "ota_begin failed");
         }
 
+        _upload = stream;
+        stream.subscribe(&upload_state_change);
         _upgrading = indicate(Gesture.upgrading);
         _total = req.contentLength;
         _received = 0;
@@ -235,9 +257,7 @@ private:
             if (err != 0)
             {
                 log.error("ota_write failed: ", err);
-                ota_abort(_handle);
-                _handle = 0;
-                end_indication(_upgrading);
+                abort_upload();
                 send_response(stream, req, 500, "ota_write failed");
                 return -1;
             }
@@ -260,7 +280,7 @@ private:
         if (final_chunk)
         {
             int err = ota_end(_handle);
-            _handle = 0;
+            end_upload();
             if (err != 0)
             {
                 immutable message = err == ota_activation_unknown
@@ -310,14 +330,19 @@ nothrow @nogc:
     }
 }
 
-unittest
+
+version (unittest):
+
+import manager.panel : indicating;
+import urt.array : Array;
+import urt.mem.pagepool : Page, page_free;
+import urt.string.format : tconcat;
+
+public void test_ota(Application app)
 {
     import apps.automation : Automation;
     import manager.expression : EvalContext, free_expression, parse_expression;
     import urt.variant : Variant;
-
-    auto app = create_application();
-    scope(exit) shutdown_application();
 
     auto updater = Collection!OTAUpdater().alloc("test-ota");
     scope(exit) free(updater);
@@ -359,5 +384,268 @@ unittest
         interval = Variant(input);
         assert(!rule.set("schedule", interval));
         assert(view.on()[0] == "every:5s");
+    }
+
+    test_binding();
+    test_interrupted_upload();
+}
+
+private:
+
+struct Staged
+{
+    uint handle, last;
+    size_t size, received;
+    bool bootable, fail_write;
+}
+
+__gshared Staged g_staged;
+
+bool ota_supported()
+    => true;
+
+size_t ota_partition_size()
+    => 100;
+
+void ota_push_policy(uint, uint, uint)
+{
+}
+
+int ota_begin(size_t image_size, ref uint handle)
+{
+    if (g_staged.handle)
+        return -1;
+    handle = ++g_staged.last;
+    g_staged = Staged(handle, handle, image_size);
+    return 0;
+}
+
+int ota_write(uint handle, const(ubyte)[] data)
+{
+    if (!handle || handle != g_staged.handle || g_staged.fail_write)
+        return -1;
+    g_staged.received += data.length;
+    return 0;
+}
+
+int ota_end(uint handle)
+{
+    if (!handle || handle != g_staged.handle)
+        return -1;
+    g_staged.handle = 0;
+    g_staged.bootable = g_staged.received == g_staged.size;
+    return g_staged.bootable ? 0 : -1;
+}
+
+void ota_abort(uint handle)
+{
+    if (handle == g_staged.handle)
+        g_staged.handle = 0;
+}
+
+final class Line : Stream
+{
+nothrow @nogc:
+    enum type_name = "ota-test-line";
+    ~this() {}
+    this(CID id, ObjectFlags flags = ObjectFlags.none)
+    {
+        super(collection_type_info!Line, id, flags);
+    }
+    override size_t tx_request() const
+        => size_t.max;
+    override void queue_tx_page(Page* page)
+    {
+        output ~= cast(const(char)[])page.data;
+        page_free(page);
+    }
+    void receive(const(char)[] text)
+    {
+        incoming(text, getTime());
+    }
+    Array!char output;
+}
+
+Line connect(HTTPServer server, const(char)[] text)
+{
+    Line line = Collection!Line().create(Collection!Line().generate_name("ota-test-line"));
+    assert(line && line.running);
+    server.test_serve(line);
+    line.receive(text);
+    return line;
+}
+
+HTTPServer serve(const(char)[] name)
+{
+    HTTPServer server = Collection!HTTPServer().create(name);
+    server.test_serve(null);
+    assert(server.running);
+    return server;
+}
+
+void settle()
+{
+    foreach (_; 0 .. 4)
+    {
+        Collection!OTAUpdater().update_all();
+        Collection!HTTPServer().update_all();
+        Collection!Stream().update_all();
+    }
+}
+
+// whether a request reaches the updater, which refuses one with no body
+bool claimed(HTTPServer server, const(char)[] method = "PUT")
+{
+    Line line = connect(server, tconcat(method, " /ota HTTP/1.1\r\nHost: x\r\n\r\n"));
+    bool taken = line.output[].startsWith("HTTP/1.1 411 ");
+    assert(taken || line.output[].startsWith("HTTP/1.1 404 "));
+    line.destroy();
+    settle();
+    return taken;
+}
+
+void test_binding()
+{
+    HTTPServer server = serve("ota-test-http");
+    HTTPServer other = serve("ota-test-other");
+    OTAUpdater updater = Collection!OTAUpdater().create("ota-test", ObjectFlags.none, NamedArgument("http-server", server), NamedArgument("uri", "/ota"));
+    settle();
+    assert(updater.running && claimed(server) && !claimed(other));
+
+    updater.http_server = other;
+    settle();
+    assert(updater.running && !claimed(server) && claimed(other));
+
+    updater.method = HTTPMethod.POST;
+    settle();
+    assert(updater.running && claimed(other, "POST") && !claimed(other, "PUT"));
+    updater.method = HTTPMethod.PUT;
+
+    updater.reset("http-server");
+    settle();
+    assert(!updater.running && !claimed(other));
+
+    // the shutdown of an object being disabled comes after the binding has changed
+    updater.http_server = server;
+    settle();
+    assert(claimed(server));
+    updater.disabled = true;
+    updater.http_server = null;
+    settle();
+    assert(!claimed(server));
+    updater.disabled = false;
+
+    // a binding cleared while its server is gone does not come back with the server
+    updater.http_server = server;
+    settle();
+    server.destroy();
+    settle();
+    assert(!updater.running && !updater.http_server);
+    updater.http_server = null;
+    server = serve("ota-test-http");
+    settle();
+    assert(!updater.running && !claimed(server));
+
+    updater.destroy();
+    server.destroy();
+    other.destroy();
+    settle();
+}
+
+void test_interrupted_upload()
+{
+    import apps.automation : Automation;
+
+    enum head = "PUT /ota HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\n";
+    enum Cut { client, fault, updater_disabled, updater_changed, server_changed, server_cleared, updater_destroyed, server_disabled, server_destroyed }
+
+    foreach (cut; Cut.min .. cast(Cut)(Cut.max + 1))
+    {
+        HTTPServer server = serve("ota-test-http");
+        HTTPServer other = serve("ota-test-other");
+        HTTPServer bound = server;
+        // the reboot an accepted image schedules must never come
+        OTAUpdater updater = Collection!OTAUpdater().create("ota-test", ObjectFlags.none, NamedArgument("http-server", server), NamedArgument("uri", "/ota"), NamedArgument("reboot-delay", 3600.seconds));
+        settle();
+        assert(updater.running);
+
+        Line first = connect(server, tconcat(head, "abcd"));
+        assert(g_staged.handle && g_staged.received == 4 && indicating(updater._upgrading));
+
+        // one refused beside it takes nothing from it, coming or going
+        Line second = connect(server, tconcat(head, "wxyz"));
+        assert(second.output[].startsWith("HTTP/1.1 503 "));
+        settle();
+        assert(Collection!Line().item_count == 1 && g_staged.handle && g_staged.received == 4);
+
+        final switch (cut)
+        {
+            case Cut.client:
+                first.destroy();
+                break;
+            case Cut.fault:
+                g_staged.fail_write = true;
+                first.receive("ef");
+                assert(first.output[].startsWith("HTTP/1.1 500 "));
+                break;
+            case Cut.updater_disabled:
+                updater.disabled = true;
+                Collection!OTAUpdater().update_all();
+                break;
+            case Cut.updater_changed:
+                updater.uri = "/ota";
+                break;
+            case Cut.server_changed:
+                updater.http_server = bound = other;
+                break;
+            case Cut.server_cleared:
+                updater.reset("http-server");
+                break;
+            case Cut.updater_destroyed:
+                updater.destroy();
+                break;
+            case Cut.server_disabled:
+                server.disabled = true;
+                break;
+            case Cut.server_destroyed:
+                server.destroy();
+                break;
+        }
+        assert(!g_staged.handle && !g_staged.bootable, "the staged image outlives its upload");
+
+        if (cut < Cut.updater_destroyed)
+        {
+            assert(!indicating(updater._upgrading));
+            updater.disabled = false;
+            if (cut == Cut.server_cleared)
+            {
+                Collection!OTAUpdater().update_all();
+                assert(!updater.running);
+                updater.http_server = bound = other;
+            }
+            foreach (_; 0 .. 4)
+                Collection!OTAUpdater().update_all();
+            Line next = connect(bound, tconcat(head, "abcd"));
+            assert(g_staged.handle, "an upload cut short refuses the next");
+            first.receive("ef");
+            assert(g_staged.received == 4, "bytes of the upload cut short reach the next");
+            next.receive("efghij");
+            assert(next.output[].startsWith("HTTP/1.1 200 ") && g_staged.bootable && !g_staged.handle);
+            foreach (reboot; Collection!Automation().values)
+                reboot.destroy();
+            Collection!Automation().update_all();
+            next.destroy();
+            assert(g_staged.bootable);
+            end_indication(updater._upgrading);
+        }
+        assert(cut == Cut.fault || !first.running, "the connection outlives the updater it feeds");
+        assert(bound is server || !claimed(server), "the old server keeps the route");
+        if (cut != Cut.updater_destroyed)
+            updater.destroy();
+        if (cut != Cut.server_destroyed)
+            server.destroy();
+        other.destroy();
+        settle();
+        assert(Collection!Line().item_count == 0);
     }
 }
