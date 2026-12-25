@@ -151,6 +151,7 @@ private:
 
     ObjectRef!MatterNode _node;
     IMOpcode _opcode;
+    uint _values;
     CommandCompletionState _state = CommandCompletionState.in_progress;
 
     void on_reply(const(Message)* message, bool done)
@@ -163,7 +164,10 @@ private:
         else if (_opcode == IMOpcode.read)
         {
             read_report(message.payload, &print_value);
-            status = 0;
+            if (done && !_values)
+                session.write_line("The device gave no values");
+            else
+                status = 0;
         }
         else
         {
@@ -190,6 +194,7 @@ private:
 
     void print_value(ref const Path path, const(TLVReader)* value, ubyte status)
     {
+        ++_values;
         MutableString!0 text;
         text.append_format("{0}/{1,04x}/{2,04x} = ", path.endpoint, path.cluster, path.id);
         if (value)

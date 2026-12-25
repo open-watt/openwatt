@@ -1012,8 +1012,10 @@ private:
     {
         if (_requests.empty)
             return;
+        if (message.protocol != Protocol.interaction)
+            return fail(Failure.unexpected_answer);
         bool done = true;
-        if (message.protocol == Protocol.interaction && message.opcode == IMOpcode.report)
+        if (message.opcode == IMOpcode.report)
         {
             const flags = read_report(message.payload, (ref const Path, const(TLVReader)*, ubyte) {});
             if (_requests[0].opcode == IMOpcode.subscribe || flags & ReportFlags.more)
