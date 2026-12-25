@@ -844,6 +844,8 @@ protected:
             return drop(packet);
 
         fire_subscribers(packet);
+        if (packet.vlan_tag == VlanTag.none && !_frame_handlers[packet.type])
+            return packet_free(packet);
         packet = packet_mutable(packet);
         if (!packet)
             return add_rx_drop();
@@ -1940,6 +1942,7 @@ unittest
 {
     import urt.inet : IPv6Addr, inet_scope_from_native, inet_scope_to_native;
     import urt.mem : alloc, free;
+    import urt.mem.pagepool : page_category_heap, page_pool_num_categories, page_pool_stats;
 
     static class Link : EthernetStation
     {
@@ -2811,4 +2814,47 @@ unittest
     assert(observer.calls == 1 && removed.calls == 0 && parent_watch.calls == 1);
     c.unsubscribe(&parent_watch.recv);
     tagged_port.unsubscribe(&observer.recv);
+
+    static struct FrameKeeper
+    {
+    nothrow @nogc:
+        void received(const(Packet)* packet, BaseInterface, PacketDirection, void*)
+        {
+            kept = packet_retain(packet);
+        }
+        void handle(Packet* packet, BaseInterface)
+        {
+            handled = packet;
+            writable = packet.payload.ptr !is null;
+            packet_free(packet);
+        }
+        Packet* kept, handled;
+        bool writable;
+    }
+    static uint pages_taken()
+    {
+        uint n = page_pool_stats(page_category_heap).alloc_count;
+        foreach (i; 0 .. page_pool_num_categories())
+            n += page_pool_stats(cast(ubyte)i).alloc_count;
+        return n;
+    }
+
+    // a kept frame is copied only for a handler that will own it
+    FrameKeeper frame_keeper;
+    PacketFilter keep_filter = PacketFilter(type: PacketType.raw);
+    b.subscribe(&frame_keeper.received, keep_filter);
+    foreach (handled; [false, true])
+    {
+        if (handled)
+            assert(register_frame_handler(PacketType.raw, &frame_keeper.handle));
+        Packet* sent = alloc_packet!RawFrame("kept");
+        uint pages = pages_taken();
+        b.dispatch(sent);
+        assert(pages_taken() - pages == handled && frame_keeper.kept is sent);
+        assert(sent.payload.ptr && sent.data == "kept", "the subscriber alone holds the frame");
+        packet_free(sent);
+    }
+    unregister_frame_handler(PacketType.raw);
+    b.unsubscribe(&frame_keeper.received);
+    assert(frame_keeper.writable && frame_keeper.handled !is frame_keeper.kept);
 }
