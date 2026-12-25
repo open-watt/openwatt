@@ -448,6 +448,9 @@
     <DCompile Include="src\driver\esp32\watchdog.d">
       <Filter>src\driver\esp32</Filter>
     </DCompile>
+    <DCompile Include="src\driver\display.d">
+      <Filter>src\driver</Filter>
+    </DCompile>
     <DCompile Include="src\driver\ethernet.d">
       <Filter>src\driver</Filter>
     </DCompile>
