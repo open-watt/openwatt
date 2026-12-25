@@ -51,7 +51,7 @@ from the [README](../README.md); outstanding work is in [TODO.md](../TODO.md).
 | TCP and UDP streams | Working | Client and server endpoints on the in-tree stack. |
 | DHCP | Working | IPv4 client and server with a lease store. DHCPv6 message codec is built; the v6 client and server are WIP. |
 | DNS | Alpha | Listeners and message codec on master; the server, resolver, cache and DNS-over-HTTPS endpoint are built on the `ow/dns` branch, unmerged. |
-| mDNS responder | Alpha | `mdns` module: an API for protocols to publish hosts and DNS-SD services on one link over IPv6, with probing, conflict reporting, announcements and goodbyes. Configured at `/protocol/mdns/server`; unverified against other responders. |
+| mDNS | Alpha | `mdns` module: an API for protocols to publish hosts and DNS-SD services on one link over IPv6, with probing, conflict reporting, announcements and goodbyes. Protocols can also look up records and browse services on a link. Configured at `/protocol/mdns/server`; unverified against other responders. |
 | NTP | Working | Time sync client; peer clock discipline over sync for nodes without NTP. |
 | TLS | Working | Windows/mbedTLS-backed streams, certificates, HTTPS server and client. |
 | WebSocket | Working | Server, used by the sync channel and the web app. |
@@ -66,6 +66,7 @@ from the [README](../README.md); outstanding work is in [TODO.md](../TODO.md).
 | CAN | Working | Packet interface and event-driven binding. |
 | Zigbee | Working | Full coordinator over EZSP/ASHv2: network formation, security, joining, node interviews, ZCL and ZDO, sleepy-device wake, Tuya datapoints, device publication into the data model. |
 | Thread / 802.15.4 | WIP | Spinel over CPC to an RCP; CPC transport over UART is Working, Spinel bring-up is in progress. |
+| Matter | Alpha | Controller over IPv6: finds devices by mDNS, pairs them by setup code onto a fabric of its own, gives new Thread devices their network over Bluetooth, and reads, writes and commands them. A binding presents lights, plugs, sensors, meters, thermostats and blinds as devices. |
 | Bluetooth LE | Working | Central role on Linux, Windows and ESP32: scanning, GATT, adverts routed as packets, a serial stream over GATT, device bindings. Peripheral role is Planned. |
 | Tesla vehicle (BLE) | Working | Vehicle session with key enrolment, signed commands, state and SOC live on a running fleet. |
 | Tesla Wall Connector | Working | TWC2 RS485 packet interface, master with slave auto-discovery, charging control. |

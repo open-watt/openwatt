@@ -52,6 +52,7 @@
   </ItemGroup>
   <ItemGroup>
     <DCompile Include="src\apps\api\package.d" />
+    <DCompile Include="src\apps\adoption\package.d" />
     <DCompile Include="src\apps\automation\automation.d" />
     <DCompile Include="src\apps\automation\package.d" />
     <DCompile Include="src\apps\energy\accounts.d" />
@@ -148,6 +149,7 @@
     <DCompile Include="src\driver\windows\wlanapi.d" />
     <DCompile Include="src\driver\wpan.d" />
     <DCompile Include="src\main.d" />
+    <DCompile Include="src\manager\adoption.d" />
     <DCompile Include="src\manager\base.d" />
     <DCompile Include="src\manager\binding.d" />
     <DCompile Include="src\manager\bootguard.d" />
@@ -269,6 +271,22 @@
     <DCompile Include="src\protocol\ip\tcp.d" />
     <DCompile Include="src\protocol\ip\tcp_stream.d" />
     <DCompile Include="src\protocol\ip\udp.d" />
+    <DCompile Include="src\protocol\matter\adoption.d" />
+    <DCompile Include="src\protocol\matter\binding.d" />
+    <DCompile Include="src\protocol\matter\bluetooth.d" />
+    <DCompile Include="src\protocol\matter\btp.d" />
+    <DCompile Include="src\protocol\matter\case_.d" />
+    <DCompile Include="src\protocol\matter\channel.d" />
+    <DCompile Include="src\protocol\matter\controller.d" />
+    <DCompile Include="src\protocol\matter\discovery.d" />
+    <DCompile Include="src\protocol\matter\fabric.d" />
+    <DCompile Include="src\protocol\matter\failure.d" />
+    <DCompile Include="src\protocol\matter\im.d" />
+    <DCompile Include="src\protocol\matter\onboarding.d" />
+    <DCompile Include="src\protocol\matter\package.d" />
+    <DCompile Include="src\protocol\matter\pase.d" />
+    <DCompile Include="src\protocol\matter\test_device.d" />
+    <DCompile Include="src\protocol\matter\tlv.d" />
     <DCompile Include="src\protocol\modbus\binding.d" />
     <DCompile Include="src\protocol\modbus\iface.d" />
     <DCompile Include="src\protocol\modbus\message.d" />

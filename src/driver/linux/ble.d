@@ -73,6 +73,9 @@ nothrow @nogc:
         return super.status_message();
     }
 
+    override bool has_heard(MACAddress peer) const
+        => (peer in _addr_types) !is null;
+
 protected:
 
     override bool validate() const
@@ -118,11 +121,7 @@ protected:
             return CompletionStatus.continue_;
         }
 
-        if (!_discovering)
-        {
-            _discovering = true;
-            m.cmd_start_discovery(_index);
-        }
+        allow_scan();
 
         log.info("BLE started on interface '", name, "' (hci", _index, ")");
         return CompletionStatus.complete;
@@ -213,6 +212,21 @@ protected:
                 return true;
             }
         }
+    }
+
+    override bool start_scan()
+    {
+        _discovering = true;
+        if (!_scan_paused)
+            get_module!LinuxBLEModule.cmd_start_discovery(_index);
+        return true;
+    }
+
+    override void stop_scan()
+    {
+        _discovering = false;
+        if (!_scan_paused)
+            get_module!LinuxBLEModule.cmd_stop_discovery(_index);
     }
 
     override void transport_close(BLESession* session)
