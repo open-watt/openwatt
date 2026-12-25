@@ -512,6 +512,8 @@ nothrow @nogc:
 
 public:
 
+    enum size_t max_text_length = text_heap_limit - heap_entry_bytes(0) < MaxStringLen ? text_heap_limit - heap_entry_bytes(0) : MaxStringLen;
+
     FormatId format() const pure
         => _format ? cast(FormatId)(_format - 1) : FormatId.invalid;
 
@@ -1160,7 +1162,7 @@ private:
     void write_text_sample(const(char)[] v, SysTime t, Subscriber who, String handle = String())
     {
         debug assert(data_format.is_text);
-        if (v.length > MaxStringLen || heap_entry_bytes(v.length) > text_heap_limit)
+        if (v.length > max_text_length)
         {
             writeWarning("text sample refused (exceeds the bucket heap): element '", id, "'");
             return;

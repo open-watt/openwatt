@@ -1682,7 +1682,7 @@ private Variant device_display_value(const(Element)* e)
     return value;
 }
 
-static if (has!"automation" || has!"mqtt") unittest
+static if (has!"automation" || has!"mqtt" || has!"http_binding") unittest
 {
     // A second application startup fails on Windows, regardless of test order.
     auto app = create_application();
@@ -1692,6 +1692,12 @@ static if (has!"automation" || has!"mqtt") unittest
     {
         import protocol.mqtt.ha_discovery : test_ha_discovery;
         test_ha_discovery(app);
+    }
+    version (http_binding)
+    {
+        import protocol.http.binding : HTTPClientBinding;
+        app._profiles.insert(StringLit!"http-write-test", Application.ProfileCacheEntry(parse_profile(HTTPClientBinding.http_write_profile)));
+        HTTPClientBinding.test_http_writes();
     }
     version (UseInternalIPStack) version (inet6)
     {
