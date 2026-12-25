@@ -1710,6 +1710,11 @@ static if (has!"automation" || has!"mqtt") unittest
             import protocol.ip : test_udp6_links;
             test_udp6_links();
         }
+        version (mdns)
+        {
+            import protocol.dns.mdns : test_mdns_console;
+            test_mdns_console();
+        }
     }
     else static if (has!"ip_stack")
     {

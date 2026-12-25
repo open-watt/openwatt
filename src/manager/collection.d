@@ -88,6 +88,7 @@ enum CollectionType : ubyte
     bridge_port,
     mdns_server,
     dns_static,
+    mdns_service,
     count
 }
 

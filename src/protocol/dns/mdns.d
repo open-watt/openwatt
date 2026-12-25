@@ -13,9 +13,10 @@ import urt.inet;
 import urt.lifetime : move;
 import urt.log : Log;
 import urt.mem;
+import urt.mem.temp : talloc_array, tconcat;
 import urt.meta : AliasSeq;
 import urt.meta.nullable : Nullable;
-import urt.string : MutableString, String;
+import urt.string : MutableString, String, endsWith;
 import urt.rand : rand;
 import urt.time;
 import urt.traits : is_trivial;
@@ -25,6 +26,7 @@ import manager.base;
 import manager.collection : Collection, CollectionType, collection_type_info;
 import manager.console.command : CommandCompletionState, CommandState;
 import manager.console.session : Session;
+import manager.console.table : print_table, Table;
 import manager.plugin;
 import manager.system : system_hostname = hostname;
 
@@ -120,12 +122,27 @@ nothrow @nogc:
     void init()
     {
         g_app.console.register_collection!MDNSServer();
+        g_app.console.register_collection!MDNSEntry();
+        g_app.console.register_command!(adverts, "adverts")("/protocol/mdns", &this);
         g_app.console.register_command!(browse, "browse")("/protocol/mdns", &this);
     }
 
     void update()
     {
         Collection!MDNSServer().update_all();
+        Collection!MDNSEntry().update_all();
+    }
+
+    CommandState adverts(Session session)
+    {
+        Table table;
+        table.add_column("name");
+        table.add_column("interface");
+        table.add_column("status");
+        table.add_column("port", Table.TextAlign.right);
+        table.add_column("host");
+        mdns.list(table);
+        return print_table(session, table);
     }
 
     CommandState browse(Session session, const(char)[] type, BaseInterface _interface, Nullable!Duration timeout)
@@ -319,6 +336,164 @@ private:
     }
 }
 
+final class MDNSEntry : ActiveObject
+{
+    alias Properties = AliasSeq!(Prop!("interface", iface),
+                                 Prop!("instance", instance),
+                                 Prop!("service-type", service_type),
+                                 Prop!("port", port),
+                                 Prop!("txt", txt));
+nothrow @nogc:
+
+    enum type_name = "mdns-service";
+    enum path = "/protocol/mdns/service";
+    enum collection_id = CollectionType.mdns_service;
+
+    this(CID id, ObjectFlags flags = ObjectFlags.none)
+    {
+        super(collection_type_info!MDNSEntry, id, flags);
+    }
+
+    ~this() {}
+
+    inout(BaseInterface) iface() inout pure
+        => _iface;
+    const(char)[] iface(BaseInterface value)
+    {
+        if (!value)
+            return "interface cannot be null";
+        _iface = value;
+        mark_set!(typeof(this), "interface")();
+        restart();
+        return null;
+    }
+
+    ref const(String) instance() const pure
+        => _instance;
+    const(char)[] instance(String value)
+    {
+        if (value.length > 63)
+            return "instance exceeds 63 bytes";
+        _instance = value.move;
+        mark_set!(typeof(this), "instance")();
+        restart();
+        return null;
+    }
+
+    ref const(String) service_type() const pure
+        => _type;
+    const(char)[] service_type(String value)
+    {
+        if (!value[].endsWith("._tcp") && !value[].endsWith("._udp"))
+            return "service-type must end in ._tcp or ._udp";
+        _type = value.move;
+        mark_set!(typeof(this), "service-type")();
+        restart();
+        return null;
+    }
+
+    ushort port() const pure
+        => _port;
+    void port(ushort value)
+    {
+        _port = value;
+        mark_set!(typeof(this), "port")();
+        restart();
+    }
+
+    const(char)[][] txt() const
+    {
+        size_t n;
+        for (size_t i = 0; i < _txt.length; i += 1 + _txt[i])
+            ++n;
+        auto list = talloc_array!(const(char)[])(n);
+        size_t at;
+        foreach (ref text; list)
+        {
+            text = cast(const(char)[])_txt[at + 1 .. at + 1 + _txt[at]];
+            at += 1 + _txt[at];
+        }
+        return list;
+    }
+    const(char)[] txt(const(char)[][] value)
+    {
+        Array!ubyte wire;
+        foreach (text; value)
+        {
+            if (text.length > 255)
+                return "txt string exceeds 255 bytes";
+            wire ~= cast(ubyte)text.length;
+            wire ~= cast(const(ubyte)[])text;
+        }
+        _txt = wire.move;
+        mark_set!(typeof(this), "txt")();
+        restart();
+        return null;
+    }
+
+protected:
+
+    override bool validate() const pure
+        => _iface && _type.length && _port;
+
+    override CompletionStatus startup()
+    {
+        if (!_advert && !_lost)
+        {
+            _advert = mdns.open(_iface, &on_event);
+            if (!mdns.add_service(_advert, _instance.length ? _instance[] : system_hostname[], _type[], null, _port, _txt[], null, service_ttl) || !mdns.publish(_advert))
+            {
+                _fail_reason = "invalid service";
+                return CompletionStatus.error;
+            }
+        }
+        if (!_settled && !_lost)
+            return CompletionStatus.continue_;
+        if (_outcome == MDNSEvent.established) // the server or the link may have gone since
+            return mdns.settled(_advert) ? CompletionStatus.complete : CompletionStatus.continue_;
+        _lost = false;
+        _fail_reason = _outcome == MDNSEvent.conflict ? "this name is already in use" : "cannot announce this service";
+        return CompletionStatus.error;
+    }
+
+    override CompletionStatus shutdown()
+    {
+        mdns.close(_advert);
+        _advert = null;
+        _settled = false;
+        return CompletionStatus.complete;
+    }
+
+    override void update()
+    {
+        if (!mdns.settled(_advert))
+            restart_deferred();
+    }
+
+private:
+
+    ObjectRef!BaseInterface _iface;
+    String _instance;
+    String _type;
+    Array!ubyte _txt;
+    MDNSAdvert* _advert;
+    ushort _port;
+    MDNSEvent _outcome;
+    bool _settled;
+    bool _lost; // the name went while running; the next startup reports it and backs off
+
+    void on_event(MDNSAdvert*, MDNSEvent event, MDNSHost*, MDNSService*)
+    {
+        _outcome = event;
+        _settled = true;
+        if (running && event != MDNSEvent.established)
+        {
+            _lost = true;
+            restart_deferred();
+        }
+    }
+}
+
 private:
 
 alias log = Log!"mdns";
@@ -328,6 +503,7 @@ enum uint probe_interval = 250;
 enum uint join_retry = 30_000;
 enum Duration rate_limit = 1.seconds;
 enum uint device_ttl = 120;
+enum Duration service_ttl = 4500.seconds;
 enum ubyte probe_count = 3;
 enum ubyte announce_count = 2;
 enum size_t max_message = 1440;
@@ -871,6 +1047,35 @@ nothrow @nogc:
 
     void remove(MDNSService* s)
         => remove(cast(Item*)s);
+
+    // False while its names wait for the server or the link, or are being checked.
+    bool settled(const(MDNSAdvert)* p) const
+        => p.phase == Phase.idle;
+
+    void list(ref Table table)
+    {
+        for (LinkState* ls = links; ls; ls = ls.next)
+        {
+            for (Item* it = ls.items; it; it = it.next)
+            {
+                if (!it.name.length || (it is &ls.device.item && !ls.device_users))
+                    continue;
+                MutableString!0 text;
+                name_text(it.name[], text);
+                table.add_row();
+                table.cell(text[]);
+                table.cell(ls.object ? ls.object.name[] : "");
+                table.cell(!ls.joined ? "waiting" : it.state == ItemState.live ? "announced" : it.state == ItemState.withdrawn ? "conflict" : "probing");
+                if (it.kind != Kind.service)
+                    continue;
+                MDNSService* s = service(it);
+                table.cell(tconcat(s.srv[][4 .. 6].bigEndianToNative!ushort));
+                text.clear();
+                name_text(s.srv[][6 .. $], text);
+                table.cell(text[]);
+            }
+        }
+    }
 
 private:
 
@@ -4105,4 +4310,189 @@ unittest
         Collection!IPAddress().remove(here);
         free(here);
     }
+    {
+        MonoTime time = t;
+        Harness served = create_harness("mdns-service", time);
+        scope(exit) free(served);
+        auto services = Collection!MDNSEntry();
+        MDNSEntry web = services.create("web");
+        assert(web.service_type(StringLit!"_http"));
+        assert(!web.service_type(StringLit!"_http._tcp"));
+        const(char)[][2] pairs = [ "path=/", "v=1" ];
+        assert(!web.txt(pairs[]) && web.txt.length == 2 && web.txt[1] == "v=1");
+        services.update_all();
+        assert(!web.running && !mdns.links, "nothing to announce without an interface and port");
+        web.port = 80;
+        assert(!web.iface(link_a));
+        services.update_all();
+        assert(mdns.links && !web.running, "waits for a server");
+
+        mdns.start(served);
+        scope(exit) mdns.stop();
+        void settle(Duration span)
+        {
+            run(mdns, time, span);
+            services.update_all();
+        }
+        settle(500.msecs);
+        assert(!web.running);
+        run(mdns, time, 2.seconds);
+        assert(mdns.settled(web._advert) && !web.running);
+        mdns.stop();
+        services.update_all();
+        assert(!web.running, "the server went before the entry heard that its name was free");
+        mdns.start(served);
+        settle(50.msecs);
+        assert(!web.running);
+        settle(3.seconds);
+        assert(web.running);
+        Table table;
+        mdns.list(table);
+        assert(table.num_rows == 2);
+        size_t last = served.sent.length - 1;
+        assert(served.has(last, "OpenWatt._http._tcp.local", DNSType.TXT, DNSSection.answer, null, null, cast(const(ubyte)[])"\x06path=/\x03v=1"));
+        assert(served.has(last, "OpenWatt._http._tcp.local", DNSType.SRV) && served.has(last, "_http._tcp.local", DNSType.PTR));
+
+        InetAddress rival6 = InetAddress(IPv6AddrLit!"fe80::77", mdns_port, 0, link_a.scope_id);
+        void claim()
+        {
+            ubyte[512] buffer;
+            ubyte[max_name] owner, target;
+            DNSWriter w = DNSWriter(buffer[], 0, DNSFlags.QR | DNSFlags.AA);
+            size_t rec = w.record(wire("OpenWatt._http._tcp.local", owner), DNSType.SRV, DNSClass.IN | 0x8000, 120);
+            w.bytes(cast(const(ubyte)[])"\x00\x00\x00\x00\x27\x0F");
+            w.put_name(wire("other.local", target));
+            w.end_record(DNSSection.answer, rec);
+            mdns.receive(w.message(), rival6, InetAddress(mdns_address, mdns_port, 0, link_a.scope_id), link_a, time);
+        }
+        for (size_t i = 0; i < 20 && web.status_message() != "this name is already in use"; ++i)
+        {
+            claim();
+            settle(100.msecs);
+        }
+        assert(!web.running && web.status_message() == "this name is already in use");
+
+        assert(!web.instance(StringLit!"Other"));
+        foreach (i; 0 .. 4)
+            settle(1.seconds);
+        assert(web.running);
+        served.sent.clear();
+        web.destroy();
+        uint left = 9;
+        assert(served.sent.length == 1 && served.has(0, "Other._http._tcp.local", DNSType.SRV, DNSSection.answer, &left) && left == 0);
+        assert(!mdns.links && !mdns.adverts);
+        services.update_all();
+    }
+}
+
+version (unittest) version (UseInternalIPStack)
+public void test_mdns_console()
+{
+    import manager.console.session : StringSession;
+    import manager.expression : NamedArgument;
+    import router.iface.ethernet : EthernetStation;
+    import router.iface.packet : Packet, packet_free;
+    import urt.string : contains, findFirst;
+    import urt.system : sleep;
+    import urt.variant : Variant;
+
+    static class Link : EthernetStation
+    {
+        enum type_name = "mdns-console-link";
+    nothrow @nogc:
+
+        ~this() {}
+        this(CID id, ObjectFlags flags = ObjectFlags.none)
+        {
+            super(collection_type_info!Link, id, flags);
+            _state = State.running;
+            _status.link_status = LinkStatus.up;
+        }
+        override void medium_tx(Packet* packet) { packet_free(packet); }
+        void plug(bool up) { set_link(up); }
+    }
+
+    static MutableString!0 console(const(char)[] command)
+    {
+        StringSession session = g_app.console.createSession!StringSession();
+        scope (exit)
+            g_app.console.destroy_session(session);
+        Variant result;
+        assert(!g_app.console.execute(session, command, result));
+        return session.takeOutput();
+    }
+
+    Link link = Collection!Link().create("mdns-console");
+    IPv6Address address = Collection!IPv6Address().create("mdns-console", ObjectFlags.none, NamedArgument("address", IPv6NetworkAddress(IPv6AddrLit!"fe80::5", 64)), NamedArgument("interface", cast(BaseInterface)link));
+    console("/protocol/mdns/server/add name=test");
+    console("/protocol/mdns/service/add name=web interface=mdns-console instance=Web service-type=_http._tcp port=8080");
+    MDNSEntry web = Collection!MDNSEntry().get("web");
+    MDNSServer server = Collection!MDNSServer().get("test");
+    assert(web && server);
+
+    static void step()
+    {
+        MDNSModule.module_state.update();
+        g_app.process_due();
+        MDNSModule.module_state.update();
+    }
+    void wait()
+    {
+        for (uint i; !web.running; ++i)
+        {
+            assert(i < 500);
+            sleep(10.msecs);
+            step();
+        }
+    }
+    void lost(const(char)[] status)
+    {
+        step();
+        assert(!web.running && console("/protocol/mdns/adverts")[].contains(status));
+    }
+
+    // a module's own service is listed, but isn't an entry to edit
+    static struct Module
+    {
+        void event(MDNSAdvert*, MDNSEvent, MDNSHost*, MDNSService*) nothrow @nogc {}
+    }
+    Module owner;
+    MDNSAdvert* advert = mdns.open(link, &owner.event);
+    assert(mdns.add_service(advert, "Bridge", "_matter._tcp", null, 5540, null, null, 120.seconds) && mdns.publish(advert));
+    wait();
+    foreach (i; 0 .. 30)
+    {
+        sleep(10.msecs);
+        step();
+    }
+    MutableString!0 listed = console("/protocol/mdns/adverts");
+    assert(listed[].contains("Web._http._tcp.local") && listed[].contains("8080"));
+    const(char)[] row = listed[];
+    row = row[row.findFirst("Bridge._matter._tcp.local") .. $];
+    row = row[0 .. row.findFirst('\n')];
+    foreach (cell; [ "mdns-console", "announced", "5540", tconcat(system_hostname[], ".local") ])
+    {
+        size_t at = row.findFirst(cell);
+        assert(at < row.length);
+        row = row[at + cell.length .. $];
+    }
+    assert(!console("/protocol/mdns/service/print")[].contains("Bridge"));
+
+    link.plug(false);
+    lost("waiting");
+    link.plug(true);
+    lost("probing");
+    wait();
+    server.destroy();
+    lost("waiting");
+    console("/protocol/mdns/server/add name=test");
+    wait();
+
+    console("/protocol/mdns/service/remove web");
+    mdns.close(advert);
+    Collection!MDNSServer().get("test").destroy();
+    step();
+    assert(!mdns.links);
+    address.destroy();
+    link.destroy();
 }

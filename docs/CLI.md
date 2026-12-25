@@ -1382,6 +1382,33 @@ service 0000FFF0-0000-1000-8000-00805F9B34FB  handles 0x0008-0xFFFF
   0x000D  0x000C  -       --CW----  0000FFF2-0000-1000-8000-00805F9B34FB
 ```
 
+### `/protocol/mdns/service`
+
+Announces a DNS-SD service on one link, on behalf of this device. It needs a running
+`/protocol/mdns/server` that covers the interface.
+
+| Property | Meaning |
+|---|---|
+| `interface` | Link to announce on. Required. |
+| `service-type` | Service type without `.local`, ending in `._tcp` or `._udp`. Required. |
+| `port` | Port the service listens on. Required. |
+| `instance` | Name people see. Defaults to the system hostname. |
+| `txt` | Comma-separated `key=value` strings that describe the service. |
+
+An entry is running once its name is accepted, and stops running while the server or the link is down.
+If the name is already in use, on this device or another, the status says so and the entry tries again
+later. Set a different `instance` to resolve it.
+
+```
+/protocol/mdns/service/add name=web interface=eth0 instance="Garage controller" service-type=_http._tcp port=80 txt=path=/
+```
+
+### `/protocol/mdns/adverts`
+
+Lists every host and service this device announces, including those added by other modules such as
+Matter, with its interface, status, port and host. The status is `announced`, `probing` while the name
+is being checked, `conflict` if it is already in use, or `waiting` if the server or link is down.
+
 ### `/protocol/mdns/browse`
 
 `/protocol/mdns/browse type=<service> interface=<interface> [timeout=<duration>]` lists the instances
