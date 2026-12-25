@@ -1274,9 +1274,12 @@ version (MbedTLS)
             self._tx_captured += len;
             return cast(int)len;
         }
-        if (self._stream.send_bytes(buf[0 .. len]))
+        Stream stream = self._stream.get;
+        if (!stream)
+            return -1;
+        if (stream.send_bytes(buf[0 .. len]))
             return cast(int)len;
-        return self._stream.running ? MBEDTLS_ERR_SSL_WANT_WRITE : -1;
+        return stream.running ? MBEDTLS_ERR_SSL_WANT_WRITE : -1;
     }
 
 }
@@ -1359,6 +1362,8 @@ unittest
     assert(tls._handshake_state == TLSStream.HandshakeState.failed);
     ubyte[1] more;
     assert(!tls.send_bytes(more[]));
+    version (MbedTLS)
+        assert(tls_bio_send(cast(void*)tls, more.ptr, more.length) == -1, "the transport can go before the session closes");
 
     // once established, ciphertext that arrives with no consumer pauses the transport, so no more is read
     {
