@@ -4,6 +4,7 @@ version (usb):
 
 import urt.array;
 import urt.crc;
+import urt.driver.gpio : gpio_count;
 import urt.driver.usb;
 import urt.lifetime : move;
 import urt.log;
@@ -115,9 +116,28 @@ nothrow @nogc:
     }
     else
         alias IdentityProperties = AliasSeq!();
+
+    static if (usb_host_ports)
+    {
+        final byte vbus_gpio() const pure
+            => _vbus_gpio;
+        final void vbus_gpio(byte value)
+        {
+            if (_vbus_gpio == value)
+                return;
+            _vbus_gpio = value;
+            mark_set!(typeof(this), "vbus-gpio")();
+            restart();
+        }
+
+        alias HostProperties = Prop!("vbus-gpio", vbus_gpio, "host");
+    }
+    else
+        alias HostProperties = AliasSeq!();
     alias Properties = AliasSeq!(Prop!("port", port),
                                  Prop!("mode", mode),
                                  Prop!("role", role),
+                                 HostProperties,
                                  IdentityProperties);
 
     ~this() {}
@@ -216,6 +236,9 @@ protected:
         int index = usb_find_port(_port[]);
         if (index < 0)
             return false;
+        static if (usb_host_ports)
+            if (_vbus_gpio >= cast(int)gpio_count())
+                return false;
         UsbPortInfo info = usb_port_info(cast(ubyte)index);
         final switch (_mode)
         {
@@ -230,6 +253,8 @@ protected:
         ubyte index = cast(ubyte)usb_find_port(_port[]);
         UsbConfig cfg;
         cfg.mode = _mode;
+        static if (usb_host_ports)
+            cfg.vbus_enable_gpio = _vbus_gpio;
         if (usb_open(_usb, index, cfg, &event_dispatch, cast(void*)this).failed)
         {
             log.error("port ", _port[], " failed to open");
@@ -388,6 +413,7 @@ private:
 
         Array!UsbPeer _peers;
         Array!Function _functions;
+        byte _vbus_gpio = -1;
 
         void on_host_event(UsbEvent event, ref const UsbEventInfo info)
         {

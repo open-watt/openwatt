@@ -113,6 +113,9 @@
     <Filter Include="src\protocol\usb">
       <UniqueIdentifier>{c239f754-60f0-56b8-a1cd-cb899e0b793e}</UniqueIdentifier>
     </Filter>
+    <Filter Include="third_party\urt\src\urt\driver\ipq4018">
+      <UniqueIdentifier>{1662f565-e609-5a52-99af-7178c14c3e7c}</UniqueIdentifier>
+    </Filter>
     <Filter Include="src\protocol\zigbee">
       <UniqueIdentifier>{ba691bb2-9acf-4496-a2e1-134bf2130294}</UniqueIdentifier>
     </Filter>
@@ -1579,6 +1582,9 @@
     <DCompile Include="third_party\urt\src\urt\driver\i2c.d">
       <Filter>third_party\urt\src\urt\driver</Filter>
     </DCompile>
+    <DCompile Include="third_party\urt\src\urt\driver\ipq4018\usb.d">
+      <Filter>third_party\urt\src\urt\driver\ipq4018</Filter>
+    </DCompile>
     <DCompile Include="third_party\urt\src\urt\driver\irq.d">
       <Filter>third_party\urt\src\urt\driver</Filter>
     </DCompile>
@@ -1619,6 +1625,9 @@
       <Filter>third_party\urt\src\urt\driver\mt7621</Filter>
     </DCompile>
     <DCompile Include="third_party\urt\src\urt\driver\mt7621\uart.d">
+      <Filter>third_party\urt\src\urt\driver\mt7621</Filter>
+    </DCompile>
+    <DCompile Include="third_party\urt\src\urt\driver\mt7621\usb.d">
       <Filter>third_party\urt\src\urt\driver\mt7621</Filter>
     </DCompile>
     <DCompile Include="third_party\urt\src\urt\driver\mt7621\watchdog.d">
@@ -1808,6 +1817,9 @@
       <Filter>third_party\urt\src\urt\driver</Filter>
     </DCompile>
     <DCompile Include="third_party\urt\src\urt\driver\ws2812.d">
+      <Filter>third_party\urt\src\urt\driver</Filter>
+    </DCompile>
+    <DCompile Include="third_party\urt\src\urt\driver\xhci.d">
       <Filter>third_party\urt\src\urt\driver</Filter>
     </DCompile>
     <DCompile Include="third_party\urt\src\urt\encoding.d">
