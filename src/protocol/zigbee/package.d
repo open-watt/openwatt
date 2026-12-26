@@ -222,14 +222,15 @@ struct NodeMap
         bool dynamic; // true when the cluster was reported but not listed in the zdo...
         ubyte initialised;
         bool scan_in_progress;
-        Map!(ushort, Attribute) attributes;
+        Map!(uint, Attribute) attributes; // keyed by manufacturer << 16 | attribute
 
     nothrow @nogc:
-        ref Attribute get_attribute(ushort attribute_id)
+        ref Attribute get_attribute(ushort attribute_id, ushort manufacturer = 0)
         {
-            Attribute* attr = attribute_id in attributes;
+            uint key = (uint(manufacturer) << 16) | attribute_id;
+            Attribute* attr = key in attributes;
             if (!attr)
-                attr = attributes.insert(attribute_id, Attribute(attribute_id: attribute_id, data_type: ZCLDataType.no_data));
+                attr = attributes.insert(key, Attribute(attribute_id: attribute_id, manufacturer: manufacturer, data_type: ZCLDataType.no_data));
             return *attr;
         }
     }
@@ -237,6 +238,7 @@ struct NodeMap
     struct Attribute
     {
         ushort attribute_id;
+        ushort manufacturer; // 0 for a standard attribute
         ZCLDataType data_type;
         ZCLAccess access;
         Variant value;
@@ -247,7 +249,9 @@ struct NodeMap
         this(ref Attribute rh)
         {
             this.attribute_id = rh.attribute_id;
+            this.manufacturer = rh.manufacturer;
             this.data_type = rh.data_type;
+            this.access = rh.access;
             this.value = rh.value;
             this.last_updated = rh.last_updated;
         }
@@ -255,7 +259,9 @@ struct NodeMap
         this(Attribute rh)
         {
             this.attribute_id = rh.attribute_id;
+            this.manufacturer = rh.manufacturer;
             this.data_type = rh.data_type;
+            this.access = rh.access;
             this.value = rh.value.move;
             this.last_updated = rh.last_updated;
         }
@@ -859,6 +865,7 @@ nothrow @nogc:
         Table t;
         t.add_column("ep", Table.TextAlign.right);
         t.add_column("cluster");
+        t.add_column("mfr");
         t.add_column("attribute");
         t.add_column("type");
         t.add_column("access");
@@ -895,6 +902,7 @@ nothrow @nogc:
                             access[i] = flag;
 
                     add_row(ep.endpoint, c.cluster_id);
+                    t.cell(a.manufacturer ? tformat("{0,04x}", a.manufacturer) : "-");
                     t.cell(tformat("{0,04x}", a.attribute_id));
                     t.cell(tformat("{0,02x}", ubyte(a.data_type)));
                     t.cell(a.access == ZCLAccess.unknown ? "?" : access[]);
@@ -1783,6 +1791,7 @@ unittest
     ref NodeMap.Attribute key = node.get_attribute(2, 0x0006, 1);
     key.data_type = ZCLDataType.security_key;
     key.value = Variant(cast(const(void)[])secret[]);
+    node.get_cluster(2, 0xFC01).get_attribute(7, 0x1490).data_type = ZCLDataType.uint16;
     node.get_cluster(2, 0x0012);
     node.initialised = 0x0D;
 
@@ -1802,6 +1811,7 @@ unittest
     assert(text[].contains("interview: offline, stages nec"));
     assert(text[].contains("last failure: discover_attributes failed: timeout"));
     assert(text[].contains("10    r-p     true"));
+    assert(text[].contains("1490  0007"));
     assert(text[].contains("not scanned"));
     const prefix = tconcat(key.value)[0 .. 8];
     assert(text[].contains("(hidden)") && !text[].contains(prefix));

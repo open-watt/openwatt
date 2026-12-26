@@ -1406,6 +1406,7 @@ is `r` read, `w` write and `p` reported, or `?` where the node does not say. `VA
 `AGE` how long ago; both are blank or `-` for an attribute that has not been read. `TYPE` is the ZCL data type in
 hex, such as `10` for a boolean. A security key (`f1`) is shown as `(hidden)`. Tuya datapoints are listed before the
 table.
+The `MFR` column gives the manufacturer code for attributes discovered under that code on clusters `0xfc00` and above.
 
 The interview stages are `n` node descriptor, `p` power descriptor, `e` endpoint list, `c` clusters, `a`
 attributes, and `b` or `B` for basic information asked for or received.
