@@ -94,8 +94,9 @@ nothrow @nogc:
     size_t total_len;     // populated by finish()
     bool failed;          // an option did not fit; finish() and transmit() refuse the frame
 
-    // Initialise a BOOTP frame (op = BootpRequest or BootpReply).
-    void start(ubyte op, MACAddress chaddr, uint xid, ushort secs, bool broadcast_flag)
+    // Initialise a BOOTP frame (op = BootpRequest or BootpReply). The broadcast flag stays clear so that answers come
+    // to our MAC, which lets Wi-Fi repeat the lost ones.
+    void start(ubyte op, MACAddress chaddr, uint xid, ushort secs)
     {
         buf[] = 0;
         auto h = cast(DhcpHeader*)(buf.ptr + IPv4Header.sizeof + UdpHeader.sizeof);
@@ -108,8 +109,6 @@ nothrow @nogc:
         h.xid[3] = cast(ubyte)xid;
         h.secs[0] = cast(ubyte)(secs >> 8);
         h.secs[1] = cast(ubyte)secs;
-        if (broadcast_flag)
-            h.flags[0] = 0x80;
         h.chaddr[0 .. 6] = chaddr.b[];
         h.magic = [0x63, 0x82, 0x53, 0x63];
         opt_offset = IPv4Header.sizeof + UdpHeader.sizeof + DhcpHeader.sizeof;
@@ -400,25 +399,25 @@ unittest
 
     // options fill the buffer to the byte held back for END, and the frame still finishes
     DhcpBuild b;
-    b.start(BootpRequest, MACAddress.init, 1, 0, false);
+    b.start(BootpRequest, MACAddress.init, 1, 0);
     assert(b.opt_offset == header);
     assert(b.add_raw_option(200, big[]) && b.add_raw_option(201, fit[]));
     assert(b.opt_offset == DhcpBuildBufSize - 1 && !b.failed);
     assert(b.finish() && b.total_len == DhcpBuildBufSize);
 
     // one byte more fails the option, sticks, and refuses finish() and transmit()
-    b.start(BootpRequest, MACAddress.init, 1, 0, false);
+    b.start(BootpRequest, MACAddress.init, 1, 0);
     assert(b.add_raw_option(200, big[]) && !b.add_raw_option(201, over[]));
     assert(b.failed && !b.add_message_type(DhcpMessageType.discover));
     assert(!b.finish() && !b.transmit(null, IPAddr.any, IPAddr.broadcast, MACAddress.broadcast, DhcpClientPort, DhcpServerPort));
 
     // an option value longer than the length octet allows is refused outright
     ubyte[256] long_;
-    b.start(BootpRequest, MACAddress.init, 1, 0, false);
+    b.start(BootpRequest, MACAddress.init, 1, 0);
     assert(!b.add_raw_option(200, long_[]) && b.failed);
 
     // a framed DISCOVER round-trips through the receive decoder
-    b.start(BootpRequest, MACAddress(2, 0, 0, 0, 0, 1), 0x1234, 0, true);
+    b.start(BootpRequest, MACAddress(2, 0, 0, 0, 0, 1), 0x1234, 0);
     assert(b.add_message_type(DhcpMessageType.discover) && b.finish());
     ubyte[] f = b.frame(IPAddr.any, IPAddr.broadcast, DhcpClientPort, DhcpServerPort);
     assert(f.length == IPv4Header.sizeof + UdpHeader.sizeof + 300);
