@@ -168,7 +168,7 @@ nothrow @nogc:
             writeWarning("Unknown request '", request_name, "' for http element: ", b.element_id);
 
         ubyte ignored_span;
-        if (!b.compile_value(type, following, stream_le_context, http.desc, ignored_span))
+        if (!b.compile_value(type, following, stream_le_context, http.desc, ignored_span, uint.max))
             return false;
 
         foreach (ref sub; item.sub_items)

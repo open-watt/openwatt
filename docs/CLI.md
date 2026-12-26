@@ -992,6 +992,22 @@ For example, if `can1` names the controller you want to configure:
 /interface/can/set can1 baud-rate=250000
 ```
 
+### `/interface/modbus`
+
+A Modbus interface carries Modbus messages over a byte `stream`, or over a TCP
+connection it opens itself to `remote`. Built with the `modbus_iface` module.
+
+| Property | Values | Default | Description |
+| --- | --- | --- | --- |
+| `protocol` | `rtu`, `tcp` or `ascii` | detected; `tcp` with `remote` | Framing. A master must set it; otherwise the first valid message received decides. |
+| `master` | `yes` or `no` | `no` | Whether OpenWatt sends the requests on this link. |
+
+`Tiny` builds leave ASCII out. There, an interface saved with `protocol=ascii` is
+not created at startup, and the log reports
+`Invalid value for property: protocol=ascii`. ASCII often uses 7 data bits per
+character where RTU needs 8, so check the serial stream's settings when changing
+between them.
+
 ### `/interface/udp`
 
 A UDP interface is a raw-packet interface over UDP datagrams: one datagram is
@@ -1299,8 +1315,13 @@ when it or anything below it matches. Name it explicitly: `/device/print filter=
 ### `/element/link`
 
 A link keeps two elements' values in step: whichever updates, the other takes its value, and the
-newer of the two wins when the link resolves. Linking two components links every element they
-have in common, as elements appear.
+newer of the two wins when the link resolves. A change at only one end crosses whichever end it is.
+When one device response changes both ends to different values, the last one stored wins (in a Modbus
+response, the higher register) and the other is overwritten. A computed element always wins. The
+overwritten value is written to the device too if it is writable. If the device keeps another value,
+the next poll sees that as a change at one end and carries it back across the link; a device that
+refuses writes to both ends is therefore written on every poll while they differ. Linking two
+components links every element they have in common, as elements appear.
 
 | Command | Syntax | Description |
 | --- | --- | --- |
@@ -1728,6 +1749,34 @@ preflights and normal responses use the effective policy.
 ```text
 /protocol/http/server add name=webserver port=80
 /protocol/http/fileserver add name=files http-server=webserver uri=/files root="conf" access=webdav allowed-origin=http://192.168.0.5:8080
+```
+
+### `/protocol/modbus/node/request`
+
+Built with the `modbus_request` module. Sends one Modbus request from a console and prints the answer. `client` is a
+`/protocol/modbus/node` name, and `slave` a remote server's name or its address, 1 to 247.
+
+| Command | Syntax | Description |
+| --- | --- | --- |
+| `read` | `read <client> <slave> <reg-type> <register> [count=<n>]` | Reads `count` coils or registers, one if omitted. |
+| `write` | `write <client> <slave> <reg-type> <register> value=<n>` or `values=<n>,<n>,...` | Writes one or more consecutive coils or holding registers. |
+| `raw` | `raw <client> <slave> message=<byte>,<byte>,...` | Sends the bytes as they are. The first is the function code. |
+
+One request carries a limited number of values; a count outside the range is refused:
+
+| `reg-type` | `read` | `write` |
+| --- | --- | --- |
+| `coil` or `0` | 1 to 2000 | 1 to 1968 |
+| `discrete` or `1` | 1 to 2000 | read-only |
+| `input` or `3` | 1 to 125 | read-only |
+| `holding` or `4` | 1 to 125 | 1 to 123 |
+
+`raw` takes 1 to 253 bytes, including the function code.
+
+```text
+/protocol/modbus/node/request read inverters goodwe holding 35100 count=4
+/protocol/modbus/node/request write inverters 247 holding 47510 value=100
+/protocol/modbus/node/request raw inverters 247 message=0x03,0x89,0x1c,0x00,0x04
 ```
 
 ### `/protocol/tesla/session`
