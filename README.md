@@ -72,6 +72,11 @@ for offline builds and task memory requirements. Omitting the option keeps
 the bare-metal default on STM32H7, RP2350, BL618, BL808 M0 and RTL8720 KM4.
 ESP builds retain their SDK kernel.
 
+For the Ebyte NB183 use `make BOARD=nb183 CONFIG=release COMPILER=ldc OS=freertos`.
+Install only the packed `bin/ch32v307_freertos_nb183_release/fw.bin` after a
+successful build. The ELF includes uncompressed RAM initializers. The packer
+checks that the final image leaves the last 4 KiB for the serial loader.
+
 The BL618 and BL808 M0 FreeRTOS ports have passed link checks. Hardware
 validation of their E907 scheduler and interrupt handling is still pending.
 For a serial-only BL808 build, use

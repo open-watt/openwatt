@@ -40,6 +40,18 @@ int main(string[] args)
     expect("no pcap", ["WITHOUT=pcap"], ["sync"], ["pcap", "pcap_binary", "pcap_cli"]);
     expect("no pcap CLI", ["WITHOUT=pcap_cli"], ["pcap_binary"], ["pcap_cli"]);
     expect("no binary pcap", ["WITHOUT=pcap_binary"], ["pcap_cli"], ["pcap_binary"]);
+    string[] modbus_parts = ["modbus_iface", "modbus_node", "modbus_binding", "modbus_server", "modbus_snoop"];
+    expect("modbus umbrella", ["MODULES=modbus shell"], modbus_parts ~ ["modbus", "modbus_request"], ["sunspec"]);
+    expect("modbus without a command line", ["MODULES=modbus"], modbus_parts ~ "modbus", ["modbus_request"]);
+    expect("modbus polling only", ["MODULES=modbus_binding shell"], modbus_parts[0 .. 3] ~ "profile", ["modbus", "modbus_server", "modbus_snoop", "modbus_request"]);
+    expect("modbus relay only", ["MODULES=modbus_iface"], ["modbus_iface"], ["modbus_node", "profile"]);
+    expect("sunspec alone", ["MODULES=sunspec"], ["modbus_node", "profile"], ["modbus_binding"]);
+    expect("weak member without a carrier", ["WITHOUT=ethernet wifi inet"], ["bridge", "serial"], ["udp", "rdp", "tcp", "mqtt"]);
+    expect("weak member with its carrier", ["WITHOUT=wifi inet"], ["ethernet", "udp", "rdp"], ["tcp", "mqtt"]);
+    expect("named without a carrier", ["MODULES=udp"], ["udp"], ["ethernet", "inet"], null,
+           "module udp adapts to ethernet or wifi_sta or wifi_ap or inet or inet6 and none is selected; it does nothing");
+    expect("no modbus commands", ["WITHOUT=modbus_request"], modbus_parts ~ "sunspec", ["modbus_request"]);
+    expect("no modbus", ["WITHOUT=modbus"], ["profile"], modbus_parts ~ ["modbus", "modbus_request", "sunspec"]);
     foreach (preset; ["switch", "switch-ip", "switch-http", "switch-https"])
     {
         expect("preset capture", ["FEATURES=" ~ preset], ["pcap_binary", "pcap_cli"]);
@@ -54,7 +66,7 @@ int main(string[] args)
     expect("partial pattern", ["MODULES=mq%"], [], [], "MODULES: 'mq%' is not a module name");
     expect("weak marker", ["MODULES=mqtt?"], [], [], "MODULES: 'mqtt?' is not a module name");
     expect("without pattern", ["WITHOUT=r%"], [], [], "WITHOUT: 'r%' is not a module name");
-    expect("legacy", ["FEATURES=switch-http", "MODBUS=0", "TINY=1"], ["http_server", "ota"], ["modbus", "ip_forward", "mqtt"]);
+    expect("legacy", ["FEATURES=switch-http", "MODBUS=0", "TINY=1"], ["http_server", "ota"], ["modbus", "modbus_iface", "ip_forward", "mqtt"]);
     expect("legacy with", ["FEATURES=switch", "WITH=mqtt"], ["mqtt", "bridge"], ["zigbee", "http_server"]);
     expect("legacy conflict", ["FEATURES=switch", "MODULES=l2"], [], [], "MODULES replaces FEATURES");
     expect("board removal skipped", ["BOARD_WITHOUT=aes_gcm"], ["ble", "http_client"], ["tesla_vehicle", "aes_gcm"]);

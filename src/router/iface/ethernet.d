@@ -4,6 +4,7 @@ import urt.array;
 import urt.endian;
 import urt.log;
 import urt.map;
+import urt.mem.pagepool : Page, page_free;
 import urt.rand : rand;
 import urt.time;
 import urt.util : min;
@@ -173,9 +174,8 @@ protected:
 
             default:
                 // exotic frames are OW-encapsulated for transit across the segment
-                if (!station_egress(packet))
+                if (!station_egress(packet, true))
                     return drop_tx(packet);
-                packet_free(packet);
                 return 0;
         }
     }
@@ -194,8 +194,8 @@ protected:
             if (content.length >= 5 && is_ow_transport(loadBigEndian(cast(const(ushort)*)content.ptr)))
                 return dispatch(packet);
             if (!station_ingress(packet))
-                add_rx_drop();
-            return packet_free(packet);
+                return drop(packet);
+            return;
         }
         if (packet.type == PacketType.ethernet && packet.vlan_tag == VlanTag.none && packet.eth.ether_type == EtherType.cfm && packet.eth.src != mac)
         {
@@ -281,8 +281,8 @@ protected:
         discover(0);
     }
 
-    // Encapsulate an exotic packet and transmit it across the segment.
-    final bool station_egress(const(Packet)* packet)
+    // Consume on success only when take is set. A flood borrows its packet.
+    final bool station_egress(Packet* packet, bool take = false)
     {
         const(PacketCodec)* codec = get_ow_codec(packet.type);
         if (!codec)
@@ -296,29 +296,41 @@ protected:
         if (!is_network_multicast_address(src))
             _local_addresses[src] = getTime();
 
-        Packet* wrapped = alloc_packet!Ethernet(min(size_t(actual_mtu), 5 + 255 + packet.data.length), ethernet_header_room);
-        if (!wrapped)
+        align(2) ubyte[5 + 255] header = void;
+        ptrdiff_t n = build_ow_header(packet, *codec, header[]);
+        if (n <= 0 || n + packet.length > actual_mtu)
             return false;
-        ptrdiff_t len = build_ow_payload(packet, *codec, cast(ubyte[])wrapped.payload);
-        if (len <= 0)
+
+        MACAddress dst = resolve(get_network_dst_address(packet));
+        // Floods still need the original for local delivery. Shared pages report zero headroom.
+        Packet* wrapped;
+        if (take && packet.headroom >= ethernet_header_room + n)
         {
-            packet_free(wrapped);
-            return false;
+            wrapped = packet;
+            wrapped.alloc_prefix(n)[] = header[0 .. n];
+            wrapped.type = Ethernet.Type;
+            wrapped._flags &= Packet.vlan_tag_mask;
         }
-        wrapped.truncate(len);
-        wrapped.creation_time = packet.creation_time;
-        ref eth = wrapped.hdr!Ethernet();
-        eth.src = mac;
-        eth.dst = resolve(get_network_dst_address(packet));
-        eth.ether_type = EtherType.ow;
-        wrapped.vlan = packet.vlan;
-        wrapped.vlan_tag = packet.vlan_tag;
+        else
+        {
+            wrapped = alloc_packet!Ethernet(n + packet.length, ethernet_header_room);
+            if (!wrapped)
+                return false;
+            wrapped.payload[0 .. n] = header[0 .. n];
+            wrapped.payload[n .. $] = packet.data[];
+            wrapped.creation_time = packet.creation_time;
+            wrapped.vlan = packet.vlan;
+            wrapped.vlan_tag = packet.vlan_tag;
+            if (take)
+                packet_free(packet);
+        }
+        wrapped.eth = Ethernet(dst, mac, EtherType.ow);
         medium_tx(wrapped);
         return true;
     }
 
-    // Decapsulate an OW frame addressed to this station (caller pre-filtered outer src/dst).
-    final bool station_ingress(const(Packet)* packet)
+    // Consume an OW frame on success. The caller has filtered the outer addresses.
+    final bool station_ingress(Packet* packet)
     {
         const(ubyte)[] content = cast(const(ubyte)[])packet.data;
         if (content.length < 5)
@@ -334,6 +346,7 @@ protected:
                 return false;
             add_rx_frame(packet.length);
             station_control(cast(OWControl)wire_type, content[5 .. 5 + data_len], packet.eth.src, !packet.eth.dst.is_multicast);
+            packet_free(packet);
             return true;
         }
 
@@ -361,13 +374,18 @@ protected:
 
         // the inner packet accounts where it terminates; the encap overhead counts here
         _status.rx_bytes += packet.length - inner.length;
-        station_deliver_exotic(&inner.packet);
+        packet.consume_prefix(5 + hdr_len);
+        packet.truncate(data_len);
+        packet.type = inner.type;
+        packet.embed = inner.embed;
+        packet._flags = inner.packet._flags;
+        station_deliver_exotic(packet);
         return true;
     }
 
     // [type:u16][data_len:u16][hdr_len:u8][header][payload]; <= 0 on failure.
     // data_len is explicit because short frames gain padding on the wire (60-byte minimum).
-    static ptrdiff_t build_ow_payload(const(Packet)* packet, ref const PacketCodec codec, ubyte[] buffer)
+    static ptrdiff_t build_ow_header(const(Packet)* packet, ref const PacketCodec codec, ubyte[] buffer)
     {
         if (buffer.length < 5)
             return -1;
@@ -376,15 +394,10 @@ protected:
 
         size_t offset = 5;
         ptrdiff_t hl = codec.encode(packet, buffer[offset .. min(buffer.length, offset + 255)]);
-        if (hl <= 0)
+        if (hl <= 0 || hl > 255 || hl > buffer.length - offset)
             return -1;
         buffer[4] = cast(ubyte)hl;
-        offset += hl;
-
-        if (packet.data.length > buffer.length - offset)
-            return -1;
-        buffer[offset .. offset + packet.data.length] = cast(const(ubyte)[])packet.data[];
-        return offset + packet.data.length;
+        return offset + hl;
     }
 
     final override ushort pcap_type() const
@@ -424,11 +437,12 @@ protected:
             return;
         sink(hdr[0 .. header_len]);
 
-        ubyte[1518] buffer = void;
-        ptrdiff_t len = build_ow_payload(packet, *codec, buffer);
-        if (len <= 0)
+        align(2) ubyte[5 + 255] buffer = void;
+        ptrdiff_t len = build_ow_header(packet, *codec, buffer);
+        if (len <= 0 || len + packet.length > 1518)
             return;
         sink(buffer[0 .. len]);
+        sink(packet.data);
 
         if (packet.type == PacketType.modbus)
         {
@@ -832,7 +846,29 @@ protected:
         }
 
         StackPacket packet;
-        ref eth = packet.init!Ethernet(data, ts);
+        packet.init!Ethernet(data, ts);
+        incoming_ethernet_packet(packet.packet, vlan_tci, vlan_tpid, hw_time, checksum_verified);
+    }
+
+    // A frame that arrived in a page of its own, which this takes.
+    final void incoming_ethernet_frame(Page* page, MonoTime ts, const(HwTimestamp)* hw_time = null, bool checksum_verified = false)
+    {
+        Packet* packet = page.length < 14 ? null : attach_packet(page);
+        if (!packet)
+        {
+            page_free(page);
+            add_rx_drop();
+            return;
+        }
+        packet.type = Ethernet.Type;
+        packet.creation_time = ts;
+        incoming_ethernet_packet(*packet, 0, 0, hw_time, checksum_verified);
+    }
+
+    private final void incoming_ethernet_packet(ref Packet packet, ushort vlan_tci, ushort vlan_tpid, const(HwTimestamp)* hw_time, bool checksum_verified)
+    {
+        const data = cast(const(ubyte)[])packet.data;
+        ref eth = packet.hdr!Ethernet;
         eth.dst = MACAddress(data[0 .. 6]);
         eth.src = MACAddress(data[6 .. 12]);
         eth.ether_type = data[12 .. 14].bigEndianToNative!ushort;
@@ -845,10 +881,7 @@ protected:
         if (vlan_tpid != 0)
         {
             if (!packet.set_vlan_tag(vlan_tpid))
-            {
-                add_rx_drop();
-                return;
-            }
+                return drop(&packet);
             packet.vlan = vlan_tci;
         }
 
@@ -856,13 +889,12 @@ protected:
         {
             // TODO: handle MACsec frames?
             //       is this handled at the interface, or forwarded to a bridge if we are slave?
-            add_rx_drop();
-            return;
+            return drop(&packet);
         }
 
         // the packet accounts only payload bytes; account the link-layer overhead here
         _status.rx_bytes += data.length - packet.length + (vlan_tpid != 0 ? 4 : 0);
-        incoming_packet(&packet.packet);
+        incoming_packet(&packet);
     }
 
     // The medium is the wire: frame the packet and push it via wire_send.
@@ -879,7 +911,6 @@ protected:
         packet = packet_mutable(packet, header_len, header_len, framing_site!__FUNCTION__);
         if (!packet)
             return add_tx_drop();
-        scope (exit) packet_free(packet);
         packet.alloc_prefix(header_len)[] = header[0 .. header_len];
 
         ubyte[] frame = cast(ubyte[])packet.payload;
@@ -887,10 +918,20 @@ protected:
         if (packet.checksum_pending && !offload)
             complete_checksum(frame[header_len .. $], cast(EtherType)packet.eth.ether_type);
 
-        if ((offload ? wire_send_checksum(frame) : wire_send(frame)) != 0)
+        size_t length = frame.length;
+        if (wire_send(packet, offload) != 0)
             add_tx_drop();
         else
-            add_tx_frame(frame.length);
+            add_tx_frame(length);
+    }
+
+    // Subclass hook: push a fully-framed ethernet frame onto the wire, and consume the packet.
+    int wire_send(Packet* packet, bool insert_checksum)
+    {
+        const frame = cast(const(ubyte)[])packet.data;
+        int r = insert_checksum ? wire_send_checksum(frame) : wire_send(frame);
+        packet_free(packet);
+        return r;
     }
 
     // Subclass hook: push a fully-framed ethernet frame onto the wire.
@@ -1040,6 +1081,12 @@ unittest
         }
         override bool mac_completes_checksum(const(ubyte)[] frame)
             => offload && frame[12] == 0x08;
+        const(void)* received_from;
+        override void station_deliver_exotic(Packet* inner)
+        {
+            received_from = inner.data.ptr;
+            packet_free(inner);
+        }
         override int wire_send(const(ubyte)[] frame)
         {
             sent[0 .. frame.length] = frame[];
@@ -1093,4 +1140,31 @@ unittest
     const(void)* own_data = own.data.ptr;
     wire.medium_tx(own);
     assert(wire.sent_from is own_data - 14 && wire.sent[12] == 0x08);
+
+    version (modbus_iface)
+    {
+        import protocol.modbus.iface : ModbusFrame, ModbusFrameType;
+        register_packet_codec!ModbusFrame();
+        ubyte[5] pdu = [3, 0, 1, 0, 2];
+        Packet* request = alloc_packet!ModbusFrame(pdu[], 29);
+        request.hdr!ModbusFrame = ModbusFrame(7, ModbusFrameType.request, 42, 1, 3);
+        request.vlan = 9;
+        const(void)* bytes = request.data.ptr;
+        assert(wire.station_egress(request, true));
+        assert(wire.sent_from is bytes - 29 && wire.sent[29 .. 34] == pdu[]);
+        Packet* reply = alloc_packet!Ethernet(wire.sent[18 .. 34]);
+        reply.eth.src = remote;
+        bytes = reply.data.ptr + 11;
+        assert(wire.station_ingress(reply));
+        assert(wire.received_from is bytes);
+
+        // A borrower must leave even a uniquely owned page untouched.
+        request = alloc_packet!ModbusFrame(pdu[], 29);
+        request.hdr!ModbusFrame = ModbusFrame(7, ModbusFrameType.request, 42, 1, 3);
+        bytes = request.data.ptr;
+        assert(wire.station_egress(request));
+        assert(request.type == PacketType.modbus && request.data.ptr is bytes);
+        assert(wire.sent_from !is bytes - 25 && wire.sent[25 .. 30] == pdu[]);
+        packet_free(request);
+    }
 }
