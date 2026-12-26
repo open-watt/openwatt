@@ -29,8 +29,6 @@ nothrow @nogc:
 
     static void init()
     {
-        g_app.register_enum!EZSPStackType();
-
         g_app.console.register_collection!ASHInterface();
         g_app.console.register_collection!EZSPClient();
     }

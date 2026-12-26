@@ -52,8 +52,6 @@ nothrow @nogc:
 
     static void init()
     {
-        g_app.register_enum!TunnelProtocol();
-
         g_app.console.register_collection!PPPClient();
         g_app.console.register_collection!PPPoEClient();
         g_app.console.register_collection!PPPServer();

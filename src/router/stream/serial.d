@@ -379,10 +379,6 @@ nothrow @nogc:
 
     void init()
     {
-        g_app.register_enum!StopBits();
-        g_app.register_enum!Parity();
-        g_app.register_enum!FlowControl();
-
         g_app.console.register_collection!SerialStream();
         SerialStream._doorbell = register_doorbell(&SerialStream.sweep, EventPriority.bulk);
         g_app.console.register_command!(serial_lines, "lines")("/stream/serial", &this);

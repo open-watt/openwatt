@@ -76,6 +76,7 @@ SampleDesc desc_by_index(ushort i)
     return g_descs[i];
 }
 
+pragma(inline, false)
 const(VoidEnumInfo)* register_enum_info(const(char)[] name, const(VoidEnumInfo)* info, bool owned = true)
 {
     if (const(VoidEnumInfo)** e = name in g_enums)

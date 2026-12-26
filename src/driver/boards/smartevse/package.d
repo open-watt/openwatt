@@ -902,10 +902,6 @@ nothrow @nogc:
 
     void init()
     {
-        g_app.register_enum!SmartEVSEState();
-        g_app.register_enum!SmartEVSEPilot();
-        g_app.register_enum!SmartEVSEContactor2Mode();
-        g_app.register_enum!SmartEVSEADCCalibration();
         g_app.console.register_collection!SmartEVSE();
         g_app.console.register_collection!SmartEVSEBinding();
         g_app.console.register_command!(cmd_start, "start")("/driver/boards/smartevse", &this);

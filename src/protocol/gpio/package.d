@@ -979,10 +979,6 @@ nothrow @nogc:
 
     static void init()
     {
-        g_app.register_enum!Pull();
-        g_app.register_enum!GpioKind();
-        g_app.register_enum!ActiveLevel();
-        g_app.register_enum!PwmChannel();
         g_app.console.register_collection!GpioBinding();
         GpioBinding._edge_doorbell = register_doorbell(&GpioBinding.sweep_edges, EventPriority.control);
     }

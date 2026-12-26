@@ -34,8 +34,6 @@ nothrow @nogc:
     {
         register_profile_handlers(&this);
 
-        g_app.register_enum!ProtocolLevel();
-
         g_app.console.register_collection!MQTTClient();
         g_app.console.register_collection!MQTTBinding();
         g_app.console.register_command!(client_publish, "publish")("/protocol/mqtt/client", &this);
