@@ -104,17 +104,17 @@ nothrow @nogc:
 
     Duration commit_time() const pure
         => _commit_time;
-    void commit_time(Duration value)
+    void commit_time(NonnegativeDuration value)
     {
-        _commit_time = value;
+        _commit_time = value.value;
         mark_set!(typeof(this), "commit-time")();
     }
 
     Duration watchdog() const pure
         => _watchdog;
-    void watchdog(Duration value)
+    void watchdog(NonnegativeDuration value)
     {
-        _watchdog = value;
+        _watchdog = value.value;
         mark_set!(typeof(this), "watchdog")();
     }
 
