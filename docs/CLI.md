@@ -94,6 +94,12 @@ recoverable plaintext. Missing secrets must be re-entered.
 - TLS-stream `remote` returns and exports the configured hostname or numeric endpoint, including its port.
 - HTTP-server, MQTT-broker and TLS `certificates` getters return arrays of certificate names.
   TLS `certificate` is a singular setter; exports use the canonical `certificates` property.
+- These durations refuse a negative value and still accept zero: HTTP-client and SNMP-client `timeout`,
+  MQTT-broker `client-timeout`, a binding's `offline-timeout`, NTP-client and sync-discovery `interval`,
+  DHCP-server `lease-time`, GPIO `debounce`, `hold` and `click-gap`, the OTA updater's `commit-time`,
+  `watchdog` and `reboot-delay`, and an automation's `for`, `debounce` and `throttle`. In an older saved
+  configuration, a `set` line with a negative value reports an error, leaves that setting as it was and
+  applies the others. An `add` line with one creates nothing.
 
 ### Device names
 
@@ -1135,7 +1141,7 @@ other source remains online, the device becomes offline until fresh activity.
 | Property | Values | Default | Description |
 | --- | --- | --- | --- |
 | `device` | device name | required | Device to create or populate. |
-| `offline-timeout` | duration | `0` (disabled; `30s` for CAN and Tesla TWC) | Marks the device offline when no data has arrived for this long, even while the transport stays up. |
+| `offline-timeout` | duration, not negative | `0` (disabled; `30s` for CAN and Tesla TWC) | Marks the device offline when no data has arrived for this long, even while the transport stays up. |
 
 ### `/binding/gpio`
 
@@ -1167,9 +1173,9 @@ otherwise one to three presses each within `click-gap` of the last are a
 | `component` | component path | required except for `capture` | Where the component goes in `device`. |
 | `active` | `high`, `low` | `high` | The line level that means pressed or on. |
 | `pull` | `none`, `up`, `down` | `none` | Pad pull, where the platform drives one. |
-| `debounce` | duration | `30ms` for `button`, `0` otherwise | How long a level must hold. |
-| `hold` | duration | `1s` | Press duration that makes a `hold`. |
-| `click-gap` | duration | `300ms` | Longest gap between the presses of a multi-click. |
+| `debounce` | duration, not negative | `30ms` for `button`, `0` otherwise | How long a level must hold. |
+| `hold` | duration, not negative | `1s` | Press duration that makes a `hold`. |
+| `click-gap` | duration, not negative | `300ms` | Longest gap between the presses of a multi-click. |
 | `drive` | `io`, `pwm`, `ws2812`, `rgb` | `io` | `io` switches a pin. `pwm` adds `level` when available. `ws2812` drives one pixel. `rgb` reserves three consecutive pins from `gpio` (R, G, B) with one polarity. Pins without PWM switch on for any nonzero value. |
 | `index` | `0` to `15` | `0` | The light's pixel on a `ws2812` chain; several lights on one `gpio` share the chain. |
 | `pwm-channel` | read-only | | `hardware`, `software` or `none`. RGB reports the first active PWM channel in R, G, B order. |
@@ -1502,7 +1508,7 @@ REBINDING from a client it holds no lease for.
 | --- | --- | --- | --- |
 | `interface` | interface name | | Interface to serve on; must carry an `address`. |
 | `pool` | `pool` name | | Dynamic address range; must lie inside the interface subnet. |
-| `lease-time` | duration | `1d` | Lease time granted on ACK. |
+| `lease-time` | duration, not negative | `1d` | Lease time granted on ACK. |
 | `mac-limit` | count | `0` (unlimited) | Maximum leases per client MAC. |
 | `add-default-gateway` | `yes`/`no` | `yes` | Advertise the server address as the router unless an option 3 is configured. |
 | `options` | `option` names | | Extra options appended to every OFFER and ACK. |
@@ -1647,7 +1653,7 @@ supplied stream. `https://` origins use TLS when it is built.
 | --- | --- | --- | --- |
 | `remote` | `http[s]://host[:port]` | empty | Origin to connect to. |
 | `stream` | stream name | empty | Byte stream to speak HTTP over instead of connecting. |
-| `timeout` | duration | `5s` | Maximum request age from submission, including queue time; expiration completes the callback with an empty response. Changes also apply to pending requests. |
+| `timeout` | duration, not negative | `5s` | Maximum request age from submission, including queue time; expiration completes the callback with an empty response. Changes also apply to pending requests. |
 
 ### `/protocol/http/server`
 
@@ -1806,9 +1812,9 @@ URI containing `?`, `=` or `@`, since the argument parser reserves them.
 | `when` | datetime | none | Write-only sugar for `on="when:<datetime>"`. |
 | `if` | expression | none | Quoted boolean gate; a falsey result skips the action. Reads elements by `@path`, compares with units. |
 | `edge` | `level`, `rising`, `falling` | `level` | Which transitions of `if` fire. Requires `if`. |
-| `for` | duration | `0` | The qualifying state must hold this long before firing; one run per episode. Requires `if`. |
-| `debounce` | duration | `0` | Trailing edge: act once the trigger stream settles; `$value` is the settled datum. |
-| `throttle` | duration | `0` | Leading edge: act, then lock out for the window. |
+| `for` | duration, not negative | `0` | The qualifying state must hold this long before firing; one run per episode. Requires `if`. |
+| `debounce` | duration, not negative | `0` | Trailing edge: act once the trigger stream settles; `$value` is the settled datum. |
+| `throttle` | duration, not negative | `0` | Leading edge: act, then lock out for the window. |
 | `rate` | per-time (`12/h`, `4/min`, `0.2/s`) | `0` | Token-bucket refill rate; canonicalised to `/s`. `Hz` is rejected (angular). |
 | `burst` | count | `1` | Token-bucket capacity. |
 | `do` | `{ script }` | none | The action. `$value` is the datum that fired the trigger (null for time). |
@@ -2034,7 +2040,7 @@ disappear independently.
 | `port` | `1` to `65535` | `4826` | Discovery port used by named interfaces and bind entries that omit one. |
 | `sync-port` | `1` to `65535` | `4827` | Port the domain's sync server listens on and beacons announce. Must differ from `port` and from every explicit `bind` port. Needs RDP in the build. |
 | `multicast` | `true` or `false` | `true` | Use `239.255.79.87` for IPv4 discovery. False uses directed or limited broadcast. |
-| `interval` | duration | `30s` | Beacon cadence. |
+| `interval` | duration, not negative | `30s` | Beacon cadence. Discovery does not start while it is `0`. |
 
 At least one of `bind` or `interface` is required.
 

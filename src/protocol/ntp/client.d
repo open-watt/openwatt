@@ -11,6 +11,7 @@ import urt.time;
 import manager;
 import manager.base;
 import manager.collection;
+import manager.value : NonnegativeDuration;
 
 nothrow @nogc:
 
@@ -63,9 +64,9 @@ nothrow @nogc:
 
     final Duration interval() const pure
         => _interval;
-    final void interval(Duration value)
+    final void interval(NonnegativeDuration value)
     {
-        _interval = value;
+        _interval = value.value;
         mark_set!(typeof(this), "interval")();
     }
 
