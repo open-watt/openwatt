@@ -34,9 +34,9 @@ nothrow @nogc:
 final class ASHInterface : BaseInterface
 {
     alias Properties = AliasSeq!(Prop!("stream", stream),
-                                 Prop!("window", window),
-                                 Prop!("retransmits", retransmits),
-                                 Prop!("ack-timeout", ack_timeout));
+                                 Prop!("window", window, Default!3),
+                                 Prop!("retransmits", retransmits, Default!3),
+                                 Prop!("ack-timeout", ack_timeout, Default!800));
 nothrow @nogc:
 
     ~this() {}

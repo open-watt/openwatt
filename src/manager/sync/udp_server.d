@@ -30,7 +30,7 @@ final class UDPSyncServer : ActiveObject
 {
     alias Properties = AliasSeq!(Prop!("bind", bind),
                                  Prop!("interface", interfaces),
-                                 Prop!("port", port),
+                                 Prop!("port", port, Default!default_sync_port),
                                  Prop!("encoder", encoder));
 nothrow @nogc:
 

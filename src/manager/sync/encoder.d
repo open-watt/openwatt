@@ -149,20 +149,31 @@ bool value_type_from_wire(const(char)[] s, out ValueType t, out const(char)[] us
     return tail.empty && value_type_from_name(base, t);
 }
 
-// Reset frames carry no value - the contract is that the receiver knows the
-// init value from the type's properties. This assert proves the contract holds
-// at the moment we omit the value: the local prop value at emit time must
-// equal the declared default. Divergence here would silently desync mirrors.
-debug void assert_reset_matches_init(BaseObject obj, ref const Property p) nothrow @nogc
+bool at_default(BaseObject obj, size_t index) nothrow @nogc
 {
+    auto p = obj.properties()[index];
     if (!p.get)
-        return;
+        return true;
     Variant scratch;
-    if (auto def = p.default_value(scratch))
-    {
-        Variant cur = p.get(obj, p);
-        assert(cur == *def, "encode_reset: prop value diverges from declared default");
-    }
+    auto def = p.default_value(scratch);
+    return def && p.get(obj, *p) == *def;
+}
+
+// A bind carries what a receiver can't know: every set property, and any other that isn't at its default.
+bool is_bound(BaseObject obj, size_t index) nothrow @nogc
+{
+    auto p = obj.properties()[index];
+    if (!p.get || p.name[] == "type")
+        return false;
+    return (obj.props_set & (ulong(1) << index)) || !at_default(obj, index);
+}
+
+// A reset frame carries no value: the receiver restores the declared default. An unset
+// property may hold another value, as an mtu that follows its link does.
+bool is_reset(BaseObject obj, size_t index) nothrow @nogc
+{
+    auto p = obj.properties()[index];
+    return p.set && !(obj.props_set & (ulong(1) << index)) && at_default(obj, index);
 }
 
 

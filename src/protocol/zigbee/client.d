@@ -16,6 +16,7 @@ import urt.string;
 import urt.util : InPlace, Default;
 
 import manager;
+import manager.base : DefaultValue = Default;
 import manager.collection;
 
 import protocol.ezsp.client;
@@ -69,10 +70,10 @@ struct ZCLResponse
 class ZigbeeNode : ActiveObject
 {
     alias Properties = AliasSeq!(Prop!("interface", iface),
-                                 Prop!("is-router", is_router),
-                                 Prop!("is-coordinator", is_coordinator),
-                                 Prop!("eui", eui),
-                                 Prop!("node-id", node_id));
+                                 Prop!("is-router", is_router, NoDefault),
+                                 Prop!("is-coordinator", is_coordinator, NoDefault),
+                                 Prop!("eui", eui, DefaultValue!(EUI64.broadcast)),
+                                 Prop!("node-id", node_id, DefaultValue!0xFFFE));
 nothrow @nogc:
 
     ~this() {}
@@ -1101,7 +1102,7 @@ final class ZigbeeEndpoint : ActiveObject
 {
     alias Properties = AliasSeq!(Prop!("node", node),
                                  Prop!("endpoint-id", endpoint),
-                                 Prop!("profile", profile),
+                                 Prop!("profile", profile, DefaultValue!"zdo"),
                                  Prop!("profile-id", profile_id),
                                  Prop!("device", device),
                                  Prop!("in-clusters", in_clusters),

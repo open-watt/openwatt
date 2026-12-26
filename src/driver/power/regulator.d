@@ -10,7 +10,7 @@ import urt.string;
 import urt.time : Duration, MonoTime, dur, getSysTime, getTime;
 
 import manager : g_app;
-import manager.base : ActiveObject, CompletionStatus, ObjectFlags, Prop;
+import manager.base : ActiveObject, CompletionStatus, Default, ObjectFlags, Prop;
 import manager.binding : ProtocolBinding;
 import manager.collection : CID, Collection, CollectionTypeInfo, collection_type_info;
 import manager.component : Component, ComponentEvent;
@@ -39,18 +39,18 @@ enum ZcEdge : ubyte
 
 class PowerRegulator : ProtocolBinding
 {
-    alias Properties = AliasSeq!(Prop!("psm-pin", psm_pin),
-                                 Prop!("zc-pin", zc_pin),
+    alias Properties = AliasSeq!(Prop!("psm-pin", psm_pin, Default!(uint.max)),
+                                 Prop!("zc-pin", zc_pin, Default!(uint.max)),
                                  Prop!("psm-invert", psm_invert),
                                  Prop!("zc-edge", zc_edge),
                                  Prop!("zc-pull", zc_pull),
                                  Prop!("mode", mode),
-                                 Prop!("level", level),
-                                 Prop!("enable", enable),
-                                 Prop!("droop-start", droop_start),
-                                 Prop!("droop-full", droop_full),
-                                 Prop!("frequency", frequency, "status", "d"),
-                                 Prop!("applied-level", applied_level, "status", "d"),
+                                 Prop!("level", level, Default!0),
+                                 Prop!("enable", enable, Default!true),
+                                 Prop!("droop-start", droop_start, Default!0),
+                                 Prop!("droop-full", droop_full, Default!0),
+                                 Prop!("frequency", frequency, "status", "d", Default!0.0f),
+                                 Prop!("applied-level", applied_level, "status", "d", Default!0.0f),
                                  Prop!("zc-ok", zc_ok, "status", "d"));
 nothrow @nogc:
 

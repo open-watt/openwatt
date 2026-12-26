@@ -35,9 +35,9 @@ module manager.sync;
 //   - No loop defense for multi-hop rings. inbound_bind skips `from` in its
 //     re-fan (kills A↔B echoes), but a longer cycle (A→B→C→A) isn't defended.
 //     Star topologies are fine; arbitrary graphs aren't.
-//   - inbound_set authority-sync path: obj.set marks dirty, then echo_set
+//   - inbound_set authority-sync path: obj.set marks dirty, then echo_property
 //     clears the bit after emit. If tick_dirty interleaves we could in
-//     principle double-emit - think it's fine because echo_set clears under
+//     principle double-emit - think it's fine because echo_property clears under
 //     the same sync slot, but worth watching.
 
 import urt.array;
@@ -1028,7 +1028,7 @@ nothrow @nogc:
     void inbound_destroy(SyncPeer from, CID target, uint seq)
     {
         BaseObject obj = get_item(target);
-        if (!obj)
+        if (!obj || is_destroyed(obj))
         {
             if (seq)
                 encoder_for(from._encoder).encode_error(from, seq, "unknown target");
@@ -1118,19 +1118,9 @@ nothrow @nogc:
             if (!obj.properties().find(prop, prop_idx))
                 return;
 
-            SyncPeer correlate = null;
-            uint corr_seq = 0;
-            if (seq)
-            {
-                auto pf = seq in pending_forwards;
-                if (pf && pf.kind == PendingKind.set)
-                {
-                    correlate = pf.origin;
-                    corr_seq = pf.origin_seq;
-                    pending_forwards.remove(seq);
-                }
-            }
-            echo_set(obj, prop_idx, correlate, corr_seq, from);
+            uint corr_seq;
+            SyncPeer correlate = take_forward(seq, corr_seq);
+            echo_property(obj, prop_idx, correlate, corr_seq, from);
             return;
         }
 
@@ -1157,13 +1147,25 @@ nothrow @nogc:
         size_t prop_idx;
         if (!obj.properties().find(prop, prop_idx))
             return;
-        echo_set(obj, prop_idx, from, seq);
+        echo_property(obj, prop_idx, from, seq);
+    }
+
+    // who asked for the change the authority has just answered, if we forwarded it; a reset may be answered with a value
+    SyncPeer take_forward(uint seq, out uint origin_seq)
+    {
+        auto pf = seq in pending_forwards;
+        if (!pf || (pf.kind != PendingKind.set && pf.kind != PendingKind.reset))
+            return null;
+        SyncPeer origin = pf.origin;
+        origin_seq = pf.origin_seq;
+        pending_forwards.remove(seq);
+        return origin;
     }
 
     void inbound_reset(SyncPeer from, CID target, const(char)[] prop, uint seq)
     {
         BaseObject obj = get_item(target);
-        if (!obj)
+        if (!obj || is_destroyed(obj))
         {
             warn_unknown_cid(from, "reset from '", target);
             if (seq)
@@ -1176,25 +1178,19 @@ nothrow @nogc:
         {
             // Authority pushing a reset. Apply, resolve pending correlation,
             // fan out to our other bound peers.
-            obj.reset(prop);
+            uint corr_seq;
+            SyncPeer correlate = take_forward(seq, corr_seq);
+            if (const(char)[] error = obj.reset(prop))
+            {
+                log.warning("proxy reset failed for '", obj.name[], ".", prop, "': ", error);
+                if (correlate)
+                    encoder_for(correlate._encoder).encode_error(correlate, corr_seq, error);
+                return;
+            }
 
             size_t prop_idx;
-            if (!obj.properties().find(prop, prop_idx))
-                return;
-
-            SyncPeer correlate = null;
-            uint corr_seq = 0;
-            if (seq)
-            {
-                auto pf = seq in pending_forwards;
-                if (pf && pf.kind == PendingKind.reset)
-                {
-                    correlate = pf.origin;
-                    corr_seq = pf.origin_seq;
-                    pending_forwards.remove(seq);
-                }
-            }
-            echo_reset(obj, prop_idx, prop, correlate, corr_seq, from);
+            obj.properties().find(prop, prop_idx);
+            echo_property(obj, prop_idx, correlate, corr_seq, from);
             return;
         }
 
@@ -1209,13 +1205,16 @@ nothrow @nogc:
         }
 
         // Authoritative: reset, then fan out reset to all bound peers.
-        obj.reset(prop);
+        if (const(char)[] error = obj.reset(prop))
+        {
+            if (seq)
+                encoder_for(from._encoder).encode_error(from, seq, error);
+            return;
+        }
 
         size_t prop_idx;
-        if (!obj.properties().find(prop, prop_idx))
-            return;
-
-        echo_reset(obj, prop_idx, prop, from, seq);
+        obj.properties().find(prop, prop_idx);
+        echo_property(obj, prop_idx, from, seq);
     }
 
     // Inbound: log streaming
@@ -2157,38 +2156,14 @@ nothrow @nogc:
         }
     }
 
-    // Fan a reset echo to every bound peer. Same correlate/exclude semantics
-    // as echo_set.
-    void echo_reset(BaseObject obj, size_t prop_index, const(char)[] prop_name, SyncPeer correlate, uint correlate_seq, SyncPeer exclude = null)
-    {
-        ulong mask = ulong(1) << prop_index;
-        debug assert_reset_matches_init(obj, *obj.properties()[prop_index]);
-        each_running_peer((SyncPeer p) {
-            if (p is exclude)
-                return;
-            foreach (bound; p._bound[])
-            {
-                if (bound is obj)
-                {
-                    uint s = (p is correlate) ? correlate_seq : 0;
-                    encoder_for(p._encoder).encode_reset(p, obj.id, prop_name, s);
-
-                    ushort slot = find_sync_slot(obj, p);
-                    if (slot != sync_slot_none)
-                        sync_state(slot).props_dirty &= ~mask;
-                    break;
-                }
-            }
-        });
-    }
-
-    // Fan a set echo to every bound peer. `correlate` + `correlate_seq` go
+    // Fan a property's new value, or its reset, to every bound peer. `correlate` + `correlate_seq` go
     // to one peer for correlation; everyone else gets seq=0. `exclude` skips
     // a peer entirely - used on the hub-of-hubs path when the authority has
     // already told us and we must not echo back to them.
-    void echo_set(BaseObject obj, size_t prop_index, SyncPeer correlate, uint correlate_seq, SyncPeer exclude = null)
+    void echo_property(BaseObject obj, size_t prop_index, SyncPeer correlate, uint correlate_seq, SyncPeer exclude = null)
     {
         ulong mask = ulong(1) << prop_index;
+        bool reset = is_reset(obj, prop_index);
         each_running_peer((SyncPeer p) {
             if (p is exclude)
                 return;
@@ -2197,7 +2172,10 @@ nothrow @nogc:
                 if (bound is obj)
                 {
                     uint s = (p is correlate) ? correlate_seq : 0;
-                    encoder_for(p._encoder).encode_set(p, obj, prop_index, s);
+                    if (reset)
+                        encoder_for(p._encoder).encode_reset(p, obj.id, obj.properties()[prop_index].name[], s);
+                    else
+                        encoder_for(p._encoder).encode_set(p, obj, prop_index, s);
 
                     // We just emitted to this peer - clear its dirty bit so
                     // tick_dirty doesn't re-emit.

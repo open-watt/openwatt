@@ -150,7 +150,7 @@ import urt.si.unit : Ampere, ScaledUnit;
 import urt.time : MonoTime, getTime, msecs;
 
 import manager : EventPriority, g_app, register_doorbell;
-import manager.base : ActiveObject, CompletionStatus, ObjectFlags, Prop;
+import manager.base : ActiveObject, CompletionStatus, Default, NoDefault, ObjectFlags, Prop;
 import manager.collection : CID, Collection, CollectionType, collection_type_info;
 import manager.console.session : Session;
 import manager.plugin : DeclareStaticModule;
@@ -248,28 +248,28 @@ enum SmartEVSEADCCalibration : ubyte
 
 class SmartEVSE : ActiveObject
 {
-    alias Properties = AliasSeq!(Prop!("current", current),
-                                 Prop!("max-current", max_current),
-                                 Prop!("pp-max-current", pp_max_current, "status", "d"),
+    alias Properties = AliasSeq!(Prop!("current", current, Default!(DeciAmps(MIN_CURRENT * 10))),
+                                 Prop!("max-current", max_current, Default!(DeciAmps(MAX_CURRENT))),
+                                 Prop!("pp-max-current", pp_max_current, "status", "d", Default!(DeciAmps(130))),
                                  Prop!("stopped", stopped, "status", "d"),
                                  Prop!("state", state, "status", "d"),
                                  Prop!("pilot", pilot, "status", "d"),
-                                 Prop!("pwm", pwm, "status", "d"),
+                                 Prop!("pwm", pwm, "status", "d", Default!1024),
                                  Prop!("effective-current", effective_current, "status", "d"),
                                  Prop!("pilot-min-mv", pilot_min_mv, "status", "d"),
                                  Prop!("pilot-max-mv", pilot_max_mv, "status", "d"),
                                  Prop!("pp-mv", pp_mv, "status", "d"),
                                  Prop!("temperature-mv", temperature_mv, "status", "d"),
-                                 Prop!("adc-calibration", adc_calibration, "status", "d"),
+                                 Prop!("adc-calibration", adc_calibration, "status", "d", NoDefault),
                                  Prop!("temperature", temperature, "status", "d"),
-                                 Prop!("max-temperature", max_temperature),
+                                 Prop!("max-temperature", max_temperature, Default!DEFAULT_MAX_TEMPERATURE),
                                  Prop!("temperature-fault", temperature_fault, "status", "d"),
-                                 Prop!("rcm-input", rcm_input, "status", "d"),
+                                 Prop!("rcm-input", rcm_input, "status", "d", NoDefault),
                                  Prop!("rcm-fault", rcm_fault, "status", "d"),
                                  Prop!("rcm-monitor", rcm_monitor),
                                  Prop!("activation-wait", activation_wait, "status", "d"),
                                  Prop!("activation-pulse", activation_pulse, "status", "d"),
-                                 Prop!("contactor2-mode", contactor2_mode),
+                                 Prop!("contactor2-mode", contactor2_mode, Default!(SmartEVSEContactor2Mode.always_follow)),
                                  Prop!("contactor1", contactor1, "status", "d"),
                                  Prop!("contactor2", contactor2, "status", "d"));
 nothrow @nogc:

@@ -146,16 +146,16 @@ final class UDPDiscovery : ActiveObject
     version (rdp)
         alias Properties = AliasSeq!(Prop!("bind", bind),
                                      Prop!("interface", interfaces),
-                                     Prop!("port", port),
-                                     Prop!("sync-port", sync_port),
-                                     Prop!("multicast", multicast),
-                                     Prop!("interval", interval));
+                                     Prop!("port", port, Default!default_discovery_port),
+                                     Prop!("sync-port", sync_port, Default!default_sync_port),
+                                     Prop!("multicast", multicast, Default!true),
+                                     Prop!("interval", interval, Default!(30.seconds)));
     else
         alias Properties = AliasSeq!(Prop!("bind", bind),
                                      Prop!("interface", interfaces),
-                                     Prop!("port", port),
-                                     Prop!("multicast", multicast),
-                                     Prop!("interval", interval));
+                                     Prop!("port", port, Default!default_discovery_port),
+                                     Prop!("multicast", multicast, Default!true),
+                                     Prop!("interval", interval, Default!(30.seconds)));
 nothrow @nogc:
 
     ~this() {}

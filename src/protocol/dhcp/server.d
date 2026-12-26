@@ -36,9 +36,9 @@ final class DHCPServer : ActiveObject
 {
     alias Properties = AliasSeq!(Prop!("interface", iface),
                                  Prop!("pool", pool),
-                                 Prop!("lease-time", lease_time),
+                                 Prop!("lease-time", lease_time, Default!(seconds(24 * 60 * 60))),
                                  Prop!("mac-limit", mac_limit),
-                                 Prop!("add-default-gateway", add_default_gateway),
+                                 Prop!("add-default-gateway", add_default_gateway, Default!true),
                                  Prop!("options", options));
 nothrow @nogc:
 

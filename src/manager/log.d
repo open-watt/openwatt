@@ -655,7 +655,7 @@ final class LogSink : ActiveObject
     alias Properties = AliasSeq!(Prop!("stream", stream),
                                  Prop!("format", format),
                                  Prop!("line-ending", line_ending),
-                                 Prop!("max-severity", max_severity),
+                                 Prop!("max-severity", max_severity, Default!(Severity.info)),
                                  Prop!("tag", tag));
 nothrow @nogc:
 
@@ -1055,7 +1055,7 @@ nothrow @nogc:
             {
                 foreach (c; input[0 .. count])
                 {
-                    if (c == 'q' || c == '\x03')
+                    if (c == 'q')
                     {
                         close_consumer();
                         return CommandCompletionState.finished;

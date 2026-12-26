@@ -48,9 +48,9 @@ void register_bridge_offload_hooks(PortsChangedHook ports_changed, CpuPromiscHoo
 class BridgeInterface : EthernetStation
 {
     alias Properties = AliasSeq!(Prop!("vlan-filtering", vlan_filtering),
-                                 Prop!("pvid", pvid),
+                                 Prop!("pvid", pvid, Default!1),
                                  Prop!("ingress-filtering", ingress_filtering),
-                                 Prop!("untagged-egress", untagged_egress));
+                                 Prop!("untagged-egress", untagged_egress, Default!true));
 nothrow @nogc:
 
     enum type_name = "bridge";
@@ -993,9 +993,9 @@ final class BridgePort : BaseObject
 {
     alias Properties = AliasSeq!(Prop!("bridge", bridge),
                                  Prop!("interface", interface_name),
-                                 Prop!("pvid", pvid),
-                                 Prop!("ingress-filtering", ingress_filtering),
-                                 Prop!("untagged-egress", untagged_egress));
+                                 Prop!("pvid", pvid, Default!1),
+                                 Prop!("ingress-filtering", ingress_filtering, Default!true),
+                                 Prop!("untagged-egress", untagged_egress, Default!true));
 nothrow @nogc:
 
     ~this() {}

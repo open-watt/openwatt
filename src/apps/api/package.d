@@ -55,11 +55,11 @@ nothrow @nogc:
         super(collection_type_info!APIManager, id, flags);
     }
 
-    HTTPServer http_server() const
-        => _server_id.get_item!HTTPServer;
+    HTTPServer http_server() const pure
+        => _server_id ? _server_id.get_item!HTTPServer : null;
     void http_server(HTTPServer value)
     {
-        _server_id = value.id;
+        _server_id = value ? value.id : CID.invalid;
         mark_set!(typeof(this), "http-server")();
     }
 
@@ -74,7 +74,7 @@ nothrow @nogc:
 protected:
 
     override bool validate() const pure
-        => _server_id.get_item!HTTPServer !is null;
+        => http_server !is null;
 
     override CompletionStatus startup()
     {

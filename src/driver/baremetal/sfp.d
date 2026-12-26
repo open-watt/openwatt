@@ -27,9 +27,9 @@ nothrow @nogc:
 
 final class BuiltinSFP : SFPInterface
 {
-    alias Properties = AliasSeq!(Prop!("device", device),
-                                 Prop!("phy", phy),
-                                 Prop!("phy-address", phy_address));
+    alias Properties = AliasSeq!(Prop!("device", device, NoDefault),
+                                 Prop!("phy", phy, NoDefault),
+                                 Prop!("phy-address", phy_address, NoDefault));
 nothrow @nogc:
 
     ~this() {}

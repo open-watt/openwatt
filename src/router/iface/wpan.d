@@ -230,9 +230,9 @@ abstract class WpanInterface : BaseInterface
 {
     alias Properties = AliasSeq!(Prop!("channel",          channel,          "radio"),
                                  Prop!("tx-power",         tx_power,         "radio"),
-                                 Prop!("pan-id",           pan_id,           "radio"),
-                                 Prop!("short-address",    short_address,    "radio"),
-                                 Prop!("extended-address", extended_address, "radio"),
+                                 Prop!("pan-id",           pan_id,           "radio", null, Default!wpan_broadcast_pan),
+                                 Prop!("short-address",    short_address,    "radio", null, Default!wpan_no_short_address),
+                                 Prop!("extended-address", extended_address, "radio", null, NoDefault),
                                  Prop!("promiscuous",      promiscuous,      "radio"));
 nothrow @nogc:
 

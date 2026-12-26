@@ -37,7 +37,7 @@ alias ESPHomeMessageHandler = void delegate(uint msg_type, const(ubyte)[] payloa
 final class ESPHomeClient : ActiveObject
 {
     alias Properties = AliasSeq!(Prop!("remote", remote),
-                                 Prop!("port", port),
+                                 Prop!("port", port, Default!6053),
                                  Prop!("server_name", server_name),
                                  Prop!("server_info", server_info));
 nothrow @nogc:

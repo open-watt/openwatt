@@ -39,7 +39,7 @@ final class WebSocketSyncServer : ActiveObject
 {
     alias Properties = AliasSeq!(Prop!("http-server", http_server),
                                  Prop!("uri",         uri),
-                                 Prop!("encoder",     encoder));
+                                 Prop!("encoder",     encoder, Default!(SyncEncoderKind.json)));
 nothrow @nogc:
 
     ~this() {}

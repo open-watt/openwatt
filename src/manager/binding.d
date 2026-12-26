@@ -22,7 +22,7 @@ nothrow @nogc:
 abstract class ProtocolBinding : ActiveObject
 {
     alias Properties = AliasSeq!(Prop!("device", device),
-                                 Prop!("offline-timeout", offline_timeout));
+                                 Prop!("offline-timeout", offline_timeout, NoDefault));
 nothrow @nogc:
 
     ~this() {}

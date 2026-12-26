@@ -42,7 +42,7 @@ nothrow @nogc:
 class DHCP6Client : ActiveObject
 {
     alias Properties = AliasSeq!(Prop!("interface", iface),
-                                 Prop!("request-address", request_address),
+                                 Prop!("request-address", request_address, Default!true),
                                  Prop!("request-prefix", request_prefix),
                                  Prop!("pool-name", pool_name));
 nothrow @nogc:

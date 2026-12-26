@@ -28,7 +28,7 @@ enum PCF85063Error : ubyte
 final class PCF85063 : ActiveObject
 {
     alias Properties = AliasSeq!(Prop!("interface", iface),
-                                 Prop!("address", address),
+                                 Prop!("address", address, Default!0x51),
                                  Prop!("last-observed", last_observed),
                                  Prop!("last-error", last_error, "status", "d"));
 nothrow @nogc:

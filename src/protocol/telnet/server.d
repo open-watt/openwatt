@@ -117,3 +117,36 @@ private:
         _sessions.removeFirstSwapLast(session);
     }
 }
+
+
+version (unittest) void test_removed_session(Application app)
+{
+    import router.stream.memory : MemoryStream;
+    import urt.variant : Variant;
+
+    uint sessions = Collection!Session().item_count;
+    uint streams = Collection!Stream().item_count;
+
+    TelnetServer server = Collection!TelnetServer().create("telnet-removed-session");
+    MemoryStream client = Collection!MemoryStream().create("telnet-removed-client", cast(ObjectFlags)(ObjectFlags.dynamic | ObjectFlags.temporary));
+    InetAddress remote;
+    server.accept_connection(client, remote, null);
+    assert(server._sessions.length == 1);
+
+    StringSession operator = app.console.createSession!StringSession();
+    MutableString!0 line;
+    line.append("/console/session/remove ", server._sessions[0].name[]);
+    Variant result;
+    assert(!app.console.execute(operator, line[], result));
+    assert(server._sessions.empty);
+
+    app.console.destroy_session(operator);
+    server.destroy();
+    foreach (_; 0 .. 3)
+    {
+        Collection!Session().update_all();
+        Collection!TelnetServer().update_all();
+        Collection!Stream().update_all();
+    }
+    assert(Collection!Session().item_count == sessions && Collection!Stream().item_count == streams);
+}
