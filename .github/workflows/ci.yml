@@ -194,12 +194,14 @@ jobs:
       bl618: ${{ steps.measure.outputs.bl618 }}
       bl808: ${{ steps.measure.outputs.bl808 }}
       nicemcu-8720-v1: ${{ steps.measure.outputs.nicemcu-8720-v1 }}
+      nicemcu-wb5e: ${{ steps.measure.outputs.nicemcu-wb5e }}
+      nicemcu-bw05s: ${{ steps.measure.outputs.nicemcu-bw05s }}
       rp2350: ${{ steps.measure.outputs.rp2350 }}
       devebox-h7xx-m: ${{ steps.measure.outputs.devebox-h7xx-m }}
       bk7231n: ${{ steps.measure.outputs.bk7231n }}
     strategy:
       matrix:
-        platform: [bl618, bl808, rtl8720, rp2350, stm32h7, bk7231n, mt7621, ipq4018, ipq6010]
+        platform: [bl618, bl808, rtl8720, bk7258, bk7239n, rp2350, stm32h7, bk7231n, mt7621, ipq4018, ipq6010]
         include:
           - platform: bl618
             toolchain: riscv64-unknown-elf
@@ -236,6 +238,18 @@ jobs:
             build_name: rtl8720_nicemcu-8720-v1
             size_key: nicemcu-8720-v1
             image: km4_image2.bin
+          - platform: bk7258
+            toolchain: arm-none-eabi
+            make_args: BOARD=nicemcu-wb5e
+            build_name: bk7258_nicemcu-wb5e
+            size_key: nicemcu-wb5e
+            image: app.bin
+          - platform: bk7239n
+            toolchain: arm-none-eabi
+            make_args: BOARD=nicemcu-bw05s
+            build_name: bk7239n_nicemcu-bw05s
+            size_key: nicemcu-bw05s
+            image: app.bin
           - platform: rp2350
             toolchain: arm-none-eabi
           - platform: stm32h7
