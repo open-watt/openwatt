@@ -9,6 +9,7 @@ static if (num_wifi > 0) {
 import urt.atomic;
 import urt.endian;
 import urt.result;
+import urt.string.ascii : to_upper;
 import urt.time;
 
 import manager;
@@ -27,6 +28,15 @@ nothrow @nogc:
 
 // TODO: integrate TX completion/backpressure accounting; see the uRT #258 follow-up in TODO.md.
 
+static if (wifi_selects_width)
+    enum ChannelWidth : ubyte
+    {
+        auto_,
+        _20mhz = 20,
+        _40mhz = 40,
+        _80mhz = 80,
+    }
+
 final class BuiltinWiFi : WiFiInterface
 {
 nothrow @nogc:
@@ -42,6 +52,32 @@ nothrow @nogc:
     {
         super(collection_type_info!BuiltinWiFi, id, flags);
     }
+
+    static if (num_wifi > 1)
+    {
+        private alias PortProperties = AliasSeq!(Prop!("port", port));
+
+        final ubyte port() const pure
+            => _port;
+        final void port(ubyte value)
+        {
+            if (_port == value)
+                return;
+            _port = value;
+            mark_set!(typeof(this), "port")();
+            restart();
+        }
+    }
+    else
+        private alias PortProperties = AliasSeq!();
+
+    static if (wifi_selects_width)
+        private alias WidthProperties = AliasSeq!(Elem!("channel-width", ChannelWidth, OnChange!restart, Category!"radio"));
+    else
+        private alias WidthProperties = AliasSeq!();
+
+    static if (num_wifi > 1 || wifi_selects_width)
+        alias Properties = AliasSeq!(PortProperties, WidthProperties);
 
     final Result drv_transmit(WifiVif vif, const(ubyte)[] data)
     {
@@ -187,14 +223,14 @@ protected:
             return false;
         if (!supports_apsta && _num_ap > 0 && _num_client > 0)
             return false;
-        if (!wifi_band_supported(0, band))
+        if (!wifi_band_supported(_port, band))
             return false;
         return super.validate();
     }
 
     override const(char)[] status_message() const
     {
-        if (!wifi_band_supported(0, band))
+        if (!wifi_band_supported(_port, band))
             return "band is not supported by this radio";
         if (_num_ap > 1)
             return "only one AP per radio";
@@ -211,8 +247,17 @@ protected:
         cfg.tx_power = tx_power;
         cfg.channel = super.channel;
         cfg.band = band;
+        static if (wifi_selects_width)
+            cfg.max_width = prop_read!(BuiltinWiFi, "channel-width");
+        static if (wifi_selects_country)
+        {
+            if (country.length == 2)
+                cfg.country = [cast(ubyte)country[0].to_upper, cast(ubyte)country[1].to_upper];
+            else if (country.length)
+                log.warning("country must be two letters");
+        }
 
-        if (!wifi_open(_wifi, 0, cfg))
+        if (!wifi_open(_wifi, _port, cfg))
         {
             log.error("WiFi radio init failed");
             return CompletionStatus.error;
@@ -267,6 +312,14 @@ protected:
         schedule_mode_update(getTime());
     }
 
+    static if (wifi_selects_country)
+    {
+        override void on_country_changed()
+        {
+            restart();
+        }
+    }
+
     override void on_tx_power_changed()
     {
         if (_wifi.is_open)
@@ -296,7 +349,8 @@ protected:
             return;
         if (_num_client > 0)
             return;
-        if (_num_ap > 0)
+        // Going back to automatic means forgetting the last channel, which takes a fresh start.
+        if (_num_ap > 0 || ch == 0)
         {
             restart();
             return;
@@ -323,6 +377,10 @@ protected:
 
 private:
     Wifi _wifi;
+    static if (num_wifi > 1)
+        ubyte _port;
+    else
+        enum ubyte _port = 0;
     ubyte _num_ap;
     ubyte _num_client;
     bool _mode_update_warned;
@@ -391,12 +449,18 @@ private:
             g_app.cancel(&mode_update_event);
             _mode_retry_scheduled = false;
         }
+        set_active_channel(0);
         if (_wifi.is_open)
         {
             wifi_set_rx_callback(_wifi, null);
             wifi_set_event_callback(_wifi, null);
-            wifi_set_ready_callback(null);
             _active_radios[_wifi.port] = null;
+            // The callback serves every radio, so it goes with the last one.
+            bool others;
+            foreach (radio; _active_radios)
+                others |= radio !is null;
+            if (!others)
+                wifi_set_ready_callback(null);
             wifi_close(_wifi);
         }
         atomicStore!(MemoryOrder.release)(_wifi_pump_pending, 0u);
@@ -583,6 +647,8 @@ nothrow @nogc:
 
     static void init()
     {
+        static if (wifi_selects_width)
+            g_app.register_enum!ChannelWidth();
         g_app.console.register_collection!BuiltinWiFi();
         BuiltinWiFi._pump_doorbell = register_doorbell(&BuiltinWiFi.pump_radios, EventPriority.bulk);
     }

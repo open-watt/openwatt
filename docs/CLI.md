@@ -1051,8 +1051,10 @@ still scans, captures in monitor mode and sends raw frames.
 | Property | Access | Values | Default | Description |
 | --- | --- | --- | --- | --- |
 | `mode` | read-only | `monitor`, `sta`, `ap`, `apsta` | derived | Active role from the bound interfaces. |
+| `port` | read/write | `0` to radio count | `0` | Platform radio index, on boards with more than one built-in radio. |
 | `band` | read/write | `any`, `2_4ghz`, `5ghz`, `6ghz`; or a frequency such as `2.4GHz` | `any` | Selected operating band. Enum keys are lowercase; units are case-sensitive. |
 | `channel` | read/write | `0` to `233` | `0` | Requested channel; `0` selects automatically. |
+| `channel-width` | read/write | `auto`, `20mhz`, `40mhz`, `80mhz` | `auto` | Widest channel to use, on boards that can choose; `auto` selects 20 on 2.4GHz and 80 on 5GHz. A narrower one can work better among many networks. |
 | `active-channel` | read-only | `0` to `233` | `0` | Current channel; `0` means unavailable. |
 | `tx-power` | read/write | dBm | `0` | Requested transmit power; `0` selects the platform default. |
 | `country` | read/write | ISO 3166-1 alpha-2 | empty | Regulatory country; empty selects the platform default. |
