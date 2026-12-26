@@ -992,30 +992,11 @@ nothrow @nogc:
             return;
         }
 
-        // Extract "name" from props; the remaining args drive property setters.
-        // BaseCollection.create asserts that named_args doesn't contain "name".
-        const(char)[] name;
-        Array!NamedArgument other_args;
-        foreach (ref arg; props)
-        {
-            if (arg.name[] == "name")
-                name = arg.value.asString();
-            else
-                other_args ~= arg;
-        }
-        if (name.length == 0)
-        {
-            encoder_for(from._encoder).encode_error(from, seq, "missing name");
-            return;
-        }
-
-        // Atomic construct-and-validate: if any setter fails, coll.create frees
-        // the object before add() - nothing ever observes a broken instance.
-        BaseCollection coll = BaseCollection(ti);
-        BaseObject obj = coll.create(name, ObjectFlags.none, other_args[]);
+        const(char)[] error;
+        BaseObject obj = BaseCollection(ti).create_for_user(props, error);
         if (!obj)
         {
-            encoder_for(from._encoder).encode_error(from, seq, "create failed");
+            encoder_for(from._encoder).encode_error(from, seq, error);
             return;
         }
 
@@ -1214,7 +1195,6 @@ nothrow @nogc:
         size_t prop_idx;
         if (!obj.properties().find(prop, prop_idx))
             return;
-
         echo_reset(obj, prop_idx, prop, from, seq);
     }
 

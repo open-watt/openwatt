@@ -1682,11 +1682,16 @@ private Variant device_display_value(const(Element)* e)
     return value;
 }
 
-static if (has!"automation" || has!"mqtt") unittest
+unittest
 {
     // A second application startup fails on Windows, regardless of test order.
     auto app = create_application();
     scope(exit) shutdown_application();
+    static if (has!"sync" && has!"bridge")
+    {
+        import manager.sync.peer : test_client_changes;
+        test_client_changes(app);
+    }
     version (automation) test_timer_release(app);
     version (mqtt)
     {
