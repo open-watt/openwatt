@@ -1195,6 +1195,12 @@
     <DCompile Include="src\router\iface\wifi_sta.d">
       <Filter>src\router\iface</Filter>
     </DCompile>
+    <DCompile Include="src\router\iface\mstp.d">
+      <Filter>src\router\iface</Filter>
+    </DCompile>
+    <DCompile Include="src\router\iface\mstp_port.d">
+      <Filter>src\router\iface</Filter>
+    </DCompile>
     <DCompile Include="src\router\iface\wpan.d">
       <Filter>src\router\iface</Filter>
     </DCompile>

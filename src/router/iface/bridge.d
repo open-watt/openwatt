@@ -1323,6 +1323,13 @@ unittest
         free(module_);
     }
 
+    version (bridge)
+    static if (has!"bacnet" && has!"mstp")
+    {
+        import router.iface.mstp_port : test_bacnet_switch;
+        test_bacnet_switch();
+    }
+
     struct Observer
     {
         uint first_calls, second_calls, third_calls;
