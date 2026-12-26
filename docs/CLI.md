@@ -1063,6 +1063,10 @@ still scans, captures in monitor mode and sends raw frames.
 | `netdev` | read-only | Linux netdev name | empty | Primary Linux virtual interface adopted or created for the radio. |
 | `adapter` | read/write | Windows adapter name | required on Windows | Physical Windows WiFi adapter to manage. |
 
+Radios differ in what they support. The NiceMCU 8720 V1 cannot scan, does not support `tx-power` or
+`country`, and runs an access point on 2.4GHz only; see
+[its README](../platforms/rtl8720/boards/nicemcu-8720-v1/README.md#radio).
+
 ### `/interface/wpan`
 
 The raw IEEE 802.15.4 radio, present on the ESP32-C5, C6, H2 and S31. On its own it delivers the beacon,
@@ -1099,6 +1103,10 @@ A WLAN interface is one station association bound to a WiFi radio. Built with th
 | `bssid` | read-only | MAC address | empty | Currently associated AP. |
 | `rssi` | read-only | dBm | `0` | Received signal strength; `0` means unavailable. |
 | `signal-quality` | read-only | `0` to `100` | `0` | Normalized signal quality. |
+
+A `secret` that does not exist, has no usable password or is not enabled for the `wifi` service keeps
+the interface from starting, rather than joining as if the network were open. `status` says which it is.
+The NiceMCU 8720 V1 does not support `bssid-filter`, and a station that sets it does not connect.
 
 ### `/interface/xram`
 
