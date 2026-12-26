@@ -10,7 +10,7 @@ import urt.inet;
 import urt.log;
 import urt.map;
 import urt.mem;
-import urt.mem.pagepool : Page;
+import urt.mem.pagepool : Page, page_free;
 import urt.meta.nullable;
 import urt.result;
 import urt.string;
@@ -368,7 +368,10 @@ protected:
         debug assert(s); // validate should prevent this!
         if (!_subscribed)
         {
-            s.rx_handler = &incoming_bytes;
+            static if (has_rx_pages)
+                s.rx_handler(&incoming_bytes, &incoming_page);
+            else
+                s.rx_handler = &incoming_bytes;
             s.subscribe(&stream_state);
             _subscribed = true;
         }
@@ -611,6 +614,28 @@ private:
             }
             _subscribed = false;
         }
+    }
+
+    static if (has_rx_pages)
+    void incoming_page(Stream source, Page* page, MonoTime rx_time)
+    {
+        const data = cast(const(ubyte)[])page.data;
+        if (_protocol == ModbusProtocol.rtu && !_tail.length && data.length >= 5 &&
+            page.headroom + 1 >= Packet.sizeof)
+        {
+            const(void)[] message;
+            ModbusFrameInfo info;
+            if (parse_rtu(data, message, info) == data.length && message.ptr == data.ptr + 1)
+            {
+                // The address becomes headroom and the CRC becomes tailroom.
+                ++page.offset;
+                page.length -= 3;
+                if (Packet* packet = attach_packet(page))
+                    return incoming_frame(message, rx_time, info, packet);
+            }
+        }
+        incoming_bytes(source, data, rx_time);
+        page_free(page);
     }
 
     void incoming_bytes(Stream source, const(void)[] data, MonoTime rx_time)
@@ -942,7 +967,7 @@ private:
             set_link_speed(0);
     }
 
-    final void incoming_frame(const(void)[] message, MonoTime recvTime, ref ModbusFrameInfo frame_info)
+    final void incoming_frame(const(void)[] message, MonoTime recvTime, ref ModbusFrameInfo frame_info, Packet* packet = null)
     {
         debug assert(running, "Shouldn't receive packets while not running...?");
 
@@ -973,6 +998,7 @@ private:
                 // master iface: incoming = response from a slave we polled
                 if (!map)
                 {
+                    packet_free(packet);
                     log.debug_("rx-drop: unknown local address ", frame_info.address);
                     add_rx_drop();
                     return;
@@ -993,7 +1019,13 @@ private:
 
         // message = [function_code, pdu_data...]; payload is the full PDU
         StackPacket p;
-        ref ModbusFrame hdr = p.init!ModbusFrame(message, recvTime);
+        if (!packet)
+        {
+            p.init!ModbusFrame(message, recvTime);
+            packet = &p.packet;
+        }
+        packet.creation_time = recvTime;
+        ref ModbusFrame hdr = packet.reframe!ModbusFrame();
         hdr.type = type;
         hdr.function_code = cast(ubyte)frame_info.function_code;
 
@@ -1004,6 +1036,7 @@ private:
             if (!pm || pm.local_server_address != frame_info.address || !validate_response_length(*pm, message))
             {
                 log.debug_("rx-drop: response from ", frame_info.address, " matches no request in flight");
+                packet_free(packet);
                 add_rx_drop();
             }
             else
@@ -1011,7 +1044,7 @@ private:
                 hdr.src_address = address;
                 hdr.dst_address = pm.request_from_address;
                 hdr.sequence_number = pm.sequence_number;
-                incoming_packet(&p.packet);
+                incoming_packet(packet);
                 _queue.complete(tag, MessageState.complete);
             }
             send_queued_messages();
@@ -1035,7 +1068,7 @@ private:
             _awaited_address = frame_info.address;
             _awaited_crc = message.modbus_crc();
 
-            incoming_packet(&p.packet);
+            incoming_packet(packet);
         }
     }
 
@@ -1612,6 +1645,8 @@ unittest
     static struct Receiver
     {
         uint count;
+        const(void)* expected_start;
+        bool same;
         ubyte[260] pdus;
         size_t length;
     nothrow @nogc:
@@ -1619,12 +1654,13 @@ unittest
         {
             ++count;
             const(ubyte)[] pdu = cast(const(ubyte)[])p.data;
+            same = pdu.ptr == expected_start;
             pdus[length .. length + pdu.length] = pdu[];
             length += pdu.length;
         }
     }
 
-    static void receive(ModbusProtocol expected, uint count, const(ubyte)[] pdus, scope const(ubyte)[][] reads...)
+    static void receive(bool test_pages = false)(ModbusProtocol expected, uint count, const(ubyte)[] pdus, scope const(ubyte)[][] reads...)
     {
         MemoryStream wire = Collection!MemoryStream().alloc("modbus-noise-wire");
         Collection!MemoryStream().add(wire);
@@ -1641,6 +1677,20 @@ unittest
         assert(iface.protocol == expected);
         assert(receiver.count == count && receiver.pdus[0 .. receiver.length] == pdus);
         assert(count == 0 || iface._tail.length == 0);
+        static if (test_pages)
+        {
+            import urt.mem.pagepool : page_alloc;
+            foreach (room; [0, Packet.sizeof + 28])
+            {
+                Page* page = page_alloc(8, 1, room);
+                (cast(ubyte[])page.data)[] = reads[0][];
+                receiver.expected_start = page.data.ptr + 1;
+                iface.incoming_page(wire, page, getTime());
+                assert(receiver.same == (room != 0));
+                assert(receiver.pdus[receiver.length - pdus.length .. receiver.length] == pdus);
+            }
+            assert(receiver.count == 3);
+        }
         iface.destroy();
         wire.destroy();
         Collection!BaseInterface().update_all();
@@ -1650,6 +1700,7 @@ unittest
     static immutable ubyte[8] rtu = [1, 3, 0, 0, 0, 1, 0x84, 0x0A];
     static immutable ubyte[12] tcp = [0, 9, 0, 0, 0, 6, 1, 3, 0, 0, 0, 1];
     static immutable ubyte[10] pdus = [3, 0, 0, 0, 1, 3, 0, 0, 0, 1];
+    receive!true(ModbusProtocol.rtu, 1, rtu[1 .. 6], rtu[]);
     static immutable ubyte[][5] noise = [[0x55], [0x55, 0xAA, 0x01], [0x55, 0xAA, 0x01, 0xFF, 0x7E], [0x11, 0x03, 0x7F], [0, 0, 0, 0, 0, 0, 0, 0, 0]];
     ubyte[300] buffer;
     foreach (junk; noise)
@@ -1697,8 +1748,8 @@ unittest
     data[5 .. 7][0 .. 2] = data[0 .. 5].modbus_crc().nativeToLittleEndian;
     const(void)[] message;
     ModbusFrameInfo info;
-    assert(parse_rtu(data[], message, info) == 7 && message == data[1 .. 5]);
-    assert(parse_rtu(data[7 .. $], message, info) == 8 && message == data[8 .. 13]);
+    assert(parse_rtu(data[], message, info) == 7 && cast(const(ubyte)[])message == data[1 .. 5]);
+    assert(parse_rtu(data[7 .. $], message, info) == 8 && cast(const(ubyte)[])message == data[8 .. 13]);
 }
 
 static if (!is_tiny)
@@ -1719,11 +1770,11 @@ unittest
         buffer[0 .. text.length] = cast(const(ubyte)[])text;
         return parse_ascii(buffer[0 .. text.length], message, info);
     }
-    assert(parse(":010300000001FB\r\n") == 17 && message == request_pdu[] && info.address == 1);
+    assert(parse(":010300000001FB\r\n") == 17 && cast(const(ubyte)[])message == request_pdu[] && info.address == 1);
     assert(info.frame_type == ModbusFrameType.request && info.function_code == FunctionCode.read_holding_registers);
     assert(parse(":010304000a000be3\r\n") == 19 && info.frame_type == ModbusFrameType.response && message.length == 6);
-    assert(parse(":0183027A\r\n") == 11 && info.frame_type == ModbusFrameType.response && message == exception_pdu[]);
-    assert(parse("x:0103:010300000001FB\r\n") == 23 && message == request_pdu[]);
+    assert(parse(":0183027A\r\n") == 11 && info.frame_type == ModbusFrameType.response && cast(const(ubyte)[])message == exception_pdu[]);
+    assert(parse("x:0103:010300000001FB\r\n") == 23 && cast(const(ubyte)[])message == request_pdu[]);
     static immutable string[7] bad_frames = [":010300000001FC\r\n", ":010300000001FB\n\n", ":01030000001FB\r\n", ":F8030000000104\r\n", ":01FF\r\n", "010300000001FB\r\n", ":\r\n"];
     foreach (bad; bad_frames)
         assert(parse(bad) == 0);
@@ -1916,5 +1967,78 @@ unittest
     console.destroy_session(session);
     Collection!Session().update_all();
     Collection!BaseInterface().update_all();
+    Collection!Stream().update_all();
+}
+
+
+unittest
+{
+    import urt.mem.pagepool : page_alloc, page_pool_stats, page_pool_num_categories;
+    import router.stream.memory : MemoryMode, MemoryStream;
+    static uint in_use()
+    {
+        uint n;
+        foreach (i; 0 .. page_pool_num_categories())
+            n += page_pool_stats(cast(ubyte)i).pages_in_use;
+        return n;
+    }
+    static struct Receiver
+    {
+        uint count;
+        ubyte[25] got;
+        size_t length;
+    nothrow @nogc:
+        void packet(const(Packet)* p, BaseInterface, PacketDirection, void*)
+        {
+            ++count;
+            const d = cast(const(ubyte)[])p.data;
+            got[length .. length + d.length] = d[];
+            length += d.length;
+        }
+    }
+    static immutable ubyte[8] rtu = [1, 3, 0, 0, 0, 1, 0x84, 0x0A];
+    MemoryStream wire = Collection!MemoryStream().alloc("rtu-page-wire");
+    Collection!MemoryStream().add(wire);
+    wire.tx_mode = MemoryMode.dynamic;
+    foreach (master; [false, true])
+    {
+        ModbusInterface iface = Collection!ModbusInterface().alloc("rtu-page");
+        Collection!ModbusInterface().add(iface);
+        iface.protocol = ModbusProtocol.rtu;
+        iface.master = master;
+        iface.stream = wire;
+        Collection!Stream().update_all();
+        Collection!BaseInterface().update_all();
+        assert(iface.running);
+        Receiver r;
+        iface.subscribe(&r.packet, PacketFilter(type: PacketType.modbus));
+        ubyte[25] two = void;
+        two[0 .. 8] = rtu; two[8 .. 16] = rtu; two[16] = 0x55; two[17 .. 25] = rtu;
+        void feed(const(ubyte)[] bytes, size_t room)
+        {
+            Page* page = page_alloc(bytes.length, 1, room);
+            (cast(ubyte[])page.data)[] = bytes[];
+            iface.incoming_page(wire, page, getTime());
+        }
+        const before = in_use();
+        foreach (room; [size_t(0), 40, Packet.sizeof - 1, Packet.sizeof, Packet.sizeof + 1, Packet.sizeof + 28, 128])
+        {
+            r = Receiver.init;
+            feed(two[0 .. 8], room);
+            feed(two[0 .. 3], room);
+            feed(two[3 .. 8], room);
+            feed(two[0 .. 16], room);
+            feed(two[16 .. 25], room);
+            // a response from an unknown unit is dropped by a master
+            assert(master ? r.count == 0 : r.count == 5);
+            assert(iface._tail.length == 0);
+            foreach (i; 0 .. r.count)
+                assert(r.got[i * 5 .. i * 5 + 5] == rtu[1 .. 6]);
+            assert(in_use() == before);
+        }
+        iface.destroy();
+        Collection!BaseInterface().update_all();
+    }
+    wire.destroy();
     Collection!Stream().update_all();
 }

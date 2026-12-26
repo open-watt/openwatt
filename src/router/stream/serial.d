@@ -293,7 +293,18 @@ private:
     // now.
     void deliver(MonoTime now)
     {
-        Page* chain = uart_rx_take(_uart);
+        static if (has_rx_pages)
+            deliver_pages(uart_rx_take(_uart), now);
+        else
+        {
+            Page* chain = uart_rx_take(_uart);
+            deliver_bytes(chain, now);
+            free_tx_chain(chain);
+        }
+    }
+
+    void deliver_bytes(Page* chain, MonoTime now)
+    {
         UartBurst burst;
         for (UartBursts bursts = UartBursts(chain); bursts.next(burst); )
         {
@@ -305,12 +316,47 @@ private:
                 at += span.length;
             }
         }
-        while (chain)
+    }
+
+    static if (has_rx_pages)
+    void deliver_pages(Page* chain, MonoTime now)
+    {
+        UartBursts bursts = UartBursts(chain);
+        UartBurst burst;
+        size_t offset;
+        bool more = bursts.next(burst);
+        while (more)
         {
-            Page* next = chain.next;
-            page_free(chain);
-            chain = next;
+            immutable MonoTime time = burst.end ? burst.end : now;
+            size_t left = burst.length;
+            // Advance past the current tag before the receiver can free or relink its page.
+            do more = bursts.next(burst); while (more && !burst.length);
+            while (left)
+            {
+                Page* page = chain;
+                size_t n = page.length - offset;
+                if (n > left)
+                    n = left;
+                left -= n;
+                if (offset + n < page.length)
+                {
+                    incoming(page.data[offset .. offset + n], time);
+                    offset += n;
+                    break;
+                }
+                chain = page.next;
+                page.next = null;
+                if (offset == 0)
+                    incoming_page(page, time);
+                else
+                {
+                    incoming(page.data[offset .. $], time);
+                    page_free(page);
+                    offset = 0;
+                }
+            }
         }
+        free_tx_chain(chain);
     }
 
     void uart_event(uint events, MonoTime when)
@@ -368,6 +414,46 @@ private:
                 stream.uart_event(events, when);
         }
     }
+}
+
+
+unittest
+{
+    struct Receiver
+    {
+        Page* first;
+        Page* second;
+        uint pages, spans;
+
+        void bytes(Stream source, const(void)[] data, MonoTime time) nothrow @nogc
+        {
+            ++spans;
+            assert(data.length == 3);
+        }
+
+        void take(Stream source, Page* page, MonoTime time) nothrow @nogc
+        {
+            assert(page is (pages ? second : first) && !page.next);
+            ++pages;
+            page_free(page);
+        }
+    }
+
+    SerialStream stream = alloc!SerialStream(CID(1));
+    scope(exit) free(stream);
+    Receiver receiver;
+    receiver.first = page_alloc(3);
+    receiver.second = page_alloc(3);
+    receiver.first.next = receiver.second;
+    stream.rx_handler(&receiver.bytes, &receiver.take);
+    stream.deliver_pages(receiver.first, getTime());
+    assert(receiver.pages == 2 && !receiver.spans);
+    stream.rx_handler(&receiver.bytes);
+    stream.deliver_pages(page_alloc(3), getTime());
+    assert(receiver.pages == 2 && receiver.spans == 1);
+    stream.release_rx_handler(&receiver.bytes);
+    stream.deliver_pages(page_alloc(3), getTime());
+    assert(receiver.pages == 2 && receiver.spans == 1);
 }
 
 
@@ -475,4 +561,76 @@ private:
                 port_remove(PortKind.serial, id[]);
         }
     }
+}
+
+
+unittest
+{
+    import urt.mem.pagepool : page_category, page_payload_size;
+    static struct Receiver
+    {
+        ubyte[64] got;
+        size_t length;
+        uint pages, spans;
+    nothrow @nogc:
+        void bytes(Stream, const(void)[] data, MonoTime)
+        {
+            ++spans;
+            add(data);
+        }
+        void take(Stream, Page* page, MonoTime)
+        {
+            ++pages;
+            assert(!page.next);
+            add(page.data);
+            (cast(ubyte[])page.data)[] = 0xEE;
+            page_free(page);
+        }
+        void add(const(void)[] data)
+        {
+            got[length .. length + data.length] = cast(const(ubyte)[])data;
+            length += data.length;
+        }
+    }
+
+    // UART timestamps are stored backwards from the end of each page.
+    static Page* make(uint length, ubyte first, scope const(uint)[] ends...)
+    {
+        Page* page = page_alloc(length, 1, 0, 64);
+        foreach (i, ref b; cast(ubyte[])page.data)
+            b = cast(ubyte)(first + i);
+        size_t cap = Page.sizeof + page_payload_size(page_category(page));
+        page.capacity = cast(ushort)(cap - 8 * ends.length);
+        foreach (i, e; ends)
+            (cast(ulong*)(cast(ubyte*)page + cap))[-1 - cast(int)i] = (ulong(100 + first + e) << 16) | e;
+        return page;
+    }
+    SerialStream stream = alloc!SerialStream(CID(1));
+    scope(exit) free(stream);
+    void run(Page* a, Page* b, Page* c, uint total, uint pages, uint spans)
+    {
+        Receiver r;
+        a.next = b;
+        if (b)
+            b.next = c;
+        stream.rx_handler(&r.bytes, &r.take);
+        MonoTime now = getTime();
+        stream.deliver_bytes(a, now);
+        assert(!r.pages && r.spans == pages + spans && r.length == total);
+        foreach (i; 0 .. total)
+            assert(r.got[i] == i + 1);
+        r = Receiver.init;
+        stream.deliver_pages(a, now);
+        assert(r.length == total);
+        foreach (i; 0 .. total)
+            assert(r.got[i] == i + 1);
+        assert(r.pages == pages && r.spans == spans);
+        stream.release_rx_handler(&r.bytes);
+    }
+    run(make(8, 1, 8), null, null, 8, 1, 0);                              // one frame, one page
+    run(make(8, 1, 3, 8), null, null, 8, 0, 2);                           // two frames on a page
+    run(make(8, 1), make(4, 9, 0, 4), null, 12, 2, 0);                    // tag opens the next page
+    run(make(8, 1, 3), make(4, 9, 2), make(2, 13, 2), 14, 1, 4);          // frames across pages
+    run(make(8, 1, 8), make(4, 9), null, 12, 2, 0);                       // the last frame still arriving
+    run(make(8, 1, 0, 8, 8), make(1, 9, 1), null, 9, 2, 0);               // empty frames
 }
