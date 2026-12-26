@@ -242,7 +242,7 @@ nothrow @nogc:
 
     // API...
 
-    bool allow_service(const(char)[] service, String* profile = null) const
+    bool allow_service(const(char)[] service, String* profile = null) const pure
     {
         bool get_profile(const(Service)* service)
         {
