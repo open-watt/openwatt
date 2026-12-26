@@ -2646,6 +2646,8 @@ Hanging improvements to the three RouterBOOT boards: the hEX S (RB760iGS, MT7621
 - **hAP ac² boot-mode writes.** The shell read `ethernet` and returned from
   `/system/reboot netboot=1` with that setting intact. Verify a changed setting on
   hardware and read it back after reset.
+- **PoE out has no control.** The hEX S supplies PoE on `ether5` and the hAP ax2 on `ether1`.
+  Give the port's interface a property to switch it; how each board drives it is not known yet.
 - **hAP ax² boot-mode support.** Identify the boot NOR, verify its erase geometry and
   match physical `hard_config` against the RAM snapshot before enabling `soft_config` writes.
 
@@ -2661,16 +2663,10 @@ Hanging improvements to the three RouterBOOT boards: the hEX S (RB760iGS, MT7621
   as base 36 would give each a collision-free ID by one rule, at the cost of every hEX S's ID.
 - **The hAP images link with GNU ld**, which has no identical-code folding. The hAP ac2 runtime
   was 224 KB smaller linked by LDC's lld with `--icf=all`.
-- **The hAP boards do not use `/interface/switch`.** The hEX S declares a switch object on its
-  switch device, which creates the port interfaces; the hAP boards run one ethernet interface plus
-  a `driver.switches` driver. Converge them on the hEX S model.
-- **The hAP switches never learn addresses.** The ac2 and ax2 run one domain with learning off, so
-  every jack-to-jack frame floods to all jacks and to the CPU's EDMA ring. Program the CPU port and
-  enable learning.
-- **The hAP boards poll their switch's link every 100 ms.** No link interrupt is wired from the
-  ac2's QCA8K or the ax2's PHYs; find one and drop the timer.
-- **The hAP boards duplicate their switch service.** `SwitchService` in `hap_ac2.d` and
-  `hap_ax2.d` differ only in how the switch is brought up; share it in `driver.switches`.
+- **The hAP boards poll for link.** No link interrupt is wired from the ac2's QCA8K or the ax2's
+  PHYs. `urt.driver.qualcomm.ethernet` samples link when the MAC is serviced, at most every
+  100 ms, so a link change can wait for the 1 s heartbeat, and until then a transmit is accepted
+  into a port whose link has gone. Find the interrupts.
 - **Restore the on-target settings regression test.** Host tests cover settings-sector
   validation and recovery from failed writes. Carry the NOR read and CRC check into the
   RouterBOARD hardware test suite.
@@ -2764,6 +2760,9 @@ also broadcasts console output as UDP.
   - A hEX S configuration saved before `/interface/switch` existed carries `port=N` on
     `/interface/ethernet` and may name `ge1`. The property is gone and those lines are refused,
     `ge1` is no longer a device, and nothing migrates either.
+  - A hAP ac2 or ax2 configuration saved before its jacks became `ether1..ether5` may name the old
+    `switch` interface, typically in its management DHCP client. Nothing migrates it, and the board
+    can come up without an address: point those lines at a jack before updating.
   - A port the operator removes restarts the whole switch, so every port's link bounces, and the
     port that replaces it has default settings. A renamed port is replaced the same way the next
     time the switch starts.
@@ -2851,6 +2850,38 @@ telnet console and passes Ethernet loopback on hardware.
   the flash on every call. The whole copy (4 KB on the hEX S, 8 KB on the ac2) stays in BSS to
   serve two tags.
 - **No Wi-Fi.** Both radios are unsupported.
+- **The five front ports have hardware checks outstanding**, listed in `docs/wip/SWITCH.md`. The
+  descriptor's from-CPU bit 25, which OpenWrt sets with the port bitmap
+  (`702-net-ipqess-Add-out-of-band-DSA-tagging-support.patch`), stops every frame with the port
+  headers off as here, so it stays clear.
+- **The ESS address table is shared by every forwarding domain, which is a correctness hole for
+  two bridges on one switch.** A frame arriving on one domain for an address learned in another
+  matches the table, finds its destination outside the ingress port's members and is dropped,
+  where the contract wants it at the CPU. So a station that moves from one bridge to the other,
+  or from a bridge to a standalone port, is unreachable from where it left until its entry ages,
+  and software cannot bridge a hardware group to a port outside it. Standalone ports never
+  learn, so ports that are all standalone are clear of it. `qca8k_port_fdb_add` files untagged
+  addresses under the port's default VID, which suggests a default VID per domain
+  (PORT_VLAN_CTRL0) would split the table; what is missing is proof that lookup keys on that VID
+  with 802.1Q mode off, and what egress then does to the tag.
+- **A port group floods frames addressed to the CPU**, as on the ax2: the CPU port does not
+  learn, so OpenWatt's addresses are unknown unicast. Load a static entry per address toward
+  port 0 (ATU function 2, `qca8k_fdb_add`).
+- **The ESS port MACs follow in-band status.** They run with LINK_AUTO from switch start, open
+  or not, and the driver reads link, speed and duplex back from PORT_STATUS, as the single-port driver did.
+  OpenWrt does neither: `ar40xx.c` polls each PHY's status register over MDIO, forces the MAC
+  and works around stuck queues (its "qm error" check), and `qca8k-ipq4019.c` forces the MAC
+  from phylib. If a link sticks or flaps, read the PHYs as the IPQ6010 `port_link` does; the
+  MDIO controller is the same. A closed port leaves its group's lookup members but its MAC stays
+  enabled, so its frames still reach the CPU and are dropped there.
+- **A calibration that never completes retries for ever**, one sequence a second from the timer
+  interrupt, and nothing reports it: the ports stay in `Starting`.
+- **Nothing detects a stuck transmit ring** on the IPQ4018, where the IPQ6010 restarts EDMA.
+- **A frame the return descriptor attributes to no front port is counted nowhere**, there being no
+  port to charge.
+- **uRT holds hAP ac2 board facts**: the jack order, the PSGMII PHY's MDIO address (5) and the
+  TCSR interface select in the ipq4018 driver. They belong to the board once a second board uses
+  the chip.
 
 #### hAP ax2
 
@@ -2860,6 +2891,42 @@ completes DHCP and serves the telnet console on hardware.
 - **No Wi-Fi.** Both radios are unsupported.
 - **IPQ6010 RX interrupts rest on RouterBOOT's settings.** The datapath keeps RX_INT_CTRL as
   RouterBOOT left it (0 on the ax2) and never clears RXDESC_INT_STAT; set both explicitly.
+- **The five front ports have hardware checks outstanding**, listed in `docs/wip/SWITCH.md`.
+- **The FDB flush deletes static entries too** (`adpt_hppe_fdb_del_all` with FAL_FDB_DEL_STATIC): it
+  will eat the static CPU entries proposed below, which need a delete per entry.
+- **A port group floods frames addressed to the CPU.** The CPU's addresses are never in the FDB:
+  a frame from the CPU names its egress port and is taken not to be learned, so a unicast to an
+  OpenWatt address is unknown and goes to every member as well as to the CPU. Add a static entry
+  per group VSI (qca-ssdk FDB_TBL_OP add).
+- **Changing a port group flushes every learned address**, the other groups' too, and addresses
+  learned by a previous run are not flushed at init. qca-ssdk deletes by port by walking the
+  2048 entries.
+- **The port MACs are programmed for speed and duplex only.** U-Boot also sets the GCC NSS port
+  clock dividers per speed (`ipq6018_speed_clock_set`) and resets the port MAC; RouterBOOT's
+  clocks are kept, so a 10M or 100M link is unproven.
+- **PPE state outside the forwarding tables is RouterBOOT's**: the CPU port's VSI, PROMISC_EN,
+  the L3_VP_PORT_TBL bits beside the VSI, VLAN egress modes, queues and schedulers.
+- **One frame is in flight at a time, through one RX and one TX buffer.** A transmit waits up
+  to 1 ms for the frame before it, a busy-wait in the main loop: about 4 ms for a flood sent as
+  five copies when completions are slow, and the copies are dropped when they are slower still.
+  A completion that never arrives marks the start failed after 100 ms and the same service call
+  restarts EDMA; the links of all five interfaces drop only if that restart fails. Give each
+  ring slot its own buffer.
+- **A failed PHY scan repeats the whole start.** Until the QCA8075 answers, every later open and
+  service resets EDMA and scans MDIO again.
+- **A full-size tagged frame is refused both ways.** `max_frame_size` is 1518, so a 1522-byte
+  802.1Q frame fails `prepare_tx` and `completed_rx`. The buffers hold it; what is not
+  established is the MRU and MTU RouterBOOT left in the PPE port MACs.
+- **A frame the preheader attributes to no front port is counted nowhere**, there being no port to
+  charge.
+- **Two jacks stopped receiving and only a relink recovered them.** With a cable between `ether3`
+  and `ether4`, both standalone, each received the other's frames for some minutes and then nothing
+  while both kept transmitting; `ether1` and `ether5` were unaffected. Disabling and enabling the
+  interfaces did not recover them, unplugging and replugging the cable did. The cause is unknown.
+- **uRT holds a hAP ax2 board fact**: `ether`n is PPE port 6 - n.
+- **Netbooting holds the reset button through boot, which the panel reads as a press.** Released
+  within 5 s of the panel starting it reboots, and between 5 and 20 s it erases the stored
+  configuration and reboots; only a longer hold is safe. Ignore a press already down at boot.
 
 ### Template instantiation is 32% of the BK7231N image (2026-09-12)
 
