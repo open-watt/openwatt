@@ -1065,7 +1065,10 @@ still scans, captures in monitor mode and sends raw frames.
 
 Radios differ in what they support. The NiceMCU 8720 V1 cannot scan, does not support `tx-power` or
 `country`, and runs an access point on 2.4GHz only; see
-[its README](../platforms/rtl8720/boards/nicemcu-8720-v1/README.md#radio).
+[its README](../platforms/rtl8720/boards/nicemcu-8720-v1/README.md#radio). The NiceMCU WB5E and
+BW05S do not support `tx-power`, `country` or `monitor`; see the
+[WB5E](../platforms/bk7258/boards/nicemcu-wb5e/README.md#radio) and
+[BW05S](../platforms/bk7239n/boards/nicemcu-bw05s/README.md#radio) READMEs.
 
 ### `/interface/wpan`
 
