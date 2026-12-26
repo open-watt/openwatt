@@ -32,7 +32,7 @@ struct LowpanContexts
 // done when that is all of it. Returns the frame's length, or zero, with offset unmoved, for what cannot be carried or a
 // frame with no room to carry more of it.
 // src and dst are the link addresses in display order, short (2 bytes) or extended (8 bytes)
-size_t lowpan_frame(const(ubyte)[] datagram, ref size_t offset, ubyte[] frame, const(ubyte)[] src, const(ubyte)[] dst, ref const LowpanContexts contexts, ushort tag)
+size_t lowpan_frame(const(ubyte)[] datagram, ref size_t offset, ubyte[] frame, const(ubyte)[] src, const(ubyte)[] dst, ref const LowpanContexts contexts, ushort tag, size_t stride = 0)
 {
     size_t size = datagram.length, start = offset, compressed;
     if (size < ip_header || size > size_mask)
@@ -51,6 +51,15 @@ size_t lowpan_frame(const(ubyte)[] datagram, ref size_t offset, ubyte[] frame, c
         size_t room = frame.length - length - compressed;
         if (size - start > room)
             end = start + (room & ~size_t(7));
+        // Selective retries address fixed ranges of the expanded datagram.
+        if (stride)
+        {
+            if ((stride & 7) || offset % stride || stride > size_mask || end < min(size, offset + stride))
+                return 0;
+            end = min(size, offset + stride);
+            if (end < start)
+                return 0;
+        }
         if (end == offset)
             return 0;
         frame[0 .. 2] = nativeToBigEndian(cast(ushort)((offset ? 0xE000 : 0xC000) | size));
@@ -72,8 +81,11 @@ struct LowpanReceiver
 nothrow @nogc:
 
     // Takes a link frame's payload and returns the datagram it completes, or null.
-    Packet* receive(const(ubyte)[] payload, const(ubyte)[] src, const(ubyte)[] dst, ref const LowpanContexts contexts)
+    Packet* receive(const(ubyte)[] payload, const(ubyte)[] src, const(ubyte)[] dst, ref const LowpanContexts contexts,
+                    size_t stride = 0, ubyte* missing = null)
     {
+        if (missing)
+            *missing = 0;
         Key key;
         if (payload.length >= fragment_first && (payload[0] & 0xD8) == 0xC0)
         {
@@ -84,7 +96,13 @@ nothrow @nogc:
             key.size = payload[0 .. 2].bigEndianToNative!ushort & size_mask;
             key.tag = payload[2 .. 4].bigEndianToNative!ushort;
             if (payload[0] & 0x20)
-                return payload.length > fragment_next ? next_fragment(payload[fragment_next .. $], payload[4] << 3, key) : null;
+            {
+                if (payload.length <= fragment_next || !payload[4])
+                    return null;
+                if (stride && missing)
+                    return piece(key, payload[4] << 3, null, payload[fragment_next .. $], stride, missing);
+                return next_fragment(payload[fragment_next .. $], payload[4] << 3, key);
+            }
             payload = payload[fragment_first .. $];
         }
 
@@ -98,6 +116,9 @@ nothrow @nogc:
         if (!is_boundary(end, size))
             return null;
 
+        if (key.size && stride && missing)
+            return piece(key, 0, header[0 .. have], payload, stride, missing);
+
         Slot* slot;
         if (end < size)
         {
@@ -106,7 +127,7 @@ nothrow @nogc:
             {
                 if (s.packet && s.key == key)
                 {
-                    if (s.has(0, end))
+                    if (!s.pieces && s.has(0, end))
                         return null;
                     slot = &s;
                     break;
@@ -130,6 +151,32 @@ nothrow @nogc:
         slot.ends = 0;
         slot.extend(end);
         return null;
+    }
+
+    // A link may request retransmission of a damaged tail only when it
+    // matches an open reassembly. Never feed unchecked bytes to receive().
+    ubyte missing_tail(const(ubyte)[] payload, const(ubyte)[] src, const(ubyte)[] dst, MonoTime now) const
+    {
+        if (payload.length <= fragment_next || (payload[0] & 0xF8) != 0xE0)
+            return 0;
+        ushort size = payload[0 .. 2].bigEndianToNative!ushort & size_mask;
+        ushort tag = payload[2 .. 4].bigEndianToNative!ushort;
+        size_t offset = payload[4] << 3;
+        if (offset + payload.length - fragment_next != size)
+            return 0;
+        foreach (ref slot; _slots)
+        {
+            const key = slot.key;
+            if (slot.packet && now < slot.due && slot.pieces && offset && !(offset % slot.stride) &&
+                size - offset <= slot.stride && key.size == size &&
+                key.tag == tag && key.src[0 .. key.src_length] == src && key.dst[0 .. key.dst_length] == dst)
+            {
+                auto last = 1 << (offset / slot.stride);
+                if (!(slot.pieces & last))
+                    return cast(ubyte)((2 * last - 1) & ~slot.pieces);
+            }
+        }
+        return 0;
     }
 
     // Drops what has waited a minute for the rest of it, and returns when to call again, or MonoTime() for nothing waiting.
@@ -171,6 +218,8 @@ private:
         MonoTime due;           // when it is given up
         Key key;
         ushort received;
+        ushort stride;
+        ubyte pieces;
         uint[(size_mask >> 3) / 32 + 1] ends;   // where each fragment so far ended, a bit for every eight bytes
 
         void extend(size_t end)
@@ -194,6 +243,7 @@ private:
         {
             packet_free(packet);
             packet = null;
+            pieces = 0;
         }
 
     private:
@@ -202,6 +252,62 @@ private:
     }
 
     Slot[2] _slots;
+
+    // A fixed stride lets any piece open a reassembly, even if FRAG1
+    // was lost. Never publish the buffer until every range is present.
+    Packet* piece(ref const Key key, size_t offset, const(ubyte)[] header, const(ubyte)[] body,
+                  size_t stride, ubyte* missing)
+    {
+        if (key.size < ip_header || key.size > lowpan_mtu || stride > size_mask ||
+            (stride & 7) || offset >= key.size || offset % stride ||
+            header.length + body.length != min(stride, size_t(key.size) - offset))
+            return null;
+        auto count = (key.size + stride - 1) / stride;
+        if (count > 8)
+            return null;
+        auto now = getTime();
+        Slot* slot = &_slots[0];
+        foreach (ref s; _slots)
+        {
+            if (s.packet && now >= s.due)
+                s.drop();
+            if (s.packet && s.key == key)
+            {
+                if (!s.pieces || s.stride != stride)
+                    return null;
+                slot = &s;
+                break;
+            }
+            if (slot.packet && (!s.packet || s.due.ticks < slot.due.ticks))
+                slot = &s;
+        }
+        if (!slot.packet || slot.key != key)
+        {
+            slot.drop();
+            slot.packet = alloc_packet!LowpanFrame(key.size);
+            if (!slot.packet)
+                return null;
+            slot.key = key;
+            slot.due = now + 60.seconds;
+            slot.stride = cast(ushort)stride;
+        }
+        auto bit = 1 << (offset / stride);
+        if (!(slot.pieces & bit))
+        {
+            auto bytes = cast(ubyte[])slot.packet.payload;
+            bytes[offset .. offset + header.length] = header[];
+            offset += header.length;
+            bytes[offset .. offset + body.length] = body[];
+            slot.pieces |= bit;
+        }
+        *missing = cast(ubyte)(((1 << count) - 1) & ~slot.pieces);
+        if (*missing)
+            return null;
+        Packet* complete = slot.packet;
+        slot.packet = null;
+        slot.pieces = 0;
+        return complete;
+    }
 
     // only a datagram's last fragment may end between eights
     static bool is_boundary(size_t end, size_t size)
@@ -212,7 +318,7 @@ private:
     {
         foreach (ref s; _slots)
         {
-            if (!s.packet || s.key != key)
+            if (!s.packet || s.pieces || s.key != key)
                 continue;
             size_t end = offset + payload.length;
             if (offset < s.received && s.has(offset, end))
@@ -750,6 +856,39 @@ unittest
         }
     }
     receiver.reset();
+
+    // Selective links can open both slots on a continuation. A third
+    // tag must evict just one, and a duplicate must not fill the hole.
+    {
+        enum stride = 232;
+        ubyte[244] part;
+        datagram[4 .. 6] = nativeToBigEndian(cast(ushort)(400 - ip_header));
+        ubyte mask;
+        foreach (id; 1 .. 4)
+        {
+            size_t pos = stride;
+            size_t bytes = lowpan_frame(datagram[0 .. 400], pos, part[], src[], dst[], contexts, cast(ushort)id, stride);
+            assert(bytes && pos == 400);
+            foreach (duplicate; 0 .. 2)
+            {
+                assert(!receiver.receive(part[0 .. bytes], src[], dst[], contexts, stride, &mask));
+                assert(mask == 1);
+            }
+        }
+        assert(receiver._slots[0].packet && receiver._slots[1].packet);
+        foreach (ref slot; receiver._slots)
+            assert(slot.key.tag != 1);
+        foreach (id; 2 .. 4)
+        {
+            size_t pos;
+            size_t bytes = lowpan_frame(datagram[0 .. 400], pos, part[], src[], dst[], contexts, cast(ushort)id, stride);
+            assert(bytes && pos == stride);
+            auto complete = receiver.receive(part[0 .. bytes], src[], dst[], contexts, stride, &mask);
+            assert(complete && !mask && cast(const(ubyte)[])complete.data == datagram[0 .. 400]);
+            packet_free(complete);
+        }
+        assert(!held());
+    }
 
     // a frame too small to carry anything is refused and moves nothing, and one that can is filled no further than its end
     static immutable ushort[3] starts = [0, 40, 392];

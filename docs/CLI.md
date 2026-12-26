@@ -158,6 +158,9 @@ reserves 10 ms for serial latency and drops late or interrupted replies.
 Network payloads stay unchanged. Tokens, discovery and tests stay local.
 Deferred replies and BACnet object services are unsupported.
 
+With `sixlowpan`, either interface also gets a link-local IPv6 address.
+Direct unicast requires a peer with a matching station-derived address.
+
 ## Example Configuration
 
 The following is a hypothetical `startup.conf` file, where we configure ourself as a man-in-the-middle on a typical solar inverter's modbus link to its energy meter, so that we may also sample data from the energy meter directly.

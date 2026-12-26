@@ -17,6 +17,12 @@ import router.iface.mstp;
 import router.iface.packet;
 import router.stream;
 
+private enum mstpIP = has!"sixlowpan";
+static if (mstpIP)
+{
+    import protocol.ip.address : IPv6Address;
+    import router.iface.sixlowpan;
+}
 
 struct MstpBus
 {
@@ -26,6 +32,8 @@ nothrow @nogc:
     MstpManager manager;
     MstpReceiver* receiver;
     Page* response;
+    static if (mstpIP)
+        MstpIP ip;
 
     size_t wire_us(size_t bytes) const pure
         => (bytes * bits * 10_000 + 1151) / 1152;
@@ -57,6 +65,21 @@ nothrow @nogc:
         return bus;
     }
 
+    static if (mstpIP)
+    IPv6Address link_local(BaseInterface iface, ubyte station, bool native)
+    {
+        import manager.expression : NamedArgument;
+        import urt.mem.temp : tconcat;
+        import protocol.ip : load_ipv6_address;
+        ubyte[16] bytes;
+        bytes[0] = 0xFE;
+        bytes[1] = 0x80;
+        auto link = MstpIP.link(station, native);
+        lowpan_link_iid(bytes[8 .. 16], link[]);
+        auto address = IPv6NetworkAddress(load_ipv6_address(bytes.ptr), 64);
+        auto label = Collection!IPv6Address().generate_name(tconcat(iface.name[], ".ll"));
+        return Collection!IPv6Address().create(label, ObjectFlags.dynamic, NamedArgument("address", address), NamedArgument("interface", iface));
+    }
 }
 
 // Both interfaces own a serial link. Only Modbus has a meter request queue.
@@ -65,6 +88,8 @@ mixin template MstpPort(bool meter)
 nothrow @nogc:
     alias SharedBus = MstpBus;
     SharedBus* _bus;
+    static if (mstpIP)
+        ObjectRef!IPv6Address _linkLocal;
     ubyte _station = 255;
 
     bool open_bus()
@@ -80,6 +105,12 @@ nothrow @nogc:
         if (_bus)
         {
             _bus.manager.start(_station, getTime(), _bacnet ? 127 : MstpFrame.rtuMax, !_bacnet);
+            static if (mstpIP)
+            {
+                _caps |= InterfaceCaps.lowpan;
+                set_l2mtu(lowpan_mtu);
+                _linkLocal = _bus.link_local(this, _station, _bacnet);
+            }
         }
     }
 
@@ -96,6 +127,18 @@ nothrow @nogc:
             }
             if (_bus.receiver)
                 free(_bus.receiver);
+            static if (mstpIP)
+            {
+                if (auto address = _linkLocal.get)
+                    address.destroy();
+                _linkLocal = null;
+                _caps &= ~InterfaceCaps.lowpan;
+                static if (meter)
+                    set_l2mtu(253);
+                else
+                    set_l2mtu(maxPayload);
+                _bus.ip.reset();
+            }
             free(_bus);
             _bus = null;
         }
@@ -111,6 +154,19 @@ nothrow @nogc:
 
     void shared_frame(ref const MstpFrame frame, MonoTime now)
     {
+        static if (mstpIP)
+        {
+            if (frame.type == MstpType.ipv6 && frame.source != _station && !_bus.manager.duplicate)
+            {
+                _bus.manager.activity(now, frame.source);
+                if (auto packet = _bus.ip.receive(frame, _station, _bacnet, now, _request_timeout))
+                    incoming_packet(packet);
+                else if (_bus.ip.deliveryFailed)
+                    add_tx_drop();
+                return;
+            }
+            _bus.ip.respondTo = 255;
+        }
         static if (meter)
             _bus.manager.receiveWire(frame, now);
         else if (receive_bacnet(frame, now))
@@ -134,6 +190,27 @@ nothrow @nogc:
         }
     }
 
+    static if (mstpIP)
+    {
+        bool send_ip(MonoTime now, bool response)
+        {
+            ref ip = _bus.ip;
+            size_t end;
+            size_t n = ip.encode(_station, _bacnet, response, end);
+            if (!n)
+                return false;
+            Page* page = frame_page(n);
+            if (!page)
+                return false;
+            page.data[] = ip.wire[0 .. n];
+            if (send_frame(active_stream(), page) != 0)
+                return false;
+            auto finish = now + _bus.wire_us(n).usecs;
+            ip.sent(end, finish, _bacnet, response, _request_timeout);
+            _bus.manager.sent(finish);
+            return true;
+        }
+    }
 
     void bus_timer(MonoTime)
     {
@@ -153,10 +230,20 @@ nothrow @nogc:
             return;
         auto now = getTime();
         bool pending = meter_pending();
+        static if (mstpIP)
+            pending = pending || _bus.ip.queued !is null;
         auto next = _bus.manager.nextWake(now, pending);
         static if (!meter)
             if (_replyFrom != broadcast)
                 next = _replyDue;
+        static if (mstpIP)
+        {
+            ref ip = _bus.ip;
+            if (ip.awaiting != 255)
+                next = ip.deadline;
+            else if (ip.respondTo != 255 && now + 2.msecs < ip.deadline)
+                next = _bus.manager.quiet + 1750.usecs;
+        }
         if (_bus.response)
             next = _bus.manager.quiet + (_bacnet ? 350 : 1750).usecs;
         static if (!meter)
@@ -212,11 +299,60 @@ nothrow @nogc:
         }
         MstpFrame frame;
         bool pending = meter_pending();
+        static if (mstpIP)
+        {
+            ref ip = _bus.ip;
+            if (ip.expiry && now >= ip.expiry)
+                ip.expiry = ip.receiver.expire(now);
+            if (now >= ip.deadline)
+            {
+                ip.respondTo = 255;
+                if (ip.awaiting != 255)
+                {
+                    ip.complete(false);
+                    if (ip.deliveryFailed)
+                        add_tx_drop();
+                }
+            }
+            if (ip.awaiting != 255)
+                return false;
+            if (ip.respondTo != 255 && now + 2.msecs < ip.deadline)
+            {
+                if (now < _bus.manager.quiet + 1750.usecs)
+                    return false;
+                if (!ip.incomplete && ip.queued && !ip.offset && ip.destination == ip.respondTo &&
+                    now + 30.msecs < ip.deadline && send_ip(now, true))
+                    return false;
+                size_t n = ip.encodeStatus(_station);
+                ip.respondTo = 255;
+                if (n)
+                {
+                    if (Page* page = frame_page(n))
+                    {
+                        page.data[] = ip.wire[0 .. n];
+                        if (send_frame(active_stream(), page) == 0)
+                            _bus.manager.sent(now + _bus.wire_us(n).usecs);
+                    }
+                }
+                return false;
+            }
+            pending = pending || ip.queued !is null;
+        }
         final switch (_bus.manager.step(now, pending, frame))
         {
             case MstpManager.Action.wait:
                 return false;
             case MstpManager.Action.data:
+                static if (mstpIP)
+                {
+                    if (ip.queued && (!ip.preferPoll || !meter_pending()))
+                    {
+                        if (!send_ip(now, false))
+                            _bus.manager.failed(now);
+                        return false;
+                    }
+                    ip.preferPoll = false;
+                }
                 return true;
             case MstpManager.Action.control:
                 size_t length = _bus.receiver ? 8 : 5;
@@ -384,6 +520,14 @@ protected:
 
     override int transmit(Packet* packet, MessageCallback callback, const(QueuePolicy)* policy)
     {
+        static if (mstpIP)
+        {
+            if (_bus && packet.type == PacketType._6lowpan && _bus.ip.enqueue(packet, true))
+            {
+                arm_bus();
+                return 0;
+            }
+        }
         if (_bus && packet.type == PacketType.bacnet && !_npdu && packet.length)
         {
             ref const f = packet.hdr!BacnetFrame;

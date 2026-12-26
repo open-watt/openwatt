@@ -36,6 +36,13 @@ static if (has!"mstp")
     import router.iface.mstp : MstpFrame, MstpType, MstpReceiver, MstpManager;
     import router.iface.mstp_port : MstpPort, MstpBus;
 }
+private enum mstpIP = has!"mstp" && has!"sixlowpan";
+static if (mstpIP)
+{
+    import protocol.ip.address : IPv6Address;
+    import router.iface.sixlowpan;
+    import router.iface.mstp : MstpIP;
+}
 import router.stream;
 
 //version = DebugModbusMessageFlow;
@@ -527,6 +534,18 @@ protected:
 
     override int transmit(Packet* packet, MessageCallback callback = null, const(QueuePolicy)* queue_policy = null) nothrow @nogc
     {
+        static if (mstpIP)
+        {
+            if (_bus && packet.type == PacketType._6lowpan)
+            {
+                if (!_bus.ip.enqueue(packet, _bacnet))
+                    return drop_tx(packet);
+                arm_bus();
+                return 0;
+            }
+            if (_bus && packet.length > 253)
+                return drop_tx(packet);
+        }
         if (packet.type != PacketType.modbus)
         {
             log.debug_("tx-drop: not a modbus packet");
@@ -777,6 +796,9 @@ private:
                             else
                             {
                                 add_rx_drop();
+                                static if (mstpIP)
+                                    if (!_bus.manager.duplicate && !_queue.in_flight_count)
+                                        _bus.ip.damagedTail(chunk[0 .. n], _station, _bus.manager.holder, rx_time, _request_timeout);
                             }
                             offset += n;
                             continue;
@@ -1778,6 +1800,27 @@ unittest
                         assert(iface._bus.manager.state == MstpManager.State.polling);
                     else
                         assert(iface._bus.manager.state == MstpManager.State.passing);
+                    static if (mstpIP)
+                    {
+                        ubyte[48] datagram;
+                        datagram[0] = 0x60;
+                        datagram[5] = 8;
+                        datagram[6] = 58;
+                        datagram[7] = 64;
+                        datagram[8] = 0xFE;
+                        datagram[9] = 0x80;
+                        auto link = MstpIP.link(1, native);
+                        lowpan_link_iid(datagram[16 .. 24], link[]);
+                        datagram[24] = 0xFF;
+                        datagram[25] = 2;
+                        datagram[39] = 1;
+                        StackPacket ip;
+                        ip.init!LowpanFrame(datagram[]);
+                        assert(iface.transmit(&ip.packet) == 0);
+                        assert(!iface.has_turn(now + 5.msecs) && iface._bus.ip.queued);
+                        iface.incoming_bytes(wire, control[0 .. n], now + 8.msecs);
+                        assert(!iface.has_turn(now + 11.msecs) && !iface._bus.ip.queued);
+                    }
                 }
             }
         }

@@ -657,6 +657,317 @@ private:
     }
 }
 
+version (sixlowpan)
+{
+    import router.iface.packet;
+    import router.iface.sixlowpan;
+
+    // One outbound datagram. Only the token holder may start a series.
+    struct MstpIP
+    {
+    nothrow @nogc:
+        LowpanReceiver receiver;
+        static immutable LowpanContexts contexts = LowpanContexts.init;
+        Packet* queued;
+        Packet* held;
+        bool retried;
+        size_t offset;
+        // The high bit marks the frame completing the transfer, including
+        // a selective repair. Only that frame carries the datagram CRC32K.
+        enum finalBit = 0x8000;
+        enum roomRTU = MstpFrame.rtuPayload - 2 - 4;
+        enum stride = (roomRTU - 5) & ~7;
+        ushort tag;
+        ushort transfer;
+        ushort replyTransfer;
+        uint checksum;
+        size_t firstEnd;
+        ubyte retryMask;
+        ubyte repairs;
+        version (modbus)
+        {
+            ushort[MstpFrame.rtuMax + 1] lastTransfer;
+            uint[MstpFrame.rtuMax + 1] lastChecksum;
+            MonoTime[MstpFrame.rtuMax + 1] lastDelivery;
+        }
+        ubyte destination;
+        ubyte awaiting = broadcast;
+        ubyte respondTo = broadcast;
+        bool incomplete;
+        bool deliveryFailed;
+        MonoTime deadline;
+        MonoTime expiry;
+        bool preferPoll;
+        ubyte[lowpan_mtu + 48] compressed;
+        ubyte[lowpan_mtu + 80] wire;
+
+        void reset()
+        {
+            receiver.reset();
+            packet_free(queued);
+            packet_free(held);
+            this = MstpIP.init;
+        }
+
+        static ubyte[2] link(ubyte station, bool native) pure
+        {
+            ubyte[2] address;
+            address[1] = native || station == broadcast ? station : cast(ubyte)(MstpFrame.rtuBase + station);
+            return address;
+        }
+
+        bool enqueue(Packet* packet, bool native)
+        {
+            if (queued || held || packet.length < 40 || packet.length > lowpan_mtu)
+                return false;
+            const bytes = cast(const(ubyte)[])packet.data;
+            if (bytes[0] >> 4 != 6)
+                return false;
+            destination = broadcast;
+            if (bytes[24] != 0xFF)
+            {
+                // Only directly mapped destinations until neighbor registration.
+                static immutable ubyte[] prefix = [0, 0, 0, 0xFF, 0xFE, 0, 0];
+                int unit = bytes[39] - (native ? 0 : MstpFrame.rtuBase);
+                if (bytes[32 .. 39] != prefix || unit < 0 || unit > (native ? 127 : MstpFrame.rtuMax))
+                    return false;
+                destination = cast(ubyte)unit;
+            }
+            retried = false;
+            queued = packet_keep(packet);
+            repairs = 0;
+            firstEnd = 0;
+            if (!native)
+            {
+                checksum = crc32k(bytes);
+                transfer = cast(ushort)(++tag & (finalBit - 1));
+            }
+            return queued !is null;
+        }
+
+        size_t encode(ubyte station, bool native, bool response, out size_t end)
+        {
+            auto src = link(station, native);
+            auto dst = link(destination, native);
+            const data = cast(const(ubyte)[])queued.data;
+            end = offset;
+            auto room = native ? compressed[] : compressed[2 .. 2 + roomRTU];
+            size_t n = lowpan_frame(data, end, room, src[], dst[], contexts, tag, !native && destination != broadcast ? stride : 0);
+            if (!n || ((native || response) && (offset || end != data.length)))
+                return 0;
+            if (!native)
+            {
+                ushort id = response ? replyTransfer : transfer;
+                n += 2;
+                if (end == data.length || (repairs && !(repairs & (repairs - 1))))
+                {
+                    id |= finalBit;
+                    compressed[n .. n + 4] = checksum.nativeToLittleEndian;
+                    n += 4;
+                }
+                compressed[0 .. 2] = id.nativeToBigEndian;
+            }
+            auto frame = MstpFrame(MstpType.ipv6, destination, station, compressed[0 .. n]);
+            frame.immediateReply = response;
+            return frame.encodeLink(wire[], native);
+        }
+
+        void sent(size_t end, MonoTime finish, bool native, bool response, uint timeout)
+        {
+            if (!offset)
+                firstEnd = end;
+            offset = end;
+            if (repairs)
+            {
+                repairs &= repairs - 1;
+                if (repairs)
+                {
+                    offset = firstOffset(repairs);
+                    return;
+                }
+            }
+            else if (offset < queued.length)
+                return;
+            if (!native && !response && destination != broadcast)
+            {
+                awaiting = destination;
+                deadline = finish + timeout.msecs;
+                held = queued;
+            }
+            else
+                packet_free(queued);
+            queued = null;
+            offset = 0;
+            preferPoll = true;
+            respondTo = broadcast;
+        }
+
+        static size_t firstOffset(ubyte mask) pure
+        {
+            size_t start;
+            while (mask && !(mask & 1))
+            {
+                start += stride;
+                mask >>= 1;
+            }
+            return start;
+        }
+
+        // Keep the fragment tag on a selective repair. A whole retry uses
+        // a new fragment tag but the same transfer number for deduplication.
+        void complete(bool accepted, ubyte missing = 0)
+        {
+            awaiting = broadcast;
+            deliveryFailed = false;
+            if (!accepted && !retried && held)
+            {
+                queued = held;
+                retried = true;
+                repairs = missing;
+                offset = firstOffset(repairs);
+                if (!repairs)
+                    ++tag;
+            }
+            else
+            {
+                deliveryFailed = !accepted;
+                packet_free(held);
+            }
+            held = null;
+        }
+
+        version (modbus)
+        bool damagedTail(const(ubyte)[] adu, ubyte station, ubyte holder, MonoTime now, uint timeout)
+        {
+            if (holder > MstpFrame.rtuMax || holder == station || awaiting != broadcast ||
+                respondTo != broadcast || adu.length < 18 || adu.length != MstpFrame.rtuSize(adu) ||
+                adu[0] != station + MstpFrame.rtuBase || adu[1] != MstpFrame.rtuCode + 5 ||
+                adu[2] != holder + MstpFrame.rtuBase)
+                return false;
+            auto src = link(holder, false);
+            auto dst = link(station, false);
+            ushort tailTag = adu[8 .. 10].bigEndianToNative!ushort;
+            ubyte mask = receiver.missing_tail(adu[6 .. $ - 6], src[], dst[], now);
+            if (!mask || adu[4 .. 6].bigEndianToNative!ushort != (tailTag | finalBit))
+                return false;
+            // Address the previously observed holder, never an unchecked source.
+            replyTransfer = cast(ushort)(tailTag & (finalBit - 1));
+            retryMask = mask;
+            respondTo = holder;
+            incomplete = true;
+            deadline = now + timeout.msecs;
+            return true;
+        }
+
+        // FC71 echoes the transfer number. One extra byte requests a
+        // bitmap of missing ranges, or zero for a whole retry.
+        size_t encodeStatus(ubyte station)
+        {
+            if (respondTo == broadcast)
+                return 0;
+            compressed[0 .. 2] = replyTransfer.nativeToBigEndian;
+            compressed[2] = retryMask;
+            auto ack = MstpFrame(MstpType.ipv6, respondTo, station, compressed[0 .. incomplete ? 3 : 2], true);
+            return ack.encodeLink(wire[], false);
+        }
+
+        Packet* receive(ref const MstpFrame frame, ubyte station, bool native, MonoTime now, uint timeout)
+        {
+            deliveryFailed = false;
+            if (frame.destination != station && frame.destination != broadcast)
+                return null;
+            bool response = awaiting != broadcast;
+            if (response != frame.immediateReply || (!native && frame.source > MstpFrame.rtuMax))
+                return null;
+            const(ubyte)[] payload = frame.payload;
+            if (response)
+            {
+                if (native || now >= deadline || frame.source != awaiting || frame.destination != station)
+                    return null;
+                if (payload.length == 2 || payload.length == 3)
+                {
+                    if (payload[0 .. 2].bigEndianToNative!ushort != transfer)
+                        return null;
+                    ubyte missing = payload.length == 3 ? payload[2] : 0;
+                    if (missing && (!held || firstEnd == held.length ||
+                        (missing >> ((held.length + stride - 1) / stride))))
+                        return null;
+                    complete(payload.length == 2, missing);
+                    return null;
+                }
+            }
+            ushort id;
+            uint expected;
+            bool terminal = native;
+            if (!native)
+            {
+                if (payload.length <= 2 || payload.length > MstpFrame.rtuPayload)
+                    return null;
+                ushort control = payload[0 .. 2].bigEndianToNative!ushort;
+                terminal = (control & finalBit) != 0;
+                id = cast(ushort)(control & (finalBit - 1));
+                if (response && (!terminal || id != transfer))
+                    return null;
+                payload = payload[2 .. $];
+                if (terminal)
+                {
+                    if (payload.length <= 4)
+                        return null;
+                    expected = payload[$ - 4 .. $][0 .. 4].littleEndianToNative!uint;
+                    payload = payload[0 .. $ - 4];
+                }
+            }
+            if (!payload.length)
+                return null;
+            bool iphc = (payload[0] & 0xE0) == 0x60;
+            if ((native || response) && !iphc)
+                return null;
+            if (!iphc && (payload.length < 4 || (payload[0] & 0xD8) != 0xC0 ||
+                (payload[0 .. 2].bigEndianToNative!ushort & 0x7FF) > lowpan_mtu))
+                return null;
+            auto src = link(frame.source, native);
+            auto dst = link(frame.destination, native);
+            ubyte gap;
+            bool unicast = !native && !response && frame.destination == station;
+            Packet* packet = receiver.receive(payload, src[], dst[], contexts, unicast ? stride : 0, &gap);
+            expiry = receiver.expire(now);
+            if (packet && (!terminal || packet.length > lowpan_mtu || (!native && crc32k(cast(const(ubyte)[])packet.data) != expected)))
+            {
+                packet_free(packet);
+                packet = null;
+            }
+            if (response && packet)
+                complete(true);
+            else if (unicast && terminal)
+            {
+                respondTo = frame.source;
+                replyTransfer = id;
+                incomplete = packet is null;
+                retryMask = gap;
+                deadline = now + timeout.msecs;
+                version (modbus)
+                {
+                    if (packet)
+                    {
+                        ubyte peer = frame.source;
+                        if (lastDelivery[peer] && now < lastDelivery[peer] + 60.seconds &&
+                            lastTransfer[peer] == id && lastChecksum[peer] == expected)
+                        {
+                            // Re-ACK a retry whose earlier response was lost.
+                            packet_free(packet);
+                            return null;
+                        }
+                        lastDelivery[peer] = now;
+                        lastTransfer[peer] = id;
+                        lastChecksum[peer] = expected;
+                    }
+                }
+            }
+            return packet;
+        }
+    }
+}
+
 private:
 
 alias dataCRC = calculate_crc!(Algorithm.crc16_iso_hdlc);
@@ -1197,5 +1508,283 @@ unittest
         assert(owner.step(now + 3700.msecs, false, reply) == Action.control && reply == skip);
         owner.receive(back, now + 5100.msecs);
         assert(owner.step(now + 5150.msecs, false, reply) == Action.control && reply == poll);
+    }
+}
+
+version (sixlowpan)
+unittest
+{
+    auto now = get_time();
+    foreach (native; linkModes)
+    foreach (multicast; [true, false])
+    {
+        MstpIP sender, receiver;
+        scope (exit)
+        {
+            sender.reset();
+            receiver.reset();
+        }
+        ubyte[lowpan_mtu + 1] oversized;
+        oversized[0] = 0x60;
+        oversized[24] = 0xFF;
+        StackPacket tooBig;
+        tooBig.init!LowpanFrame(oversized[]);
+        assert(!sender.enqueue(&tooBig.packet, native));
+        ubyte[lowpan_mtu] data;
+        data[0] = 0x60;
+        data[4 .. 6] = nativeToBigEndian(cast(ushort)(data.length - 40));
+        data[6] = 58;
+        data[7] = 64;
+        data[8] = 0xFE;
+        data[9] = 0x80;
+        auto src = MstpIP.link(1, native);
+        auto dst = MstpIP.link(0, native);
+        lowpan_link_iid(data[16 .. 24], src[]);
+        if (multicast)
+        {
+            data[24] = 0xFF;
+            data[25] = 2;
+            data[39] = 1;
+        }
+        else
+        {
+            data[24 .. 32] = data[8 .. 16];
+            lowpan_link_iid(data[32 .. 40], dst[]);
+        }
+        foreach (i; 40 .. data.length)
+            data[i] = cast(ubyte)i;
+        StackPacket packet;
+        packet.init!LowpanFrame(data[]);
+        assert(sender.enqueue(&packet.packet, native));
+        assert(!sender.enqueue(&packet.packet, native));
+        uint frames;
+        while (sender.queued)
+        {
+            ++frames;
+            size_t end;
+            size_t n = sender.encode(1, native, false, end);
+            MstpFrame decoded;
+            auto bytes = sender.wire[0 .. n];
+            assert(n && decoded.decodeLink(bytes, native));
+            assert(decoded.type == MstpType.ipv6 && decoded.destination == (multicast ? broadcast : 0));
+            assert(native || bytes[0] == (multicast ? 0 : 200));
+            if (!native && frames == 1)
+            {
+                // Change only the datagram size from 1280 to 1281.
+                assert(bytes[7] == 0);
+                bytes[7] = 1;
+                assert(!receiver.receive(decoded, 0, false, now, 245) && !receiver.expiry);
+                bytes[7] = 0;
+            }
+            sender.sent(end, now, native, false, 245);
+            version (modbus)
+            {
+                if (!native && !multicast && !sender.queued && !sender.retried)
+                {
+                    // Seeing only the last fragment must produce a negative
+                    // status, never a direct reply or a successful ACK.
+                    MstpIP missing;
+                    assert(!missing.receive(decoded, 0, false, now, 245));
+                    assert(missing.incomplete && missing.encodeStatus(0) == 9);
+                    MstpFrame nack;
+                    assert(nack.decodeRTU(missing.wire[0 .. 9]));
+                    scope (exit) missing.reset();
+                    assert(nack.payload[2] == 0x1F);
+                    // Damage the trailing CRC while retaining an identifiable
+                    // final fragment. Wrong station, holder or tag must stay quiet.
+                    bytes[$ - 1] ^= 1;
+                    assert(!decoded.decodeRTU(bytes));
+                    assert(!receiver.damagedTail(bytes, 2, 1, now, 245));
+                    assert(!receiver.damagedTail(bytes, 0, 2, now, 245));
+                    missing.respondTo = broadcast;
+                    assert(!missing.damagedTail(bytes, 0, 1, now, 245));
+                    bytes[9] ^= 1;
+                    assert(!receiver.damagedTail(bytes, 0, 1, now, 245));
+                    bytes[9] ^= 1;
+                    assert(receiver.damagedTail(bytes, 0, 1, now, 245));
+                    assert(receiver.incomplete && receiver.respondTo == 1);
+                    receiver.respondTo = broadcast;
+                    assert(receiver.retryMask == 0x20);
+                    bytes[$ - 1] ^= 1;
+                    assert(decoded.decodeRTU(bytes));
+                }
+            }
+            Packet* got = receiver.receive(decoded, 0, native, now, 245);
+            if (sender.queued)
+            {
+                assert(!got && receiver.respondTo == broadcast && sender.awaiting == broadcast);
+                continue;
+            }
+            assert(got && cast(const(ubyte)[])got.data == data[]);
+            packet_free(got);
+        }
+        assert(native ? frames == 1 : frames > 1);
+        bool immediate = !native && !multicast;
+        assert(receiver.respondTo == (immediate ? 1 : broadcast));
+        assert(sender.awaiting == (immediate ? 0 : broadcast));
+        if (immediate)
+        {
+            assert(!receiver.incomplete && receiver.encodeStatus(0) == 8);
+            MstpFrame ack;
+            assert(ack.decodeLink(receiver.wire[0 .. 8], false));
+            assert(!sender.receive(ack, 1, false, now, 245));
+            assert(!sender.deliveryFailed && sender.awaiting == broadcast && !sender.held);
+            assert(sender.enqueue(&packet.packet, false));
+            sender.sent(packet.packet.length, now, false, false, 245);
+            sender.complete(false);
+            assert(sender.queued && sender.retried);
+            sender.sent(packet.packet.length, now, false, false, 245);
+            sender.complete(false);
+            assert(sender.deliveryFailed && !sender.queued && !sender.held);
+            assert(sender.enqueue(&packet.packet, false));
+            sender.sent(packet.packet.length, now, false, false, 245);
+            data[8 .. 24] = data[24 .. 40];
+            lowpan_link_iid(data[32 .. 40], src[]);
+            data[4 .. 6] = nativeToBigEndian(cast(ushort)8);
+            StackPacket response;
+            response.init!LowpanFrame(data[0 .. 48]);
+            assert(receiver.enqueue(&response.packet, false));
+            size_t end;
+            receiver.replyTransfer = sender.transfer;
+            size_t n = receiver.encode(0, false, true, end);
+            MstpFrame reply;
+            assert(n && receiver.wire[1] == 71 && reply.decodeLink(receiver.wire[0 .. n], native));
+            assert(!sender.receive(reply, 1, false, now + 246.msecs, 245));
+            Packet* result = sender.receive(reply, 1, false, now + 5.msecs, 245);
+            assert(result && sender.awaiting == broadcast && sender.respondTo == broadcast);
+            packet_free(result);
+            assert(!sender.receive(reply, 1, false, now + 6.msecs, 245));
+        }
+        static immutable ubyte[] invalid = [0xC0, 0x40, 0, 1, 0x60];
+        auto fragment = MstpFrame(MstpType.ipv6, 0, 1, invalid);
+        assert(!receiver.receive(fragment, 0, true, now, 245));
+    }
+}
+
+version (sixlowpan)
+version (modbus)
+unittest
+{
+    // All nonempty loss sets for a six-piece transfer. Simulate a bad
+    // RTU CRC on the tail when bit 5 is set. With no intact piece the
+    // receiver stays silent and the sender must time out.
+    enum badDatagram = 64;
+    enum lostAck = 65;
+    foreach (test; 1 .. lostAck + 1)
+    {
+        MstpIP tx, rx;
+        scope (exit)
+        {
+            tx.reset();
+            rx.reset();
+        }
+        auto now = get_time();
+        ubyte[lowpan_mtu] bytes;
+        bytes[0] = 0x60;
+        bytes[4 .. 6] = nativeToBigEndian(cast(ushort)(bytes.length - 40));
+        bytes[6] = 58;
+        bytes[7] = 64;
+        bytes[8] = bytes[24] = 0xFE;
+        bytes[9] = bytes[25] = 0x80;
+        auto src = MstpIP.link(1, false);
+        auto dst = MstpIP.link(0, false);
+        lowpan_link_iid(bytes[16 .. 24], src[]);
+        lowpan_link_iid(bytes[32 .. 40], dst[]);
+        foreach (i; 40 .. bytes.length)
+            bytes[i] = cast(ubyte)i;
+        StackPacket data;
+        data.init!LowpanFrame(bytes[]);
+        assert(tx.enqueue(&data.packet, false));
+        uint delivered, count, repeated;
+        ubyte lost, resent;
+        while (tx.queued)
+        {
+            ++count;
+            assert(count < 20);
+            size_t end;
+            size_t start = tx.offset;
+            size_t n = tx.encode(1, false, false, end);
+            assert(n && n <= 256);
+            auto adu = tx.wire[0 .. n];
+            bool terminal = end == bytes.length || (tx.repairs && !(tx.repairs & (tx.repairs - 1)));
+            assert(((adu[4] & 0x80) != 0) == terminal);
+            if (terminal)
+                assert(adu[$ - 6 .. $ - 2][0 .. 4].littleEndianToNative!uint == crc32k(bytes[]));
+            assert(adu[$ - 2 .. $][0 .. 2].littleEndianToNative!ushort == calculate_crc!(Algorithm.crc16_modbus)(adu[0 .. $ - 2]));
+            tx.sent(end, now, false, false, 245);
+            ubyte bit = cast(ubyte)(1 << (start / MstpIP.stride));
+            if (tx.retried)
+            {
+                assert(!(resent & bit));
+                resent |= bit;
+                ++repeated;
+            }
+            MstpFrame frame;
+            if (!tx.retried && test < badDatagram && (test & bit))
+            {
+                lost |= bit;
+                adu[$ - 1] ^= 1;
+                assert(!frame.decodeRTU(adu));
+                bool requested = rx.damagedTail(adu, 0, 1, now, 245);
+                if (tx.queued || test == 63)
+                {
+                    assert(!requested && rx.respondTo == broadcast);
+                    if (!tx.queued)
+                        tx.complete(false);
+                    continue;
+                }
+                assert(requested);
+            }
+            else
+            {
+                if (count == 2 && test == badDatagram)
+                {
+                    // A changed data byte passing the outer CRC must still
+                    // fail the independent, whole-datagram check.
+                    adu[16] ^= 1;
+                    adu[$ - 2 .. $] = calculate_crc!(Algorithm.crc16_modbus)(adu[0 .. $ - 2]).nativeToLittleEndian;
+                }
+                assert(frame.decodeRTU(adu));
+                if (Packet* packet = rx.receive(frame, 0, false, now, 245))
+                {
+                    assert(cast(const(ubyte)[])packet.data == bytes[]);
+                    ++delivered;
+                    packet_free(packet);
+                }
+            }
+            if (tx.queued)
+            {
+                assert(rx.respondTo == broadcast);
+                continue;
+            }
+            assert(rx.respondTo == 1 && tx.awaiting == 0);
+            if (!tx.retried && test != lostAck)
+            {
+                assert(rx.incomplete && !delivered);
+                assert(rx.retryMask == lost && lost == (test < badDatagram ? test : 0));
+            }
+            else
+                assert(!rx.incomplete && delivered == 1);
+            size_t size = rx.encodeStatus(0);
+            assert(frame.decodeRTU(rx.wire[0 .. size]));
+            rx.respondTo = broadcast;
+            if (!tx.retried && test == lostAck)
+                tx.complete(false);
+            else
+            {
+                if (size == 9)
+                {
+                    rx.wire[6] ^= 0x80;
+                    assert(!tx.receive(frame, 1, false, now, 245) && tx.held);
+                    rx.wire[6] ^= 0x80;
+                }
+                rx.wire[4] ^= 1;
+                assert(!tx.receive(frame, 1, false, now, 245) && tx.held);
+                rx.wire[4] ^= 1;
+                assert(!tx.receive(frame, 1, false, now, 245) && !tx.held);
+            }
+        }
+        assert(delivered == 1 && !tx.deliveryFailed);
+        assert(repeated && resent == (lost ? lost : 0x3F));
     }
 }

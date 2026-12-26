@@ -409,6 +409,9 @@ protected:
                 goto drop_packet;
         }
 
+        // Reassembled IPv6 has no switchable station header.
+        if (packet.type == PacketType._6lowpan)
+            return local_dispatch(packet);
         src_address = source_address(packet);
         if (!src_address.is_multicast_address)
             _address_table.insert(src_address, src_port);
