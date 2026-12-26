@@ -712,8 +712,12 @@ private:
                 else if (dst_port == _attach_port)
                 {
                     // exotic packet crossing to the ethernet domain
-                    if (!is_eth && !station_egress(packet))
+                    if (!is_eth)
+                    {
+                        if (station_egress(packet, true))
+                            return;
                         add_tx_drop();
+                    }
                 }
                 else if (dst_port == _cpu_port)
                 {
