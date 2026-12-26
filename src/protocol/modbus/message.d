@@ -1,6 +1,6 @@
 module protocol.modbus.message;
 
-version (modbus):
+version (modbus_iface):
 
 import urt.endian;
 

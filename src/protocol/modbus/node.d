@@ -1,6 +1,6 @@
 module protocol.modbus.node;
 
-version (modbus):
+version (modbus_node):
 
 import urt.array;
 import urt.lifetime;
@@ -11,6 +11,7 @@ import urt.time;
 import manager;
 import manager.base;
 import manager.collection;
+import manager.plugin;
 
 import protocol.modbus;
 import protocol.modbus.iface : ModbusFrame, ModbusFrameType, modbus_frame_headroom;
@@ -33,11 +34,27 @@ alias ModbusResponseHandler = void delegate(ref const ModbusPDU request, ref Mod
 alias ModbusErrorHandler = void delegate(ModbusErrorType errorType, ref const ModbusPDU request, MonoTime request_time) nothrow @nogc;
 alias ModbusSnoopHandler = void delegate(ubyte server_address, ref const ModbusPDU request, ref ModbusPDU response, MonoTime request_time, MonoTime response_time) nothrow @nogc;
 
+struct ModbusNodeModule
+{
+    mixin DeclareStaticModule!"protocol.mb.node";
+nothrow @nogc:
+
+    static void init()
+    {
+        g_app.console.register_collection!ModbusNode();
+    }
+
+    static void update()
+    {
+        Collection!ModbusNode().update_all();
+    }
+}
+
 final class ModbusNode : ActiveObject
 {
     alias Properties = AliasSeq!(Prop!("interface", iface),
                                  Prop!("address", address),
-                                 Prop!("snoop", snoop));
+                                 SnoopProperty);
 nothrow @nogc:
 
     ~this() {}
@@ -81,16 +98,23 @@ nothrow @nogc:
         restart();
     }
 
-    bool snoop() const pure
-        => _snooping;
-    void snoop(bool value)
+    version (modbus_snoop)
     {
-        if (_snooping == value)
-            return;
-        _snooping = value;
-        mark_set!(typeof(this), "snoop")();
-        restart();
+        alias SnoopProperty = AliasSeq!(Prop!("snoop", snoop));
+
+        bool snoop() const pure
+            => _snooping;
+        void snoop(bool value)
+        {
+            if (_snooping == value)
+                return;
+            _snooping = value;
+            mark_set!(typeof(this), "snoop")();
+            restart();
+        }
     }
+    else
+        alias SnoopProperty = AliasSeq!();
 
     // API
 
@@ -246,7 +270,10 @@ private:
     }
 
     ObjectRef!BaseInterface _iface;
-    bool _snooping;
+    version (modbus_snoop)
+        bool _snooping;
+    else
+        enum _snooping = false;
     bool _subscribed;
     ubyte _address;
     ubyte _requested_address;
@@ -291,7 +318,6 @@ private:
                 done.response_handler(request, response, done.request_time, p.creation_time);
                 return;
             }
-
         }
         else if (snoop_handler)
         {

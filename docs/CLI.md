@@ -995,7 +995,7 @@ For example, if `can1` names the controller you want to configure:
 ### `/interface/modbus`
 
 A Modbus interface carries Modbus messages over a byte `stream`, or over a TCP
-connection it opens itself to `remote`.
+connection it opens itself to `remote`. Built with the `modbus_iface` module.
 
 | Property | Values | Default | Description |
 | --- | --- | --- | --- |
@@ -1753,7 +1753,7 @@ preflights and normal responses use the effective policy.
 
 ### `/protocol/modbus/node/request`
 
-Sends one Modbus request from a console and prints the answer. `client` is a
+Built with the `modbus_request` module. Sends one Modbus request from a console and prints the answer. `client` is a
 `/protocol/modbus/node` name, and `slave` a remote server's name or its address, 1 to 247.
 
 | Command | Syntax | Description |
