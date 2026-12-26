@@ -2390,6 +2390,10 @@ unittest
         }
         override CompletionStatus shutdown()
             => stuck ? CompletionStatus.continue_ : super.shutdown();
+        void learn_mtu(ushort value, ushort max)
+        {
+            set_l2mtu(value, max);
+        }
         bool stuck;
         void delegate() nothrow @nogc refuse;
         Array!(Array!ubyte) frames;
@@ -2572,6 +2576,54 @@ unittest
     before = objects[0].frames.length;
     sync.inbound_bind(authority, primary.id, Capture.type_name, 0);
     assert(objects[0].frames.length == before && authority.handle_of(primary) == SyncPeer.invalid_handle);
+
+    // a reset is answered with what the property now holds
+    Capture owner = objects[2];
+    SyncHandle wire = member.handle_of(owner);
+    while (authority._adopted.length <= wire >> 1)
+        authority._adopted ~= EID.invalid;
+    authority._adopted[][cast(size_t)(wire >> 1)] = EID(primary.id);
+    void relay()
+    {
+        member.flush_bundle();
+        foreach (ref f; objects[1].frames[])
+            binary.decode_and_dispatch(authority, f[]);
+        objects[1].frames.clear();
+    }
+    member.flush_bundle();
+    objects[1].frames.clear();
+    Verb answer(const(char)[] prop, uint seq)
+    {
+        sync.inbound_reset(member, owner.id, prop, seq);
+        member.flush_bundle();
+        Verb verb = objects[1].frames.empty ? Verb.max : cast(Verb)objects[1].frames[$ - 1][0];
+        relay();
+        return verb;
+    }
+    // a client can't work out a derived value, so binding tells it, even if the property can also be set
+    owner.learn_mtu(1200, 1400);
+    json.encode_bind(member, owner, 0);
+    const(char)[] bind = cast(const(char)[])objects[1].frames[$ - 1][];
+    assert(contains(bind, "\"l2mtu\":1200") && contains(bind, tconcat("\"mtu\":", owner.mtu)));
+    assert(!contains(bind, "comment"));
+    objects[1].frames.clear();
+    Variant note = Variant("note");
+    sync.inbound_set(member, owner.id, "comment", note, 94);
+    relay();
+    assert(primary.comment[] == "note");
+    assert(answer("comment", 95) == Verb.reset && owner.comment.empty && primary.comment.empty);
+    assert(answer("comment", 96) == Verb.reset, "already at its default");
+    assert(answer("mtu", 97) == Verb.set, "unset, but derived from the link");
+    assert(answer("l2mtu", 98) == Verb.error && answer("none", 99) == Verb.error);
+    owner.mtu(1100);
+    assert(answer("mtu", 100) == Verb.error && owner.mtu == 1100);
+
+    // a forwarded reset that is answered with a value still reaches whoever asked
+    sync.pending_forwards[124u] = PendingForward(member, 101, PendingKind.reset, authority);
+    Variant derived = Variant(1400);
+    sync.inbound_set(authority, primary.id, "mtu", derived, 124);
+    assert((124u in sync.pending_forwards) is null);
+    objects[1].frames.clear();
 
     foreach (i; 0 .. 3)
     {

@@ -137,6 +137,11 @@ descendants) arms it, and `unsub` disarms it.
 | `set` / `reset` | a property write, or restore of its initial value |
 | `enum_req` / `enum` | a property's enum dictionary, on request |
 
+A `bind` carries every property that was set, and any other that isn't at its default. A
+`reset` carries no value, so it is sent only when the property is back at its declared default;
+otherwise the change, or the answer to a `reset` request, is a `set` with the value. A property
+that can't be reset is answered with an `error`.
+
 A `bind` introduces the object it cites, so a client can never bind something it was not told
 about. Objects are announced in ascending handle order over the in-order control plane.
 Peer-contributed objects are served to peers other than

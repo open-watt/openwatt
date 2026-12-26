@@ -1142,8 +1142,7 @@ nothrow @nogc:
     // Per-peer per-tick property flush
     //
     // JSON layout: one frame per dirty property (readability > compactness).
-    // `props_dirty` bits AND `_props_set` → emit set; bits AND NOT `_props_set`
-    // → emit reset (property was un-assigned).
+    // A dirty property sends its value, or a reset once it is unset and back at its default.
 
     override void tick_dirty(SyncPeer peer)
     {
@@ -1162,7 +1161,6 @@ nothrow @nogc:
             if (!dirty)
                 continue;
 
-            ulong set_bits = dirty & obj.props_set;
 
             ulong sent_bits = 0;
             auto props = obj.properties();
@@ -1172,14 +1170,10 @@ nothrow @nogc:
                 if (!(dirty & mask))
                     continue;
 
-                if (set_bits & mask)
-                    encode_set(peer, obj, i, 0);
+                if (is_reset(obj, i))
+                    encode_reset(peer, obj.id, props[i].name[], 0);
                 else
-                {
-                    auto p = props[i];
-                    debug assert_reset_matches_init(obj, *p);
-                    encode_reset(peer, obj.id, p.name[], 0);
-                }
+                    encode_set(peer, obj, i, 0);
 
                 if (!peer.send_ok(gen))
                 {
@@ -1310,24 +1304,14 @@ private:
         }
     }
 
-    // Emit all SET props, including read-only ones - proxies can't
-    // recompute derived state, so they need the authoritative value
-    // delivered.
     void write_obj_props(BaseObject obj)
     {
         auto props = obj.properties();
-        ulong set_bits = obj.props_set;
         bool any = false;
         foreach (i; 0 .. props.length)
         {
-            auto p = props[i];
-            ulong mask = ulong(1) << i;
-            if (!(set_bits & mask))
+            if (!is_bound(obj, i))
                 continue;
-            if (!p.get)
-                continue;
-            if (p.name[] == "type")
-                continue;   // already in outer frame
 
             if (!any)
             {
@@ -1336,9 +1320,9 @@ private:
             }
             else
                 _buf ~= ',';
-            write_str(p.name[]);
+            write_str(props[i].name[]);
             _buf ~= ':';
-            Variant val = p.get(obj, *p);
+            Variant val = props[i].get(obj, *props[i]);
             write_variant(val);
         }
         if (any)

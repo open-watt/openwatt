@@ -1784,14 +1784,22 @@ private void test_defaults(Application app)
         }
     }
 
+    import manager.sync.encoder : is_reset;
     import router.iface : BaseInterface;
     import router.iface.bridge : BridgeInterface;
 
     auto bridge = Collection!BridgeInterface().create("test-reset", ObjectFlags.disabled);
     bridge.pvid = 5;
     bridge.mtu(1400);
+    size_t mtu, l2mtu, pvid;
+    auto props = bridge.properties();
+    props.find("mtu", mtu);
+    props.find("l2mtu", l2mtu);
+    props.find("pvid", pvid);
+    assert(!is_reset(bridge, pvid) && !is_reset(bridge, l2mtu));
     assert(!bridge.reset("pvid") && bridge.pvid == 1);
     assert(bridge.reset("mtu") && bridge.mtu == 1400);
+    assert(is_reset(bridge, pvid) && !is_reset(bridge, mtu));
     MutableString!0 saved;
     bridge.export_config(saved, BridgeInterface.path);
     assert(saved[].contains(" mtu=1400") && !saved[].contains("pvid"));
