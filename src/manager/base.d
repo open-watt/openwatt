@@ -7,12 +7,12 @@ import urt.map;
 import urt.mem.alloc : alloc, free;
 import urt.mem.temp;
 import urt.meta;
-import urt.meta.enuminfo : bitfield;
+import urt.meta.enuminfo : bitfield, enum_info;
 import urt.result;
 import urt.string;
 import urt.string.format : FormatArg;
 import urt.time;
-import urt.traits : is_some_int, Parameters, ReturnType, Unqual;
+import urt.traits : is_enum, is_some_int, Parameters, ReturnType, Unqual;
 import urt.util : min;
 import urt.variant;
 
@@ -1480,15 +1480,22 @@ private:
     uint _index;
 }
 
+package struct PropertyEnum
+{
+    String type;
+    const(void)* info; // a VoidEnumInfo, which CTFE can't take the address of
+}
+
 package struct PropertyStrip
 {
     const(PropertyStrip)* parent;
     const(Property)* local;
+    const(PropertyEnum)* enums; // those the local properties use, up to a null info
     ushort first, length;
 }
 
 // Point at flash so LDC keeps even the empty strip out of .bss.
-private __gshared const PropertyStrip empty_property_strip = PropertyStrip(null, MaterialProperties!BaseObject.ptr, 0, 0);
+private __gshared const PropertyStrip empty_property_strip = PropertyStrip(null, MaterialProperties!BaseObject.ptr, null, 0, 0);
 
 package template property_strip(T)
 {
@@ -1501,7 +1508,11 @@ package template property_strip(T)
     {
         enum count = total_prop_count!T;
         static assert(count <= ushort.max);
-        static const PropertyStrip strip = PropertyStrip(parent, MaterialProperties!T.ptr,
+        static if (PropertyEnumTypes!T.length)
+            enum enums = MaterialPropertyEnums!T.ptr;
+        else
+            enum const(PropertyEnum)* enums = null;
+        static const PropertyStrip strip = PropertyStrip(parent, MaterialProperties!T.ptr, enums,
             count - T.Properties.length, count);
         enum property_strip = &strip;
     }
@@ -1586,6 +1597,55 @@ template MaterialProperties(Type)
         return r;
     }
     __gshared const MaterialProperties = _make();
+}
+
+template PropertyEnumTypes(Type)
+{
+    alias PropertyEnumTypes = AliasSeq!();
+    static foreach (Decl; Type.Properties)
+    {
+        static foreach (T; PropertyTypes!Decl)
+        {
+            static if (is_enum!(ScalarOf!T))
+                PropertyEnumTypes = AliasSeq!(PropertyEnumTypes, ScalarOf!T);
+        }
+    }
+}
+
+// the types a client can give, or can read if there is no setter
+template PropertyTypes(alias Decl)
+{
+    static if (is(typeof(Decl.is_elem)))
+        alias PropertyTypes = AliasSeq!(Decl.T);
+    else
+    {
+        alias PropertyTypes = AliasSeq!();
+        static foreach (Setter; FilterOverloads!(IsSetter, Decl.p))
+            PropertyTypes = AliasSeq!(PropertyTypes, Parameters!Setter[0]);
+        static if (FilterOverloads!(IsSetter, Decl.p).length == 0)
+            PropertyTypes = AliasSeq!(ReturnType!(FilterOverloads!(IsGetter, Decl.p)[0]));
+    }
+}
+
+template ScalarOf(T)
+{
+    static if (is(Unqual!T == Array!V, V) || is(Unqual!T == V[], V) || is(Unqual!T == V[N], V, size_t N))
+        alias ScalarOf = ScalarOf!V;
+    else
+        alias ScalarOf = Unqual!T;
+}
+
+template MaterialPropertyEnums(Type)
+{
+    auto _make()
+    {
+        assert(__ctfe);
+        PropertyEnum[PropertyEnumTypes!Type.length + 1] r;
+        static foreach (i, E; PropertyEnumTypes!Type)
+            r[i] = PropertyEnum(StringLit!(type_for!E), &enum_info!E);
+        return r;
+    }
+    __gshared const MaterialPropertyEnums = _make();
 }
 
 package void append_config_value(ref MutableString!0 buf, ref const Variant v)

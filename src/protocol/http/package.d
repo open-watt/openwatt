@@ -134,7 +134,6 @@ nothrow @nogc:
         }
         version (http_files)
         {
-            g_app.register_enum!FileServerAccess();
             g_app.console.register_collection!FileServer();
         }
         version (websocket)

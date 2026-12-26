@@ -35,7 +35,6 @@ nothrow @nogc:
         }
         version (dhcp_server)
         {
-            g_app.register_enum!DHCPOptionType();
             g_app.console.register_collection!DHCPOption();
             g_app.console.register_collection!DHCPLease();
             g_app.console.register_collection!DHCPServer();

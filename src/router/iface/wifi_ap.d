@@ -4,10 +4,8 @@ version (wifi_ap):
 
 import urt.driver.wifi : wifi_default_ap_clients, wifi_min_ap_clients, wifi_max_ap_clients;
 
-import manager;
 import manager.base;
 import manager.collection;
-import manager.plugin;
 
 import router.iface.wifi;
 
@@ -97,17 +95,4 @@ private:
     bool _client_isolation;
     bool _hidden;
     WifiInstallation _installation;
-}
-
-
-struct WifiApModule
-{
-    mixin DeclareStaticModule!"interface.wifi.ap";
-nothrow @nogc:
-
-    static void init()
-    {
-        g_app.register_enum!WifiAuth();
-        g_app.register_enum!WifiInstallation();
-    }
 }

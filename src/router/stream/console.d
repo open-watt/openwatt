@@ -370,8 +370,6 @@ nothrow @nogc:
 
     static void init()
     {
-        g_app.register_enum!ConsoleInput();
-        g_app.register_enum!ConsoleOutput();
         g_app.console.register_collection!ConsoleStream();
     }
 }

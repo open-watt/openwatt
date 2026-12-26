@@ -1569,7 +1569,6 @@ nothrow @nogc:
 
     static void init()
     {
-        g_app.register_enum!TerminalProfile();
         g_app.console.register_collection!Session();
 
         bool registered = register_reclaimer(&reclaim_history, 180, false);
