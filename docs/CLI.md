@@ -1064,6 +1064,9 @@ still scans, captures in monitor mode and sends raw frames.
 | `netdev` | read-only | Linux netdev name | empty | Primary Linux virtual interface adopted or created for the radio. |
 | `adapter` | read/write | Windows adapter name | required on Windows | Physical Windows WiFi adapter to manage. |
 
+`/interface/wifi/scan <radio>` scans once and lists each network's BSSID, channel, signal, authentication
+and name. It exists for built-in radios only, not on Windows or Linux, in builds with the `shell` module. Ctrl-C cancels it.
+
 ### `/interface/wpan`
 
 The raw IEEE 802.15.4 radio, present on the ESP32-C5, C6, H2 and S31. On its own it delivers the beacon,
