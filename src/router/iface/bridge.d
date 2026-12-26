@@ -450,7 +450,7 @@ private:
         BaseInterface iface = member.iface;
         _members ~= ObjectRef!BridgePort(member);
         iface.set_master(ObjectRef!BaseInterface(this), cast(byte)port);
-        static if (has!"modbus")
+        static if (has!"modbus_iface")
         {
             // TODO: move this logic into the modbus interface...
             // For modbus member interfaces, we'll pre-populate the MAC table with known device addresses...

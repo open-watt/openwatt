@@ -104,7 +104,7 @@ nothrow @nogc:
         }
         aa55.offset = cast(ubyte)ti;
 
-        if (!b.compile_value(type, units, stream_be_context, aa55.desc, aa55.length))
+        if (!b.compile_value(type, units, stream_be_context, aa55.desc, aa55.length, ubyte.max - aa55.offset))
             return false;
         if (aa55.length == 0)
         {

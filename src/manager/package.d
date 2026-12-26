@@ -18,6 +18,7 @@ import urt.string;
 import urt.sync.mpsc;
 import urt.time;
 import urt.traits : is_enum, Unqual;
+import urt.util : swap;
 import urt.variant;
 
 import manager.base : CompletionStatus;
@@ -95,7 +96,7 @@ nothrow @nogc:
                 return;
         }
         Variant value = from.value;
-        to.value(value, from.last_update);
+        copy(from, to, value, from.last_update);
     }
 
     void unlink()
@@ -109,25 +110,25 @@ nothrow @nogc:
         b.release();
     }
 
+    // every write here raises the end's (last_update, origin), so any mesh of links settles on the last value stored
     void element_updated(ref const SampleUpdate update)
     {
-        if (propagating || !update.value_ready)
+        Element* from = a.elem, to = b.elem;
+        if (update.element !is from)
+            swap(from, to);
+        if (!update.value_ready || to.last_update > update.timestamp)
             return;
-        propagating = true;
-        Element* dest;
-        if (update.element is a.elem)
-            dest = b.elem;
-        else if (update.element is b.elem)
-            dest = a.elem;
-        // deliver unless the destination already holds this exact update; this breaks
-        // propagation cycles (deferred delivery outlives `propagating`, but a value
-        // that lapped a link mesh arrives equal) without eating legitimate
-        // same-timestamp value changes
-        if (dest && can_write(dest) &&
-            (dest.last_update < update.timestamp ||
-             (dest.last_update == update.timestamp && dest.value != update.value)))
-            dest.value(update.value, update.timestamp, &element_updated);
-        propagating = false;
+        if (to.last_update < update.timestamp)
+            return copy(from, to, update.value, update.timestamp);
+
+        immutable bool tied = from.last_update == to.last_update;
+        if (tied && rank(from) < rank(to))
+            swap(from, to);
+        if (tied && rank(from) == rank(to))
+            return;     // one value, rounded by a conversion
+        Variant value = from.value;
+        if (value != to.value)
+            copy(from, to, value, from.last_update);
     }
 
     // computed elements propagate out but never accept writes in, except from
@@ -179,8 +180,20 @@ private:
 
     Endpoint a;
     Endpoint b;
-    bool propagating;
     bool alias_link;
+
+    // a computed end outranks a stored one, and an end without a value yields to any
+    uint rank(const Element* e) const pure
+        => !e.has_value ? 0 : can_write(e) ? e.origin : e.origin | (1u << 31);
+
+    void copy(const Element* from, Element* to, ref const Variant value, SysTime time)
+    {
+        if (!can_write(to))
+            return;
+        immutable uint origin = rank(from);
+        to.value(value, time, &element_updated);
+        to.origin = origin;
+    }
 
     void attach(Element* e, bool is_a)
     {
@@ -1796,6 +1809,183 @@ unittest
     }
     e.invalidate();
     assert(display(e, buf).length == 0);
+}
+
+unittest
+{
+    static void attach(ref ElementLink link, ref Element a, ref Element b)
+    {
+        link.a.set_element(&a);
+        link.b.set_element(&b);
+        link.resolve();
+    }
+
+    static struct Watch
+    {
+        uint calls;
+
+        void receive(ref const SampleUpdate) nothrow @nogc
+        {
+            // fails instead of hanging when values go round a ring
+            assert(++calls < 500);
+        }
+    }
+
+    // linked ends stored in one step with different values settle on the last stored
+    static void check_pair(T)(T first, T second, T third, bool history)
+    {
+        Element a, b;
+        ElementLink link;
+        foreach (e; [&a, &b])
+        {
+            e.format = register_value_format!T();
+            if (history)
+                e.ensure_history();
+        }
+        attach(link, a, b);
+        SysTime t = getSysTime();
+        {
+            CommitScope frame = open_commit();
+            a.write_sample(second, t);
+            b.write_sample(first, t);
+        }
+        assert(a.value == Variant(first) && b.value == Variant(first));
+
+        // a later change crosses at the same timestamp, and every record of a step crosses in order
+        a.write_sample(second, t);
+        assert(b.value == Variant(second));
+        immutable ulong records = b.record_count;
+        {
+            CommitScope frame = open_commit();
+            a.write_sample(first, t + 1.msecs);
+            a.write_sample(third, t + 2.msecs);
+        }
+        assert(b.value == Variant(third) && b.last_update == t + 2.msecs);
+        assert(!history || b.record_count == records + 2);
+        link.unlink();
+        a.teardown();
+        b.teardown();
+    }
+    foreach (history; [false, true])
+    {
+        check_pair!ushort(1, 2, 3, history);
+        check_pair!(const(char)[])("the first value of a text pair", "the second value of a text pair", "3", history);
+    }
+
+    // a computed end wins though stored first, unless the link is its computation
+    foreach (alias_link; [false, true])
+    {
+        Element computed, plain;
+        ElementLink link;
+        foreach (e; [&computed, &plain])
+            e.format = register_value_format!ushort();
+        computed.sampling_mode = SamplingMode.dependent;
+        link.alias_link = alias_link;
+        attach(link, computed, plain);
+        {
+            CommitScope frame = open_commit();
+            SysTime t = getSysTime();
+            computed.write_sample(ushort(2), t);
+            plain.write_sample(ushort(1), t);
+        }
+        assert(computed.read!ushort() == (alias_link ? 1 : 2) && plain.read!ushort() == computed.read!ushort());
+        link.unlink();
+    }
+
+    // a computed value also reaches past its neighbour, and an alias in a ring settles with the rest
+    foreach (ring; [false, true])
+    {
+        Element source, computed, plain;
+        ElementLink alias_link, out_link, back_link;
+        Watch watch;
+        foreach (e; [&source, &computed, &plain])
+        {
+            e.format = register_value_format!ushort();
+            e.subscribe(&watch.receive);
+        }
+        computed.sampling_mode = SamplingMode.dependent;
+        alias_link.alias_link = true;
+        attach(alias_link, source, computed);
+        attach(out_link, computed, plain);
+        if (ring)
+            attach(back_link, plain, source);
+        {
+            CommitScope frame = open_commit();
+            SysTime t = getSysTime();
+            source.write_sample(ushort(1), t);
+            plain.write_sample(ushort(2), t);
+        }
+        assert(computed.read!ushort() == source.read!ushort() && plain.read!ushort() == computed.read!ushort());
+        assert(ring || plain.read!ushort() == 1);
+        alias_link.unlink();
+        out_link.unlink();
+        if (ring)
+            back_link.unlink();
+        foreach (e; [&source, &computed, &plain])
+            e.teardown();
+    }
+
+    // any arrangement settles on the last value stored: `step` is the distance each node also links across
+    static void check_mesh(T)(uint nodes, uint links, uint step, bool scramble, bool mixed)
+    {
+        Element[9] e;
+        ElementLink[18] link;
+        Watch watch;
+        foreach (i, ref n; e[0 .. nodes])
+        {
+            n.format = mixed && (i & 1) ? register_value_format!double() : register_value_format!T();
+            n.subscribe(&watch.receive);
+        }
+        foreach (i; 0 .. links)
+            attach(link[i], e[i], e[(i + 1) % nodes]);
+        if (step)
+            foreach (i; 0 .. nodes)
+                attach(link[links + i], e[i], e[(i + step) % nodes]);
+        SysTime t = getSysTime();
+        foreach (round; 0 .. 3)
+        {
+            Variant last;
+            watch.calls = 0;
+            {
+                CommitScope frame = open_commit();
+                foreach (i; 0 .. nodes)
+                {
+                    immutable uint at = scramble ? (i * 4 + round) % nodes : (i + round) % nodes;
+                    static if (is(T == ushort))
+                        last = Variant(cast(ushort)(100 * (round & 1) + (i * 7) % 11));
+                    else
+                        last = Variant("a text value too long to be embedded in a variant 0123456789"[0 .. $ - (i + round) % 9]);
+                    e[at].value(last, t);
+                }
+            }
+            foreach (ref n; e[0 .. nodes])
+                assert(n.value == last);
+        }
+
+        // a change at one node crosses at the timestamp already settled on
+        static if (is(T == ushort))
+        {
+            e[1].value(Variant(5), t);
+            foreach (ref n; e[0 .. nodes])
+                assert(n.value == Variant(5));
+        }
+        foreach (ref l; link[0 .. links + (step ? nodes : 0)])
+            l.unlink();
+        foreach (ref n; e[0 .. nodes])
+            n.teardown();
+    }
+    foreach (scramble; [false, true])
+    {
+        check_mesh!ushort(3, 2, 0, scramble, false);
+        foreach (nodes; [3, 5, 6, 9])
+        {
+            check_mesh!ushort(nodes, nodes, 0, scramble && nodes != 6, false);
+            check_mesh!ushort(nodes, nodes, 0, scramble && nodes != 6, true);
+            check_mesh!(const(char)[])(nodes, nodes, 0, scramble && nodes != 6, false);
+        }
+        check_mesh!ushort(9, 9, 2, scramble, false);
+        check_mesh!ushort(6, 6, 3, false, false);
+    }
 }
 
 

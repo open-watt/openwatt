@@ -227,6 +227,7 @@ ModuleRegistration[] collect_modules()
     import driver.ble, driver.can;
     import protocol.ble, protocol.can, protocol.cpc, protocol.dhcp, protocol.dns, protocol.esphome, protocol.ezsp,
            protocol.goodwe, protocol.gpio, protocol.http, protocol.http.binding, protocol.ip, protocol.modbus,
+           protocol.modbus.binding, protocol.modbus.node, protocol.modbus.request, protocol.modbus.sunspec,
            protocol.mqtt, protocol.ntp, protocol.obd, protocol.ppp, protocol.spinel, protocol.tls,
            protocol.zigbee;
     result ~= collect_module!(protocol.ble)();
@@ -251,6 +252,10 @@ ModuleRegistration[] collect_modules()
     result ~= collect_module!(protocol.http.binding)();
     result ~= collect_module!(protocol.ip)();
     result ~= collect_module!(protocol.modbus)();
+    result ~= collect_module!(protocol.modbus.node)();
+    result ~= collect_module!(protocol.modbus.binding)();
+    result ~= collect_module!(protocol.modbus.request)();
+    result ~= collect_module!(protocol.modbus.sunspec)();
     result ~= collect_module!(protocol.mqtt)();
     result ~= collect_module!(protocol.ntp)();
     result ~= collect_module!(protocol.obd)();
