@@ -36,6 +36,17 @@ public static import router.stream.usb_serial;
 nothrow @nogc:
 
 
+// Keep the byte-only path on UARTs that cannot reserve space for a packet.
+version (unittest)
+    enum has_rx_pages = true;
+else
+{
+    import urt.driver.uart : UartConfig;
+    enum has_rx_pages = __traits(hasMember, UartConfig, "rx_headroom");
+}
+
+// Takes one detached page. Used alongside the byte handler for sources that can transfer ownership.
+alias RecvPageHandler = void delegate(Stream source, Page* page, MonoTime rx_time) nothrow @nogc;
 alias RecvHandler = void delegate(Stream source, const(void)[] data, MonoTime rx_time) nothrow @nogc;
 
 // Passive observer of a stream's raw byte traffic in both directions; does not consume the data.
@@ -448,10 +459,21 @@ nothrow @nogc:
     // bytes that arrive with no handler installed are not kept
     final void rx_handler(RecvHandler handler)
     {
+        static if (has_rx_pages)
+            _incoming_page = null;
         _incoming = handler;
         rx_handler_changed();
         arm_rx_poll();
     }
+    static if (has_rx_pages)
+    final void rx_handler(RecvHandler handler, RecvPageHandler pages)
+    {
+        _incoming_page = handler ? pages : null;
+        _incoming = handler;
+        rx_handler_changed();
+        arm_rx_poll();
+    }
+
     final RecvHandler rx_handler() const pure
         => _incoming;
 
@@ -459,6 +481,8 @@ nothrow @nogc:
     {
         if (_incoming !is handler)
             return;
+        static if (has_rx_pages)
+            _incoming_page = null;
         _incoming = null;
         rx_handler_changed();
         arm_rx_poll();
@@ -740,8 +764,26 @@ protected:
     StreamStatus _status;
     StreamOptions _options;
 
+    static if (has_rx_pages)
+        RecvPageHandler _incoming_page;
     RecvHandler _incoming;
     Array!TapHandler _taps;
+
+    // Like incoming, but consumes the page even when the receiver has gone away.
+    static if (has_rx_pages)
+    final void incoming_page(Page* page, MonoTime rx_time)
+    {
+        if (page.length)
+        {
+            add_rx_bytes(page.length);
+            write_to_log(true, page.data);
+            if (_incoming_page)
+                return _incoming_page(this, page, rx_time);
+            if (_incoming)
+                _incoming(this, page.data, rx_time);
+        }
+        page_free(page);
+    }
 
     final void incoming(const(void)[] data, MonoTime rx_time)
     {

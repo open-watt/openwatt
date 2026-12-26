@@ -262,4 +262,31 @@ private:
         binding.packet_handler(&frame.packet, null, PacketDirection.incoming, null);
         assert(level.record_update() != SysTime() && level.record_value().asLong == 0);
     }
+    unittest
+    {
+        import protocol.can : CANProtocolModule, can_section_kind;
+        import urt.mem : alloc, free;
+
+        // a value must end within the 8 bytes of a frame
+        if (!can_section_kind)
+            can_section_kind = register_profile_section("can", alloc!CANProtocolModule());
+        Profile* profile = parse_profile("elements:\n\tcan: 42, 0, u64\tdesc: a\n\tcan: 42, 7, u8\tdesc: b\n\tcan: 42, 0, u16[128]\tdesc: c\n"
+            ~ "\tcan: 42, 4, u64\tdesc: d\n\tcan: 42, 7, u16\tdesc: e\n\tcan: 42, 8, u8\tdesc: f\n", "can-spans");
+        assert(profile);
+        scope(exit) free(profile);
+        CANBinding binding = alloc!CANBinding(CID(1));
+        scope(exit) free(binding);
+        binding._profile_data = profile;
+        binding._quiet_limit = Duration.zero;
+
+        Element[6] values;
+        foreach (i, ref e; values)
+            assert(binding.add_handler(null, &e, profile.element_desc(i), 0).valid == (i < 2));
+
+        ubyte[8] payload = 1;
+        StackPacket frame;
+        frame.init!CANFrame(payload[]).id = 42;
+        binding.packet_handler(&frame.packet, null, PacketDirection.incoming, null);
+        assert(values[0].read!ulong() == 0x0101010101010101 && values[1].read!ubyte() == 1);
+    }
 }

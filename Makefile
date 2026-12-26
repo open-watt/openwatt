@@ -73,7 +73,7 @@ ifeq ($(PLATFORM),esp32-s2)
     TINY ?= 0
 endif
 
-ifneq ($(filter bk7231n bk7231t,$(PLATFORM)),)
+ifneq ($(filter bk7231n bk7231t ch32v307,$(PLATFORM)),)
     RAM_IMAGE ?= deflate
 endif
 
@@ -298,6 +298,8 @@ else ifeq ($(PLATFORM),rtl8720)
     CONF_DIR := platforms/rtl8720
 else ifeq ($(PLATFORM),mt7621)
     CONF_DIR := platforms/mt7621
+else ifeq ($(PLATFORM),ch32v307)
+    CONF_DIR := platforms/ch32
 else ifdef STM32_VARIANT
     CONF_DIR := platforms/stm32
 endif
@@ -362,6 +364,8 @@ ifdef BAREMETAL_DIR
     endif
   else ifeq ($(PLATFORM),rp2350)
     BAREMETAL_LD := $(URT_PLATFORMS)/rp2350/rp2350.ld
+  else ifeq ($(PLATFORM),ch32v307)
+    BAREMETAL_LD := $(CH32_LD)
   else ifeq ($(PLATFORM),mt7621)
     BAREMETAL_LD := $(URT_PLATFORMS)/mt7621/mt7621.ld
     BOARD_RAM_SIZE ?= 64MB
@@ -480,7 +484,7 @@ else
 endif
 MODLINT_RUN ?= dmd -run
 BINSTATS_LEDGER = $(if $(filter release,$(CONFIG)),--ledger "$$("$(DC)" --version 2>/dev/null | head -1)" --commit "$$(git rev-parse --short HEAD 2>/dev/null || echo -)" --date "$$(date +%F)")
-BINSTATS_IMAGE := $(if $(filter bl808_d0,$(PLATFORM)),d0fw.bin,$(if $(filter bl618 bk7231n bk7231t rp2350 stm32%,$(PLATFORM)),fw.bin))
+BINSTATS_IMAGE := $(if $(filter bl808_d0,$(PLATFORM)),d0fw.bin,$(if $(filter bl618 bk7231n bk7231t rp2350 stm32% ch32v307,$(PLATFORM)),fw.bin))
 ifneq ($(filter mt7621 ipq4018 ipq6010,$(PLATFORM)),)
     BINSTATS_IMAGE := kernel
 endif
@@ -658,8 +662,11 @@ endif
 ifeq ($(PLATFORM),bl808_d0)
 	python3 $(BL808_IMAGE_TOOL) pack $(TARGET) $(TARGETDIR)/d0fw.bin
 endif
-ifeq ($(PLATFORM),bl618)
+ifneq ($(filter bl618 ch32v307,$(PLATFORM)),)
 	riscv64-unknown-elf-objcopy -O binary $(TARGET) $(TARGETDIR)/fw.bin
+endif
+ifeq ($(PLATFORM),ch32v307)
+	python3 $(RAM_IMAGE_PACKER) --nm $(BAREMETAL_NM) --format $(RAM_IMAGE) $(TARGET) $(TARGETDIR)/fw.bin
 endif
 ifeq ($(PLATFORM),bk7231t)
 	arm-none-eabi-objcopy -O binary -R .bss -R .tbss -R '.tbss.*' -R .ARM.attributes -R '.debug*' $(TARGET) $(TARGETDIR)/fw.bin
