@@ -260,6 +260,12 @@ private:
     UartConfig uart_config() const
     {
         UartConfig cfg;
+        version (CH32)
+        {
+            import router.iface.packet : Packet;
+            // Strip the RTU address, then add 5 OW, 6 Modbus and up to 18 Ethernet bytes.
+            cfg.rx_headroom = Packet.sizeof + 28;
+        }
         cfg.baud_rate = baud_rate;
         cfg.data_bits = data_bits;
         cfg.stop_bits = stop_bits;

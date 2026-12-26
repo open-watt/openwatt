@@ -29,6 +29,11 @@ ulong unique_device_id()
         import urt.driver.rp2350.identity : chip_unique_id;
         return chip_unique_id();
     }
+    else version (CH32)
+    {
+        import urt.driver.ch32.identity : chip_unique_id;
+        return chip_unique_id();
+    }
     else version (routerboot)
     {
         import driver.boards.routerboot : board_unique_id;

@@ -574,6 +574,31 @@ At least one of `tx` and `rx` is required.
 
 ### `/stream/serial`
 
+On the Ebyte NB183 the eight connectors map to `uart0` through `uart7` in order.
+Port 4 (`uart3`) runs the RS-232 console at 115200 baud. Ports 5 to 8 are RS-485
+only. The board uses active-high transmit enables.
+
+| Connector | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `de-gpio` | 31 | 30 | 29 | 28 | 59 | 58 | 57 | 56 |
+
+For a 9600 baud RTU meter on port 5, allow enough time for a full frame.
+The default 3.5-character gap still delivers shorter frames promptly.
+Declare each meter before adding the bus to a bridge and give it a unique
+universal address from 1 to 199.
+
+```
+/stream/serial/add name=bus5 device=uart4 baud-rate=9600 de-gpio=59 rx-latency=350ms
+/interface/modbus/add name=mb5 stream=bus5 protocol=rtu master=yes
+/interface/modbus/remote-server/add name=meter interface=mb5 address=1 universal-address=42
+/interface/bridge/add name=br1
+/interface/bridge/port/add bridge=br1 interface=mb5
+/interface/bridge/port/add bridge=br1 interface=eth1
+```
+
+Once Ethernet joins the bridge, bind IP services to the bridge instead of
+the member port.
+
 A serial stream opens a host serial device or an embedded UART. Settings apply to the open port
 in place, so a peer watching its modem lines sees no reopen; a pin change reopens it.
 
