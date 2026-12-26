@@ -105,6 +105,7 @@ network access and services for first boot.
 | JZ-F407VET6 | `jz-f407vet6` | `stm32f4` | 512 KB | none |
 | **Development boards** | | | | |
 | [NiceMCU WB5E](../platforms/bk7258/boards/nicemcu-wb5e/README.md#flash-layout-and-recovery) | `nicemcu-wb5e` | `bk7258` | 8 MB | none |
+| [NiceMCU T5](../platforms/bk7258/boards/nicemcu-t5/README.md#flash-layout-and-recovery) | `nicemcu-t5` | `bk7258` | 8 MB | none |
 | [NiceMCU BW05S](../platforms/bk7239n/boards/nicemcu-bw05s/README.md#flash-layout-and-recovery) | `nicemcu-bw05s` | `bk7239n` | 4 MB | none |
 | ESP32-S31-Function-CoreBoard-1 | `esp32-s31-function-coreboard-1` | `esp32-s31` | 16 MB | 16 MB |
 | Wireless-Tag WT99P4C5-S1 | `wt99p4c5-s1` | `esp32-p4` | 16 MB | 32 MB |
