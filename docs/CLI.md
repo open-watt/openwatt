@@ -71,6 +71,7 @@ recoverable plaintext. Missing secrets must be re-entered.
 - STM32 reports its reset pin, so a press reads as a power-on.
 - The BL808 cannot name a watchdog reset.
 - AmebaD (RTL8720) reads a reset-pin press as a power-on.
+- BK7258 and BK7239N cannot name a reset-pin press.
 
 ### Configuration property round trips
 
@@ -615,8 +616,8 @@ Additional commands:
 - RP2350: the gap is fixed at 32 bit times, 3.2 characters at 8N1.
 - ESP32: RS-485 is ESP-IDF's half-duplex mode on the RTS pin. The gap counts whole characters.
 - MT7621: the gap is fixed at four characters.
-- BL808, BL618, BK7231 and MT7621 take their default pins only, without RS-485; of them only BK7231
-  takes hardware flow control. BK7231 runs no slower than about 3.2 kbaud and offers no `rx-gap`.
+- BL808, BL618, BK7231, BK7239N, BK7258 and MT7621 take their default pins only, without RS-485; of
+  them only BK7231 takes hardware flow control. BK7231 runs no slower than about 3.2 kbaud and offers no `rx-gap`.
 - Linux opens a port with low latency, which takes an FTDI adapter's read timer from 16 ms to 1.
   Windows leaves it at the driver's setting.
 
@@ -1062,6 +1063,13 @@ still scans, captures in monitor mode and sends raw frames.
 | `netdev` | read-only | Linux netdev name | empty | Primary Linux virtual interface adopted or created for the radio. |
 | `adapter` | read/write | Windows adapter name | required on Windows | Physical Windows WiFi adapter to manage. |
 
+Radios differ in what they support. The NiceMCU 8720 V1 cannot scan, does not support `tx-power` or
+`country`, and runs an access point on 2.4GHz only; see
+[its README](../platforms/rtl8720/boards/nicemcu-8720-v1/README.md#radio). The NiceMCU WB5E and
+BW05S do not support `tx-power`, `country` or `monitor`; see the
+[WB5E](../platforms/bk7258/boards/nicemcu-wb5e/README.md#radio) and
+[BW05S](../platforms/bk7239n/boards/nicemcu-bw05s/README.md#radio) READMEs.
+
 ### `/interface/wpan`
 
 The raw IEEE 802.15.4 radio, present on the ESP32-C5, C6, H2 and S31. On its own it delivers the beacon,
@@ -1098,6 +1106,10 @@ A WLAN interface is one station association bound to a WiFi radio. Built with th
 | `bssid` | read-only | MAC address | empty | Currently associated AP. |
 | `rssi` | read-only | dBm | `0` | Received signal strength; `0` means unavailable. |
 | `signal-quality` | read-only | `0` to `100` | `0` | Normalized signal quality. |
+
+A `secret` that does not exist, has no usable password or is not enabled for the `wifi` service keeps
+the interface from starting, rather than joining as if the network were open. `status` says which it is.
+The NiceMCU 8720 V1 does not support `bssid-filter`, and a station that sets it does not connect.
 
 ### `/interface/xram`
 
