@@ -24,7 +24,7 @@ ulong unique_device_id()
         import urt.driver.bl_common.identity : chip_unique_id;
         return chip_unique_id();
     }
-    else version (RP2350)
+    else version (RP2)
     {
         import urt.driver.rp2350.identity : chip_unique_id;
         return chip_unique_id();
