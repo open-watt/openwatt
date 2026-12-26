@@ -1463,7 +1463,8 @@ An address is unique only on its own network, so if more than one node matches a
 failed. It prints what the node says about itself, its endpoints, then a table of attributes by cluster. `ACCESS`
 is `r` read, `w` write and `p` reported, or `?` where the node does not say. `VALUE` is the last value heard and
 `AGE` how long ago; both are blank or `-` for an attribute that has not been read. `TYPE` is the ZCL data type in
-hex, such as `10` for a boolean. Tuya datapoints are listed before the table.
+hex, such as `10` for a boolean. A security key (`f1`) is shown as `(hidden)`. Tuya datapoints are listed before the
+table.
 
 The interview stages are `n` node descriptor, `p` power descriptor, `e` endpoint list, `c` clusters, `a`
 attributes, and `b` or `B` for basic information asked for or received.

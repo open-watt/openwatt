@@ -903,7 +903,10 @@ nothrow @nogc:
                     t.cell(tformat("{0,04x}", a.attribute_id));
                     t.cell(tformat("{0,02x}", ubyte(a.data_type)));
                     t.cell(a.access == ZCLAccess.unknown ? "?" : access[]);
-                    t.cell(a.value);
+                    if (a.data_type == ZCLDataType.security_key)
+                        t.cell("(hidden)");
+                    else
+                        t.cell(a.value);
                     t.cell(a.last_updated != SysTime() ? tconcat((now - a.last_updated).as!"seconds", "s") : "-");
                 }
             }
@@ -1684,11 +1687,11 @@ nothrow @nogc:
 
         // Cache the discovered type and value in the NodeMap
         ref NodeMap.Attribute attr = node.get_attribute(endpoint_id, cluster_id, attribute_id);
-        attr.data_type = data_type;
         Variant val;
         ptrdiff_t taken = get_zcl_value(data_type, message[4 .. $], val);
         if (taken >= 0)
         {
+            attr.data_type = data_type;
             attr.value = val;
             attr.last_updated = getSysTime();
         }
@@ -1782,6 +1785,10 @@ unittest
     on_off.data_type = ZCLDataType.boolean;
     on_off.access = ZCLAccess.read_report;
     on_off.value = Variant(true);
+    ubyte[16] secret = [ 0xD5, 0x3C, 0xA7, 0x19, 0xE4, 0x5B, 0x82, 0xF6, 0x3D, 0x91, 0xC8, 0x2E, 0x74, 0xB9, 0x16, 0xAF ];
+    ref NodeMap.Attribute key = node.get_attribute(2, 0x0006, 1);
+    key.data_type = ZCLDataType.security_key;
+    key.value = Variant(cast(const(void)[])secret[]);
     node.get_cluster(2, 0x0012);
     node.initialised = 0x0D;
 
@@ -1802,6 +1809,11 @@ unittest
     assert(text[].contains("last failure: discover_attributes failed: timeout"));
     assert(text[].contains("10    r-p     true"));
     assert(text[].contains("not scanned"));
+    const prefix = tconcat(key.value)[0 .. 8];
+    assert(text[].contains("(hidden)") && !text[].contains(prefix));
+    key.data_type = ZCLDataType.octet_string;
+    auto visible = run("/protocol/zigbee/describe 54:ef:44:10:00:12:34:56");
+    assert(visible[].contains(prefix));
 
     // an address is unique only on its own network, and nothing makes a name unique
     NodeMap* a = zigbee.attach_node(EUI64(2, 1, 2, 3, 4, 5, 6, 13), 0x1111, 0x1234);
