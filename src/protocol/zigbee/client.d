@@ -558,6 +558,12 @@ nothrow @nogc:
     final bool is_network_up() const pure
         => zigbee_iface()._network_status == EmberStatus.NETWORK_UP;
 
+    final bool on_pan(ushort pan) const pure
+    {
+        auto radio = zigbee_iface();
+        return radio && radio._network_status == EmberStatus.NETWORK_UP && radio.pan_id == pan;
+    }
+
     final void arm_extended_timeout(ref NodeMap node)
     {
         if (node.desc.type != NodeType.sleepy_end_device)

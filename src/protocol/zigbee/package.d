@@ -286,6 +286,9 @@ struct NodeMap
     MonoTime retry_after;
     ZigbeeResult interview_result;
     ZDOStatus interview_status;
+    uint attachment;
+    MonoTime sampling_window;
+    ulong sampling_cursor;
     ubyte prime_attempts;
     ubyte lqi;
     byte rssi;
@@ -612,6 +615,8 @@ nothrow @nogc:
         if (!n)
             return;
         auto node = *n;
+        ++node.attachment;
+        node.sampling_window = MonoTime();
         nodes_by_pan.remove(local_id);
         node.address_revision = _revision;
         node.pan_id = 0xFFFF;

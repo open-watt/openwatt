@@ -30,6 +30,7 @@ import protocol.zigbee.aps;
 import protocol.zigbee.client;
 import protocol.zigbee.iface : is_zigbee_broadcast;
 import protocol.zigbee.zcl;
+import protocol.zigbee.sampling;
 import protocol.zigbee.zdo;
 
 import router.iface.mac;
@@ -109,8 +110,14 @@ nothrow @nogc:
 
     void node_awake(NodeMap* node)
     {
+        if (node.initialised == 0xFF && !node.scan_in_progress)
+            node.sampling_window = getTime() + 1.seconds;
         if (node.initialised == 0xFF && !needs_priming(*node))
+        {
+            if (!node.scan_in_progress && node.desc.type == NodeType.sleepy_end_device)
+                arm_timer(getTime());
             return;
+        }
         if (node.scan_in_progress)
             node.woke_during_scan = true;
         else if (node.retry_after == wake_only)
@@ -136,7 +143,11 @@ protected:
         if (!_zigbee_profile && g_app.acquire_profile("zigbee", _zigbee_profile) == CompletionStatus.continue_)
             return CompletionStatus.continue_;
         foreach (ref sample; _sample_elements.values)
+        {
+            if (!_zigbee_profile || sample.schedule > _zigbee_profile.schedules.length)
+                sample.schedule = 0;
             attach_model_element(sample.element, sample.access);
+        }
         return CompletionStatus.complete;
     }
 
@@ -178,6 +189,12 @@ protected:
         _bound_devices.clear();
 
         return CompletionStatus.complete;
+    }
+
+    version (unittest)
+    void set_test_running(bool up)
+    {
+        _state = up ? State.running : State.disabled;
     }
 
     void pump()
@@ -236,6 +253,15 @@ protected:
                 {
                     nm.scan_in_progress = true;
                     _promises.pushBack(async(&do_prime_node, &nm));
+                }
+                else if (nm.device_created && _promises.length < MaxFibers && _zigbee_profile)
+                {
+                    if (_endpoint.node.on_pan(nm.pan_id) && zb.find_node(nm.pan_id, nm.id) is &nm && next_group(nm, now, next))
+                    {
+                        nm.scan_in_progress = true;
+                        nm.sampling_window = MonoTime();
+                        _promises.pushBack(async(&sample_group, &nm));
+                    }
                 }
                 continue;
             }
@@ -327,6 +353,8 @@ protected:
         se.manufacturer = zb.manufacturer_code;
         se.length = zb.length;
         se.tuya_type = zb.tuya_type;
+        if (desc.schedule && zb.cluster_id != 0xEF00 && !(zb.cluster_id == 0x0500 && zb.attribute_id >= 0xFC00))
+            se.schedule = desc.schedule;
         _sample_elements_by_element.insert(element, se);
     }
 
@@ -369,6 +397,14 @@ private:
         ushort manufacturer;
         ubyte length;
         TuyaDataType tuya_type;
+        ubyte schedule;
+        ubyte failures;
+        bool primed;
+        bool bound;
+        bool configured;
+        bool rejected;
+        uint attachment;
+        MonoTime due;
     }
 
     struct TuyaDedup
@@ -574,6 +610,20 @@ private:
 
             auto wire = payload[3 .. 3 + taken];
             payload = payload[3 + taken .. $];
+            SampleElement* e = find_sample_element(node.eui, aps.src_endpoint, aps.cluster_id, id, manufacturer);
+            if (e && e.schedule && _zigbee_profile && e.attachment == node.attachment &&
+                (e.configured || e.failures >= report_attempts))
+            {
+                ref policy = _zigbee_profile.schedules[e.schedule - 1];
+                if (policy.rate == Frequency.report)
+                {
+                    // Some devices refuse the setup and report anyway.
+                    e.configured = true;
+                    e.primed = e.rejected = false;
+                    e.failures = 0;
+                    e.due = getTime() + (policy.settings.maximum + 10).seconds;
+                }
+            }
             if (is_non_value(type, wire))
                 continue;
 
@@ -581,7 +631,7 @@ private:
             attr.data_type = type;
             attr.value = value.move;
             attr.last_updated = timestamp;
-            if (SampleElement* e = find_sample_element(node.eui, aps.src_endpoint, aps.cluster_id, id, manufacturer))
+            if (e)
                 write_decoded_sample(*e, attr.value, wire, timestamp);
 
             version (DebugZigbeeController)
@@ -1143,6 +1193,278 @@ private:
         return res;
     }
 
+    static uint poll_seconds(Frequency rate)
+    {
+        return rate == Frequency.low ? 60 : rate == Frequency.medium ? 10 : 1;
+    }
+
+    bool next_group(ref NodeMap node, MonoTime now, ref MonoTime next)
+    {
+        bool sleepy = node.desc.type == NodeType.sleepy_end_device;
+        if (sleepy && node.sampling_window <= now)
+            return false;
+
+        ulong first = ulong.max, after = ulong.max;
+        foreach (ref key; _sample_elements.keys)
+        {
+            if (key[0] != node.eui.ul)
+                continue;
+            ref e = _sample_elements[key];
+            if (!e.schedule)
+                continue;
+            if (e.attachment != node.attachment)
+            {
+                e.attachment = node.attachment;
+                e.primed = e.bound = e.configured = e.rejected = false;
+                e.failures = 0;
+                e.due = MonoTime();
+            }
+            if (e.rejected)
+                continue;
+            auto ep = e.endpoint in node.endpoints;
+            if (!ep || !ep.profile_id || !ep.has_cluster(e.cluster))
+                continue;
+            if (e.due > now)
+            {
+                if (!sleepy && (next == MonoTime() || e.due < next))
+                    next = e.due;
+                continue;
+            }
+            if (key[1] < first)
+                first = key[1];
+            if (key[1] > node.sampling_cursor && key[1] < after)
+                after = key[1];
+        }
+        if (first == ulong.max)
+            return false;
+        node.sampling_cursor = after == ulong.max ? first : after;
+        return true;
+    }
+
+    enum ubyte report_attempts = 3; // after which the attribute is read instead
+
+    static void read_instead(ref SampleElement item, ushort interval, MonoTime now)
+    {
+        item.failures = report_attempts;
+        item.due = now + interval.seconds;
+    }
+
+    enum Action : ubyte { read, bind, configure }
+
+    struct Batch
+    {
+        enum capacity = 4;
+        Action action;
+        ushort[capacity] ids;
+        SampleElement*[capacity] items;
+        bool[capacity] unknown;
+        size_t count;
+        ubyte[64] bytes;
+        size_t length;
+    }
+
+    bool prepare_batch(ref NodeMap node, ref SampleElement seed, MonoTime now, out Batch batch)
+    {
+        ref cluster = node.endpoints[seed.endpoint].clusters[seed.cluster];
+        bool report = _zigbee_profile.schedules[seed.schedule - 1].rate == Frequency.report;
+        bool included;
+        foreach (ref item; _sample_elements.values)
+        {
+            if (batch.count == Batch.capacity)
+                break;
+            if (!included && batch.count == Batch.capacity - 1 && &item !is &seed)
+                continue;
+            if (!item.schedule || item.eui != seed.eui || item.endpoint != seed.endpoint ||
+                item.cluster != seed.cluster || item.manufacturer != seed.manufacturer ||
+                item.rejected || item.due > now)
+                continue;
+            ref policy = _zigbee_profile.schedules[item.schedule - 1];
+            if ((policy.rate == Frequency.report) != report)
+                continue;
+
+            uint id = (uint(item.manufacturer) << 16) | item.attribute;
+            auto attr = id in cluster.attributes;
+            bool unknown = !attr || attr.access == ZCLAccess.unknown;
+            bool read = !report || item.failures >= report_attempts ||
+                        (!item.primed && (unknown || (attr.access & ZCLAccess.read)));
+            if (!unknown && !(attr.access & (read ? ZCLAccess.read : ZCLAccess.report)))
+            {
+                if (read)
+                    item.rejected = true;
+                else
+                    read_instead(item, policy.settings.maximum, now);
+                continue;
+            }
+
+            Action action = Action.read;
+            size_t len;
+            auto buffer = batch.bytes[batch.length..$];
+            if (read)
+            {
+                buffer[0..2] = item.attribute.nativeToLittleEndian;
+                len = 2;
+            }
+            else
+            {
+                action = item.bound ? Action.configure : Action.bind;
+                len = attr ? reporting_record(buffer, item.attribute, attr.data_type, policy.settings) : 0;
+                if (!len)
+                {
+                    read_instead(item, policy.settings.maximum, now);
+                    continue;
+                }
+            }
+            if (batch.count && batch.action != action)
+                continue;
+            included |= &item is &seed;
+            batch.action = action;
+            batch.length += len;
+            batch.items[batch.count] = &item;
+            batch.unknown[batch.count] = unknown;
+            batch.ids[batch.count++] = item.attribute;
+        }
+        return batch.count != 0;
+    }
+
+    static void bind_request(ref ubyte[22] req, EUI64 source, ubyte ep, ushort cluster, EUI64 target, ubyte endpoint)
+    {
+        req[0] = 0;
+        req[1..9] = source.b[];
+        req[9] = ep;
+        req[10..12] = cluster.nativeToLittleEndian;
+        req[12] = 3;
+        req[13..21] = target.b[];
+        req[21] = endpoint;
+    }
+
+    void finish_batch(ref Batch batch, const(ZCLStatus)[] results, MonoTime now)
+    {
+        foreach (i, item; batch.items[0..batch.count])
+        {
+            if (item.due > now)
+                continue; // a report arrived while this was in flight
+            auto status = results[i];
+            ref policy = _zigbee_profile.schedules[item.schedule - 1];
+            bool report = policy.rate == Frequency.report;
+            if (batch.action == Action.read)
+            {
+                if (report && item.failures < report_attempts)
+                {
+                    // A failed read says nothing about whether the device can report.
+                    item.primed = true;
+                    item.due = now;
+                }
+                else if (unsupported(status))
+                    item.rejected = true;
+                else
+                    item.due = now + (report ? policy.settings.maximum : poll_seconds(policy.rate)).seconds;
+            }
+            else if (status == ZCLStatus.success)
+            {
+                if (batch.action == Action.configure)
+                {
+                    // An acknowledgement alone does not prove that reports will arrive.
+                    item.configured = true;
+                    item.primed = false;
+                    item.failures = batch.unknown[i] ? report_attempts : cast(ubyte)(item.failures + 1);
+                    item.due = now + (policy.settings.maximum + 10).seconds;
+                }
+                else
+                {
+                    item.failures = 0;
+                    item.due = now;
+                }
+            }
+            else if (unsupported(status) || (batch.action == Action.configure && batch.unknown[i]) ||
+                     ++item.failures >= report_attempts)
+                read_instead(*item, policy.settings.maximum, now);
+            else
+                item.due = now + (5 * item.failures).seconds;
+        }
+    }
+
+    bool sample_group(NodeMap* node)
+    {
+        scope(exit)
+        {
+            node.scan_in_progress = false;
+            arm_timer(getTime());
+        }
+
+        auto zb = get_module!ZigbeeProtocolModule;
+        ushort pan = node.pan_id;
+        ushort id = node.id;
+        uint attachment = node.attachment;
+        bool current()
+        {
+            return node.available && node.attachment == attachment && node.id == id &&
+                   node.pan_id == pan && zb.find_node(pan, id) is node && _endpoint.node.on_pan(pan);
+        }
+
+        ulong[2] key = [node.eui.ul, node.sampling_cursor];
+        auto seed = key in _sample_elements;
+        Batch batch;
+        if (!seed || !current() || !prepare_batch(*node, *seed, getTime(), batch))
+            return false;
+
+        ZCLStatus[Batch.capacity] results = ZCLStatus.failure;
+        auto statuses = results[0..batch.count];
+        if (batch.action == Action.bind)
+        {
+            ubyte[22] request;
+            bind_request(request, node.eui, seed.endpoint, seed.cluster, _endpoint.node.eui, _endpoint.endpoint);
+            ZDOResponse reply;
+            auto r = _endpoint.zdo_request(id, ZDOCluster.bind_req, request[], reply, PCP.bk);
+            if (!current() || r == ZigbeeResult.aborted)
+                return false;
+            if (r == ZigbeeResult.success)
+            {
+                if (reply.status == ZDOStatus.success)
+                {
+                    foreach (ref e; _sample_elements.values)
+                        if (e.eui == seed.eui && e.cluster == seed.cluster && e.endpoint == seed.endpoint)
+                            e.bound = true;
+                    statuses[] = ZCLStatus.success;
+                }
+                else if (reply.status == ZDOStatus.not_supported || reply.status == ZDOStatus.invalid_ep)
+                    statuses[] = ZCLStatus.unsupported_attribute;
+            }
+        }
+        else
+        {
+            auto cmd = batch.action == Action.read ? ZCLCommand.read_attributes : ZCLCommand.configure_reporting;
+            ushort profile = node.endpoints[seed.endpoint].profile_id;
+            ZCLResponse reply;
+            auto r = _endpoint.zcl_request(id, seed.endpoint, profile, seed.cluster, cmd, 0,
+                                           batch.bytes[0..batch.length], reply, PCP.bk, seed.manufacturer);
+            if (!current() || r == ZigbeeResult.aborted)
+                return false;
+            if (r == ZigbeeResult.success)
+            {
+                auto msg = reply.message[];
+                if (reply.hdr.command == ZCLCommand.default_response && msg.length == 2 && msg[0] == cmd &&
+                    msg[1] != ZCLStatus.success)
+                    statuses[] = cast(ZCLStatus)msg[1];
+                else if (batch.action == Action.configure && reply.hdr.command == ZCLCommand.configure_reporting_response)
+                {
+                    if (!reporting_results(msg, batch.ids[0..batch.count], statuses))
+                        statuses[] = ZCLStatus.failure;
+                }
+                else if (batch.action == Action.read && reply.hdr.command == ZCLCommand.read_attributes_response)
+                    apply_read_response(*node, seed.endpoint, seed.cluster, msg, getSysTime(), seed.manufacturer, batch.ids[0..batch.count], statuses);
+            }
+        }
+        finish_batch(batch, statuses, getTime());
+
+        version (DebugZigbeeController)
+        {
+            if (batch.action != Action.read)
+                foreach (i, attribute; batch.ids[0..batch.count])
+                    log.debugf("{0,04x}:{1,02x} {2} reporting {3,04x}:{4,04x} status={5,02x}", id, seed.endpoint, batch.action == Action.bind ? "bind" : "configure", seed.cluster, attribute, cast(ubyte)statuses[i]);
+        }
+        return true;
+    }
+
     // Sleepy nodes only report changes, so read still-empty profile elements while they are awake.
     void prime_elements(NodeMap* node)
     {
@@ -1207,15 +1529,24 @@ private:
         }
     }
 
-    void apply_read_response(ref NodeMap node, ubyte endpoint, ushort cluster, const(ubyte)[] msg, SysTime now)
+    void apply_read_response(ref NodeMap node, ubyte endpoint, ushort cluster, const(ubyte)[] msg, SysTime now, ushort manufacturer = 0, const(ushort)[] ids = null, ZCLStatus[] results = null)
     {
         while (msg.length >= 3)
         {
             ushort attr_id = msg[0..2].littleEndianToNative!ushort;
-            ubyte status = msg[2];
+            auto status = cast(ZCLStatus)msg[2];
             msg = msg[3 .. $];
+            size_t index;
+            while (index < ids.length && ids[index] != attr_id)
+                ++index;
+            if (ids.length && index == ids.length)
+                return;
             if (status != ZCLStatus.success)
+            {
+                if (results.length)
+                    results[index] = status;
                 continue;
+            }
             if (msg.length == 0)
                 break;
             ZCLDataType type = cast(ZCLDataType)msg[0];
@@ -1225,16 +1556,20 @@ private:
                 break;
             auto wire = msg[1 .. 1 + taken];
             msg = msg[1 + taken .. $];
+            if (results.length)
+                results[index] = ZCLStatus.success;
+            ref attr = node.get_endpoint(endpoint).get_cluster(cluster).get_attribute(attr_id, manufacturer);
             if (is_non_value(type, wire))
-                continue;
-            if (SampleElement* e = find_sample_element(node.eui, endpoint, cluster, attr_id))
             {
-                ref NodeMap.Attribute attr = node.get_attribute(endpoint, cluster, attr_id);
-                attr.data_type = type;
-                attr.value = value;
-                attr.last_updated = now;
-                write_decoded_sample(*e, value, wire, now);
+                if (attr.value.isNull)
+                    attr.data_type = type;
+                continue;
             }
+            attr.data_type = type;
+            attr.value = value;
+            attr.last_updated = now;
+            if (SampleElement* e = find_sample_element(node.eui, endpoint, cluster, attr_id, manufacturer))
+                write_decoded_sample(*e, value, wire, now);
         }
     }
 
@@ -1301,7 +1636,7 @@ private:
 
     bool element_needs_prime_read(ref SampleElement e, ref NodeMap node)
     {
-        if (e.eui != node.eui || e.manufacturer != 0 || e.cluster == 0 || e.cluster == 0xEF00)
+        if (e.schedule || e.eui != node.eui || e.manufacturer != 0 || e.cluster == 0 || e.cluster == 0xEF00)
             return false;
         if (e.cluster != 0x0500 && e.attribute >= 0xFC00)
             return false;
@@ -1627,6 +1962,7 @@ private:
         }
 
         node.initialised = 0xFF; // fully initialised
+        node.sampling_window = getTime() + 1.seconds;
         node.interview_failures = 0;
         node.interview_failed = null;
         node.retry_after = MonoTime();
@@ -2004,8 +2340,13 @@ unittest
     assert(node.retry_after == MonoTime());
 }
 
-// a cluster that refuses one kind of discovery, or both, does not change how the next one is asked
 unittest
+{
+    test_zigbee_controller(false);
+}
+
+version (unittest)
+void test_zigbee_controller(bool sampling)
 {
     import protocol.ezsp.client : EZSPClient;
     import protocol.zigbee.coordinator : ZigbeeCoordinator;
@@ -2089,6 +2430,195 @@ unittest
     radio.subscribe(&device.request, PacketFilter(type: PacketType.zigbee_aps, direction: PacketDirection.outgoing));
     scope(exit) radio.unsubscribe(&device.request);
 
+    enum ushort vendor = 0xFC01, code = 0x1490;
+    enum ubyte extended_reply = ZCLCommand.discover_attributes_extended_response;
+    void answer(ushort manufacturer, ubyte command, const(ubyte)[] payload, bool cluster_local = false)
+    {
+        ubyte[32] reply = void;
+        ZCLHeader hdr;
+        hdr.control = 0x18;
+        hdr.manufacturer_code = manufacturer;
+        hdr.cluster_local = cluster_local;
+        hdr.seq = device.seq;
+        hdr.command = command;
+        ptrdiff_t length = format_zcl_header(hdr, reply[]);
+        reply[length .. length + payload.length] = payload[];
+        deliver(reply[0 .. length + payload.length], vendor, 1, 1);
+        async_update();
+    }
+
+    static immutable ubyte[2] plain_refusal = [ ZCLCommand.discover_attributes, ZCLStatus.failure ];
+    if (sampling)
+    {
+        auto zb = get_module!ZigbeeProtocolModule;
+        auto sensor = zb.attach_node(EUI64(2, 1, 2, 3, 4, 5, 6, 18), 0x1234, 42);
+        scope(exit) zb.remove_node(sensor.eui);
+        sensor.desc.type = NodeType.sleepy_end_device;
+        sensor.get_endpoint(1).profile_id = 0x0104;
+        ref attribute = sensor.get_cluster(1, vendor).get_attribute(7, code);
+        attribute.data_type = ZCLDataType.uint8;
+        attribute.access = ZCLAccess.read_report;
+        sensor.initialised = 0xFF;
+        sensor.device_created = true;
+        Profile profile;
+        controller._zigbee_profile = &profile;
+        Element sample;
+        sample.format = register_value_format!ubyte();
+        ElementDesc desc;
+        desc.schedule = profile.add_schedule(Frequency.report, ReportSettings.init);
+        ElementDesc_Zigbee mapping = ElementDesc_Zigbee(cluster_id: vendor, attribute_id: 7, manufacturer_code: code);
+        controller.add_sample_element(&sample, sensor.eui, desc, mapping, 1);
+        auto item = controller.find_sample_element(sensor.eui, 1, vendor, 7, code);
+        radio._network_status = typeof(radio._network_status).NETWORK_UP;
+        controller.set_test_running(true);
+        scope(exit)
+        {
+            controller._zigbee_profile = null;
+            controller.shutdown();
+            controller.set_test_running(false);
+        }
+
+        void wake()
+        {
+            device.pending = false;
+            controller.pump();
+            assert(!device.pending && !sensor.scan_in_progress);
+            controller.node_awake(sensor);
+            controller.pump();
+            assert(device.pending && sensor.scan_in_progress);
+            device.pending = false;
+        }
+
+        void bind_reply(ZDOStatus status)
+        {
+            ubyte[2] reply = [device.first, status];
+            deliver(reply, ZDOCluster.bind_req | 0x8000, 0, 0);
+            async_update();
+        }
+
+        void report(ubyte reading)
+        {
+            ubyte[9] frame = [0x1C, code & 0xFF, code >> 8, 1, ZCLCommand.report_attributes, 7, 0, ZCLDataType.uint8, reading];
+            APSFrame aps;
+            aps.pan_id = sensor.pan_id;
+            aps.src = sensor.id;
+            aps.src_endpoint = 1;
+            aps.cluster_id = vendor;
+            aps.profile_id = 0x0104;
+            controller.message_handler(aps, frame, getTime());
+            assert(sample.record_value().asUint == reading);
+        }
+
+        static immutable ubyte[] denied = [7, 0, ZCLStatus.write_only];
+        static immutable ubyte[] value = [7, 0, 0, ZCLDataType.uint8, 52];
+        static immutable ubyte[] wrong = [ZCLCommand.read_attributes, ZCLStatus.unsupported_attribute];
+        static immutable ubyte[] success = [ZCLStatus.success];
+        foreach (timeout; [false, true])
+        {
+            ++sensor.attachment;
+            wake();
+            assert(device.asked[$ - 1] == Request(1, vendor, ZCLCommand.read_attributes, 7, code));
+            answer(code, ZCLCommand.read_attributes_response, value, true);
+            answer(code + 1, ZCLCommand.default_response, wrong);
+            answer(code + 1, ZCLCommand.read_attributes_response, value);
+            assert(sensor.scan_in_progress && !item.primed && !sample.has_value);
+            if (timeout)
+            {
+                coord.abort_zcl_request(device.seq, ZigbeeResult.timeout);
+                async_update();
+            }
+            else
+                answer(code, ZCLCommand.read_attributes_response, denied);
+            assert(item.primed && !item.rejected && !item.bound);
+            wake();
+            bind_reply(ZDOStatus.success);
+            assert(item.bound && !item.configured);
+            wake();
+            assert(device.asked[$ - 1].command == ZCLCommand.configure_reporting);
+            answer(code, ZCLCommand.configure_reporting_response, success);
+            assert(item.configured);
+        }
+
+        void refuse_setup()
+        {
+            ++sensor.attachment;
+            wake();
+            answer(code, ZCLCommand.read_attributes_response, value);
+            wake();
+            bind_reply(ZDOStatus.not_supported);
+            assert(!item.bound && !item.configured && item.failures == ZigbeeController.report_attempts);
+            item.due = getTime();
+            wake();
+            assert(device.asked[$ - 1].command == ZCLCommand.read_attributes);
+        }
+
+        // a report overtakes the read that replaced the setup
+        foreach (timeout; [false, true])
+        {
+            refuse_setup();
+            report(60);
+            auto due = item.due;
+            if (timeout)
+            {
+                coord.abort_zcl_request(device.seq, ZigbeeResult.timeout);
+                async_update();
+            }
+            else
+                answer(code, ZCLCommand.read_attributes_response, value);
+            assert(!sensor.scan_in_progress && item.due == due && !item.failures);
+            controller.node_awake(sensor);
+            controller.pump();
+            assert(!device.pending);
+            sensor.sampling_window = MonoTime();
+        }
+
+        // it refuses the setup and the reads that replace it, but reports anyway
+        refuse_setup();
+        answer(code, ZCLCommand.read_attributes_response, denied);
+        assert(item.rejected);
+        foreach (ubyte reading; 60 .. 62)
+        {
+            item.due = getTime();
+            auto before = getTime();
+            report(reading);
+            assert(!item.rejected && !item.failures && item.due >= before + 910.seconds);
+        }
+
+        // it goes quiet, and accepts the setup this time
+        item.due = getTime();
+        wake();
+        assert(device.asked[$ - 1].command == ZCLCommand.read_attributes);
+        answer(code, ZCLCommand.read_attributes_response, value);
+        wake();
+        bind_reply(ZDOStatus.success);
+        assert(item.bound);
+        wake();
+        assert(device.asked[$ - 1].command == ZCLCommand.configure_reporting);
+        answer(code, ZCLCommand.configure_reporting_response, success);
+        assert(item.failures == 1);
+
+        item.schedule = profile.add_schedule(Frequency.low, ReportSettings.init);
+        ++sensor.attachment;
+        uint attachment = sensor.attachment;
+        foreach (i; 0 .. 3)
+        {
+            wake();
+            auto before = getTime();
+            coord.abort_zcl_request(device.seq, ZigbeeResult.timeout);
+            async_update();
+            assert(!item.rejected && item.due >= before + 60.seconds);
+            auto due = item.due;
+            report(70);
+            assert(item.due == due && !item.configured);
+            item.due = getTime();
+        }
+        wake();
+        answer(code, ZCLCommand.read_attributes_response, value);
+        assert(sensor.attachment == attachment && sample.record_value().asUint == 52);
+        return;
+    }
+
+    // A refusal on one cluster does not change how the next one is asked.
     enum ushort identify = 3, groups = 4, scenes = 5, onoff = 6;
     NodeMap node;
     node.id = 42;
@@ -2282,23 +2812,6 @@ unittest
     check_basic_read(false, "basic read failed: failed");
 
     // a manufacturer's cluster is asked again under its code, and what that adds is optional
-    enum ushort vendor = 0xFC01, code = 0x1490;
-    enum ubyte extended_reply = ZCLCommand.discover_attributes_extended_response;
-    void answer(ushort manufacturer, ubyte command, const(ubyte)[] payload, bool cluster_local = false)
-    {
-        ubyte[32] reply = void;
-        ZCLHeader hdr;
-        hdr.control = 0x18;
-        hdr.manufacturer_code = manufacturer;
-        hdr.cluster_local = cluster_local;
-        hdr.seq = device.seq;
-        hdr.command = command;
-        ptrdiff_t length = format_zcl_header(hdr, reply[]);
-        reply[length .. length + payload.length] = payload[];
-        deliver(reply[0 .. length + payload.length], vendor, 1, 1);
-        async_update();
-    }
-
     void prepare(ref NodeMap n, NodeType type)
     {
         n.id = 42;
@@ -2332,7 +2845,6 @@ unittest
         assert(c.get_attribute(7, code).data_type == ZCLDataType.uint16 && c.get_attribute(7, code).access == ZCLAccess.read_write);
     }
 
-    static immutable ubyte[2] refusal = [ ZCLCommand.discover_attributes, ZCLStatus.failure ];
     static immutable ubyte[2] extended_refusal = [ ZCLCommand.discover_attributes_extended, ZCLStatus.failure ];
     {
         NodeMap n;
@@ -2458,10 +2970,10 @@ unittest
             case Extra.refused:
                 answer(code, ZCLCommand.default_response, extended_refusal[]);
                 assert(device.asked[$ - 1] == Request(1, vendor, plain, 0, code));
-                answer(code, ZCLCommand.default_response, refusal[]);
+                answer(code, ZCLCommand.default_response, plain_refusal[]);
                 break;
             case Extra.misread:
-                answer(code, ZCLCommand.default_response, refusal[]);
+                answer(code, ZCLCommand.default_response, plain_refusal[]);
                 break;
             case Extra.cut_off:
                 answer(code, extended_reply, unordered[]);
@@ -2505,6 +3017,166 @@ unittest
     controller.replay_known_attributes(*node);
     assert(a.record_value().asUint == 11 && b.record_value().asUint == 22);
 }
+
+unittest
+{
+    alias C = ZigbeeController;
+    if (!zb_section_kind)
+        zb_section_kind = register_profile_section("zb", alloc!ZigbeeProtocolModule());
+    auto profile = parse_profile("elements:\n" ~
+        "\tzb: 1, 32, u8\tdesc: voltage, , low\n" ~
+        "\tzb: 1, 33, u8\tdesc: battery, , low\n" ~
+        "\tzb: 1, 64, u8\tdesc: capacitor, , low\n" ~
+        "\tzb: 0xFC01, 0(0x1490), u16:0.1m/s\tdesc: wind, m/s, report(10s 15m 1)\n" ~
+        "\tzb: 6, 0, u8\tdesc: onoff, , report\n" ~
+        "\tzb: 0xEF00, 24, bool\tdesc: state, , report\n" ~
+        "\tzb: 0x0500, 0xFC00, bool\tdesc: alarm, , report\n" ~
+        "\tzb: 6, 1, u8\tdesc: implicit\n" ~
+        "\tzb: 6, 2, u8\tdesc: explicit_medium, , medium\n" ~
+        "device-template:\n\tmodel: \"Test:Model:*\"\n\tcomponent:\n\t\tid: sensor\n" ~
+        "\t\telement-map: speed, @1$wind\n" ~
+        "\t\telement-map: level, @1$battery\tdesc: , report(1m 2h 2), \"Level\"\n" ~
+        "\t\telement-map: enabled, @1$onoff\tdesc: , high, \"Enabled\"\n", "zigbee-sampling");
+    assert(profile);
+    scope(exit) free(profile);
+    auto c = alloc!C(CID(2));
+    scope(exit) free(c);
+    c._zigbee_profile = profile;
+    auto model = profile.get_model_template("Test:Model:1");
+    assert(model);
+    ref component = model.get_component(0, *profile);
+    ElementDesc effective;
+    ref inherited = component.get_element(0, *profile);
+    assert(!inherited.override_schedule(inherited.get_element_desc(*profile), effective));
+    ref level = component.get_element(1, *profile);
+    assert(level.override_schedule(level.get_element_desc(*profile), effective));
+    assert(effective.update_frequency == Frequency.report);
+    assert(profile.schedules[effective.schedule - 1].settings == ReportSettings(60, 7200, 2));
+    ref enabled = component.get_element(2, *profile);
+    assert(enabled.override_schedule(enabled.get_element_desc(*profile), effective));
+    assert(profile.schedules[effective.schedule - 1].rate == Frequency.high);
+    assert(C.poll_seconds(Frequency.realtime) == 1 && C.poll_seconds(Frequency.medium) == 10);
+
+    NodeMap n;
+    n.eui = EUI64(2,1,2,3,4,5,6,7);
+    n.desc.type = NodeType.sleepy_end_device;
+    ref ep = n.get_endpoint(1);
+    ep.profile_id = 0x0104;
+    ep.get_cluster(1);
+    ref wind = ep.get_cluster(0xFC01);
+    static immutable string[] names = ["voltage", "battery", "capacitor", "wind", "onoff",
+                                       "state", "alarm", "implicit", "explicit_medium"];
+    Element[names.length] targets;
+    foreach (i, ref target; targets)
+    {
+        auto index = profile.find_element(names[i]);
+        assert(index >= 0);
+        ref const d = profile.element_desc(cast(ushort)index);
+        ref const mapping = profile.get_section!ElementDesc_Zigbee(zb_section_kind, d.element);
+        target.format = desc_by_index(mapping.desc).format;
+        c.add_sample_element(&target, n.eui, d, mapping, 1);
+    }
+    assert(!c.find_sample_element(n.eui, 1, 0xEF00, 24).schedule);
+    assert(!c.find_sample_element(n.eui, 1, 0x0500, 0xFC00).schedule);
+    assert(c.find_sample_element(n.eui, 1, 6, 1).schedule == c.find_sample_element(n.eui, 1, 6, 0).schedule);
+    assert(c.find_sample_element(n.eui, 1, 6, 2).schedule);
+
+    MonoTime now = getTime(), next;
+    assert(!c.next_group(n, now, next) && next == MonoTime());
+    n.sampling_window = now + 1.seconds;
+    assert(c.next_group(n, now, next));
+    ulong first = n.sampling_cursor;
+    n.sampling_window = MonoTime();
+    assert(!c.next_group(n, now, next));
+    n.sampling_window = now + 1.seconds;
+    assert(c.next_group(n, now, next) && n.sampling_cursor != first);
+    C.Batch batch;
+    auto battery = c.find_sample_element(n.eui, 1, 1, 33);
+    assert(c.prepare_batch(n, *battery, now, batch));
+    assert(batch.action == C.Action.read && batch.count == 3 && batch.length == 6);
+    static immutable ubyte[] response = [33,0,0,0x20,137, 64,0,0,0x20,24, 32,0,0,0x20,32];
+    ZCLStatus[3] ok = ZCLStatus.failure;
+    c.apply_read_response(n, 1, 1, response, getSysTime(), 0, batch.ids[0..batch.count], ok[]);
+    foreach (status; ok)
+        assert(status == ZCLStatus.success);
+    assert(targets[0].record_value().asLong == 32);
+    assert(targets[1].record_value().asLong == 137);
+    assert(targets[2].record_value().asLong == 24);
+    c.finish_batch(batch, ok[], now);
+    assert(battery.due == now + 60.seconds);
+    assert(!c.prepare_batch(n, *battery, now + 59.seconds, batch));
+    assert(c.prepare_batch(n, *battery, now + 180.seconds, batch) && batch.count == 3);
+    c.finish_batch(batch, ok[], now + 180.seconds);
+    assert(battery.due == now + 240.seconds);
+
+    auto speed = c.find_sample_element(n.eui, 1, 0xFC01, 0, 0x1490);
+    // a report element is read first, which gives it a value and an attribute the interview missed a type
+    assert(c.prepare_batch(n, *speed, now, batch) && batch.action == C.Action.read && batch.count == 1);
+    static immutable ubyte[] first_wind = [0,0,0,0x21,52,0];
+    c.apply_read_response(n, 1, 0xFC01, first_wind, getSysTime(), 0x1490, batch.ids[0..1], ok[0..1]);
+    assert(ok[0] == ZCLStatus.success && targets[3].record_update() != SysTime());
+    c.finish_batch(batch, ok[0..1], now);
+    wind.get_attribute(0, 0x1490).access = ZCLAccess.read_report;
+    assert(c.prepare_batch(n, *speed, now, batch) && batch.action == C.Action.bind);
+    ubyte[22] bind;
+    auto destination = EUI64(2,9,8,7,6,5,4,3);
+    C.bind_request(bind, n.eui, 1, 0xFC01, destination, 2);
+    assert(bind[0] == 0 && bind[1..9] == n.eui.b[] && bind[9] == 1 && bind[10] == 1 && bind[11] == 0xFC);
+    assert(bind[12] == 3 && bind[13..21] == destination.b[] && bind[21] == 2);
+    speed.bound = true;
+    assert(c.prepare_batch(n, *speed, now, batch) && batch.action == C.Action.configure);
+    assert(batch.length == 10 && batch.bytes[3] == 0x21 && batch.bytes[8] == 1);
+    c.finish_batch(batch, ok[0..1], now);
+    assert(speed.configured && !c.prepare_batch(n, *speed, now + 900.seconds, batch));
+    ubyte[5] header;
+    ZCLHeader hdr;
+    hdr.command = ZCLCommand.configure_reporting;
+    hdr.manufacturer_code = speed.manufacturer;
+    assert(format_zcl_header(hdr, header[]) == 5);
+    assert(header[0] == 4 && header[1] == 0x90 && header[2] == 0x14 && header[4] == 6);
+    foreach (i; 1..3)
+    {
+        auto overdue = now + (910 * i).seconds;
+        assert(c.prepare_batch(n, *speed, overdue, batch) && batch.action == C.Action.read);
+        c.finish_batch(batch, ok[0..1], overdue);
+        assert(c.prepare_batch(n, *speed, overdue, batch) && batch.action == C.Action.configure);
+        c.finish_batch(batch, ok[0..1], overdue);
+    }
+    // it accepted every request but never reported
+    foreach (i; 0..2)
+    {
+        auto overdue = speed.due;
+        assert(c.prepare_batch(n, *speed, overdue, batch) && batch.action == C.Action.read);
+        c.finish_batch(batch, ok[0..1], overdue);
+        assert(speed.due == overdue + 900.seconds);
+    }
+    ++n.attachment;
+    assert(c.next_group(n, now, next) && !speed.primed && !speed.bound && !speed.configured);
+    wind.get_attribute(0, 0x1490).access = ZCLAccess.read;
+    assert(c.prepare_batch(n, *speed, now, batch) && batch.action == C.Action.read);
+    c.finish_batch(batch, ok[0..1], now);
+    assert(!c.prepare_batch(n, *speed, now, batch) && !speed.rejected);
+    assert(c.prepare_batch(n, *speed, now + 900.seconds, batch) && batch.action == C.Action.read);
+
+    ref onoff = ep.get_cluster(6);
+    onoff.get_attribute(0).data_type = ZCLDataType.boolean;
+    auto sw = c.find_sample_element(n.eui, 1, 6, 0);
+    sw.primed = sw.bound = true;
+    c.find_sample_element(n.eui, 1, 6, 2).rejected = true;
+    assert(c.prepare_batch(n, *sw, now, batch) && batch.length == 8 && batch.unknown[0]);
+    ZCLStatus[1] failed = ZCLStatus.failure;
+    c.finish_batch(batch, failed[], now);
+    assert(!sw.rejected && sw.due == now + 900.seconds);
+    sw.due = now;
+    c.finish_batch(batch, ok[0..1], now);
+    assert(sw.configured && sw.due == now + 910.seconds);
+    assert(c.prepare_batch(n, *sw, sw.due, batch) && batch.action == C.Action.read);
+    ZCLStatus[2] missing = ZCLStatus.unsupported_attribute;
+    c.finish_batch(batch, missing[0..batch.count], sw.due);
+    assert(sw.rejected);
+    c._zigbee_profile = null;
+}
+
 
 private:
 
