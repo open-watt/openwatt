@@ -1035,6 +1035,7 @@ nothrow @nogc:
         // _bound is already drained so it's a no-op.
         fan_out_unbind(obj, from, seq);
         obj.destroy();
+        g_app.config_dirty = true;
     }
 
     void inbound_state(SyncPeer from, CID target, StateSignal sig)
@@ -1134,6 +1135,7 @@ nothrow @nogc:
                 encoder_for(from._encoder).encode_error(from, seq, r.message);
             return;
         }
+        g_app.config_dirty = true;
 
         size_t prop_idx;
         if (!obj.properties().find(prop, prop_idx))
@@ -1190,11 +1192,17 @@ nothrow @nogc:
         }
 
         // Authoritative: reset, then fan out reset to all bound peers.
-        obj.reset(prop);
-
         size_t prop_idx;
-        if (!obj.properties().find(prop, prop_idx))
+        auto p = obj.properties().find(prop, prop_idx);
+        if (!p || !p.set || p.read_only)
+        {
+            if (seq)
+                encoder_for(from._encoder).encode_error(from, seq, "can't be reset");
             return;
+        }
+        obj.reset(prop);
+        g_app.config_dirty = true;
+
         echo_reset(obj, prop_idx, prop, from, seq);
     }
 

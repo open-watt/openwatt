@@ -2650,6 +2650,7 @@ unittest
 version (unittest) static if (has!"bridge")
 package(manager) void test_client_changes(Application app)
 {
+    import urt.variant : Variant;
     import manager.expression : NamedArgument;
     import router.iface.bridge : BridgeInterface;
 
@@ -2716,4 +2717,20 @@ package(manager) void test_client_changes(Application app)
 
     assert(create().contains("\"name\":\"bridge\"") && bridges.get("bridge"));
     sync.inbound_destroy(client, bridges.get("bridge").id, 0);
+
+    app.config_dirty = false;
+    wire.sent.clear();
+    sync.inbound_reset(client, item.id, "status", 5);
+    sync.inbound_reset(client, item.id, "none", 6);
+    client.flush_bundle();
+    assert(wire.sent[].contains("can't be reset") && !app.config_dirty);
+    Variant note = Variant("note");
+    sync.inbound_set(client, item.id, "comment", note, 2);
+    assert(app.config_dirty);
+    app.config_dirty = false;
+    sync.inbound_reset(client, item.id, "comment", 3);
+    assert(app.config_dirty);
+    app.config_dirty = false;
+    sync.inbound_destroy(client, item.id, 4);
+    assert(app.config_dirty);
 }
