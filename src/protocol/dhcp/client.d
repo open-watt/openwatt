@@ -348,7 +348,7 @@ private:
             log.debug_("tx DISCOVER xid=", _xid);
 
         DhcpBuild b;
-        b.start(BootpRequest, station.mac, _xid, secs_field, true);
+        b.start(BootpRequest, station.mac, _xid, secs_field);
         b.add_message_type(DhcpMessageType.discover);
         b.add_client_identifier(station.mac);
         add_hostname(b);
@@ -364,7 +364,7 @@ private:
             log.debug_("tx REQUEST (selecting) xid=", _xid, " offered=", _address, " server=", _server_id);
 
         DhcpBuild b;
-        b.start(BootpRequest, station.mac, _xid, secs_field, true);
+        b.start(BootpRequest, station.mac, _xid, secs_field);
         b.add_message_type(DhcpMessageType.request);
         b.add_client_identifier(station.mac);
         b.add_addr_option(DhcpOption.requested_address, _address);
@@ -382,7 +382,7 @@ private:
             log.debug_("tx REQUEST (renew) xid=", _xid, " ciaddr=", _address, " server=", _server_id);
 
         DhcpBuild b;
-        b.start(BootpRequest, station.mac, _xid, secs_field, false);
+        b.start(BootpRequest, station.mac, _xid, secs_field);
         b.set_ciaddr(_address);
         b.add_message_type(DhcpMessageType.request);
         b.add_client_identifier(station.mac);
@@ -400,7 +400,7 @@ private:
             log.debug_("tx REQUEST (rebind) xid=", _xid, " ciaddr=", _address);
 
         DhcpBuild b;
-        b.start(BootpRequest, station.mac, _xid, secs_field, true);
+        b.start(BootpRequest, station.mac, _xid, secs_field);
         b.set_ciaddr(_address);
         b.add_message_type(DhcpMessageType.request);
         b.add_client_identifier(station.mac);
@@ -432,7 +432,7 @@ private:
         // RFC 2131 4.4.4: RELEASE is unicast to the server with ciaddr set.
         // TODO: ARP-resolve _server_id MAC; for now broadcast at L2 (same shortcut as renew).
         DhcpBuild b;
-        b.start(BootpRequest, station.mac, rand(), 0, false);
+        b.start(BootpRequest, station.mac, rand(), 0);
         b.set_ciaddr(_address);
         b.add_message_type(DhcpMessageType.release);
         b.add_client_identifier(station.mac);
@@ -649,4 +649,92 @@ unittest
     t2 = Duration.zero;
     DHCPClient.lease_timers(100.seconds, t1, t2);
     assert(t1 == 10.seconds && t2 == 87_500.msecs);
+}
+
+// Called from the manager's unittest because it needs a running application.
+version (unittest)
+public void test_client_answers(Application app)
+{
+    static class Link : EthernetStation
+    {
+        enum type_name = "dhcp-client-test-link";
+    nothrow @nogc:
+
+        DhcpHeader sent;
+        uint frames;
+
+        ~this() {}
+        this(CID id, ObjectFlags flags = ObjectFlags.none)
+        {
+            super(collection_type_info!Link, id, flags);
+            adopt_generated_mac();
+            _state = State.running;
+            set_link(true);
+        }
+        void receive(Packet* packet)
+        {
+            incoming_packet(packet);
+        }
+        override void medium_tx(Packet* packet)
+        {
+            const(IPv4Header)* ip;
+            ushort src_port, dst_port;
+            const(ubyte)[] dhcp;
+            if (packet.eth.ether_type == EtherType.ip4 && parse_udp4(cast(const(ubyte)[])packet.data, ip, src_port, dst_port, dhcp) && dst_port == DhcpServerPort)
+            {
+                sent = *cast(const(DhcpHeader)*)dhcp.ptr;
+                ++frames;
+            }
+            packet_free(packet);
+        }
+    }
+
+    enum IPAddr server = IPAddr(192, 168, 7, 1), offered = IPAddr(192, 168, 7, 20);
+    Link link = Collection!Link().create("dhcp-client-test-link");
+    DHCPClient client = Collection!DHCPClient().create("dhcp-client-test", ObjectFlags.none, NamedArgument("interface", cast(BaseInterface)link));
+    scope(exit)
+    {
+        client.destroy();
+        link.destroy();
+    }
+
+    void answer(DhcpMessageType type, bool direct)
+    {
+        app.process_due();
+        assert(link.frames == 1 && link.sent.flags == [0, 0]);
+        link.frames = 0;
+
+        DhcpBuild b;
+        b.start_reply_from(link.sent);
+        b.set_yiaddr(offered);
+        b.add_message_type(type);
+        b.add_addr_option(DhcpOption.server_id, server);
+        b.add_addr_option(DhcpOption.subnet_mask, IPAddr(255, 255, 255, 0));
+        b.add_uint_option(DhcpOption.lease_time, 3600);
+        assert(b.finish());
+
+        StackPacket p;
+        ref eth = p.init!Ethernet(b.frame(server, direct ? offered : IPAddr.broadcast, DhcpServerPort, DhcpClientPort));
+        eth.src = MACAddress(2, 0, 0, 0, 0, 1);
+        eth.dst = direct ? link.mac : MACAddress.broadcast;
+        eth.ether_type = EtherType.ip4;
+        link.receive(&p.packet);
+        Collection!DHCPClient().update_all();
+    }
+
+    while (client._phase != DHCPClient.Phase.selecting)
+        Collection!DHCPClient().update_all();
+    foreach (direct; [true, false])
+    {
+        if (!direct)
+            client.begin_exchange(DHCPClient.Phase.selecting);
+        answer(DhcpMessageType.offer, direct);
+        assert(client._phase == DHCPClient.Phase.requesting && client._address == offered);
+        answer(DhcpMessageType.ack, direct);
+        assert(client._phase == DHCPClient.Phase.bound && client.running && client._our_address);
+
+        client.begin_exchange(DHCPClient.Phase.rebinding);
+        answer(DhcpMessageType.ack, direct);
+        assert(client._phase == DHCPClient.Phase.bound);
+    }
 }
