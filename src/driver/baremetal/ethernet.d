@@ -7,6 +7,7 @@ static if (num_ethernet > 0)
 
 import urt.atomic;
 import urt.log;
+import urt.mem.pagepool : Page, page_free;
 import urt.string;
 import urt.time;
 
@@ -239,14 +240,14 @@ protected:
     override const(char)[] apply_mac(ref MACAddress value)
         => port_apply_mac(_port, value);
 
-    override int wire_send(const(ubyte)[] frame)
-        => port_send(_port, frame);
+    mixin PortSend!_port;
 
     static if (has_eth_tx_checksum)
     {
         override bool mac_completes_checksum(const(ubyte)[] frame)
             => _port.eth.is_open && eth_checksum_insertable(_port.eth, frame);
 
+        static if (!has_eth_pages)
         override int wire_send_checksum(const(ubyte)[] frame)
             => _port.eth.is_open && eth_tx(_port.eth, frame, true) ? 0 : -1;
     }
@@ -273,9 +274,12 @@ private:
             log.warning("set link mode failed");
     }
 
-    void on_rx(const(ubyte)[] frame, MonoTime ts, const(HwTimestamp)* hw, bool checksum_verified)
+    void on_rx(EthFrame frame, MonoTime ts, const(HwTimestamp)* hw, bool checksum_verified)
     {
-        incoming_ethernet_frame(frame, ts, 0, 0, hw, checksum_verified);
+        static if (has_eth_pages)
+            incoming_ethernet_frame(frame, ts, hw, checksum_verified);
+        else
+            incoming_ethernet_frame(frame, ts, 0, 0, hw, checksum_verified);
     }
 
     void add_rx_drops(uint dropped)
@@ -326,7 +330,7 @@ struct MacPort
 {
 nothrow @nogc:
     EthernetInterface owner;
-    void delegate(const(ubyte)[] frame, MonoTime ts, const(HwTimestamp)* hw, bool checksum_verified) nothrow @nogc on_rx;
+    void delegate(EthFrame frame, MonoTime ts, const(HwTimestamp)* hw, bool checksum_verified) nothrow @nogc on_rx;
     void delegate(EthLinkEvent) nothrow @nogc on_link;
     void delegate(uint dropped) nothrow @nogc on_rx_drops;
     EthPort eth;
@@ -368,6 +372,8 @@ bool port_valid(ref const MacPort p)
 
 const(char)[] port_attach(ref MacPort p)
 {
+    static if (has_eth_pages)
+        p.config.rx_headroom = packet_prefix_size + 24;     // the header a forwarded frame gains, past the one it loses
     if (eth_open(p.eth, port_resolve(p), p.port, p.config, &rx_thunk, &link_thunk, &p).failed)
         return "ethernet MAC or PHY init failed";
     // A reopened MAC's clock starts over, so the last pairing no longer places its stamps.
@@ -435,8 +441,29 @@ const(char)[] port_apply_mac(ref MacPort p, ref MACAddress value)
     return null;
 }
 
-int port_send(ref MacPort p, const(ubyte)[] frame)
-    => p.eth.is_open && eth_tx(p.eth, frame) ? 0 : -1;
+mixin template PortSend(alias port)
+{
+    static if (has_eth_pages)
+    {
+        override int wire_send(Packet* packet, bool insert_checksum)
+        {
+            Page* page = packet_page(packet, 0, 0);
+            if (page && port.eth.is_open && eth_tx(port.eth, page, insert_checksum))
+                return 0;
+            if (page)
+                page_free(page);
+            return -1;
+        }
+
+        override int wire_send(const(ubyte)[])
+            => -1;
+    }
+    else
+    {
+        override int wire_send(const(ubyte)[] frame)
+            => port.eth.is_open && eth_tx(port.eth, frame) ? 0 : -1;
+    }
+}
 
 bool port_apply_link_mode(ref MacPort p)
     => !p.eth.is_open || eth_set_link_mode(p.eth, p.auto_negotiate, p.speed, p.full_duplex).succeeded;
@@ -491,11 +518,15 @@ void service(MonoTime)
     }
 }
 
-void rx_thunk(void* context, const(ubyte)[] frame, ref const EthRxInfo info)
+void rx_thunk(void* context, EthFrame frame, ref const EthRxInfo info)
 {
     auto p = cast(MacPort*)context;
     if (!p.owner.running)
+    {
+        static if (has_eth_pages)
+            page_free(frame);
         return;
+    }
     HwTimestamp hw = HwTimestamp(info.timestamp.seconds, info.timestamp.nanoseconds);
     p.on_rx(frame, receive_time(*p, info), info.has_timestamp ? &hw : null, info.checksum_verified);
 }
