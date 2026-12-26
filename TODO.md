@@ -336,7 +336,7 @@ and the panel left outstanding.
   and D0, so an on-target urt unittest image on BL618 prints nothing; OpenWatt's console comes
   from `system.conf`. The M0P Dock's console is TX GPIO23 / RX GPIO22, not the README's 14/15.
 - **M0P Dock runtime USB console**: USB-C connects to the BL618 USB controller. The ROM exposes
-  the download port, but OpenWatt needs an application-mode USB device and CDC ACM stream backend.
+  the download port, but OpenWatt needs a device-mode backend for it under `urt.driver.usb`.
   The vendor CDC probe enumerated and sent data over COM16 on Windows.
   Verify Windows enumeration, input, output, and unplug/replug before moving the default console.
 - **BL618 / BL808 M0 I2C/SPI**: field-test the shared I2C0 and SPI0 drivers when peripherals are
@@ -1010,6 +1010,58 @@ one primitive (most belong in urt) and its copies deleted:
   Switch to `IBluetoothLEDeviceStatics2.FromBluetoothAddressWithBluetoothAddressTypeAsync`.
   Blocked on testing against the car.
 
+## USB
+
+The port API (`urt.driver.usb`), the software enumeration core and a loopback backend have landed,
+with `/interface/usb` proven against them: host enumeration, identity, configuration, unplug.
+Remaining, roughly in order:
+
+- **Data path.** Transfers ride as `PacketType.usb` packets through `USBInterface.forward`, with
+  the `UsbTransfer` and its callback parked in the packet's own headroom; an IN comes back to
+  subscribers as the same packet. urt has bulk and interrupt endpoints and interface claims, proven
+  on the loopback. Remaining: `abort(handle)` (cancel a forwarded transfer), stall recovery
+  (CLEAR_FEATURE ENDPOINT_HALT), isochronous, and `UsbFrame` OW-header encode/decode so transfers
+  can cross the fabric to a remote port.
+- **DMA-capable pages.** The pool does not promise DMA-capable memory, and on a target where it is
+  not (MT7621 KSEG, ESP32 PSRAM) the backend would bounce. The pool needs a DMA category, or the
+  USB allocator needs a DMA page source. Armed IN pages are pinned until they complete, so arming
+  depth needs a budget, and the reclaimer should cancel armed INs under pressure.
+- **Function drivers as dynamic objects.** A host port binds CDC ACM functions as dynamic
+  `/stream/usb-acm` objects when a peer is configured, and destroys them when it goes. Remaining:
+  a registry of drivers matched by class code or VID:PID once there is a second one (FTDI, CP210x,
+  CH34x serial; ECM/NCM `EthernetInterface`; HCI `BLEInterface`); stable names from a rule object
+  instead of `<port>.acm<n>`; configuration choice by the drivers rather than "first
+  configuration"; unclaimed functions listed by `peers`.
+- **ACM stream.** Line coding (`baud-rate` and framing via SET_LINE_CODING) is not sent by a host
+  stream, and a device stream keeps what the host sets without exposing it; the notification
+  endpoint (serial state) is declared but never serviced. TX copies each write into a USB packet;
+  stream pages could carry the headroom to go out in place. An RX transfer that cannot be armed
+  for want of a page is not retried.
+- **Device-role functions.** Exported functions describe themselves into the port's one
+  configuration, which the port rebuilds and reconnects on every export or withdrawal. Remaining:
+  an endpoint and FIFO budget per backend (the builder hands out endpoint numbers with no limit),
+  a second function type to prove the composite layout, and high-speed descriptors (the bulk size
+  follows the port's maximum speed, with no device qualifier or other-speed configuration). A host
+  that selects a configuration or the data interface's setting again without a reset cancels the
+  stream's transfers, and nothing restarts it in either direction.
+- **Backends.** DWC2 (ESP32-S2, S3, P4, S31 if it carries it; STM32 OTG) with the halt-on-NAK
+  channel rotation a scarce channel count needs, which retires the S2's ROM console
+  (`/stream/usb-serial`); xHCI on MT7621; EHCI on BL616/618; usbfs on Linux.
+- **ESP32 `jtag` port.** The USB-Serial-JTAG backend carries the console. Remaining: the S3's
+  OTG port shares its PHY and needs the hand-over (a `phy` per port, opened exclusively); line
+  state is not reported, though C5, C6, H2, P4 and S31 latch DTR, RTS and line coding with an
+  interrupt each (S3 and C3 do not); a host that suspends the bus reads as gone, as there is no
+  suspend interrupt to tell the two apart; a zero-length OUT packet does not end a receive (the
+  ACM stream receives a packet at a time, so it does not need it); a burst of console output larger
+  than the 256-byte capture ring loses what does not fit. Console output still reaches the FIFO
+  directly where the port cannot take it: the ROM's prints, lwIP builds (no `_write_r` wrap), and a
+  P4 whose secondary console is the USB-Serial-JTAG. A second stream on the port is not refused, and
+  stopping one leaves the other deaf.
+- **Hubs** live in the port's core: `max_peers` grows, the enumerator walks hub ports, and split
+  transactions are needed for full and low speed behind a high-speed hub.
+- **OTG** role switching (`role_changed`) has no backend yet.
+- `peers` prints the path and speed raw (`[0]`, `UsbSpeed.full`).
+
 ## 802.15.4 radio (WpanInterface)
 
 - **Receive is validated on hardware; transmit is not.** On an ESP32-C5 DevKitC-1,
@@ -1169,6 +1221,11 @@ decisions are in [docs/wip/SYSTEM_IO.draft.md](docs/wip/SYSTEM_IO.draft.md). The
     change should drop the ones the new kind does not bind.
 
 ## Data model
+
+- **An enum `NamedArgument` crashes `Collection.create` without the enum registered**: a unittest
+  passing `NamedArgument("mode", UsbMode.device)` segfaults in the property set, because
+  `register_enum` only runs from module `init()`. The conversion should fail cleanly, or enum
+  properties should not depend on the runtime registry.
 
 - **`system_reboot()` loses the last log lines on bare metal**: log sinks flush from the main
   loop and the reset is immediate, so the reset button's "factory reset" notice never reaches the
@@ -1942,10 +1999,10 @@ Step 5 boxed the clean modules and compiles all of `src/`; these are what it lef
   consumers still learn of progress from a tick. TLS advances its handshake from `startup()`,
   which the state machine re-drives each frame, rather than from the bytes' arrival; the DNS
   server polls its UDP sockets with `recvfrom` each frame; `Session` polls terminal events.
-  Sources with no receive event (Windows console input, a shared-memory FIFO, the IDF USB drivers,
+  Sources with no receive event (Windows console input, a shared-memory FIFO, the S2 ROM console,
   a replayed file) poll themselves through
   `poll_rx()`; each wants an event where its platform offers one (a reactor `watch_io` for stdin
-  on Linux, the IDF drivers' callbacks).
+  on Linux).
 
 - **Push-receive review follow-ups** (2026-10-06, #814):
   - A connection paused by `recv_handler(null)` does not see the peer's FIN or a reset until it
@@ -2005,13 +2062,11 @@ Step 5 boxed the clean modules and compiles all of `src/`; these are what it lef
   DevKitM-1's CH343 bridge and gives a fully interactive console, so the stream and the shim are
   fine; uart0 stays silent whether IDF's console is on it, on USB-JTAG, or disabled. Something
   about UART0 after the ROM leaves it is not being re-initialised. Until that is understood the
-  H2's console stays on `usb-serial`.
+  H2's console stays on the `jtag` port.
 
-- **The H2's `usb-serial` console wedges the host USB link**: the firmware logs
-  `usb-serial 'console': online`, but the CDC device drops into Windows error 31 within seconds
-  and only a physical replug clears it; the board never resets meanwhile. Suspect the endpoint
-  being written continuously with nothing draining it. The C3/C6/S3 use the same config without
-  trouble.
+- **The H2's USB console wedged the host USB link** when it ran on the IDF driver: the CDC device
+  dropped into Windows error 31 within seconds and only a physical replug cleared it. The console
+  has since moved to `/interface/usb port=jtag`, which has not been tried on an H2.
 
 - **`/system/fs/format` did not take on the H2**: the command returns no output and littlefs
   still reports `Corrupted dir pair at {0x0, 0x1}` on the next boot, so `manager.ows` cannot pass
@@ -2600,10 +2655,9 @@ at 12MHz by clean UART framing. Outstanding:
   because nothing checked them against a primary source. A small generator emitting
   `regs.d` from the pico-sdk headers would be authoritative and re-runnable; pico-sdk is
   BSD-3-Clause against urt's MIT, so the attribution question needs deciding first.
-- **No USB device stack.** `router/stream/usb_serial.d` is ESP32-only and rides that part's
-  hardware USB-Serial-JTAG block. RP2350 needs a real CDC-ACM driver (controller bring-up,
-  EP0, enumeration, bulk endpoints); until then the board does not enumerate at all once
-  our image is running, and the UART is the only console.
+- **No USB backend.** RP2350 needs one for its native controller (bring-up, EP0, bulk endpoints)
+  under `urt.driver.usb`; until then the board does not enumerate at all once our image is
+  running, and the UART is the only console.
 - **The board is a Y23A-RP2350B**, not the WeAct whose pico-sdk header bring-up used; its WS2812
   on GP20 is `system.panel.status`. Its other pins, and any user key, are unverified.
 
@@ -3011,7 +3065,7 @@ scaffolded but never built. Release is 2,371,264 bytes, 75% of the 3 MB `ota_0` 
 
 - **The console is UART0, not USB-serial-JTAG.** The board brings the console out of a USB-C
   socket marked USB_UART through a CP2102N; the part's own USB-serial-JTAG is on GPIO24/25 and is
-  not wired out. `/stream/usb-serial` still builds for the part.
+  not wired out. The `jtag` port still builds for the part.
 
 - **The v3 bootloader has almost no headroom**: 0x5f40 of the 0x6000 between its offset and the
   partition table, against 0x5c30 on v1. Neither varies with `CONFIG`, since

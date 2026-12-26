@@ -86,7 +86,7 @@ override PLATFORM_WITHOUT += $(filter-out $(BOARD_MODULES),routerboot) $(if $(fi
 
 include modules.mk
 
-LEGACY_MODS_switch := aes_gcm ecdsa fs fs_host fs_littlefs fs_spiffs fs_tuya_uf i2c wifi_radio wifi_sta wifi_ap shell sync profile bridge vlan udp rdp pcap_binary pcap_cli serial wpan ethernet spi sfp
+LEGACY_MODS_switch := aes_gcm ecdsa fs fs_host fs_littlefs fs_spiffs fs_tuya_uf i2c wifi_radio wifi_sta wifi_ap shell sync profile bridge vlan udp rdp pcap_binary pcap_cli serial usb wpan ethernet spi sfp
 LEGACY_MODS_switch-ip := $(LEGACY_MODS_switch) ip_stack inet inet6 tcp ip_forward ipv6_ra dhcp_client dhcp_server
 LEGACY_MODS_switch-http := $(LEGACY_MODS_switch-ip) http_server http_client http_binding websocket http_files api ota automation
 LEGACY_MODS_switch-https := $(LEGACY_MODS_switch-http) tls
