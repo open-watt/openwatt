@@ -822,6 +822,7 @@ nothrow @nogc:
         size_t room = _ep.frame_room(_peer);
         if (room < min_frame)
             return false;
+        room = min(room, pending_bytes());
         Packet* frame = alloc_packet!RawFrame(room);
         if (!frame)
         {
@@ -898,6 +899,15 @@ nothrow @nogc:
         acked_out();
         send_frame(slot);
         return true;
+    }
+
+    // the most a frame can carry of what waits, headers and check included
+    size_t pending_bytes() const
+    {
+        size_t bytes = min_frame + 2 * lanes;
+        foreach (ref it; _queue[])
+            bytes += 3 + it.packet.length - it.sent;
+        return bytes;
     }
 
     size_t cut_chunk(ubyte[] buf, size_t pos, size_t i, size_t take, ref Frame f, ubyte lane)
@@ -1519,7 +1529,7 @@ nothrow @nogc:
 
 unittest
 {
-    import urt.mem.page : page_free_generation;
+    import urt.mem.page : Page, page_free_generation;
 
     struct Wire
     {
@@ -1957,6 +1967,16 @@ unittest
     assert(sink.count == interrupted + 2 && sink.bad == 0 && sb._rx_msg == (Packet*[lanes]).init);
     assert(sink.order[interrupted] == (PCP.vo << 8 | (seqs[PCP.vo] - 1)) && sink.order[interrupted + 1] == (PCP.bk << 8 | (seqs[PCP.bk] - 1)));
     assert(done.complete == completed + 2 && done.other == 2);
+
+    // a short message does not hold a page the size of the largest frame until it is acked
+    a._test_room = 1400;
+    assert(a.send(make_message(seqs[PCP.ca]++, 20, PCP.ca), wire.addr_b) > 0);
+    wire.flush(a);
+    const(Packet)* cut = sa._frames[(sa._tx_next - 1) & (window_max - 1)].packet;
+    assert(cut && (cast(const(Page)*)(cast(const(void)*)cut - Page.sizeof)).capacity < 1024);
+    wire.tick(8);
+    assert(sa._queue.empty && sink.bad == 0);
+    a._test_room = 80;
 
     // an idle session probes its peer: a busy one never does, a vanished peer fails it, and a rebooted one resets it
     {
