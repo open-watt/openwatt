@@ -1,6 +1,6 @@
 module protocol.modbus.iface;
 
-version (modbus):
+version (modbus_iface):
 
 import urt.array;
 import urt.conv;

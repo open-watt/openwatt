@@ -1,8 +1,9 @@
 module protocol.modbus.binding;
 
-version (modbus):
+version (modbus_binding):
 
 import urt.array;
+import urt.conv;
 import urt.endian;
 import urt.log;
 import urt.meta : AliasSeq;
@@ -16,11 +17,13 @@ import manager;
 import manager.base;
 import manager.binding;
 import manager.collection;
+import manager.config : ConfItem;
 import manager.device;
 import manager.element;
 import manager.plugin;
 import manager.profile;
 import manager.sample;
+import manager.sample.spec : modbus_context;
 import manager.series;
 
 import protocol.modbus;
@@ -43,13 +46,98 @@ struct ElementDesc_Modbus
 }
 
 
+struct ModbusBindingModule
+{
+    mixin DeclareStaticModule!"binding.mb";
+    static __gshared ModbusBindingModule module_state;
+nothrow @nogc:
+
+    void init()
+    {
+        modbus_reg_section_kind = register_profile_section("reg", &this);
+        modbus_mb_section_kind = register_profile_section("mb", &this);
+        g_app.console.register_collection!ModbusBinding();
+    }
+
+    uint element_size(uint)
+        => cast(uint)ElementDesc_Modbus.sizeof;
+
+    void count_element(uint, ref const ConfItem, ref ProfileSize) {}
+
+    bool parse_element(uint kind, ref const ConfItem item, void[] slot, ref ProfileBuilder b)
+    {
+        ElementDesc_Modbus* mb = cast(ElementDesc_Modbus*)slot.ptr;
+        *mb = ElementDesc_Modbus.init;
+
+        const(char)[] tail = item.value;
+        const(char)[] address = tail.split!',';
+        const(char)[] type = tail.split!','.unQuote;
+        const(char)[] following = tail.split!','.unQuote;
+
+        size_t taken;
+        ulong reg = address.parse_uint_with_base(&taken);
+        if (taken != address.length || reg > 105535)
+        {
+            writeWarning("Invalid Modbus register: ", address);
+            return false;
+        }
+        if (reg < 10000)
+        {
+            mb.reg_type = RegisterType.coil;
+            mb.reg = cast(ushort)reg;
+        }
+        else if (reg < 20000)
+        {
+            mb.reg_type = RegisterType.discrete_input;
+            mb.reg = cast(ushort)(reg - 10000);
+        }
+        else if (reg < 30000)
+        {
+            writeWarning("Invalid Modbus register range: ", address);
+            return false;
+        }
+        else if (reg < 40000)
+        {
+            mb.reg_type = RegisterType.input_register;
+            mb.reg = cast(ushort)(reg - 30000);
+        }
+        else
+        {
+            mb.reg_type = RegisterType.holding_register;
+            mb.reg = cast(ushort)(reg - 40000);
+        }
+
+        char[16] legacy = void;
+        size_t legacy_length;
+        if (translate_legacy_byte_type(type, legacy, legacy_length))
+            type = legacy[0 .. legacy_length];
+
+        if (!b.compile_value(type, following, modbus_context, mb.desc, mb.length))
+            return false;
+        immutable uint max_words = mb.reg_type == RegisterType.holding_register && (b.access & manager.profile.Access.write) ? 123 : 125;
+        if (mb.reg_type >= RegisterType.input_register && mb.length / 2 > max_words)
+        {
+            writeWarning("Modbus element ", b.element_id, " is too long for one request, which carries at most ", max_words, " registers");
+            mb.desc = ushort.max;
+            return false;
+        }
+        if (mb.reg_type >= RegisterType.input_register && (mb.length == 0 || (mb.length & 1)))
+        {
+            writeWarning("Modbus register values require a non-zero whole-word span: ", b.element_id);
+            mb.desc = ushort.max;
+            return false;
+        }
+        return true;
+    }
+}
+
 final class ModbusBinding : ProfileBinding
 {
     alias Properties = AliasSeq!(Prop!("node", node),
                                  Prop!("slave", slave),
                                  Prop!("profile", binding_profile),
                                  Prop!("model", binding_model),
-                                 Prop!("serve", serve));
+                                 ServeProperty);
 nothrow @nogc:
 
     ~this() {}
@@ -110,16 +198,23 @@ nothrow @nogc:
         restart();
     }
 
-    final bool serve() const pure
-        => _serve;
-    final void serve(bool value)
+    version (modbus_server)
     {
-        if (_serve == value)
-            return;
-        _serve = value;
-        mark_set!(typeof(this), "serve")();
-        restart();
+        alias ServeProperty = AliasSeq!(Prop!("serve", serve));
+
+        final bool serve() const pure
+            => _serve;
+        final void serve(bool value)
+        {
+            if (_serve == value)
+                return;
+            _serve = value;
+            mark_set!(typeof(this), "serve")();
+            restart();
+        }
     }
+    else
+        alias ServeProperty = AliasSeq!();
 
     // Lifecycle...
 
@@ -182,7 +277,8 @@ nothrow @nogc:
         if (!c || !c.running)
             return CompletionStatus.continue_;
 
-        _snooping = c.isSnooping;
+        version (modbus_snoop)
+            _snooping = c.isSnooping;
         if (_snooping)
         {
             if (!_slave_server)
@@ -368,8 +464,6 @@ protected:
 
     final override FormatId add_handler(Device device, Element* e, ref const ElementDesc desc, ubyte)
     {
-        import protocol.modbus : modbus_mb_section_kind, modbus_reg_section_kind;
-
         if (desc.kind != modbus_reg_section_kind && desc.kind != modbus_mb_section_kind)
             return FormatId.invalid;
         Profile* prof = _current_pass == Pass.serve ? _serve_profile_data : _profile_data;
@@ -451,13 +545,19 @@ private:
     ServerMap _local_slave; // HACK: synthesized when slave= resolves to a local ModbusNode
     String _profile_name_explicit;
     String _model_name_explicit;
-    bool _serve;
+    version (modbus_server)
+        bool _serve;
+    else
+        enum _serve = false;
 
     Profile* _serve_profile_data;
     Pass _current_pass;
 
     bool _subscribed;
-    bool _snooping;
+    version (modbus_snoop)
+        bool _snooping;
+    else
+        enum _snooping = false;
     bool _serving_active;
     bool _elements_subscribed;
     bool _has_dirty;
@@ -511,7 +611,7 @@ private:
             _node.unsubscribe(&node_state_change);
             _subscribed = false;
         }
-        if (_snooping)
+        version (modbus_snoop) if (_snooping)
         {
             if (_node.get)
                 _node.setSnoopHandler(null);
@@ -893,7 +993,7 @@ private:
         import urt.mem : alloc, free;
 
         if (!modbus_reg_section_kind)
-            modbus_reg_section_kind = register_profile_section("reg", alloc!ModbusProtocolModule());
+            modbus_reg_section_kind = register_profile_section("reg", alloc!ModbusBindingModule());
         Profile* profile = parse_profile("elements:\n\treg: 40000, u16\tdesc: level\n", "modbus-first-sample");
         assert(profile);
         scope(exit) free(profile);
@@ -921,7 +1021,7 @@ private:
 
         // an element no single request can carry is refused, the rest of the profile is not
         if (!modbus_reg_section_kind)
-            modbus_reg_section_kind = register_profile_section("reg", alloc!ModbusProtocolModule());
+            modbus_reg_section_kind = register_profile_section("reg", alloc!ModbusBindingModule());
         Profile* profile = parse_profile("elements:\n\treg: 40000, str250\tdesc: a\n\treg: 40000, str246, RW\tdesc: b\n\treg: 30000, u16[125]\tdesc: c\n"
             ~ "\treg: 40000, str252\tdesc: d\n\treg: 40000, str248, RW\tdesc: e\n\treg: 40000, str248, W\tdesc: f\n\treg: 30000, u16[130]\tdesc: g\n\treg: 40000, nonsense\tdesc: h\n", "modbus-spans");
         assert(profile);
@@ -1083,7 +1183,7 @@ private:
         }
 
         if (!modbus_reg_section_kind)
-            modbus_reg_section_kind = register_profile_section("reg", alloc!ModbusProtocolModule());
+            modbus_reg_section_kind = register_profile_section("reg", alloc!ModbusBindingModule());
         Profile* profile = parse_profile("elements:\n\treg: 40000, u16, RW\tdesc: voltage\n\treg: 40001, u16, RW\tdesc: broken\n\treg: 40002, u16, RW\tdesc: current\n\treg: 40010, u16, RW\tdesc: limit\n\treg: 0, bool, RW\tdesc: relay\n\treg: 40020, u16, RW\tdesc: low\n\treg: 40022, u16, RW\tdesc: high\n", "modbus-one-step");
         assert(profile);
         scope(exit) free(profile);
@@ -1501,4 +1601,44 @@ unittest
     word.write_sample(ushort(0));
     assert(binding.handle_request(read_coil, response, reply) == ExceptionCode.none && response.data[1] == 0);
     assert(binding.handle_request(read_word, response, reply) == ExceptionCode.none && response.data[1] == 0 && response.data[2] == 0);
+}
+
+unittest
+{
+    char[16] buffer = void;
+    size_t length;
+    assert(translate_legacy_byte_type("u8h", buffer, length) && buffer[0 .. length] == "u8@8");
+    assert(translate_legacy_byte_type("i8l/RW", buffer, length) && buffer[0 .. length] == "s8@0/RW");
+    assert(!translate_legacy_byte_type("u16", buffer, length));
+}
+
+private:
+
+__gshared uint modbus_reg_section_kind;
+__gshared uint modbus_mb_section_kind;
+
+bool translate_legacy_byte_type(const(char)[] type, char[] output, out size_t length)
+{
+    const(char)[] value_type = type;
+    foreach (i, c; value_type)
+    {
+        if (c == '/')
+        {
+            value_type = value_type[0 .. i];
+            break;
+        }
+    }
+    if (value_type != "u8h" && value_type != "i8h" && value_type != "u8l" && value_type != "i8l")
+        return false;
+
+    length = 4 + type.length - value_type.length;
+    if (length > output.length)
+        return false;
+    output[0] = value_type[0] == 'i' ? 's' : 'u';
+    output[1] = '8';
+    output[2] = '@';
+    output[3] = value_type[2] == 'h' ? '8' : '0';
+    if (type.length > value_type.length)
+        output[4 .. length] = type[value_type.length .. $];
+    return true;
 }

@@ -551,6 +551,19 @@ private const(char)[] sunspec_model_name(ushort id) pure nothrow @nogc
 
 // SunspecBinding
 
+struct SunspecModule
+{
+    mixin DeclareStaticModule!"binding.sunspec";
+nothrow @nogc:
+
+    static void init()
+    {
+        g_app.register_enum!SunSpecInverterState();
+        g_app.register_bitfield!SunSpecInverterEvent();
+        g_app.console.register_collection!SunspecBinding();
+    }
+}
+
 final class SunspecBinding : ProtocolBinding
 {
     alias Properties = AliasSeq!(Prop!("node", node),
