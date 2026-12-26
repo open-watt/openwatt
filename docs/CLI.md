@@ -992,6 +992,22 @@ For example, if `can1` names the controller you want to configure:
 /interface/can/set can1 baud-rate=250000
 ```
 
+### `/interface/modbus`
+
+A Modbus interface carries Modbus messages over a byte `stream`, or over a TCP
+connection it opens itself to `remote`.
+
+| Property | Values | Default | Description |
+| --- | --- | --- | --- |
+| `protocol` | `rtu`, `tcp` or `ascii` | detected; `tcp` with `remote` | Framing. A master must set it; otherwise the first valid message received decides. |
+| `master` | `yes` or `no` | `no` | Whether OpenWatt sends the requests on this link. |
+
+`Tiny` builds leave ASCII out. There, an interface saved with `protocol=ascii` is
+not created at startup, and the log reports
+`Invalid value for property: protocol=ascii`. ASCII often uses 7 data bits per
+character where RTU needs 8, so check the serial stream's settings when changing
+between them.
+
 ### `/interface/udp`
 
 A UDP interface is a raw-packet interface over UDP datagrams: one datagram is

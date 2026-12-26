@@ -19,14 +19,11 @@ import protocol.modbus.message;
 import router.iface;
 import router.iface.packet : PacketType, PCP;
 
-version = TrackLateResponses;
-
 nothrow @nogc:
 
 
 enum ModbusErrorType
 {
-    Retrying,
     Timeout,
     Failed,
 }
@@ -113,7 +110,7 @@ nothrow @nogc:
     bool isSnooping() const
         => _snooping;
 
-    bool sendRequest(ubyte server_address, ref const ModbusPDU request, ModbusResponseHandler response_handler, ModbusErrorHandler error_handler = null, ubyte num_retries = 0, ushort timeout = 500, PCP pcp = PCP.be, bool dei = false) nothrow @nogc
+    bool sendRequest(ubyte server_address, ref const ModbusPDU request, ModbusResponseHandler response_handler, ModbusErrorHandler error_handler = null, ushort timeout = 500, PCP pcp = PCP.be, bool dei = false) nothrow @nogc
     {
         if (_snooping)
         {
@@ -132,7 +129,15 @@ nothrow @nogc:
             return false;
         }
 
-        _pending.pushBack(PendingRequest(now, now, request, seq, num_retries, timeout, server_address, response_handler, error_handler, cast(ubyte) tag));
+        PendingRequest* req = &_pending.pushBack();
+        req.request_time = now;
+        req.set_request(request);
+        req.sequence_number = seq;
+        req.timeout = timeout;
+        req.server_address = server_address;
+        req.response_handler = response_handler;
+        req.error_handler = error_handler;
+        req.tag = cast(ubyte)tag;
         return true;
     }
 
@@ -194,13 +199,8 @@ protected:
             _address = 0;
         }
 
-        // fail all pending requests
-        foreach (ref req; _pending)
-        {
-            if (req.error_handler)
-                req.error_handler(ModbusErrorType.Failed, req.request, req.request_time);
-        }
-        _pending.clear();
+        while (_pending.length)
+            fail_request(0, ModbusErrorType.Failed);
 
         return CompletionStatus.complete;
     }
@@ -210,50 +210,13 @@ protected:
         if (_snooping)
             return;
 
-        // backstop timeout; primary timeout/failure handling is via queue callbacks (send_status)
-        // TODO: do we actually need this now? maybe the queue can take over?
+        MonoTime now = getTime();
         for (size_t i = 0; i < _pending.length;)
         {
-            PendingRequest* req = &_pending[i];
-
-            MonoTime now = getTime();
-
-            if (req.retry_time + msecs(req.timeout * 2) < now)
-            {
-                long elapsed_ms = (now - req.request_time).as!"msecs";
-                log.debug_("backstop timeout seq=", req.sequence_number, " tag=", req.tag, " server=", req.server_address,
-                    " elapsed=", elapsed_ms, "ms timeout=", req.timeout * 2, "ms", " retries=", req.num_retries);
-
-                if (req.tag > 0)
-                {
-                    auto old_tag = req.tag;
-                    req.tag = 0; // clear before abort so send_status won't remove this entry
-                    _iface.abort(old_tag);
-                }
-                version (TrackLateResponses)
-                    record_abandoned(*req);
-
-                if (req.num_retries > 0)
-                {
-                    req.retry_time = now;
-                    int new_tag = send_packet(req.server_address, req.sequence_number, req.request, ModbusFrameType.request);
-                    if (new_tag >= 0)
-                    {
-                        req.tag = cast(ubyte)new_tag;
-                        req.num_retries--;
-                        if (req.error_handler)
-                            req.error_handler(ModbusErrorType.Retrying, req.request, req.retry_time);
-                    }
-                }
-                else
-                {
-                    if (req.error_handler)
-                        req.error_handler(ModbusErrorType.Timeout, req.request, req.request_time);
-                    _pending.remove(i);
-                    continue;
-                }
-            }
-            ++i;
+            if (now - _pending[i].request_time > msecs(_pending[i].timeout * 2))
+                fail_request(i, ModbusErrorType.Timeout);
+            else
+                ++i;
         }
     }
 
@@ -262,15 +225,24 @@ private:
     struct PendingRequest
     {
         MonoTime request_time;
-        MonoTime retry_time;
-        ModbusPDU request;
+        FunctionCode function_code;
+        ubyte request_length;
+        ubyte[4] request_head; // address and count: all a handler needs to place the reply
         ushort sequence_number;
-        ubyte num_retries;
         ushort timeout;
         ubyte server_address;
         ModbusResponseHandler response_handler;
         ModbusErrorHandler error_handler;
         ubyte tag;
+
+        void set_request(ref const ModbusPDU r) nothrow @nogc
+        {
+            function_code = r.function_code;
+            request_length = r.data.length < 4 ? cast(ubyte)r.data.length : 4;
+            request_head[0 .. request_length] = r.data[0 .. request_length];
+        }
+        ModbusPDU request() const return nothrow @nogc
+            => ModbusPDU(function_code, request_head[0 .. request_length]);
     }
 
     ObjectRef!BaseInterface _iface;
@@ -280,23 +252,6 @@ private:
     ubyte _requested_address;
     ushort _sequence_number = 0;
     Array!PendingRequest _pending;
-
-    version (TrackLateResponses)
-    {
-        struct AbandonedRequest
-        {
-            ushort sequence_number;
-            MonoTime abandon_time;
-        }
-
-        AbandonedRequest[8] _abandoned;
-        ubyte _abandoned_pos;
-
-        void record_abandoned(ref const PendingRequest req)
-        {
-            _abandoned[_abandoned_pos++ & 7] = AbandonedRequest(req.sequence_number, getTime());
-        }
-    }
 
     void iface_state_change(ActiveObject, StateSignal signal)
     {
@@ -329,25 +284,14 @@ private:
                 if (hdr.sequence_number != req.sequence_number)
                     continue;
 
-                ModbusPDU response = ModbusPDU(cast(FunctionCode)pdu[0], pdu[1 .. $]);
-                req.response_handler(req.request, response, req.request_time, p.creation_time);
-
+                PendingRequest done = req;
                 _pending.remove(i);
+                const request = done.request;
+                ModbusPDU response = ModbusPDU(cast(FunctionCode)pdu[0], pdu[1 .. $]);
+                done.response_handler(request, response, done.request_time, p.creation_time);
                 return;
             }
 
-            version (TrackLateResponses)
-            {
-                foreach (ref ab; _abandoned)
-                {
-                    if (ab.sequence_number == hdr.sequence_number)
-                    {
-                        long late_ms = (p.creation_time - ab.abandon_time).as!"msecs";
-                        log.debug_("late response from addr=", hdr.src_address, " seq=", hdr.sequence_number, " late=", late_ms, "ms");
-                        return;
-                    }
-                }
-            }
         }
         else if (snoop_handler)
         {
@@ -358,7 +302,8 @@ private:
                     return;
 
                 _pending[0].request_time = p.creation_time;
-                _pending[0].request = ModbusPDU(cast(FunctionCode)pdu[0], pdu[1 .. $]);
+                const request = ModbusPDU(cast(FunctionCode)pdu[0], pdu[1 .. $]);
+                _pending[0].set_request(request);
                 _pending[0].sequence_number = hdr.sequence_number;
                 _pending[0].server_address = hdr.dst_address;
             }
@@ -368,7 +313,8 @@ private:
                     return;
 
                 ModbusPDU response = ModbusPDU(cast(FunctionCode)pdu[0], pdu[1 .. $]);
-                snoop_handler(hdr.src_address, _pending[0].request, response, _pending[0].request_time, p.creation_time);
+                const request = _pending[0].request;
+                snoop_handler(hdr.src_address, request, response, _pending[0].request_time, p.creation_time);
             }
         }
     }
@@ -382,18 +328,25 @@ private:
         if (state < MessageState.failed)
             return;
 
-        ubyte tag = cast(ubyte)msg_handle;
         foreach (i, ref PendingRequest req; _pending)
         {
-            if (req.tag != tag)
+            if (req.tag != cast(ubyte)msg_handle)
                 continue;
-
-            version (TrackLateResponses)
-                record_abandoned(req);
-            if (req.error_handler)
-                req.error_handler(ModbusErrorType.Failed, req.request, req.request_time);
-            _pending.remove(i);
+            fail_request(i, ModbusErrorType.Failed);
             break;
+        }
+    }
+
+    void fail_request(size_t i, ModbusErrorType error)
+    {
+        PendingRequest req = _pending[i];
+        _pending.remove(i);
+        if (error == ModbusErrorType.Timeout && req.tag)
+            _iface.abort(req.tag);
+        if (req.error_handler)
+        {
+            const request = req.request;
+            req.error_handler(error, request, req.request_time);
         }
     }
 
@@ -418,4 +371,90 @@ private:
         MessageCallback cb = type == ModbusFrameType.request ? &send_status : null;
         return _iface.forward(p, cb);
     }
+}
+
+unittest
+{
+    // an interface that takes every request and never answers
+    static final class SilentInterface : BaseInterface
+    {
+        enum type_name = "modbus-silent-interface";
+    nothrow @nogc:
+
+        uint sent;
+        uint aborted;
+
+        ~this() {}
+        this(CID id, ObjectFlags flags = ObjectFlags.none)
+        {
+            super(collection_type_info!SilentInterface, id, flags);
+        }
+        void start()
+        {
+            set_state(State.running);
+        }
+        override CompletionStatus startup()
+            => CompletionStatus.complete;
+        override int transmit(Packet* packet, MessageCallback, const(QueuePolicy)*)
+        {
+            packet_free(packet);
+            return ++sent;
+        }
+        override void abort(int, MessageState)
+        {
+            ++aborted;
+        }
+    }
+
+    static struct Outcome
+    {
+        uint[2] errors;
+        ushort last_register;
+    nothrow @nogc:
+        void response(ref const ModbusPDU, ref ModbusPDU, MonoTime, MonoTime)
+        {
+            assert(false);
+        }
+        void error(ModbusErrorType type, ref const ModbusPDU request, MonoTime)
+        {
+            ++errors[type];
+            last_register = request.data[1];
+        }
+    }
+
+    SilentInterface wire = Collection!SilentInterface().alloc("modbus-silent-wire");
+    Collection!SilentInterface().add(wire);
+    wire.start();
+    ModbusNode node = Collection!ModbusNode().create("modbus-silent-node");
+    node.iface = wire;
+    foreach (i; 0 .. 5)
+        Collection!ModbusNode().update_all();
+    assert(node.running);
+
+    Outcome outcome;
+    void send(ubyte register, ushort timeout)
+    {
+        ubyte[4] data = [0, register, 0, 1];
+        ModbusPDU request = ModbusPDU(FunctionCode.read_holding_registers, data[]);
+        assert(node.sendRequest(1, request, &outcome.response, &outcome.error, timeout));
+    }
+
+    // only the request whose time is up is given up
+    send(7, 60_000);
+    send(8, 1);
+    MonoTime start = getTime();
+    while (getTime() - start <= 1.msecs)
+        node.update();
+    assert(outcome.errors == [0, 0]);
+    while (getTime() - start <= 3.msecs) {}
+    node.update();
+    assert(wire.sent == 2 && wire.aborted == 1);
+    assert(outcome.errors == [1, 0] && outcome.last_register == 8);
+
+    // the rest fail with the node
+    node.destroy();
+    Collection!ModbusNode().update_all();
+    assert(outcome.errors == [1, 1] && outcome.last_register == 7);
+    wire.destroy();
+    Collection!BaseInterface().update_all();
 }

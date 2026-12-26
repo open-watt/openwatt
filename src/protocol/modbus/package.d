@@ -472,7 +472,8 @@ nothrow @nogc:
             return null;
         }
 
-        ModbusPDU msg = createMessage_Read(ty, register, n);
+        ubyte[4] buffer = void;
+        ModbusPDU msg = createMessage_Read(buffer, ty, register, n);
         return sendRequest(session, client, slave, msg);
     }
 
@@ -499,7 +500,8 @@ nothrow @nogc:
             return null;
         }
 
-        ModbusPDU msg = createMessage_Write(ty, register, data);
+        ubyte[251] buffer = void;
+        ModbusPDU msg = createMessage_Write(buffer, ty, register, data);
         return sendRequest(session, client, slave, msg);
     }
 
@@ -512,7 +514,8 @@ nothrow @nogc:
 
         ModbusRequestState state = alloc!ModbusRequestState(session, slave);
 
-        ModbusPDU msg = createMessage_GetDeviceInformation();
+        static immutable ubyte[3] read_id = [ FunctionCode_MEI.read_device_identification, 1, 0 ];
+        ModbusPDU msg = ModbusPDU(FunctionCode.mei, read_id[]);
         c.sendRequest(addr, msg, &state.response_handler, &state.error_handler);
 
         return state;
@@ -723,8 +726,6 @@ nothrow @nogc:
             session.write_line("Timeout waiting for response from ", slave[], " after ", reqDuration.as!"msecs", "ms");
             state = CommandCompletionState.timeout;
         }
-        else if (errorType == ModbusErrorType.Retrying)
-            session.write_line("Timeout (", reqDuration.as!"msecs", "ms); retrying...");
         else
             state = CommandCompletionState.error;
     }

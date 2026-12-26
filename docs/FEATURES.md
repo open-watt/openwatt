@@ -62,7 +62,7 @@ from the [README](../README.md); outstanding work is in [TODO.md](../TODO.md).
 
 | Feature | Status | Notes |
 | --- | --- | --- |
-| Modbus | Working | RTU, TCP and ASCII framing; packet interface with sequence correlation and address translation; transparent bridges between links; batched adaptive-rate binding; SunSpec model decoding. |
+| Modbus | Working | RTU, TCP and ASCII framing (no ASCII in `Tiny` builds); packet interface with sequence correlation and address translation; transparent bridges between links; batched adaptive-rate binding; SunSpec model decoding. |
 | CAN | Working | Packet interface and event-driven binding. |
 | Zigbee | Working | Full coordinator over EZSP/ASHv2: network formation, security, joining, node interviews, ZCL and ZDO, sleepy-device wake, Tuya datapoints, device publication into the data model. |
 | Thread / 802.15.4 | WIP | Spinel over CPC to an RCP; CPC transport over UART is Working, Spinel bring-up is in progress. |

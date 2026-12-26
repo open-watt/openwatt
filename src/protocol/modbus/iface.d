@@ -44,12 +44,24 @@ enum ubyte modbus_frame_headroom = 7;
 nothrow @nogc:
 
 
-enum ModbusProtocol : byte
+version (Tiny)
 {
-    unknown = -1,
-    rtu,
-    tcp,
-    ascii
+    enum ModbusProtocol : byte
+    {
+        unknown = -1,
+        rtu,
+        tcp
+    }
+}
+else
+{
+    enum ModbusProtocol : byte
+    {
+        unknown = -1,
+        rtu,
+        tcp,
+        ascii
+    }
 }
 
 enum ModbusFrameType : ubyte
@@ -192,21 +204,6 @@ nothrow @nogc:
         restart();
     }
 
-    uint baud() const pure
-        => _user_baud;
-    void baud(uint value)
-    {
-        _user_baud = value;
-        restart();
-    }
-
-    bool estimate_baud() const pure
-        => _estimate_baud;
-    void estimate_baud(bool value)
-    {
-        _estimate_baud = value;
-    }
-
     inout(Stream) stream() inout pure
         => _stream;
     const(char)[] stream(Stream value)
@@ -325,18 +322,16 @@ nothrow @nogc:
         debug assert(msg_handle > 0, "Invalid message handle");
 
         ubyte t = cast(ubyte)msg_handle;
-        if (auto pm = t in _pending)
+        if (auto pm = pending(t))
         {
-            if (pm.callback)
-                pm.callback(msg_handle, reason);
-            _pending.remove(t);
+            finish(pm, reason);
         }
         _queue.abort(t);
     }
 
     final override MessageState msg_state(int msg_handle) const
     {
-        if (cast(ubyte)msg_handle in _pending)
+        if (pending(cast(ubyte)msg_handle))
             return MessageState.in_flight;
         if (_queue.is_queued(cast(ubyte)msg_handle))
             return MessageState.queued;
@@ -395,14 +390,11 @@ protected:
             if (auto serial = dyn_cast!SerialStream(_stream))
             {
                 compute_timing(serial.baud_rate);
-                _baud_estimated = true;
             }
             else
             {
-                uint baud = _user_baud != 0 ? _user_baud : _estimated_baud != 0 ? _estimated_baud : 9_600;
-                compute_timing(baud);
+                compute_timing(9_600);
                 _gap_time_us = 0;
-                _baud_estimated = _user_baud != 0 || _estimated_baud != 0;
             }
         }
 
@@ -417,17 +409,12 @@ protected:
     {
         unsubscribe_stream();
         _sequence_number = 0;
-        _expect_message_type = ModbusFrameType.unknown;
+        _awaited_function = 0;
         _last_receive_event = MonoTime();
-        _baud_estimated = false;
-        _tail_bytes = 0;
+        _tail.clear();
 
-        foreach (kvp; _pending[])
-        {
-            if (kvp.value.callback)
-                kvp.value.callback(kvp.key, MessageState.aborted);
-        }
-        _pending.clear();
+        while (_pending.length)
+            finish(&_pending[0], MessageState.aborted);
         _queue.abort_all();
 
         if (_master_address != 0)
@@ -456,10 +443,6 @@ protected:
         super.update();
 
         _queue.timeout_stale(getTime());
-
-        // estimate remote baud rate for TCP bridges after collecting stats
-        if (_estimate_baud && !_baud_estimated && !_support_simultaneous_requests && _status.tx_packets >= 20)
-            estimate_remote_baud();
 
         send_queued_messages();
     }
@@ -496,7 +479,7 @@ protected:
                 local_address = map.local_address;
             }
 
-            PendingModbus pending = { request_from_address: hdr.src_address, sequence_number: hdr.sequence_number, local_server_address: local_address, callback: callback };
+            PendingModbus entry = { request_from_address: hdr.src_address, sequence_number: hdr.sequence_number, local_server_address: local_address, callback: callback };
             int tag = _queue.enqueue(packet, &on_frame_complete, null, modbus_frame_headroom);
             if (tag < 0)
             {
@@ -505,7 +488,8 @@ protected:
                 return -1;
             }
 
-            _pending[cast(ubyte)tag] = pending;
+            entry.tag = cast(ubyte)tag;
+            _pending ~= entry;
 
             send_queued_messages();
             return tag;
@@ -531,6 +515,7 @@ protected:
                 wire_address = map.iface is this ? map.local_address : map.universal_address;
             else
                 wire_address = hdr.src_address; // hosted-local node: universal == bus, no NAT
+            _awaited_function = 0;
             return frame_and_send(wire_address, packet, hdr.sequence_number);
         }
     }
@@ -555,6 +540,7 @@ private:
 
     struct PendingModbus
     {
+        ubyte tag;
         ubyte request_from_address;
         ushort sequence_number;
         ubyte local_server_address;
@@ -578,23 +564,20 @@ private:
     uint _request_timeout = 800;   // ms - computed from baud rate in startup()
     uint _queue_timeout = 2500;    // ms - computed from baud rate in startup()
     uint _gap_time_us = 4000;      // microseconds - computed from baud rate in startup()
-    uint _user_baud;               // explicit remote baud rate (0 = not set)
-    uint _estimated_baud;          // estimated remote baud rate for TCP bridges
-    bool _estimate_baud;           // enable auto-estimation of remote baud rate
-    bool _baud_estimated;
     MonoTime _last_receive_event;
 
     // bus master: message queue and pending metadata
     PriorityPacketQueue _queue;
-    Map!(ubyte, PendingModbus) _pending;
+    Array!PendingModbus _pending;
 
     // if we are not the bus master
     package(router.iface) ubyte _master_address;
     ushort _sequence_number;
-    ModbusFrameType _expect_message_type = ModbusFrameType.unknown;
+    ubyte _awaited_address;     // the last request seen: its server, function and CRC
+    ubyte _awaited_function;    // 0 once answered
+    ushort _awaited_crc;
 
-    ubyte[260] _tail;
-    ushort _tail_bytes;
+    Array!ubyte _tail; // the start of a frame split across reads
 
     Stream active_stream()
     {
@@ -635,10 +618,9 @@ private:
         const(ubyte)[] src = cast(const(ubyte)[])data;
 
         ubyte[1024] buffer = void;
-        size_t length = _tail_bytes;
-        if (_tail_bytes)
-            buffer[0 .. _tail_bytes] = _tail[0 .. _tail_bytes];
-        _tail_bytes = 0;
+        size_t length = _tail.length;
+        buffer[0 .. length] = _tail[];
+        _tail.clear();
 
         while (true)
         {
@@ -662,36 +644,41 @@ private:
                 final switch (protocol)
                 {
                     case ModbusProtocol.unknown:
-                        taken = parse_rtu(buffer[offset .. length], message, frame_info);
+                        static if (!is_tiny)
+                        {
+                            // first, because the line ends of ASCII frames can pass for RTU function codes
+                            taken = parse_ascii(buffer[offset .. length], message, frame_info);
+                            if (taken > 0)
+                            {
+                                protocol = ModbusProtocol.ascii;
+                                goto set_running;
+                            }
+                        }
+                        taken = parse_rtu(buffer[offset .. length], message, frame_info, true);
                         if (taken > 0)
                         {
                             protocol = ModbusProtocol.rtu;
                             goto set_running;
                         }
-                        taken = parse_tcp(buffer[offset .. length], message, frame_info);
+                        taken = find_tcp(buffer[offset .. length], message, frame_info);
                         if (taken > 0)
                         {
                             protocol = ModbusProtocol.tcp;
                             goto set_running;
                         }
-                        taken = parse_ascii(buffer[offset .. length], message, frame_info);
-                        if (taken > 0)
-                        {
-                            protocol = ModbusProtocol.ascii;
-                            goto set_running;
-                        }
-                        // TODO: when should we fail? initial test might fail if we haven't received enough bytes yet....
-                        restart();
-                        return;
+                        break;
                     case ModbusProtocol.rtu:
                         taken = parse_rtu(buffer[offset .. length], message, frame_info);
                         break;
                     case ModbusProtocol.tcp:
                         taken = parse_tcp(buffer[offset .. length], message, frame_info);
                         break;
-                    case ModbusProtocol.ascii:
-                        taken = parse_ascii(buffer[offset .. length], message, frame_info);
-                        break;
+                    static if (!is_tiny)
+                    {
+                        case ModbusProtocol.ascii:
+                            taken = parse_ascii(buffer[offset .. length], message, frame_info);
+                            break;
+                    }
                     set_running:
                         set_state(State.running);
                         break;
@@ -702,7 +689,10 @@ private:
                     // split packet; keep at most one message worth at the front
                     import urt.util : min;
                     size_t remain = length - offset;
-                    size_t keep = min(remain, 259);
+                    static if (is_tiny)
+                        size_t keep = min(remain, 259);
+                    else
+                        size_t keep = min(remain, protocol == ModbusProtocol.rtu || protocol == ModbusProtocol.tcp ? 259 : max_ascii_frame);
                     size_t trunc = remain - keep;
                     memmove(buffer.ptr, buffer.ptr + offset + trunc, keep);
                     length = keep;
@@ -717,11 +707,7 @@ private:
 
             if (src.length == 0)
             {
-                if (length)
-                {
-                    _tail[0 .. length] = buffer[0 .. length];
-                    _tail_bytes = cast(ushort)length;
-                }
+                _tail ~= buffer[0 .. length];
                 return;
             }
         }
@@ -732,8 +718,14 @@ private:
         assert(protocol != ModbusProtocol.unknown, "Modbus protocol not specified");
         static immutable ubyte[3] head = [ 1, modbus_frame_headroom, 3 ];
         static immutable ubyte[3] tail = [ 2, 0, 4 ];
-        size_t pdu_length = packet.data.length;
-        Page* page = packet_page(packet, head[protocol], tail[protocol] + (protocol == ModbusProtocol.ascii ? pdu_length : 0), framing_site!__FUNCTION__);
+        size_t tail_length = tail[protocol];
+        static if (!is_tiny)
+        {
+            const size_t pdu_length = packet.data.length;
+            if (protocol == ModbusProtocol.ascii)
+                tail_length += pdu_length;
+        }
+        Page* page = packet_page(packet, head[protocol], tail_length, framing_site!__FUNCTION__);
         if (!page)
         {
             add_tx_drop();
@@ -755,24 +747,28 @@ private:
                 frame[4..6] = nativeToBigEndian(cast(ushort)(frame.length - 6));
                 frame[6] = address;
                 break;
-            case ModbusProtocol.ascii:
-                static void put_hex(char[] text, ubyte b)
-                {
-                    text[0] = hex_digits[b >> 4];
-                    text[1] = hex_digits[b & 0xF];
-                }
-                char[] text = cast(char[])frame;
-                ubyte lrc = address;
-                for (size_t i = pdu_length; i-- > 0; )
-                {
-                    ubyte b = frame[3 + i];
-                    lrc += b;
-                    put_hex(text[3 + 2 * i .. $], b);
-                }
-                text[0] = ':';
-                put_hex(text[1 .. $], address);
-                put_hex(text[$ - 4 .. $], cast(ubyte)-lrc);
-                text[$ - 2 .. $] = "\r\n";
+            static if (!is_tiny)
+            {
+                case ModbusProtocol.ascii:
+                    static void put_hex(ubyte[] text, ubyte b)
+                    {
+                        text[0] = hex_digits[b >> 4];
+                        text[1] = hex_digits[b & 0xF];
+                    }
+                    ubyte lrc = address;
+                    for (size_t i = pdu_length; i-- > 0; )
+                    {
+                        const ubyte b = frame[3 + i];
+                        lrc += b;
+                        put_hex(frame[3 + 2 * i .. $], b);
+                    }
+                    frame[0] = ':';
+                    put_hex(frame[1 .. $], address);
+                    put_hex(frame[$ - 4 .. $], cast(ubyte)(0 - lrc));
+                    frame[$ - 2] = '\r';
+                    frame[$ - 1] = '\n';
+                    break;
+            }
         }
 
         return send_frame(active_stream(), page);
@@ -786,7 +782,7 @@ private:
         for (QueuedFrame* frame = _queue.dequeue(); frame !is null; frame = _queue.dequeue())
         {
             ubyte tag = frame.tag;
-            auto pm = tag in _pending;
+            auto pm = pending(tag);
             if (!pm)
             {
                 log.debug_("dispatch: no pending entry for tag ", tag);
@@ -814,17 +810,34 @@ private:
         }
     }
 
+    inout(PendingModbus)* pending(ubyte tag) inout
+    {
+        foreach (ref pm; _pending[])
+        {
+            if (pm.tag == tag)
+                return &pm;
+        }
+        return null;
+    }
+
+    void finish(PendingModbus* pm, MessageState state)
+    {
+        const ubyte tag = pm.tag;
+        MessageCallback callback = pm.callback;
+        _pending.remove(pm - _pending.ptr);
+        if (callback)
+            callback(tag, state);
+    }
+
     void on_frame_complete(int tag, MessageState state)
     {
         if (state != MessageState.complete && state != MessageState.in_flight)
             log.debug_("queue event: tag=", tag, " state=", cast(int)state);
 
         ubyte t = cast(ubyte)tag;
-        if (auto pm = t in _pending)
+        if (auto pm = pending(t))
         {
-            if (pm.callback)
-                pm.callback(tag, state);
-            _pending.remove(t);
+            finish(pm, state);
         }
     }
 
@@ -837,15 +850,15 @@ private:
             tag = cast(ubyte)frame_info.sequence_number;
             if (!_queue.find_in_flight(tag))
                 return null;
-            return tag in _pending;
+            return pending(tag);
         }
         // RTU and ASCII carry no transaction id; at most one request is in flight
-        foreach (kvp; _pending[])
+        foreach (ref pm; _pending)
         {
-            if (_queue.find_in_flight(kvp.key))
+            if (_queue.find_in_flight(pm.tag))
             {
-                tag = kvp.key;
-                return &kvp.value();
+                tag = pm.tag;
+                return &pm;
             }
         }
         return null;
@@ -899,8 +912,13 @@ private:
         _gap_time_us = baud <= 19_200 ? 38_500_000 / baud : 1_750;
 
         // transport timeout: 2x max frame time + 200ms processing margin
-        // max RTU frame = 256 bytes x 11 bits/char
+        // max RTU frame = 256 bytes x 11 bits/char; ASCII takes two characters per byte
         uint max_frame_us = 256 * 11 * (1_000_000 / baud);
+        static if (!is_tiny)
+        {
+            if (_protocol == ModbusProtocol.ascii)
+                max_frame_us = max_ascii_frame * 11 * (1_000_000 / baud);
+        }
         _request_timeout = max_frame_us * 2 / 1000 + 200;
 
         // queue timeout: full queue drain time + 1s safety margin
@@ -908,66 +926,16 @@ private:
         _queue_timeout = 32 * (single_tx_us / 1000) + 1000;
     }
 
-    void estimate_remote_baud()
-    {
-        if (_status.tx_packets < 20 || _status.avg_service_us == 0)
-            return;
-
-        uint avg_bytes = cast(uint)((_status.tx_bytes + _status.rx_bytes) / _status.tx_packets);
-        if (avg_bytes == 0)
-            return;
-
-        // subtract estimated device processing overhead (5ms)
-        uint serial_time_us = _status.avg_service_us > 5000 ? _status.avg_service_us - 5000 : _status.avg_service_us;
-        if (serial_time_us == 0)
-            return;
-
-        uint estimated = avg_bytes * 11 * (1_000_000 / serial_time_us);
-
-        // snap to nearest standard baud rate
-        static immutable uint[8] standard_bauds = [1_200, 2_400, 4_800, 9_600, 19_200, 38_400, 57_600, 115_200];
-        uint closest = standard_bauds[0];
-        uint min_diff = uint.max;
-        foreach (baud; standard_bauds)
-        {
-            uint diff = estimated > baud ? estimated - baud : baud - estimated;
-            if (diff < min_diff)
-            {
-                min_diff = diff;
-                closest = baud;
-            }
-        }
-
-        _estimated_baud = closest;
-        _baud_estimated = true;
-
-        // recompute timeouts from estimated baud (but keep gap=0 for TCP)
-        compute_timing(closest);
-        _gap_time_us = 0;
-
-        // TCP bridges add network latency on top of serial time;
-        // increase transport timeout to avoid premature eviction
-        _request_timeout = _request_timeout * 3 / 2;
-
-        _queue.set_queue_timeout(_queue_timeout.msecs);
-        _queue.set_transport_timeout(_request_timeout.msecs);
-
-        update_link_speed();
-
-        log.info("estimated remote baud rate: ", closest);
-    }
-
     void update_link_speed()
     {
         import router.stream.serial : SerialStream;
 
-        // across a bridge the far-side serial bus is the bottleneck and the transport rate would wildly
-        // overstate it, so report only a baud we were told or measured; native Modbus/TCP has no serial
-        // segment, and there the transport rate is the honest answer
+        // RTU over anything but our own serial port crosses a bridge to a bus whose rate we do not know, and
+        // the transport rate would wildly overstate it; native Modbus/TCP has no serial segment to slow it
         if (auto serial = dyn_cast!SerialStream(_stream))
             set_link_speed(serial.baud_rate);
         else if (_protocol != ModbusProtocol.tcp)
-            set_link_speed(_user_baud != 0 ? _user_baud : _estimated_baud);
+            set_link_speed(0);
         else if (Stream s = active_stream())
             set_link_speed(s.tx_link_speed, s.rx_link_speed);
         else
@@ -984,13 +952,11 @@ private:
 
         // if we are the bus master, then we can only receive responses...
         ModbusFrameType type = _is_bus_master ? ModbusFrameType.response : frame_info.frame_type;
-        if (type == ModbusFrameType.unknown && _expect_message_type != ModbusFrameType.unknown)
+        if (type == ModbusFrameType.unknown)
         {
-            // if we haven't seen a packet for longer than the timeout interval, then we can't trust our guess
-            if (recvTime - _last_receive_event > _request_timeout.msecs)
-                _expect_message_type = ModbusFrameType.unknown;
-            else
-                type = _expect_message_type;
+            // a frame that could be either is a request, unless it answers the last one in time
+            const bool in_time = recvTime - _last_receive_event <= _request_timeout.msecs;
+            type = in_time && answers_request(frame_info.address, message) ? ModbusFrameType.response : ModbusFrameType.request;
         }
 
         _last_receive_event = recvTime;
@@ -1007,7 +973,7 @@ private:
                 // master iface: incoming = response from a slave we polled
                 if (!map)
                 {
-                    log.debug_("rx-drop: unknown local address ", frame_info.address, " on bus ", name[]);
+                    log.debug_("rx-drop: unknown local address ", frame_info.address);
                     add_rx_drop();
                     return;
                 }
@@ -1033,75 +999,25 @@ private:
 
         if (_is_bus_master)
         {
-            if (!_support_simultaneous_requests)
+            ubyte tag;
+            PendingModbus* pm = find_request(frame_info, tag);
+            if (!pm || pm.local_server_address != frame_info.address || !validate_response_length(*pm, message))
             {
-                ubyte matched_tag;
-                PendingModbus* pm = find_request(frame_info, matched_tag);
-                if (pm is null)
-                {
-                    log.debug_("rx-drop: response but no in-flight request");
-                    add_rx_drop();
-                    return;
-                }
-
-                if (pm.local_server_address != frame_info.address)
-                {
-                    log.debug_("rx-drop: address mismatch (got ", frame_info.address, " expected ", pm.local_server_address, ")");
-                    add_rx_drop();
-                }
-                else if (!validate_response_length(*pm, message))
-                {
-                    log.debug_("rx-drop: response length mismatch (late response after timeout?)");
-                    add_rx_drop();
-                }
-                else
-                {
-                    hdr.src_address = address;
-                    hdr.dst_address = pm.request_from_address;
-                    hdr.sequence_number = pm.sequence_number;
-                    incoming_packet(&p.packet);
-                    _queue.complete(matched_tag, MessageState.complete);
-                }
-
-                send_queued_messages();
+                log.debug_("rx-drop: response from ", frame_info.address, " matches no request in flight");
+                add_rx_drop();
             }
             else
             {
-                if (!frame_info.has_sequence_number)
-                    assert(false);
-
-                ubyte tag;
-                PendingModbus* pm = find_request(frame_info, tag);
-
-                if (pm !is null && pm.local_server_address == frame_info.address)
-                {
-                    hdr.src_address = address;
-                    hdr.dst_address = pm.request_from_address;
-                    hdr.sequence_number = pm.sequence_number;
-                    incoming_packet(&p.packet);
-                    _queue.complete(tag, MessageState.complete);
-                }
-                else
-                {
-                    log.debug_("rx-drop: no pending match for addr=", frame_info.address, " tag=", tag);
-                    add_rx_drop();
-                }
-
-                send_queued_messages();
+                hdr.src_address = address;
+                hdr.dst_address = pm.request_from_address;
+                hdr.sequence_number = pm.sequence_number;
+                incoming_packet(&p.packet);
+                _queue.complete(tag, MessageState.complete);
             }
+            send_queued_messages();
         }
         else
         {
-            if (type != ModbusFrameType.request)
-            {
-                if (type == ModbusFrameType.unknown)
-                {
-                    log.debug_("rx-drop: unknown modbus frame type, can't dispatch");
-                    add_rx_drop();
-                    return;
-                }
-            }
-
             hdr.src_address = type == ModbusFrameType.request ? _master_address : address;
             hdr.dst_address = type == ModbusFrameType.request ? address : _master_address;
 
@@ -1114,10 +1030,22 @@ private:
             }
             hdr.sequence_number = seq;
 
-            incoming_packet(&p.packet);
+            // nobody answers a broadcast
+            _awaited_function = type == ModbusFrameType.request && frame_info.address != 0 ? cast(ubyte)frame_info.function_code : 0;
+            _awaited_address = frame_info.address;
+            _awaited_crc = message.modbus_crc();
 
-            _expect_message_type = type == ModbusFrameType.request ? ModbusFrameType.response : ModbusFrameType.request;
+            incoming_packet(&p.packet);
         }
+    }
+
+    bool answers_request(ubyte address, const(void)[] message) const
+    {
+        const ubyte f = (cast(const(ubyte)[])message)[0];
+        if (f != _awaited_function || address != _awaited_address)
+            return false;
+        const bool echoes = f == FunctionCode.write_single_coil || f == FunctionCode.write_single_register || f == FunctionCode.mask_write_register;
+        return !echoes || message.modbus_crc() == _awaited_crc;
     }
 }
 
@@ -1127,13 +1055,10 @@ private:
 struct ModbusFrameInfo
 {
     bool has_sequence_number;
-    bool has_crc;
     ushort sequence_number;
-    ushort crc;
     ModbusFrameType frame_type = ModbusFrameType.unknown;
     ubyte address;
     FunctionCode function_code;
-    ExceptionCode exception_code = ExceptionCode.none;
 }
 
 __gshared immutable ushort[25] function_lens = [
@@ -1142,6 +1067,19 @@ __gshared immutable ushort[25] function_lens = [
     0x0667, 0x2302, 0xFFFF, 0xFFFF, 0x3232, 0x3232, 0x0808, 0x23AB,
     0x3404
 ];
+
+// the lengths of a request and a response, from the address to the last byte before the CRC
+void frame_lengths(const(ubyte)[] data, ushort fn_data, out ubyte request, out ubyte response)
+{
+    request = fn_data & 0xF;
+    ubyte req_extra = (fn_data >> 4) & 0xF;
+    response = (fn_data >> 8) & 0xF;
+    ubyte res_extra = fn_data >> 12;
+    if (req_extra && req_extra < data.length)
+        request += data[req_extra];
+    if (res_extra && res_extra < data.length)
+        response += data[res_extra];
+}
 
 int parse_frame(const(ubyte)[] data, out ModbusFrameInfo frame_info)
 {
@@ -1177,14 +1115,12 @@ int parse_frame(const(ubyte)[] data, out ModbusFrameInfo frame_info)
     if (fn_data == 0) // @unlikely
         return 0;
     frame_info.function_code = fc;
-    frame_info.has_crc = true;
 
     // exceptions are always 3 bytes
     ubyte req_length = void;
     ubyte res_length = void;
     if (f & 0x80) // @unlikely
     {
-        frame_info.exception_code = cast(ExceptionCode)data[2];
         frame_info.frame_type = ModbusFrameType.response;
         req_length = 3;
         res_length = 3;
@@ -1201,15 +1137,7 @@ int parse_frame(const(ubyte)[] data, out ModbusFrameInfo frame_info)
     // if the function code can determine the length...
     else if (fn_data != 0xFFFF) // @likely
     {
-        // TODO: we can instead load these bytes separately if the bit-shifting is worse than loads...
-        req_length = fn_data & 0xF;
-        ubyte req_extra = (fn_data >> 4) & 0xF;
-        res_length = (fn_data >> 8) & 0xF;
-        ubyte res_extra = fn_data >> 12;
-        if (req_extra && req_extra < data.length)
-            req_length += data[req_extra];
-        if (res_extra)
-            res_length += data[res_extra];
+        frame_lengths(data, fn_data, req_length, res_length);
     }
     else
     {
@@ -1217,9 +1145,9 @@ int parse_frame(const(ubyte)[] data, out ModbusFrameInfo frame_info)
 
         // realistically, this is almost always a result of stream corruption...
         // and the implementation is quite a lot of code!
-        const(ubyte)[] message = crawl_for_rtu(data, &frame_info.crc);
+        const(ubyte)[] message = crawl_for_rtu(data);
         if (message != null)
-            return cast(int)message.length;
+            return cast(int)message.length - 2;
         return 0;
     }
 
@@ -1250,13 +1178,11 @@ int parse_frame(const(ubyte)[] data, out ModbusFrameInfo frame_info)
             if ((crc2 >> 16) == (data[smaller_length] | cast(ushort)data[smaller_length + 1] << 8))
             {
                 frame_info.frame_type = smaller_type;
-                frame_info.crc = crc2 >> 16;
                 return smaller_length;
             }
             if ((crc2 & 0xFFFF) == (data[length] | cast(ushort)data[length + 1] << 8))
             {
                 frame_info.frame_type = type;
-                frame_info.crc = crc2 & 0xFFFF;
                 return length;
             }
             return 0;
@@ -1277,7 +1203,6 @@ int parse_frame(const(ubyte)[] data, out ModbusFrameInfo frame_info)
 
     if (crc == (data[req_length] | cast(ushort)data[req_length + 1] << 8))
     {
-        frame_info.crc = crc;
         return req_length;
     }
 
@@ -1285,27 +1210,96 @@ int parse_frame(const(ubyte)[] data, out ModbusFrameInfo frame_info)
 }
 
 
-size_t parse_rtu(const(ubyte)[] data, out const(void)[] message, out ModbusFrameInfo frame_info)
+// `detecting`: noise may look like the start of a frame, so also accept a whole frame behind it that only frames follow
+size_t parse_rtu(const(ubyte)[] data, out const(void)[] message, out ModbusFrameInfo frame_info, bool detecting = false)
 {
     if (data.length < 4)
         return 0;
 
     // the stream might have corruption or noise, RTU frames could be anywhere, so we'll scan forward searching for the next frame...
-    size_t offset = 0;
-    for (; offset < data.length - 4; ++offset)
+    bool incomplete = false;
+    for (size_t offset = 0; offset < data.length - 4; ++offset)
     {
         int length = parse_frame(data[offset .. data.length], frame_info);
         if (length < 0)
-            return 0;
-        if (length == 0)
+        {
+            if (!detecting)
+                return 0;
+            incomplete = true;
+        }
+        if (length <= 0 || (incomplete && !only_rtu_follows(data[offset + length + 2 .. $])))
             continue;
 
         message = data[offset + 1 .. offset + length];
         return offset + length + 2;
     }
 
-    // no packet was found in the stream... how odd!
     return 0;
+}
+
+bool only_rtu_follows(const(ubyte)[] data)
+{
+    while (data.length >= 4)
+    {
+        ModbusFrameInfo info;
+        int length = parse_frame(data, info);
+        if (length <= 0)
+            return length < 0;
+        data = data[length + 2 .. $];
+    }
+    return true;
+}
+
+// with no CRC to go by, a frame behind noise must be as long as its function says, and only such frames may follow it
+size_t find_tcp(const(ubyte)[] data, out const(void)[] message, out ModbusFrameInfo frame_info)
+{
+    if (size_t taken = parse_tcp(data, message, frame_info))
+        return taken;
+    foreach (offset; 1 .. data.length)
+    {
+        const(ubyte)[] rest = data[offset .. $];
+        int length = tcp_length(rest);
+        if (length <= 0)
+            continue;
+        while (length > 0 && rest.length)
+        {
+            rest = rest[length .. $];
+            length = tcp_length(rest, true);
+        }
+        if (length != 0)
+            return offset + parse_tcp(data[offset .. $], message, frame_info);
+    }
+    return 0;
+}
+
+// the length of the frame that starts the data, 0 if none does, or -1 if more data must tell
+// `following`: behind another frame, the header is enough for a function that does not tell its length
+int tcp_length(const(ubyte)[] data, bool following = false)
+{
+    import urt.util : min;
+
+    foreach (b; data[0 .. min(data.length, 5)][min(data.length, 2) .. $])
+    {
+        if (b != 0)
+            return 0;
+    }
+    if (data.length > 5 && (data[5] < 2 || data[5] == 255))
+        return 0;
+    if (data.length < 8)
+        return -1;
+    const ubyte f = data[7];
+    const ushort fn_data = f & 0x80 ? 0x0303 : f < function_lens.length ? function_lens[f] : 0;
+    const bool variable = fn_data == 0 || fn_data == 0xFFFF;
+    if (variable && (!following || f == 0))
+        return 0;
+    const uint length = 6 + data[5];
+    if (data.length < length)
+        return -1;
+    if (variable)
+        return length;
+    ubyte request, response;
+    frame_lengths(data[6 .. length], fn_data, request, response);
+    return data[5] == request || data[5] == response ? length : 0;
 }
 
 size_t parse_tcp(const(ubyte)[] data, out const(void)[] message, out ModbusFrameInfo frame_info)
@@ -1319,7 +1313,7 @@ size_t parse_tcp(const(ubyte)[] data, out const(void)[] message, out ModbusFrame
         return 0;
 
     ushort len = data[4..6].bigEndianToNative!ushort;
-    if (len < 2) // must have at least unit ID + function code
+    if (len < 2 || len > 254) // unit ID + a PDU of 1 to 253 bytes
         return 0;
 
     const size_t frame_length = 6 + len;
@@ -1330,23 +1324,71 @@ size_t parse_tcp(const(ubyte)[] data, out const(void)[] message, out ModbusFrame
 
     frame_info.has_sequence_number = true;
     frame_info.sequence_number = data[0..2].bigEndianToNative!ushort;
-    frame_info.has_crc = false;
     frame_info.address = data[6];
     frame_info.frame_type = ModbusFrameType.response;
 
     ubyte fn = data[7];
     frame_info.function_code = cast(FunctionCode)(fn & 0x7F);
-    if ((fn & 0x80) && len >= 3)
-        frame_info.exception_code = cast(ExceptionCode)data[8];
 
     message = data[7 .. frame_length]; // PDU only (skips unit ID)
     return frame_length;
 }
 
-size_t parse_ascii(const(ubyte)[] data, out const(void)[] message, out ModbusFrameInfo frame_info)
+static if (!is_tiny)
 {
-    assert(false);
-    return 0;
+    // ':', two digits for each of the address, 253 PDU bytes and the LRC, then CR LF
+    enum uint max_ascii_frame = 1 + 2 * 255 + 2;
+
+    // decodes the message in place, over the digits of the frame it takes
+    size_t parse_ascii(ubyte[] data, out const(void)[] message, out ModbusFrameInfo frame_info)
+    {
+        static ubyte digit(ubyte c)
+            => cast(ubyte)((c & 0xF) + (c >> 6) * 9);
+
+        for (size_t start = 0; start < data.length; ++start)
+        {
+            if (data[start] != ':')
+                continue;
+            ubyte[] text = data[start + 1 .. $];
+            size_t digits = 0;
+            while (digits < text.length && is_hex(text[digits]))
+                ++digits;
+            if (digits < 6 || digits > max_ascii_frame - 3 || (digits & 1) || text.length < digits + 2)
+                continue;
+            if (text[digits] != '\r' || text[digits + 1] != '\n')
+                continue;
+
+            ubyte lrc = 0;
+            for (size_t i = 0; i < digits; i += 2)
+                lrc += digit(text[i]) << 4 | digit(text[i + 1]);
+            const ubyte address = cast(ubyte)(digit(text[0]) << 4 | digit(text[1]));
+            if (lrc != 0 || address >= 248)
+                continue;
+
+            const size_t length = digits / 2 - 1;
+            foreach (i; 0 .. length)
+                text[i] = cast(ubyte)(digit(text[2 * i]) << 4 | digit(text[2 * i + 1]));
+
+            const ubyte f = text[1];
+            const ushort fn_data = f & 0x80 ? 0 : f < function_lens.length ? function_lens[f] : 0;
+            if (f & 0x80)
+                frame_info.frame_type = ModbusFrameType.response;
+            else if (fn_data != 0 && fn_data != 0xFFFF)
+            {
+                ubyte request, response;
+                frame_lengths(text[0 .. length], fn_data, request, response);
+                if (request != response && length == request)
+                    frame_info.frame_type = ModbusFrameType.request;
+                else if (request != response && length == response)
+                    frame_info.frame_type = ModbusFrameType.response;
+            }
+            frame_info.address = address;
+            frame_info.function_code = cast(FunctionCode)(f & 0x7F);
+            message = text[1 .. length];
+            return start + 1 + digits + 2;
+        }
+        return 0;
+    }
 }
 
 inout(ubyte)[] crawl_for_rtu(inout(ubyte)[] data, ushort* rcrc = null)
@@ -1519,7 +1561,7 @@ unittest
             request.init!ModbusFrame(read[]);
             int tag = iface._queue.enqueue(&request.packet, &iface.on_frame_complete);
             assert(tag > 0);
-            iface._pending[cast(ubyte)tag] = ModbusInterface.PendingModbus(local_server_address: unit, callback: &probe.status);
+            iface._pending ~= ModbusInterface.PendingModbus(local_server_address: unit, tag: cast(ubyte)tag, callback: &probe.status);
             return cast(ubyte)tag;
         }
 
@@ -1535,14 +1577,14 @@ unittest
         assert(iface._queue.find_in_flight(live));
 
         reply(0x0100 | live, 0);
-        assert(probe.delivered == 0 && live in iface._pending);
+        assert(probe.delivered == 0 && iface.pending(live));
 
         ubyte queued = submit(0);
         reply(queued, 0);
-        assert(probe.delivered == 0 && probe.state[queued] != MessageState.complete && queued in iface._pending);
+        assert(probe.delivered == 0 && probe.state[queued] != MessageState.complete && iface.pending(queued));
 
         reply(live, 0);
-        assert(probe.delivered == 1 && probe.state[live] == MessageState.complete && live !in iface._pending);
+        assert(probe.delivered == 1 && probe.state[live] == MessageState.complete && !iface.pending(live));
         assert(iface._queue.find_in_flight(queued));
         reply(queued, 0);
         assert(probe.delivered == 2 && probe.state[queued] == MessageState.complete);
@@ -1552,7 +1594,7 @@ unittest
         iface.send_queued_messages();
         reply(other, 0);
         assert(probe.delivered == 2 && probe.state[other] == MessageState.in_flight);
-        assert(iface._queue.find_in_flight(other) && other in iface._pending);
+        assert(iface._queue.find_in_flight(other) && iface.pending(other));
         iface._queue.complete(other);
         assert(probe.state[other] == MessageState.complete && iface._pending.empty);
 
@@ -1561,4 +1603,318 @@ unittest
         Collection!BaseInterface().update_all();
         Collection!Stream().update_all();
     }
+}
+
+unittest
+{
+    import router.stream.memory : MemoryMode, MemoryStream;
+
+    static struct Receiver
+    {
+        uint count;
+        ubyte[260] pdus;
+        size_t length;
+    nothrow @nogc:
+        void packet(const(Packet)* p, BaseInterface, PacketDirection, void*)
+        {
+            ++count;
+            const(ubyte)[] pdu = cast(const(ubyte)[])p.data;
+            pdus[length .. length + pdu.length] = pdu[];
+            length += pdu.length;
+        }
+    }
+
+    static void receive(ModbusProtocol expected, uint count, const(ubyte)[] pdus, scope const(ubyte)[][] reads...)
+    {
+        MemoryStream wire = Collection!MemoryStream().alloc("modbus-noise-wire");
+        Collection!MemoryStream().add(wire);
+        wire.tx_mode = MemoryMode.dynamic;
+        ModbusInterface iface = Collection!ModbusInterface().alloc("modbus-noise");
+        Collection!ModbusInterface().add(iface);
+        iface.stream = wire;
+        Collection!Stream().update_all();
+        Collection!BaseInterface().update_all();
+        Receiver receiver;
+        iface.subscribe(&receiver.packet, PacketFilter(type: PacketType.modbus));
+        foreach (read; reads)
+            iface.incoming_bytes(wire, read, getTime());
+        assert(iface.protocol == expected);
+        assert(receiver.count == count && receiver.pdus[0 .. receiver.length] == pdus);
+        assert(count == 0 || iface._tail.length == 0);
+        iface.destroy();
+        wire.destroy();
+        Collection!BaseInterface().update_all();
+        Collection!Stream().update_all();
+    }
+
+    static immutable ubyte[8] rtu = [1, 3, 0, 0, 0, 1, 0x84, 0x0A];
+    static immutable ubyte[12] tcp = [0, 9, 0, 0, 0, 6, 1, 3, 0, 0, 0, 1];
+    static immutable ubyte[10] pdus = [3, 0, 0, 0, 1, 3, 0, 0, 0, 1];
+    static immutable ubyte[][5] noise = [[0x55], [0x55, 0xAA, 0x01], [0x55, 0xAA, 0x01, 0xFF, 0x7E], [0x11, 0x03, 0x7F], [0, 0, 0, 0, 0, 0, 0, 0, 0]];
+    ubyte[300] buffer;
+    foreach (junk; noise)
+    {
+        receive(ModbusProtocol.unknown, 0, null, junk);
+        foreach (tcp_frame; [false, true])
+        {
+            const(ubyte)[] frame = tcp_frame ? tcp[] : rtu[];
+            ModbusProtocol expected = tcp_frame ? ModbusProtocol.tcp : ModbusProtocol.rtu;
+            buffer[0 .. junk.length] = junk;
+            foreach (count; 1 .. 3)
+            {
+                size_t length = junk.length + count * frame.length;
+                buffer[length - frame.length .. length] = frame;
+                receive(expected, count, pdus[0 .. count * 5], buffer[0 .. length]);
+                foreach (split; 1 .. length)
+                    receive(expected, count, pdus[0 .. count * 5], buffer[0 .. split], buffer[split .. length]);
+                foreach (split; 1 .. frame.length)
+                    receive(expected, count, pdus[0 .. count * 5], junk, buffer[junk.length .. length - split], buffer[length - split .. length]);
+            }
+        }
+    }
+
+    // a frame with a function that does not tell its length may follow the recovered one
+    static immutable ubyte[24] mixed = [0x55, 0, 9, 0, 0, 0, 6, 1, 3, 0, 0, 0, 1, 0, 10, 0, 0, 0, 5, 1, 0x2B, 0x0E, 1, 0];
+    static immutable ubyte[9] mixed_pdus = [3, 0, 0, 0, 1, 0x2B, 0x0E, 1, 0];
+    receive(ModbusProtocol.tcp, 2, mixed_pdus, mixed);
+    foreach (split; 1 .. mixed.length)
+        receive(ModbusProtocol.tcp, 2, mixed_pdus, mixed[0 .. split], mixed[split .. $]);
+
+    // a long response split anywhere arrives whole
+    static immutable ubyte[3] head = [1, 3, 250];
+    buffer[0 .. 3] = head[];
+    foreach (i, ref b; buffer[3 .. 253])
+        b = cast(ubyte)(i * 7);
+    buffer[253 .. 255][0 .. 2] = buffer[0 .. 253].modbus_crc().nativeToLittleEndian;
+    foreach (split; 1 .. 255)
+        receive(ModbusProtocol.rtu, 1, buffer[1 .. 253], buffer[0 .. split], buffer[split .. 255]);
+}
+
+unittest
+{
+    // a function whose length only the CRC tells: no part of the CRC is delivered, nor the next frame's start eaten
+    ubyte[15] data = [1, 0x2B, 0x0E, 1, 0, 0, 0, 1, 3, 0, 0, 0, 1, 0x84, 0x0A];
+    data[5 .. 7][0 .. 2] = data[0 .. 5].modbus_crc().nativeToLittleEndian;
+    const(void)[] message;
+    ModbusFrameInfo info;
+    assert(parse_rtu(data[], message, info) == 7 && message == data[1 .. 5]);
+    assert(parse_rtu(data[7 .. $], message, info) == 8 && message == data[8 .. 13]);
+}
+
+static if (!is_tiny)
+unittest
+{
+    import router.stream.memory : MemoryMode, MemoryStream;
+
+    // the read request and its LRC are the worked example of the Modbus over serial line specification
+    static immutable ubyte[] request = cast(immutable(ubyte)[])":010300000001FB\r\n";
+    static immutable ubyte[5] request_pdu = [3, 0, 0, 0, 1];
+    static immutable ubyte[2] exception_pdu = [0x83, 2];
+
+    ubyte[64] buffer = void;
+    const(void)[] message;
+    ModbusFrameInfo info;
+    size_t parse(scope const(char)[] text)
+    {
+        buffer[0 .. text.length] = cast(const(ubyte)[])text;
+        return parse_ascii(buffer[0 .. text.length], message, info);
+    }
+    assert(parse(":010300000001FB\r\n") == 17 && message == request_pdu[] && info.address == 1);
+    assert(info.frame_type == ModbusFrameType.request && info.function_code == FunctionCode.read_holding_registers);
+    assert(parse(":010304000a000be3\r\n") == 19 && info.frame_type == ModbusFrameType.response && message.length == 6);
+    assert(parse(":0183027A\r\n") == 11 && info.frame_type == ModbusFrameType.response && message == exception_pdu[]);
+    assert(parse("x:0103:010300000001FB\r\n") == 23 && message == request_pdu[]);
+    static immutable string[7] bad_frames = [":010300000001FC\r\n", ":010300000001FB\n\n", ":01030000001FB\r\n", ":F8030000000104\r\n", ":01FF\r\n", "010300000001FB\r\n", ":\r\n"];
+    foreach (bad; bad_frames)
+        assert(parse(bad) == 0);
+
+    static struct Receiver
+    {
+        uint count;
+        ubyte[253] pdu;
+        size_t length;
+    nothrow @nogc:
+        void packet(const(Packet)* p, BaseInterface, PacketDirection, void*)
+        {
+            ++count;
+            length = p.data.length;
+            pdu[0 .. length] = cast(const(ubyte)[])p.data;
+        }
+    }
+
+    // what is sent arrives, whether the framing is set or detected, and wherever the bytes are split
+    ubyte[253] largest = void;
+    largest[0] = 3;
+    largest[1] = 250;
+    foreach (i, ref b; largest[2 .. $])
+        b = cast(ubyte)(i * 7);
+    const(ubyte)[][3] pdus = [request_pdu[], largest[0 .. 252], largest[]];
+    foreach (pdu; pdus)
+    {
+        foreach (detect; [false, true])
+        {
+            MemoryStream wire = Collection!MemoryStream().alloc("modbus-ascii-wire");
+            Collection!MemoryStream().add(wire);
+            wire.tx_mode = MemoryMode.dynamic;
+            ModbusInterface iface = Collection!ModbusInterface().alloc("modbus-ascii");
+            Collection!ModbusInterface().add(iface);
+            iface.protocol = ModbusProtocol.ascii;
+            iface.stream = wire;
+            Collection!Stream().update_all();
+            Collection!BaseInterface().update_all();
+            Receiver receiver;
+            iface.subscribe(&receiver.packet, PacketFilter(type: PacketType.modbus));
+
+            StackPacket packet;
+            packet.init!ModbusFrame(pdu);
+            assert(iface.frame_and_send(1, packet_keep(&packet.packet, modbus_frame_headroom)) >= 0);
+            Collection!Stream().update_all();
+            Array!ubyte sent;
+            sent ~= cast(const(ubyte)[])wire.captured;
+            assert(sent.length == 2 * pdu.length + 7);
+            assert(pdu.length != 5 || sent[] == request);
+
+            foreach (split; 0 .. sent.length)
+            {
+                if (detect)
+                    iface._protocol = ModbusProtocol.unknown;
+                iface._awaited_function = 0;
+                receiver.count = 0;
+                iface.incoming_bytes(wire, "\r\n:01", getTime());
+                iface.incoming_bytes(wire, sent[0 .. split], getTime());
+                iface.incoming_bytes(wire, sent[split .. $], getTime());
+                assert(iface.protocol == ModbusProtocol.ascii && iface._tail.length == 0);
+                assert(receiver.count == 1 && receiver.pdu[0 .. receiver.length] == pdu);
+            }
+            iface.destroy();
+            wire.destroy();
+            Collection!BaseInterface().update_all();
+            Collection!Stream().update_all();
+        }
+    }
+}
+
+unittest
+{
+    import router.stream.memory : MemoryMode, MemoryStream;
+
+    // a write and its reply look the same: a server takes each write as a request, a listener sees who sent what
+    static struct Peer
+    {
+        ModbusInterface iface;
+        bool serve;
+        uint requests, responses;
+    nothrow @nogc:
+        void packet(const(Packet)* p, BaseInterface, PacketDirection, void*)
+        {
+            ref const ModbusFrame hdr = p.hdr!ModbusFrame();
+            if (hdr.type == ModbusFrameType.response)
+                ++responses;
+            else
+            {
+                assert(hdr.type == ModbusFrameType.request && hdr.dst_address == 1);
+                ++requests;
+                if (serve)
+                {
+                    Packet* reply = alloc_packet!ModbusFrame(p.data.length, modbus_frame_headroom);
+                    (cast(ubyte[])reply.payload)[] = cast(const(ubyte)[])p.data;
+                    ref ModbusFrame r = reply.hdr!ModbusFrame();
+                    r = hdr;
+                    r.type = ModbusFrameType.response;
+                    r.src_address = hdr.dst_address;
+                    r.dst_address = hdr.src_address;
+                    assert(iface.forward(reply) >= 0);
+                }
+            }
+        }
+    }
+
+    static immutable ubyte[8] rtu_write = [1, 6, 0, 1, 0, 3, 0x98, 0x0B];
+    static immutable ubyte[8] rtu_other = [1, 6, 0, 2, 0, 3, 0x68, 0x0B];
+    static immutable ubyte[] ascii_write = cast(immutable(ubyte)[])":010600010003F5\r\n";
+    static immutable ubyte[] ascii_other = cast(immutable(ubyte)[])":010600020003F4\r\n";
+    const(ubyte)[][2][2] writes = [[rtu_write[], rtu_other[]], [ascii_write, ascii_other]];
+    foreach (framing, ref pair; writes)
+    {
+        static if (is_tiny)
+        {
+            if (framing == 1)
+                break;
+        }
+        foreach (serve; [false, true])
+        {
+            MemoryStream wire = Collection!MemoryStream().alloc("modbus-write-wire");
+            Collection!MemoryStream().add(wire);
+            wire.tx_mode = MemoryMode.dynamic;
+            ModbusInterface iface = Collection!ModbusInterface().alloc("modbus-write");
+            Collection!ModbusInterface().add(iface);
+            iface.protocol = cast(ModbusProtocol)(framing * 2);
+            iface.stream = wire;
+            Collection!Stream().update_all();
+            Collection!BaseInterface().update_all();
+            Peer peer = Peer(iface, serve);
+            iface.subscribe(&peer.packet, PacketFilter(type: PacketType.modbus, direction: PacketDirection.incoming));
+
+            MonoTime now = getTime();
+            if (serve)
+            {
+                // the first frame, the same again at once, and after a silence
+                foreach (i, pause; [0, 10, 60_000])
+                {
+                    now += pause.msecs;
+                    iface.incoming_bytes(wire, pair[0], now);
+                    assert(peer.requests == i + 1 && peer.responses == 0);
+                    Collection!Stream().update_all();
+                    assert(wire.captured.length == (i + 1) * pair[0].length && wire.captured[$ - pair[0].length .. $] == pair[0]);
+                }
+            }
+            else
+            {
+                iface.incoming_bytes(wire, pair[0], now);
+                iface.incoming_bytes(wire, pair[0], now + 10.msecs);
+                assert(peer.requests == 1 && peer.responses == 1);
+                // unanswered, then a different write, its reply, and a retry after a silence
+                iface.incoming_bytes(wire, pair[0], now + 20.msecs);
+                iface.incoming_bytes(wire, pair[1], now + 30.msecs);
+                assert(peer.requests == 3 && peer.responses == 1);
+                iface.incoming_bytes(wire, pair[1], now + 40.msecs);
+                assert(peer.requests == 3 && peer.responses == 2);
+                iface.incoming_bytes(wire, pair[0], now + 50.msecs);
+                iface.incoming_bytes(wire, pair[0], now + 60_000.msecs);
+                assert(peer.requests == 5 && peer.responses == 2);
+            }
+            iface.destroy();
+            wire.destroy();
+            Collection!BaseInterface().update_all();
+            Collection!Stream().update_all();
+        }
+    }
+}
+
+version (Tiny)
+unittest
+{
+    import urt.variant : Variant;
+    import manager.console.collection_commands : add_collection_commands;
+    import manager.console.console : Console;
+    import manager.console.session : Session, StringSession;
+    import router.stream.memory : MemoryStream;
+
+    Console* console = alloc!Console(null, StringLit!"test.modbus-config");
+    scope(exit) free(console);
+    add_collection_commands(*console, console.create_scope(ModbusInterface.path), Collection!ModbusInterface()._base);
+    StringSession session = console.createSession!StringSession();
+    MemoryStream wire = Collection!MemoryStream().alloc("modbus-config-wire");
+    Collection!MemoryStream().add(wire);
+
+    Variant result;
+    console.execute(session, "/interface/modbus add name=modbus-old stream=modbus-config-wire protocol=ascii", result);
+    assert(session.getOutput().contains("protocol=ascii"));
+    assert(!Collection!ModbusInterface().get("modbus-old"));
+
+    wire.destroy();
+    console.destroy_session(session);
+    Collection!Session().update_all();
+    Collection!BaseInterface().update_all();
+    Collection!Stream().update_all();
 }
