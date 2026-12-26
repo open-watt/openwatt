@@ -113,7 +113,7 @@ nothrow @nogc:
             return;
         if (node.scan_in_progress)
             node.woke_during_scan = true;
-        else if (node.retry_after != MonoTime())
+        else if (node.retry_after == wake_only)
         {
             node.retry_after = MonoTime();
             version (DebugZigbeeController)
@@ -1306,6 +1306,15 @@ private:
         return true;
     }
 
+    static MonoTime next_attempt(ref const NodeMap node, MonoTime now)
+    {
+        if (node.desc.type != NodeType.sleepy_end_device)
+            return now + (2u << node.interview_failures).seconds;
+        // it cannot be reached on a schedule, so a timed retry only spends airtime talking
+        // at something asleep; the next thing we hear from it is the only useful moment
+        return node.woke_during_scan ? MonoTime() : wake_only;
+    }
+
     bool do_node_interview(NodeMap* node)
     {
         version (DebugZigbeeController)
@@ -1332,23 +1341,11 @@ private:
             if (progressed)
                 node.interview_failures = 0;
             node.interview_failures = cast(ubyte)min(node.interview_failures + 1, 5);
-            uint backoff_secs = 2u << node.interview_failures;
-            if (node.woke_during_scan)
-            {
-                node.retry_after = MonoTime();
-                backoff_secs = 0;
-            }
-            else if (node.desc.type == NodeType.sleepy_end_device)
-            {
-                // it cannot be reached on a schedule, so a timed retry only spends airtime talking
-                // at something asleep; the next thing we hear from it is the only useful moment
-                node.retry_after = wake_only;
-                backoff_secs = 0;
-            }
-            else
-                node.retry_after = getTime() + backoff_secs.seconds;
+            if (r == ZigbeeResult.success)
+                node.woke_during_scan = false; // it did answer, and would give the same answer again
+            node.retry_after = next_attempt(*node, getTime());
             version (DebugZigbeeController)
-                log.warningf("interview FAILED for device {0,04x}! result = {1} - {2} (retry in {3}s)", node.id, r, reason, backoff_secs);
+                log.warningf("interview FAILED for device {0,04x}! result = {1} - {2} (failure {3})", node.id, r, reason, node.interview_failures);
             return false;
         }
 
@@ -1524,7 +1521,6 @@ private:
         // for each endpoint...
         if (!(node.initialised & 0x10))
         {
-            bool support_extended_attributes = true;
             bool got_basic = false;
 
             foreach (ref ep; node.endpoints.values)
@@ -1541,64 +1537,47 @@ private:
                     req_buffer[2] = 0xFF;
 
                     ushort attr_id = 0;
+                    bool extended = true;
                     while (true)
                     {
                         req_buffer[0] = attr_id & 0xFF;
                         req_buffer[1] = attr_id >> 8;
 
                         // try request extended attributes first, then normal if that fails
-                        if (support_extended_attributes)
+                        ZCLCommand command = extended ? ZCLCommand.discover_attributes_extended : ZCLCommand.discover_attributes;
+                        r = try_thrice(() => _endpoint.zcl_request(node.id, ep.endpoint, ep.profile_id, c.cluster_id, command, 0, req_buffer[0..3], zcl_res, PCP.bk));
+                        if (r != ZigbeeResult.success)
+                            return fail("discover_attributes failed");
+                        if (zcl_res.hdr.command == ZCLCommand.default_response)
                         {
-                            r = try_thrice(() => _endpoint.zcl_request(node.id, ep.endpoint, ep.profile_id, c.cluster_id, ZCLCommand.discover_attributes_extended, 0, req_buffer[0..3], zcl_res, PCP.bk));
-                            if (r != ZigbeeResult.success)
-                                return fail("discover_attributes_extended failed");
-                            if (zcl_res.hdr.command == ZCLCommand.default_response)
-                            {
-                                if (zcl_res.message[1] != ZCLStatus.unsup_cluster_command)
-                                    return fail("unexpected default reaponse");
-                                support_extended_attributes = false;
-                            }
+                            if (!extended)
+                                break;
+                            extended = false;
+                            continue;
                         }
-                        if (!support_extended_attributes)
-                        {
-                            r = try_thrice(() => _endpoint.zcl_request(node.id, ep.endpoint, ep.profile_id, c.cluster_id, ZCLCommand.discover_attributes, 0, req_buffer[0..3], zcl_res, PCP.bk));
-                            if (r != ZigbeeResult.success)
-                                return fail("discover_attributes failed");
-                        }
+                        if (zcl_res.hdr.command != command + 1)
+                            return fail("got unexpected response");
 
-                        ref ZCLHeader hdr = zcl_res.hdr;
                         msg = zcl_res.message[];
                         if (msg.length < 1)
                             return fail("response too short");
                         bool complete = msg[0] != 0;
+                        uint next = attr_id;
 
-                        size_t offset = 1;
-                        if (hdr.command == ZCLCommand.discover_attributes_extended_response)
+                        size_t stride = extended ? 4 : 3;
+                        for (size_t offset = 1; offset + stride <= msg.length; offset += stride)
                         {
-                            for (; offset + 4 < msg.length; offset += 4)
-                            {
-                                attr_id = msg[offset..offset + 2][0..2].littleEndianToNative!ushort;
-                                ref NodeMap.Attribute attr = c.get_attribute(attr_id);
-                                attr.data_type = cast(ZCLDataType)msg[offset + 2];
-                                attr.access = cast(ZCLAccess)msg[offset + 3];
-                            }
+                            ushort id = msg[offset..offset + 2][0..2].littleEndianToNative!ushort;
+                            if (id >= next)
+                                next = id + 1;
+                            ref NodeMap.Attribute attr = c.get_attribute(id);
+                            attr.data_type = cast(ZCLDataType)msg[offset + 2];
+                            attr.access = extended ? cast(ZCLAccess)msg[offset + 3] : ZCLAccess.unknown;
                         }
-                        else if (hdr.command == ZCLCommand.discover_attributes_response)
-                        {
-                            for (; offset + 3 < msg.length; offset += 3)
-                            {
-                                attr_id = msg[offset..offset + 2][0..2].littleEndianToNative!ushort;
-                                ref NodeMap.Attribute attr = c.get_attribute(attr_id);
-                                attr.data_type = cast(ZCLDataType)msg[offset + 2];
-                                attr.access = ZCLAccess.unknown;
-                            }
-                        }
-                        else
-                            return fail("got unexpected response");
 
-                        if (complete)
+                        if (complete || next == attr_id || next > ushort.max)
                             break;
-                        ++attr_id;
+                        attr_id = cast(ushort)next;
                     }
 
                     // if we have a basic cluster, read basic info here so we have it as early as possible
@@ -1608,11 +1587,7 @@ private:
                         if (result == BasicReadResult.transport)
                             return fail("basic read failed");
                         if (result == BasicReadResult.malformed)
-                        {
-                            // Retrying the same bad reply within this wake window would spin.
-                            node.woke_during_scan = false;
                             return fail("invalid basic response");
-                        }
                         if (result == BasicReadResult.success)
                             node.initialised |= 0x80;
                         // a refusal leaves the default fingerprint; auto-create will report it
@@ -1830,6 +1805,201 @@ unittest
     controller.replay_known_attributes(node);
     assert(switch_observer.updates == 1 && switch_state.record_value().isFalse);
     assert(zone_observer.updates == 1 && zone_alarm.record_value().isTrue);
+}
+
+unittest
+{
+    ZigbeeController controller = alloc!ZigbeeController(CID(1));
+    scope(exit) free(controller);
+    NodeMap node;
+
+    // a device that is always awake waits out its backoff, whatever is heard from it meanwhile
+    MonoTime now = getTime();
+    node.desc.type = NodeType.router;
+    node.interview_failures = 1;
+    node.woke_during_scan = true;
+    node.retry_after = ZigbeeController.next_attempt(node, now);
+    assert(node.retry_after == now + 4.seconds);
+    controller.node_awake(&node);
+    assert(node.retry_after == now + 4.seconds);
+
+    // a sleepy one is tried again when it is next heard, or at once if that was during the attempt
+    node.desc.type = NodeType.sleepy_end_device;
+    assert(ZigbeeController.next_attempt(node, now) == MonoTime());
+    node.woke_during_scan = false;
+    node.retry_after = ZigbeeController.next_attempt(node, now);
+    assert(node.retry_after == wake_only);
+    controller.node_awake(&node);
+    assert(node.retry_after == MonoTime());
+}
+
+// a cluster that refuses one kind of discovery, or both, does not change how the next one is asked
+unittest
+{
+    import protocol.ezsp.client : EZSPClient;
+    import protocol.zigbee.coordinator : ZigbeeCoordinator;
+    import protocol.zigbee.iface : ZigbeeInterface;
+    import router.iface : BaseInterface, PacketDirection, PacketFilter;
+    import router.iface.packet;
+
+    static struct Request
+    {
+        ubyte endpoint;
+        ushort cluster;
+        ubyte command;
+        ushort start;
+    }
+
+    static struct Peer
+    {
+    nothrow @nogc:
+        Array!Request asked;
+        ubyte seq;
+        bool pending;
+
+        void request(const(Packet)* p, BaseInterface, PacketDirection, void*)
+        {
+            const(ubyte)[] data = cast(const(ubyte)[])p.data;
+            asked ~= Request(p.hdr!APSFrame.dst_endpoint, p.hdr!APSFrame.cluster_id, data[2], data[3 .. 5][0 .. 2].littleEndianToNative!ushort);
+            seq = data[1];
+            pending = true;
+        }
+    }
+
+    auto clients = Collection!EZSPClient();
+    auto client = clients.create("discovery", ObjectFlags.disabled);
+    scope(exit) free(client);
+    scope(exit) clients.remove(client);
+    client.hold_commands_for_test(true);
+    scope(exit) client.hold_commands_for_test(false);
+    auto radios = Collection!ZigbeeInterface();
+    auto radio = radios.create("discovery", ObjectFlags.disabled);
+    scope(exit) free(radio);
+    scope(exit) radios.remove(radio);
+    assert(radio.ezsp_client(client).succeeded);
+    auto coord = alloc!ZigbeeCoordinator(CID(3));
+    scope(exit) free(coord);
+    assert(coord.iface(radio).succeeded);
+    coord.set_test_pan(0x1234);
+    scope(exit) coord.set_test_pan(0xFFFF);
+    radio.set_test_running(true);
+    scope(exit) radio.set_test_running(false);
+    auto endpoints = Collection!ZigbeeEndpoint();
+    auto endpoint = endpoints.create("discovery", ObjectFlags.disabled);
+    scope(exit) free(endpoint);
+    scope(exit) endpoints.remove(endpoint);
+    assert(!endpoint.endpoint(ubyte(1)) && !endpoint.node(coord));
+    auto controller = alloc!ZigbeeController(CID(4));
+    scope(exit) free(controller);
+    controller._endpoint = endpoint;
+
+    void deliver(const(ubyte)[] message, ushort cluster, ubyte src_endpoint)
+    {
+        StackPacket p;
+        ref aps = p.init!APSFrame(message);
+        aps.type = APSFrameType.data;
+        aps.src = 42;
+        aps.src_endpoint = src_endpoint;
+        aps.dst_endpoint = 1;
+        aps.profile_id = 0x0104;
+        aps.cluster_id = cluster;
+        coord.receive_for_test(&p.packet);
+    }
+
+    Peer device;
+    radio.subscribe(&device.request, PacketFilter(type: PacketType.zigbee_aps, direction: PacketDirection.outgoing));
+    scope(exit) radio.unsubscribe(&device.request);
+
+    enum ushort identify = 3, groups = 4, scenes = 5, onoff = 6;
+    NodeMap node;
+    node.id = 42;
+    node.eui = EUI64(2, 1, 2, 3, 4, 5, 6, 12);
+    foreach (cluster; [identify, groups, onoff])
+        node.get_cluster(1, cluster);
+    foreach (cluster; [scenes, onoff])
+        node.get_cluster(2, cluster);
+    foreach (ref ep; node.endpoints.values)
+        ep.profile_id = 0x0104;
+    node.initialised = 0xCF; // only the attributes are left to discover
+
+    auto interview = async(&controller.do_node_interview, &node);
+    scope(exit) free_promise(interview);
+    while (!interview.finished)
+    {
+        assert(device.pending && device.asked.length <= 9);
+        device.pending = false;
+        const asked = device.asked[$ - 1];
+        const extended = asked.command == ZCLCommand.discover_attributes_extended;
+
+        ubyte[12] reply = [ 0x18, device.seq, cast(ubyte)(asked.command + 1), 1, 0, 0, ZCLDataType.boolean, ZCLAccess.read_report, 0, 0, 0, 0 ];
+        size_t length = 8;
+        if (asked.cluster == groups || (asked.cluster == identify && extended))
+        {
+            ubyte[3] refusal = [ ZCLCommand.default_response, asked.command, ZCLStatus.failure ];
+            reply[2 .. 5] = refusal;
+            length = 5;
+        }
+        else if (asked.cluster == identify)
+        {
+            // two pages, the first with two attributes
+            const last = device.asked.length > 2;
+            ubyte[7] page = [ last, last ? 2 : 0, 0, ZCLDataType.uint16, 1, 0, ZCLDataType.uint8 ];
+            reply[3 .. 10] = page;
+            length = last ? 7 : 10;
+        }
+        else if (asked.endpoint == 2)
+        {
+            // always more to come, but nothing is listed, or the same page is sent whatever was asked for
+            reply[3] = 0;
+            if (asked.cluster == scenes)
+                length = 4;
+        }
+
+        deliver(reply[0 .. length], asked.cluster, asked.endpoint);
+        async_update();
+    }
+
+    assert(interview.result && node.initialised == 0xFF);
+    enum ubyte plain = ZCLCommand.discover_attributes, with_access = ZCLCommand.discover_attributes_extended;
+    static immutable Request[9] expected = [
+        Request(1, identify, with_access), Request(1, identify, plain), Request(1, identify, plain, 2),
+        Request(1, groups, with_access), Request(1, groups, plain),
+        Request(1, onoff, with_access),
+        Request(2, scenes, with_access), Request(2, onoff, with_access), Request(2, onoff, with_access, 1)
+    ];
+    assert(device.asked[] == expected[]);
+    assert(node.get_cluster(1, identify).attributes.length == 3);
+    assert(node.get_attribute(1, identify, 1).data_type == ZCLDataType.uint8);
+    assert(node.get_attribute(1, identify, 2).access == ZCLAccess.unknown);
+    assert(node.get_cluster(1, groups).attributes.empty);
+    foreach (ubyte ep; 1 .. 3)
+        assert(node.get_attribute(ep, onoff, 0).access == ZCLAccess.read_report);
+
+    // a sleepy device heard during the attempt is asked again at once if a frame was lost, but not if its reply was bad
+    NodeMap sleepy;
+    sleepy.id = node.id;
+    sleepy.eui = node.eui;
+    sleepy.desc.type = NodeType.sleepy_end_device;
+    sleepy.get_cluster(3, identify);
+    sleepy.endpoints[3].profile_id = 0x0104;
+    foreach (lost; [false, true])
+    {
+        sleepy.initialised = 0xCF;
+        auto attempt = async(&controller.do_node_interview, &sleepy);
+        scope(exit) free_promise(attempt);
+        assert(device.asked[$ - 1] == Request(3, identify, with_access));
+        sleepy.woke_during_scan = true;
+        if (lost)
+            coord.abort_zcl_request(device.seq, ZigbeeResult.failed);
+        else
+        {
+            ubyte[3] cut_short = [ 0x18, device.seq, ZCLCommand.discover_attributes_extended_response ];
+            deliver(cut_short, identify, 3);
+        }
+        async_update();
+        assert(attempt.finished && !attempt.result);
+        assert(sleepy.retry_after == (lost ? MonoTime() : wake_only));
+    }
 }
 
 private:
