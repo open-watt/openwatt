@@ -36,10 +36,10 @@ alias SNMPClientErrorHandler = void delegate(SNMPClientErrorType err, ref PDU re
 final class SNMPClient : ActiveObject
 {
     alias Properties = AliasSeq!(Prop!("remote", remote),
-                                 Prop!("community", community),
-                                 Prop!("version", version_),
-                                 Prop!("timeout", timeout),
-                                 Prop!("retries", retries));
+                                 Prop!("community", community, Default!"public"),
+                                 Prop!("version", version_, Default!(SNMPVersion.v2c)),
+                                 Prop!("timeout", timeout, Default!(1.seconds)),
+                                 Prop!("retries", retries, Default!3));
 nothrow @nogc:
 
     ~this() {}

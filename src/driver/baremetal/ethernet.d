@@ -141,34 +141,34 @@ nothrow @nogc:
         apply_link_mode();
     }
 
-    alias CommonProperties = AliasSeq!(Prop!("device", device),
-                                       Prop!("port", port),
-                                       Prop!("phy", phy),
-                                       Prop!("phy-address", phy_address),
-                                       Prop!("mdc-gpio", mdc_gpio),
-                                       Prop!("mdio-gpio", mdio_gpio),
-                                       Prop!("phy-reset-gpio", phy_reset_gpio),
-                                       Prop!("clock-mode", clock_mode),
-                                       Prop!("clock-gpio", clock_gpio),
-                                       Prop!("promiscuous", promiscuous),
-                                       Prop!("flow-control", flow_control),
-                                       Prop!("speed", speed),
-                                       Prop!("full-duplex", full_duplex),
-                                       Prop!("auto-negotiate", auto_negotiate),
+    alias CommonProperties = AliasSeq!(Prop!("device", device, NoDefault),
+                                       Prop!("port", port, NoDefault),
+                                       Prop!("phy", phy, NoDefault),
+                                       Prop!("phy-address", phy_address, NoDefault),
+                                       Prop!("mdc-gpio", mdc_gpio, NoDefault),
+                                       Prop!("mdio-gpio", mdio_gpio, NoDefault),
+                                       Prop!("phy-reset-gpio", phy_reset_gpio, NoDefault),
+                                       Prop!("clock-mode", clock_mode, NoDefault),
+                                       Prop!("clock-gpio", clock_gpio, NoDefault),
+                                       Prop!("promiscuous", promiscuous, NoDefault),
+                                       Prop!("flow-control", flow_control, NoDefault),
+                                       Prop!("speed", speed, NoDefault),
+                                       Prop!("full-duplex", full_duplex, NoDefault),
+                                       Prop!("auto-negotiate", auto_negotiate, NoDefault),
                                        Prop!("duplex", duplex, "status"));
     static if (has_eth_pin_select)
-        alias PinSelectProperties = AliasSeq!(Prop!("tx-en-gpio", tx_en_gpio),
-                                              Prop!("txd0-gpio", txd0_gpio),
-                                              Prop!("txd1-gpio", txd1_gpio),
-                                              Prop!("crs-dv-gpio", crs_dv_gpio),
-                                              Prop!("rxd0-gpio", rxd0_gpio),
-                                              Prop!("rxd1-gpio", rxd1_gpio),
-                                              Prop!("clock-loopback-gpio", clock_loopback_gpio),
-                                              Prop!("hw-timestamp", hw_timestamp));
+        alias PinSelectProperties = AliasSeq!(Prop!("tx-en-gpio", tx_en_gpio, NoDefault),
+                                              Prop!("txd0-gpio", txd0_gpio, NoDefault),
+                                              Prop!("txd1-gpio", txd1_gpio, NoDefault),
+                                              Prop!("crs-dv-gpio", crs_dv_gpio, NoDefault),
+                                              Prop!("rxd0-gpio", rxd0_gpio, NoDefault),
+                                              Prop!("rxd1-gpio", rxd1_gpio, NoDefault),
+                                              Prop!("clock-loopback-gpio", clock_loopback_gpio, NoDefault),
+                                              Prop!("hw-timestamp", hw_timestamp, NoDefault));
     else
         alias PinSelectProperties = AliasSeq!();
     static if (has_eth_tx_checksum)
-        alias TxChecksumProperties = AliasSeq!(Prop!("tx-checksum", tx_checksum));
+        alias TxChecksumProperties = AliasSeq!(Prop!("tx-checksum", tx_checksum, NoDefault));
     else
         alias TxChecksumProperties = AliasSeq!();
     alias Properties = AliasSeq!(CommonProperties, PinSelectProperties, TxChecksumProperties);

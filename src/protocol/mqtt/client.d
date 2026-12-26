@@ -31,11 +31,11 @@ nothrow @nogc:
 final class MQTTClient : ActiveObject
 {
     alias Properties = AliasSeq!(Prop!("host", host),
-                                 Prop!("port", port),
-                                 Prop!("protocol-version", protocol_version),
+                                 Prop!("port", port, Default!1883),
+                                 Prop!("protocol-version", protocol_version, Default!(ProtocolLevel._3_1_1)),
                                  Prop!("client-id", client_id),
-                                 Prop!("clean-start", clean_start),
-                                 Prop!("keep-alive", keep_alive),
+                                 Prop!("clean-start", clean_start, Default!true),
+                                 Prop!("keep-alive", keep_alive, Default!60),
                                  Prop!("username", username),
                                  Prop!("password", password),
                                  Prop!("will-topic", will_topic),

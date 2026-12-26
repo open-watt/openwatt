@@ -115,14 +115,14 @@ final class CANInterface : BaseInterface
         alias Properties = AliasSeq!(Prop!("stream", stream),
                                      Prop!("protocol", protocol),
                                      Prop!("adapter", adapter),
-                                     Prop!("baud-rate", baud_rate),
+                                     Prop!("baud-rate", baud_rate, Default!(has_socketcan ? 0 : 500_000)),
                                      Prop!("tx-gpio", tx_gpio),
                                      Prop!("rx-gpio", rx_gpio));
     else
         alias Properties = AliasSeq!(Prop!("stream", stream),
                                      Prop!("protocol", protocol),
                                      Prop!("adapter", adapter),
-                                     Prop!("baud-rate", baud_rate));
+                                     Prop!("baud-rate", baud_rate, Default!(has_socketcan ? 0 : 500_000)));
 
 nothrow @nogc:
 

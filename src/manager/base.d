@@ -127,12 +127,20 @@ package template DynTypeOf(T)
 }
 
 
-template Prop(string name, alias member, string category = null, string flags = null)
+template Prop(string name, alias member, string category = null, string flags = null, options...)
 {
     enum n = name;
     alias p = member;
     enum c = category;
     enum f = flags;
+    alias opts = options;
+}
+
+// a new item's value, where that is not the init value of the property's type
+template Prop(string name, alias member, alias option)
+    if (is(typeof(option.kind)))
+{
+    alias Prop = .Prop!(name, member, null, null, option);
 }
 
 template Elem(string name, PropType, options...)
@@ -145,6 +153,7 @@ template Elem(string name, PropType, options...)
 
 // no Step: Constraint.check honours min/max and check_fn only, so a declared step would not validate
 template Default(alias v)   { enum kind = "default";   alias value = v; }
+struct NoDefault            { enum kind = "no_default"; }   // derived, or set by the board
 template Min(alias v)       { enum kind = "min";       alias value = v; }
 template Max(alias v)       { enum kind = "max";       alias value = v; }
 template Check(alias f)     { enum kind = "check";     alias fn = f; }
@@ -198,7 +207,7 @@ struct Property
         return default_literal;
     }
 
-    static Property create(string name, alias member, string category = null, string flags = null)()
+    static Property create(string name, alias member, string category = null, string flags = null, opts...)()
     {
         alias Type = __traits(parent, member);
         static assert(is(Type : BaseObject), "Type must be a subclass of BaseObject");
@@ -225,11 +234,16 @@ struct Property
                     prop.type[0] = StringLit!type;
             }}
 
-            // default value reflects what get() returns on a freshly-constructed
-            // object, derived from the getter's return type's init value.
             alias U = Unqual!(ReturnType!(Getters[0]));
-            static if (is_some_int!U)
-                prop.default_literal = &legacy_integer_default;
+            alias Def = FindElemOpt!("default", opts);
+            static if (FindElemOpt!("no_default", opts).length)
+                prop.default_literal = null;
+            else static if (Def.length)
+                set_default!(U, Def[0].value)(prop);
+            else static if (is_some_int!U)
+                prop.default_literal = &integer_default;
+            else static if (is(U : const(void)[]) && !is(U : const(char)[]))
+                prop.default_literal = &empty_array_default;
             else static if (is(U == Variant) || is(U == String) || is(U : BaseObject) || !__traits(compiles, { U v = U.init; return to_variant(v); }))
                 prop.default_literal = &null_default;
             else
@@ -297,7 +311,9 @@ struct Property
         else
             prop.set = &elem_set!T;
         alias Def = FindElemOpt!("default", Decl.opts);
-        static if (Def.length)
+        static if (FindElemOpt!("no_default", Decl.opts).length)
+            prop.default_literal = null;
+        else static if (Def.length)
             set_default!(T, Def[0].value)(prop);
         else static if (is(T : BaseObject) || is(T == String) || !__traits(compiles, { T v = T.init; return to_variant(v); }))
             prop.default_literal = &null_default;
@@ -453,10 +469,10 @@ nothrow @nogc:
 
     // below the accessors: naming them earlier lays virtuals out ahead of ~this(), which corrupts the MSVC vtbl before dlang/dmd#23946
     alias Properties = AliasSeq!(Prop!("name", name, null, "*"),
-                                 Prop!("type", type, null, "*"),
+                                 Prop!("type", type, null, "*", NoDefault),
                                  Prop!("disabled", disabled, null, "h"),
                                  Prop!("comment", comment, null, "h"),
-                                 Prop!("flags", flags, null, "*"));
+                                 Prop!("flags", flags, null, "*", NoDefault));
 
     // Object API...
 
@@ -596,23 +612,30 @@ nothrow @nogc:
         return r;
     }
 
-    final void reset(scope const(char)[] property)
+    // null, or why the value could not be reset
+    final const(char)[] reset(scope const(char)[] property)
     {
         if (is_destroyed(this))
-            return;
-        size_t index;
-        if (auto p = properties().find(property, index))
-            reset_property(*p, index);
-    }
-
-    final package StringResult sync_reset(scope const(char)[] property)
-    {
+            return "it was removed";
         size_t index;
         auto p = properties().find(property, index);
         if (!p)
-            return StringResult(tconcat("No property '", property, "' for ", name[]));
-        reset_property(*p, index);
-        return StringResult.success;
+            return "no such property";
+        if (!p.set || p.read_only)
+            return "it is read-only";
+        ulong mask = ulong(1) << index;
+        if (!(_props_set & mask))
+            return null;
+        Variant scratch;
+        auto def = p.default_value(scratch);
+        if (!def)
+            return "it has no fixed default";
+        StringResult r = p.set(*def, this, *p);
+        if (!r)
+            return r.message;
+        _props_set &= ~mask;
+        mark_dirty(index);
+        return null;
     }
 
     final Variant gather(scope const(char)[][] patterns...)
@@ -780,20 +803,6 @@ private:
     String _comment;
     Element* _prop_elements;
 
-    void reset_property(ref const Property p, size_t index)
-    {
-        if (p.read_only)
-            return;
-        if (p.set)
-        {
-            Variant scratch;
-            if (auto def = p.default_value(scratch))
-                p.set(*def, this, p);
-        }
-        _props_set &= ~(ulong(1) << index);
-        mark_dirty(index);
-    }
-
     void build_prop_elements()
     {
         auto props = _typeInfo.properties;
@@ -849,7 +858,7 @@ bool is_destroyed(const BaseObject object) nothrow @nogc
 class ActiveObject : BaseObject
 {
     alias Properties = AliasSeq!(Elem!("running", bool, ReadOnly, PropFlags!"h"),
-                                 Elem!("status", String, ReadOnly, PropFlags!"d"));
+                                 Elem!("status", String, ReadOnly, NoDefault, PropFlags!"d"));
 nothrow @nogc:
 
     this(const CollectionTypeInfo* type_info, CID id, ObjectFlags flags = ObjectFlags.none)
@@ -1596,7 +1605,7 @@ template MaterialProperties(Type)
             static if (is(typeof(Type.Properties[i].is_elem)))
                 r[i] = Property.create_elem!(Type.Properties[i], prop_index!(Type, Type.Properties[i].n))();
             else
-                r[i] = Property.create!(Type.Properties[i].n, Type.Properties[i].p, Type.Properties[i].c, Type.Properties[i].f)();
+                r[i] = Property.create!(Type.Properties[i].n, Type.Properties[i].p, Type.Properties[i].c, Type.Properties[i].f, Type.Properties[i].opts)();
         }
         return r;
     }
@@ -1814,7 +1823,7 @@ const(char)[] CheckShim(alias fn, T)(BaseObject item, void* value) nothrow @nogc
 
 alias null_default = Variant.string_literal!"";
 immutable Variant empty_array_default = Variant((Variant[]).init);
-immutable Variant legacy_integer_default = Variant(0);
+immutable Variant integer_default = () { int zero; return Variant(zero); }(); // a literal 0 would be boxed as a bool
 
 void set_default(T, alias value, bool type_init = false)(ref Property prop) nothrow @nogc
 {

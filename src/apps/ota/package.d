@@ -36,11 +36,11 @@ final class OTAUpdater : ActiveObject
 {
     alias Properties = AliasSeq!(Prop!("http-server", http_server),
                                  Prop!("uri", uri),
-                                 Prop!("method", method),
-                                 Prop!("reboot-delay", reboot_delay),
-                                 Prop!("commit-time", commit_time),
-                                 Prop!("watchdog", watchdog),
-                                 Prop!("max-fail", max_fail));
+                                 Prop!("method", method, Default!(HTTPMethod.PUT)),
+                                 Prop!("reboot-delay", reboot_delay, Default!(500.msecs)),
+                                 Prop!("commit-time", commit_time, Default!(30.seconds)),
+                                 Prop!("watchdog", watchdog, Default!(5.seconds)),
+                                 Prop!("max-fail", max_fail, Default!3));
 nothrow @nogc:
 
     ~this() {}

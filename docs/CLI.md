@@ -381,6 +381,9 @@ that follow, or all of them if there are none. Otherwise every word is a propert
 item that has it; a property of the collection's own type or of any item in it will do. An unknown
 word stops the whole command before anything changes.
 
+A property that must be given, such as a client's `remote`, or that has no fixed default, such as
+an interface's `mtu`, keeps its value, and the command says why.
+
 A removed item can take a while to shut down. Until it has, it is still listed and
 its name stays taken, but `set`, `reset`, and `remove` report `No such item`.
 

@@ -11,6 +11,7 @@ import urt.util;
 
 import manager;
 import manager.base;
+import manager.base : Default; // over the one in urt.util
 import manager.collection;
 
 import protocol.tesla.binding;
@@ -33,7 +34,7 @@ class TeslaTWCMaster : ActiveObject
 {
     alias Properties = AliasSeq!(Prop!("interface", iface),
                                  Prop!("stream", stream),
-                                 Prop!("max-current", max_current));
+                                 Prop!("max-current", max_current, Default!(Amps(32))));
 nothrow @nogc:
 
     ~this() {}

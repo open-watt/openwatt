@@ -96,17 +96,17 @@ final class GpioBinding : ProtocolBinding
         alias CaptureProperties = AliasSeq!();
     alias Properties = AliasSeq!(Prop!("kind", kind),
                                  Prop!("chip", chip),
-                                 Prop!("gpio", gpio),
+                                 Prop!("gpio", gpio, Default!(uint.max)),
                                  Prop!("component", component),
                                  Prop!("active", active),
                                  Prop!("pull", pull),
                                  Prop!("debounce", debounce),
-                                 Prop!("hold", hold),
-                                 Prop!("click-gap", click_gap),
+                                 Prop!("hold", hold, Default!(1.seconds)),
+                                 Prop!("click-gap", click_gap, Default!(300.msecs)),
                                  Prop!("drive", drive),
                                  Prop!("index", index),
                                  Prop!("pwm-channel", pwm_channel, "status"),
-                                 Prop!("backend", backend, "status", "d"),
+                                 Prop!("backend", backend, "status", "d", NoDefault),
                                  CaptureProperties);
 nothrow @nogc:
 

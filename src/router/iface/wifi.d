@@ -172,7 +172,7 @@ private:
 
 abstract class WiFiInterface : BaseInterface
 {
-    alias Properties = AliasSeq!(Prop!("mode", mode, "radio"),
+    alias Properties = AliasSeq!(Prop!("mode", mode, "radio", null, NoDefault),
                                  Prop!("band", band, "radio"),
                                  Prop!("channel", channel, "radio"),
                                  Prop!("active-channel", active_channel, "radio"),

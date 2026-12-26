@@ -45,7 +45,7 @@ final class Automation : ActiveObject
                                  Prop!("debounce", debounce),
                                  Prop!("throttle", throttle),
                                  Prop!("rate", rate),
-                                 Prop!("burst", burst),
+                                 Prop!("burst", burst, Default!1),
                                  Prop!("run_count", run_count, "status", "d"),
                                  Prop!("next_run", next_run, "status", "d"),
                                  Prop!("last_run", last_run, "status", "d"));

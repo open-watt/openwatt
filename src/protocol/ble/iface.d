@@ -172,7 +172,7 @@ enum ble_le_1m_bitrate = 1_000_000;
 
 abstract class BLEInterface : BaseInterface
 {
-    alias Properties = AliasSeq!(Prop!("max-in-flight", max_in_flight));
+    alias Properties = AliasSeq!(Prop!("max-in-flight", max_in_flight, Default!4));
 nothrow @nogc:
 
     ~this() {}

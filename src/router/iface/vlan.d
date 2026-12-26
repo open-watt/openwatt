@@ -19,7 +19,7 @@ final class VLANInterface : EthernetStation
 {
     alias Properties = AliasSeq!(Prop!("interface", iface),
                                  Prop!("vlan", vlan),
-                                 Prop!("tag", tag));
+                                 Prop!("tag", tag, Default!(VlanTag._8100)));
 nothrow @nogc:
 
     ~this() {}

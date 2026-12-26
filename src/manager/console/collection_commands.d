@@ -319,17 +319,16 @@ CommandState collection_reset_exec(ref Command, Session session, Scope* _scope, 
         }
     }
 
-    static void reset_item(BaseObject item, const Variant[] args)
+    static void reset_item(Session session, BaseObject item, const Variant[] args)
     {
-        if (args.length == 0)
+        foreach (i; 0 .. args.length ? args.length : item.properties().length)
         {
-            foreach (prop; item.properties().range())
-                item.reset(prop.name[]);
-        }
-        else
-        {
-            foreach (ref arg; args)
-                item.reset(arg.asString());
+            size_t index;
+            auto p = args.length ? item.properties().find(args[i].asString(), index) : item.properties()[i];
+            if (!p || (!args.length && (!p.set || p.read_only)))
+                continue;
+            if (const(char)[] error = item.reset(p.name[]))
+                session.write_line("Reset '", p.name, "' failed: ", error);
         }
     }
 
@@ -358,11 +357,11 @@ CommandState collection_reset_exec(ref Command, Session session, Scope* _scope, 
     }
 
     if (item)
-        reset_item(item, names);
+        reset_item(session, item, names);
     else
     {
         foreach (i; collection.values)
-            reset_item(i, names);
+            reset_item(session, i, names);
     }
     g_app.config_dirty = true;
     return null;

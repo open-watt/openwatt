@@ -48,8 +48,8 @@ size_t encode_ethernet_header(const(Packet)* packet, ubyte[] buffer)
 
 abstract class EthernetStation : BaseInterface
 {
-    alias Properties = AliasSeq!(Prop!("cfm-level", cfm_level),
-                                 Elem!("mac", MACAddress, Check!mac_check));
+    alias Properties = AliasSeq!(Prop!("cfm-level", cfm_level, Default!7),
+                                 Elem!("mac", MACAddress, NoDefault, Check!mac_check));
 nothrow @nogc:
 
     ~this() {}

@@ -40,7 +40,7 @@ nothrow @nogc:
 
 final class LinuxBLEInterface : BLEInterface
 {
-    alias Properties = AliasSeq!(Prop!("hci-index", hci_index));
+    alias Properties = AliasSeq!(Prop!("hci-index", hci_index, Default!mgmt_index_none));
 nothrow @nogc:
 
     ~this() {}

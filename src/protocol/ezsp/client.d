@@ -75,7 +75,7 @@ final class EZSPClient : ActiveObject
 {
     alias Properties = AliasSeq!(Prop!("ash-stream", ash_stream),
                                  Prop!("ash-interface", ash_interface),
-                                 Prop!("concurrency", concurrency),
+                                 Prop!("concurrency", concurrency, Default!1),
                                  Prop!("stack-type", stack_type, "status"),
                                  Prop!("stack-version", stack_version, "status"),
                                  Prop!("protocol-version", protocol_version, "status"),

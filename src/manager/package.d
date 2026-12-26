@@ -1692,6 +1692,7 @@ static if (has!"automation" || has!"mqtt") unittest
         test_timer_release(app);
         test_action_release(app);
     }
+    test_defaults(app);
     version (telnet)
     {
         import protocol.telnet.server : test_removed_session;
@@ -1707,6 +1708,95 @@ static if (has!"automation" || has!"mqtt") unittest
         import protocol.ip : test_udp6_links;
         test_udp6_links();
     }
+}
+
+// a new item reads as its declared defaults, and a changed property resets to its own unless it is required
+version (unittest)
+private void test_defaults(Application app)
+{
+    static bool same(ref const Variant a, ref const Variant b)
+    {
+        MutableString!0 x, y;
+        x.append(a);
+        y.append(b);
+        return x[] == y[];
+    }
+
+    // their setters refuse the empty value a new item starts with
+    static immutable string[10] required_properties = [
+        "aa55.remote", "certificate.domain", "esphome.remote", "http-client.remote", "modbus.remote",
+        "serial.device", "tcp.remote", "tls.remote", "websocket.remote", "zb-endpoint.endpoint-id",
+    ];
+
+    foreach (t; app.types.values)
+    {
+        // TODO: the dhcp option's `type` clashes with the base property
+        if (t.type_info.is_abstract || t.type_info.type == "dhcp-option")
+            continue;
+        auto collection = BaseCollection(t.type_info);
+        BaseObject item = t.type_info.create(collection, collection.allocate_id("test-defaults"), ObjectFlags.disabled);
+        scope(exit) free(item);
+        foreach (p; t.type_info.properties.range())
+        {
+            if (!p.get || p.name[] == "name" || p.name[] == "disabled")
+                continue;
+            Variant scratch;
+            Variant initial = p.get(item, *p);
+            const(Variant)* def = p.default_value(scratch);
+            assert(!def || same(initial, *def), tconcat(t.type_info.type, '.', p.name));
+        }
+        // setting one property can change another
+        foreach (p; t.type_info.properties.range())
+        {
+            if (!p.get || p.name[] == "name" || p.name[] == "disabled")
+                continue;
+            Variant scratch;
+            const(Variant)* def = p.default_value(scratch);
+            const(char)[] path = tconcat(t.type_info.type, '.', p.name);
+            Variant initial = p.get(item, *p);
+            if (!p.set || p.read_only)
+            {
+                assert(item.reset(p.name[]), path);
+                continue;
+            }
+
+            Variant other;
+            if (initial.isBool)
+                other = !initial.asBool;
+            else if (initial.isDuration)
+                other = initial.asDuration + 7.seconds;
+            else if (initial.isLong)
+                other = initial.asLong + 1;
+            else if (p.type[0][] == "str")
+                other = "x";
+            else
+                continue;
+            if (!item.set(p.name[], other))
+                continue;
+            Variant changed = p.get(item, *p);
+            bool required;
+            foreach (name; required_properties)
+                required |= path == name;
+            const(char)[] error = item.reset(p.name[]);
+            Variant after = p.get(item, *p);
+            assert((error !is null) == (!def || required), path);
+            assert(same(after, error ? changed : initial), path);
+        }
+    }
+
+    import router.iface : BaseInterface;
+    import router.iface.bridge : BridgeInterface;
+
+    auto bridge = Collection!BridgeInterface().create("test-reset", ObjectFlags.disabled);
+    bridge.pvid = 5;
+    bridge.mtu(1400);
+    assert(!bridge.reset("pvid") && bridge.pvid == 1);
+    assert(bridge.reset("mtu") && bridge.mtu == 1400);
+    MutableString!0 saved;
+    bridge.export_config(saved, BridgeInterface.path);
+    assert(saved[].contains(" mtu=1400") && !saved[].contains("pvid"));
+    bridge.destroy();
+    Collection!BaseInterface().update_all();
 }
 
 version (unittest) version (automation)

@@ -1209,7 +1209,12 @@ nothrow @nogc:
         }
 
         // Authoritative: reset, then fan out reset to all bound peers.
-        obj.reset(prop);
+        if (const(char)[] error = obj.reset(prop))
+        {
+            if (seq)
+                encoder_for(from._encoder).encode_error(from, seq, error);
+            return;
+        }
 
         size_t prop_idx;
         if (!obj.properties().find(prop, prop_idx))
