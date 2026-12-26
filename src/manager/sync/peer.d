@@ -2646,3 +2646,91 @@ unittest
     binary.tick_dirty(d);
     json.tick_dirty(d);
 }
+
+version (unittest) static if (has!"bridge")
+package(manager) void test_client_changes(Application app)
+{
+    import urt.variant : Variant;
+    import manager.expression : NamedArgument;
+    import router.iface.bridge : BridgeInterface;
+
+    static final class Wire : BaseInterface
+    {
+        enum type_name = "client-edit-wire";
+    nothrow @nogc:
+        ~this() {}
+        this(CID id, ObjectFlags flags = ObjectFlags.none)
+        {
+            super(collection_type_info!Wire, id, flags);
+            _state = State.running;
+            set_link(true);
+        }
+        override int transmit(Packet* packet, MessageCallback, const(QueuePolicy)*)
+        {
+            sent = MutableString!0(cast(const(char)[])packet.data);
+            packet_free(packet);
+            return 0;
+        }
+        MutableString!0 sent;
+    }
+    static final class Client : SyncPeer
+    {
+    nothrow @nogc:
+        this(CID id) { super(id); _state = State.running; }
+        ~this() {}
+        void stop() { _state = State.disabled; }
+    }
+
+    SyncModule* sync = get_module!SyncModule;
+    Wire wire = Collection!Wire().create("client-edit-wire");
+    Client client = alloc!Client(CID(61));
+    scope(exit)
+    {
+        while (!client._bound.empty)
+            sync.unbind_from_peer(client, client._bound[$ - 1], 0, false);
+        client.stop();
+        free(client);
+        wire.destroy();
+        Collection!Wire().table.free_pending();
+    }
+    client._transport = wire;
+    client._encoder = SyncEncoderKind.json;
+
+    const(char)[] create(NamedArgument[] args...)
+    {
+        wire.sent.clear();
+        app.config_dirty = false;
+        sync.inbound_create(client, "bridge", args, 1);
+        client.flush_bundle();
+        return wire.sent[];
+    }
+    auto bridges = Collection!BridgeInterface();
+    assert(create(NamedArgument("name", "7")).contains("must not be numeric"));
+    assert(create(NamedArgument("name", 7)).contains("must be text"));
+    const(char)[] refused = create(NamedArgument("name", "client-br"), NamedArgument("pvid", 5000));
+    assert(refused.contains("pvid") && refused.contains("invalid vlan id"));
+    assert(!bridges.get("client-br") && !app.config_dirty);
+    assert(!create(NamedArgument("name", "client-br")).contains("error"));
+    BaseObject item = bridges.get("client-br");
+    assert(item && app.config_dirty);
+    assert(create(NamedArgument("name", "client-br")).contains("already exists") && !app.config_dirty);
+
+    assert(create().contains("\"name\":\"bridge\"") && bridges.get("bridge"));
+    sync.inbound_destroy(client, bridges.get("bridge").id, 0);
+
+    app.config_dirty = false;
+    wire.sent.clear();
+    sync.inbound_reset(client, item.id, "status", 5);
+    sync.inbound_reset(client, item.id, "none", 6);
+    client.flush_bundle();
+    assert(wire.sent[].contains("can't be reset") && !app.config_dirty);
+    Variant note = Variant("note");
+    sync.inbound_set(client, item.id, "comment", note, 2);
+    assert(app.config_dirty);
+    app.config_dirty = false;
+    sync.inbound_reset(client, item.id, "comment", 3);
+    assert(app.config_dirty);
+    app.config_dirty = false;
+    sync.inbound_destroy(client, item.id, 4);
+    assert(app.config_dirty);
+}

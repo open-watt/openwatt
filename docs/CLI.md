@@ -37,8 +37,8 @@ Each of these top-level commands has its own set of sub-commands for more specif
   excluding dynamic, temporary and remote objects.
 - `/system/config/save [file=<base>]` saves a numbered revision and keeps the latest five.
   The default is `conf/config.conf.1`, `.2`, etc.; the command reports the filename.
-- `/system/sysinfo` shows whether the configuration has unsaved changes. Saving to the
-  default path clears that indication.
+- `/system/sysinfo` shows whether the configuration has unsaved changes, including those
+  made from an app. Saving to the default path clears that indication.
 
 Boot loads the newest valid saved revision. Use `--config=<path>` to select a file
 explicitly, including a particular revision. Custom `file=` saves are not selected

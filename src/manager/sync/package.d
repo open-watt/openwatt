@@ -992,30 +992,11 @@ nothrow @nogc:
             return;
         }
 
-        // Extract "name" from props; the remaining args drive property setters.
-        // BaseCollection.create asserts that named_args doesn't contain "name".
-        const(char)[] name;
-        Array!NamedArgument other_args;
-        foreach (ref arg; props)
-        {
-            if (arg.name[] == "name")
-                name = arg.value.asString();
-            else
-                other_args ~= arg;
-        }
-        if (name.length == 0)
-        {
-            encoder_for(from._encoder).encode_error(from, seq, "missing name");
-            return;
-        }
-
-        // Atomic construct-and-validate: if any setter fails, coll.create frees
-        // the object before add() - nothing ever observes a broken instance.
-        BaseCollection coll = BaseCollection(ti);
-        BaseObject obj = coll.create(name, ObjectFlags.none, other_args[]);
+        const(char)[] error;
+        BaseObject obj = BaseCollection(ti).create_for_user(props, error);
         if (!obj)
         {
-            encoder_for(from._encoder).encode_error(from, seq, "create failed");
+            encoder_for(from._encoder).encode_error(from, seq, error);
             return;
         }
 
@@ -1054,6 +1035,7 @@ nothrow @nogc:
         // _bound is already drained so it's a no-op.
         fan_out_unbind(obj, from, seq);
         obj.destroy();
+        g_app.config_dirty = true;
     }
 
     void inbound_state(SyncPeer from, CID target, StateSignal sig)
@@ -1153,6 +1135,7 @@ nothrow @nogc:
                 encoder_for(from._encoder).encode_error(from, seq, r.message);
             return;
         }
+        g_app.config_dirty = true;
 
         size_t prop_idx;
         if (!obj.properties().find(prop, prop_idx))
@@ -1209,11 +1192,16 @@ nothrow @nogc:
         }
 
         // Authoritative: reset, then fan out reset to all bound peers.
-        obj.reset(prop);
-
         size_t prop_idx;
-        if (!obj.properties().find(prop, prop_idx))
+        auto p = obj.properties().find(prop, prop_idx);
+        if (!p || !p.set || p.read_only)
+        {
+            if (seq)
+                encoder_for(from._encoder).encode_error(from, seq, "can't be reset");
             return;
+        }
+        obj.reset(prop);
+        g_app.config_dirty = true;
 
         echo_reset(obj, prop_idx, prop, from, seq);
     }

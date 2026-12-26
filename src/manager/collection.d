@@ -8,6 +8,7 @@ import urt.result;
 import urt.string;
 import urt.time : Duration, MonoTime, getTime;
 
+import manager : g_app;
 import manager.id;
 
 public import manager.base;
@@ -224,29 +225,28 @@ nothrow @nogc:
 
     BaseObject create(const(char)[] name, ObjectFlags flags = ObjectFlags.none, in NamedArgument[] named_args...)
     {
-        BaseObject item = alloc(name, flags);
-        if (!item)
-            return null;
+        const(char)[] error;
+        return create(name, flags, named_args, false, error);
+    }
 
+    BaseObject create_for_user(in NamedArgument[] named_args, out const(char)[] error)
+    {
+        const(char)[] name;
         foreach (ref arg; named_args)
         {
-            debug assert(arg.name[] != "name", "Can't set name via named argument");
-            StringResult result = item.set(arg.name, arg.value);
-            if (!result)
+            if (arg.name[] != "name")
+                continue;
+            if (!arg.value.isString)
+                error = "`name` must be text";
+            else
             {
-                free(item);
-                return null;
+                name = arg.value.asString();
+                error = BaseObject.check_name(name);
             }
+            if (error)
+                return null;
         }
-        add(item);
-
-        // HACK: advance the state machine synchronously so subsequent script lines
-        // have a chance to work when the early startup creates things.
-        // this should be removed, and replaced by a more comprehensive latent startup tolerance.
-        if (auto active = dyn_cast!ActiveObject(item))
-            active.do_update();
-
-        return item;
+        return create(name, ObjectFlags.none, named_args, true, error);
     }
 
     ref CollectionTable table() pure
@@ -301,7 +301,7 @@ nothrow @nogc:
         assert(type_info, "Can't create into a base collection!");
         if (type_info.singleton && !(flags & ObjectFlags.remote) && has_local())
             return null;
-        if (!name)
+        if (name.empty)
             name = generate_name(type_info.type[]);
         CID id = allocate_id(name);
         if (!id)
@@ -370,6 +370,53 @@ nothrow @nogc:
     }
 
 private:
+
+    BaseObject create(const(char)[] name, ObjectFlags flags, const NamedArgument[] named_args, bool for_user, ref const(char)[] error)
+    {
+        import urt.mem.temp : tconcat;
+
+        BaseObject item = alloc(name, flags);
+        if (!item)
+        {
+            if (type_info.singleton && has_local())
+                error = tconcat("Only one local ", type_info.type[], " is allowed");
+            else if (get(name))
+                error = tconcat("Item with name '", name, "' already exists");
+            else
+                error = "Cannot allocate item";
+            return null;
+        }
+
+        foreach (ref arg; named_args)
+        {
+            if (arg.name[] == "name")
+            {
+                debug assert(for_user, "Can't set name via named argument");
+                continue;
+            }
+            StringResult result = item.set(arg.name, arg.value);
+            if (!result)
+            {
+                error = tconcat("Invalid value for property: ", arg.name, " - ", result.message);
+                free(item);
+                return null;
+            }
+        }
+        add(item);
+        if (for_user)
+        {
+            g_app.config_dirty = true;
+            item.log.info("created");
+        }
+
+        // HACK: advance the state machine synchronously so subsequent script lines
+        // have a chance to work when the early startup creates things.
+        // this should be removed, and replaced by a more comprehensive latent startup tolerance.
+        if (auto active = dyn_cast!ActiveObject(item))
+            active.do_update();
+
+        return item;
+    }
 
     bool has_local()
     {
