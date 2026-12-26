@@ -1066,9 +1066,11 @@ still scans, captures in monitor mode and sends raw frames.
 
 The raw IEEE 802.15.4 radio, present on the ESP32-C5, C6, H2 and S31. On its own it delivers the beacon,
 data, acknowledgement and command frames it hears as `wpan` packets and transmits frames handed to
-it; Zigbee and Thread will layer on top. Multipurpose, fragment and extended frames are not parsed
-and count as `rx-dropped`. With the default `pan-id` and `short-address` the radio has no network
-identity, so only broadcast frames and `promiscuous` capture reach the interface.
+it; `/interface/thread` runs on top, and Zigbee will. Multipurpose, fragment and extended frames are not parsed
+and count as `rx-dropped`. A frame that nobody acknowledges is sent again up to three times, and one
+that finds the air busy up to four, before it counts as `tx-dropped`. With the default `pan-id` and
+`short-address` the radio has no network identity, so only broadcast frames and `promiscuous` capture
+reach the interface.
 
 | Property | Access | Values | Default | Description |
 | --- | --- | --- | --- | --- |
@@ -1082,6 +1084,54 @@ identity, so only broadcast frames and `promiscuous` capture reach the interface
 
 ```text
 /interface/wpan/add name=wpan1 channel=15 promiscuous=yes
+```
+
+### `/interface/thread`
+
+Joins a Thread network over a `/interface/wpan` radio, and carries IPv6 on it. The interface joins as an
+end device of the router it hears best, and looks for another when that one stops answering. The link
+is up while it is joined.
+
+The secret holds the network's active dataset, as other Thread software exports it, and the interface
+sets the radio's `channel` and `pan-id` from it. An interface that no router answers then starts the
+network itself, and other devices join it. A secret that holds only the network key joins an existing
+network, and the radio needs its `channel` and `pan-id` set. `/interface/thread/new-network` adds a secret
+for a new network.
+
+With an `uplink`, the interface is also the network's border router, whether it leads the network or joined it. A
+network that another border router already gives addresses to is left as it is. The network's devices take
+addresses in a /64 that hosts on the uplink can reach, and the uplink's Router Advertisements tell those hosts the
+way: the ones of the `/protocol/ip/ra` service on that interface, or of one added for it. Hosts need an
+IPv6 address that is not link-local to reach the devices. While the uplink has no link, the network goes on
+and its devices are told there is no way out. A network that the interface only joined is without those addresses
+until the link is back. Only built with `GATEWAY=1`.
+
+The network's devices register their services with such an interface (SRP), and it advertises them on the uplink
+by mDNS, so hosts there find a Thread device as they would any other. That needs a running
+`/protocol/mdns/server` that covers the uplink. Registrations are not kept over a restart; the devices
+make them again.
+
+It adds a link-local and a mesh-local IPv6 address while it runs. Both stay the same for a device on the same
+network. The link-local one is new after a restart if it could not be saved, or the device has no storage. It sets
+the radio's `extended-address` and `short-address` itself.
+
+Devices that sleep can join a network that this interface leads. What is sent to one waits until it wakes and asks,
+for 20 seconds at most, and no more than four datagrams for one device. Multicast does not reach them yet.
+
+Multicast beyond the neighbouring router, commissioning, and other routers in
+a network that this interface leads are not supported yet.
+
+| Property | Access | Values | Default | Description |
+| --- | --- | --- | --- | --- |
+| `radio` | read/write | WPAN interface name | required | Radio to use, for this interface alone. |
+| `secret` | read/write | Secret name | required | Active dataset or network key, in hex digits, authorized for the `thread` service. |
+| `uplink` | read/write | Ethernet, Wi-Fi or other Ethernet-type interface name | none | Interface to route the network's devices to. |
+| `rloc16` | read-only | `0x0000` to `0xFFFF` | `0xFFFE` | Short address the network gave this device; `0xFFFE` means it has not joined. |
+
+```text
+/interface/thread/new-network secret=mesh network-name=Home channel=15
+/interface/wpan add name=wpan1
+/interface/thread add name=thread1 radio=wpan1 secret=mesh
 ```
 
 ### `/interface/wlan`
@@ -1396,10 +1446,12 @@ interface; one with the autonomous flag becomes a dynamic `/128` `address6`
 (prefix + EUI-64, duplicate-address-detected before use; the address itself
 asserts no on-link prefix), marked `deprecated` once its
 preferred lifetime lapses so new connections stop sourcing from it; a nonzero
-router lifetime becomes a dynamic default `route6` via the advertising router.
-These entries carry the `D` flag in `print` and expire on their advertised
-lifetimes; no configuration is required to obtain a global address on a
-network that advertises one.
+router lifetime becomes a dynamic default `route6` via the advertising router,
+and a prefix it says it is the way to becomes a dynamic `route6` too. Where two
+routers offer the same prefix, the preference they advertise is ignored. These
+entries carry the `D` flag in `print` and expire on their advertised lifetimes,
+or after 194 days if that is sooner; no configuration is required to obtain a
+global address on a network that advertises one.
 
 `/protocol/ip/address` and `/protocol/ip/address6` properties:
 

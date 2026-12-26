@@ -267,6 +267,11 @@ ModuleRegistration[] collect_modules()
         import protocol.tesla;
         result ~= collect_module!(protocol.tesla)();
     }
+    static if (has!"thread")
+    {
+        import protocol.thread;
+        result ~= collect_module!(protocol.thread)();
+    }
     result ~= collect_module!(protocol.zigbee)();
     result ~= collect_module!(protocol.tls)();
 

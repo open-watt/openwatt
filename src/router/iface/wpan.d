@@ -313,6 +313,10 @@ nothrow @nogc:
         on_promiscuous_changed(value);
     }
 
+    // Sets whether a frame waits here for a neighbour that sleeps, which the radio tells it when it asks. None does after a
+    // restart. The address is as in WpanFrame. Fails when the radio has no room for more.
+    abstract bool set_frame_pending(ref const EUI64 address, WpanAddressMode mode, bool pending);
+
 protected:
 
     override bool validate() const
