@@ -1,13 +1,32 @@
 # NiceMCU WB5E
 
 Run `make BOARD=nicemcu-wb5e CONFIG=release` from the repository root with the
-pinned uRT submodule, LDC, arm-none-eabi GCC and picolibc installed. The build
-produces `bin/bk7258_nicemcu-wb5e_release/app.bin`, ready for flash offset
-0x11000: it already carries the CRC the flash controller checks behind every
-32 bytes.
+pinned uRT submodule, LDC, arm-none-eabi GCC and picolibc installed. Wi-Fi is
+built from Beken's IDK, which is not part of this repository. Fetch it once with
+`sh third_party/urt/tools/fetch_beken_idk.sh third_party/urt/.bk-idk/bk7258 bk7258`,
+or add `BK7258_WLAN=0` to build without a radio.
+
+The build produces `bin/bk7258_nicemcu-wb5e_release/app.bin`, ready for flash
+offset 0x11000: it already carries the CRC the flash controller checks behind
+every 32 bytes.
 
 OpenWatt replaces the factory application and keeps the factory bootloader. It
-runs on the first of the three cores. The radio is not supported yet.
+runs on the first of the three cores. Bluetooth is not supported yet.
+
+## Radio
+
+One radio serves Wi-Fi on 2.4 GHz, one channel at a time. A station and an access
+point can run together. Networks are open or WPA2 with a password of 8 to 63
+characters. WPA3 is not supported.
+
+- `channel` accepts 1 to 13, for the access point. The default is 1.
+- When the station joins a network on another channel, the access point moves
+  there and its clients have to reconnect.
+- The access point serves up to four clients.
+- `monitor` and `country` are not supported, and a radio with `tx-power` set does
+  not start.
+- No MAC address is assigned to these boards. Each derives a stable, locally
+  administered pair from the chip's unique number.
 
 ## Flash layout and recovery
 
