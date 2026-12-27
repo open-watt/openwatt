@@ -390,8 +390,9 @@ package:
     ushort _length;
     const(void)* _ptr;
 
-private:
     enum ubyte vlan_tag_mask = 7;
+
+private:
     enum ubyte hw_timestamp_flag = 1 << 5;
     enum ubyte checksum_pending_flag = 1 << 6;
     enum ubyte checksum_verified_flag = 1 << 7;
@@ -478,6 +479,7 @@ private:
 static assert(StackPacket.packet.offsetof == Page.sizeof);
 
 enum ubyte packet_headroom = 128;
+enum ushort packet_prefix_size = Packet.sizeof;    // what attach_packet takes in front of a page's data
 
 version (FramingDiagnostics) enum bool has_framing_diagnostics = true;
 else debug enum bool has_framing_diagnostics = true;
@@ -802,7 +804,6 @@ static assert(Wifi80211.sizeof == 24);
 private:
 
 enum ushort packet_page_start = Page.sizeof;
-enum ushort packet_prefix_size = Packet.sizeof;
 static assert(packet_page_start % Packet.alignof == 0);
 
 immutable ushort[6] vlan_tpids = [0, EtherType.vlan, EtherType.qinq, EtherType._9100, EtherType._9200, EtherType._9300];
