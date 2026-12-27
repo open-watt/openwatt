@@ -19,14 +19,24 @@ ulong unique_device_id()
         import urt.driver.ameba.identity : chip_unique_id;
         return chip_unique_id();
     }
+    else version (BK7258)
+    {
+        import urt.driver.bk7258.identity : chip_unique_id;
+        return chip_unique_id();
+    }
     else version (Bouffalo)
     {
         import urt.driver.bl_common.identity : chip_unique_id;
         return chip_unique_id();
     }
-    else version (RP2350)
+    else version (RP2)
     {
-        import urt.driver.rp2350.identity : chip_unique_id;
+        import urt.driver.rp2.identity : chip_unique_id;
+        return chip_unique_id();
+    }
+    else version (CH32)
+    {
+        import urt.driver.ch32.identity : chip_unique_id;
         return chip_unique_id();
     }
     else version (routerboot)

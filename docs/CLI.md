@@ -71,6 +71,7 @@ recoverable plaintext. Missing secrets must be re-entered.
 - STM32 reports its reset pin, so a press reads as a power-on.
 - The BL808 cannot name a watchdog reset.
 - AmebaD (RTL8720) reads a reset-pin press as a power-on.
+- BK7258 and BK7239N cannot name a reset-pin press.
 
 ### Configuration property round trips
 
@@ -574,6 +575,21 @@ At least one of `tx` and `rx` is required.
 
 ### `/stream/serial`
 
+On the Ebyte NB183 the eight connectors map to `uart0` through `uart7` in order.
+Port 4 (`uart3`) runs the RS-232 console at 115200 baud. Ports 5 to 8 are RS-485
+only. The board uses active-high transmit enables. Settings are volatile on this
+board. Reapply your configuration after each restart.
+
+| Connector | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `de-gpio` | 31 | 30 | 29 | 28 | 59 | 58 | 57 | 56 |
+
+For a 9600 baud RS-485 bus on port 5, use the following command.
+
+```
+/stream/serial/add name=bus5 device=uart4 baud-rate=9600 de-gpio=59
+```
+
 A serial stream opens a host serial device or an embedded UART. Settings apply to the open port
 in place, so a peer watching its modem lines sees no reopen; a pin change reopens it.
 
@@ -615,8 +631,12 @@ Additional commands:
 - RP2350: the gap is fixed at 32 bit times, 3.2 characters at 8N1.
 - ESP32: RS-485 is ESP-IDF's half-duplex mode on the RTS pin. The gap counts whole characters.
 - MT7621: the gap is fixed at four characters.
-- BL808, BL618, BK7231 and MT7621 take their default pins only, without RS-485; of them only BK7231
-  takes hardware flow control. BK7231 runs no slower than about 3.2 kbaud and offers no `rx-gap`.
+- BK7239N accepts `tx-gpio` and `rx-gpio` on `uart1` through `uart3`. The console reserves
+  P10 and P11. Pins in use by another open UART are unavailable. TX cannot use P14, P17 or P21,
+  and RX cannot use P21. BK7239N and BK7258 round the receive gap up to 48, 80, 144 or 272 bits
+  and limit longer requests to 272 bits.
+- BL808, BL618, BK7231, BK7258 and MT7621 take their default pins only, without RS-485; of
+  them only BK7231 takes hardware flow control. BK7231 runs no slower than about 3.2 kbaud and offers no `rx-gap`.
 - Linux opens a port with low latency, which takes an FTDI adapter's read timer from 16 ms to 1.
   Windows leaves it at the driver's setting.
 
