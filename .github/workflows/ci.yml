@@ -570,3 +570,46 @@ jobs:
             ${{ env.BIN_DIR }}/bootloader.bin
             ${{ env.BIN_DIR }}/partition-table.bin
             ${{ env.BIN_DIR }}/ota_data_initial.bin
+
+  nb183-measure:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: a566e741c4494c120d1cc5616a4621d450aba8a4
+          path: fixture
+          persist-credentials: false
+      - uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ldc-1.43.0
+      - uses: ./.github/actions/apt-install
+        with:
+          key: riscv64-unknown-elf
+          packages: gcc-riscv64-unknown-elf picolibc-riscv64-unknown-elf
+      - name: Link and pack the NB183 release
+        shell: bash
+        run: |
+          set -euo pipefail
+          exec > >(tee fixture/setup.log) 2>&1
+          test "$(git -C third_party/urt rev-parse HEAD)" = 74db1eb1887db7db67092312c7fa6964bf4a7dc1
+          test "$(git -C fixture rev-parse HEAD:conf/profiles)" = "$(git rev-parse HEAD:conf/profiles)"
+          mkdir -p fixture/third_party/urt fixture/conf/profiles
+          git -C third_party/urt archive HEAD | tar -x -C fixture/third_party/urt
+          git -C conf/profiles archive HEAD | tar -x -C fixture/conf/profiles
+          cd fixture
+          make BOARD=nb183 CONFIG=release COMPILER=ldc 2>&1 | tee release.log
+          sha256sum bin/ch32v307_nb183_release/fw.bin | tee -a release.log
+          test "$(stat -c%s bin/ch32v307_nb183_release/fw.bin)" -le 487424
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: nb183-release
+          path: |
+            fixture/setup.log
+            fixture/release.log
+            fixture/bin/ch32v307_nb183_release/fw.bin
+            fixture/bin/ch32v307_nb183_release/openwatt

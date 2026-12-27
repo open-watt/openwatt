@@ -13,3 +13,6 @@ CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
 # Size-optimised in every config; otherwise a unittest image compiles IDF at -Og and
 # pays for it in its partition.
 CONFIG_COMPILER_OPTIMIZATION_SIZE=y
+
+# Reactor wakeups use index 0 and uRT fibre handoffs use index 1.
+CONFIG_FREERTOS_TASK_NOTIFICATION_ARRAY_ENTRIES=2
