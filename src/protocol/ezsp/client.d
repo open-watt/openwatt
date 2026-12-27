@@ -644,6 +644,16 @@ private:
 
         _last_event = getTime();
 
+        if (cmd == EZSP_StartScan.Command || cmd == EZSP_StopScan.Command || cmd == EZSP_ScanCompleteHandler.Command ||
+            cmd == EZSP_EnergyScanResultHandler.Command || cmd == EZSP_NetworkFoundHandler.Command)
+        {
+            int status = -1;
+            if ((cmd == EZSP_StartScan.Command || cmd == EZSP_StopScan.Command) && msg.length)
+                status = msg[0];
+            if (cmd == EZSP_ScanCompleteHandler.Command && msg.length >= 2)
+                status = msg[1];
+            writeInfof("SCAN rx t={0} seq={1} cmd={2,04x} ctl={3,04x} status={4}", _last_event.ticks, seq, cmd, control, status);
+        }
         dispatch_command(seq, callback_type, cmd, msg);
     }
 
@@ -861,6 +871,8 @@ private:
             log.tracef("--> [{0}] - {1}(x{2, 04x}) - {3,?5}{4,!5}", seq, cmdName ? cmdName.name : "UNKNOWN", cmd, cmdName ? cmdName.reqFmt(cast(const(ubyte)[])packet.data[length .. $]) : null, packet.data, cmdName !is null);
         }
 
+        if (cmd == EZSP_StartScan.Command || cmd == EZSP_StopScan.Command)
+            writeInfof("SCAN tx t={0} seq={1} cmd={2,04x}", getTime().ticks, seq, cmd);
         if (_ash.forward(packet) < 0)
         {
             version(DebugMessageFlow)
