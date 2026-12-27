@@ -16,9 +16,9 @@ The light marked P18 is the status light, dimmed by PWM.
 
 ## Radio
 
-One radio serves Wi-Fi on 2.4 and 5 GHz, one channel at a time. A station and an
-access point can run together. Networks are open or WPA2 with a password of 8 to
-63 characters. WPA3 is not supported.
+One radio serves Wi-Fi on 2.4 and 5 GHz, one channel at a time, and Bluetooth LE.
+A station, an access point and Bluetooth can run together. Networks are open or
+WPA2 with a password of 8 to 63 characters. WPA3 is not supported.
 
 - `channel` selects the band for the access point: 1 to 13 on 2.4 GHz, 36 to 48
   and 149 to 165 on 5 GHz. The default is 1.
