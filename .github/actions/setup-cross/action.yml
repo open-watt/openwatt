@@ -1,0 +1,35 @@
+name: Set up cross toolchain
+description: Install the firmware compiler and its target libraries.
+inputs:
+  toolchain:
+    description: Target triple
+    required: true
+  apt-key:
+    description: Package cache name
+    default: ''
+  packages:
+    description: Override the default GCC and picolibc packages
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    # arm links newlib's libc.a through the gcc-arm-none-eabi-lib alternative, so newlib
+    # is explicit here; its libstdc++-arm-none-eabi-newlib recommend (463MB) is not linked.
+    - name: Install cross toolchain
+      if: inputs.toolchain != 'aarch64-none-elf'
+      uses: ./.github/actions/apt-install
+      with:
+        key: ${{ inputs.apt-key || inputs.toolchain }}
+        packages: ${{ inputs.packages || format('gcc-{0} picolibc-{0}', inputs.toolchain) }}${{ inputs.toolchain == 'arm-none-eabi' && ' libnewlib-arm-none-eabi' || '' }}
+
+    - name: Install ARM64 cross-toolchain
+      if: inputs.toolchain == 'aarch64-none-elf'
+      shell: bash
+      run: bash third_party/urt/tools/install-aarch64-none-elf.sh
+
+    - name: Setup MIPS sysroot
+      if: inputs.toolchain == 'mipsel-linux-gnu'
+      uses: ./.github/actions/setup-mips-sysroot
+      with:
+        gcc: ${{ inputs.toolchain }}-gcc

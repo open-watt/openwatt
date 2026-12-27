@@ -2572,7 +2572,7 @@ at 12MHz by clean UART framing. Outstanding:
 - **The app is silent after the unit tests finish.** The runner prints `Process restarting...`
   and nothing follows. A release image boots to a working console, so this is specific to the
   `CONFIG=unittest` image, not to app startup.
-- **More of the boot ROM is worth taking.** `urt/driver/rp2350/bootrom.d` has the table
+- **More of the boot ROM is worth taking.** `urt/driver/rp2/bootrom.d` has the table
   lookup, so each addition is a signature and a code. Still unused:
   `CONNECT_INTERNAL_FLASH`, `FLASH_EXIT_XIP`, `FLASH_RANGE_ERASE`, `FLASH_RANGE_PROGRAM`,
   `FLASH_FLUSH_CACHE` and `FLASH_ENTER_CMD_XIP` are the whole erase/program sequence, so

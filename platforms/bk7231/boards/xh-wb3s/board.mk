@@ -1,0 +1,6 @@
+BOARD_PLATFORM := bk7238
+BOARD_FLASH_SIZE := 2MB
+BOARD_PSRAM_SIZE := 0MB
+FEATURES ?= switch
+BOARD_MODULES := serial shell gpio
+FS_BACKEND := littlefs
