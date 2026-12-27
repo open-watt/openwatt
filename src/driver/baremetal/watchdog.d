@@ -31,9 +31,9 @@ else version (Qualcomm)
     import urt.driver.qualcomm.watchdog : wdt_feed, wdt_start, wdt_stop;
     version = HardwareWatchdog;
 }
-else version (RP2350)
+else version (RP2)
 {
-    import urt.driver.rp2350.watchdog : wdt_feed, wdt_start, wdt_stop;
+    import urt.driver.rp2.watchdog : wdt_feed, wdt_start, wdt_stop;
     version = HardwareWatchdog;
 }
 else version (STM32)

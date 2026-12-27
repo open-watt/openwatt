@@ -311,8 +311,8 @@ endif
 ifeq ($(PLATFORM),bl618)
     CONF_DIR := platforms/bl618
 endif
-ifeq ($(PLATFORM),rp2350)
-    CONF_DIR := platforms/rp2350
+ifneq ($(filter rp2040 rp2350,$(PLATFORM)),)
+    CONF_DIR := platforms/$(PLATFORM)
 endif
 ifneq ($(filter bk7231n bk7231t,$(PLATFORM)),)
     BK_PLATFORM_DIR := platforms/bk7231
@@ -360,8 +360,11 @@ ifdef BAREMETAL_DIR
     ifdef BOARD_FS_START
       DFLAGS := $(DFLAGS) -L--defsym=__filesystem_start=$(BOARD_FS_START) -L--defsym=__filesystem_end=$(BOARD_FS_END)
     endif
-  else ifeq ($(PLATFORM),rp2350)
-    BAREMETAL_LD := $(URT_PLATFORMS)/rp2350/rp2350.ld
+  else ifneq ($(filter rp2040 rp2350,$(PLATFORM)),)
+    BAREMETAL_LD := $(URT_PLATFORMS)/rp2/rp2.ld
+    ifdef BOARD_FS_START
+      DFLAGS := $(DFLAGS) -L--defsym=__filesystem_start=$(BOARD_FS_START) -L--defsym=__filesystem_end=$(BOARD_FS_END)
+    endif
   else ifeq ($(PLATFORM),mt7621)
     BAREMETAL_LD := $(URT_PLATFORMS)/mt7621/mt7621.ld
     BOARD_RAM_SIZE ?= 64MB
@@ -480,7 +483,7 @@ else
 endif
 MODLINT_RUN ?= dmd -run
 BINSTATS_LEDGER = $(if $(filter release,$(CONFIG)),--ledger "$$("$(DC)" --version 2>/dev/null | head -1)" --commit "$$(git rev-parse --short HEAD 2>/dev/null || echo -)" --date "$$(date +%F)")
-BINSTATS_IMAGE := $(if $(filter bl808_d0,$(PLATFORM)),d0fw.bin,$(if $(filter bl618 bk7231n bk7231t rp2350 stm32%,$(PLATFORM)),fw.bin))
+BINSTATS_IMAGE := $(if $(filter bl808_d0,$(PLATFORM)),d0fw.bin,$(if $(filter bl618 bk7231n bk7231t rp2040 rp2350 stm32%,$(PLATFORM)),fw.bin))
 ifneq ($(filter mt7621 ipq4018 ipq6010,$(PLATFORM)),)
     BINSTATS_IMAGE := kernel
 endif
@@ -488,7 +491,7 @@ endif
 ifeq ($(PLATFORM),rtl8720)
     EXTRA_ARTEFACTS := $(TARGETDIR)/km4_image2.bin
 endif
-ifeq ($(PLATFORM),rp2350)
+ifneq ($(filter rp2040 rp2350,$(PLATFORM)),)
     EXTRA_ARTEFACTS := $(TARGETDIR)/fw.uf2
 endif
 ifeq ($(PLATFORM),bk7231n)
@@ -601,7 +604,7 @@ $(TARGETDIR)/fw.bin: $(TARGET) $(D0_PAYLOAD) $(BL808_IMAGE_TOOL)
 	-@$(BINSTATS) $(TARGET) --image $@ $(BINSTATS_LEDGER)
 endif
 
-ifeq ($(PLATFORM),rp2350)
+ifneq ($(filter rp2040 rp2350,$(PLATFORM)),)
 $(TARGETDIR)/fw.uf2: $(TARGET)
 	@if command -v picotool >/dev/null 2>&1; then picotool uf2 convert -t elf $< $@; else rm -f $@; echo "picotool not found; no UF2 produced"; fi
 endif
@@ -665,7 +668,7 @@ ifeq ($(PLATFORM),bk7231t)
 	arm-none-eabi-objcopy -O binary -R .bss -R .tbss -R '.tbss.*' -R .ARM.attributes -R '.debug*' $(TARGET) $(TARGETDIR)/fw.bin
 	python3 $(RAM_IMAGE_PACKER) --nm $(BAREMETAL_NM) --format $(RAM_IMAGE) $(TARGET) $(TARGETDIR)/fw.bin
 endif
-ifneq ($(filter rp2350 stm32%,$(PLATFORM)),)
+ifneq ($(filter rp2040 rp2350 stm32%,$(PLATFORM)),)
 	arm-none-eabi-objcopy -O binary -R .bss -R .tbss -R '.tbss.*' -R .ARM.attributes -R '.debug*' $(TARGET) $(TARGETDIR)/fw.bin
 endif
 ifeq ($(PLATFORM),ipq4018)
@@ -1021,3 +1024,7 @@ release unittest:
 	@echo "$@ build started"
 	@$(MAKE) --no-print-directory CONFIG=$@ build
 	@echo "$@ build finished"
+
+ifeq ($(PLATFORM),rp2040)
+include $(URT_DIR)/platforms/rp2/boot2.mk
+endif
