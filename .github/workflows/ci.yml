@@ -294,12 +294,20 @@ jobs:
           uf-sha256: ${{ matrix.uf_sha256 }}
           packer-version: ${{ matrix.packer_version }}
 
+      - name: Fetch AmebaD SDK files
+        if: matrix.group == 'arm'
+        run: sh third_party/urt/tools/fetch_ameba_sdk.sh third_party/urt/.ameba-sdk
+
       - name: Build and measure firmware
         id: measure
         env:
           TARGETS: ${{ toJSON(matrix.targets) }}
           GCC: ${{ matrix.toolchain }}-gcc
         run: python3 .github/build_firmware.py
+
+      - name: Check the RTL8720 image for RTOS code
+        if: matrix.group == 'arm'
+        run: python3 third_party/urt/tools/tests/rtl8720_wlan_symbols.py bin/rtl8720_nicemcu-8720-v1_release/openwatt
 
       - &upload0
         name: Upload first firmware
