@@ -1,0 +1,39 @@
+name: Temporary C6 GATT peer
+on:
+  push:
+    branches: [xh-wb3s/c6-gatt-fixture]
+permissions:
+  contents: read
+jobs:
+  peer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-esp-idf
+        with:
+          ref: v6.1
+          targets: esp32c5,esp32c6,esp32p4
+      - name: Check volatile state and build only the peer app
+        working-directory: tools/c6-peer
+        run: |
+          set -eo pipefail
+          cc -std=c11 -Wall -Werror test.c -o "$RUNNER_TEMP/test"
+          "$RUNNER_TEMP/test"
+          . "$HOME/.espressif/v6.1/esp-idf/export.sh"
+          idf.py -DIDF_TARGET=esp32c6 app
+          python verify.py
+          esptool image-info build/gatt_fixture.bin
+          sha256sum build/gatt_fixture.bin
+      - uses: actions/upload-artifact@v6
+        with:
+          name: c6-gatt-app
+          path: |
+            tools/c6-peer/build/gatt_fixture.bin
+            tools/c6-peer/build/gatt_fixture.elf
+            tools/c6-peer/build/symbols.txt
+            tools/c6-peer/sdkconfig
+          if-no-files-found: error
+          retention-days: 2
