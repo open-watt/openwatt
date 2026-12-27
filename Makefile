@@ -182,7 +182,7 @@ ifneq ($(filter fs_littlefs,$(MOD_SET)),)
   ifeq ($(CONFIG)/$(OS),unittest/linux)
     OW_FS_CC := cc $(if $(filter x86,$(ARCH)),-m32) -O1 -I$(OW_LFS_DIR) -DLFS_NO_DEBUG -DLFS_NO_WARN -DLFS_NO_ERROR
     SOURCES += $(OW_FS_OBJS)
-  else ifeq ($(OS),baremetal)
+  else ifneq ($(filter baremetal,$(OS))$(URT_STOCK_KERNEL),)
     OW_FS_CC = $(BAREMETAL_GCC) $(BAREMETAL_CFLAGS) $(BAREMETAL_SPECS) -ffreestanding -Os -ffunction-sections -fdata-sections -I$(OW_LFS_DIR) -DLFS_NO_DEBUG -DLFS_NO_WARN -DLFS_NO_ERROR
     VENDOR_OBJS += $(OW_FS_OBJS)
   else

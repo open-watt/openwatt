@@ -332,6 +332,15 @@ jobs:
             echo "packed=true" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Compare XH-WB3S serial startup with and without FreeRTOS
+        if: matrix.platform == 'bk7231n'
+        shell: bash
+        run: |
+          timeout 180 make -j$(nproc) BOARD=xh-wb3s CONFIG=release bin/bk7238_xh-wb3s_release/fw.bin
+          timeout 180 make -j$(nproc) BOARD=xh-wb3s CONFIG=release OS=freertos bin/bk7238_freertos_xh-wb3s_release/fw.bin
+          python3 third_party/urt/test/driver/bk7231/bootstrap_tls.py
+          python3 test/bk7238_freertos.py | tee -a "$GITHUB_STEP_SUMMARY"
+
       - name: Upload firmware
         if: ${{ github.event_name == 'push' && steps.measure.outputs.packed == 'true' }}
         uses: ./.github/actions/upload-firmware
