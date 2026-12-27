@@ -1,0 +1,53 @@
+name: Pi trial releases
+on:
+  pull_request:
+    branches: [master]
+permissions:
+  contents: read
+jobs:
+  build:
+    if: github.head_ref == 'zigbee/pi-trace' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04-arm
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: trace
+            source: 0a75e7125bb0c95f3628a54c6fc531b7e556f603
+            urt: 804ccc0bd7d83bb73b8ffb661c7ee84995135e79
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ matrix.source }}
+          submodules: recursive
+          persist-credentials: false
+      - uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ldc
+      - uses: ./.github/actions/apt-install
+        with:
+          key: mbedtls
+          packages: libmbedtls-dev
+      - shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ matrix.source }}"
+          test "$(git -C third_party/urt rev-parse HEAD)" = "${{ matrix.urt }}"
+          test "$(git -C conf/profiles rev-parse HEAD)" = 8eabfc0e6c41b2328338624409455f24ca5d5094
+          test -z "$(git status --porcelain)"
+          id=$(git rev-parse --short=12 HEAD)
+          make -j4 ARCH=arm64 OS=linux COMPILER=ldc BUILD_ID="$id" release
+          mkdir output
+          cp bin/arm64_linux_release/openwatt output/
+          file output/openwatt | grep 'ARM aarch64'
+          grep -aFq "$id" output/openwatt
+          git rev-parse HEAD > output/source.txt
+          git submodule status --recursive >> output/source.txt
+          cd output
+          sha256sum openwatt source.txt > SHA256SUMS
+          cat source.txt SHA256SUMS
+      - uses: actions/upload-artifact@v6
+        with:
+          name: pi-${{ matrix.target }}
+          path: output/
+          retention-days: 2
