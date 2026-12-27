@@ -1,6 +1,7 @@
 module manager;
 
 import urt.array;
+import urt.attribute : critical;
 import urt.conv : parse_float;
 import urt.driver.timer_queue : TimerQueue, next_periodic_deadline;
 import urt.lifetime : move;
@@ -321,7 +322,7 @@ void flush_doorbells()
 }
 
 // in an ISR; true when it woke a task of higher priority than the one it interrupted
-bool ring_from_isr(ubyte doorbell)
+@critical bool ring_from_isr(ubyte doorbell)
     => g_doorbells.ring(doorbell) && g_app && g_app._wake_event.set_from_isr();
 
 static if (has_application_shutdown)
@@ -2211,7 +2212,7 @@ nothrow @nogc:
 
     // true when this ring set the bit, so a run of rings wakes the loop once; a ring that finds it set still swaps,
     // which publishes the ringer's writes to the flush that takes the bit
-    bool ring(ubyte doorbell)
+    @critical bool ring(ubyte doorbell)
     {
         import urt.atomic : atomicLoad, cas, MemoryOrder;
         immutable uint bit = 1u << doorbell;
