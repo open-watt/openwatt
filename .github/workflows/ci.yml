@@ -26,10 +26,6 @@ jobs:
             mode: lld
             targets:
               - { platform: esp32-c6 }
-          - arch: riscv
-            mode: helpers
-            targets:
-              - { platform: esp32-c6 }
       fail-fast: false
     env:
       UPLOAD_FIRMWARE: ${{ github.event_name != 'pull_request' }}
@@ -87,15 +83,16 @@ jobs:
 
       - name: Select the C6 link experiment
         run: |
-          if [[ "${{ matrix.mode }}" == lld ]]; then
-            linker=$(command -v ld.lld || find /usr/lib/llvm-*/bin -name ld.lld | sort -V | tail -1)
-            "$linker" --version
-            mkdir -p platforms/esp32c6/lld
-            ln -s "$linker" platforms/esp32c6/lld/ld.lld
-            echo 'target_link_options(openwatt.elf PRIVATE -fuse-ld=lld -B${CMAKE_CURRENT_SOURCE_DIR}/lld/)' >> platforms/esp32c6/CMakeLists.txt
-          else
-            sed -i 's/,+relax -mabi/,+save-restore -mabi/' third_party/urt/platforms.mk
-          fi
+          linker=$(command -v ld.lld || find /usr/lib/llvm-*/bin -name ld.lld | sort -V | tail -1)
+          "$linker" --version
+          mkdir -p platforms/esp32c6/lld
+          ln -s "$linker" platforms/esp32c6/lld/ld.lld
+          cat >> platforms/esp32c6/CMakeLists.txt <<'EOF'
+          get_target_property(opts openwatt.elf LINK_OPTIONS)
+          list(REMOVE_ITEM opts "-Wl,--no-warn-rwx-segments")
+          set_property(TARGET openwatt.elf PROPERTY LINK_OPTIONS "${opts}")
+          target_link_options(openwatt.elf PRIVATE -fuse-ld=lld -B${CMAKE_CURRENT_SOURCE_DIR}/lld/)
+          EOF
       - name: Trace ESP32-C6 firmware build
         run: |
           timeout -k 10 300 make -j2 CONFIG=release PLATFORM=esp32-c6 esp-idf-build COREDUMP=0 &
