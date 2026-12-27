@@ -16,13 +16,18 @@ env:
 
 jobs:
   cross-esp:
-    name: cross-esp (${{ join(matrix.targets.*.platform, ', ') }})
+    name: cross-esp (esp32-c6, ${{ matrix.mode }})
     runs-on: ubuntu-latest
     timeout-minutes: 40
     strategy:
       matrix:
         include:
           - arch: riscv
+            mode: lld
+            targets:
+              - { platform: esp32-c6 }
+          - arch: riscv
+            mode: helpers
             targets:
               - { platform: esp32-c6 }
       fail-fast: false
@@ -80,6 +85,17 @@ jobs:
         with:
           targets: ${{ toJSON(matrix.targets) }}
 
+      - name: Select the C6 link experiment
+        run: |
+          if [[ "${{ matrix.mode }}" == lld ]]; then
+            linker=$(command -v ld.lld || find /usr/lib/llvm-*/bin -name ld.lld | sort -V | tail -1)
+            "$linker" --version
+            mkdir -p platforms/esp32c6/lld
+            ln -s "$linker" platforms/esp32c6/lld/ld.lld
+            echo 'target_link_options(openwatt.elf PRIVATE -fuse-ld=lld -B${CMAKE_CURRENT_SOURCE_DIR}/lld/)' >> platforms/esp32c6/CMakeLists.txt
+          else
+            sed -i 's/,+relax -mabi/,+save-restore -mabi/' third_party/urt/platforms.mk
+          fi
       - name: Trace ESP32-C6 firmware build
         run: |
           timeout -k 10 300 make -j2 CONFIG=release PLATFORM=esp32-c6 esp-idf-build COREDUMP=0 &
