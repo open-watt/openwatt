@@ -1,0 +1,10 @@
+BOARD_PLATFORM := rp2040
+BOARD_FLASH_SIZE := 4MB
+BOARD_PSRAM_SIZE := 0MB
+BOARD_CPU_HZ := 125000000
+BOARD_FS_START := 0x3F0000
+BOARD_FS_END := 0x400000
+FS_BACKEND := littlefs
+FEATURES ?= switch
+BOARD_MODULES := gpio
+BOARD_WITHOUT := i2c wifi_radio wifi_sta wifi_ap wpan ethernet spi sfp udp
