@@ -2937,7 +2937,11 @@ unittest
 
     // a ring that finds its bit already set still publishes what the ringer wrote before it
     enum ubyte doorbell = 0;
-    enum uint rounds = 200_000;
+    // On a single preemptive core each handshake takes two scheduler ticks.
+    version (StockFreeRTOS)
+        enum uint rounds = 256;
+    else
+        enum uint rounds = 200_000;
     static struct Flush
     {
         static __gshared Doorbells bells;
