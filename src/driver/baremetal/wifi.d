@@ -556,6 +556,7 @@ private:
                 else
                     log.info("STA left AP");
                 break;
+            case WifiEvent.scan_failed:
             case WifiEvent.scan_done:
                 if (_scanning)
                 {
@@ -564,6 +565,11 @@ private:
                     _scan_handler = null;
                     if (h !is null)
                     {
+                        if (event == WifiEvent.scan_failed)
+                        {
+                            h(null, false);
+                            break;
+                        }
                         WifiScanResult[32] buf = void;
                         size_t n = wifi_scan_get_results(_wifi, buf[]);
                         h(buf[0 .. n], true);
