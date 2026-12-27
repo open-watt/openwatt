@@ -227,6 +227,7 @@ private:
     MonoTime _pending_connect_time;
     MACAddress _pending_connect_client;
     MACAddress _pending_connect_peer;
+    BLESession* _pending_session;
 
     // pending GATT operations
     enum max_pending_ops = 8;
@@ -363,8 +364,8 @@ private:
                 if (session !is null)
                 {
                     log.info("disconnecting from ", session.peer);
-                    if (_pending_connect_tag >= 0 && session.peer == _pending_connect_peer)
-                        complete_pending_connect(MessageState.failed);
+                    if (owns_connect(session))
+                        abandon(session);
                     destroy_session(session);
                 }
                 _queue.complete(frame.tag, MessageState.complete);
@@ -812,7 +813,7 @@ private:
     {
         if (connected)
         {
-            if (_pending_connect_tag < 0)
+            if (_pending_connect_tag < 0 || _pending_session !is null)
             {
                 // the attempt already timed out, so no client owns this link
                 log.warning("unexpected connection; disconnecting");
@@ -821,6 +822,7 @@ private:
             }
 
             auto session = add_session(_pending_connect_client, _pending_connect_peer, conn.id);
+            _pending_session = session;
             log.info("connected to ", session.peer, ", caching GATT...");
 
             // the connect request completes when the GATT cache is warm, so
@@ -834,7 +836,7 @@ private:
         else
         {
             // connection failed or disconnected
-            if (_pending_connect_tag >= 0 && !conn.is_valid)
+            if (_pending_connect_tag >= 0 && _pending_session is null && !conn.is_valid)
             {
                 // connect attempt failed
                 log.error("connection failed");
@@ -842,41 +844,44 @@ private:
                 return;
             }
 
+            if (!conn.is_valid)
+                return;
+
             // existing connection lost
             auto session = find_session_by_transport(conn.id);
-            if (session !is null)
+            if (session !is null && session.active)
             {
                 log.info("disconnected from ", session.peer);
-
-                // dropped while the GATT cache was still warming
-                if (_pending_connect_tag >= 0 && session.peer == _pending_connect_peer)
-                    complete_pending_connect(MessageState.failed);
+                const client = session.client;
+                abandon(session);
 
                 // notify subscribers via disconnect frame
                 StackPacket p;
                 ref f = p.init!BLEFrame(null);
                 f.src = _bd_addr;
-                f.dst = session.client;
+                f.dst = client;
                 f.kind = BLEFrameKind.control;
                 f.code = BLEControl.disconnected;
                 on_incoming(&p.packet);
-
-                session.active = false;
             }
         }
     }
 
+    bool owns_connect(const BLESession* session) const
+        => _pending_connect_tag >= 0 && _pending_session is session &&
+            session.client == _pending_connect_client && session.peer == _pending_connect_peer;
+
     // The link may be up already, and waiting for its GATT cache.
     void cancel_connect()
     {
+        if (_pending_session !is null)
+            _pending_session.active = false;
         ble_connect_cancel(_ble);
-        foreach (session; _sessions[])
-            if (session.client == _pending_connect_client && session.peer == _pending_connect_peer)
-                session.active = false;
     }
 
     void clear_pending_connect()
     {
+        _pending_session = null;
         _pending_connect_tag = -1;
         _pending_connect_client = MACAddress.init;
         _pending_connect_peer = MACAddress.init;
@@ -892,15 +897,15 @@ private:
     // A link without its GATT cache is no use to the client. Reaping the session closes the link.
     void abandon(BLESession* session)
     {
-        if (_pending_connect_tag >= 0 && session.peer == _pending_connect_peer)
-            complete_pending_connect(MessageState.failed);
         session.active = false;
+        if (owns_connect(session))
+            complete_pending_connect(MessageState.failed);
     }
 
     void on_discover_complete(BLEConn conn, const(BLEGattChar)[] chars, BLEError error)
     {
         auto session = find_session_by_transport(conn.id);
-        if (session is null)
+        if (session is null || !session.active || !owns_connect(session))
             return;
 
         if (error != BLEError.none)
@@ -927,8 +932,7 @@ private:
             log.trace("  char handle=", gc.handle, " cccd=", gc.cccd_handle, " props=", gc.properties, " svc=", gc.service_uuid, " uuid=", gc.char_uuid);
         }
 
-        if (_pending_connect_tag >= 0 && session.peer == _pending_connect_peer)
-            complete_pending_connect(MessageState.complete);
+        complete_pending_connect(MessageState.complete);
     }
 
     void on_read_complete(BLEConn conn, ushort handle, const(ubyte)[] data, BLEError error)
@@ -1071,30 +1075,44 @@ private:
 
         // More characteristics than any memory holds. The list itself is never read.
         connect(peer);
-        iface.add_session(iface._pending_connect_client, peer, 3);
+        iface._pending_session = iface.add_session(iface._pending_connect_client, peer, 3);
         BLEGattChar one;
         iface.on_discover_complete(BLEConn(3), (&one)[0 .. size_t.max / GattCharacteristic.sizeof], BLEError.none);
         expect_abandoned();
 
         connect(peer);
-        iface.add_session(iface._pending_connect_client, peer, 3);
+        iface._pending_session = iface.add_session(iface._pending_connect_client, peer, 3);
         one.handle = 7;
         iface.on_discover_complete(BLEConn(3), (&one)[0 .. 1], BLEError.none);
         assert(outcome.state == MessageState.complete && iface._sessions[0].find_char(7));
         iface._sessions[0].active = false;
         iface.cleanup_dead_sessions();
 
-        // One that is given up while its cache fills does not answer for the next request.
-        connect(peer);
-        iface.add_session(iface._pending_connect_client, peer, 3);
-        const tag = cast(ubyte)iface._pending_connect_tag;
-        iface.abort_frame(tag);
-        iface._queue.complete(tag, MessageState.failed);
-        expect_abandoned();
-        connect(peer);
-        iface.on_discover_complete(BLEConn(3), (&one)[0 .. 1], BLEError.none);
-        assert(outcome.state != MessageState.complete);
-        iface.complete_pending_connect(MessageState.failed);
+        foreach (different_client; 0 .. 2)
+        {
+            // One that is given up while its cache fills does not answer for the next request.
+            connect(peer);
+            iface._pending_session = iface.add_session(iface._pending_connect_client, peer, 3);
+            auto old = iface._pending_session;
+            const tag = cast(ubyte)iface._pending_connect_tag;
+            iface.abort_frame(tag);
+            iface._queue.complete(tag, MessageState.failed);
+            assert(!old.active && outcome.state == MessageState.failed);
+            connect(peer);
+            if (different_client != 0)
+                iface._pending_connect_client = MACAddress(2, 0, 0, 0, 0, 3);
+            auto next = iface.add_session(iface._pending_connect_client, peer, 4);
+            iface._pending_session = next;
+            iface.on_discover_complete(BLEConn(3), (&one)[0 .. 1], BLEError.none);
+            iface.on_discover_complete(BLEConn(3), null, BLEError.not_found);
+            iface.on_conn_event(BLEConn(3), false, BLEError.none);
+            assert(!old.chars.length && iface.owns_connect(next) && outcome.state == MessageState.queued);
+            iface.on_discover_complete(BLEConn(4), (&one)[0 .. 1], BLEError.none);
+            assert(outcome.state == MessageState.complete && next.find_char(7));
+            next.active = false;
+            iface.cleanup_dead_sessions();
+            assert(iface._sessions.empty);
+        }
     }
 }
 
