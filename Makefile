@@ -86,12 +86,6 @@ endif
 
 URT_NOBUILD_GOALS := explain-modules module-versions windows-props modlint release unittest routeros-clean bk7231-clean esp-monitor esp-check-isr
 include $(URT_DIR)/platforms.mk
-ifneq ($(filter riscv riscv64,$(ARCH)),)
-    ifeq ($(findstring +save-restore,$(DFLAGS)),)
-        helper_flags := +relax,+save-restore
-        DFLAGS := $(subst +relax,$(helper_flags),$(DFLAGS))
-    endif
-endif
 include features.mk
 
 ROUTERBOOT_ELF_CHECK := tools/check-routerboot-elf.py
