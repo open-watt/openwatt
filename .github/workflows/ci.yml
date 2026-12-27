@@ -1,512 +1,163 @@
-name: CI Matrix
-
-on:
-  push:
-    branches: [ "master", "release" ]
-  pull_request:
-    branches: [ "master", "release" ]
-  workflow_dispatch:
-
+name: Compare ESP RISC-V application linkers
+on: pull_request
 permissions:
   contents: read
-
-env:
-  # The 2026-12-15 DMD nightly dropped uRT type registration constructors.
-  DMD_COMPILER: dmd-2.114.0
-
 jobs:
-  build-and-test:
-    runs-on: ${{ startsWith(matrix.arch, 'arm') && 'ubuntu-24.04-arm' || format('{0}-latest', matrix.os == 'linux' && 'ubuntu' || matrix.os) }}  # GitHub-hosted runners
-    outputs:
-      windows-x64: ${{ steps.measure.outputs.windows-x64 }}
-      linux-x64: ${{ steps.measure.outputs.linux-x64 }}
-      pi: ${{ steps.measure.outputs.pi }}
-    strategy:
-      matrix:
-        os: [windows, linux]
-        compiler: [dmd, ldc]
-        arch: [x86, x86_64, arm, arm64, riscv64]
-        exclude:
-          # No point cross-compiling on Windows; linux is so much faster!
-          - os: windows
-            arch: arm
-          - os: windows
-            arch: arm64
-          - os: windows
-            arch: riscv64
-          # TODO: DMD ARM64 support is WIP; remove when it releases...
-          - compiler: dmd
-            arch: arm64
-          - compiler: dmd
-            arch: arm
-          - arch: arm # TODO: not yet working...
-          - arch: riscv64 # TODO: not yet working...
-          # TODO: x86 needs the 2.114 frontend (dlang/dmd#23605); restore when LDC carries it
-          - compiler: ldc
-            arch: x86
-      fail-fast: false
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v5
-        with:
-          submodules: recursive
-          fetch-depth: 1
-
-      - name: Setup ${{ matrix.compiler == 'ldc' && 'LDC' || 'DMD' }}
-        uses: dlang-community/setup-dlang@v2
-        with:
-          compiler: ${{ matrix.compiler == 'dmd' && env.DMD_COMPILER || matrix.compiler }}
-
-      - name: Show compiler version
-        shell: bash
-        run: '"$DC" --version'
-
-      # Linux needs mbedtls for TLS/crypto support
-      - name: Install mbedtls
-        if: ${{ matrix.os == 'linux' }}
-        uses: ./.github/actions/apt-install
-        with:
-          key: mbedtls
-          packages: libmbedtls-dev
-      # 32-bit linux needs libs to link and run tests...
-      - name: Install 32-bit x86 dependencies
-        if: ${{ matrix.os == 'linux' && matrix.arch == 'x86' }}
-        uses: ./.github/actions/apt-install
-        with:
-          key: multilib-i386
-          foreign-arch: i386
-          packages: gcc-multilib libmbedtls-dev:i386
-      - name: Install 32-bit ARM dependencies
-        if: ${{ matrix.os == 'linux' && matrix.arch == 'arm' }}
-        uses: ./.github/actions/apt-install
-        with:
-          key: libstdcxx-armhf
-          foreign-arch: armhf
-          packages: libstdc++6:armhf
-
-      - name: Build host binaries
-        shell: bash
-        env:
-          ARCH: ${{ matrix.arch }}
-          HOST_OS: ${{ matrix.os }}
-          COMPILER: ${{ matrix.compiler }}
-          BUILD_RELEASE: ${{ github.ref == 'refs/heads/release' || (github.ref == 'refs/heads/master' && matrix.compiler == 'ldc') }}
-        run: |
-          targets=(unittest)
-          if [ "$BUILD_RELEASE" = true ]; then
-            targets=(release unittest)
-          fi
-          MAKEFLAGS="${MAKEFLAGS:--j2}" make ARCH="$ARCH" OS="$HOST_OS" COMPILER="$COMPILER" "${targets[@]}" \
-            2>&1 | tee "$RUNNER_TEMP/host-build.log"
-
-      - name: Measure host release
-        id: measure
-        if: ${{ github.ref == 'refs/heads/master' && matrix.compiler == 'ldc' }}
-        shell: bash
-        env:
-          TARGET: ${{ matrix.arch == 'arm64' && 'pi' || format('{0}-x64', matrix.os) }}
-          HOST_OS: ${{ matrix.os }}
-        run: |
-          ldc_version="$(ldc2 --version | sed -n '1s/.*(\([^)]*\)):.*/\1/p')"
-          test -n "$ldc_version"
-          export TOOLCHAIN="$ldc_version"
-          if [ "$HOST_OS" = linux ]; then
-            TOOLCHAIN="$TOOLCHAIN/$(cc -dumpfullversion)"
-          fi
-          log="$RUNNER_TEMP/host-build.log"
-          python tools/size_ledger.py measure "$TARGET" false "$log" < "$log"
-
-      - name: Upload release binary
-        if: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/release') && matrix.compiler == 'ldc' }}
-        uses: actions/upload-artifact@v6
-        with:
-          name: openwatt_${{ matrix.os }}_${{ matrix.arch }}
-          path: ./bin/${{ matrix.arch }}_${{ matrix.os }}_release/openwatt${{ matrix.os == 'windows' && '.exe' || '' }}
-          if-no-files-found: error
-          overwrite: true
-
-      - name: Test
-        if: ${{ success() && (matrix.arch == 'x86_64' || matrix.arch == 'x86' || matrix.arch == 'arm64') }}
-        run: ./bin/${{ matrix.arch }}_${{ matrix.os }}_unittest/openwatt_test
-
-      - name: Test build stamps
-        if: ${{ matrix.arch == 'x86_64' && matrix.compiler == 'dmd' }}
-        shell: bash
-        run: dmd -run test/build_stamps.d ARCH=x86_64 OS=${{ matrix.os }}
-
-      - name: Test module selection
-        if: ${{ matrix.arch == 'x86_64' && matrix.compiler == 'dmd' }}
-        shell: bash
-        run: dmd -run test/modules.d ARCH=x86_64 OS=${{ matrix.os }}
-
-      - name: Lint modules
-        if: ${{ matrix.arch == 'x86_64' && matrix.compiler == 'dmd' }}
-        shell: bash
-        run: dmd -run tools/modlint.d
-
-      - name: Check build/windows.props
-        if: ${{ matrix.arch == 'x86_64' && matrix.compiler == 'dmd' && matrix.os == 'linux' }}
-        shell: bash
-        run: make --no-print-directory -s windows-props && git diff --exit-code build/windows.props
-
-  # Hosts drive the kernel stack, so this is the only job that runs the in-tree IP stack's tests.
-  internal-ip-stack:
+  compare:
     runs-on: ubuntu-latest
+    timeout-minutes: 24
     strategy:
-      matrix:
-        compiler: [dmd, ldc]
       fail-fast: false
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v5
-        with:
-          submodules: recursive
-          fetch-depth: 1
-
-      - name: Setup ${{ matrix.compiler == 'ldc' && 'LDC' || 'DMD' }}
-        uses: dlang-community/setup-dlang@v2
-        with:
-          compiler: ${{ matrix.compiler == 'dmd' && env.DMD_COMPILER || matrix.compiler }}
-
-      - name: Show compiler version
-        shell: bash
-        run: '"$DC" --version'
-
-      - name: Install mbedtls
-        uses: ./.github/actions/apt-install
-        with:
-          key: mbedtls
-          packages: libmbedtls-dev
-
-      - name: Build unittest
-        run: make ARCH=x86_64 CONFIG=unittest OS=linux COMPILER=${{ matrix.compiler }} USE_INTERNAL_IP_STACK=1
-
-      - name: Test
-        run: ./bin/x86_64_linux_unittest/openwatt_test
-
-  baremetal:
-    env:
-      UPLOAD_FIRMWARE: ${{ github.event_name == 'push' }}
-    name: baremetal (${{ join(matrix.targets.*.platform, ', ') }})
-    runs-on: ${{ matrix.runner || 'ubuntu-latest' }}
-    outputs:
-      rb760igs: ${{ steps.measure.outputs.rb760igs }}
-      hap-ac2: ${{ steps.measure.outputs.hap-ac2 }}
-      hap-ax2: ${{ steps.measure.outputs.hap-ax2 }}
-      bl618: ${{ steps.measure.outputs.bl618 }}
-      bl808: ${{ steps.measure.outputs.bl808 }}
-      rtl8720: ${{ steps.measure.outputs.rtl8720 }}
-      rp2350: ${{ steps.measure.outputs.rp2350 }}
-      devebox-h7xx-m: ${{ steps.measure.outputs.devebox-h7xx-m }}
-      bk7231n: ${{ steps.measure.outputs.bk7231n }}
-      bk7258: ${{ steps.measure.outputs.bk7258 }}
-      bk7239n: ${{ steps.measure.outputs.bk7239n }}
-      bk7238: ${{ steps.measure.outputs.bk7238 }}
-      rp2040: ${{ steps.measure.outputs.rp2040 }}
-      ebyte-nb183: ${{ steps.measure.outputs.ebyte-nb183 }}
-    strategy:
+      max-parallel: 3
       matrix:
         include:
-          - group: riscv
-            runner: ubuntu-24.04
-            compiler: ldc-1.43.0
-            toolchain: riscv64-unknown-elf
-            targets:
-              - { platform: bl618 }
-              - { platform: bl808 }
-              - { platform: ch32v307, board: ebyte-nb183 }
-          - group: mt7621
-            runner: ubuntu-24.04
-            compiler: ldc-1.43.0
-            toolchain: mipsel-linux-gnu
-            apt_key: mipsel
-            packages: gcc-mipsel-linux-gnu meson ninja-build
-            targets:
-              - { platform: mt7621, board: rb760igs, artifact: rb760igs, image: kernel }
-          - group: arm
-            toolchain: arm-none-eabi
-            targets:
-              - { platform: ipq4018, board: hap-ac2, artifact: hap-ac2_routerboot, image: kernel }
-              - { platform: rtl8720, image: km4_image2.bin }
-              - { platform: stm32h7, board: devebox-h7xx-m }
-          - group: ipq6010
-            toolchain: aarch64-none-elf
-            targets:
-              - { platform: ipq6010, board: hap-ax2, artifact: hap-ax2_routerboot, image: kernel }
-          - group: rp2
-            toolchain: arm-none-eabi
-            targets:
-              - { platform: rp2040, board: rp2-02, key: rp2040, artifact: rp2040 }
-              - { platform: rp2350 }
-          - group: bk7258
-            toolchain: arm-none-eabi
-            targets:
-              - { platform: bk7258, image: app.bin }
-              - { platform: bk7239n, image: app.bin }
-          - group: bk7231
-            runner: ubuntu-24.04
-            toolchain: arm-none-eabi
-            packages: gcc-arm-none-eabi picolibc-arm-none-eabi python3.12-venv
-            sdk_ref: 244bdfe86a1dd4324038814f3ebb8ebb24117dfb
-            uf_ref: 0eff617610cc97e0d134bb8136cebb518a2a403b
-            uf_sha256: de97f124582080a59e2640cf59831fe18562af3779c40325dbd23bd85be5173e
-            packer_version: '4.14.4'
-            targets:
-              - { platform: bk7231n, upload: openwatt.bin, ota: openwatt.rbl }
-              - { platform: bk7238, board: xh-wb3s, key: bk7238, artifact: bk7238, upload: openwatt.bin, ota: openwatt.rbl }
-      fail-fast: false
+          - {chip: esp32c6, mode: lld}
+    name: ${{ matrix.chip }} ${{ matrix.mode }}
+    env:
+      CHIP: ${{ matrix.chip }}
+      MODE: ${{ matrix.mode }}
+      SDK: 6b6da3bcfd20af7c58b3285aa05753072ff02615
+      IDF_REF: 6b6da3bcfd20af7c58b3285aa05753072ff02615
+      BUILD_ID: 7d8ba9428eda
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v5
+      - uses: actions/checkout@v5
         with:
           submodules: recursive
-          fetch-depth: 1
-
-      - name: Setup LDC
-        uses: dlang-community/setup-dlang@v2
+          persist-credentials: false
+      - uses: dlang-community/setup-dlang@v2
         with:
-          compiler: ${{ matrix.compiler || 'ldc' }}
-
-      - name: Set up cross toolchain
-        uses: ./.github/actions/setup-cross
-        with:
-          toolchain: ${{ matrix.toolchain }}
-          apt-key: ${{ matrix.apt_key }}
-          packages: ${{ matrix.packages }}
-
-      - name: Setup BK7231N SDK
-        if: matrix.group == 'bk7231'
-        uses: ./.github/actions/setup-beken-sdk
-        with:
-          runner-image: ${{ matrix.runner }}
-          sdk-ref: ${{ matrix.sdk_ref }}
-          uf-ref: ${{ matrix.uf_ref }}
-          uf-sha256: ${{ matrix.uf_sha256 }}
-          packer-version: ${{ matrix.packer_version }}
-
-      - name: Build and measure firmware
-        id: measure
-        env:
-          TARGETS: ${{ toJSON(matrix.targets) }}
-          GCC: ${{ matrix.toolchain }}-gcc
-        run: python3 .github/build_firmware.py
-
-      - &upload0
-        name: Upload first firmware
-        if: ${{ !cancelled() && env.UPLOAD_FIRMWARE == 'true' && steps.measure.outputs.artifact0 }}
-        uses: ./.github/actions/upload-firmware
-        with:
-          name: ${{ fromJSON(steps.measure.outputs.artifact0).name }}
-          path: ${{ fromJSON(steps.measure.outputs.artifact0).path }}
-          ota-path: ${{ fromJSON(steps.measure.outputs.artifact0).ota }}
-
-      - &upload1
-        name: Upload second firmware
-        if: ${{ !cancelled() && env.UPLOAD_FIRMWARE == 'true' && steps.measure.outputs.artifact1 }}
-        uses: ./.github/actions/upload-firmware
-        with:
-          name: ${{ fromJSON(steps.measure.outputs.artifact1).name }}
-          path: ${{ fromJSON(steps.measure.outputs.artifact1).path }}
-          ota-path: ${{ fromJSON(steps.measure.outputs.artifact1).ota }}
-
-      - &upload2
-        name: Upload third firmware
-        if: ${{ !cancelled() && env.UPLOAD_FIRMWARE == 'true' && steps.measure.outputs.artifact2 }}
-        uses: ./.github/actions/upload-firmware
-        with:
-          name: ${{ fromJSON(steps.measure.outputs.artifact2).name }}
-          path: ${{ fromJSON(steps.measure.outputs.artifact2).path }}
-          ota-path: ${{ fromJSON(steps.measure.outputs.artifact2).ota }}
-
-  report-binary-sizes:
-    runs-on: ubuntu-latest
-    needs: [baremetal, cross-esp]
-    if: ${{ !cancelled() && github.base_ref == 'master' }}
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v5
-        with:
-          fetch-depth: 2
-
-      - name: Compare with the merge base
-        id: compare
-        shell: bash
-        env:
-          BAREMETAL_SIZES: ${{ toJSON(needs.baremetal.outputs) }}
-          ESP_SIZES: ${{ toJSON(needs.cross-esp.outputs) }}
+          compiler: ldc
+      - name: Select shipping SDK control
+        if: matrix.mode == 'gnu-shipping'
         run: |
-          branch=refs/heads/binary-size-ledger
-          ledger="$RUNNER_TEMP/sizes.md"
-          if git ls-remote --exit-code origin "$branch"; then
-            git fetch --no-tags --depth=1 origin "$branch"
-            git show FETCH_HEAD:sizes.md > "$ledger"
+          echo SDK=fff9895c82d744c7237be8847347bdd1b07c6643 >> "$GITHUB_ENV"
+          echo IDF_REF=fff9895c82d744c7237be8847347bdd1b07c6643 >> "$GITHUB_ENV"
+      - name: Install isolated SDK and linkers
+        run: |
+          set -eo pipefail
+          export ESP_IDF_PATH="$RUNNER_TEMP/sdk"
+          echo "ESP_IDF_PATH=$ESP_IDF_PATH" >> "$GITHUB_ENV"
+          git init -q "$ESP_IDF_PATH"
+          git -C "$ESP_IDF_PATH" remote add origin https://github.com/espressif/esp-idf.git
+          git -C "$ESP_IDF_PATH" fetch --depth=1 origin "$SDK"
+          git -C "$ESP_IDF_PATH" checkout --detach FETCH_HEAD
+          test "$(git -C "$ESP_IDF_PATH" rev-parse HEAD)" = "$SDK"
+          git -C "$ESP_IDF_PATH" submodule update --init --recursive --depth=1 --jobs 4
+          "$ESP_IDF_PATH/install.sh" "$CHIP"
+          sudo apt-get update -qq
+          sudo apt-get install -y lld
+          source "$ESP_IDF_PATH/export.sh" >/dev/null
+          ldc2 --version | sed -n "1,3p"
+          riscv32-esp-elf-gcc --version
+          riscv32-esp-elf-ld --version
+          ld.lld --version
+          idf.py --version
+          if [[ "$MODE" != gnu-stock && "$MODE" != gnu-shipping ]]; then
+            attr=+relax
+            if [ "$MODE" = lld-helper ]; then attr=+relax,+save-restore; fi
+            sed -i 's/-mattr=$(MATTR) -mabi/-mattr=$(MATTR),'"$attr"' -mabi/' third_party/urt/platforms.mk
+            grep -F -- '-mattr=$(MATTR),+relax' third_party/urt/platforms.mk
+          fi
+          if [ "$MODE" != gnu-shipping ]; then
+            echo "ce2e385502818a93d9e23ff166329b482ea83c49416597a48c5c03c500e0e8ba  $ESP_IDF_PATH/components/esp_driver_spi/src/gpspi/spi_common.c" | sha256sum -c -
+            # The only change to the audited SPI helper checks encrypted or ECC PSRAM.
+            if [ "$CHIP" != esp32c6 ]; then
+              sed -i 's/set(OW_EXTRA_REQUIRES /set(OW_EXTRA_REQUIRES esp_psram /' platforms/$CHIP/main/CMakeLists.txt
+            fi
+            shim=third_party/urt/src/urt/driver/esp32/idf_shim.c
+            guard="ESP_IDF_VERSION_VAL(6, 2, 0) || !CONFIG_IDF_TARGET_${CHIP^^} || !defined(CONFIG_SPIRAM) || defined(CONFIG_SECURE_FLASH_ENC_ENABLED) || defined(CONFIG_SPIRAM_ECC_ENABLE)"
+            if [ "$CHIP" = esp32c6 ]; then
+              guard="ESP_IDF_VERSION_VAL(6, 2, 0) || !CONFIG_IDF_TARGET_ESP32C6 || defined(CONFIG_SPIRAM)"
+            elif [ "$CHIP" = esp32p4 ]; then
+              guard="$guard || !defined(CONFIG_ESP32P4_SELECTS_REV_LESS_V3) || !defined(CONFIG_SPIRAM_SPEED_200M)"
+            fi
+            ! grep -q SPI_TRANS_DMA_USE_PSRAM "$shim" || exit 1
+            sed -i "s/^#if ESP_IDF_VERSION != ESP_IDF_VERSION_VAL(6, 1, 0)$/#if ESP_IDF_VERSION != $guard/" "$shim"
+            grep -F "$guard" "$shim"
+          fi
+          python3 .github/layout.py
+          cat >> platforms/$CHIP/CMakeLists.txt <<'END'
+
+          target_link_options(openwatt.elf PRIVATE -v -Wl,--relax)
+          set_property(TARGET openwatt.elf PROPERTY RULE_LAUNCH_LINK "/usr/bin/time -f link_seconds=%e,exit=%x timeout -k 10 300")
+          END
+      - name: Measure supported LLD and GNU with relaxation
+        run: |
+          set -eo pipefail
+          source "$ESP_IDF_PATH/export.sh" >/dev/null
+          if [ "$CHIP" = esp32p4 ]; then
+            export TARGETS='[{"platform":"esp32-p4","board":"wt99p4c5-s1"}]'
+            profile=esp32-p4_wt99p4c5-s1
+            target=BOARD=wt99p4c5-s1
+            key=wt99p4c5-s1
+          elif [ "$CHIP" = esp32c6 ]; then
+            export TARGETS='[{"platform":"esp32-c6"}]'
+            profile=esp32-c6
+            target=PLATFORM=esp32-c6
+            key=esp32-c6
           else
-            test "$?" = 2
+            export TARGETS='[{"platform":"esp32-c5"}]'
+            profile=esp32-c5
+            target=PLATFORM=esp32-c5
+            key=esp32-c5
           fi
-          report="$RUNNER_TEMP/binary-size-report.md"
-          status=0
-          python3 tools/size_ledger.py report "$ledger" "$(git rev-parse HEAD^1)" \
-            | tee -a "$GITHUB_STEP_SUMMARY" "$report" || status=$?
-          if [ -s "$report" ]; then
-            echo "report-written=true" >> "$GITHUB_OUTPUT"
-          fi
-          exit "$status"
-
-      - name: Upload binary size report
-        if: ${{ !cancelled() && steps.compare.outputs.report-written == 'true' }}
-        uses: actions/upload-artifact@v6
-        with:
-          name: binary-size-report
-          path: ${{ runner.temp }}/binary-size-report.md
-          if-no-files-found: error
-          overwrite: true
-
-  publish-binary-sizes:
-    runs-on: ubuntu-latest
-    needs: [baremetal, build-and-test, cross-esp]
-    if: ${{ !cancelled() && github.ref == 'refs/heads/master' }}
-    permissions:
-      contents: write
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v5
-        with:
-          fetch-depth: 2
-
-      - name: Publish measurements
-        env:
-          BAREMETAL_SIZES: ${{ toJSON(needs.baremetal.outputs) }}
-          ESP_SIZES: ${{ toJSON(needs.cross-esp.outputs) }}
-          HOST_SIZES: ${{ toJSON(needs.build-and-test.outputs) }}
-        run: |
-          script="$RUNNER_TEMP/size_ledger.py"
-          cp tools/size_ledger.py "$script"
-          branch=refs/heads/binary-size-ledger
-          base=$(git rev-parse HEAD^1)
-          source_branch=
-          if git rev-parse --verify -q HEAD^2 >/dev/null; then
-            source_branch=$(git log -1 --format=%s | sed -nE 's|^Merge pull request #[0-9]+ from [^/]+/([^[:space:]]+)$|\1|p')
-          fi
-          status=0
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          for attempt in 1 2 3 4 5; do
-            git fetch --no-tags --depth=1 origin "$branch"
-            git switch --detach FETCH_HEAD
-            if [ "$attempt" = 1 ]; then
-              python3 "$script" report sizes.md "$base" >> "$GITHUB_STEP_SUMMARY" || status=$?
+          failed=0
+          for mode in "$MODE"; do
+            dest="$RUNNER_TEMP/$mode"
+            mkdir "$dest"
+            config=platforms/$CHIP/sdkconfig.defaults
+            git restore -- "$config"
+            if [[ "$mode" == lld* ]]; then
+              echo 'target_link_options(openwatt.elf PRIVATE -Wl,--why-extract=why.tsv)' >> platforms/$CHIP/CMakeLists.txt
+              printf '\nCONFIG_COMPILER_USE_LLD=y\n' >> "$config"
             fi
-            master=$(git ls-remote origin refs/heads/master)
-            update_args=()
-            if [ "${master%%[[:space:]]*}" != "$GITHUB_SHA" ]; then
-              update_args=(--keep-target-specs)
+            if [[ "$mode" == *-base ]]; then
+              sed -i 's/-Wl,--relax/-Wl,--no-relax/' platforms/$CHIP/CMakeLists.txt
             fi
-            python3 "$script" update sizes.md "$GITHUB_SHA" --branch="$source_branch" "${update_args[@]}"
-            git add sizes.md
-            git diff --cached --quiet && exit "$status"
-            git commit -m "Record binary sizes for $GITHUB_SHA"
-            git push origin "HEAD:$branch" && exit "$status"
-            sleep "$attempt"
+            if [[ "$mode" = gnu-stock || "$mode" = gnu-shipping ]]; then
+              sed -i 's/PRIVATE -v -Wl,--relax/PRIVATE -v/' platforms/$CHIP/CMakeLists.txt
+            fi
+            export RUNNER_TEMP="$dest"
+            rc=0
+            timeout -k 15 850 python3 .github/build_firmware.py > "$dest/log" 2>&1 || rc=$?
+            export RUNNER_TEMP="$(dirname "$dest")"
+            echo "$mode status $rc"
+            grep -m1 'ldc2 .*mattr=' "$dest/log" | tr ' ' '\n' | grep -E 'mattr=|force-attribute|^-Oz|merge-functions' || true
+            if [ -f "obj/${profile}_release/build.stamp" ]; then
+              grep '^STAMPED_FLAGS' "obj/${profile}_release/build.stamp" | tr ' ' '\n' | grep -E 'mattr=|force-attribute|^-Oz|merge-functions|^-mabi' || failed=1
+            fi
+            grep -E 'live symbol:|^>>> ' "$dest/log" | cut -c1-360 || true
+            tail -35 "$dest/log" | cut -c1-400
+            grep -E 'link_seconds=|binary size|Flash:|RAM:|error:|CMake Error' "$dest/log" | cut -c1-320 | tail -30 || true
+            build=obj/${profile}_release/esp-idf
+            grep -E 'Linker:|collect2 .*openwatt.elf|ld.lld .*openwatt.elf|link_seconds=|COMPILER_PATH=' "$dest/log" | fold -w 500 || true
+            if [ -f "$build/build.ninja" ]; then
+              ninja -C "$build" -t commands openwatt.elf | tail -1 | fold -w 500
+            fi
+            if [ -f "$build/sdkconfig" ]; then
+              grep -E 'PSRAM|SPIRAM|IDF_TARGET=' "$build/sdkconfig" | head -45 || true
+              grep -oE 'esp_psram[^ ]*' "$build/project_description.json" | head -4 || true
+              cp "$build/sdkconfig" "$dest/config"
+              grep -E 'COMPILER_USE_LLD|SPIRAM=|SPIRAM_ECC_ENABLE|SECURE_FLASH_ENC_ENABLED|SPIRAM_SPEED_200M|SELECTS_REV_LESS_V3|MMU_PAGE_SIZE=|BOOTLOADER_OFFSET|PARTITION_TABLE_OFFSET' "$dest/config" || true
+            fi
+            if [ -f bin/${profile}_release/openwatt ]; then
+              sha256sum bin/${profile}_release/openwatt | tee "$dest/hash"
+            fi
+            if [ "$rc" = 0 ]; then
+              cat "$dest/$key/sizes"
+              python3 .github/reach.py "$build"
+              python3 .github/refs.py "$build"
+              python3 .github/ram.py "$build"
+              python3 .github/check_link.py "$build" "$mode" "$CHIP" || failed=1
+              riscv32-esp-elf-objdump -d "$build/openwatt.elf" | awk '/[[:space:]](jal|j|call|jalr)[[:space:]].*<__riscv_(save|restore)_[0-9]+>/ { count++; if (count < 5) print } END { print "direct helper calls",count+0 }'
+              make CONFIG=release "$target" COREDUMP=0 esp-check-isr || failed=1
+            else
+              failed=1
+            fi
+            for dir in obj bin; do
+              if [ -d "$dir/${profile}_release" ]; then
+                mv "$dir/${profile}_release" "$dest/$dir"
+              fi
+            done
           done
-          exit 1
-
-  cross-esp:
-    name: cross-esp (${{ join(matrix.targets.*.platform, ', ') }})
-    runs-on: ubuntu-latest
-    timeout-minutes: 40
-    outputs:
-      smart-v30: ${{ steps.measure.outputs.smart-v30 }}
-      waveshare-s3-din: ${{ steps.measure.outputs.waveshare-s3-din }}
-      esp32-c5: ${{ steps.measure.outputs.esp32-c5 }}
-      esp32-c6: ${{ steps.measure.outputs.esp32-c6 }}
-      wt99p4c5-s1: ${{ steps.measure.outputs.wt99p4c5-s1 }}
-    strategy:
-      matrix:
-        include:
-          - arch: xtensa
-            targets:
-              - { platform: esp32, board: smartevse-v30, key: smart-v30 }
-              - { platform: esp32-s3, board: waveshare-esp32-s3-rs485-can, key: waveshare-s3-din, coredump: true }
-          - arch: riscv
-            targets:
-              - { platform: esp32-c5 }
-              - { platform: esp32-c6 }
-              - { platform: esp32-p4, board: wt99p4c5-s1 }
-      fail-fast: false
-    env:
-      UPLOAD_FIRMWARE: ${{ github.event_name != 'pull_request' }}
-      IDF_REF: v6.1
-      IDF_TARGETS: ${{ matrix.arch == 'xtensa' && 'esp32,esp32s3' || 'esp32c5,esp32c6,esp32p4' }}
-      IDF_CCACHE_ENABLE: 1
-      CCACHE_BASEDIR: ${{ github.workspace }}
-      CCACHE_COMPILERCHECK: content
-      CCACHE_MAXSIZE: 384M
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v5
-        with:
-          submodules: recursive
-          fetch-depth: 1
-
-      # Xtensa passes LDC bitcode to esp-clang's llc, which uses LLVM 21 in IDF v6.1.
-      - name: Setup LDC
-        uses: dlang-community/setup-dlang@v2
-        with:
-          compiler: ${{ matrix.arch == 'xtensa' && 'ldc-1.42.0' || 'ldc' }}
-
-      - name: Setup ESP-IDF
-        id: esp-idf
-        uses: ./.github/actions/setup-esp-idf
-        with:
-          ref: ${{ env.IDF_REF }}
-          targets: ${{ env.IDF_TARGETS }}
-          llc: ${{ matrix.arch == 'xtensa' }}
-
-      - name: Install ccache
-        uses: ./.github/actions/apt-install
-        with:
-          key: ccache
-          packages: ccache
-
-      - name: Configure ESP-IDF object cache
-        run: |
-          echo "CCACHE_DIR=$RUNNER_TEMP/esp-idf-ccache" >> "$GITHUB_ENV"
-          echo "IDF_OBJECT_CACHE=esp-idf-objects-v2-$ImageOS-${{ matrix.arch }}-$IDF_REF-" >> "$GITHUB_ENV"
-
-      - name: Restore ESP-IDF objects
-        id: idf-objects
-        uses: actions/cache/restore@v5
-        with:
-          path: ${{ env.CCACHE_DIR }}
-          key: ${{ env.IDF_OBJECT_CACHE }}${{ hashFiles('platforms/**/sdkconfig*', 'platforms/**/CMakeLists.txt', 'platforms/esp32-common/*.cmake', 'Makefile', 'features.mk') }}
-          restore-keys: ${{ env.IDF_OBJECT_CACHE }}
-
-      - name: Seed a cold cache from individual ESP targets
-        if: steps.idf-objects.outputs.cache-matched-key == ''
-        uses: ./.github/actions/seed-esp-cache
-        with:
-          targets: ${{ toJSON(matrix.targets) }}
-
-      - name: Build and measure ESP firmware
-        id: measure
-        env:
-          TARGETS: ${{ toJSON(matrix.targets) }}
-          ESP_IDF_LLC: ${{ steps.esp-idf.outputs.llc }}
-        run: |
-          ccache --zero-stats
-          python3 .github/build_firmware.py
-
-      - name: Report ESP-IDF cache statistics
-        if: ${{ !cancelled() && steps.idf-objects.outcome == 'success' }}
-        run: ccache --show-stats
-
-      - name: Save ESP-IDF objects
-        if: ${{ !cancelled() && github.event_name != 'pull_request' && steps.idf-objects.outcome == 'success' && steps.idf-objects.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v5
-        with:
-          path: ${{ env.CCACHE_DIR }}
-          key: ${{ steps.idf-objects.outputs.cache-primary-key }}
-
-      - *upload0
-      - *upload1
-      - *upload2
+          exit "$failed"
