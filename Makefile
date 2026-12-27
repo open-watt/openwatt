@@ -389,6 +389,11 @@ ifdef BAREMETAL_DIR
     endif
   endif
 
+  ifeq ($(PLATFORM):$(BK7238_RADIO),bk7238:1)
+    BK7238_SDK ?= ../matter_bk7238_lighting_sdk/beken378
+    include platforms/bk7231/bk7238.mk
+  endif
+
   # BK7231: link vendor runtime, drivers and WiFi/BLE blobs
   ifneq ($(filter bk7231n bk7231t,$(PLATFORM)),)
     BK_SDK_ROOT  ?= ../OpenBK7231T_App
@@ -599,7 +604,7 @@ modlint:
 explain-modules:
 	$(mod_explain)@:
 
-$(TARGET): $(SOURCES) $(CONF_SOURCES) $(BAREMETAL_OBJS) $(VENDOR_OBJS) $(BAREMETAL_LD) $(BAREMETAL_LD_DEPS) $(BUILD_CONFIG_DIR)/build_id $(BK_BEKEN_LIB) $(BK_UF_ARCHIVE) $(if $(RAM_IMAGE),$(RAM_IMAGE_PACKER))
+$(TARGET): $(SOURCES) $(CONF_SOURCES) $(BAREMETAL_OBJS) $(VENDOR_OBJS) $(BAREMETAL_LD) $(BAREMETAL_LD_DEPS) $(BUILD_CONFIG_DIR)/build_id $(BK_BEKEN_LIB) $(BK38_LIBS) $(BK_UF_ARCHIVE) $(if $(RAM_IMAGE),$(RAM_IMAGE_PACKER))
 # Through the environment: native Windows make truncates a recipe line past 8K and collapses its backslashes.
 $(TARGET): export OW_SOURCES := $(SOURCES)
 $(TARGET): export OW_STAMP_FLAGS = $(call make_escape,$(BUILD_FLAGS))
