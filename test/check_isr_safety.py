@@ -1,19 +1,13 @@
 #!/usr/bin/env python3
-"""Verify that our interrupt-context code never calls into demand-paged code.
+"""Check recognized direct transfers and supported literal calls from resident code.
 
-Functions marked @critical land in a resident section (.iram0.* on Espressif,
-.ramfunc elsewhere). Calling out of one into a flash-mapped section links fine
-and works right up until the call happens with the instruction cache disabled,
-which is precisely when an ISR runs during a flash write.
+A flash-mapped callee may be unavailable during flash writes. Walk from
+resident D symbols, C shim entries and the reflex NMI vector. Other SDK
+code in IRAM can legitimately call flash from cache-enabled contexts.
 
-Scope is our own code, not the whole resident image: roots are OpenWatt/uRT
-symbols in resident sections, and the check walks the direct-call graph from
-there. ESP-IDF places plenty of its own code in IRAM that legitimately calls
-flash routines from cache-enabled contexts; policing that is not our business.
-
-DIRECT calls only. Indirect calls through function pointers are not statically
-decidable here; those are covered at the registration site, where the link
-fabric's isr_task requires the @isr_safe attribute.
+Link-fabric tasks require @isr_safe at registration. That marker does not
+enforce placement. Dynamic callback targets and runtime data residency
+require separate checks.
 
   python3 test/check_isr_safety.py <elf> --objdump <path-to-objdump>
 """
@@ -24,11 +18,9 @@ import subprocess
 import sys
 
 RESIDENT_HINTS = ("iram", "ramfunc", "rtc_text", "rtc.text")
-# D mangling for urt.driver.*/driver.boards.*, the C shim entry points, and
-# the synthesized reflex NMI vector.
+# All resident D functions, the C shim and the synthesized reflex NMI vector.
 ROOT_PATTERNS = (
-    re.compile(r"^_D3urt6driver"),
-    re.compile(r"^_D6driver"),
+    re.compile(r"^_D[0-9]"),
     re.compile(r"^ow_"),
     re.compile(r"^xt_nmi$"),
 )
@@ -118,7 +110,7 @@ def main():
             if first_instruction:
                 first_instruction = False
                 target = target_ref(operands) if opcode == "j" else None
-                if target and target[1] > address:
+                if target and target[0] == current and target[1] > address:
                     literal_end = target[1]
                     continue
             if address < literal_end:
@@ -129,6 +121,9 @@ def main():
                 if target:
                     registers[load.group(1)] = target
                 continue
+            # A load through a literal address replaces the address with a runtime value.
+            if opcode in ("l32i", "l32i.n", "l16ui", "l16si", "l8ui"):
+                registers.pop(operands.split(",")[0], None)
             callx = CALLX_RE.match(f"{opcode} {operands}")
             if callx:
                 target = registers.get(callx.group(1))
@@ -164,7 +159,7 @@ def main():
         for caller, callee, section, addr in violations:
             print(f"  {caller}\n      -> {callee}  [{section} @ 0x{addr:08x}]")
         return 1
-    print("OK: no interrupt-context code reaches demand-paged sections")
+    print("OK: no direct interrupt-context calls reach demand-paged sections")
     return 0
 
 

@@ -1,6 +1,7 @@
 module manager.reactor;
 
 import urt.array;
+import urt.attribute : critical;
 import urt.atomic;
 import urt.mem;
 import urt.time;
@@ -233,7 +234,7 @@ nothrow @nogc:
             _event.set();
     }
 
-    bool set_from_isr()
+    @critical bool set_from_isr()
     {
         version (FreeRTOS)
         {
