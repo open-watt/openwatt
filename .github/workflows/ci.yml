@@ -83,4 +83,25 @@ jobs:
       - name: Compare application link times on the same C6 object
         run: |
           sed -i 's/-mattr=$(MATTR) -mabi/-mattr=$(MATTR),+relax -mabi/' third_party/urt/platforms.mk
-          timeout -k 15 420 make -j2 CONFIG=release PLATFORM=esp32-c6 esp-idf-build COREDUMP=0
+          timeout -k 15 300 make -j2 CONFIG=release PLATFORM=esp32-c6 esp-idf-build COREDUMP=0
+          source "$HOME/.espressif/v6.1/esp-idf/export.sh" >/dev/null
+          obj=bin/esp32-c6_release/openwatt
+          sha256sum "$obj" > "$RUNNER_TEMP/object.sha"
+          riscv32-esp-elf-ld --version
+          riscv32-esp-elf-readelf -Wr "$obj" | awk '/R_RISCV_/ { n[$3]++ } END {for(k in n) print k,n[k]}'
+          riscv32-esp-elf-readelf -Ws "$obj" | grep 'Symbol table'
+          build=obj/esp32-c6_release/esp-idf
+          for mode in no-relax relax; do
+            echo "Link --$mode"
+            sed -i "s/--no-relax,--stats/--$mode,--stats/" platforms/esp32c6/CMakeLists.txt
+            touch "$obj"
+            rc=0
+            /usr/bin/time -v timeout -k 5 90 ninja -C "$build" -j2 -v openwatt.elf || rc=$?
+            sha256sum -c "$RUNNER_TEMP/object.sha"
+            echo "$mode exit $rc"
+            if [ "$rc" = 0 ]; then
+              riscv32-esp-elf-size "$build/openwatt.elf"
+            else
+              exit "$rc"
+            fi
+          done
