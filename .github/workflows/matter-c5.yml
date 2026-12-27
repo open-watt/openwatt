@@ -1,0 +1,43 @@
+name: Matter C5 serial test
+on:
+  push:
+    branches: [ow/matter-c5-bench]
+permissions:
+  contents: read
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ldc
+      - uses: ./.github/actions/setup-esp-idf
+        with:
+          ref: v6.1
+          targets: esp32c5,esp32c6,esp32p4
+      - name: Build and check C5 application
+        shell: bash
+        run: |
+          bash -x .github/matter-c5.sh 2>&1 | tee bench.log
+      - if: failure()
+        run: |
+          if test -f bench.log; then
+            tail -n 100 bench.log | cut -c1-400 > diagnostic.txt
+            grep -Ei 'error|failed|undefined reference' bench.log | cut -c1-400 | tail -n 40 >> diagnostic.txt || true
+          fi
+      - if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: c5-build-diagnostic
+          path: diagnostic.txt
+      - uses: actions/upload-artifact@v6
+        with:
+          name: matter-c5-serial
+          path: handoff/
+          if-no-files-found: error
