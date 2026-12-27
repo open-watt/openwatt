@@ -332,6 +332,16 @@ jobs:
             echo "packed=true" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Record RP2 section and ABI evidence
+        if: matrix.platform == 'rp2040' || matrix.platform == 'rp2350'
+        run: arm-none-eabi-readelf -SA bin/${{ matrix.build_name || matrix.platform }}_release/openwatt > sections.txt
+
+      - uses: actions/upload-artifact@v6
+        if: matrix.platform == 'rp2040' || matrix.platform == 'rp2350'
+        with:
+          name: ${{ matrix.platform }}-sections
+          path: sections.txt
+
       - name: Upload firmware
         if: ${{ github.event_name == 'push' && steps.measure.outputs.packed == 'true' }}
         uses: ./.github/actions/upload-firmware
