@@ -2646,3 +2646,108 @@ unittest
     binary.tick_dirty(d);
     json.tick_dirty(d);
 }
+
+version (unittest)
+package(manager) void test_introduced_device()
+{
+    static final class Link : BaseInterface
+    {
+        enum type_name = "introduced-device-link";
+    nothrow @nogc:
+        ~this() {}
+        this(CID id, ObjectFlags flags = ObjectFlags.none)
+        {
+            super(collection_type_info!Link, id, flags);
+            _state = State.running;
+            _caps = cast(InterfaceCaps)(InterfaceCaps.reliable | InterfaceCaps.ordered);
+            set_link(true);
+        }
+        override int transmit(Packet* packet, MessageCallback, const(QueuePolicy)*)
+        {
+            if ((cast(const(char)[])packet.data).contains(`"kind":"val"`))
+                ++values;
+            packet_free(packet);
+            return 0;
+        }
+        uint values;
+    }
+
+    Link[3] links;
+    SyncPeer[3] peers;
+    static immutable string[3] names = [ "introduced-first", "introduced-second", "introduced-third" ];
+    foreach (i, ref peer; peers)
+    {
+        links[i] = Collection!Link().create(names[i]);
+        peer = Collection!SyncPeer().create(names[i], ObjectFlags.none, NamedArgument("encoder", "json"));
+        peer.transport = links[i];
+    }
+    scope (exit)
+    {
+        foreach (peer; peers)
+            peer.destroy();
+        Collection!SyncPeer().table.free_pending();
+        foreach (link; links)
+            link.destroy();
+        Collection!Link().table.free_pending();
+    }
+    SyncModule* sync = get_module!SyncModule;
+    void settle()
+    {
+        foreach (_; 0 .. 4)
+        {
+            foreach (peer; peers)
+                peer.do_update();
+            sync.update();
+        }
+    }
+
+    settle();
+    static immutable string type = `{"kind":"type","ft":0,"format":{"type":"bool","series":"held"}}`;
+    foreach (peer; peers)
+    {
+        peer.deliver_frame(cast(const(ubyte)[])`{"kind":"sub","seq":1,"patterns":["device:**"]}`);
+        peer.deliver_frame(cast(const(ubyte)[])type);
+    }
+    settle();
+
+    size_t told(SyncPeer peer, const(char)[] device, const(char)[] path)
+    {
+        size_t count;
+        EID node = g_app.devices.find(device, 0xF993).find_element(path).eid;
+        foreach (n; peer._introduced[])
+            count += n == node;
+        return count;
+    }
+
+    static immutable string[3] whole = [
+        `{"kind":"add","h":0,"path":"device:whole","class":"device","peer":"f993"}`,
+        `{"kind":"add","h":2,"path":"device:whole.status.online","class":"element","ft":0,"peer":"f993"}`,
+        `{"kind":"add","h":4,"path":"device:whole.relay.closed","class":"element","ft":0,"peer":"f993"}` ];
+    foreach (frame; whole)
+    {
+        peers[0].deliver_frame(cast(const(ubyte)[])frame);
+        settle();
+    }
+    static immutable string[2] paths = [ "status.online", "relay.closed" ];
+    foreach (path; paths)
+    {
+        assert(told(peers[0], "whole", path) == 0, "a device is not introduced back to the peer that brought it");
+        assert(told(peers[1], "whole", path) == 1, "other peers learn it once");
+    }
+
+    // the peer that creates a device need not be the one that knows whether it is online
+    peers[0].deliver_frame(cast(const(ubyte)[])`{"kind":"add","h":6,"path":"device:shared.relay.closed","class":"element","ft":0,"peer":"f993"}`);
+    peers[1].deliver_frame(cast(const(ubyte)[])`{"kind":"sub","seq":2,"patterns":["device:**"]}`);
+    settle();
+    assert(!g_app.devices.find("shared", 0xF993).find_element("status.online"), "nobody has supplied a status to pass on");
+    peers[1].deliver_frame(cast(const(ubyte)[])`{"kind":"add","h":0,"path":"device:shared.status.online","class":"element","ft":0,"peer":"f993"}`);
+    settle();
+    assert(told(peers[0], "shared", "relay.closed") == 0 && told(peers[1], "shared", "relay.closed") == 1);
+    assert(told(peers[0], "shared", "status.online") == 1, "the creator learns a status that another peer supplies");
+    assert(told(peers[1], "shared", "status.online") == 0 && told(peers[2], "shared", "status.online") == 1);
+    foreach (link; links)
+        link.values = 0;
+    peers[1].deliver_frame(cast(const(ubyte)[])`{"kind":"val","h":0,"s":[[1000,true]]}`);
+    settle();
+    assert(links[0].values == 1 && links[1].values == 0 && links[2].values == 1, "and its later values");
+}

@@ -521,14 +521,15 @@ A group-wide aggregate is available only if the whole group is in one island.
 
 ## 2026-09-11: device liveness and `status.online` (PR #663)
 
-- Every device now carries a `status.online` boolean element holding one central reachability
-  verdict, aggregated across every binding that can reach the device. Render a device's
-  online/offline state from this element instead of per-protocol heuristics or the absence of
-  value updates.
+- A device's `status.online` boolean element holds one central reachability verdict, aggregated
+  across every binding that can reach the device. Render a device's online/offline state from this
+  element instead of per-protocol heuristics or the absence of value updates.
 - The verdict has three states, and the element is written only once some source has voted.
-  Treat a device with no `status.online` value as *unknown*, not offline, and show it as such;
-  a device is offline only when the element reads false. Once published, losing every source
-  (its last binding stopped, restarted, removed or disabled) reads offline, never back to unknown.
+  A synced device can arrive, with readable values, before its `status.online` element does, so
+  watch for the element being added later. Treat a missing element, or one with no value yet, as
+  *unknown*, not offline, and show it as such; a device is offline only when the element reads
+  false. Once published, losing every source (its last binding stopped, restarted, removed or
+  disabled) reads offline, never back to unknown.
 - A device stays online while any one source can still reach it, so a partially failing device
   reports online with some of its elements stale. Element-level staleness is still the client's
   own call; `status.online` does not answer it.
