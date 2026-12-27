@@ -399,7 +399,11 @@ nothrow @nogc:
             detach_watch();
             _sampler.close();
         }
-        link_close(_link);
+        if (_link.is_open)
+        {
+            link_close(_link);
+            atomicStore!(MemoryOrder.release)(*edge_flag(), false);
+        }
         if (_observing)
             _element.invalidate();
         _observing = false;
@@ -507,7 +511,19 @@ private:
     Pwm[3] _pwm;
     ubyte _span, _lines;
     Ws2812 _ws;
-    shared uint _signalled;
+    version (Espressif)
+    {
+        // Links own a pin exclusively. Keep its flag in internal RAM even if the binding uses PSRAM.
+        alias EdgeFlag = bool;
+        static shared EdgeFlag[num_gpio] _edges;
+        shared(EdgeFlag)* edge_flag() => &_edges[_claimed];
+    }
+    else
+    {
+        alias EdgeFlag = uint;
+        shared EdgeFlag _signalled;
+        shared(EdgeFlag)* edge_flag() => &_signalled;
+    }
     GpioKind _kind;
     ActiveLevel _active;
     Pull _pull;
@@ -594,7 +610,7 @@ private:
         _pressed = read_pressed();
         _element.value(_pressed);
         _observing = true;
-        if (!link_acquire(_link, gpio_event(GpioLine(_chip, _gpio), GpioInterruptTrigger.change), isr_task!input_edge(cast(void*)this)))
+        if (!link_acquire(_link, gpio_event(GpioLine(_chip, _gpio), GpioInterruptTrigger.change), isr_task!input_edge(cast(void*)edge_flag())))
             g_app.schedule(now + debounce, &sample);
     }
 
@@ -608,7 +624,7 @@ private:
 
     @isr_safe @critical static bool input_edge(void* context, LinkContext)
     {
-        atomicStore!(MemoryOrder.release)((cast(GpioBinding)context)._signalled, 1u);
+        atomicStore!(MemoryOrder.release)(*cast(shared(EdgeFlag)*)context, true);
         return ring_from_isr(_edge_doorbell);
     }
 
@@ -616,7 +632,7 @@ private:
     {
         foreach (GpioBinding b; Collection!GpioBinding().values)
         {
-            if (b._link.is_open && cas(&b._signalled, 1u, 0u))
+            if (b._link.is_open && cas(b.edge_flag(), true, false))
                 b.edged();
         }
     }

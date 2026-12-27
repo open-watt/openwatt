@@ -1,0 +1,129 @@
+"""Build a CI matrix group with independent make invocations and release measurements."""
+
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+
+
+def build(target, jobs, directory):
+    platform = target["platform"]
+    board = target.get("board")
+    key = target.get("key", board or platform)
+    name = platform + ("_" + board if board else "")
+    suffix = "_coredump" if target.get("coredump") else ""
+    out = Path("bin") / (name + "_release" + suffix)
+    image = out / target.get("image", "fw.bin")
+    log = directory / "build.log"
+    env = dict(os.environ, TMPDIR=str(directory), GITHUB_OUTPUT=str(directory / "sizes"))
+    args = ["make", f"-j{jobs}", "CONFIG=release", "BOARD=" + board if board else "PLATFORM=" + platform]
+    if platform == "rtl8720":
+        args.extend(["FEATURES=switch-ip", "BOARD_KM4_BYTES=962560"])
+    if platform in ("bk7258", "bk7239n"):
+        args.append("BOARD_APP_BYTES=1880064")
+    if platform == "bk7231n":
+        args.extend(["BK_SDK_ROOT=.beken-sdk", "BK_TUYA_UF_LIB=.beken-sdk/libtuya_iot.a",
+                     "CC=arm-none-eabi-gcc --specs=picolibc.specs"])
+    if platform in ("bk7231n", "bk7238"):
+        env["BK_PACK_PYTHON"] = ".beken-sdk/pack-venv/bin/python"
+
+    esp = platform.startswith("esp32")
+    if esp:
+        args.extend(["esp-idf-build", "COREDUMP=" + ("1" if suffix else "0")])
+        if env.get("ESP_IDF_LLC"):
+            args.append("ESPRESSIF_LLC=" + env["ESP_IDF_LLC"])
+    else:
+        args = ["timeout", "180", *args, "build", "BINSTATS=true"]
+
+    with log.open("wb") as output:
+        status = subprocess.call(args, env=env, stdout=output, stderr=subprocess.STDOUT)
+    # Only the BK7231N packer can report a measurable overflow. The ledger
+    # rejects any other failure, including a different make error with status 2.
+    if status and (platform != "bk7231n" or status != 2):
+        raise RuntimeError(f"make exited with {status}")
+
+    if esp:
+        if env.get("CHECK_CACHE_OFF"):
+            dest = Path("audit") / key
+            dest.mkdir(parents=True)
+            args[args.index("esp-idf-build")] = "esp-check-isr"
+            with log.open("ab") as output:
+                subprocess.run(args + ["AUDIT_DIR=" + str(dest.resolve())], env=env, stdout=output,
+                               stderr=subprocess.STDOUT, check=True)
+        stats = log.read_bytes()
+        files = ["openwatt.bin", "bootloader.bin", "partition-table.bin"]
+        if (out / "ota_data_initial.bin").exists():
+            files.append("ota_data_initial.bin")
+        name = (board or platform + "_devkit") + suffix
+    else:
+        if platform == "rp2040":
+            subprocess.run(["python3", "third_party/urt/platforms/rp2/boot2_crc.py", "--check", image], check=True)
+        if platform == "ch32v307" and image.stat().st_size > 487424:
+            raise ValueError("NB183 firmware overlaps the loader")
+        ldc = Path(shutil.which("ldc2")).parent
+        measure = ["rdmd", f"--compiler={ldc}/ldmd2", "-defaultlib=phobos2-ldc,druntime-ldc",
+                   f"-L-L{ldc}/../lib", "tools/binstats.d", out / "openwatt"]
+        if not status:
+            measure.extend(["--image", image])
+        stats = subprocess.check_output(measure, env=env)
+        files = [target.get("upload", image.name)]
+        if (out / "fw.uf2").exists():
+            files.append("fw.uf2")
+
+    subprocess.run(["python3", "tools/size_ledger.py", "measure", key, "true" if status else "false", log],
+                   input=stats, env=env, check=True)
+    if status:
+        return None
+    paths = [out / filename for filename in files]
+    ota = out / target["ota"] if "ota" in target else None
+    for path in paths + ([ota] if ota else []):
+        if not path.stat().st_size:
+            raise ValueError(f"empty image {path}")
+    return {"name": "firmware_" + target.get("artifact", name),
+            "path": "\n".join(map(str, paths)), "ota": str(ota or "")}
+
+
+def main():
+    targets = json.loads(os.environ["TARGETS"])
+    workers = min(len(targets), 2)
+    jobs = max(1, len(os.sched_getaffinity(0)) // workers)
+    version = subprocess.check_output(["ldc2", "--version"], text=True).splitlines()[0]
+    ldc = re.search(r"\(([^)]+)\):", version).group(1)
+    if "IDF_REF" in os.environ:
+        os.environ["TOOLCHAIN"] = f"LDC {ldc} / ESP-IDF {os.environ['IDF_REF'].lstrip('v')}"
+    else:
+        gcc = subprocess.check_output([os.environ["GCC"], "-dumpfullversion"], text=True).strip()
+        os.environ["TOOLCHAIN"] = f"{ldc}/{gcc}"
+
+    failed = False
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        builds = []
+        for target in targets:
+            key = target.get("key", target.get("board", target["platform"]))
+            directory = Path(os.environ["RUNNER_TEMP"]) / key
+            directory.mkdir()
+            builds.append((key, directory, pool.submit(build, target, jobs, directory)))
+
+        for i, (key, directory, future) in enumerate(builds):
+            try:
+                artifact = future.result()
+                with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+                    output.write((directory / "sizes").read_text())
+                    if artifact:
+                        print(f"artifact{i}={json.dumps(artifact)}", file=output)
+            except Exception as error:
+                failed = True
+                print(f"::error::{key} failed: {error}")
+            print(f"::group::{key}")
+            if (directory / "build.log").exists():
+                print((directory / "build.log").read_text(errors="replace"))
+            print("::endgroup::")
+    return int(failed)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
