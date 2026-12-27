@@ -199,28 +199,20 @@ private:
         else
         {
             json = parse_json(cast(char[])request.content[]);
-            command_text = json.getMember("command").asString();
+            const(Variant)* command = json.isObject ? json.getMember("command") : null;
+            if (command && command.isString)
+                command_text = command.asString();
         }
 
         version (DebugAPI)
             writeDebug("API request: ", request.method, " ", request.request_target, " - ", command_text);
 
         if (command_text.length == 0)
-        {
-            HTTPMessage response = create_response(request.http_version, 400, StringLit!"application/json", "{\"error\":\"Command body required\"}");
-            add_cors(response, request);
-            respond(stream, response);
-            return 0;
-        }
+            return refuse(request, stream, 400, "{\"error\":\"Command body required\"}");
 
         // the output streams chunked, which HTTP/1.0 cannot frame; refuse before the command runs
         if (request.http_version < HTTPVersion.V1_1)
-        {
-            HTTPMessage response = create_response(request.http_version, 505, StringLit!"application/json", "{\"error\":\"HTTP/1.1 required\"}");
-            add_cors(response, request);
-            respond(stream, response);
-            return 0;
-        }
+            return refuse(request, stream, 505, "{\"error\":\"HTTP/1.1 required\"}");
 
         ProducerSession session = g_app.console.createSession!ProducerSession();
         CliTx* cli = alloc!CliTx(stream, session);
@@ -232,6 +224,14 @@ private:
             _cli ~= cli;
         session.ready = &cli.wake;
         return respond_json(request, stream, &cli.produce, &cli.ended);
+    }
+
+    int refuse(ref const HTTPMessage request, ref Stream stream, ushort status, const(char)[] reason)
+    {
+        HTTPMessage response = create_response(request.http_version, status, StringLit!"application/json", reason);
+        add_cors(response, request);
+        respond(stream, response);
+        return 0;
     }
 
     int respond_json(ref const HTTPMessage request, ref Stream stream, SendHandler body_, ResponseEnd ended)
@@ -252,25 +252,14 @@ private:
 
     int handle_enum(ref const HTTPMessage request, ref Stream stream, const(char)[] name)
     {
-        const(VoidEnumInfo)* e;
-        if (!name.empty)
-        {
-            if (name[0] != '/')
-            {
-                HTTPMessage response = create_response(request.http_version, 404, StringLit!"application/json", "{\"error\":\"Not Found\"}");
-                respond(stream, response);
-                return 0;
-            }
-            name = name[1..$];
+        import manager.sample : find_enum_info;
 
-            import manager.sample : find_enum_info;
-            e = find_enum_info(name);
-        }
-        else
-        {
-            // parse json request for many enums...
-            assert(false, "TODO");
-        }
+        if (name.empty)
+            return refuse(request, stream, 400, "{\"error\":\"Missing enum name\"}");
+        if (name[0] != '/')
+            return refuse(request, stream, 404, "{\"error\":\"Not Found\"}");
+        name = name[1..$];
+        const(VoidEnumInfo)* e = find_enum_info(name);
 
         version (DebugAPI)
             writeDebug("API request: ", request.method, " ", request.request_target, " - ", name);
@@ -327,40 +316,31 @@ private:
         Variant json = parse_json(cast(char[])request.content[]);
 
         if (!json.isObject)
-        {
-            HTTPMessage response = create_response(request.http_version, 400, StringLit!"application/json", "{\"error\":\"Invalid JSON\"}");
-            add_cors(response, request);
-            respond(stream, response);
-            return 0;
-        }
+            return refuse(request, stream, 400, "{\"error\":\"Invalid JSON\"}");
 
         const(Variant)* paths_var = json.getMember("paths");
         if (!paths_var || paths_var.isNull)
             paths_var = json.getMember("path");
 
         if (!paths_var || paths_var.isNull)
-        {
-            HTTPMessage response = create_response(request.http_version, 400, StringLit!"application/json", "{\"error\":\"Missing 'path' or 'paths' field\"}");
-            add_cors(response, request);
-            respond(stream, response);
-            return 0;
-        }
+            return refuse(request, stream, 400, "{\"error\":\"Missing 'path' or 'paths' field\"}");
 
         auto tx = alloc!(UnitProducer!GetUnits)();
         if (paths_var.isArray)
         {
             for (size_t i = 0; i < paths_var.length(); ++i)
-                tx.units.paths ~= (*paths_var)[i].asString().make_string();
+            {
+                const(Variant)* path = &(*paths_var)[i];
+                if (path.isString)
+                    tx.units.paths ~= path.asString().make_string();
+            }
         }
         else if (paths_var.isString)
             tx.units.paths ~= paths_var.asString().make_string();
-        else
+        if (tx.units.paths.length != (paths_var.isArray ? paths_var.length() : 1))
         {
             free(tx);
-            HTTPMessage response = create_response(request.http_version, 400, StringLit!"application/json", "{\"error\":\"'path' or 'paths' must be string or array\"}");
-            add_cors(response, request);
-            respond(stream, response);
-            return 0;
+            return refuse(request, stream, 400, "{\"error\":\"'path' or 'paths' must be string or array\"}");
         }
 
         version (DebugAPI)
@@ -379,21 +359,11 @@ private:
         Variant json = parse_json(cast(char[])request.content[]);
 
         if (!json.isObject)
-        {
-            HTTPMessage response = create_response(request.http_version, 400, StringLit!"application/json", "{\"error\":\"Invalid JSON\"}");
-            add_cors(response, request);
-            respond(stream, response);
-            return 0;
-        }
+            return refuse(request, stream, 400, "{\"error\":\"Invalid JSON\"}");
 
         Variant* values_var = json.getMember("values");
         if (!values_var || !values_var.isObject)
-        {
-            HTTPMessage response = create_response(request.http_version, 400, StringLit!"application/json", "{\"error\":\"Missing 'values' object\"}");
-            add_cors(response, request);
-            respond(stream, response);
-            return 0;
-        }
+            return refuse(request, stream, 400, "{\"error\":\"Missing 'values' object\"}");
 
         version (DebugAPI)
             writeDebug("API request: ", request.method, " ", request.request_target, " - ", *values_var);
@@ -470,17 +440,16 @@ private:
         Variant json = parse_json(cast(char[])request.content[]);
 
         if (!json.isObject)
-        {
-            HTTPMessage response = create_response(request.http_version, 400, StringLit!"application/json", "{\"error\":\"Invalid JSON\"}");
-            add_cors(response, request);
-            respond(stream, response);
-            return 0;
-        }
+            return refuse(request, stream, 400, "{\"error\":\"Invalid JSON\"}");
 
         const(char)[] path;
         const(Variant)* path_var = json.getMember("path");
         if (path_var && !path_var.isNull)
+        {
+            if (!path_var.isString)
+                return refuse(request, stream, 400, "{\"error\":\"'path' must be a string\"}");
             path = path_var.asString();
+        }
 
         bool shallow = false;
         const(Variant)* shallow_var = json.getMember("shallow");
@@ -1014,4 +983,32 @@ public void test_get_long_path()
     Array!char json;
     assert(units.next(json, listed) && !units.next(json, listed));
     assert(json[].contains(tconcat(`"api-long.`, id[], `":{"value":null}`)));
+}
+
+unittest
+{
+    // a refusal returns 0 even with nowhere to send it
+    APIManager api = alloc!APIManager(CID(1));
+    scope (exit)
+        free(api);
+    api._server_id = CID(CollectionType.http_server << CID.id_bits | 1);
+    Stream stream;
+    int post(String target, const(char)[] content)
+    {
+        HTTPMessage request;
+        request.http_version = HTTPVersion.V1_1;
+        request.method = content ? HTTPMethod.POST : HTTPMethod.GET;
+        request.request_target = target.move;
+        request.content = cast(const(ubyte)[])content;
+        return api.handle_request(request, stream, null);
+    }
+
+    assert(post(StringLit!"/enum", null) == 0);
+    static immutable string[5] commands = [ "", "[]", "1", "{}", `{"command":1}` ];
+    foreach (content; commands)
+        assert(post(StringLit!"/cli/execute", content) == 0, content);
+    static immutable string[4] paths = [ "[]", `{"path":1}`, `{"paths":["a",1]}`, `{"paths":{}}` ];
+    foreach (content; paths)
+        assert(post(StringLit!"/get", content) == 0, content);
+    assert(post(StringLit!"/list", `{"path":1}`) == 0);
 }
