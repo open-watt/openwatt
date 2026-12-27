@@ -777,23 +777,20 @@ version (unittest)
         return origin - a;
     }
 
-    void process_file_completions()
-    {
-        import manager : flush_doorbells;
-
-        deliver(MonoTime());
-        flush_doorbells();
-    }
-
     void process_file_completions(scope bool delegate() nothrow @nogc done)
     {
+        import manager : flush_doorbells;
         import urt.time : get_time, seconds;
 
         MonoTime deadline = get_time() + 10.seconds;
-        while (!done())
+        // either pass can deliver a request that `done` waits for and that the next delivery moves on from
+        for (bool flush; !done(); flush = !flush)
         {
             assert(get_time() < deadline, "file requests did not complete");
-            process_file_completions();
+            if (flush)
+                flush_doorbells();
+            else
+                deliver(MonoTime());
         }
     }
 
@@ -1016,6 +1013,14 @@ unittest
     assert(Log.seen == "1" && first.pending() && root.queue[1].command().path == "again");
     deliver(MonoTime());
     assert(Log.seen == "11" && !first.pending());
+
+    Log.length = 0;
+    one.resubmit = true;
+    get_file_attributes(first, "once", attributes);
+    process_file_completions(() => Log.seen == "1");
+    assert(first.pending());
+    process_file_completions(() => !first.pending());
+    assert(Log.seen == "11");
 
     assert(unmount_filesystem("/data") && data.stopped);
     assert(unmount_filesystem("/") && root.stopped);
