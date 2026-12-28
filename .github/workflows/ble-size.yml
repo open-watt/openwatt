@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        rev: [1162cb9154208a783737a98842bf111a8d72ef06, 264dd421ea5de62cadd9e7b5878b61895082aa4e]
+        rev: [466cc45357afb80fcf3e4f7d0cbc0568cb81a614]
         platform: [bl808, mt7621, ipq4018]
         include:
           - platform: bl808
