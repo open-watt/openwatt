@@ -1,0 +1,40 @@
+name: Restore ESP-IDF target caches
+description: Seed an empty architecture cache from the existing firmware caches.
+inputs:
+  targets:
+    description: Firmware targets for this architecture
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Identify target caches
+      id: keys
+      shell: bash
+      env:
+        TARGETS: ${{ inputs.targets }}
+      run: |
+        python3 - <<'PY' >> "$GITHUB_OUTPUT"
+        import json, os
+        for i, target in enumerate(json.loads(os.environ["TARGETS"])):
+            name = target.get("board", target["platform"] + "_devkit")
+            if target.get("coredump"):
+                name += "_coredump"
+            print(f"target{i}=esp-idf-objects-v1-{os.environ['ImageOS']}-firmware_{name}-{os.environ['IDF_REF']}-")
+        PY
+    - uses: actions/cache/restore@v5
+      with:
+        path: ${{ env.CCACHE_DIR }}
+        key: ${{ steps.keys.outputs.target0 }}seed
+        restore-keys: ${{ steps.keys.outputs.target0 }}
+    - uses: actions/cache/restore@v5
+      if: steps.keys.outputs.target1 != ''
+      with:
+        path: ${{ env.CCACHE_DIR }}
+        key: ${{ steps.keys.outputs.target1 }}seed
+        restore-keys: ${{ steps.keys.outputs.target1 }}
+    - uses: actions/cache/restore@v5
+      if: steps.keys.outputs.target2 != ''
+      with:
+        path: ${{ env.CCACHE_DIR }}
+        key: ${{ steps.keys.outputs.target2 }}seed
+        restore-keys: ${{ steps.keys.outputs.target2 }}

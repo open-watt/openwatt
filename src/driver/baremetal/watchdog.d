@@ -21,6 +21,16 @@ else version (BL618WifiTrace)
     import urt.driver.bl808.watchdog : watchdog_caused_reset, wdt_feed, wdt_start, wdt_stop;
     version = HardwareWatchdog;
 }
+else version (BekenNative)
+{
+    import urt.driver.bk7231.watchdog : wdt_feed, wdt_start, wdt_stop;
+    version = HardwareWatchdog;
+}
+else version (BK7258)
+{
+    import urt.driver.bk7258.watchdog : wdt_feed, wdt_start, wdt_stop;
+    version = HardwareWatchdog;
+}
 else version (MT7621)
 {
     import urt.driver.mt7621.watchdog : wdt_feed, wdt_start, wdt_stop;
@@ -31,14 +41,19 @@ else version (Qualcomm)
     import urt.driver.qualcomm.watchdog : wdt_feed, wdt_start, wdt_stop;
     version = HardwareWatchdog;
 }
-else version (RP2350)
+else version (RP2)
 {
-    import urt.driver.rp2350.watchdog : wdt_feed, wdt_start, wdt_stop;
+    import urt.driver.rp2.watchdog : wdt_feed, wdt_start, wdt_stop;
     version = HardwareWatchdog;
 }
 else version (STM32)
 {
     import urt.driver.stm32.watchdog : wdt_feed, wdt_start, wdt_stop;
+    version = HardwareWatchdog;
+}
+else version (CH32)
+{
+    import urt.driver.ch32.watchdog : wdt_feed, wdt_start, wdt_stop;
     version = HardwareWatchdog;
 }
 

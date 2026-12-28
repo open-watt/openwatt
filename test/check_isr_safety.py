@@ -133,6 +133,9 @@ def main():
             if opcode.startswith(CALL_PREFIXES):
                 target = target_ref(operands)
                 if target:
+                    # The same libgcc block serves the SDK and the application.
+                    if target[0].startswith(("__riscv_save_", "__riscv_restore_")) and not resident(classify(target[1], secs)):
+                        sys.exit(f"{current} calls flash register helper {target[0]} from {name}")
                     graph[current].add(target)
 
     if not graph:

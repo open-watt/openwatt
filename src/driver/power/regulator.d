@@ -26,6 +26,8 @@ import driver.power.hardware;
 
 nothrow @nogc:
 
+version (Espressif)
+    private extern(C) bool ow_memory_internal(const(void)* ptr);
 
 alias Frequency = Quantity!(float, Hertz);
 
@@ -219,6 +221,17 @@ nothrow @nogc:
             _engine = alloc!FireEngine(MemFlags.fast);
             if (!_engine)
                 return CompletionStatus.error;
+
+            // MemFlags.fast can fall back to PSRAM, which the zero-cross ISR cannot access.
+            version (Espressif)
+            {
+                if (!ow_memory_internal(_engine))
+                {
+                    free(_engine);
+                    _engine = null;
+                    return CompletionStatus.error;
+                }
+            }
 
             FireConfig config;
             config.psm_gpio = _psm_pin;

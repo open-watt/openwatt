@@ -45,6 +45,17 @@ class InterruptCalls(unittest.TestCase):
 40080000: 000006 j 40100000 <ring_from_isr>""", 1)
         self.assertIn("-> ring_from_isr", log)
 
+    def test_sdk_register_helpers(self):
+        for opcode, helper in (("jalr", "save"), ("jr", "restore")):
+            assembly = f"""40080000 <_D7manager4wakeFZv>:
+40080000: 8082 ret
+40080100 <sdk_callback>:
+40080100: 00080297 auipc t0,0x80
+40080104: f0028067 {opcode} -256(t0) # 40100000 <__riscv_{helper}_0>"""
+            with self.assertRaisesRegex(SystemExit, "sdk_callback calls flash register helper"):
+                self.check(assembly, 1)
+            self.check(assembly.replace("40100000", "40080200"), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

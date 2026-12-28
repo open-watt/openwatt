@@ -2,9 +2,6 @@ name: Setup ESP-IDF
 description: ESP-IDF build environment (tree, python env, toolchains) under ~/.espressif, installed by IDF's own installer and cached whole.
 
 inputs:
-  ref:
-    description: esp-idf git tag or branch.
-    required: true
   targets:
     description: Comma-separated IDF targets to install toolchains for (install.sh argument).
     required: true
@@ -25,10 +22,12 @@ runs:
       id: prep
       shell: bash
       env:
-        REF: ${{ inputs.ref }}
         TARGETS: ${{ inputs.targets }}
         LLC: ${{ inputs.llc }}
       run: |
+        REF=$(cat platforms/esp32-common/idf-revision)
+        echo "IDF_REF=$REF" >> "$GITHUB_ENV"
+        echo "ESP_IDF_PATH=$HOME/.espressif/$REF/esp-idf" >> "$GITHUB_ENV"
         image="${ImageOS:-$( . /etc/os-release && echo "$ID$VERSION_ID" )}"
         # The python env bakes absolute interpreter paths, so a runner python bump invalidates it.
         hash=$(printf '%s|%s|%s' "$TARGETS" "$LLC" "$(python3 -V)" | sha256sum | cut -c1-12)
@@ -51,13 +50,15 @@ runs:
       if: steps.cache.outputs.cache-hit != 'true'
       shell: bash
       env:
-        REF: ${{ inputs.ref }}
         TARGETS: ${{ inputs.targets }}
         IDF: ${{ steps.prep.outputs.idf }}
         LLC: ${{ steps.prep.outputs.llc }}
       run: |
-        git clone --depth 1 --branch "$REF" --recurse-submodules --shallow-submodules \
-            https://github.com/espressif/esp-idf.git "$IDF"
+        git init -q "$IDF"
+        git -C "$IDF" remote add origin https://github.com/espressif/esp-idf.git
+        git -C "$IDF" fetch --depth 1 origin "$IDF_REF"
+        git -C "$IDF" checkout --detach FETCH_HEAD
+        git -C "$IDF" submodule update --init --recursive --depth 1
         "$IDF/install.sh" "$TARGETS"
         if [ -n "$LLC" ]; then
             clang_tools="$RUNNER_TEMP/esp-clang-install"
