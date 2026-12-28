@@ -42,7 +42,7 @@ jobs:
           test "$(git -C third_party/urt rev-parse HEAD)" = "$URT"
           test "$(git -C conf/profiles rev-parse HEAD)" = "$PROFILES"
           test -z "$(git status --porcelain)"
-          ldc2 --version | head -2
+          ldc2 --version | sed -n 1,2p | tee "$RUNNER_TEMP/build.txt"
           build() {
               make -j4 ARCH=arm64 OS=linux COMPILER=ldc BUILD_ID="$1" release
               install -D bin/arm64_linux_release/openwatt "$RUNNER_TEMP/$2/openwatt"
@@ -55,9 +55,11 @@ jobs:
           echo "$PATCHED  src/protocol/zigbee/ezsp.d" | sha256sum -c
           build c0305c2d-fixture fixture
           if cmp -s "$RUNNER_TEMP/control/openwatt" "$RUNNER_TEMP/fixture/openwatt"; then echo "the two builds are identical"; exit 1; fi
-          git submodule status --recursive
-          git -C ../rehearsal rev-parse HEAD
-          sha256sum "$RUNNER_TEMP"/{control,fixture}/openwatt ../rehearsal/.github/admission-rehearsal/*
+          {
+              echo "source $(git rev-parse HEAD), rehearsal $(git -C ../rehearsal rev-parse HEAD)"
+              git submodule status --recursive
+              sha256sum src/protocol/zigbee/ezsp.d "$RUNNER_TEMP"/{control,fixture}/openwatt ../rehearsal/.github/admission-rehearsal/*
+          } | tee -a "$RUNNER_TEMP/build.txt"
       - name: Rehearse against simulated radios
         shell: bash
         run: |
@@ -65,4 +67,11 @@ jobs:
           sudo unshare --net --pid --fork --kill-child --mount-proc \
               setpriv --reuid="$(id -u)" --regid="$(id -g)" --clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs \
               env -i PATH=/usr/bin:/bin LANG=C.UTF-8 PYTHONDONTWRITEBYTECODE=1 \
-              python3 rehearsal/.github/admission-rehearsal/rehearse.py "$RUNNER_TEMP/control/openwatt" "$RUNNER_TEMP/fixture/openwatt"
+              python3 rehearsal/.github/admission-rehearsal/rehearse.py "$RUNNER_TEMP/control/openwatt" "$RUNNER_TEMP/fixture/openwatt" 2>&1 |
+              tee "$RUNNER_TEMP/result.txt"
+      - name: Report the builds
+        if: always()
+        run: test ! -e "$RUNNER_TEMP/build.txt" || python3 rehearsal/.github/admission-rehearsal/annotate.py Builds "$RUNNER_TEMP/build.txt"
+      - name: Report the rehearsal
+        if: always()
+        run: test ! -e "$RUNNER_TEMP/result.txt" || python3 rehearsal/.github/admission-rehearsal/annotate.py Rehearsal "$RUNNER_TEMP/result.txt"
