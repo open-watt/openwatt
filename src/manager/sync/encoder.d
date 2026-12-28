@@ -334,6 +334,15 @@ nothrow @nogc:
     abstract void tick_dirty(SyncPeer peer);
 
 protected:
+    final uint samples_sent(SyncPeer peer, int result, ulong lost, uint count)
+    {
+        if (result < 0)
+            return 0;
+        if (lost)
+            peer.count_lost(lost);
+        return count;
+    }
+
     final void warn_unsendable(SyncPeer peer, SyncHandle h)
     {
         import urt.mem.temp : tconcat;

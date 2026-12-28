@@ -3,6 +3,13 @@
 Client-visible changes land here as dated task sections; UX clients (sync consumers) work
 through them and remove sections as they are absorbed.
 
+## 2026-12-25: `/sync/peer` gains `lost`
+
+- Read-only `lost` (64-bit) counts the sample records the node could not deliver to that peer, over
+  the life of the peer object. Show it with the peer's status; anything above `0` means the link
+  loses data. It advances when the loss report is accepted for sending, so a report still queued when
+  the session closes counts although it was never sent: don't expect it to match what a client was told.
+
 ## 2026-12-12 IPv4 connected routes
 
 - Show dynamic connected rows in the IPv4 route table for manual and DHCP

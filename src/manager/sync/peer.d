@@ -76,12 +76,14 @@ class SyncPeer : ActiveObject
                                      Prop!("remote",         remote),
                                      Prop!("encoder",        encoder),
                                      Prop!("time-authority", time_authority),
-                                     Prop!("claim",          claim));
+                                     Prop!("claim",          claim),
+                                     Prop!("lost",           lost, "status", "d"));
     else
         alias Properties = AliasSeq!(Prop!("transport",      transport),
                                      Prop!("encoder",        encoder),
                                      Prop!("time-authority", time_authority),
-                                     Prop!("claim",          claim));
+                                     Prop!("claim",          claim),
+                                     Prop!("lost",           lost, "status", "d"));
 nothrow @nogc:
 
     enum type_name = "peer";
@@ -178,6 +180,10 @@ nothrow @nogc:
         mark_set!(typeof(this), "claim")();
         restart();
     }
+
+    // sample records the peer was told it lost, over every session of this object
+    final ulong lost() const pure
+        => _lost;
 
     static if (has!"rdp")
     {
@@ -601,6 +607,12 @@ protected:
     }
 
 package:
+    final void count_lost(ulong records)
+    {
+        _lost += records;
+        mark_set!(typeof(this), "lost")();
+    }
+
     final bool remote_ready() const pure
         => (_peer_flags & PeerFlags.remote_ready) != 0;
 
@@ -1004,6 +1016,7 @@ private:
     Array!(Array!ubyte)     _frag_hold;      // control frames offered while the train is pending, in order
     ubyte[16]               _local_nonce;
     uint                    _frag_tx_sent;   // bytes of it submitted
+    ulong                   _lost;
     PeerFlags               _peer_flags;
 
     int raw_tx(const(ubyte)[] bytes, bool is_text, TxQueue queue)
@@ -1756,7 +1769,7 @@ unittest
     position = 0;
     assert(range() && position == records + 1);
     assert(link.largest <= 200 && link.frames > 4 * ((records + 1 + 255) / 256));
-    assert(link.delivered == records + 1 && link.lost == 0);
+    assert(link.delivered == records + 1 && link.lost == 0 && peer.lost == 0);
 
     // A range ending mid-block stops at its last record, however the blocks were cut.
     position = 0;
@@ -1774,7 +1787,7 @@ unittest
     assert(link.frames == 1000 && link.delivered == 0 && link.lost == 1000);
     live.position = 1000;
     assert(live_events() && live.position == records + 1);
-    assert(link.lost == records + 1 && peer.send_ok(gen));
+    assert(link.lost == records + 1 && peer.lost == records + 1 && peer.send_ok(gen));
     assert(link.mtu(200) is null);
     link.cap = 4096;
     assert(link.mtu(ushort.max) is null);
@@ -1790,6 +1803,64 @@ unittest
     while (!live_events())
         link.pending = 0;
     assert(link.delivered == records + 1 && live.position == records + 1 && peer.send_ok(gen));
+    assert(link.lost == records + 1 && peer.lost == records + 1);
+
+    // either encoding counts a loss once, when its frame is taken: a peer lapped by the store's ceiling, then a record too large
+    foreach (kind; [SyncEncoderKind.binary, SyncEncoderKind.json])
+    {
+        import manager.sync.json_encoder : JsonEncoder;
+        import urt.variant : Variant;
+
+        immutable bool json = kind == SyncEncoderKind.json;
+        peer._encoder = kind;
+        scope(exit) peer._encoder = SyncEncoderKind.binary;
+        SyncEncoder e = json ? alloc!JsonEncoder(null) : alloc!BinaryEncoder(null);
+        scope(exit) free(e);
+        Element* lapped = make_meter(json ? "lapped-json" : "lapped-binary");
+        lapped.retention(1, 4);
+        EID node = lapped.ensure_eid();
+        peer.introduce(node);
+        SyncHandle h = peer.handle_of(node);
+        peer.arm(lapped, node, 0);
+        scope(exit) peer.disarm(lapped, node);
+        // each invalidation seals a bucket, so the ceiling evicts record by record
+        foreach (i; 0 .. 10)
+        {
+            lapped.write_sample(float(i), from_unix_time_ns((2 * i + 1) * 1_000_000_000L));
+            lapped.invalidate(from_unix_time_ns((2 * i + 2) * 1_000_000_000L));
+        }
+        ulong evicted = lapped.read_records(0, 1).first_index;
+        assert(evicted > 0 && evicted < 10);
+
+        // the refused frame is kept and retried, and what is offered behind it is refused
+        ulong before = peer.lost;
+        link.pending = 0;
+        link.lost = 0;
+        link.refuse = true;
+        assert(SyncModule.send_live(peer, e, lapped, h, gen) && peer.flush_bundle() < 0);
+        assert(link.mtu(100) is null);
+        char[200] text = 'x';
+        Variant oversized = Variant(text[]);
+        foreach (_; 0 .. 3)
+            assert(!e.encode_val(peer, h, oversized, from_unix_time_ns(1_000_000_000L)) && peer.lost == before + evicted);
+        assert(link.mtu(ushort.max) is null);
+        link.refuse = false;
+        assert(peer.flush_bundle() == 0 && peer.lost == before + evicted);
+        assert(SyncModule.send_live(peer, e, lapped, h, gen) && peer.lost == before + evicted);
+
+        assert(link.mtu(100) is null);
+        assert(e.encode_val(peer, h, oversized, from_unix_time_ns(1_000_000_000L)) && peer.flush_bundle() == 0);
+        assert(peer.lost == before + evicted + 1);
+        assert(json || link.lost == evicted + 1);
+        assert(link.mtu(ushort.max) is null);
+
+        // one gap can pass 32 bits by itself
+        void none(uint, out ulong, out Variant) {}
+        e.encode_samples(peer, h, uint.max + 2UL, 0, &none);
+        assert(peer.flush_bundle() == 0 && peer.lost == before + evicted + 1 + uint.max + 2);
+        assert(json || link.lost == evicted + 1 + uint.max + 2);
+        link.pending = 0;
+    }
 
     // A frame over what both ends carry in one packet is refused before it is sequenced; the session stands.
     assert(peer.local_segment == ushort.max && peer.send_limit == ushort.max);
@@ -2645,4 +2716,65 @@ unittest
     Collection!Capture().table.free_pending();
     binary.tick_dirty(d);
     json.tick_dirty(d);
+}
+
+// Called from the manager's unittest because it needs a running application.
+version (unittest)
+public void test_lost_across_restart()
+{
+    import manager.sync.binary_encoder : BinaryEncoder;
+    import urt.variant : Variant;
+
+    static final class Link : BaseInterface
+    {
+        enum type_name = "sync-test-lossy";
+    nothrow @nogc:
+
+        ~this() {}
+        this(CID id, ObjectFlags flags = ObjectFlags.none)
+        {
+            super(collection_type_info!Link, id, flags);
+            _caps = cast(InterfaceCaps)(InterfaceCaps.reliable | InterfaceCaps.ordered);
+            _mtu = ushort.max;
+            _state = State.running;
+            set_link(true);
+        }
+        override int transmit(Packet* packet, MessageCallback, const(QueuePolicy)*)
+        {
+            packet_free(packet);
+            return 0;
+        }
+    }
+
+    Link link = Collection!Link().create("sync-test-lossy");
+    auto peers = Collection!SyncPeer();
+    SyncPeer peer = peers.create("lossy");
+    scope(exit)
+    {
+        peer.destroy();
+        peers.update_all();
+        link.destroy();
+        Collection!Link().table.free_pending();
+    }
+    peer.transport = link;
+    foreach (_; 0 .. 4)
+        peers.update_all();
+    assert(peer.running);
+
+    void none(uint, out ulong, out Variant) {}
+    SyncEncoder enc = alloc!BinaryEncoder(null);
+    scope(exit) free(enc);
+    enc.encode_samples(peer, 0, uint.max, 0, &none);
+    assert(peer.lost == uint.max);
+
+    // the report is still in the bundle when the session goes, and stays counted
+    uint session = peer._session_gen;
+    assert(!peer._bundle.empty);
+    peer.restart();
+    foreach (_; 0 .. 4)
+        peers.update_all();
+    assert(peer.running && peer._session_gen != session && peer._bundle.empty);
+    assert(peer.lost == uint.max);
+    enc.encode_samples(peer, 0, 5, 0, &none);
+    assert(peer.lost == uint.max + 5UL && peer.get("lost").asUlong == uint.max + 5UL);
 }
