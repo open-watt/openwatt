@@ -350,7 +350,11 @@ nothrow @nogc:
             if (station)
                 return ethernet_ingress(pkt, station);
         }
-        // TODO: sixlowpan handler -> register for PacketType._6lowpan
+        static if (has!"sixlowpan")
+        {
+            if (pkt.type == PacketType._6lowpan)
+                return ingress_v6(pkt, iface);
+        }
         // TODO: ppp handler -> register for an appropriate PacketType
         // TODO: raw_ip tunnel handler -> register for PacketType.raw (peek IP version byte)
         packet_free(pkt);
@@ -611,6 +615,26 @@ private:
         version (DebugIPEgress)
             log.trace("egress6 if=", out_iface.name, " next_hop=", next_hop, " (", pkt.length, ")");
 
+        static if (has!"sixlowpan")
+        {
+            import router.iface.checksum : complete_checksum;
+            import router.iface.sixlowpan : LowpanFrame;
+            if (out_iface.caps & InterfaceCaps.lowpan)
+            {
+                if (pkt.checksum_pending)
+                {
+                    pkt = packet_mutable(pkt);
+                    if (!pkt)
+                        return;
+                    complete_checksum(cast(ubyte[])pkt.payload, EtherType.ip6);
+                    pkt.checksum_pending = false;
+                }
+                pkt.reframe!LowpanFrame() = LowpanFrame.init;
+                out_iface.forward(pkt);
+                return;
+            }
+        }
+
         if (next_hop.is_multicast)
         {
             MACAddress mac = ipv6_multicast_mac(next_hop);
@@ -804,7 +828,7 @@ private:
         frame_and_send(pkt, out_iface, link_addr);
     }
 
-    // TODO: when sixlowpan / ppp / raw_ip are added, dispatch by iface type
+    // TODO: when ppp / raw_ip are added, dispatch by iface type
     //       (or by a virtual on BaseInterface) to choose the framing.
     void frame_and_send(Packet* pkt, BaseInterface out_iface, const(ubyte)[] link_addr)
     {
@@ -1161,5 +1185,52 @@ unittest
         sequence = icmp6_echo_send(stack, link_local, ingress, &replies.reply);
         icmp6_echo_cancel(sequence);
         assert(sequence && replies.count == 2);
+    }
+}
+
+unittest
+{
+    static if (has!"sixlowpan" && has!"udp")
+    {
+        import manager.base : ObjectFlags;
+        import protocol.ip : pseudo_header_checksum_v6;
+        import protocol.ip.udp : udp_output6;
+        import router.iface.sixlowpan : LowpanFrame;
+
+        static class Link : BaseInterface
+        {
+            enum type_name = "lowpan-test-link";
+        nothrow @nogc:
+
+            ~this() {}
+            uint checked;
+            this(CID id, ObjectFlags flags = ObjectFlags.none)
+            {
+                super(collection_type_info!Link, id, flags);
+                _state = State.running;
+                _caps |= InterfaceCaps.lowpan;
+            }
+            override int transmit(Packet* packet, MessageCallback, const(QueuePolicy)*)
+            {
+                // the whole datagram, under no link header, with the checksum its receiver will verify
+                assert(packet.type == PacketType._6lowpan && !packet.hdr!LowpanFrame.secured && !packet.checksum_pending);
+                const(ubyte)[] datagram = cast(const(ubyte)[])packet.data;
+                auto ip = cast(const IPv6Header*)datagram.ptr;
+                const(ubyte)[] segment = datagram[40 .. $];
+                assert(segment.length == 8 + 5 && segment[8 .. $] == cast(const(ubyte)[])"hello");
+                assert(internet_checksum(segment, pseudo_header_checksum_v6(ip.src, ip.dst, cast(uint)segment.length, IPProtocol.udp)) == 0);
+                ++checked;
+                packet_free(packet);
+                return 0;
+            }
+        }
+
+        Link link = Collection!Link().create("lowpan-test-link");
+        scope (exit)
+            link.destroy();
+        IPStack stack;
+        IPv6Addr source = IPv6Addr(0xfe80, 0, 0, 0, 0, 0, 0, 1), destination = IPv6Addr(0xfe80, 0, 0, 0, 0, 0, 0, 2);
+        assert(udp_output6(stack, source, 5683, destination, 5683, link, cast(const(ubyte)[])"hello"));
+        assert(link.checked == 1);
     }
 }

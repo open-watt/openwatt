@@ -107,6 +107,9 @@
     <Filter Include="src\protocol\telnet">
       <UniqueIdentifier>{f9218558-feb4-40d3-b5bb-db924d553f6a}</UniqueIdentifier>
     </Filter>
+    <Filter Include="src\protocol\thread">
+      <UniqueIdentifier>{5d0c7a4e-1f5b-4f0e-9a43-6c1be27b8d91}</UniqueIdentifier>
+    </Filter>
     <Filter Include="src\protocol\ezsp">
       <UniqueIdentifier>{ba691bb2-9acf-4496-a2e1-134bf2130294}</UniqueIdentifier>
     </Filter>
@@ -1099,6 +1102,15 @@
     <DCompile Include="src\protocol\tesla\vehicle_session.d">
       <Filter>src\protocol\tesla</Filter>
     </DCompile>
+    <DCompile Include="src\protocol\thread\iface.d">
+      <Filter>src\protocol\thread</Filter>
+    </DCompile>
+    <DCompile Include="src\protocol\thread\mle.d">
+      <Filter>src\protocol\thread</Filter>
+    </DCompile>
+    <DCompile Include="src\protocol\thread\package.d">
+      <Filter>src\protocol\thread</Filter>
+    </DCompile>
     <DCompile Include="src\protocol\tls\certificate.d">
       <Filter>src\protocol\tls</Filter>
     </DCompile>
@@ -1175,6 +1187,9 @@
       <Filter>src\router\iface</Filter>
     </DCompile>
     <DCompile Include="src\router\iface\sfp.d">
+      <Filter>src\router\iface</Filter>
+    </DCompile>
+    <DCompile Include="src\router\iface\sixlowpan.d">
       <Filter>src\router\iface</Filter>
     </DCompile>
     <DCompile Include="src\router\iface\udp.d">
