@@ -182,7 +182,6 @@ private:
         String expression_source;
         Expression* expression;
         ubyte state;
-        bool uses_value_json;
     }
 
     struct HAEntity
@@ -214,7 +213,6 @@ private:
         bool live_verdict;
         bool value_template_valid;
         bool command_template_valid;
-        bool uses_value_json;
         bool writable;
     }
 
@@ -229,7 +227,6 @@ private:
     Array!HADevice _devices;
     Array!HAEntity _entities;
     Array!HAEntityId _entity_ids;
-    Map!(String, Variant) _template_locals;
     DiscoveryPublish _publisher;
     bool _active;
     bool _observing;
@@ -306,50 +303,69 @@ private:
     {
         bool deleted = payload.empty || !g_app;
         remove_entities(config_topic, deleted);
-        if (deleted)
+        if (deleted || topic.domain == "device_automation" || topic.domain == "tag")
             return;
 
-        Variant root = parse_json(cast(const(char)[])payload);
-        if (!root.isObject)
+        JsonWalk root_walk = JsonWalk(cast(const(char)[])payload);
+        HAConfig root;
+        bool valid = root.read(root_walk, topic.bundled ? bundle_texts : entity_texts);
+        JsonWalk device_walk = JsonWalk(root.container(HAKey.device, JsonEvent.begin_object));
+        HAConfig device;
+        String device_id;
+        const(char)[] fault = root_walk.fault;
+        if (valid && device_walk.reader.event == JsonEvent.begin_object)
         {
-            log.warning("invalid Home Assistant discovery payload on ", config_topic);
+            valid = device.read(device_walk, device_texts);
+            fault = device_walk.fault;
+            if (valid)
+                valid = device_identity(device, device_id, fault);
+        }
+        if (!valid)
+        {
+            log_invalid("discovery payload", null, config_topic, fault);
             return;
         }
 
-        Variant* device_config = json_member(root, "device", "dev");
         if (topic.bundled)
         {
-            Variant* components = json_member(root, "components", "cmps");
-            if (!components || !components.isObject)
+            JsonWalk components = JsonWalk(root.container(HAKey.components, JsonEvent.begin_object));
+            if (components.reader.event != JsonEvent.begin_object)
             {
                 log.warning("Home Assistant device discovery payload has no components on ", config_topic);
                 return;
             }
-            foreach (component_key, ref config; *components)
+            while (components.next_item())
             {
-                if (!config.isObject)
+                Array!char key_text;
+                const(char)[] raw_key = components.reader.text;
+                const(char)[] component_key = decode(raw_key, key_text);
+                if (components.reader.next() != JsonEvent.begin_object)
                     continue;
-                const(char)[] domain = json_string(config, "platform", "p");
+                HAConfig config;
+                components.fault = component_key.ptr ? null : "its name";
+                if (!component_key.ptr || !config.read(components, component_texts))
+                {
+                    log_invalid("component ", raw_key, config_topic, components.fault);
+                    continue;
+                }
+                const(char)[] domain = config.text(HAKey.platform);
                 if (domain.empty)
                     continue;
-                add_entity(config_topic, component_key, domain, component_key, topic.node_id, root, config, device_config);
+                add_entity(config_topic, component_key, domain, component_key, topic.node_id, root, config, device, device_id[]);
             }
             return;
         }
 
-        if (topic.domain == "device_automation" || topic.domain == "tag")
-            return;
-        add_entity(config_topic, null, topic.domain, topic.object_id, topic.node_id, root, root, device_config);
+        add_entity(config_topic, null, topic.domain, topic.object_id, topic.node_id, root, root, device, device_id[]);
     }
 
-    void add_entity(const(char)[] config_topic, const(char)[] component_key, const(char)[] domain, const(char)[] topic_object_id, const(char)[] node_id, ref Variant root, ref Variant config, Variant* device_config)
+    void add_entity(const(char)[] config_topic, const(char)[] component_key, const(char)[] domain, const(char)[] topic_object_id, const(char)[] node_id, ref HAConfig root, ref HAConfig config, ref HAConfig device, const(char)[] identity)
     {
-        const(char)[] object_id = json_string(config, "object_id", "obj_id");
+        const(char)[] object_id = config.text(HAKey.object_id);
         if (object_id.empty)
             object_id = topic_object_id;
-        const(char)[] unique_id = json_string(config, "unique_id", "uniq_id");
+        const(char)[] unique_id = config.text(HAKey.unique_id);
 
-        const(char)[] identity = device_identity(device_config);
         if (identity.empty)
             identity = unique_id;
         if (identity.empty)
@@ -361,18 +377,18 @@ private:
         if (!record)
             return;
         DeviceBuilder builder = record.device.edit();
-        apply_device_info(builder, *record, device_config, identity);
+        apply_device_info(builder, *record, device, identity);
 
-        const(char)[] base_topic = json_string(config, "~", null);
+        const(char)[] base_topic = config.text(HAKey.base_topic);
         if (base_topic.empty)
-            base_topic = json_string(root, "~", null);
+            base_topic = root.text(HAKey.base_topic);
 
-        String state_topic = resolve_topic(json_string(config, "state_topic", "stat_t"), base_topic);
-        String command_topic = resolve_topic(json_string(config, "command_topic", "cmd_t"), base_topic);
-        const(char)[] entity_name = json_string(config, "name", null);
-        const(char)[] device_class = json_string(config, "device_class", "dev_cla");
-        const(char)[] unit = json_string(config, "unit_of_measurement", "unit_of_meas");
-        const(char)[] state_class = json_string(config, "state_class", "stat_cla");
+        String state_topic = resolve_topic(config.text(HAKey.state_topic), base_topic);
+        String command_topic = resolve_topic(config.text(HAKey.command_topic), base_topic);
+        const(char)[] entity_name = config.text(HAKey.name);
+        const(char)[] device_class = config.text(HAKey.device_class);
+        const(char)[] unit = config.text(HAKey.unit_of_measurement);
+        const(char)[] state_class = config.text(HAKey.state_class);
 
         const(char)[] entity_identity = unique_id.empty
             ? tconcat(domain, ":", object_id)
@@ -441,11 +457,10 @@ private:
         entity.object_id = object_id.make_string();
         entity.state_topic = state_topic.move;
         entity.command_topic = command_topic.move;
-        entity.value_template = json_string(config, "value_template", "val_tpl").make_string();
-        entity.command_template = json_string(config, "command_template", "cmd_tpl").make_string();
+        entity.value_template = config.text(HAKey.value_template).make_string();
+        entity.command_template = config.text(HAKey.command_template).make_string();
         entity.value_template_valid = compile_jinja_template(entity.value_template[], entity.value_expression_source, entity.value_expression);
         entity.command_template_valid = compile_jinja_template(entity.command_template[], entity.command_expression_source, entity.command_expression);
-        entity.uses_value_json = entity.value_expression_source[].contains("$value_json");
         entity.payload_on = state_payload(config, true).make_string();
         entity.payload_off = state_payload(config, false).make_string();
         entity.unit = unit.make_string();
@@ -551,24 +566,21 @@ private:
         return entry.id[];
     }
 
-    void apply_device_info(ref DeviceBuilder builder, ref HADevice record, Variant* config, const(char)[] identity)
+    void apply_device_info(ref DeviceBuilder builder, ref HADevice record, ref HAConfig config, const(char)[] identity)
     {
         Device device = record.device;
-        const(char)[] name = config ? json_string(*config, "name", null) : null;
+        const(char)[] name = config.text(HAKey.name);
         if (name.empty)
             name = identity;
         device.name = name.make_string();
 
         set_info(builder, "name", name, "Device Name");
-        if (config)
-        {
-            set_info(builder, "manufacturer_name", json_string(*config, "manufacturer", "mf"), "Manufacturer");
-            set_info(builder, "model_name", json_string(*config, "model", "mdl"), "Model");
-            set_info(builder, "model_id", json_string(*config, "model_id", "mdl_id"), "Model ID");
-            set_info(builder, "serial_number", json_string(*config, "serial_number", "sn"), "Serial Number");
-            set_info(builder, "software_version", json_string(*config, "sw_version", "sw"), "Software Version");
-            set_info(builder, "hardware_version", json_string(*config, "hw_version", "hw"), "Hardware Version");
-        }
+        set_info(builder, "manufacturer_name", config.text(HAKey.manufacturer), "Manufacturer");
+        set_info(builder, "model_name", config.text(HAKey.model), "Model");
+        set_info(builder, "model_id", config.text(HAKey.model_id), "Model ID");
+        set_info(builder, "serial_number", config.text(HAKey.serial_number), "Serial Number");
+        set_info(builder, "software_version", config.text(HAKey.sw_version), "Software Version");
+        set_info(builder, "hardware_version", config.text(HAKey.hw_version), "Hardware Version");
         Component info = device.find_component("info");
         if (info)
             info.template_ = StringLit!"DeviceInfo";
@@ -584,52 +596,56 @@ private:
         element.access = Access.read;
     }
 
-    static void parse_availability(ref HAEntity entity, ref Variant config, ref Variant root, const(char)[] base_topic)
+    static void parse_availability(ref HAEntity entity, ref HAConfig config, ref HAConfig root, const(char)[] base_topic)
     {
         // a list entry names its topic and template directly; the single form uses the prefixed keys
-        static void add(ref HAEntity entity, const(char)[] base_topic, ref Variant object, Variant* fallback, bool list_item)
+        static void add(ref HAEntity entity, const(char)[] base_topic, ref HAConfig object, HAConfig* fallback, bool list_item)
         {
-            const(char)[] get(const(char)[] full, const(char)[] abbreviated)
+            const(char)[] get(HAKey key)
             {
-                const(char)[] value = json_string(object, full, abbreviated);
-                return value.ptr || !fallback ? value : json_string(*fallback, full, abbreviated);
+                const(char)[] value = object.text(key);
+                return value.ptr || !fallback ? value : fallback.text(key);
             }
 
             HAAvailability a;
-            a.topic = resolve_topic(list_item ? get("topic", "t") : get("availability_topic", "avty_t"), base_topic);
+            a.topic = resolve_topic(list_item ? get(HAKey.topic) : get(HAKey.availability_topic), base_topic);
             if (a.topic.empty)
                 return;
-            const(char)[] template_ = list_item ? get("value_template", "val_tpl") : get("availability_template", "avty_tpl");
+            const(char)[] template_ = list_item ? get(HAKey.value_template) : get(HAKey.availability_template);
             if (!template_.empty)
             {
                 if (!compile_jinja_template(template_, a.expression_source, a.expression))
                     return;
-                a.uses_value_json = a.expression_source[].contains("$value_json");
             }
-            const(char)[] available = get("payload_available", "pl_avail");
-            const(char)[] not_available = get("payload_not_available", "pl_not_avail");
+            const(char)[] available = get(HAKey.payload_available);
+            const(char)[] not_available = get(HAKey.payload_not_available);
             a.payload_available = (available.ptr ? available : "online").make_string();
             a.payload_not_available = (not_available.ptr ? not_available : "offline").make_string();
             entity.availability.pushBack(a.move);
         }
 
-        const(char)[] mode = json_string(config, "availability_mode", "avty_mode");
+        const(char)[] mode = config.text(HAKey.availability_mode);
         if (!mode.ptr)
-            mode = json_string(root, "availability_mode", "avty_mode");
+            mode = root.text(HAKey.availability_mode);
         entity.availability_mode = mode == "all" ? 1 : mode == "any" ? 2 : 0;
 
-        Variant* list = json_member(config, "availability", "avty");
-        if (!list)
-            list = json_member(root, "availability", "avty");
-        if (!list)
+        JsonValue list = config.values[HAKey.availability];
+        if (list.type == JsonEvent.none)
+            list = root.values[HAKey.availability];
+        if (list.type == JsonEvent.none)
             add(entity, base_topic, config, &root, false);
-        else if (list.isObject)
-            add(entity, base_topic, *list, null, true);
-        else if (list.isArray)
+        else if (list.type == JsonEvent.begin_object || list.type == JsonEvent.begin_array)
         {
-            foreach (ref item; list.asArray()[])
-                if (item.isObject)
+            JsonWalk walk = JsonWalk(list.text);
+            do
+            {
+                HAConfig item;
+                if (item.read(walk, availability_entry_texts))
                     add(entity, base_topic, item, null, true);
+                else if (walk.reader.event == JsonEvent.end_object)
+                    log_invalid("availability of ", entity.object_id[], entity.config_topic[], walk.fault);
+            }
+            while (walk.next_item());
         }
     }
 
@@ -640,11 +656,8 @@ private:
         Variant rendered;
         if (a.expression)
         {
-            Variant json;
-            if (a.uses_value_json)
-                json = parse_json(token);
             Variant raw = Variant(token);
-            rendered = evaluate_template(a.expression, raw, json);
+            rendered = evaluate_template(a.expression, raw, token);
             if (!rendered.isString)
                 return;
             token = rendered.asString().trim();
@@ -699,31 +712,45 @@ private:
             device.remove_online_source(&this);
     }
 
-    static const(char)[] device_identity(Variant* config)
+    static void log_invalid(const(char)[] what, const(char)[] name, const(char)[] config_topic, const(char)[] fault)
     {
-        if (!config || !config.isObject)
-            return null;
-        Variant* ids = json_member(*config, "identifiers", "ids");
-        if (ids)
+        log.warning("invalid Home Assistant ", what, name, " on ", config_topic, fault.empty ? "" : ": bad escape in ", fault);
+    }
+
+    static bool device_identity(ref HAConfig device, out String identity, ref const(char)[] fault)
+    {
+        const(char)[] id = device.text(HAKey.identifiers);
+        if (!id.empty)
         {
-            if (ids.isString)
-                return ids.asString();
-            if (ids.isArray)
-                foreach (ref id; ids.asArray()[])
-                    if (id.isString && !id.asString().empty)
-                        return id.asString();
+            identity = id.make_string();
+            return true;
         }
 
-        Variant* connections = json_member(*config, "connections", "cns");
-        if (connections && connections.isArray)
+        static immutable HAKey[2] lists = [ HAKey.identifiers, HAKey.connections ];
+        foreach (key; lists)
         {
-            foreach (ref connection; connections.asArray()[])
+            JsonWalk walk = JsonWalk(device.container(key, JsonEvent.begin_array));
+            while (walk.next_item())
             {
-                if (connection.isArray && connection.length >= 2 && connection[1].isString)
-                    return connection[1].asString();
+                if (key == HAKey.connections)
+                {
+                    if (walk.reader.event != JsonEvent.begin_array || walk.reader.next() == JsonEvent.end_array)
+                        continue;
+                    walk.reader.skip();
+                    walk.reader.next();
+                }
+                if (walk.reader.event == JsonEvent.text && !walk.reader.text.empty)
+                {
+                    Array!char decoded;
+                    id = decode(walk.reader.text, decoded);
+                    identity = id.make_string();
+                    if (!id.ptr)
+                        fault = key == HAKey.identifiers ? "identifiers" : "connections";
+                    return id.ptr !is null;
+                }
             }
         }
-        return null;
+        return true;
     }
 
     static String resolve_topic(const(char)[] topic, const(char)[] base)
@@ -741,15 +768,15 @@ private:
         return topic.make_string();
     }
 
-    static const(char)[] state_payload(ref Variant config, bool on)
+    static const(char)[] state_payload(ref HAConfig config, bool on)
     {
         const(char)[] value = on
-            ? json_string(config, "state_on", "stat_on")
-            : json_string(config, "state_off", "stat_off");
+            ? config.text(HAKey.state_on)
+            : config.text(HAKey.state_off);
         if (value.empty)
             value = on
-                ? json_string(config, "payload_on", "pl_on")
-                : json_string(config, "payload_off", "pl_off");
+                ? config.text(HAKey.payload_on)
+                : config.text(HAKey.payload_off);
         return value.empty ? (on ? "ON" : "OFF") : value;
     }
 
@@ -801,8 +828,7 @@ private:
             }
             if (entity.command_expression)
             {
-                Variant no_json;
-                transformed = evaluate_template(entity.command_expression, *command_value, no_json);
+                transformed = evaluate_template(entity.command_expression, *command_value, null);
                 if (transformed.isNull)
                     return;
                 command_value = &transformed;
@@ -827,17 +853,14 @@ private:
     void write_state(ref HAEntity entity, const(ubyte)[] payload, SysTime timestamp)
     {
         const(char)[] text = cast(const(char)[])payload;
-        Variant json;
         Variant transformed;
         const(Variant)* value;
         if (!entity.value_template.empty)
         {
             if (!entity.value_template_valid || !entity.value_expression)
                 return;
-            if (entity.uses_value_json)
-                json = parse_json(text);
             Variant raw = Variant(text.trim());
-            transformed = evaluate_template(entity.value_expression, raw, json);
+            transformed = evaluate_template(entity.value_expression, raw, text);
             if (transformed.isNull)
                 return;
             value = &transformed;
@@ -940,22 +963,15 @@ private:
         entity.state.value(value, timestamp);
     }
 
-    Variant evaluate_template(Expression* expression, ref const Variant value, ref const Variant value_json)
+    static Variant evaluate_template(Expression* expression, ref const Variant value, const(char)[] json)
     {
-        if (_template_locals.empty)
-        {
-            _template_locals[StringLit!"value"] = Variant();
-            _template_locals[StringLit!"value_json"] = Variant();
-        }
-        *_template_locals.get("value") = value;
-        *_template_locals.get("value_json") = value_json;
-
+        TemplateVariables variables = TemplateVariables(&value, json);
         EvalContext context;
-        context.locals = &_template_locals;
+        context.variable = &variables.get;
         return expression.evaluate(context);
     }
 
-    static FormatId make_state_format(ref Variant config, const(char)[] domain, const(char)[] unit_text, const(char)[] state_class)
+    static FormatId make_state_format(ref HAConfig config, const(char)[] domain, const(char)[] unit_text, const(char)[] state_class)
     {
         if (domain == "binary_sensor" || domain == "switch")
             return register_format(DataFormat(ValueType.bool_, SeriesKind.held));
@@ -978,17 +994,17 @@ private:
         DataFormat format = DataFormat(ValueType.f64, SeriesKind.held, unit);
         Constraint constraint;
         double number;
-        if (json_number(config, "min", number))
+        if (config.number(HAKey.min_value, number))
         {
             constraint.min = Scalar.of(number * pre_scale);
             constraint.has |= Constraint.Has.min;
         }
-        if (json_number(config, "max", number))
+        if (config.number(HAKey.max_value, number))
         {
             constraint.max = Scalar.of(number * pre_scale);
             constraint.has |= Constraint.Has.max;
         }
-        if (json_number(config, "step", number))
+        if (config.number(HAKey.step, number))
         {
             constraint.step = Scalar.of(number * pre_scale);
             constraint.has |= Constraint.Has.step;
@@ -998,19 +1014,20 @@ private:
         return register_format(format);
     }
 
-    static const(VoidEnumInfo)* synth_select_enum(ref Variant config, const(char)[] enum_name)
+    static const(VoidEnumInfo)* synth_select_enum(ref HAConfig config, const(char)[] enum_name)
     {
-        Variant* options = json_member(config, "options", "ops");
-        if (!options || !options.isArray || options.length == 0 || options.length > ubyte.max)
-            return null;
-
-        Array!(const(char)[]) keys = Array!(const(char)[])(Reserve, options.length);
-        Array!ushort values = Array!ushort(Reserve, options.length);
-        foreach (ref option; options.asArray()[])
+        Array!(const(char)[]) keys;
+        Array!ushort values;
+        const(char)[] list = config.container(HAKey.options, JsonEvent.begin_array);
+        size_t escaped;
+        for (JsonWalk options = JsonWalk(list); options.next_item(); )
+            escaped += options.reader.escaped ? options.reader.text.length : 0;
+        Array!char decoded = Array!char(Reserve, escaped);
+        for (JsonWalk options = JsonWalk(list); options.next_item(); )
         {
-            if (!option.isString)
+            const(char)[] key = options.reader.event == JsonEvent.text ? decode(options.reader.text, decoded) : null;
+            if (key.empty || keys.length == ubyte.max)
                 return null;
-            const(char)[] key = option.asString();
             foreach (prior; keys)
                 if (prior == key)
                     return null;
@@ -1021,6 +1038,8 @@ private:
             keys ~= key;
             values ~= value;
         }
+        if (keys.empty)
+            return null;
 
         VoidEnumInfo* created = make_enum_info(enum_name, keys[], values[]);
         return register_enum_info(enum_name, created);
@@ -1153,6 +1172,333 @@ private:
     }
 }
 
+private:
+
+enum HAKey : ubyte
+{
+    availability,
+    availability_mode,
+    availability_template,
+    availability_topic,
+    base_topic,
+    command_template,
+    command_topic,
+    components,
+    connections,
+    device,
+    device_class,
+    hw_version,
+    identifiers,
+    manufacturer,
+    max_value,
+    min_value,
+    model,
+    model_id,
+    name,
+    object_id,
+    options,
+    payload_available,
+    payload_not_available,
+    payload_off,
+    payload_on,
+    platform,
+    serial_number,
+    state_class,
+    state_off,
+    state_on,
+    state_topic,
+    step,
+    sw_version,
+    topic,
+    unique_id,
+    unit_of_measurement,
+    value_template,
+}
+
+ulong key_mask(const(HAKey)[] keys...) pure
+{
+    ulong mask;
+    foreach (key; keys)
+        mask |= ulong(1) << key;
+    return mask;
+}
+
+// the strings each kind of object uses; a bad escape in any other can't refuse it
+enum ulong bundle_texts = key_mask(HAKey.availability_mode, HAKey.availability_template, HAKey.availability_topic, HAKey.base_topic,
+                                   HAKey.payload_available, HAKey.payload_not_available);
+enum ulong entity_texts = bundle_texts |
+                          key_mask(HAKey.command_template, HAKey.command_topic, HAKey.device_class, HAKey.name, HAKey.object_id,
+                                   HAKey.payload_off, HAKey.payload_on, HAKey.state_class, HAKey.state_off, HAKey.state_on,
+                                   HAKey.state_topic, HAKey.unique_id, HAKey.unit_of_measurement, HAKey.value_template);
+enum ulong component_texts = entity_texts | key_mask(HAKey.platform);
+enum ulong device_texts = key_mask(HAKey.hw_version, HAKey.identifiers, HAKey.manufacturer, HAKey.model, HAKey.model_id, HAKey.name,
+                                   HAKey.serial_number, HAKey.sw_version);
+enum ulong availability_entry_texts = key_mask(HAKey.payload_available, HAKey.payload_not_available, HAKey.topic, HAKey.value_template);
+
+// each HAKey in order: its full key, then its abbreviation
+enum string ha_keys =
+    "availability,avty," ~
+    "availability_mode,avty_mode," ~
+    "availability_template,avty_tpl," ~
+    "availability_topic,avty_t," ~
+    "~,," ~
+    "command_template,cmd_tpl," ~
+    "command_topic,cmd_t," ~
+    "components,cmps," ~
+    "connections,cns," ~
+    "device,dev," ~
+    "device_class,dev_cla," ~
+    "hw_version,hw," ~
+    "identifiers,ids," ~
+    "manufacturer,mf," ~
+    "max,," ~
+    "min,," ~
+    "model,mdl," ~
+    "model_id,mdl_id," ~
+    "name,," ~
+    "object_id,obj_id," ~
+    "options,ops," ~
+    "payload_available,pl_avail," ~
+    "payload_not_available,pl_not_avail," ~
+    "payload_off,pl_off," ~
+    "payload_on,pl_on," ~
+    "platform,p," ~
+    "serial_number,sn," ~
+    "state_class,stat_cla," ~
+    "state_off,stat_off," ~
+    "state_on,stat_on," ~
+    "state_topic,stat_t," ~
+    "step,," ~
+    "sw_version,sw," ~
+    "topic,t," ~
+    "unique_id,uniq_id," ~
+    "unit_of_measurement,unit_of_meas," ~
+    "value_template,val_tpl,";
+
+// a string, a scalar's token, or a container from its opening bracket to the end of the document
+struct JsonValue
+{
+nothrow @nogc:
+
+    this(const(char)[] text, JsonEvent type) pure
+    {
+        _ptr = text.ptr;
+        _length = cast(uint)text.length;
+        _type = type;
+    }
+
+    const(char)[] text() const pure
+        => _ptr[0 .. _length];
+    JsonEvent type() const pure
+        => cast(JsonEvent)_type;
+
+private:
+    const(char)* _ptr;
+    uint _length : 28;      // the longest MQTT packet
+    uint _type : 4;
+}
+
+struct JsonWalk
+{
+nothrow @nogc:
+
+    JsonReader reader;
+    const(char)[] fault;    // the member whose escape was malformed
+
+    this(const(char)[] document)
+    {
+        _document = document;
+        reader = JsonReader(document);
+        reader.next();
+    }
+
+    bool next_item()
+    {
+        while (reader.depth > 1 && reader.event != JsonEvent.error)
+            reader.next();
+        switch (reader.next())
+        {
+            case JsonEvent.end_object, JsonEvent.end_array, JsonEvent.eof, JsonEvent.error:
+                return false;
+            default:
+                return true;
+        }
+    }
+
+    bool read_members(const(char)[] names, JsonValue[] values)
+    {
+        if (reader.event != JsonEvent.begin_object)
+            return false;
+        ulong full_keys;
+        Array!char key_text;
+        while (reader.next() == JsonEvent.key)
+        {
+            const(char)[] rest = _document[reader.text.ptr + reader.text.length + 1 - _document.ptr .. $].trimFront;
+            key_text.clear();
+            const(char)[] key = decode(reader.text, key_text);
+            reader.next();
+            const(char)[] remaining = names;
+            foreach (i, ref value; values)
+            {
+                bool full = remaining.split!',' == key;
+                const(char)[] abbreviation = remaining.split!',';
+                if (full ? (full_keys >> i) & 1 : value.type != JsonEvent.none || key.empty || key != abbreviation)
+                    continue;
+                full_keys |= ulong(full) << i;
+                bool container = reader.event == JsonEvent.begin_object || reader.event == JsonEvent.begin_array;
+                value = JsonValue(container ? rest[1 .. $] : reader.text, reader.event);
+            }
+            reader.skip();
+        }
+        return reader.event == JsonEvent.end_object;
+    }
+
+private:
+    const(char)[] _document;
+}
+
+// null for a malformed escape; earlier results stay valid while storage has room reserved
+const(char)[] decode(const(char)[] raw, ref Array!char storage)
+{
+    if (!raw.contains('\\'))
+        return raw;
+    size_t offset = storage.length;
+    char[] buffer = storage.extend!false(raw.length);
+    ptrdiff_t length = decode_json_string(raw, buffer);
+    if (length < 0)
+        return null;
+    storage.resize(offset + length);
+    return buffer[0 .. length];
+}
+
+struct HAConfig
+{
+nothrow @nogc:
+
+    JsonValue[HAKey.max + 1] values;
+    Array!char decoded;
+
+    bool read(ref JsonWalk walk, ulong texts)
+    {
+        if (!walk.read_members(ha_keys, values))
+            return false;
+        size_t escaped;
+        foreach (i, ref value; values)
+        {
+            if (value.type != JsonEvent.text || !value.text.contains('\\'))
+                texts &= ~(ulong(1) << i);
+            else if ((texts >> i) & 1)
+                escaped += value.text.length;
+        }
+        decoded.reserve(escaped);
+        const(char)[] names = ha_keys;
+        foreach (i, ref value; values)
+        {
+            const(char)[] name = names.split!',';
+            names.split!',';
+            if (!((texts >> i) & 1))
+                continue;
+            const(char)[] text = decode(value.text, decoded);
+            if (!text.ptr)
+            {
+                walk.fault = name;
+                return false;
+            }
+            value = JsonValue(text, JsonEvent.text);
+        }
+        return true;
+    }
+
+    const(char)[] text(HAKey key) const pure
+        => values[key].type == JsonEvent.text && !values[key].text.empty ? values[key].text : null;
+
+    const(char)[] container(HAKey key, JsonEvent type) const pure
+        => values[key].type == type ? values[key].text : null;
+
+    bool number(HAKey key, out double result) const
+    {
+        if (values[key].type != JsonEvent.text && values[key].type != JsonEvent.number)
+            return false;
+        Array!char storage;
+        const(char)[] text = decode(values[key].text, storage).trim();
+        size_t taken;
+        result = parse_float(text, &taken);
+        return !text.empty && taken == text.length;
+    }
+}
+
+struct TemplateVariables
+{
+nothrow @nogc:
+
+    const(Variant)* value;
+    const(char)[] json;
+
+    Variant get(const(char)[] path)
+    {
+        const(char)[] name = path.split!'.';
+        if (name == "value" && path.empty)
+            return Variant(*value);
+        if (name != "value_json")
+            return Variant();
+
+        const(char)[] document = json;
+        while (!path.empty)
+        {
+            name = path.split!'.';
+            JsonValue[1] member;
+            JsonWalk walk = JsonWalk(document);
+            if (!walk.read_members(name, member[]))
+                return Variant();
+            if (member[0].type == JsonEvent.text)
+            {
+                Array!char decoded;
+                return path.empty ? Variant(decode(member[0].text, decoded)) : Variant();
+            }
+            document = member[0].text;
+        }
+        return parse_json(document);
+    }
+}
+
+String safe_id(const(char)[] value)
+{
+    MutableString!0 result;
+    bool separator;
+    foreach (char c; value)
+    {
+        if (c.is_alpha || c.is_numeric || c == '_')
+        {
+            if (separator && !result.empty && result[$ - 1] != '_')
+                result ~= '_';
+            separator = false;
+            result ~= c.is_alpha ? cast(char)(c | 0x20) : c;
+        }
+        else
+            separator = true;
+    }
+    while (!result.empty && result[$ - 1] == '_')
+        result.erase(-1, 1);
+    if (result.empty)
+        result ~= "entity";
+    return result[].make_string();
+}
+
+version (unittest)
+{
+    struct DiscoveryTestSink
+    {
+        String topic;
+        String payload;
+
+        void publish(const(char)[] topic_value, const(ubyte)[] payload_value, MonoTime) nothrow @nogc
+        {
+            topic = topic_value.make_string();
+            payload = (cast(const(char)[])payload_value).make_string();
+        }
+    }
+}
+
 unittest
 {
     HADiscoveryTopic topic;
@@ -1169,8 +1515,30 @@ unittest
     assert(HADiscovery.status_alias_path("unrecognised").empty);
 }
 
+unittest
+{
+    enum string padding = () { char[2000] spaces = ' '; return spaces.idup; }();
+    HAConfig config;
+    JsonWalk walk = JsonWalk(`{"name":"a\nb","uniq_id":"\u0063d","stat_t":"loses\t","state_topic":"plain","unread":"\t\t\t"` ~ padding ~ `}`);
+    assert(config.read(walk, entity_texts));
+    assert(config.text(HAKey.name) == "a\nb" && config.text(HAKey.unique_id) == "cd" && config.text(HAKey.state_topic) == "plain");
+    assert(config.decoded.length == 5);
+
+    JsonWalk bad_walk = JsonWalk(`{"dev_cla":"x","mf":"\q"}`);
+    HAConfig bad;
+    assert(bad.read(bad_walk, entity_texts) && !bad_walk.fault);
+    bad_walk = JsonWalk(`{"dev_cla":"x","mf":"\q"}`);
+    assert(!bad.read(bad_walk, device_texts) && bad_walk.fault == "manufacturer");
+
+    Variant value;
+    TemplateVariables variables = TemplateVariables(&value, `{"a":{"b\u0063":"a decoded string too long to embed\n"}}`);
+    Variant kept = variables.get("value_json.a.bc");
+    Variant other = variables.get("value_json.a");
+    assert(kept.asString == "a decoded string too long to embed\n" && other.isObject);
+}
+
 version (unittest)
-void test_ha_discovery(Application app)
+public void test_ha_discovery(Application app)
 {
     String translated_source;
     Expression* translated_expression;
@@ -1390,6 +1758,88 @@ void test_ha_discovery(Application app)
     assert(device.online_status == OnlineStatus.offline);
     assert(discovery.handle_publish("homeassistant/sensor/meter/latest/config", cast(const(ubyte)[])"", getTime()));
 
+    static immutable string late_base_config =
+        `{"extra":{"~":"wrong","stat_t":"wrong","deep":[{"name":"wrong"},[1,{"dev":null}]]},` ~
+        `"stat_t":"~/state","cmd_t":"set/~","name":"L\u00e4te","uniq_id":"late","obj_id":"late","unit_of_meas":"A",` ~
+        `"val_tpl":"{{ value_json.out.level }}","cmd_tpl":"{{ value | int | default(\"none\") }}","min":-1.5,"max":2e1,"step":"0.5",` ~
+        `"availability":{"future":{"t":"wrong"},"t":"late/lwt"},` ~
+        `"device":{"cns":[["mac"],["mac","aa:bb"]],"via":{"ids":"wrong"},"name":"abbreviated"},"\u007e":"late"}`;
+    assert(discovery.handle_publish("homeassistant/number/late/config", cast(const(ubyte)[])late_base_config, getTime()));
+    Device* late_slot = "aa_bb" in app.devices;
+    assert(late_slot && (*late_slot).name[] == "abbreviated");
+    Element* late = (*late_slot).find_element("ha.late");
+    assert(late && late.name[] == "L\xC3\xA4te" && late.access == Access.read_write);
+    assert(late.data_format.constraint.min.f64_ == -1.5 && late.data_format.constraint.max.f64_ == 20 &&
+           late.data_format.constraint.step.f64_ == 0.5);
+    discovery.handle_publish("late/state", cast(const(ubyte)[])`{"in":{"level":1},"out":{"other":[2],"l\u0065vel":7}}`, getTime());
+    assert(late.normalised_value > 6.99 && late.normalised_value < 7.01);
+    discovery.handle_publish("late/state", cast(const(ubyte)[])`{"out":{"level":9}`, getTime());
+    assert(late.normalised_value > 6.99 && late.normalised_value < 7.01);
+    late.value(3.0);
+    assert(sink.topic[] == "set/late" && sink.payload[] == "3");
+    discovery.handle_publish("late/lwt", cast(const(ubyte)[])"online", getTime());
+    assert((*late_slot).online_status == OnlineStatus.online);
+
+    static immutable string shared_base_config =
+        `{"cmps":{"one":{"p":"sensor","stat_t":"~/one","state_topic":"one/~"},"none":null,"two":{"p":"sensor","stat_t":"~/two","~":"own"}},` ~
+        `"dev":{"ids":[7,"","shared"]},"avty_t":"~/lwt","~":"shared"}`;
+    assert(discovery.handle_publish("homeassistant/device/shared/config", cast(const(ubyte)[])shared_base_config, getTime()));
+    Device* shared_slot = "shared" in app.devices;
+    assert(shared_slot);
+    discovery.handle_publish("one/shared", cast(const(ubyte)[])"first", getTime());
+    discovery.handle_publish("own/two", cast(const(ubyte)[])"second", getTime());
+    assert((*shared_slot).find_element("ha.one").value.asString == "first");
+    assert((*shared_slot).find_element("ha.two").value.asString == "second");
+    discovery.handle_publish("shared/lwt", cast(const(ubyte)[])"online", getTime());
+    assert((*shared_slot).online_status == OnlineStatus.online);
+
+    static immutable string[6] bad_configs = [
+        `[]`,
+        `{"stat_t":"bad"`,
+        `{"stat_t":"bad","x":[1,]}`,
+        `{"stat_t":"\q"}`,
+        `{"stat_t":"bad","dev":{"mf":"\q","ids":"bad"}}`,
+        `{"stat_t":"bad","dev":{"ids":"bad","mf":"\q"}}`,
+    ];
+    size_t accepted_count = discovery.entity_count;
+    foreach (bad; bad_configs)
+        discovery.handle_publish("homeassistant/sensor/bad/config", cast(const(ubyte)[])bad, getTime());
+    assert(discovery.entity_count == accepted_count);
+
+    static immutable string[2] losing_escape_configs = [
+        `{"dev":{"ids":"loser"},"stat_t":"bad\q","state_topic":"good/state"}`,
+        `{"dev":{"ids":"loser"},"state_topic":"good/state","stat_t":"bad\q"}`,
+    ];
+    static immutable string[2] losing_escape_states = [ "first", "second" ];
+    foreach (i, config; losing_escape_configs)
+    {
+        assert(discovery.handle_publish("homeassistant/sensor/loser/config", cast(const(ubyte)[])config, getTime()));
+        discovery.handle_publish("good/state", cast(const(ubyte)[])losing_escape_states[i], getTime());
+        Device* loser = "loser" in app.devices;
+        assert(loser && (*loser).find_element("ha.loser").value.asString == losing_escape_states[i]);
+    }
+
+    static immutable string unused_escape_config =
+        `{"dev":{"ids":"unused","uniq_id":"\q"},"stat_t":"lab/state","topic":"unused\q","p":"\q","unit_of_meas":"W","max":"\q","min":"\u0031"}`;
+    assert(discovery.handle_publish("homeassistant/sensor/lab/config", cast(const(ubyte)[])unused_escape_config, getTime()));
+    discovery.handle_publish("lab/state", cast(const(ubyte)[])"5", getTime());
+    Device* unused = "unused" in app.devices;
+    assert(unused);
+    Element* lab = (*unused).find_element("ha.lab");
+    assert(lab.normalised_value > 4.99 && lab.normalised_value < 5.01);
+    assert(lab.data_format.constraint.has == Constraint.Has.min && lab.data_format.constraint.min.f64_ == 1);
+
+    static immutable string partial_config =
+        `{"dev":{"ids":"partial"},"cmps":{"bad":{"p":"sensor","stat_t":"\q"},"good":{"p":"sensor","stat_t":"partial/state",` ~
+        `"avty":[{"t":"\q"},{"t":"partial/lwt"}]}}}`;
+    assert(discovery.handle_publish("homeassistant/device/partial/config", cast(const(ubyte)[])partial_config, getTime()));
+    Device* partial = "partial" in app.devices;
+    assert(partial && (*partial).find_element("ha.good") && !(*partial).find_element("ha.bad"));
+    discovery.handle_publish("partial/state", cast(const(ubyte)[])"delivered", getTime());
+    assert((*partial).find_element("ha.good").value.asString == "delivered");
+    discovery.handle_publish("partial/lwt", cast(const(ubyte)[])"online", getTime());
+    assert((*partial).online_status == OnlineStatus.online);
+
     DiscoveryTestSink second_sink;
     HADiscovery second_discovery;
     second_discovery.configure(prefixes[0 .. 1], &second_sink.publish);
@@ -1400,78 +1850,4 @@ void test_ha_discovery(Application app)
 
     second_discovery.suspend();
     discovery.suspend();
-}
-
-private:
-
-version (unittest)
-{
-    struct DiscoveryTestSink
-    {
-        String topic;
-        String payload;
-
-        void publish(const(char)[] topic_value, const(ubyte)[] payload_value, MonoTime) nothrow @nogc
-        {
-            topic = topic_value.make_string();
-            payload = (cast(const(char)[])payload_value).make_string();
-        }
-    }
-}
-
-Variant* json_member(ref Variant object, const(char)[] full, const(char)[] abbreviated)
-{
-    if (!object.isObject)
-        return null;
-    Variant* value = object.getMember(full);
-    if (!value && abbreviated)
-        value = object.getMember(abbreviated);
-    return value;
-}
-
-const(char)[] json_string(ref Variant object, const(char)[] full, const(char)[] abbreviated)
-{
-    Variant* value = json_member(object, full, abbreviated);
-    return value && value.isString ? value.asString() : null;
-}
-
-String safe_id(const(char)[] value)
-{
-    MutableString!0 result;
-    bool separator;
-    foreach (char c; value)
-    {
-        if (c.is_alpha || c.is_numeric || c == '_')
-        {
-            if (separator && !result.empty && result[$ - 1] != '_')
-                result ~= '_';
-            separator = false;
-            result ~= c.is_alpha ? cast(char)(c | 0x20) : c;
-        }
-        else
-            separator = true;
-    }
-    while (!result.empty && result[$ - 1] == '_')
-        result.erase(-1, 1);
-    if (result.empty)
-        result ~= "entity";
-    return result[].make_string();
-}
-
-bool json_number(ref Variant object, const(char)[] key, out double result)
-{
-    Variant* value = json_member(object, key, null);
-    if (!value)
-        return false;
-    if (value.isNumber)
-    {
-        result = value.asDouble;
-        return true;
-    }
-    if (!value.isString)
-        return false;
-    const(char)[] text = value.asString().trim();
-    size_t taken;
-    result = parse_float(text, &taken);
-    return !text.empty && taken == text.length;
 }
