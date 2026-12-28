@@ -43,6 +43,9 @@ def build(target, jobs, directory):
         if board == "nicemcu-8720-v1":
             subprocess.run(["sh", "third_party/urt/tools/fetch_ameba_sdk.sh", "third_party/urt/.ameba-sdk"],
                            stdout=output, stderr=subprocess.STDOUT, check=True)
+        elif board in ("nicemcu-wb5e", "nicemcu-bw05s"):
+            subprocess.run(["sh", "third_party/urt/tools/fetch_beken_idk.sh", "third_party/urt/.bk-idk/" + platform, platform],
+                           stdout=output, stderr=subprocess.STDOUT, check=True)
         status = subprocess.call(args, env=env, stdout=output, stderr=subprocess.STDOUT)
     # Only the BK7231N packer can report a measurable overflow. The ledger
     # rejects any other failure, including a different make error with status 2.

@@ -204,6 +204,8 @@ jobs:
       bl808: ${{ steps.measure.outputs.bl808 }}
       rtl8720: ${{ steps.measure.outputs.rtl8720 }}
       nicemcu-8720-v1: ${{ steps.measure.outputs.nicemcu-8720-v1 }}
+      nicemcu-wb5e: ${{ steps.measure.outputs.nicemcu-wb5e }}
+      nicemcu-bw05s: ${{ steps.measure.outputs.nicemcu-bw05s }}
       rp2350: ${{ steps.measure.outputs.rp2350 }}
       devebox-h7xx-m: ${{ steps.measure.outputs.devebox-h7xx-m }}
       bk7231n: ${{ steps.measure.outputs.bk7231n }}
@@ -240,6 +242,8 @@ jobs:
             toolchain: arm-none-eabi
             targets:
               - { platform: rtl8720, board: nicemcu-8720-v1, image: km4_image2.bin }
+              - { platform: bk7258, board: nicemcu-wb5e, image: app.bin }
+              - { platform: bk7239n, board: nicemcu-bw05s, image: app.bin }
           - group: ipq6010
             toolchain: aarch64-none-elf
             targets:
