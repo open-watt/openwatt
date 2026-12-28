@@ -1,6 +1,7 @@
 module driver.boards.routerboot.calibration;
 
 version (HapAx2) version = WlanCalibration;
+else version (HapAc2) version = WlanCalibration;
 else version (unittest) version = WlanCalibration;
 version (WlanCalibration):
 
@@ -56,6 +57,91 @@ size_t unpack_wlan(const(ubyte)[] src, ubyte[] dst)
     return 0;
 }
 
+// LZO1X, given as a dictionary stream that the record's own stream carries on from.
+size_t unpack_lzo(const(ubyte)[] dictionary, const(ubyte)[] record, ubyte[] dst)
+{
+    auto src = LzoSource(dictionary, record);
+    size_t used;
+
+    bool literals(size_t count)
+    {
+        if (count > dst.length - used)
+            return false;
+        foreach (ref b; dst[used .. used + count])
+            b = cast(ubyte)src.next();
+        used += count;
+        return !src.ended;
+    }
+
+    bool repeat(size_t distance, size_t count)
+    {
+        if (distance > used || count > dst.length - used)
+            return false;
+        foreach (i; used .. used + count)
+            dst[i] = dst[i - distance];
+        used += count;
+        return true;
+    }
+
+    // How many literals went before this instruction, where 4 stands for a long run.
+    uint before;
+    uint code = src.next();
+    if (code > 17)
+    {
+        const count = code - 17;
+        if (!literals(count))
+            return 0;
+        before = count < 4 ? count : 4;
+        code = src.next();
+    }
+    while (!src.ended)
+    {
+        size_t distance, count;
+        uint after = code & 3;
+        if (code >= 64)
+        {
+            count = (code >> 5) + 1;
+            distance = (src.next() << 3) + (code >> 2 & 7) + 1;
+        }
+        else if (code >= 16)
+        {
+            const near = code >= 32;
+            const mask = near ? 31 : 7;
+            count = (code & mask ? code & mask : src.extended(mask)) + 2;
+            const low = src.next(), pair = low | src.next() << 8;
+            after = pair & 3;
+            distance = pair >> 2;
+            if (near)
+                ++distance;
+            else
+            {
+                distance += (code & 8) << 11;
+                if (!distance)
+                    return src.ended || count != 3 ? 0 : used;
+                distance += 0x4000;
+            }
+        }
+        else if (!before)
+        {
+            if (!literals((code ? code : src.extended(15)) + 3))
+                return 0;
+            before = 4;
+            code = src.next();
+            continue;
+        }
+        else
+        {
+            count = before == 4 ? 3 : 2;
+            distance = (code >> 2) + (src.next() << 2) + (before == 4 ? 2049 : 1);
+        }
+        if (src.ended || !repeat(distance, count) || !literals(after))
+            return 0;
+        before = after;
+        code = src.next();
+    }
+    return 0;
+}
+
 size_t unpack_runs(const(ubyte)[] src, ubyte[] dst)
 {
     size_t used;
@@ -81,6 +167,43 @@ size_t unpack_runs(const(ubyte)[] src, ubyte[] dst)
 }
 
 private:
+
+struct LzoSource
+{
+nothrow @nogc:
+    const(ubyte)[] first, second;
+    bool ended;
+
+    uint next()
+    {
+        if (!first.length)
+        {
+            first = second;
+            second = null;
+        }
+        if (!first.length)
+        {
+            ended = true;
+            return 0;
+        }
+        const b = first[0];
+        first = first[1 .. $];
+        return b;
+    }
+
+    size_t extended(size_t base)
+    {
+        size_t count = base;
+        while (!ended)
+        {
+            const b = next();
+            if (b)
+                return count + b;
+            count += 255;
+        }
+        return 0;
+    }
+}
 
 // RouterBOOT packs bits low first, but puts the high bit of each literal first.
 struct WlanBits
@@ -162,4 +285,24 @@ unittest
     assert(unpack_wlan(aligned, buf[]) == 4);
     assert(!unpack_wlan(unaligned[0 .. 7], buf[]));
     assert(!unpack_wlan(aligned[0 .. 5], buf[]));
+}
+
+unittest
+{
+    // Three literals, a five byte repeat of them and one literal, then the end mark.
+    static immutable ubyte[] lzo = [20, 1, 2, 3, 0x89, 0, 7, 17, 0, 0];
+    ubyte[16] room;
+    foreach (split; 0 .. lzo.length + 1)
+    {
+        assert(unpack_lzo(lzo[0 .. split], lzo[split .. $], room[]) == 9);
+        assert(room[0 .. 9] == [1, 2, 3, 1, 2, 3, 1, 2, 7]);
+        if (split < lzo.length)
+            assert(!unpack_lzo(null, lzo[0 .. split], room[]));
+    }
+    foreach (size; 0 .. 9)
+        assert(!unpack_lzo(null, lzo, room[0 .. size]));
+    static immutable ubyte[] too_far = [20, 1, 2, 3, 0x8c, 0, 17, 0, 0];
+    assert(!unpack_lzo(null, too_far, room[]));
+    static immutable ubyte[] bad_end = [20, 1, 2, 3, 18, 0, 0];
+    assert(!unpack_lzo(null, bad_end, room[]));
 }
