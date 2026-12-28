@@ -62,6 +62,22 @@ Before you can build OpenWatt, you need a working D compiler. You can find insta
 
     Windows users can also use the Visual Studio solution file (`openwatt.sln`) to build and run the project.
 
+### FreeRTOS on standalone microcontrollers
+
+Add `OS=freertos` to the usual firmware build to run OpenWatt alongside
+native FreeRTOS tasks. For example, run
+`make BOARD=devebox-h7xx-m CONFIG=release OS=freertos`. The first build
+downloads the pinned kernel. See the [uRT build notes](third_party/urt/README.md)
+for offline builds and task memory requirements. Omitting the option keeps
+the bare-metal default on STM32H7, RP2350, BL618, BL808 M0 and RTL8720 KM4.
+ESP builds retain their SDK kernel.
+
+The BL618 and BL808 M0 FreeRTOS ports have passed link checks. Hardware
+validation of their E907 scheduler and interrupt handling is still pending.
+For a serial-only BL808 build, use
+`make PLATFORM=bl808 D0=0 MODULES="serial shell" CONFIG=release OS=freertos`.
+The RTL8720 FreeRTOS build checks timer deadlines every millisecond.
+
 ## Licensing
 
 This project is dual-licensed.
