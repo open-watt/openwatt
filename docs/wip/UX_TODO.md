@@ -3,6 +3,20 @@
 Client-visible changes land here as dated task sections; UX clients (sync consumers) work
 through them and remove sections as they are absorbed.
 
+## 2026-12-25: live feeds arrive as increments
+
+- A live feed's `val`s may now carry `seq` 2147483647. They belong to one increment, closed by
+  `res {seq:2147483647}`, which travels in the same arrays as the `val`s. A `val` without `seq` is
+  complete by itself. Never use that `seq` for a request. The protocol version is still 3.
+- To show an increment whole: append `val`s with that `seq` to a buffer in arrival order, apply
+  nothing, and on its `res` apply them all and notify once. Drop the buffer when the session closes.
+  Apply a `val` without `seq` at once; a read's `val`s are unaffected.
+- openwatt-web: until it does this it applies each `val` as it arrives and ignores the `res`, so
+  values are right but a view can briefly mix two increments. In `sync-client.js`, test for the
+  `seq` before the `_pending` lookups of `val` and `res`.
+- openwatt-droid: unchecked. Confirm that a `val` whose `seq` matches no request is still applied
+  and that a `res` for an unknown `seq` is ignored, then make the same change.
+
 ## 2026-12-12 IPv4 connected routes
 
 - Show dynamic connected rows in the IPv4 route table for manual and DHCP
@@ -87,7 +101,7 @@ Treat a reported zero as data and use its observation timestamp.
   Any element with a series store answers, recorded or not; one without a store answers its
   current value. There is no "not recorded" error any more.
 - A `once` sub's values arrive as `val {seq, h, s:[[t,v],...], lost?}` messages carrying the
-  request's `seq`, never on `add`; a live feed's `val`s carry no `seq`. A match may take several
+  request's `seq`, never on `add`. A match may take several
   messages, and messages for several matches share a bundle; collect them by `seq` until
   `res {seq}`. A `once` sub without `from` is a point read: the latest record per match. A null
   `v` is a gap: the value stopped being known at `t`. Apply the samples of a read you do not collect

@@ -509,15 +509,24 @@ nothrow @nogc:
             foreach_reverse (b; prefix[0 .. n])
                 _buf.insert(count_at, b);
         }
-        return send_frame(peer, seq ? TxQueue.control : TxQueue.val, true) < 0 ? 0 : count;
+        return send_frame(peer, samples_queue(seq), true) < 0 ? 0 : count;
     }
 
-    override void encode_res(SyncPeer peer, uint seq)
+    override bool encode_res(SyncPeer peer, uint seq)
     {
-        Variant none;
-        encode_res(peer, seq, none);
+        if (seq != increment_seq)
+        {
+            Variant none;
+            encode_res(peer, seq, none);
+            return true;
+        }
+        // an empty group, so it shares the vals' frame
+        open_samples(0, 0, seq);
+        _buf ~= ubyte(0);
+        return send_frame(peer, TxQueue.val, true) >= 0;
     }
 
+    pragma(inline, false)
     override void encode_res(SyncPeer peer, uint seq, ref const Variant value)
     {
         begin_frame(Verb.res);
@@ -922,9 +931,9 @@ nothrow @nogc:
             case Verb.val:
                 do
                 {
-                    r.varint();   // seq: the read a group answers; its samples merge like any others
+                    uint seq = cast(uint)r.varint();
                     SyncHandle h = r.varint();
-                    r.varint();   // lost - informational, mirror ignores it (same as JSON)
+                    uint lost = cast(uint)r.varint();   // informational, mirror ignores it (same as JSON)
                     size_t count = cast(size_t)r.varint();
                     if (r.fail || count > r.remaining)
                     {
@@ -937,8 +946,10 @@ nothrow @nogc:
                         Variant v = r.variant();
                         if (r.fail)
                             break;
-                        sync.inbound_val(peer, h, v, t_ms);
+                        sync.inbound_val(peer, seq, h, v, t_ms);
                     }
+                    if (seq == increment_seq && !(count | lost))
+                        sync.inbound_res(peer, seq, null);
                 }
                 while (r.remaining && !r.fail);
                 break;
@@ -1131,6 +1142,7 @@ private:
         _buf ~= verb;
     }
 
+    pragma(inline, false)
     void open_samples(SyncHandle h, ulong lost, uint seq)
     {
         begin_frame(Verb.val);

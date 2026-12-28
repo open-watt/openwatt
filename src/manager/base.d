@@ -1262,9 +1262,10 @@ package:
         }
     }
 
+    MonoTime _last_init_attempt;
+
 private:
     Array!StateSignalHandler _subscribers;
-    MonoTime _last_init_attempt;
     ushort _backoff_ms = 0;
 
     void signal_state_change(StateSignal signal)
