@@ -86,6 +86,7 @@ endif
 
 URT_NOBUILD_GOALS := explain-modules module-versions windows-props modlint release unittest routeros-clean bk7231-clean esp-monitor esp-check-isr
 ESP_IDF_LLD := 1
+ESP_XIP_SAVE_RESTORE := 1
 include $(URT_DIR)/platforms.mk
 include features.mk
 

@@ -65,6 +65,11 @@ for your chip. For ESP32-C5, C6 and pre-v3 P4, also put `ld.lld` on your PATH.
 For example, run `make esp-idf-build PLATFORM=esp32-c6 CONFIG=release` from the project root.
 Start with a clean build directory when switching SDKs.
 
+C5 and C6 share register save and restore routines in flash. P4 uses linker
+relaxation alone. Keep callbacks and data needed while the flash cache is off
+in internal memory. Run `make esp-check-isr PLATFORM=esp32-c6 CONFIG=release`
+after linking to check direct calls. Check callback targets and storage separately.
+
 ### ESP32-S3 core-dump diagnostics
 
 `CONFIG=debug` is the diagnostic build configuration; there is no separate
