@@ -976,6 +976,8 @@ void fail_shim(bool withUserdata, Args...)(void* cb, void* inst, void* user_data
         args[0] = cast(EmberStatus)0xFF; // synthetic host-side failure; reads as !SUCCESS
     else static if (Args.length > 0 && is(Args[0] == EzspStatus))
         args[0] = cast(EzspStatus)0xFF;
+    else static if (Args.length > 0 && is(Args[0] == sl_status))
+        args[0] = sl_status.FAIL;
 
     invoke_callback!withUserdata(cb, inst, user_data, args.expand);
 }
