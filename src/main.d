@@ -312,7 +312,9 @@ nothrow @nogc:
     }
 
 private:
-    version (ImportSystemConf)
+    version (HapAc2)
+        static immutable system_conf = import("system.conf") ~ (has!"wifi_radio" ? "\n" ~ import("radios.conf") : "");
+    else version (ImportSystemConf)
         static immutable system_conf = import("system.conf");
     else
         enum system_conf = "";
@@ -320,7 +322,9 @@ private:
     version (BK7231N) enum bringup_available = has!"wifi_ap" && has!"inet" && has!"dhcp_server";
     else version (BL618) enum bringup_available = has!"wifi_ap" && has!"inet" && has!"dhcp_server";
     else enum bringup_available = true;
-    static if (bringup_available && __traits(compiles, import("default.conf")))
+    version (HapAc2)
+        static immutable default_conf = import("default.conf") ~ (has!"wifi_ap" && has!"bridge" && has!"dhcp_server" ? "\n" ~ import("lan.conf") : "");
+    else static if (bringup_available && __traits(compiles, import("default.conf")))
         static immutable default_conf = import("default.conf");
     else
         enum default_conf = "";

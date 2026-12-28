@@ -92,6 +92,7 @@ def build(target, jobs, directory):
         files = [target.get("upload", image.name)]
         if (out / "fw.uf2").exists():
             files.append("fw.uf2")
+        files += [notice.name for notice in out.glob("LICENSE.*")]
 
     subprocess.run(["python3", "tools/size_ledger.py", "measure", key, "true" if status else "false", log],
                    input=stats, env=env, check=True)
