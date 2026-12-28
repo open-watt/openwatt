@@ -165,8 +165,6 @@ nothrow @nogc:
 //     we ever ship to a v6-only network; low for current deployments)
 //   - No DHCPv6 / SLAAC. [medium] (paired with above)
 //   - No ICMPv6 (echo, ND, MLD). [medium]
-//   - 6LoWPAN frame handler not registered (PacketType._6lowpan). [medium]
-//     (only valuable if we get a 6LoWPAN driver on board)
 //   - No privacy extensions (RFC 4941). [small] (low)
 //
 // Fragmentation
@@ -2406,8 +2404,10 @@ nothrow @nogc:
             _stack.init_resolvers();
 
             register_frame_handler(PacketType.ethernet, &_stack.on_packet);
+            static if (has!"sixlowpan")
+                register_frame_handler(PacketType._6lowpan, &_stack.on_packet);
             // TODO: register additional frame handlers when other L3 carriers land
-            //       (PacketType._6lowpan, ppp/IPCP frame type, raw_ip tunnels).
+            //       (ppp/IPCP frame type, raw_ip tunnels).
 
             set_ether_tcp_input(&ether_tcp_input);
 
@@ -2428,6 +2428,8 @@ nothrow @nogc:
         {
             set_ether_tcp_input(null);
             unregister_frame_handler(PacketType.ethernet);
+            static if (has!"sixlowpan")
+                unregister_frame_handler(PacketType._6lowpan);
         }
         else
         {
