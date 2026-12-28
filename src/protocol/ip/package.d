@@ -3511,6 +3511,34 @@ unittest
 }
 
 // Called from the manager's unittest because it needs a running application.
+version (unittest) version (UseInternalIPStack)
+public void test_unbound_tcp_sockets()
+{
+    Socket client, server;
+    assert(create_socket(AddressFamily.ipv4, SocketType.stream, Protocol.tcp, client).succeeded);
+    scope (exit) client.close();
+    assert(create_socket(AddressFamily.ipv4, SocketType.stream, Protocol.tcp, server).succeeded);
+    scope (exit) server.close();
+
+    InetAddress at, from;
+    assert(server.listen().succeeded && server.get_socket_name(at).succeeded);
+    assert(at.family == AddressFamily.ipv4 && at.port != 0);
+    at = InetAddress(IPAddr.loopback, at.port);
+    assert(client.connect(at).socket_result == SocketResult.would_block);
+    assert(client.get_socket_name(from).succeeded);
+    assert(from.family == AddressFamily.ipv4 && from.port != 0 && from.port != at.port);
+
+    PollFd[2] fds = [PollFd(client, PollEvents.write), PollFd(server, PollEvents.read)];
+    uint ready;
+    for (MonoTime deadline = getTime() + 5.seconds; ready != 2 && getTime() < deadline; )
+    {
+        g_app.process_events();
+        assert(poll(fds[], Duration.zero, ready).succeeded);
+    }
+    assert(fds[0].return_events == PollEvents.write && fds[1].return_events == PollEvents.read);
+}
+
+// Called from the manager's unittest because it needs a running application.
 version (unittest) version (UseInternalIPStack) static if (has!"inet6")
 public void test_udp6_links()
 {
