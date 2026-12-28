@@ -133,9 +133,11 @@ static void advertise(void)
         .itvl_min = BLE_GAP_ADV_FAST_INTERVAL1_MIN, .itvl_max = BLE_GAP_ADV_FAST_INTERVAL1_MAX,
         .primary_phy = BLE_HCI_LE_PHY_1M, .secondary_phy = BLE_HCI_LE_PHY_1M, .tx_power = 127
     };
-    struct os_mbuf *data = os_msys_get_pkthdr(31, 0);
-    if (!data || ble_hs_adv_set_fields_mbuf(&fields, data) || ble_gap_ext_adv_configure(0, &params, NULL, event, NULL) ||
-        ble_gap_ext_adv_set_data(0, data) || ble_gap_ext_adv_start(0, 0, 0))
+    /* Manufacturer data under the test company. Only a scan response carries it. */
+    static const uint8_t marker[] = { 5, 0xff, 0xff, 0xff, 'R', 'F' };
+    struct os_mbuf *data = os_msys_get_pkthdr(31, 0), *reply = ble_hs_mbuf_from_flat(marker, sizeof(marker));
+    if (!data || !reply || ble_hs_adv_set_fields_mbuf(&fields, data) || ble_gap_ext_adv_configure(0, &params, NULL, event, NULL) ||
+        ble_gap_ext_adv_set_data(0, data) || ble_gap_ext_adv_rsp_set_data(0, reply) || ble_gap_ext_adv_start(0, 0, 0))
         stop_peer();
     else
         puts("fixture advertising");
