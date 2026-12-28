@@ -1,0 +1,92 @@
+name: Size diagnostic (do not merge)
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  BASE_SHA: e49f1a7de9c05bc98ab56d95a8fd23a704ee180c
+
+jobs:
+  measure:
+    name: ${{ matrix.board }}
+    runs-on: ${{ matrix.runner || 'ubuntu-latest' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - board: rb760igs
+            platform: mt7621
+            runner: ubuntu-24.04
+            compiler: ldc-1.43.0
+            toolchain: mipsel-linux-gnu
+            apt_key: mipsel
+            packages: gcc-mipsel-linux-gnu meson ninja-build
+          - board: hap-ac2
+            platform: ipq4018
+            toolchain: arm-none-eabi
+          - board: hap-ax2
+            platform: ipq6010
+            toolchain: aarch64-none-elf
+    steps:
+      - name: Check out candidate
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Setup LDC
+        uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ${{ matrix.compiler || 'ldc' }}
+
+      - name: Set up cross toolchain
+        uses: ./.github/actions/setup-cross
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          apt-key: ${{ matrix.apt_key }}
+          packages: ${{ matrix.packages }}
+
+      - name: Build candidate and base, dump sections and symbols
+        env:
+          BOARD: ${{ matrix.board }}
+          PLATFORM: ${{ matrix.platform }}
+          TRIPLE: ${{ matrix.toolchain }}
+        run: |
+          set -euo pipefail
+          elf="bin/${PLATFORM}_${BOARD}_release/openwatt"
+          diag="$RUNNER_TEMP/diag"
+          mkdir -p "$diag"
+          build() {
+            rm -rf bin obj
+            timeout 900 make -j"$(nproc)" CONFIG=release BOARD="$BOARD" build > "$diag/$1.log" 2>&1 || { tail -80 "$diag/$1.log"; exit 1; }
+            "${TRIPLE}-objdump" -h "$elf" > "$diag/$1.sections"
+            "${TRIPLE}-nm" -S --size-sort "$elf" > "$diag/$1.symbols"
+            ls -l "bin/${PLATFORM}_${BOARD}_release" > "$diag/$1.files"
+          }
+          {
+            echo "board: $BOARD"
+            echo "candidate: $(git rev-parse HEAD) (sources of the reviewed head plus this workflow)"
+            echo "base: $BASE_SHA"
+            echo "ldc: $(ldc2 --version | head -1)"
+            echo "gcc: $("${TRIPLE}-gcc" -dumpfullversion)"
+            echo "urt pin: $(git -C third_party/urt rev-parse HEAD)"
+          } > "$diag/revisions.txt"
+          build candidate
+          git fetch --depth=1 origin "$BASE_SHA"
+          git checkout "$BASE_SHA" -- src docs
+          git status --short | head -20 >> "$diag/revisions.txt"
+          build base
+          python3 .github/size_diag.py "$diag"
+
+      - name: Upload report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: size-diag-${{ matrix.board }}
+          path: |
+            ${{ runner.temp }}/diag/report.txt
+            ${{ runner.temp }}/diag/revisions.txt
