@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        rev: [466cc45357afb80fcf3e4f7d0cbc0568cb81a614]
+        rev: [816c49ed0b4616d57bb6c6574ac0523c4a8f9df6]
         platform: [bl808, mt7621, ipq4018]
         include:
           - platform: bl808
@@ -32,6 +32,12 @@ jobs:
             build_name: ipq4018_hap-ac2
             size_key: hap-ac2
             artifact: hap-ac2_routerboot
+          - platform: bl808
+            rev: 1162cb9154208a783737a98842bf111a8d72ef06
+            toolchain: riscv64-unknown-elf
+          - platform: bl808
+            rev: 264dd421ea5de62cadd9e7b5878b61895082aa4e
+            toolchain: riscv64-unknown-elf
     steps:
       - name: Check out repository
         uses: actions/checkout@v5
@@ -75,6 +81,11 @@ jobs:
           "$CROSS-size" -A "$ELF" > sections.txt
           "$CROSS-nm" -S --size-sort --defined-only "$ELF" > symbols.txt
           test -s symbols.txt
+          if [[ "${{ matrix.platform }}" == bl808 ]]; then
+            stat -c '%n %s' bin/bl808_release/fw.bin bin/bl808_d0_release/d0fw.bin > images.txt
+            grep 'M0 .* + D0 ' build.log >> images.txt || true
+            "$CROSS-size" -A bin/bl808_d0_release/openwatt > d0.txt
+          fi
       - uses: actions/upload-artifact@v6
         with:
           name: symbols-${{ matrix.platform }}-${{ matrix.rev }}
@@ -82,3 +93,5 @@ jobs:
             revision.txt
             sections.txt
             symbols.txt
+            images.txt
+            d0.txt
