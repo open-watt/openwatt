@@ -1,0 +1,19 @@
+diff --git a/src/router/iface/bridge.d b/src/router/iface/bridge.d
+index 3293db13..8f041990 100644
+--- a/src/router/iface/bridge.d
++++ b/src/router/iface/bridge.d
+@@ -696,6 +696,14 @@ private:
+         if (!running)
+             return packet_free(packet);
+ 
++        static if (has!"firewall")
++        {
++            import router.firewall : FirewallChain, FirewallVerdict, FrameContext, firewall_place, run;
++            FrameContext ctx = FrameContext(packet, null, null);
++            if (run(firewall_place(this), FirewallChain.forward, ctx) == FirewallVerdict.drop)
++                return packet_free(packet);
++        }
++
+         bool is_eth = packet.type == PacketType.ethernet;
+ 
+         ulong address = destination_address(packet);
