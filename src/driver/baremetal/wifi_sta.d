@@ -126,7 +126,7 @@ protected:
 
         if (_connect_initiated)
         {
-            if (radio.sta_connected_seq != _connect_sta_connected_seq)
+            if (radio.sta_associated && radio.sta_connected_seq != _connect_sta_connected_seq)
             {
                 _last_sta_disconnected_seq = radio.sta_disconnected_seq;
                 _status_detail = null;
