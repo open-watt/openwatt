@@ -1498,15 +1498,17 @@ restarts the client from DISCOVER.
 #### `/protocol/dhcp/server`
 
 Answers DHCP on an ethernet interface from its own IPv4 address. Dynamic
-addresses come from a `pool`; without one the server answers static leases
-only. A server answers for the static leases in its subnet and for the dynamic
-leases its pool allocated, and stays silent on an INIT-REBOOT or broadcast
+addresses come from one or more pools; without one the server answers static
+leases only. A client keeps the address it asks for when any pool holds it
+free, otherwise the pools are used in the order listed. A server answers for
+the static leases in its subnet and for the dynamic leases its pools
+allocated, and stays silent on an INIT-REBOOT or broadcast
 REBINDING from a client it holds no lease for.
 
 | Property | Values | Default | Description |
 | --- | --- | --- | --- |
 | `interface` | interface name | | Interface to serve on; must carry an `address`. |
-| `pool` | `pool` name | | Dynamic address range; must lie inside the interface subnet. |
+| `pool` | `pool` names | | Dynamic address ranges, each listed once; each must lie inside the interface subnet and none may overlap another. |
 | `lease-time` | duration | `1d` | Lease time granted on ACK. |
 | `mac-limit` | count | `0` (unlimited) | Maximum leases per client MAC. |
 | `add-default-gateway` | `yes`/`no` | `yes` | Advertise the server address as the router unless an option 3 is configured. |
@@ -1515,6 +1517,15 @@ REBINDING from a client it holds no lease for.
 ```
 /protocol/ip/pool/add name=lan start=192.168.1.100 end=192.168.1.199
 /protocol/dhcp/server/add name=lan interface=eth1 pool=lan lease-time=12h
+```
+
+Several pools give one server discontinuous ranges. The server stays down, with
+the reason in its status, while two of its pools share an address:
+
+```
+/protocol/ip/pool/add name=lan-low start=192.168.1.50 end=192.168.1.99
+/protocol/ip/pool/add name=lan-high start=192.168.1.150 end=192.168.1.199
+/protocol/dhcp/server/add name=lan interface=eth1 pool=lan-low,lan-high
 ```
 
 #### `/protocol/dhcp/lease`
