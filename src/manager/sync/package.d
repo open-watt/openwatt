@@ -57,7 +57,7 @@ import manager.base;
 import manager.collection;
 import manager.component : Component;
 import manager.device : Device, DeviceBuilder, DeviceLifecycleEvent, register_device_lifecycle_handler;
-import manager.element : Access, Cursor, Element, ElementLifecycleEvent, register_element_lifecycle_handler,
+import manager.element : Access, Cursor, Element, ElementLifecycleEvent, RecordStage, register_element_lifecycle_handler,
                          sample_from_double, SampleUpdate, Subscriber, sweep_dirty;
 import manager.id : EID;
 import manager.path : Address, match_path, pattern_matches, walk_elements, walk_elements_until;
@@ -90,6 +90,9 @@ nothrow @nogc:
 enum Duration time_poll_interval    = seconds(17 * 60);
 enum Duration time_retry_interval   = seconds(30);
 enum Duration time_response_timeout = seconds(4);
+
+// the youngest a session may be when a lost increment ends it
+enum Duration lost_increment_restart = seconds(10);
 
 
 enum PendingKind : ubyte
@@ -199,31 +202,7 @@ nothrow @nogc:
 
         each_running_peer((SyncPeer p) { tick_peer(p); });
 
-        // Live model feeds: drain the per-tick dirty sweep into per-peer pending
-        // sets, then send each pending node's records from its position.
-        bool feeds = false;
-        foreach (p; peers[])
-        {
-            if (!p._model_subs.empty)
-            {
-                feeds = true;
-                break;
-            }
-        }
-        if (feeds)
-        {
-            sweep_dirty((ref Element e) {
-                EID node = e.ensure_eid();
-                if (!node)
-                    return;
-                foreach (p; peers[])
-                {
-                    if (!p._model_subs.empty && (node.raw in p._live_nodes) !is null)
-                        mark_pending_val(p, node);
-                }
-            });
-            each_running_peer((SyncPeer p) { flush_pending_vals(p); });
-        }
+        update_feeds();
         each_running_peer((SyncPeer p) { p.flush_bundle(); });
 
         poll_time_authorities();
@@ -296,87 +275,179 @@ nothrow @nogc:
 
     void tick_peer(SyncPeer p)
     {
+        // the next session brings the current state; a lasting shortage must not cycle sessions as fast as they connect
+        if (p._stage.failed && getTime() - p._last_init_attempt >= lost_increment_restart)
+        {
+            log.warning("peer '", p.name[], "' ran out of memory; restarting session");
+            p.restart();
+            return;
+        }
         if (p._introducing)
             return;
         encoder_for(p._encoder).tick_dirty(p);
         p.flush_logs();
     }
 
+    // drains the per-tick dirty sweep into per-peer pending sets, then sends each peer's as increments
+    void update_feeds()
+    {
+        if (peers.empty)
+            return;
+        sweep_dirty((ref Element e) {
+            EID node = e.ensure_eid();
+            foreach (p; peers[])
+                mark_pending_val(p, node);
+        });
+        each_running_peer((SyncPeer p) { flush_pending_vals(p); });
+    }
+
+    // every pending element's unsent records, up to the heads as they stand now, become one increment
+    static void open_increment(SyncPeer p)
+    {
+        p._increment = p._pending_vals[];
+        p._pending_vals.clear();
+        uint samples;
+        foreach (ref node; p._increment[])
+        {
+            SyncPeer.LiveNode* live = node.raw in p._live_nodes;
+            if (!live || !live.pending)
+                continue;
+            live.pending = false;
+            Element* e = resolve_element(node);
+            if (!e)
+                continue;
+            ulong head = live.position;
+            live.ended = false;
+            if (e.has_history)
+            {
+                SysTime gap;
+                head = e.record_count;
+                live.ended = e.gap_before(head, gap);
+            }
+            else if (sends_register(e))
+            {
+                head = e.has_value;
+                live.ended = !head;
+            }
+            live.due = cast(uint)(head - live.position);
+            uint n = live.due + (live.ended && !live.told_gap);
+            live.sending = n != 0;
+            samples += n;
+        }
+        p._increment_seq = samples > 1 ? increment_seq : 0;
+    }
+
     void flush_pending_vals(SyncPeer p)
     {
-        if (p._pending_vals.empty)
+        if (p._pending_vals.empty && p._increment.empty)
             return;
         SyncEncoder enc = encoder_for(p._encoder);
         uint gen = p.begin_burst();
-        size_t kept;
-        foreach (i, node; p._pending_vals[])
+        while (!p._increment.empty || !p._pending_vals.empty)
         {
-            // behind a refused bundle the rest stay pending
-            if (p.bundle_kept())
+            if (p._increment.empty)
+                open_increment(p);
+            for (; p._increment_next < p._increment.length; ++p._increment_next)
             {
-                foreach (rest; p._pending_vals[i .. $])
-                    p._pending_vals[][kept++] = rest;
-                break;
-            }
-            Element* e = resolve_element(node);
-            SyncHandle h = p.handle_of(node);
-            bool done = true;
-            if (e && h != SyncPeer.invalid_handle)
-            {
-                done = e.has_history ? send_live(p, enc, e, h, gen) : send_register(p, enc, e, h);
+                EID node = EID(p._increment[p._increment_next].raw);
+                SyncPeer.LiveNode* live = node.raw in p._live_nodes;
+                // a node disarmed since the increment opened sends no more of it, though it be armed again
+                if (!live || !live.sending)
+                    continue;
+                if (p.increment_full())
+                {
+                    live.sending = false;
+                    mark_pending_val(p, node);
+                    continue;
+                }
+                Element* e = resolve_element(node);
+                SyncHandle h = p.handle_of(node);
+                if (!e || h == SyncPeer.invalid_handle)
+                    continue;
+                if (p.bundle_kept())
+                    return;
+                bool done = send_live(p, enc, e, h, gen);
                 if (!p.send_ok(gen))
-                    return;   // the session went down under the burst; its pending set went with it
+                    return;   // the session went down under the burst; its increment went with it
                 update_pin(e, node);
+                if (!done)
+                {
+                    if (!p.increment_full())
+                        return;
+                    // behind the rest, or a long backfill would keep splitting the updates beside it
+                    p._increment ~= node;
+                }
             }
-            if (!done)
-                p._pending_vals[][kept++] = node;
-            else if (SyncPeer.LiveNode* live = node.raw in p._live_nodes)
-                live.pending = false;
+            if (p._increment_seq && p._increment_bytes && !enc.encode_res(p, p._increment_seq))
+                return;
+            p.end_increment();
         }
-        p._pending_vals.resize(kept);
     }
 
-    // false while the val backlog has no room for the rest; the node stays pending for the next tick
+    // false while there is no room for the rest of what the open increment holds, or the increment is full
     static bool send_live(SyncPeer p, SyncEncoder enc, Element* e, SyncHandle h, uint gen)
     {
         EID node = e.ensure_eid();
-        SyncPeer.LiveNode* next = node.raw in p._live_nodes;
-        if (!next)
+        SyncPeer.LiveNode* live = node.raw in p._live_nodes;
+        if (!live)
             return true;
-        ulong position = next.position;
-        bool told_gap = next.told_gap;
-        bool done = send_records(p, enc, e, h, position, told_gap, SysTime(ulong.max), 0, gen);
+        SyncPeer.LiveNode next = *live;
+        next.sending = !send_records(p, enc, e, h, next, SysTime(ulong.max), p._increment_seq, gen);
         // Sending can detach the session and invalidate the map entry.
-        if (SyncPeer.LiveNode* live = node.raw in p._live_nodes)
+        live = node.raw in p._live_nodes;
+        if (live)
         {
-            live.position = position;
-            live.told_gap = told_gap;
+            next.pending = live.pending;
+            *live = next;
         }
-        return done;
+        return !next.sending;
     }
 
-    // vals, tagged with seq when they answer a read; false while there is no room, with position where the walk resumes
-    static bool send_records(SyncPeer p, SyncEncoder enc, Element* e, SyncHandle h, ref ulong position, ref bool told_gap, SysTime to, uint seq, uint gen)
+    // a store-less held element's only record is its register: position 0 until sent, then 1,
+    // which is where the register lands when a store is created. An unset register is no record:
+    // the peer is told the value is unknown and the position stays.
+    static bool sends_register(Element* e)
+        => e.data_format.kind != SeriesKind.point && e.last_update != SysTime();
+
+    // vals of what the open increment holds from `at`, or of every record when `at` is in none; false when stopped short, `at` being where to resume
+    static bool send_records(SyncPeer p, SyncEncoder enc, Element* e, SyncHandle h, ref SyncPeer.LiveNode at, SysTime to, uint seq, uint gen)
     {
-        auto c = e.open_series_cursor(position);
+        if (!at.sending)
+        {
+            at.due = uint.max;
+            at.ended = true;
+        }
+        if (!e.has_history)
+        {
+            if (at.position || at.told_gap || !sends_register(e) || e.last_update > to)
+                return true;
+            bool valued = e.has_value;
+            if (!enc.encode_val(p, h, e, seq))
+                return false;
+            at.position = valued;
+            at.told_gap = !valued;
+            return true;
+        }
+        auto c = e.open_series_cursor(at.position);
         scope (exit) e.close_series_cursor(c);
         for (;;)
         {
-            if (p.tx_blocked())
+            if (p.tx_blocked() || (seq == increment_seq && p.increment_full()))
                 return false;
             RecordBlock blk = c.next(256);
             // a gap sits at a bucket boundary, and blocks never span one; at head it is an ended tail
             SysTime gap;
-            if (!told_gap && e.gap_before(blk.count ? blk.first_index : position, gap) && gap <= to)
+            if (!at.told_gap && (at.due || at.ended) && e.gap_before(at.position, gap) && gap <= to)
             {
                 Variant unknown;
                 if (!enc.encode_val(p, h, unknown, gap, seq))
                     return false;
                 if (!p.send_ok(gen))
                     return true;
-                told_gap = true;
+                at.told_gap = true;
             }
-            while (blk.count && blk.time(blk.count - 1) > to)
+            uint skipped = cast(uint)(blk.first_index - at.position);
+            while (blk.count && (skipped + blk.count > at.due || blk.time(blk.count - 1) > to))
                 --blk.count;
             if (!blk.count)
                 return true;
@@ -385,9 +456,10 @@ nothrow @nogc:
                 return false;
             if (!p.send_ok(gen))
                 return true;
-            told_gap = false;
-            position = blk.first_index + sent;
-            c.seek(position);
+            at.told_gap = false;
+            at.due -= skipped + sent;
+            at.position = blk.first_index + sent;
+            c.seek(at.position);
         }
     }
 
@@ -419,28 +491,6 @@ nothrow @nogc:
                 return true;
             sub.range_cursor = (means[sent - 1].time - from) / width + 1;
         }
-    }
-
-    // a store-less held element's only record is its register: position 0 until sent, then 1,
-    // which is where the register lands when a store is created. An unset register is no record:
-    // the peer is told the value is unknown and the position stays.
-    static bool send_register(SyncPeer p, SyncEncoder enc, Element* e, SyncHandle h)
-    {
-        EID node = e.ensure_eid();
-        SyncPeer.LiveNode* next = node.raw in p._live_nodes;
-        if (!next || next.position || next.told_gap || e.data_format.kind == SeriesKind.point || e.last_update == SysTime())
-            return true;
-        bool valued = e.has_value;
-        if (!enc.encode_val(p, h, e))
-            return false;
-        if (SyncPeer.LiveNode* live = node.raw in p._live_nodes)
-        {
-            if (valued)
-                live.position = 1;
-            else
-                live.told_gap = true;
-        }
-        return true;
     }
 
     // a read starts at the record holding at from_ms, without one at the latest record of either kind
@@ -658,7 +708,13 @@ nothrow @nogc:
                             return false;
                         if (sub.arm)
                         {
-                            track_live(p, e, sub.from_ms);
+                            if (track_live(p, e, sub.from_ms))
+                            {
+                                // the state a request starts from is one increment, once all of it is introduced
+                                EID node = e.ensure_eid();
+                                (node.raw in p._live_nodes).pending = true;
+                                p._starting ~= node;
+                            }
                             if (!introduce_element(p, enc, e, path, gen))
                                 return false;
                         }
@@ -692,6 +748,8 @@ nothrow @nogc:
                     enc.encode_res(p, sub.seq);
                     if (!p.send_ok(gen))
                         return false;
+                    p._pending_vals ~= p._starting[];
+                    p._starting.clear();
                 }
                 p._pending_subs.remove(0);
             }
@@ -740,6 +798,9 @@ nothrow @nogc:
                 update_pin(e, node);
         }
         p._pending_vals.clear();
+        p._starting.clear();
+        p.end_increment();
+        p._stage.clear();
         p._pending_subs.clear();
         p._pending_live.clear();
         p._pending_refresh.clear();
@@ -1926,8 +1987,10 @@ nothrow @nogc:
     }
 
     // a handle that doesn't resolve is dead: its node failed to materialise or is gone
-    void inbound_val(SyncPeer from, SyncHandle handle, ref Variant value, ulong t_ms)
+    void inbound_val(SyncPeer from, uint seq, SyncHandle handle, ref Variant value, ulong t_ms)
     {
+        if (from._stage.failed)
+            return;     // later values beside the lost ones would show part of the increment
         EID node = from.node_of(handle);
         Element* e = resolve_element(node);
         if (!e)
@@ -1935,11 +1998,20 @@ nothrow @nogc:
             log.debug_("val for dead handle ", handle);
             return;
         }
-        merge_remote_value(e, value, t_ms, &on_mirror_write);
+        immutable bool staged = seq == increment_seq;
+        merge_remote_value(e, value, t_ms, &on_mirror_write, staged ? &from._stage : null);
+        // a record costs about twice its wire size to hold, so only a remote that ignores the size bound reaches this
+        if (staged && from._stage.bytes >= 3 * from.local_max_message)
+            from._stage.publish(&on_mirror_write);
     }
 
     void inbound_res(SyncPeer from, uint seq, Variant* value)
     {
+        if (seq == increment_seq)
+        {
+            from._stage.publish(&on_mirror_write);
+            return;
+        }
         if (PendingForward* forward = seq in pending_forwards)
         {
             if (forward.kind == PendingKind.local_set && forward.dest is from)
@@ -2578,14 +2650,13 @@ nothrow @nogc:
         }
         SysTime to = sub.to_ms ? from_unix_time_ns(sub.to_ms * 1_000_000) : SysTime(ulong.max);
         bool done;
-        if (!e.has_history)
-            done = e.data_format.kind == SeriesKind.point || e.last_update == SysTime() || e.last_update > to || enc.encode_val(p, h, e, sub.seq);
-        else if (sub.points)
+        if (e.has_history && sub.points)
             done = send_points(p, enc, e, h, sub, gen);
         else
         {
-            bool told_gap;
-            done = send_records(p, enc, e, h, sub.range_cursor, told_gap, to, sub.seq, gen);
+            SyncPeer.LiveNode at = SyncPeer.LiveNode(sub.range_cursor);
+            done = send_records(p, enc, e, h, at, to, sub.seq, gen);
+            sub.range_cursor = at.position;
         }
         if (done)
             sub.range_cursor = ulong.max;
@@ -2672,15 +2743,16 @@ nothrow @nogc:
     }
 
     // several patterns may match one node, within one sub or across successive ones; an armed node keeps its position
-    void track_live(SyncPeer to, Element* e, ulong from_ms = 0)
+    bool track_live(SyncPeer to, Element* e, ulong from_ms = 0)
     {
         import urt.time : from_unix_time_ns;
 
         EID node = e.ensure_eid();
         if (!node)
-            return;
-        to.arm(e, node, from_ms && e.has_history ? e.index_for_time(from_unix_time_ns(from_ms * 1_000_000)) : live_start(e));
+            return false;
+        bool fresh = to.arm(e, node, from_ms && e.has_history ? e.index_for_time(from_unix_time_ns(from_ms * 1_000_000)) : live_start(e));
         update_pin(e, node);
+        return fresh;
     }
 
     // Recomputes the armed set from the surviving patterns, so a node stays armed while any
@@ -2798,9 +2870,9 @@ nothrow @nogc:
         return writer;
     }
 
-    // Judged against last_update, the clock a sender stamps with, so an invalidated mirror keeps its place in time.
     // `who` is the forwarding subscriber, so the authority's own data never echoes back.
-    static void merge_remote_value(Element* e, ref Variant value, ulong t_ms, Subscriber who)
+    // With a stage the value is held there, and judged when it publishes.
+    static void merge_remote_value(Element* e, ref Variant value, ulong t_ms, Subscriber who, RecordStage* stage = null)
     {
         import urt.time : from_unix_time_ns;
 
@@ -2808,9 +2880,11 @@ nothrow @nogc:
         if (t_ms > max_model_time_ms || (value.isNull && !t_ms))
             return;
         SysTime timestamp = t_ms ? from_unix_time_ns(t_ms * 1_000_000) : getSysTime();
-        if (!model_value_is_newer(e.last_update, t_ms, timestamp))
+        if (stage)
+            stage.add(e, value, timestamp);
+        else if (!e.admits(timestamp))
             return;
-        if (value.isNull)
+        else if (value.isNull)
             e.invalidate(timestamp, who);
         else
             e.value(value, timestamp, who);
@@ -2924,7 +2998,7 @@ nothrow @nogc:
         for (;;)
         {
             uint s = ++next_seq;
-            if (s == 0)
+            if (s == 0 || s == increment_seq)
                 continue;
             if ((s in pending_forwards) is null && (s in pending_sync_consoles) is null)
                 return s;
@@ -3010,13 +3084,6 @@ void apply_path_templates(ref DeviceBuilder b, const(char)[] path, const(char)[]
     }
 }
 
-bool model_value_is_newer(SysTime current, ulong t_ms, SysTime timestamp) pure
-{
-    import urt.time : unix_time_ns;
-
-    return current == SysTime() || (t_ms ? t_ms > unix_time_ns(current) / 1_000_000 : timestamp > current);
-}
-
 void sync_model_sub(Session session, SyncPeer peer, const(char)[] pattern, Nullable!bool once)
 {
     SyncModule* mod = get_module!SyncModule;
@@ -3082,10 +3149,13 @@ unittest
     assert(superseded.length == 0);
 
     SysTime current = from_unix_time_ns(1_999_999);
-    assert(!model_value_is_newer(current, 1, from_unix_time_ns(1_000_000)));
-    assert(model_value_is_newer(current, 2, from_unix_time_ns(2_000_000)));
-    assert(!model_value_is_newer(current, 0, current));
-    assert(model_value_is_newer(current, 0, current + nsecs(1_000)));
+    Element timed;
+    assert(timed.admits(from_unix_time_ns(1_000_000)));
+    timed.last_update = current;
+    assert(!timed.admits(from_unix_time_ns(1_000_000)));
+    assert(timed.admits(from_unix_time_ns(2_000_000)));
+    assert(!timed.admits(current));
+    assert(timed.admits(current + nsecs(1_000)));
 
     import manager.component : ComponentEvent;
     import manager.device : DeviceTable;

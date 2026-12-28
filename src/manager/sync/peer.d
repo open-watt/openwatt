@@ -17,7 +17,7 @@ import manager.base;
 import manager.collection;
 import manager.console.session : Session;
 import manager.device : Device, DeviceBuilder, DeviceTable;
-import manager.element : Access, Element;
+import manager.element : Access, Element, RecordStage, SampleUpdate;
 import manager.features : is_tiny, has;
 import manager.id : EID;
 import manager.log;
@@ -632,12 +632,13 @@ package:
         uint cursor;
     }
 
-    final void arm(Element* e, EID node, ulong position)
+    final bool arm(Element* e, EID node, ulong position)
     {
         if (node.raw in _live_nodes)
-            return;
+            return false;
         _live_nodes.insert(node.raw, LiveNode(position));
         e.sync_arm();
+        return true;
     }
 
     // e is null once the element is gone
@@ -665,8 +666,23 @@ package:
     struct LiveNode
     {
         ulong position;
-        bool pending;   // listed in _pending_vals
+        uint due;       // while sending, the open increment's records from position
+        bool pending;   // listed in _pending_vals or _starting
+        bool sending;   // the open increment has yet to send all it holds of this node
+        bool ended;     // while sending, whether the increment holds a gap behind them
         bool told_gap;  // the peer has the value as unknown since the gap before position
+    }
+
+    // the remote holds an increment in memory, so one closes at the size of the largest message the remote takes
+    final bool increment_full() const pure
+        => _increment_bytes >= (_remote_max_message ? _remote_max_message : reassembly_budget);
+
+    final void end_increment()
+    {
+        _increment.clear();
+        _increment_next = 0;
+        _increment_bytes = 0;
+        _increment_seq = 0;
     }
 
     final void attach_model_element(Device device, Element* element, Access access)
@@ -780,15 +796,21 @@ package:
         size_t limit = (send_limit < max_tx_page ? send_limit : max_tx_page) - 2;
         if (_bundle.length && ((_peer_flags & PeerFlags.bundle_closed) || queue != _bundle_queue || _bundle.length + message.length > limit) && flush_bundle() < 0)
             return -1;
+        int r = 0;
         if (message.length > limit)
-            return transmit_unbundled(message, json, queue);
-        if (json)
-            _bundle ~= cast(ubyte)(_bundle.length ? ',' : '[');
-        else if (_bundle.length)
-            message = message[1 .. $];   // a binary val or log runs its records on behind the first one's verb
-        _bundle ~= message;
-        _bundle_queue = queue;
-        return 0;
+            r = transmit_unbundled(message, json, queue);
+        else
+        {
+            if (json)
+                _bundle ~= cast(ubyte)(_bundle.length ? ',' : '[');
+            else if (_bundle.length)
+                message = message[1 .. $];   // a binary val or log runs its records on behind the first one's verb
+            _bundle ~= message;
+            _bundle_queue = queue;
+        }
+        if (r >= 0 && queue == TxQueue.val)
+            _increment_bytes += message.length;
+        return r;
     }
 
     // ahead of control, the bundle takes control's admission, as it must go first
@@ -919,7 +941,13 @@ package:
 
     Array!String     _model_subs;        // armed live model patterns
     Map!(ulong, LiveNode) _live_nodes;   // EID.raw of armed nodes -> next unsent record index
-    Array!EID        _pending_vals;      // dirty matched nodes awaiting this tick's flush
+    Array!EID        _pending_vals;      // dirty matched nodes awaiting the next increment
+    Array!EID        _starting;          // nodes the request being introduced armed, pending once it closes
+    Array!EID        _increment;         // the open increment's nodes
+    uint             _increment_next;    // its first node with records to send
+    uint             _increment_bytes;   // bytes of it sent
+    uint             _increment_seq;     // 0 when it is a single record, complete by itself
+    RecordStage      _stage;             // the remote's open increment, held until it closes
 
     Array!PendingSub _pending_subs;
     Array!EID        _pending_live;
@@ -1559,8 +1587,9 @@ unittest
     ulong position;
     bool range(SysTime to = SysTime(ulong.max))
     {
-        bool told_gap;
-        bool done = SyncModule.send_records(peer, enc, power, handle, position, told_gap, to, 1, gen);
+        SyncPeer.LiveNode at = SyncPeer.LiveNode(position);
+        bool done = SyncModule.send_records(peer, enc, power, handle, at, to, 1, gen);
+        position = at.position;
         peer.flush_bundle();
         return done;
     }
@@ -1618,7 +1647,7 @@ unittest
     level_live.pending = false;
     link.pending = 0;
     link.delivered = 0;
-    assert(SyncModule.send_register(peer, enc, level, level_handle));
+    assert(SyncModule.send_live(peer, enc, level, level_handle, gen));
     peer.flush_bundle();
     assert(link.delivered == 1 && level_live.position == 1);
     level.write_sample(2.0f, from_unix_time_ns(2_000_000_000L));
@@ -1657,12 +1686,11 @@ unittest
     SyncHandle unseen_handle = peer.handle_of(unseen_node);
     peer.arm(unseen, unseen_node, SyncModule.live_start(unseen));
     link.delivered = 0;
-    assert(SyncModule.send_register(peer, enc, unseen, unseen_handle));
-    ulong unseen_position;
-    bool unseen_gap;
-    assert(SyncModule.send_records(peer, enc, unseen, unseen_handle, unseen_position, unseen_gap, SysTime(ulong.max), 1, gen));
+    assert(SyncModule.send_live(peer, enc, unseen, unseen_handle, gen));
+    SyncPeer.LiveNode unseen_at;
+    assert(SyncModule.send_records(peer, enc, unseen, unseen_handle, unseen_at, SysTime(ulong.max), 1, gen));
     peer.flush_bundle();
-    assert(link.delivered == 0 && unseen_position == 0 && !unseen_gap);
+    assert(link.delivered == 0 && unseen_at.position == 0 && !unseen_at.told_gap);
     unseen.write_sample(0.0f, from_unix_time_ns(1_000_000_000L));
     assert(SyncModule.send_live(peer, enc, unseen, unseen_handle, gen));
     peer.flush_bundle();
@@ -1679,7 +1707,7 @@ unittest
     peer.arm(flow, flow_node, SyncModule.live_start(flow));
     SyncPeer.LiveNode* flow_live = flow_node.raw in peer._live_nodes;
     link.delivered = 0;
-    assert(SyncModule.send_register(peer, enc, flow, flow_handle));
+    assert(SyncModule.send_live(peer, enc, flow, flow_handle, gen));
     peer.flush_bundle();
     assert(link.delivered == 1 && flow_live.position == 1);
     flow.invalidate(from_unix_time_ns(2_000_000_000L));
@@ -1703,7 +1731,7 @@ unittest
     peer.arm(idle, idle_node, SyncModule.live_start(idle));
     SyncPeer.LiveNode* idle_live = idle_node.raw in peer._live_nodes;
     link.delivered = 0;
-    assert(SyncModule.send_register(peer, enc, idle, idle_handle));
+    assert(SyncModule.send_live(peer, enc, idle, idle_handle, gen));
     peer.flush_bundle();
     assert(link.delivered == 1 && idle_live.position == 0 && idle_live.told_gap);
     idle.write_sample(3.0f, from_unix_time_ns(3_000_000_000L));
@@ -1718,9 +1746,8 @@ unittest
     Element*[3] read = [level, flow, idle];
     foreach (e; read)
     {
-        ulong at = 0;
-        bool told_gap;
-        assert(SyncModule.send_records(peer, enc, e, peer.handle_of(e.ensure_eid()), at, told_gap, SysTime(ulong.max), 7, gen));
+        SyncPeer.LiveNode at;
+        assert(SyncModule.send_records(peer, enc, e, peer.handle_of(e.ensure_eid()), at, SysTime(ulong.max), 7, gen));
     }
     peer.flush_bundle();
     assert(link.frames == 1);
@@ -1741,8 +1768,8 @@ unittest
     ulong first = SyncModule.read_start(bell, 0);
     assert(first == 0 && SyncModule.live_start(bell) == 1);
     link.delivered = 0;
-    bool bell_gap;
-    assert(SyncModule.send_records(peer, enc, bell, peer.handle_of(bell.ensure_eid()), first, bell_gap, SysTime(ulong.max), 7, gen));
+    SyncPeer.LiveNode bell_at = SyncPeer.LiveNode(first);
+    assert(SyncModule.send_records(peer, enc, bell, peer.handle_of(bell.ensure_eid()), bell_at, SysTime(ulong.max), 7, gen));
     peer.flush_bundle();
     assert(link.delivered == 1);
 
@@ -2645,4 +2672,608 @@ unittest
     Collection!Capture().table.free_pending();
     binary.tick_dirty(d);
     json.tick_dirty(d);
+}
+
+version (unittest)
+package(manager) void test_increments(ref DeviceTable devices)
+{
+    import urt.variant;
+    import manager.element : g_fail_bucket_alloc, g_fail_heap_grow, g_fail_stage_alloc;
+    import manager.series : DataFormat, register_format, register_value_format, SeriesKind, ValueType;
+
+    static final class Link : BaseInterface
+    {
+        enum type_name = "sync-test-increment";
+    nothrow @nogc:
+
+        ~this() {}
+        this(CID id, ObjectFlags flags = ObjectFlags.none)
+        {
+            super(collection_type_info!Link, id, flags);
+            _caps = cast(InterfaceCaps)(InterfaceCaps.reliable | InterfaceCaps.ordered);
+            _state = State.running;
+            set_link(true);
+        }
+        override ubyte tx_floor() const
+            => frames.length < room ? 0 : tx_full;
+        override int transmit(Packet* packet, MessageCallback, const(QueuePolicy)*)
+        {
+            scope (exit) packet_free(packet);
+            Array!ubyte f;
+            f ~= cast(const(ubyte)[])packet.data;
+            frames ~= f.move;
+            return 0;
+        }
+        Array!(Array!ubyte) frames;
+        size_t room = size_t.max;
+    }
+
+    static final class Peer : SyncPeer
+    {
+    nothrow @nogc:
+        ~this() {}
+        this(CID id)
+        {
+            super(id);
+            _state = State.running;
+            _tx_waiter.handler = &invited;
+        }
+        void stop() { _state = State.disabled; }
+        void resume() { _state = State.running; }
+        bool invited(BaseInterface)
+            => false;
+    }
+
+    // every subscriber must find the pair equal, whichever of the two it is called for
+    static struct Pair
+    {
+    nothrow @nogc:
+        Element* a, b;
+        uint updates;
+        bool free_running;
+        Array!double published;
+
+        void receive(ref const SampleUpdate)
+        {
+            ++updates;
+            assert(free_running || a.latest_record.f64_ == b.latest_record.f64_, "half an increment is visible");
+            if (published.empty || published[$ - 1] != a.latest_record.f64_)
+                published ~= a.latest_record.f64_;
+        }
+    }
+
+    static struct Hop
+    {
+    nothrow @nogc:
+        SyncModule* sync;
+        Link link;
+        Peer tx, rx;
+
+        void connect(Element*[3] from, Element*[3] to)
+        {
+            foreach (i; 0 .. 3)
+            {
+                EID node = from[i].ensure_eid();
+                rx.adopt(tx.introduce(node), to[i].ensure_eid());
+                tx.arm(from[i], node, SyncModule.live_start(from[i]));
+                SyncModule.mark_pending_val(tx, node);
+            }
+            tx._model_subs ~= StringLit!"device:**";
+            sync.peers ~= tx;
+        }
+        void feed()
+        {
+            tx.flush_bundle();
+            sync.update_feeds();
+            tx.flush_bundle();
+        }
+        void deliver(size_t keep = 0)
+        {
+            Array!(Array!ubyte) frames = link.frames.move;
+            foreach (i, ref f; frames[])
+            {
+                if (i + keep < frames.length)
+                    encoder_for(rx._encoder).decode_and_dispatch(rx, f[]);
+                else
+                    link.frames ~= f.move;
+            }
+        }
+        void reset()
+        {
+            sync.detach_peer(tx);
+            sync.detach_peer(rx);
+            tx._bundle.clear();
+            tx._peer_flags &= ~SyncPeer.PeerFlags.bundle_closed;
+            link.frames.clear();
+            link.room = size_t.max;
+        }
+    }
+
+    static bool contains_increment(const(ubyte)[] frame, SyncEncoderKind kind)
+        => kind == SyncEncoderKind.json ? (cast(const(char)[])frame).contains(`"seq"`) : frame[1] != 0;
+
+    ulong now = 1_000_000_000_000;      // unix microseconds
+    void write(Element* e, double first, uint n, uint step = 500)
+    {
+        foreach (i; 0 .. n)
+            e.write_sample(first + i, from_unix_time_ns((now + i * step) * 1000));
+    }
+
+    SyncModule* sync = get_module!SyncModule;
+    auto saved_peers = sync.peers.move;
+    Hop near = Hop(sync, Collection!Link().create("sync-test-near"), alloc!Peer(CID(61)), alloc!Peer(CID(62)));
+    Hop relay = Hop(sync, Collection!Link().create("sync-test-relay"), alloc!Peer(CID(63)), alloc!Peer(CID(64)));
+    scope (exit)
+    {
+        foreach (hop; [&near, &relay])
+        {
+            hop.reset();
+            hop.tx.stop();
+            hop.rx.stop();
+            free(hop.tx);
+            free(hop.rx);
+            hop.link.destroy();
+        }
+        Collection!Link().table.free_pending();
+        sync.peers = saved_peers.move;
+    }
+
+    foreach (kind; [SyncEncoderKind.binary, SyncEncoderKind.json])
+    {
+        Element*[3][3] elements;
+        Element*[3] labels, keys;
+        DataFormat text = DataFormat(ValueType.char_, SeriesKind.held);
+        text.count = 0;
+        DataFormat wide = DataFormat(ValueType.u8, SeriesKind.held);
+        wide.count = 32;
+        foreach (i, name; ["increment-source", "increment-mirror", "increment-far"])
+        {
+            DeviceBuilder builder = devices.create(tconcat(name, cast(uint)kind));
+            foreach (j, id; ["a", "b", "c"])
+                elements[i][j] = builder.element(id, register_value_format!double());
+            labels[i] = builder.element("label", register_format(text));
+            keys[i] = builder.element("key", register_format(wide));
+            builder.commit();
+        }
+        Element* a = elements[0][0], b = elements[0][1], c = elements[0][2];
+        Element* ma = elements[1][0], mb = elements[1][1], mc = elements[1][2];
+        Element* fa = elements[2][0], fb = elements[2][1];
+        Element* label = labels[0], mirror_label = labels[1];
+        ma.retention(20_000);
+
+        Pair mirror = Pair(ma, mb), far = Pair(fa, fb);
+        foreach (e; [ma, mb])
+            e.subscribe(&mirror.receive);
+        foreach (e; [fa, fb])
+            e.subscribe(&far.receive);
+
+        void write_pair(double first, uint n)
+        {
+            write(a, first, n);
+            write(b, first, n);
+            now += 1_000_000;
+        }
+
+        foreach (hop; [&near, &relay])
+        {
+            hop.tx._encoder = hop.rx._encoder = kind;
+            hop.tx._transport = hop.link;
+            assert(hop.link.mtu(200) is null);
+        }
+        SysTime unknown_since;
+        write_pair(1, 1);
+        write(c, 1.0, 1);
+        now += 1_000_000;
+        near.connect(elements[0], elements[1]);
+        relay.connect(elements[1], elements[2]);
+        near.feed();
+        near.deliver();
+        relay.feed();
+        relay.deliver();
+        assert(mirror.updates == 2 && far.updates == 2 && far.published[] == [1.0]);
+
+        // an increment of several frames: nothing on the mirror, its subscribers or its relay until the last arrives
+        write_pair(10, 40);
+        near.feed();
+        assert(near.link.frames.length > 3 && near.tx._increment.empty);
+        ulong held = ma.record_count;
+        near.deliver(1);
+        relay.feed();
+        assert(near.rx._stage.bytes && ma.record_count == held && ma.latest_record.f64_ == 1 && mirror.updates == 2);
+        assert(relay.link.frames.empty);
+        near.deliver();
+        assert(!near.rx._stage.bytes && mirror.updates == 4 && mirror.published[] == [1.0, 49.0]);
+        assert(ma.record_count == held + 40, "records sharing a millisecond all arrive");
+        relay.feed();
+        assert(relay.link.frames.length > 3);
+        relay.deliver(1);
+        assert(fa.latest_record.f64_ == 1 && far.updates == 2);
+        relay.deliver();
+        assert(far.updates == 4 && far.published[] == [1.0, 49.0]);
+
+        // a single record is an increment by itself, and says nothing more
+        write(c, 2.0, 1);
+        now += 1_000_000;
+        near.feed();
+        assert(near.link.frames.length == 1 && !contains_increment(near.link.frames[0][], kind));
+        near.deliver();
+        assert(mc.latest_record.f64_ == 2 && !near.rx._stage.bytes);
+        relay.feed();
+        relay.deliver();
+
+        // a value and the gap behind it belong together
+        write(c, 2.5, 1);
+        c.invalidate(from_unix_time_ns((now + 1000) * 1000));
+        now += 1_000_000;
+        near.feed();
+        assert(contains_increment(near.link.frames[0][], kind));
+        near.deliver();
+        assert(!mc.has_value && mc.gap_before(mc.record_count, unknown_since) && !near.rx._stage.bytes);
+        relay.feed();
+        relay.deliver();
+
+        // blocked halfway: what is written meanwhile waits for the next increment, on the link and on the relay
+        mirror.published.clear();
+        far.published.clear();
+        write_pair(100, 40);
+        near.link.room = 2;
+        near.feed();
+        assert(near.link.frames.length == 2 && !near.tx._increment.empty);
+        near.deliver();
+        write_pair(200, 40);
+        relay.link.room = 1;
+        for (uint step = 0; !near.tx._increment.empty || !near.tx._pending_vals.empty || near.tx._bundle.length
+                         || !relay.tx._increment.empty || relay.tx._bundle.length || !relay.link.frames.empty; ++step)
+        {
+            assert(step < 200);
+            near.feed();
+            near.deliver();
+            relay.feed();
+            relay.deliver();
+        }
+        assert(mirror.published[] == [139.0, 239.0]);
+        assert(far.published[$ - 1] == 239 && fa.latest_record.f64_ == 239);
+        near.link.room = relay.link.room = size_t.max;
+
+        // a read's answer lands at once between an increment's frames, and neither closes it nor joins it
+        SyncEncoder enc = encoder_for(kind);
+        write_pair(300, 40);
+        near.link.room = 2;
+        near.feed();
+        near.link.room = size_t.max;
+        assert(!near.tx._increment.empty && near.tx.flush_bundle() == 0);
+        write(c, 3.0, 1);
+        now += 1_000_000;
+        uint gen = near.tx.begin_burst();
+        SyncPeer.LiveNode at = SyncPeer.LiveNode(c.record_count - 1);
+        assert(SyncModule.send_records(near.tx, enc, c, near.tx.handle_of(c.eid), at, SysTime(ulong.max), 7, gen));
+        enc.encode_res(near.tx, 7);
+        near.deliver();
+        assert(mc.latest_record.f64_ == 3 && ma.latest_record.f64_ == 239 && near.rx._stage.bytes);
+        near.feed();
+        near.deliver();
+        assert(ma.latest_record.f64_ == 339 && mb.latest_record.f64_ == 339 && !near.rx._stage.bytes);
+
+        // disarmed and armed again from earlier meanwhile: the open increment sends no more of it, and still closes
+        mirror.free_running = true;
+        write_pair(400, 40);
+        near.link.room = 1;
+        near.feed();
+        near.link.room = size_t.max;
+        near.tx.disarm(a, a.eid);
+        near.tx.arm(a, a.eid, a.record_count - 100);
+        near.feed();
+        near.deliver();
+        assert((a.eid.raw in near.tx._live_nodes).position == a.record_count - 100);
+        assert(near.tx._increment.empty && !near.rx._stage.bytes && mb.latest_record.f64_ == 439);
+        // every subscription withdrawn meanwhile closes it too
+        write_pair(500, 40);
+        near.link.room = 1;
+        near.feed();
+        near.link.room = size_t.max;
+        near.tx._model_subs.clear();
+        relay.tx._model_subs.clear();
+        near.tx.disarm_all();
+        near.feed();
+        near.deliver();
+        assert(near.tx._increment.empty && !near.rx._stage.bytes);
+        near.reset();
+        relay.reset();
+
+        // on a slow link a request's values wait for its last introduction, and nobody else's do
+        {
+            Element* fc = elements[2][2];
+            far.free_running = true;
+            void write_far(double value)
+            {
+                foreach (e; [fa, fb, fc])
+                    write(e, value, 1);
+                now += 1_000_000;
+            }
+            ulong position(Element* e)
+                => (e.eid.raw in near.tx._live_nodes).position;
+            void subscribe(uint seq, const(char)[] pattern)
+            {
+                const(char)[][1] patterns = [tconcat("device:increment-far", cast(uint)kind, pattern)];
+                sync.inbound_model_sub(near.tx, seq, patterns[], false);
+                sync.produce(near.tx);
+            }
+            write_far(1000);
+            sync.peers ~= near.tx;
+            subscribe(21, ".c");
+            near.feed();
+            assert(position(fc) > SyncModule.live_start(fc));
+
+            near.link.frames.clear();
+            near.link.room = 1;
+            subscribe(22, ".**");
+            uint passes, partly;
+            for (; !near.tx._pending_subs.empty; ++passes)
+            {
+                assert(passes < 50);
+                write_far(1001 + passes);
+                near.link.frames.clear();
+                near.feed();
+                assert(position(fc) == fc.record_count, "a value already flowing waits on an unrelated subscription");
+                foreach (e; [fa, fb])
+                    if (e.eid.raw in near.tx._live_nodes)
+                    {
+                        ++partly;
+                        assert(position(e) < e.record_count - 1, "a request's first increment holds part of its elements");
+                    }
+                near.link.frames.clear();
+                sync.produce(near.tx);
+            }
+            assert(partly > 1);
+            near.link.room = 0;
+            near.feed();
+            foreach (e; [fa, fb])
+                assert((e.eid.raw in near.tx._live_nodes).sending, "the elements of one request start in one increment");
+            near.link.room = size_t.max;
+            near.feed();
+            assert(position(fa) == fa.record_count && position(fb) == fb.record_count);
+
+            // withdrawn before it closed, a request leaves nothing behind
+            near.reset();
+            sync.peers ~= near.tx;
+            near.link.room = 1;
+            subscribe(23, ".**");
+            for (passes = 0; near.tx._starting.empty; ++passes)
+            {
+                assert(passes < 10);
+                near.link.frames.clear();
+                sync.produce(near.tx);
+            }
+            assert(!near.tx._pending_subs.empty);
+            near.tx._model_subs.clear();
+            sync.rebuild_live_nodes(near.tx);
+            near.link.room = size_t.max;
+            sync.produce(near.tx);
+            near.feed();
+            assert(near.tx._pending_subs.empty && near.tx._starting.empty && near.tx._pending_vals.empty && near.tx._increment.empty);
+            near.reset();
+        }
+
+        // a session that dies partway leaves no trace, and the next one brings the current state
+        near.connect(elements[0], elements[1]);
+        near.feed();
+        near.deliver();
+        assert(ma.latest_record.f64_ == 539 && mb.latest_record.f64_ == 539);
+        mirror.free_running = false;
+        mirror.updates = 0;
+        write_pair(600, 40);
+        near.feed();
+        near.deliver(1);
+        assert(near.rx._stage.bytes);
+        near.reset();
+        assert(!near.rx._stage.bytes && mirror.updates == 0 && ma.latest_record.f64_ == 539);
+        write_pair(700, 1);
+        near.connect(elements[0], elements[1]);
+        near.feed();
+        near.deliver();
+        assert(mirror.updates == 2 && ma.latest_record.f64_ == 700 && mb.latest_record.f64_ == 700);
+
+        // out of memory while holding: none of the increment shows, nor anything after it, until the session restarts
+        void restart_lost()
+        {
+            near.rx._last_init_attempt = getTime();
+            sync.tick_peer(near.rx);
+            assert(near.rx.running && near.rx._stage.failed, "a young session waits, or a lasting shortage cycles it");
+            near.rx._last_init_attempt = getTime() - lost_increment_restart;
+            sync.tick_peer(near.rx);
+            assert(!near.rx.running && !near.rx._stage.failed);
+            near.reset();
+            near.rx.resume();
+        }
+        mirror.updates = 0;
+        write_pair(710, 40);
+        near.feed();
+        near.deliver(near.link.frames.length - 1);
+        assert(near.rx._stage.bytes);
+        g_fail_stage_alloc = true;
+        near.deliver();
+        g_fail_stage_alloc = false;
+        assert(near.rx._stage.failed && !near.rx._stage.bytes);
+        write_pair(760, 40);
+        write(c, 7.0, 1);
+        now += 1_000_000;
+        near.feed();
+        near.deliver();
+        write(a, 800, 1);
+        near.feed();
+        near.deliver();
+        assert(mirror.updates == 0 && ma.latest_record.f64_ == 700 && mb.latest_record.f64_ == 700);
+        write_pair(800, 1);
+        restart_lost();
+        near.connect(elements[0], elements[1]);
+        near.feed();
+        near.deliver();
+        assert(mirror.updates == 2 && ma.latest_record.f64_ == 800 && mb.latest_record.f64_ == 800 && mc.latest_record.f64_ == 7);
+
+        // out of memory while publishing: the numbers are whole and the text unknown, until the next session brings it
+        near.tx.arm(label, label.ensure_eid(), SyncModule.live_start(label));
+        near.rx.adopt(near.tx.introduce(label.eid), mirror_label.ensure_eid());
+        label.write_sample("old", from_unix_time_ns(now * 1000));
+        now += 1_000_000;
+        near.feed();
+        near.deliver();
+        assert(mirror_label.text_value == "old");
+        mirror_label.ensure_history();
+        now += 10_000_000_000;      // past what one bucket spans
+        label.write_sample("new", from_unix_time_ns(now * 1000));
+        write_pair(801, 1);
+        near.feed();
+        g_fail_bucket_alloc = true;
+        near.deliver();
+        g_fail_bucket_alloc = false;
+        assert(near.rx._stage.failed && !mirror_label.has_value);
+        assert(mirror.updates == 4 && ma.latest_record.f64_ == 801 && mb.latest_record.f64_ == 801);
+        restart_lost();
+        near.connect(elements[0], elements[1]);
+        near.tx.arm(label, label.eid, SyncModule.live_start(label));
+        near.rx.adopt(near.tx.introduce(label.eid), mirror_label.eid);
+        SyncModule.mark_pending_val(near.tx, label.eid);
+        near.feed();
+        near.deliver();
+        assert(mirror_label.text_value == "new" && ma.latest_record.f64_ == 801 && !near.rx._stage.failed);
+
+        // a value lost in the millisecond of the last one stored comes back too, as a val by itself or in an increment.
+        // TODO: neither encoding carries a wide value, so the key's are handed over as decoded
+        Element* key = keys[0], mirror_key = keys[1];
+        void hand(Element* e, uint seq, Variant v, ulong t_ms)
+        {
+            sync.inbound_val(near.rx, seq, near.tx.handle_of(e.eid), v, t_ms);
+        }
+        void hand_key(uint seq, ubyte fill, ulong t_ms)
+        {
+            ubyte[32] bytes = fill;
+            hand(key, seq, Variant(cast(const(void)[])bytes[]), t_ms);
+        }
+        void introduce(Element* e, Element* to)
+        {
+            near.rx.adopt(near.tx.introduce(e.ensure_eid()), to.ensure_eid());
+        }
+        introduce(key, mirror_key);
+        mirror_key.ensure_history();
+        hand_key(0, 9, now / 1000);
+        assert(mirror_key.record_count == 1);
+        foreach (alone; [true, false])
+        {
+            now += 1_000_000;
+            char[100] letters = 'g';
+            const(char)[] lost = letters[0 .. alone ? 54 : 100];    // each outgrows the heap it meets
+            label.write_sample("one", from_unix_time_ns(now * 1000));
+            label.write_sample(lost, from_unix_time_ns((now + 500) * 1000));
+            near.feed();
+            hand_key(increment_seq, 1, now / 1000);
+            hand(key, increment_seq, Variant(), now / 1000);    // so the next needs a bucket
+            hand_key(increment_seq, 2, now / 1000);
+            ulong texts = mirror_label.record_count, wides = mirror_key.record_count;
+            g_fail_heap_grow = g_fail_bucket_alloc = true;
+            near.deliver();
+            g_fail_heap_grow = g_fail_bucket_alloc = false;
+            assert(near.rx._stage.failed && !mirror_label.has_value && !mirror_key.has_value);
+            assert(mirror_label.record_count == texts + 1 && mirror_key.record_count == wides + 1);
+
+            restart_lost();
+            if (alone)
+                sync.peers ~= near.tx;
+            else
+                near.connect(elements[0], elements[1]);
+            near.tx.arm(label, label.eid, SyncModule.live_start(label));
+            SyncModule.mark_pending_val(near.tx, label.eid);
+            introduce(label, mirror_label);
+            introduce(key, mirror_key);
+            foreach (seq; [0, increment_seq])
+            {
+                hand(label, seq, Variant("stale"), now / 1000 - 1);
+                hand_key(seq, 3, now / 1000 - 1);
+            }
+            sync.inbound_res(near.rx, increment_seq, null);
+            assert(!mirror_label.has_value && !mirror_key.has_value);
+
+            near.feed();
+            assert(contains_increment(near.link.frames[0][], kind) != alone);
+            hand_key(alone ? 0 : increment_seq, 2, now / 1000);
+            near.deliver();
+            assert(mirror_label.text_value == lost, "a lost text stays unknown");
+            assert(mirror_key.has_value && (cast(const(ubyte)[])mirror_key.tail_record())[0] == 2, "a lost wide value stays unknown");
+            assert(!near.rx._stage.failed);
+        }
+        // but not one the source gave up in that millisecond
+        now += 1_000_000;
+        label.write_sample("brief", from_unix_time_ns(now * 1000));
+        label.invalidate(from_unix_time_ns((now + 500) * 1000));
+        near.feed();
+        near.deliver();
+        ulong told = mirror_label.record_count;
+        foreach (seq; [0, increment_seq])
+            hand(label, seq, Variant("brief"), now / 1000);
+        sync.inbound_res(near.rx, increment_seq, null);
+        assert(!mirror_label.has_value && mirror_label.record_count == told);
+        now += 1_000_000;
+
+        // a backfill past what the remote takes spans increments, and the live value beside it does not wait for the end
+        mirror.free_running = true;
+        near.tx._remote_max_message = 1000;
+        held = ma.record_count;
+        write(a, 1000, 400, 1000);
+        write(b, 1, 1);
+        now += 1_000_000;
+        near.feed();
+        uint publishes;
+        bool beside;
+        foreach_reverse (left; 0 .. near.link.frames.length)
+        {
+            ulong before = ma.record_count;
+            near.deliver(left);
+            assert(near.rx._stage.bytes <= 2 * (1000 + 200), "the size bound holds what the remote stages");
+            publishes += ma.record_count != before;
+            beside |= ma.record_count < held + 400 && mb.latest_record.f64_ == 1;
+        }
+        assert(ma.record_count == held + 400 && beside && publishes >= 3 && !near.rx._stage.bytes);
+        near.tx._remote_max_message = 0;
+
+        // a remote that never closes an increment is held to a bound, and loses nothing by it
+        held = ma.record_count;
+        SyncHandle handle = near.tx.handle_of(a.eid);
+        foreach (i; 0 .. 15_000)
+        {
+            Variant v = Variant(double(i));
+            sync.inbound_val(near.rx, increment_seq, handle, v, now / 1000 + i);
+            assert(near.rx._stage.bytes <= 3 * near.rx.local_max_message + 64);
+        }
+        assert(ma.record_count > held);
+        sync.inbound_res(near.rx, increment_seq, null);
+        assert(ma.record_count == held + 15_000);
+        now += 20_000_000;
+
+        // an element destroyed on either side partway takes only its own records with it
+        static void destroy(ref DeviceTable devices, SyncModule* sync, Element* e)
+        {
+            EID node = e.eid;
+            sync.sync_pins.remove(node.raw);
+            e.teardown();
+            devices.container(node.container).element_ids.release(node.index);
+        }
+        write_pair(800, 40);
+        write(c, 4.0, 1);
+        now += 1_000_000;
+        near.link.room = 1;
+        near.feed();
+        near.link.room = size_t.max;
+        assert(!near.tx._increment.empty);
+        destroy(devices, sync, b);
+        near.feed();
+        destroy(devices, sync, ma);
+        near.deliver();
+        assert(near.tx._increment.empty && !near.rx._stage.bytes);
+        assert(mc.latest_record.f64_ == 4 && mb.latest_record.f64_ == 1);
+        near.reset();
+        foreach (e; [mb, fa, fb])
+        {
+            e.unsubscribe(&mirror.receive);
+            e.unsubscribe(&far.receive);
+        }
+    }
 }

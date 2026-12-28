@@ -174,8 +174,9 @@ with zero segments.
 
 - **`model_sub {seq, patterns[], once?, from?, to?, points?}`** is the read surface. It is
   list-valued and every read is a subscription. Reply order is `type` for unseen schema and `add`
-  per match not yet bound, each followed by the match's values, then `res {seq}` closes the
-  request. Without `once` the patterns stay armed as a live feed: each armed node's feed starts at
+  per match not yet bound, then `res {seq}` closes the request. With `once` each match's values
+  come before the `res`, behind its `add`; without it they follow the `res`, on the feed.
+  Without `once` the patterns stay armed as a live feed: each armed node's feed starts at
   its latest record, or under `from` at the record holding then, and every record after it follows
   on `val`, none coalesced. A live pattern is the creation notification: a node created later that
   matches receives its `add` when it appears. Overlapping patterns arm a node once; a node carries
@@ -220,7 +221,7 @@ with zero segments.
   to nothing under a component is owed nothing for it, so a fresh mirror refreshes nothing and a
   narrow subscription is refreshed exactly where it looks. A peer without the capability picks the
   shape up from `tmpl` on its next introduction.
-- **`val {seq?, h, s:[[t,v],...], lost?}`** is the feed (with `seq`, a read's answer), deliberately dumb: it is nearly all the bytes on
+- **`val {seq?, h, s:[[t,v],...], lost?}`** is the feed (`seq` names the read or increment it belongs to), deliberately dumb: it is nearly all the bytes on
   a mature link and every field multiplies by sample count. It is lossless: an armed node sends
   every record in order, a held value's changes as much as an event's, and a gap in its history
   arrives once, as a null at the moment the value stopped being known. `lost` reports overrun rather than
@@ -233,10 +234,43 @@ with zero segments.
   legitimate value here, and the receiver never infers the post-reset value: `res {seq, value}`
   carries the authority's applied value, and every other consequence flows back through the feed.
 
-Feeds emit at the end of a commit scope, never per write, so a subscriber always sees a fully
-applied frame. Peers ride the per-tick dirty sweep with a pending set drained each tick; sync holds
-one pinned cursor per stored element, shared by every peer, at the lowest position a peer has yet
-to send.
+Feeds emit at the end of a commit scope, never per write. Peers ride the per-tick dirty sweep with a
+pending set drained each tick; sync holds one pinned cursor per stored element, shared by every
+peer, at the lowest position a peer has yet to send.
+
+A feed is a sequence of **increments**. One covers, for every element pending when it opens, the
+records from the peer's position to the element's head at that moment, in however many frames that
+takes; later records wait for the next. A session has one increment open at a time.
+
+- Its `val`s carry `seq` 2147483647, which no request may use, and `res` with that `seq` closes it.
+  The `res` travels in the bundle behind the last `val`; the binary encoding writes it as a `val`
+  group with that `seq`, handle 0 and no samples. An increment of a single record or gap is a `val`
+  without `seq`, complete by itself.
+- The receiver holds the records apart from its elements until the `res`, then applies them in one
+  commit scope, so neither a subscriber nor a relayed feed meets part of an increment. A session
+  that ends first discards them, and the next session starts from the current state.
+- The elements a `model_sub` arms start together: their first values wait until the whole request is
+  introduced and its `res` sent, so a mirror never mixes new values with ones from its last session,
+  up to the size bound below. The trade is latency: on a slow link the first value waits for the
+  request's last `add`. Elements already flowing do not wait, nor does one request for another's
+  introductions, so a client that wants early values subscribes in small requests.
+- Reads interleave with an increment and apply as they arrive.
+- The sender closes an increment once its `val`s reach the remote's `max_frame` (it may overshoot by
+  one message) and the rest follow in the next, so a backfill spans several. Elements either side of
+  that split are not atomic with each other.
+- A receiver whose held records reach three times its own `max_frame` applies them early: a sender
+  that ignores the bound loses atomicity, not data.
+- A receiver that runs out of memory while holding an increment discards all of it, so its elements
+  keep their values from before. One that runs out while applying it still shows every number at its
+  new value, though history may lack records; a text or wide value it cannot store reads as unknown,
+  never as the old value beside new ones. After a discarded increment or an unknown value it ignores
+  the session's further `val`s and restarts the session, which brings the current state, but no
+  sooner than 10 seconds after the session began. The value it lost may come back with the same `t` as
+  the last one it stored, so it takes that `t` once more; a gap the sender reported still refuses it.
+
+Increments did not raise the protocol version. A receiver that applies each `val` on arrival, whatever
+its `seq`, and ignores a `res` it did not ask for ends with the same values, only without the
+atomicity. The web client's code does both; any other client must be checked before relying on this.
 
 A `model_set` arriving at a mirror is forwarded to the peer that advertised write access, and the
 ack reflects that peer's applied value, not the mirror's optimistic one.
