@@ -31,15 +31,14 @@ jobs:
           try() {
             name=$1; shift
             make -j4 CONFIG=release PLATFORM=bk7231n BK_TUYA_UF_LIB=.beken-sdk/libtuya_iot.a BK_PACK_PYTHON=.beken-sdk/pack-venv/bin/python \
-              BUILD_VARIANT_SUFFIX=_$name "$@" build BINSTATS=true > $name.log 2>&1
-            echo "::notice::$name: $(grep -hE 'OTA image|^  (flash|ram) ' $name.log | sed 's/  */ /g' | tr '\n' ';' | cut -c1-300)"
+              BUILD_VARIANT_SUFFIX=_$name "$@" build BINSTATS=true > $name.log 2>&1 || true
+            echo "::notice::$name: $(grep -hE 'OTA image|^ +(flash|ram) ' $name.log | sed 's/  */ /g' | tr '\n' ';' | cut -c1-300)"
           }
           make PLATFORM=bk7231n BK_TUYA_UF_LIB=.beken-sdk/libtuya_iot.a BK7231N_BLE=1 WITH=ble explain-modules > mods.log 2>&1 || true
           echo "::notice::modules: $(cut -c1-60 mods.log | tr '\n' ';' | cut -c1-1800)"
-          try wifi
-          try ble BK7231N_BLE=1 WITH=ble
           try nowpan BK7231N_BLE=1 WITH=ble WITHOUT=wpan
           try noeth BK7231N_BLE=1 WITH=ble WITHOUT="wpan ethernet spi sfp"
           try nordp BK7231N_BLE=1 WITH=ble WITHOUT=rdp
+          try nohw BK7231N_BLE=1 WITH=ble WITHOUT="wpan ethernet"
           try nosync BK7231N_BLE=1 WITH=ble WITHOUT=sync
           try nopcap BK7231N_BLE=1 WITH=ble WITHOUT="pcap_binary pcap_cli"
