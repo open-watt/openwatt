@@ -3,7 +3,6 @@ module protocol.dhcp.server;
 version (dhcp_server):
 
 import urt.array;
-import urt.inet;
 import urt.lifetime;
 import urt.log;
 import urt.mem.temp : tconcat;
@@ -13,33 +12,75 @@ import urt.time;
 import manager;
 import manager.base;
 import manager.collection;
-import manager.expression : NamedArgument;
 
 import protocol.dhcp.lease;
-import protocol.dhcp.message;
 import protocol.dhcp.option;
-import protocol.dhcp.server_ipv4;
-import protocol.ip.address;
+import protocol.dhcp.server_ipv4 : ipv4_kind;
 import protocol.ip.pool;
-import protocol.ip : IPv4Header, parse_udp4;
+
+import router.iface;
+import router.iface.ethernet;
 
 version (unittest)
 {
     import manager : Application;
     import manager.console : Session, StringSession;
+    import manager.expression : NamedArgument;
     import manager.value : to_variant;
-    import router.iface : PacketDirection;
+    import protocol.dhcp.message;
+    import protocol.dhcp.server_ipv4;
+    import protocol.ip : IPv4Header, parse_udp4;
+    import protocol.ip.address;
+    import router.iface.mac;
+    import router.iface.packet;
+    import urt.inet;
+    import urt.mem.alloc : alloc, free;
     import urt.variant : Variant;
 }
 
-import router.iface;
-import router.iface.ethernet;
-import router.iface.mac;
-import router.iface.packet;
-
-//version = DebugDHCP;
-
 nothrow @nogc:
+
+
+// Speaks one protocol to clients on the server's interface, and answers for the addresses it can serve there.
+abstract class DHCPFrontEnd
+{
+nothrow @nogc:
+
+    // false while the interface lacks what it needs to serve
+    abstract bool start();
+    abstract void stop();
+    abstract bool on_network(ref const LeaseAddress address) const;
+    // completes "pool <name>", or null for a pool it can serve or that belongs to another protocol
+    abstract const(char)[] pool_fault(const BaseObject pool) const;
+    abstract void dispose();
+
+protected:
+    DHCPServer server;
+
+    // read settings through this: on a mutable server, an argumentless `pool` or `options` is the setter, and clears it
+    const(DHCPServer) config() const pure
+        => server;
+
+private:
+    DHCPFrontEnd next;
+    bool started;
+}
+
+struct FrontEndType
+{
+    DHCPFrontEnd function() nothrow @nogc create;
+    FrontEndType* next;
+}
+
+// servers created afterwards carry the front-end
+void register_front_end(ref FrontEndType type)
+{
+    for (auto t = g_front_end_types; t; t = t.next)
+        if (t is &type)
+            return;
+    type.next = g_front_end_types;
+    g_front_end_types = &type;
+}
 
 
 final class DHCPServer : ActiveObject
@@ -52,7 +93,15 @@ final class DHCPServer : ActiveObject
                                  Prop!("options", options));
 nothrow @nogc:
 
-    ~this() {}
+    ~this()
+    {
+        while (_front_ends)
+        {
+            DHCPFrontEnd f = _front_ends;
+            _front_ends = f.next;
+            f.dispose();
+        }
+    }
 
     enum type_name = "dhcp-server";
     enum path = "/protocol/dhcp/server";
@@ -62,6 +111,13 @@ nothrow @nogc:
     {
         super(collection_type_info!DHCPServer, id, flags);
         _lease_time = (24 * 60 * 60).seconds;
+        for (auto type = g_front_end_types; type; type = type.next)
+            if (DHCPFrontEnd f = type.create())
+            {
+                f.server = this;
+                f.next = _front_ends;
+                _front_ends = f;
+            }
     }
 
     // Properties...
@@ -76,12 +132,7 @@ nothrow @nogc:
             return "interface must be an ethernet interface";
         if (_iface is value)
             return null;
-        if (_subscribed)
-        {
-            _iface.unsubscribe(&iface_state_change);
-            _iface.unsubscribe(&incoming_packet);
-            _subscribed = false;
-        }
+        unsubscribe();
         _iface = value;
         mark_set!(typeof(this), "interface")();
         restart();
@@ -150,296 +201,22 @@ nothrow @nogc:
         mark_set!(typeof(this), "options")();
     }
 
-protected:
+    // Lease operations, for the front-ends...
 
-    override bool validate() const
-    {
-        if (!_iface)
-            return false;
-
-        auto self = cast(DHCPServer)cast(void*)this;
-        const(char)[] fault = pool_fault();
-        if (fault != _config_reason[])
-        {
-            if (fault.length)
-                self.log.warning(fault);
-            self._config_reason = fault.length ? fault.make_string() : String();
-            self.write_status();
-        }
-        return fault.length == 0;
-    }
-
-    override const(char)[] status_message() const pure
-    {
-        if (_config_reason[].length)
-            return _config_reason[];
-        return super.status_message();
-    }
-
-    override CompletionStatus startup()
-    {
-        if (!_iface || !_iface.running)
-            return CompletionStatus.continue_;
-
-        // Locate our IPv4 binding on the interface; without one we can't answer.
-        IPAddress server_addr = find_iface_address(_iface);
-        if (!server_addr)
-        {
-            log.warning("interface ", _iface.name, " has no IP address; cannot serve");
-            return CompletionStatus.continue_;
-        }
-        _server_ip = server_addr.address.addr;
-        _subnet_mask = prefix_to_mask(server_addr.address.prefix_len);
-
-        if (!_subscribed)
-        {
-            _iface.subscribe(&incoming_packet, PacketFilter(ether_type: EtherType.ip4), null);
-            _iface.subscribe(&iface_state_change);
-            _subscribed = true;
-        }
-
-        // Reconcile pool reservations with the leases this server answers for.
-        foreach (l; Collection!DHCPLease().values)
-        {
-            DHCPLease lease = l;
-            if (!owns(lease))
-                continue;
-            foreach (i; 0 .. _pools.length)
-                pool_at(i).reserve(lease.leased);
-        }
-
-        log.info("serving DHCP on ", _iface.name, " as ", _server_ip,
-                 "/", server_addr.address.prefix_len,
-                 _pools.length ? tconcat(" from ", _pools.length, _pools.length == 1 ? " pool" : " pools") : " (static leases only)");
-
-        return CompletionStatus.complete;
-    }
-
-    override CompletionStatus shutdown()
-    {
-        if (_subscribed)
-        {
-            _iface.unsubscribe(&iface_state_change);
-            _iface.unsubscribe(&incoming_packet);
-            _subscribed = false;
-        }
-        return CompletionStatus.complete;
-    }
-
-private:
-    enum Duration offer_hold = 30.seconds;
     enum Duration decline_quarantine = 600.seconds;
-
-    ObjectRef!BaseInterface _iface;
-
-    // TODO: remove this hack and promote _iface to EthernetStation...
-    EthernetStation station()
-        => dyn_cast!EthernetStation(_iface.get);
-    Array!(ObjectRef!IPPool) _pools;
-    Duration _lease_time;       // initialised in ctor; default = 1 day
-    uint _mac_limit;        // 0 = unlimited
-    bool _subscribed;
-    bool _add_default_gateway = true;
-    Array!(ObjectRef!DHCPOption) _options;
-
-    IPAddr _server_ip;
-    IPAddr _subnet_mask;
-
-    String _config_reason;
-
-    void iface_state_change(ActiveObject, StateSignal signal)
-    {
-        if (signal == StateSignal.offline)
-            restart();
-    }
-
-    void incoming_packet(const(Packet)* pkt, BaseInterface, PacketDirection dir, void* user_data)
-    {
-        if (!running)
-            return;
-        if (pkt.type != PacketType.ethernet || pkt.eth.ether_type != EtherType.ip4)
-            return;
-
-        const(IPv4Header)* ip;
-        ushort src_port, dst_port;
-        const(ubyte)[] dgram;
-        if (!parse_udp4(cast(const(ubyte)[])pkt.data, ip, src_port, dst_port, dgram, pkt.checksum_verified)
-            || src_port != DhcpClientPort || dst_port != DhcpServerPort)
-            return;
-        if (dgram.length < DhcpHeader.sizeof)
-            return;
-
-        const dh = cast(const DhcpHeader*)dgram.ptr;
-        if (dh.op != BootpRequest || dh.htype != HType_Ethernet || dh.hlen != 6)
-            return;
-        if (dh.magic[0] != 0x63 || dh.magic[1] != 0x82 || dh.magic[2] != 0x53 || dh.magic[3] != 0x63)
-            return;
-
-        DhcpParse p;
-        p.options = dgram[DhcpHeader.sizeof .. $];
-
-        DhcpMessageType msg_type;
-        if (!p.message_type(msg_type))
-            return;
-
-        MACAddress client_mac;
-        client_mac.b[] = dh.chaddr[0 .. 6];
-
-        version (DebugDHCP)
-            log.debug_("received ", msg_type, " from ", client_mac);
-
-        switch (msg_type)
-        {
-            case DhcpMessageType.discover:
-                handle_discover(*dh, client_mac, p);
-                break;
-            case DhcpMessageType.request:
-                handle_request(*dh, client_mac, p, IPAddr(ip.dst) == _server_ip);
-                break;
-            case DhcpMessageType.decline:
-                handle_decline(*dh, client_mac, p);
-                break;
-            case DhcpMessageType.release:
-                handle_release(*dh, client_mac, p);
-                break;
-            case DhcpMessageType.inform:
-                // TODO: respond with config-only ACK; needs ciaddr handling
-                break;
-            default:
-                break;
-        }
-    }
-
-    // ---- handlers ----
-
-    void handle_discover(ref const DhcpHeader req, MACAddress client_mac, ref DhcpParse p)
-    {
-        // an existing binding, static or dynamic, is offered again
-        DHCPLease lease = find_lease(&ipv4_kind, client_mac.b[]);
-        if (!lease)
-        {
-            if (_pools.length == 0)
-            {
-                version (DebugDHCP)
-                    log.debug_("no pool configured; ignoring discovery from ", client_mac);
-                return;
-            }
-            if (over_client_limit(&ipv4_kind, client_mac.b[]))
-            {
-                log.info("refused ", client_mac, ": at mac-limit of ", _mac_limit);
-                return;
-            }
-
-            // a pool edited into a fault since startup must not issue; revalidation takes the server down
-            if (pool_fault().length)
-            {
-                restart_deferred();
-                return;
-            }
-
-            IPAddr requested;
-            p.requested_address(requested);
-            LeaseAddress offer = lease_address(requested);
-            LeasePool from;
-            if (!allocate(offer, from))
-            {
-                log.warning("pools exhausted; cannot offer lease to ", client_mac);
-                return;
-            }
-
-            lease = create_lease(tconcat(to_ipv4(offer)), offer, client_mac.b[], from);
-            if (!lease)
-            {
-                log.error("failed to create lease for ", client_mac);
-                return;
-            }
-        }
-
-        hold_offer(lease);
-
-        const(char)[] hostname = p.hostname();
-        if (hostname.length > 0)
-            lease.hostname = hostname.make_string();
-
-        send_reply(req, client_mac, lease.address, DhcpMessageType.offer);
-    }
-
-    // RFC 2131 4.3.2: SELECTING names a server, INIT-REBOOT names an address, RENEWING/REBINDING carry ciaddr;
-    // a client we hold no lease for is refused only when it addressed us, a stranger's INIT-REBOOT or REBINDING gets silence
-    void handle_request(ref const DhcpHeader req, MACAddress client_mac, ref DhcpParse p, bool unicast)
-    {
-        IPAddr requested;
-        p.requested_address(requested);
-        IPAddr server_id;
-        bool has_server_id = p.server_id(server_id);
-        IPAddr ciaddr;
-        ciaddr.b = req.ciaddr;
-
-        if (has_server_id && server_id != _server_ip)
-        {
-            version (DebugDHCP)
-                log.debug_(client_mac, " chose another DHCP server (", server_id, "); ignoring");
-            return;
-        }
-
-        IPAddr target = has_server_id || ciaddr == IPAddr.any ? requested : ciaddr;
-        DHCPLease lease = find_lease(&ipv4_kind, client_mac.b[]);
-        if (target == IPAddr.any || !lease)
-        {
-            if (has_server_id || (unicast && ciaddr != IPAddr.any))
-                send_nak(req, client_mac, "no lease for client");
-            return;
-        }
-        if (lease.address != target)
-        {
-            send_nak(req, client_mac, "wrong address");
-            return;
-        }
-
-        extend(lease);
-
-        log.info("issued lease ", target, " to ", client_mac,
-                 lease.hostname[].length ? tconcat(" (", lease.hostname[], ")") : "",
-                 lease.is_static_lease() ? " (static)" : tconcat(" for ", _lease_time.as!"seconds", "s"));
-
-        send_reply(req, client_mac, target, DhcpMessageType.ack);
-    }
-
-    void handle_decline(ref const DhcpHeader req, MACAddress client_mac, ref DhcpParse p)
-    {
-        IPAddr declined;
-        if (!p.requested_address(declined))
-            return;
-
-        if (quarantine(lease_address(declined), client_mac.b[]))
-            log.warning(client_mac, " declined ", declined, "; quarantined for ", decline_quarantine.as!"seconds", "s");
-    }
-
-    void handle_release(ref const DhcpHeader req, MACAddress client_mac, ref DhcpParse p)
-    {
-        IPAddr ciaddr;
-        ciaddr.b = req.ciaddr;
-        if (ciaddr == IPAddr.any)
-            return;
-
-        if (release(lease_address(ciaddr), client_mac.b[]))
-            log.info(client_mac, " released ", ciaddr);
-    }
-
-    // ---- lookup / policy ----
 
     // each pool keeps its own reservations, so two pools sharing an address could both lease it
     const(char)[] pool_fault() const
     {
-        IPAddress addr = _iface ? find_iface_address(_iface) : null;
         foreach (i, ref r; _pools[])
         {
-            const IPPool p = r.get;
+            const BaseObject p = r.get;
             if (!p)
                 continue;
             const(char)[] fault;
-            if (addr && (!addr.address.contains(p.start) || !addr.address.contains(p.end)))
-                fault = " lies outside the interface subnet";
+            for (DHCPFrontEnd f = front_ends; f; f = f.next)
+                if (const(char)[] reason = f.pool_fault(p))
+                    fault = reason;
             foreach (j; 0 .. i)
                 if (pool_at(i).overlaps(pool_at(j)))
                     fault = " overlaps an earlier pool";
@@ -448,21 +225,6 @@ private:
         }
         return null;
     }
-
-    // a static lease is ours when it sits in our subnet; a dynamic one when one of our pools allocated it
-    bool owns(const DHCPLease lease) const
-    {
-        if (lease.is_static_lease())
-            return lease.leased.kind is &ipv4_kind && (to_ipv4(lease.leased) & _subnet_mask) == (_server_ip & _subnet_mask);
-        if (const BaseObject pool = lease.source)
-            foreach (ref r; _pools[])
-                if (r.get is pool)
-                    return true;
-        return false;
-    }
-
-    LeasePool pool_at(size_t i) const
-        => LeasePool(&ipv4_kind, cast(BaseObject)_pools[i].get);
 
     // the address asked for from whichever pool holds it free, else the first free address in pool order
     bool allocate(ref LeaseAddress address, out LeasePool from)
@@ -525,10 +287,6 @@ private:
         return true;
     }
 
-    // a quarantined lease still owns its reservation but answers to no client
-    bool matches(const DHCPLease lease, const(AddressKind)* kind, const(ubyte)[] client) const
-        => lease.leased.kind is kind && lease.client == client && !lease.declined && owns(lease);
-
     // the client's lease on an address, else any it holds, preferring a static one
     DHCPLease find_lease(const(AddressKind)* kind, const(ubyte)[] client, const(LeaseAddress)* address = null)
     {
@@ -557,106 +315,145 @@ private:
         return count >= _mac_limit;
     }
 
-    bool user_option_set(DhcpOption code) const
+protected:
+
+    override bool validate() const
     {
-        foreach (ref opt_ref; _options[])
+        if (!_iface)
+            return false;
+
+        auto self = cast(DHCPServer)cast(void*)this;
+        const(char)[] fault = pool_fault();
+        if (fault != _config_reason[])
         {
-            const DHCPOption opt = opt_ref.get();
-            if (opt && opt.code == cast(ubyte)code)
-                return true;
+            if (fault.length)
+                self.log.warning(fault);
+            self._config_reason = fault.length ? fault.make_string() : String();
+            self.write_status();
         }
+        return fault.length == 0;
+    }
+
+    override const(char)[] status_message() const pure
+    {
+        if (_config_reason[].length)
+            return _config_reason[];
+        return super.status_message();
+    }
+
+    override CompletionStatus startup()
+    {
+        if (!_iface || !_iface.running)
+            return CompletionStatus.continue_;
+
+        if (!start_front_ends())
+            return CompletionStatus.continue_;
+
+        _iface.subscribe(&iface_state_change);
+        _subscribed = true;
+        return CompletionStatus.complete;
+    }
+
+    // a front-end that could not start with the others joins once it can
+    override void update()
+    {
+        start_front_ends();
+    }
+
+    override CompletionStatus shutdown()
+    {
+        unsubscribe();
+        return CompletionStatus.complete;
+    }
+
+private:
+    enum Duration offer_hold = 30.seconds;
+
+    ObjectRef!BaseInterface _iface;
+    Array!(ObjectRef!IPPool) _pools;
+    Duration _lease_time;       // initialised in ctor; default = 1 day
+    uint _mac_limit;        // 0 = unlimited
+    bool _subscribed;
+    bool _add_default_gateway = true;
+    Array!(ObjectRef!DHCPOption) _options;
+
+    DHCPFrontEnd _front_ends;
+    String _config_reason;
+
+    // true when any started
+    bool start_front_ends()
+    {
+        bool any;
+        for (DHCPFrontEnd f = _front_ends; f; f = f.next)
+            if (!f.started && f.start())
+                any = f.started = true;
+        if (!any)
+            return false;
+
+        // Reconcile pool reservations with the leases this server answers for.
+        foreach (l; Collection!DHCPLease().values)
+        {
+            DHCPLease lease = l;
+            if (!owns(lease))
+                continue;
+            foreach (i; 0 .. _pools.length)
+                pool_at(i).reserve(lease.leased);
+        }
+        return true;
+    }
+
+    void unsubscribe()
+    {
+        if (!_subscribed)
+            return;
+        for (DHCPFrontEnd f = _front_ends; f; f = f.next)
+        {
+            if (f.started)
+                f.stop();
+            f.started = false;
+        }
+        _iface.unsubscribe(&iface_state_change);
+        _subscribed = false;
+    }
+
+    void iface_state_change(ActiveObject, StateSignal signal)
+    {
+        if (signal == StateSignal.offline)
+            restart();
+    }
+
+    // a static lease is ours when a started front-end finds it on its network; a dynamic one when one of our pools allocated it
+    bool owns(const DHCPLease lease) const
+    {
+        if (lease.is_static_lease())
+        {
+            for (DHCPFrontEnd f = front_ends; f; f = f.next)
+                if (f.started && f.on_network(lease.leased))
+                    return true;
+            return false;
+        }
+        if (const BaseObject pool = lease.source)
+            foreach (ref r; _pools[])
+                if (r.get is pool)
+                    return true;
         return false;
     }
 
-    // ---- reply build ----
+    // a quarantined lease still owns its reservation but answers to no client
+    bool matches(const DHCPLease lease, const(AddressKind)* kind, const(ubyte)[] client) const
+        => lease.leased.kind is kind && lease.client == client && !lease.declined && owns(lease);
 
-    void send_reply(ref const DhcpHeader req, MACAddress client_mac, IPAddr yiaddr, DhcpMessageType type)
-    {
-        DhcpBuild b;
-        b.start_reply_from(req);
-        b.set_yiaddr(yiaddr);
-        b.set_siaddr(_server_ip);
+    DHCPFrontEnd front_ends() const
+        => cast(DHCPFrontEnd)_front_ends;
 
-        b.add_message_type(type);
-        b.add_addr_option(DhcpOption.server_id, _server_ip);
-        b.add_addr_option(DhcpOption.subnet_mask, _subnet_mask);
-        if (type == DhcpMessageType.ack || type == DhcpMessageType.offer)
-            b.add_uint_option(DhcpOption.lease_time, cast(uint)_lease_time.as!"seconds");
-
-        // Auto-advertise ourselves as the gateway unless the user supplied an explicit option 3.
-        if (_add_default_gateway && !user_option_set(DhcpOption.router))
-            b.add_addr_option(DhcpOption.router, _server_ip);
-
-        // User-configured options (router, dns, domain, vendor-specific, ...).
-        foreach (ref opt_ref; _options[])
-        {
-            DHCPOption opt = opt_ref.get();
-            if (!opt)
-                continue;
-            if (!opt.to_wire(b))
-                log.warning("option '", opt.name[], "' (code=", opt.code, ") failed to encode");
-        }
-
-        if (!b.finish())
-        {
-            log.error(type, " to ", client_mac, " does not fit the frame; dropped");
-            return;
-        }
-        if (!send_to_client(b, req, client_mac, yiaddr))
-            log.warning("failed to transmit ", type, " to ", client_mac);
-    }
-
-    void send_nak(ref const DhcpHeader req, MACAddress client_mac, const(char)[] reason)
-    {
-        log.info("NAK to ", client_mac, ": ", reason);
-
-        DhcpBuild b;
-        b.start_reply_from(req);
-        b.add_message_type(DhcpMessageType.nak);
-        b.add_addr_option(DhcpOption.server_id, _server_ip);
-        if (reason.length > 0)
-            b.add_string_option(DhcpOption.message, reason);
-        b.finish();
-
-        // NAK always broadcast (RFC 2131 4.3.2).
-        if (!b.transmit(station, _server_ip, IPAddr.broadcast, MACAddress.broadcast, DhcpServerPort, DhcpClientPort))
-            log.warning("failed to transmit NAK to ", client_mac);
-    }
-
-    bool send_to_client(ref DhcpBuild b, ref const DhcpHeader req, MACAddress client_mac, IPAddr yiaddr)
-    {
-        // Honour the BROADCAST flag; otherwise unicast to chaddr.
-        bool broadcast = (req.flags[0] & 0x80) != 0;
-
-        IPAddr ciaddr;
-        ciaddr.b = req.ciaddr;
-        if (!broadcast && ciaddr == IPAddr.any)
-        {
-            // No IP yet on the client; we can still ethernet-unicast to chaddr,
-            // but the IP must be the offered yiaddr so the client receives it.
-            broadcast = false;
-        }
-
-        if (broadcast)
-            return b.transmit(station, _server_ip, IPAddr.broadcast, MACAddress.broadcast, DhcpServerPort, DhcpClientPort);
-        IPAddr ip_dst = ciaddr != IPAddr.any ? ciaddr : yiaddr;
-        return b.transmit(station, _server_ip, ip_dst, client_mac, DhcpServerPort, DhcpClientPort);
-    }
+    LeasePool pool_at(size_t i) const
+        => LeasePool(&ipv4_kind, cast(BaseObject)_pools[i].get);
 }
 
 
 private:
 
-IPAddress find_iface_address(const BaseInterface iface)
-{
-    foreach (a; Collection!IPAddress().values)
-    {
-        IPAddress addr = a;
-        if (addr.iface is iface)
-            return addr;
-    }
-    return null;
-}
+__gshared FrontEndType* g_front_end_types;
 
 
 unittest
@@ -794,6 +591,7 @@ unittest
     static MACAddress client(ubyte n) nothrow @nogc
         => MACAddress(2, 0, 0, 0, 1, n);
 
+    register_front_end(ipv4_front_end);
     auto pool = Collection!IPPool().create("dhcp-wire-pool", ObjectFlags.none, NamedArgument("start", host(10)), NamedArgument("end", host(13)));
     auto link = Collection!Link().create("dhcp-wire-link");
     auto address = Collection!IPAddress().create("dhcp-wire-address", ObjectFlags.none,
@@ -1005,5 +803,111 @@ unittest
     foreign.destroy();
     address.destroy();
     link.destroy();
+    pool.destroy();
+}
+
+unittest
+{
+    static class Port : EthernetStation
+    {
+        enum type_name = "dhcp-server-test-port";
+    nothrow @nogc:
+
+        ~this() {}
+        this(CID id, ObjectFlags flags = ObjectFlags.none)
+        {
+            super(collection_type_info!Port, id, flags);
+            _state = State.running;
+        }
+        override void medium_tx(Packet* packet)
+        {
+            packet_free(packet);
+        }
+    }
+
+    static struct Probe
+    {
+        bool ready;
+        uint starts, stops;
+    }
+    __gshared Probe[2] probes;
+    __gshared FrontEndType[2] types;
+
+    // the second answers for every address
+    static class Fake : DHCPFrontEnd
+    {
+    nothrow @nogc:
+        Probe* probe;
+
+        override bool start()
+        {
+            if (probe.ready)
+                ++probe.starts;
+            return probe.ready;
+        }
+        override void stop()
+        {
+            ++probe.stops;
+        }
+        override bool on_network(ref const LeaseAddress) const
+        {
+            assert(probe.starts == probe.stops + 1, "asked while stopped");
+            return probe is &probes[1];
+        }
+        override const(char)[] pool_fault(const BaseObject) const
+            => null;
+        override void dispose()
+        {
+            free(this);
+        }
+    }
+    static DHCPFrontEnd fake(size_t i)() nothrow @nogc
+    {
+        Fake f = alloc!Fake();
+        f.probe = &probes[i];
+        return f;
+    }
+
+    FrontEndType* registered = g_front_end_types;
+    g_front_end_types = null;
+    scope(exit) g_front_end_types = registered;
+    types[0].create = &fake!0;
+    types[1].create = &fake!1;
+    register_front_end(types[0]);
+    register_front_end(types[1]);
+
+    static void settle() nothrow @nogc
+    {
+        foreach (_; 0 .. 8)
+            Collection!DHCPServer().update_all();
+    }
+
+    auto pool = Collection!IPPool().create("dhcp-start-pool", ObjectFlags.none, NamedArgument("start", IPAddr(10, 9, 6, 10)), NamedArgument("end", IPAddr(10, 9, 6, 13)));
+    auto port = Collection!Port().create("dhcp-start-port");
+    auto fixed = Collection!DHCPLease().create("dhcp-start-fixed", ObjectFlags.none, NamedArgument("address", IPAddr(10, 9, 6, 13)), NamedArgument("mac", MACAddress(2, 0, 0, 0, 6, 1)));
+    auto server = Collection!DHCPServer().create("dhcp-start-server", ObjectFlags.none, NamedArgument("interface", cast(BaseInterface)port), NamedArgument("pool", pool));
+    settle();
+    assert(pool && port && fixed && server && !server.running);
+
+    // the server runs once either can start, and its static leases wait for the front-end that answers for them
+    probes[0].ready = true;
+    settle();
+    assert(server.running && probes[0] == Probe(true, 1, 0) && probes[1] == Probe(false, 0, 0) && pool.used == 0);
+
+    // the other joins later without disturbing the first
+    probes[1].ready = true;
+    settle();
+    assert(server.running && probes[0] == Probe(true, 1, 0) && probes[1] == Probe(true, 1, 0) && pool.used == 1);
+
+    // a stop reaches only what started
+    probes[1].ready = false;
+    server.restart();
+    settle();
+    assert(server.running && probes[0] == Probe(true, 2, 1) && probes[1] == Probe(false, 1, 1));
+    server.destroy();
+    assert(probes[0] == Probe(true, 2, 2) && probes[1] == Probe(false, 1, 1));
+
+    fixed.destroy();
+    port.destroy();
     pool.destroy();
 }
