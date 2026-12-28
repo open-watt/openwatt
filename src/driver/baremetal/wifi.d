@@ -207,26 +207,36 @@ protected:
 
     override CompletionStatus startup()
     {
-        WifiConfig cfg;
-        cfg.tx_power = tx_power;
-        cfg.channel = super.channel;
-        cfg.band = band;
-
-        if (!wifi_open(_wifi, 0, cfg))
+        if (!_wifi.is_open)
         {
-            log.error("WiFi radio init failed");
-            return CompletionStatus.error;
+            WifiConfig cfg;
+            cfg.tx_power = tx_power;
+            cfg.channel = super.channel;
+            cfg.band = band;
+
+            if (!wifi_open(_wifi, 0, cfg))
+            {
+                log.error("WiFi radio init failed");
+                return CompletionStatus.error;
+            }
+
+            wifi_set_event_callback(_wifi, &wifi_event_dispatch);
+            wifi_set_rx_callback(_wifi, &wifi_rx_dispatch);
+            _active_radios[_wifi.port] = this;
+            wifi_set_ready_callback(&wifi_ready_dispatch);
         }
 
-        wifi_set_event_callback(_wifi, &wifi_event_dispatch);
-        wifi_set_rx_callback(_wifi, &wifi_rx_dispatch);
-        _active_radios[_wifi.port] = this;
-        wifi_set_ready_callback(&wifi_ready_dispatch);
+        if (wifi_failed(_wifi))
+        {
+            log.error("WiFi radio failed to start");
+            return CompletionStatus.error;
+        }
+        if (wifi_starting(_wifi))
+            return CompletionStatus.continue_;
 
         if (!update_drv_mode())
         {
             log.error("WiFi set mode failed");
-            teardown_radio();
             return CompletionStatus.error;
         }
 
@@ -256,6 +266,13 @@ protected:
 
     override CompletionStatus shutdown()
     {
+        if (_wifi.is_open)
+        {
+            // wifi_service, which the pump keeps calling, may have to finish what the driver is doing
+            wifi_set_event_callback(_wifi, null);
+            if (!wifi_stop(_wifi))
+                return CompletionStatus.continue_;
+        }
         teardown_radio();
         return CompletionStatus.complete;
     }
@@ -275,7 +292,7 @@ protected:
 
     override void on_monitor_changed(bool enabled)
     {
-        if (!_wifi.is_open)
+        if (!running)
             return;
         wifi_set_raw_rx_callback(_wifi, enabled ? &wifi_raw_rx_dispatch : null);
         if (_num_client == 0 && _num_ap == 0)
@@ -296,7 +313,7 @@ protected:
             return;
         if (_num_client > 0)
             return;
-        if (_num_ap > 0)
+        if (_num_ap > 0 || !running)
         {
             restart();
             return;
@@ -440,6 +457,12 @@ private:
         {
             g_app.schedule(deadline, &wifi_deadline_event);
             _service_deadline_scheduled = true;
+        }
+        if (running && wifi_failed(_wifi))
+        {
+            log.error("WiFi radio failed; restarting");
+            restart();
+            return;
         }
         uint event_dropped = wifi_take_event_drops(_wifi);
         if (event_dropped != 0)
