@@ -1,0 +1,33 @@
+name: Temporary BK7231N build log
+on:
+  push:
+    branches: [xh-wb3s/n31-ci-log]
+permissions:
+  contents: read
+jobs:
+  log:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ldc-1.43.0
+      - uses: ./.github/actions/setup-cross
+        with:
+          toolchain: arm-none-eabi
+          packages: gcc-arm-none-eabi picolibc-arm-none-eabi python3.12-venv
+      - uses: ./.github/actions/setup-beken-sdk
+        with:
+          runner-image: ubuntu-24.04
+          uf-ref: 0eff617610cc97e0d134bb8136cebb518a2a403b
+          uf-sha256: de97f124582080a59e2640cf59831fe18562af3779c40325dbd23bd85be5173e
+          packer-version: '4.14.4'
+      - name: Build and show the end of the log
+        run: |
+          make -j4 CONFIG=release PLATFORM=bk7231n BK_TUYA_UF_LIB=.beken-sdk/libtuya_iot.a BK7231N_BLE=1 WITH=ble \
+            BK_PACK_PYTHON=.beken-sdk/pack-venv/bin/python build BINSTATS=true > build.log 2>&1 || echo "::notice::make failed with $?"
+          grep -nE "rror|\*\*\*|exceed|OTA image|Serial image|^  (text|rodata|flash|ram) " build.log | cut -c1-600 | tail -12 | while read -r l; do echo "::notice::$l"; done
