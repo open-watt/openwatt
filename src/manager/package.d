@@ -1687,7 +1687,7 @@ private Variant device_display_value(const(Element)* e)
     return value;
 }
 
-static if (has!"automation" || has!"mqtt") unittest
+static if (has!"automation" || has!"mqtt" || has!"dhcp_server") unittest
 {
     // A second application startup fails on Windows, regardless of test order.
     auto app = create_application();
@@ -1697,6 +1697,11 @@ static if (has!"automation" || has!"mqtt") unittest
     {
         import protocol.mqtt.ha_discovery : test_ha_discovery;
         test_ha_discovery(app);
+    }
+    version (dhcp_server)
+    {
+        import protocol.dhcp.server : test_pool_console;
+        test_pool_console(app);
     }
     version (UseInternalIPStack) version (inet6)
     {
