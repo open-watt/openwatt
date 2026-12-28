@@ -6,7 +6,8 @@ assert app[0] == 0xe9 and app[2:4] == bytes([2, 0x20])
 assert int.from_bytes(app[12:14], 'little') == 13
 assert 0 < len(app) <= 0x1e0000
 for key in ['BT_NIMBLE_NVS_PERSIST', 'ESP_PHY_CALIBRATION_AND_DATA_STORAGE',
-            'ESP_PHY_INIT_DATA_IN_PARTITION', 'ESP_COREDUMP_ENABLE_TO_FLASH', 'PM_ENABLE', 'BT_LE_SLEEP_ENABLE']:
+            'ESP_PHY_INIT_DATA_IN_PARTITION', 'ESP_COREDUMP_ENABLE_TO_FLASH', 'PM_ENABLE', 'BT_LE_SLEEP_ENABLE',
+            'BT_NIMBLE_ENABLE_CONN_REATTEMPT']:
     assert 'CONFIG_' + key + '=y' not in cfg, key
 for key in ['BT_NIMBLE_ENABLED', 'ESP_CONSOLE_USB_SERIAL_JTAG', 'BT_NIMBLE_GATT_SERVER']:
     assert 'CONFIG_' + key + '=y' in cfg, key

@@ -75,12 +75,22 @@ static void stop_peer(void)
     puts("fixture ended");
 }
 
+static unsigned now_ms(void)
+{
+    return esp_timer_get_time() / 1000;
+}
+
 static void advertise(void);
 static int event(struct ble_gap_event *e, void *arg)
 {
     switch (e->type) {
     case BLE_GAP_EVENT_CONNECT:
-        if (e->connect.status || finished || !connect_peer(&state)) {
+        printf("%u ms: opened status %d\n", now_ms(), e->connect.status);
+        if (e->connect.status && !finished) {
+            advertise();
+            return 0;
+        }
+        if (finished || !connect_peer(&state)) {
             stop_peer();
             return 0;
         }
@@ -95,11 +105,21 @@ static int event(struct ble_gap_event *e, void *arg)
         break;
     case BLE_GAP_EVENT_DISCONNECT:
         disconnect_peer(&state);
+        printf("%u ms: ended reason %d\n", now_ms(), e->disconnect.reason);
         puts("detached");
-        if (!finished && state.links == 1)
+        if (!finished && state.links < max_links)
             advertise();
         else
             stop_peer();
+        break;
+    case BLE_GAP_EVENT_PHY_UPDATE_COMPLETE:
+        printf("%u ms: rate status %d send %u receive %u\n", now_ms(), e->phy_updated.status, e->phy_updated.tx_phy, e->phy_updated.rx_phy);
+        break;
+    case BLE_GAP_EVENT_DATA_LEN_CHG:
+        printf("%u ms: length send %u receive %u\n", now_ms(), e->data_len_chg.max_tx_octets, e->data_len_chg.max_rx_octets);
+        break;
+    case BLE_GAP_EVENT_CONN_UPDATE:
+        printf("%u ms: timing status %d\n", now_ms(), e->conn_update.status);
         break;
     case BLE_GAP_EVENT_SCAN_REQ_RCVD:
         if (watching && !memcmp(e->scan_req_rcvd.scan_addr.val, peer, 6))

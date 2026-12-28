@@ -16,5 +16,9 @@ int main(void)
     p.subscribed = true;
     assert(tick(&p) && p.counter == 3);
     disconnect_peer(&p);
+    while (p.links < max_links) {
+        assert(connect_peer(&p));
+        disconnect_peer(&p);
+    }
     assert(!connect_peer(&p));
 }

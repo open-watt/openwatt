@@ -1,6 +1,8 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+enum { max_links = 50 };
+
 struct peer {
     uint8_t mode, counter;
     unsigned links;
@@ -9,7 +11,7 @@ struct peer {
 
 static bool connect_peer(struct peer *p)
 {
-    if (p->connected || p->links >= 2)
+    if (p->connected || p->links >= max_links)
         return false;
     ++p->links;
     p->connected = true;
