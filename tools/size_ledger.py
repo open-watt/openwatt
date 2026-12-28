@@ -47,7 +47,7 @@ TARGETS = {
     "rb760igs": "`BOARD=rb760igs`, stripped RouterBOOT `kernel` ELF.",
     "devebox-h7xx-m": "`BOARD=devebox-h7xx-m`, raw `fw.bin`.",
     "bk7231n": "`PLATFORM=bk7231n`, deflate-packed flash image.",
-    "bk7238": "`BOARD=xh-wb3s`, deflate-packed flash image.",
+    "bk7238": "`BOARD=xh-wb3s` with Wi-Fi and Bluetooth LE, deflate-packed flash image.",
     "ebyte-nb183": "`BOARD=ebyte-nb183`, deflate-packed flash image.",
     **HOST_TARGETS,
     **ESP_TARGETS,

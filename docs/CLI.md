@@ -164,6 +164,8 @@ as the reference expands.
 
 Node-wide state and lifecycle.
 
+BK7231N builds need the radio files that `python tools/fetch_beken_radio.py`
+downloads; pass the `BEKEN_SDK` path it prints to `make`.
 On BK7231N, pass `BK_TUYA_UF_LIB=/path/to/libtuya_iot.a` to build with Tuya UF.
 `/system/fs` provides `info`, `ls`, `read`, `write`, `rm`, `format` and `mount`
 on builds with the `fs` module; on BK7231N the root is a recognized factory UF
@@ -753,10 +755,12 @@ The existing `add bridge=... interface=...` form still works; omitting `name` ge
 
 An AP interface is one BSS served by a WiFi radio. Built with the `wifi_ap` module; Windows and BK7231T have no AP and leave it out.
 
-Standard BK7231N firmware supports an open, single-client AP. Its bring-up
-configuration starts `OpenWatt-BK9231N` at `192.168.4.1` with DHCP. Build with
-`WITHOUT=wifi_ap` to omit AP support. A custom module selection needs
-`wifi_ap`, `inet` and `dhcp_server` to include the bring-up configuration.
+A BK7231N or BK7238 AP takes two clients, or one while the same radio also runs
+a station. With a station, the AP starts once the station has connected and uses
+its channel. The BK7231N bring-up configuration starts `OpenWatt-BK9231N` at
+`192.168.4.1` with DHCP. Build with `WITHOUT=wifi_ap` to omit AP support. A
+custom module selection needs `wifi_ap`, `inet` and `dhcp_server` to include the
+bring-up configuration.
 
 | Property | Access | Values | Default | Description |
 | --- | --- | --- | --- | --- |
@@ -766,7 +770,7 @@ configuration starts `OpenWatt-BK9231N` at `192.168.4.1` with DHCP. Build with
 | `phy-mode` | read-only | PHY label | empty | BSS operating PHY and client ceiling; not a per-client value. |
 | `auth` | read/write | `open`, `wpa2`, `wpa3`, `wpa2_wpa3`, `wpa2_enterprise`, `wpa3_enterprise` | `open` | Authentication mode. |
 | `client-isolation` | read/write | boolean | `false` | Prevents clients on the BSS from communicating directly. |
-| `max-clients` | read/write | Driver-defined range | Driver-defined | Maximum associated clients. On BK7231N, `0` advertises the AP without accepting clients and `1` is the default. |
+| `max-clients` | read/write | Driver-defined range | Driver-defined | Maximum associated clients. On BK7231N and BK7238, `0` advertises the AP without accepting clients. |
 | `hidden` | read/write | boolean | `false` | Suppresses SSID broadcast. |
 | `installation` | read/write | `any`, `indoor`, `outdoor` | `any` | Declared installation environment. |
 
