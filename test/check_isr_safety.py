@@ -70,6 +70,35 @@ def target_ref(operands):
     return None
 
 
+def functions(objdump, elf, section):
+    found = []
+    for line in run([objdump, "-d", "-j", section, elf]).splitlines():
+        head = FUNC_RE.match(line)
+        if head:
+            found.append((head.group(2), int(head.group(1), 16), []))
+        elif found:
+            found[-1][2].append(line)
+    for i, (name, start, lines) in enumerate(found):
+        code = decode(lines)
+        # LLVM jumps over the literals it places at the start of an Xtensa function.
+        target = target_ref(code[0][2]) if code and code[0][1] == "j" else None
+        if target and target[0] == name and target[1] > start:
+            entry = target[1]
+            body = [insn for insn in code if insn[0] >= entry]
+            # objdump decodes the literals too, and can run past the entry in the middle of an instruction.
+            if not body or body[0][0] != entry:
+                stop = [f"--stop-address=0x{found[i + 1][1]:x}"] if i + 1 < len(found) else []
+                body = decode(run([objdump, "-d", "-j", section, f"--start-address=0x{entry:x}", *stop, elf]).splitlines())
+            if body and body[0][:2] == (entry, "entry"):
+                code = body
+        yield name, code
+
+
+def decode(lines):
+    matches = ((INSN_RE.match(line), line.strip()) for line in lines)
+    return [(int(m.group(1), 16), m.group(2).lower(), m.group(3), line) for m, line in matches if m]
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("elf")
@@ -81,86 +110,65 @@ def main():
     if not resident_secs:
         sys.exit("no resident code sections found; the ELF or section names are unexpected")
 
-    # caller -> {(callee_name, callee_addr)} across all resident code
+    # caller -> {(callee_name, callee_addr): instruction} across all resident code
     graph, roots = {}, set()
     for name, _, _ in resident_secs:
-        current = None
-        registers = {}
-        literal_end = 0
-        first_instruction = False
-        for line in run([args.objdump, "-d", "-j", name, args.elf]).splitlines():
-            head = FUNC_RE.match(line)
-            if head:
-                current = head.group(2)
-                graph.setdefault(current, set())
-                if any(p.match(current) for p in ROOT_PATTERNS):
-                    roots.add(current)
-                registers = {}
-                literal_end = 0
-                first_instruction = True
-                continue
-            if current is None:
-                continue
-            insn = INSN_RE.match(line)
-            if not insn:
-                continue
-            address = int(insn.group(1), 16)
-            opcode = insn.group(2).lower()
-            operands = insn.group(3)
-            if first_instruction:
-                first_instruction = False
-                target = target_ref(operands) if opcode == "j" else None
-                if target and target[0] == current and target[1] > address:
-                    literal_end = target[1]
+        for current, code in functions(args.objdump, args.elf, name):
+            graph.setdefault(current, {})
+            if any(p.match(current) for p in ROOT_PATTERNS):
+                roots.add(current)
+            registers = {}
+            for _, opcode, operands, line in code:
+                load = L32R_RE.match(f"{opcode} {operands}")
+                if load:
+                    target = target_ref(operands)
+                    if target:
+                        registers[load.group(1)] = target, line
                     continue
-            if address < literal_end:
-                continue
-            load = L32R_RE.match(f"{opcode} {operands}")
-            if load:
-                target = target_ref(operands)
-                if target:
-                    registers[load.group(1)] = target
-                continue
-            # A load through a literal address replaces the address with a runtime value.
-            if opcode in ("l32i", "l32i.n", "l16ui", "l16si", "l8ui"):
-                registers.pop(operands.split(",")[0], None)
-            callx = CALLX_RE.match(f"{opcode} {operands}")
-            if callx:
-                target = registers.get(callx.group(1))
-                if target:
-                    graph[current].add(target)
-                continue
-            if opcode.startswith(CALL_PREFIXES):
-                target = target_ref(operands)
-                if target:
-                    # The same libgcc block serves the SDK and the application.
-                    if target[0].startswith(("__riscv_save_", "__riscv_restore_")) and not resident(classify(target[1], secs)):
-                        sys.exit(f"{current} calls flash register helper {target[0]} from {name}")
-                    graph[current].add(target)
+                # A load through a literal address replaces the address with a runtime value.
+                if opcode in ("l32i", "l32i.n", "l16ui", "l16si", "l8ui"):
+                    registers.pop(operands.split(",")[0], None)
+                callx = CALLX_RE.match(f"{opcode} {operands}")
+                if callx:
+                    if callx.group(1) in registers:
+                        target, literal = registers[callx.group(1)]
+                        graph[current].setdefault(target, f"{literal}\n      {line}")
+                    continue
+                if opcode.startswith(CALL_PREFIXES):
+                    target = target_ref(operands)
+                    if target:
+                        # The same libgcc block serves the SDK and the application.
+                        if target[0].startswith(("__riscv_save_", "__riscv_restore_")) and not resident(classify(target[1], secs)):
+                            sys.exit(f"{current} calls flash register helper {target[0]} from {name}")
+                        graph[current].setdefault(target, line)
 
     if not graph:
         sys.exit("disassembled no functions; the checker is not doing its job")
     if not roots:
         sys.exit("found no OpenWatt/uRT symbols in resident sections; nothing was actually checked")
 
-    seen, queue, violations, edges = set(roots), list(roots), [], 0
+    # Each reached function remembers its caller and the instruction that reached it.
+    seen, queue, violations, edges = dict.fromkeys(roots), list(roots), [], 0
     while queue:
         caller = queue.pop()
-        for callee, addr in graph.get(caller, ()):
+        for (callee, addr), instruction in graph.get(caller, {}).items():
             edges += 1
             section = classify(addr, secs)
             if section is not None and not resident(section):
-                violations.append((caller, callee, section, addr))
+                violations.append((caller, callee, section, addr, instruction))
             elif callee not in seen:
-                seen.add(callee)
+                seen[callee] = caller, instruction
                 queue.append(callee)
 
     print(f"resident sections: {', '.join(s[0] for s in resident_secs)}")
     print(f"roots: {len(roots)}   reachable functions: {len(seen)}   direct calls: {edges}")
     if violations:
         print(f"\n{len(violations)} call(s) leave resident memory:\n")
-        for caller, callee, section, addr in violations:
-            print(f"  {caller}\n      -> {callee}  [{section} @ 0x{addr:08x}]")
+        for caller, callee, section, addr, instruction in violations:
+            print(f"  {caller}\n      -> {callee}  [{section} @ 0x{addr:08x}]\n      {instruction}")
+            while seen[caller]:
+                caller, instruction = seen[caller]
+                print(f"    reached from {caller}\n      {instruction}")
         return 1
     print("OK: no direct interrupt-context calls reach demand-paged sections")
     return 0
