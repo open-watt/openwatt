@@ -469,7 +469,8 @@ protected:
     {
         if (_radio is null || _ssid.empty)
             return false;
-        if (_secret && _secret.allow_service("wifi") && _secret.plaintext.empty)
+        // Without its password a secured network would silently become an open one.
+        if (password_missing())
             return false;
         return true;
     }
@@ -481,6 +482,8 @@ protected:
             if (_radio && !_radio.running)
                 return "Waiting for radio";
         }
+        if (password_missing())
+            return !_secret ? "secret does not exist" : _secret.allow_service("wifi") ? "secret has no usable password" : "secret is not enabled for the wifi service";
         return super.status_message();
     }
 
@@ -538,7 +541,10 @@ protected:
         set_phy_mode(WifiPhyMode.unknown);
     }
 
-    final const(char)[] get_password() const
+    final bool password_missing() const pure
+        => !_secret.name.empty && get_password().empty;
+
+    final const(char)[] get_password() const pure
     {
         if (_secret)
         {
@@ -607,4 +613,66 @@ unittest
     assert(format_phy_mode(buffer[], WifiPhyMode.ac) == "VHT");
 
     assert(format_phy_mode(buffer[], WifiPhyMode.ac, WifiBandwidth.bw_160mhz, 8, true) == "VHT160 8SS SGI");
+}
+
+unittest
+{
+    final class TestRadio : WiFiInterface
+    {
+        enum type_name = "wifi-test-radio";
+    nothrow @nogc:
+
+        ~this() {}
+        this(CID id, ObjectFlags flags = ObjectFlags.none)
+        {
+            super(collection_type_info!TestRadio, id, flags);
+        }
+
+        override int transmit(Packet* packet, MessageCallback, const(QueuePolicy)*)
+        {
+            packet_free(packet);
+            return -1;
+        }
+    }
+
+    final class TestStation : WLANBaseInterface
+    {
+        enum type_name = "wifi-test-station";
+    nothrow @nogc:
+
+        ~this() {}
+        this(CID id, ObjectFlags flags = ObjectFlags.none)
+        {
+            super(collection_type_info!TestStation, id, flags);
+        }
+
+        override int wire_send(const(ubyte)[] frame)
+            => -1;
+    }
+
+    auto radio = Collection!TestRadio().create("wifi-test-radio");
+    auto station = Collection!TestStation().create("wifi-test-station");
+    auto secret = Collection!Secret().create("wifi-test-secret");
+    scope(exit)
+    {
+        station.destroy();
+        radio.destroy();
+        Collection!BaseInterface().update_all();
+    }
+
+    station.radio = radio;
+    assert(!station.validate());
+    station.ssid = "network";
+    assert(station.validate());
+
+    station.secret = secret;
+    assert(!station.validate());
+    secret.password = "password";
+    assert(!station.validate() && station.status_message() == "secret is not enabled for the wifi service");
+    String[1] services = [StringLit!"wifi"];
+    secret.services = services[];
+    assert(station.validate());
+
+    secret.destroy();
+    assert(!station.validate() && station.status_message() == "secret does not exist");
 }
