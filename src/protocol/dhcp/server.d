@@ -14,6 +14,7 @@ import manager;
 import manager.base;
 import manager.collection;
 import manager.expression : NamedArgument;
+import manager.value : NonnegativeDuration;
 
 import protocol.dhcp.lease;
 import protocol.dhcp.message;
@@ -91,9 +92,9 @@ nothrow @nogc:
 
     final Duration lease_time() const pure
         => _lease_time;
-    final void lease_time(Duration value)
+    final void lease_time(NonnegativeDuration value)
     {
-        _lease_time = value;
+        _lease_time = value.value;
         mark_set!(typeof(this), "lease-time")();
     }
 

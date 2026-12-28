@@ -26,6 +26,7 @@ import manager.element;
 import manager.panel : ButtonEvent, Colour, LightEffect;
 import manager.plugin;
 import manager.reactor;
+import manager.value : NonnegativeDuration;
 
 nothrow @nogc:
 
@@ -194,32 +195,32 @@ nothrow @nogc:
 
     final Duration debounce() const pure
         => (_props_set & (1UL << prop_index!(GpioBinding, "debounce"))) ? _debounce : msecs(default_debounce_ms[_kind]);
-    final void debounce(Duration value)
+    final void debounce(NonnegativeDuration value)
     {
-        if (_debounce == value)
+        if (_debounce == value.value)
             return;
-        _debounce = value;
+        _debounce = value.value;
         mark_set!(typeof(this), "debounce")();
         restart();
     }
 
     final Duration hold() const pure
         => _hold;
-    final void hold(Duration value)
+    final void hold(NonnegativeDuration value)
     {
-        if (_hold == value)
+        if (_hold == value.value)
             return;
-        _hold = value;
+        _hold = value.value;
         mark_set!(typeof(this), "hold")();
     }
 
     final Duration click_gap() const pure
         => _click_gap;
-    final void click_gap(Duration value)
+    final void click_gap(NonnegativeDuration value)
     {
-        if (_click_gap == value)
+        if (_click_gap == value.value)
             return;
-        _click_gap = value;
+        _click_gap = value.value;
         mark_set!(typeof(this), "click-gap")();
     }
 

@@ -22,6 +22,7 @@ import manager.console.session : ConsoleSession = Session;
 import manager.console.table : print_table, Table;
 import manager.expression : NamedArgument;
 import manager.features : is_tiny;
+import manager.value : NonnegativeDuration;
 
 import router.stream;
 import protocol.ip.tcp_stream;
@@ -130,9 +131,9 @@ nothrow @nogc:
 
     Duration client_timeout() const pure
         => _client_timeout;
-    void client_timeout(Duration value)
+    void client_timeout(NonnegativeDuration value)
     {
-        _client_timeout = value;
+        _client_timeout = value.value;
         mark_set!(typeof(this), "client-timeout")();
     }
 

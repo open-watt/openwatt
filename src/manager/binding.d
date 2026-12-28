@@ -16,6 +16,7 @@ import manager.component;
 import manager.device;
 import manager.element;
 import manager.profile;
+import manager.value : NonnegativeDuration;
 
 nothrow @nogc:
 
@@ -51,9 +52,9 @@ nothrow @nogc:
     // silence longer than this marks the device offline; zero disables the watchdog
     final Duration offline_timeout() const pure
         => _quiet_limit;
-    final void offline_timeout(Duration value)
+    final void offline_timeout(NonnegativeDuration value)
     {
-        _quiet_limit = value;
+        _quiet_limit = value.value;
         mark_set!(typeof(this), "offline-timeout")();
         if (_quiet_armed)
         {

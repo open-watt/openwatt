@@ -15,10 +15,12 @@ import urt.result;
 import urt.string;
 import urt.string.format : tconcat;
 import urt.time;
+import urt.variant : Variant;
 
 import manager;
 import manager.base;
 import manager.collection;
+import manager.value : NonnegativeDuration;
 
 import protocol.http;
 import protocol.http.message;
@@ -104,9 +106,9 @@ nothrow @nogc:
 
     Duration timeout() const pure
         => _timeout;
-    void timeout(Duration value)
+    void timeout(NonnegativeDuration value)
     {
-        _timeout = value;
+        _timeout = value.value;
         mark_set!(typeof(this), "timeout")();
     }
 
@@ -358,9 +360,10 @@ unittest
             client.stream(wire);
             Collection!HTTPClient().update_all();
             assert(client.running);
-            assert(client.timeout == 5.seconds);
+            Variant negative = Variant("-5s");
+            assert(client.set("timeout", negative).failed && client.timeout == 5.seconds);
             if (timeout)
-                client.timeout = 30.seconds;
+                client.timeout = NonnegativeDuration(30.seconds);
             Handler handler = Handler(client, timeout, destroy_client);
             client.request(HTTPMethod.GET, "/first", &handler.stop);
             client.request(HTTPMethod.GET, "/second", &handler.stop);

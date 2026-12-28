@@ -14,6 +14,7 @@ import urt.time;
 import manager;
 import manager.base;
 import manager.collection;
+import manager.value : NonnegativeDuration;
 
 import protocol.snmp.asn1;
 import protocol.snmp.oid;
@@ -96,9 +97,9 @@ nothrow @nogc:
 
     Duration timeout() const pure
         => _timeout;
-    void timeout(Duration value)
+    void timeout(NonnegativeDuration value)
     {
-        _timeout = value;
+        _timeout = value.value;
         mark_set!(typeof(this), "timeout")();
     }
 

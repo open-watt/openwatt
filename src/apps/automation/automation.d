@@ -20,6 +20,7 @@ import manager.console.command;
 import manager.console.session;
 import manager.expression : Script, Expression, EvalContext, parse_expression, free_expression, is_truthy;
 import manager.signal;
+import manager.value : NonnegativeDuration;
 
 nothrow @nogc:
 
@@ -147,17 +148,14 @@ final class Automation : ActiveObject
     }
 
     Duration hold() const { return _hold; }
-    const(char)[] hold(Duration value)
+    void hold(NonnegativeDuration value)
     {
-        if (value < Duration())
-            return "for must not be negative";
-        if (_hold != value)
+        if (_hold != value.value)
         {
-            _hold = value;
+            _hold = value.value;
             mark_set!(typeof(this), "for")();
             reset_condition_state();
         }
-        return null;
     }
 
     Script script() const { return Script(_script); }
@@ -172,23 +170,17 @@ final class Automation : ActiveObject
 
     // shaping properties hot-apply; they only affect how future triggers are treated
     Duration debounce() const { return _debounce; }
-    const(char)[] debounce(Duration value)
+    void debounce(NonnegativeDuration value)
     {
-        if (value < Duration())
-            return "debounce must not be negative";
-        _debounce = value;
+        _debounce = value.value;
         mark_set!(typeof(this), "debounce")();
-        return null;
     }
 
     Duration throttle() const { return _throttle; }
-    const(char)[] throttle(Duration value)
+    void throttle(NonnegativeDuration value)
     {
-        if (value < Duration())
-            return "throttle must not be negative";
-        _throttle = value;
+        _throttle = value.value;
         mark_set!(typeof(this), "throttle")();
-        return null;
     }
 
     // any per-time spelling ("12/h", "4/min", "0.2/s") converts to canonical /s at the boundary

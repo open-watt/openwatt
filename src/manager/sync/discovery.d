@@ -20,6 +20,7 @@ import manager.console;
 import manager.features;
 import manager.plugin;
 import manager.sync.udp_bind;
+import manager.value : NonnegativeDuration;
 static if (has!"rdp")
     import manager.sync.udp_server;
 
@@ -225,11 +226,11 @@ nothrow @nogc:
 
     final Duration interval() const pure
         => _interval;
-    final void interval(Duration value)
+    final void interval(NonnegativeDuration value)
     {
-        if (_interval == value)
+        if (_interval == value.value)
             return;
-        _interval = value;
+        _interval = value.value;
         mark_set!(typeof(this), "interval")();
     }
 

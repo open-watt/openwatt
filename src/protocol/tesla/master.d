@@ -1036,7 +1036,8 @@ unittest
     TeslaTWCBinding spawned = Collection!TeslaTWCBinding().get("twc_007d");
     assert(spawned && (spawned.flags & ObjectFlags.dynamic) && spawned.master is master && spawned.slave_id == 125);
     spawned.disabled = true;
-    spawned.offline_timeout = 90.seconds;
+    import manager.value : NonnegativeDuration;
+    spawned.offline_timeout = NonnegativeDuration(90.seconds);
     spawned.device = "twc-review-custom-device".make_string();
     master.find_charger(125).reserved_current = 1600;
     master.stop();
