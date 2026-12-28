@@ -165,6 +165,9 @@ Footprint elf_footprint(const(ubyte)[] file)
     {
         if (sec.type == 8)
             fp.bss += sec.size;
+        // Linkers can give writable .data the execute bit when it also holds RAM functions.
+        else if (sec.name == ".data" && (sec.flags & 1))
+            fp.data += sec.size;
         else if (sec.flags & 4)
             fp.text += sec.size;
         else if ((sec.flags & 1) && !sec.name.canFind("rodata"))

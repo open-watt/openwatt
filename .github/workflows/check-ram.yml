@@ -1,0 +1,58 @@
+name: Check Bouffalo RAM code
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [candidate]
+    env:
+      BUILD_ID: a08c8152c9eb
+      MODE: ${{ matrix.mode }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ldc-1.43.0
+      - uses: ./.github/actions/setup-cross
+        with:
+          toolchain: riscv64-unknown-elf
+      - name: Inspect the final release links
+        run: |
+          set -eo pipefail
+          test "$(git -C third_party/urt rev-parse HEAD)" = 6a8b061907219749886c47d7000fd0a98700fc5d
+          sed -i '/^BUILD_FLAGS :=/i DFLAGS := $(DFLAGS) -L-Map=$(PLATFORM).map' Makefile
+          mkdir evidence
+          for chip in bl618 bl808; do
+            make -j2 CONFIG=release PLATFORM=$chip build
+          done
+          for chip in bl618 bl808 bl808_d0; do
+            elf=bin/${chip}_release/openwatt
+            echo "$chip $MODE"
+            sha256sum "$elf"
+            riscv64-unknown-elf-objdump -h "$elf" | grep -E 'ramfunc|\.text'
+            riscv64-unknown-elf-nm -n "$elf" | grep -E '__riscv_(save|restore)_[0-9]+$|bl_common5flash' || true
+            cp "$chip.map" evidence/
+            riscv64-unknown-elf-objdump -d -j .text "$elf" > evidence/$chip.text
+            riscv64-unknown-elf-objdump -h "$elf" > evidence/$chip.sections
+            if test "$chip" != bl808_d0; then
+              riscv64-unknown-elf-objdump -d -j .ramfunc "$elf" | tee evidence/$chip.asm
+              if test "$MODE" = control; then
+                grep -E '__riscv_(save|restore)_' evidence/$chip.asm
+              elif grep -E '__riscv_(save|restore)_' evidence/$chip.asm; then
+                exit 1
+              fi
+            fi
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: maps-${{ matrix.mode }}
+          path: evidence
+          if-no-files-found: error

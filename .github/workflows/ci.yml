@@ -1,16 +1,12 @@
 name: CI Matrix
 
-on:
-  push:
-    branches: [ "master", "release" ]
-  pull_request:
-    branches: [ "master", "release" ]
-  workflow_dispatch:
+on: pull_request
 
 permissions:
   contents: read
 
 env:
+  BUILD_ID: a08c8152c9eb
   # The 2026-12-15 DMD nightly dropped uRT type registration constructors.
   DMD_COMPILER: dmd-2.114.0
 
@@ -185,7 +181,9 @@ jobs:
         run: ./bin/x86_64_linux_unittest/openwatt_test
 
   baremetal:
-    name: baremetal (${{ matrix.platform }}${{ matrix.size_key && format(', {0}', matrix.size_key) || '' }})
+    env:
+      UPLOAD_FIRMWARE: ${{ github.event_name == 'push' }}
+    name: baremetal (${{ join(matrix.targets.*.platform, ', ') }})
     runs-on: ${{ matrix.runner || 'ubuntu-latest' }}
     outputs:
       rb760igs: ${{ steps.measure.outputs.rb760igs }}
@@ -193,57 +191,55 @@ jobs:
       hap-ax2: ${{ steps.measure.outputs.hap-ax2 }}
       bl618: ${{ steps.measure.outputs.bl618 }}
       bl808: ${{ steps.measure.outputs.bl808 }}
-      nicemcu-8720-v1: ${{ steps.measure.outputs.nicemcu-8720-v1 }}
+      rtl8720: ${{ steps.measure.outputs.rtl8720 }}
       rp2350: ${{ steps.measure.outputs.rp2350 }}
       devebox-h7xx-m: ${{ steps.measure.outputs.devebox-h7xx-m }}
       bk7231n: ${{ steps.measure.outputs.bk7231n }}
+      bk7258: ${{ steps.measure.outputs.bk7258 }}
+      bk7239n: ${{ steps.measure.outputs.bk7239n }}
+      bk7238: ${{ steps.measure.outputs.bk7238 }}
+      rp2040: ${{ steps.measure.outputs.rp2040 }}
+      ebyte-nb183: ${{ steps.measure.outputs.ebyte-nb183 }}
     strategy:
       matrix:
-        platform: [bl618, bl808, rtl8720, rp2350, stm32h7, bk7231n, mt7621, ipq4018, ipq6010]
         include:
-          - platform: bl618
+          - group: riscv
+            runner: ubuntu-24.04
+            compiler: ldc-1.43.0
             toolchain: riscv64-unknown-elf
-          - platform: bl808
-            toolchain: riscv64-unknown-elf
-          - platform: mt7621
+            targets:
+              - { platform: bl618 }
+              - { platform: bl808 }
+              - { platform: ch32v307, board: ebyte-nb183 }
+          - group: mt7621
             runner: ubuntu-24.04
             compiler: ldc-1.43.0
             toolchain: mipsel-linux-gnu
             apt_key: mipsel
             packages: gcc-mipsel-linux-gnu meson ninja-build
-            make_args: BOARD=rb760igs
-            build_name: mt7621_rb760igs
-            size_key: rb760igs
-            artifact: rb760igs
-            image: kernel
-          - platform: ipq4018
+            targets:
+              - { platform: mt7621, board: rb760igs, artifact: rb760igs, image: kernel }
+          - group: arm
             toolchain: arm-none-eabi
-            make_args: BOARD=hap-ac2
-            build_name: ipq4018_hap-ac2
-            size_key: hap-ac2
-            artifact: hap-ac2_routerboot
-            image: kernel
-          - platform: ipq6010
+            targets:
+              - { platform: ipq4018, board: hap-ac2, artifact: hap-ac2_routerboot, image: kernel }
+              - { platform: rtl8720, image: km4_image2.bin }
+              - { platform: stm32h7, board: devebox-h7xx-m }
+          - group: ipq6010
             toolchain: aarch64-none-elf
-            make_args: BOARD=hap-ax2
-            build_name: ipq6010_hap-ax2
-            size_key: hap-ax2
-            artifact: hap-ax2_routerboot
-            image: kernel
-          - platform: rtl8720
+            targets:
+              - { platform: ipq6010, board: hap-ax2, artifact: hap-ax2_routerboot, image: kernel }
+          - group: rp2
             toolchain: arm-none-eabi
-            make_args: BOARD=nicemcu-8720-v1
-            build_name: rtl8720_nicemcu-8720-v1
-            size_key: nicemcu-8720-v1
-            image: km4_image2.bin
-          - platform: rp2350
+            targets:
+              - { platform: rp2040, board: rp2-02, key: rp2040, artifact: rp2040 }
+              - { platform: rp2350 }
+          - group: bk7258
             toolchain: arm-none-eabi
-          - platform: stm32h7
-            toolchain: arm-none-eabi
-            make_args: BOARD=devebox-h7xx-m
-            build_name: stm32h7_devebox-h7xx-m
-            size_key: devebox-h7xx-m
-          - platform: bk7231n
+            targets:
+              - { platform: bk7258, image: app.bin }
+              - { platform: bk7239n, image: app.bin }
+          - group: bk7231
             runner: ubuntu-24.04
             toolchain: arm-none-eabi
             packages: gcc-arm-none-eabi picolibc-arm-none-eabi python3.12-venv
@@ -251,10 +247,9 @@ jobs:
             uf_ref: 0eff617610cc97e0d134bb8136cebb518a2a403b
             uf_sha256: de97f124582080a59e2640cf59831fe18562af3779c40325dbd23bd85be5173e
             packer_version: '4.14.4'
-            upload_image: openwatt.bin
-            ota_image: openwatt.rbl
-            # The vendor SDK needs the same C library headers as the firmware.
-            make_args: BK_SDK_ROOT=.beken-sdk BK_TUYA_UF_LIB=.beken-sdk/libtuya_iot.a CC='arm-none-eabi-gcc --specs=picolibc.specs'
+            targets:
+              - { platform: bk7231n, upload: openwatt.bin, ota: openwatt.rbl }
+              - { platform: bk7238, board: xh-wb3s, key: bk7238, artifact: bk7238, upload: openwatt.bin, ota: openwatt.rbl }
       fail-fast: false
     steps:
       - name: Check out repository
@@ -268,27 +263,15 @@ jobs:
         with:
           compiler: ${{ matrix.compiler || 'ldc' }}
 
-      # arm links newlib's libc.a through the gcc-arm-none-eabi-lib alternative, so newlib
-      # is explicit here; its libstdc++-arm-none-eabi-newlib recommend (463MB) is not linked.
-      - name: Install cross toolchain
-        if: matrix.toolchain != 'aarch64-none-elf'
-        uses: ./.github/actions/apt-install
+      - name: Set up cross toolchain
+        uses: ./.github/actions/setup-cross
         with:
-          key: ${{ matrix.apt_key || matrix.toolchain }}
-          packages: ${{ matrix.packages || format('gcc-{0} picolibc-{0}', matrix.toolchain) }}${{ matrix.toolchain == 'arm-none-eabi' && ' libnewlib-arm-none-eabi' || '' }}
-
-      - name: Install ARM64 cross-toolchain
-        if: matrix.toolchain == 'aarch64-none-elf'
-        run: bash third_party/urt/tools/install-aarch64-none-elf.sh
-
-      - name: Setup MIPS sysroot
-        if: matrix.platform == 'mt7621'
-        uses: ./.github/actions/setup-mips-sysroot
-        with:
-          gcc: ${{ matrix.toolchain }}-gcc
+          toolchain: ${{ matrix.toolchain }}
+          apt-key: ${{ matrix.apt_key }}
+          packages: ${{ matrix.packages }}
 
       - name: Setup BK7231N SDK
-        if: matrix.platform == 'bk7231n'
+        if: matrix.group == 'bk7231'
         uses: ./.github/actions/setup-beken-sdk
         with:
           runner-image: ${{ matrix.runner }}
@@ -297,50 +280,39 @@ jobs:
           uf-sha256: ${{ matrix.uf_sha256 }}
           packer-version: ${{ matrix.packer_version }}
 
-      - name: Build and measure image
+      - name: Build and measure firmware
         id: measure
-        shell: bash
         env:
-          TARGET: ${{ matrix.platform }}
-          SIZE_KEY: ${{ matrix.size_key || matrix.platform }}
-          BIN_DIR: bin/${{ matrix.build_name || matrix.platform }}_release
+          TARGETS: ${{ toJSON(matrix.targets) }}
           GCC: ${{ matrix.toolchain }}-gcc
-          BK_PACK_PYTHON: ${{ matrix.platform == 'bk7231n' && '.beken-sdk/pack-venv/bin/python' || 'python3' }}
-        run: |
-          build_log="$RUNNER_TEMP/firmware-build.log"
-          status=0
-          timeout 180 make -j$(nproc) PLATFORM="$TARGET" CONFIG=release ${{ matrix.make_args || '' }} 2>&1 \
-            | tee "$build_log" || status=$?
-          build_failed=false
-          image=(--image "$BIN_DIR/${{ matrix.image || 'fw.bin' }}")
-          if [ "$status" -ne 0 ]; then
-            if [ "$TARGET" != bk7231n ] || [ "$status" -ne 2 ]; then
-              exit "$status"
-            fi
-            # The measurement script recognizes the packer's overflow and rejects other failures.
-            build_failed=true
-            image=()
-          fi
-          ldc_version="$(ldc2 --version | sed -n '1s/.*(\([^)]*\)):.*/\1/p')"
-          test -n "$ldc_version"
-          export TOOLCHAIN="$ldc_version/$("$GCC" -dumpfullversion)"
-          ldc_bin="$(dirname "$(command -v ldc2)")"
-          rdmd --compiler="$ldc_bin/ldmd2" -defaultlib=phobos2-ldc,druntime-ldc \
-            "-L-L$ldc_bin/../lib" tools/binstats.d "$BIN_DIR/openwatt" "${image[@]}" \
-            | python3 tools/size_ledger.py measure "$SIZE_KEY" "$build_failed" "$build_log"
-          if [ "$build_failed" = false ]; then
-            echo "packed=true" >> "$GITHUB_OUTPUT"
-          fi
+        run: python3 .github/build_firmware.py
 
-      - name: Upload firmware
-        if: ${{ github.event_name == 'push' && steps.measure.outputs.packed == 'true' }}
+      - &upload0
+        name: Upload first firmware
+        if: ${{ !cancelled() && env.UPLOAD_FIRMWARE == 'true' && steps.measure.outputs.artifact0 }}
         uses: ./.github/actions/upload-firmware
         with:
-          name: firmware_${{ matrix.artifact || matrix.build_name || matrix.platform }}
-          path: |
-            bin/${{ matrix.build_name || matrix.platform }}_release/${{ matrix.upload_image || matrix.image || 'fw.bin' }}
-            bin/${{ matrix.build_name || matrix.platform }}_release/fw.uf2
-          ota-path: ${{ matrix.ota_image && format('bin/{0}_release/{1}', matrix.build_name || matrix.platform, matrix.ota_image) || '' }}
+          name: ${{ fromJSON(steps.measure.outputs.artifact0).name }}
+          path: ${{ fromJSON(steps.measure.outputs.artifact0).path }}
+          ota-path: ${{ fromJSON(steps.measure.outputs.artifact0).ota }}
+
+      - &upload1
+        name: Upload second firmware
+        if: ${{ !cancelled() && env.UPLOAD_FIRMWARE == 'true' && steps.measure.outputs.artifact1 }}
+        uses: ./.github/actions/upload-firmware
+        with:
+          name: ${{ fromJSON(steps.measure.outputs.artifact1).name }}
+          path: ${{ fromJSON(steps.measure.outputs.artifact1).path }}
+          ota-path: ${{ fromJSON(steps.measure.outputs.artifact1).ota }}
+
+      - &upload2
+        name: Upload third firmware
+        if: ${{ !cancelled() && env.UPLOAD_FIRMWARE == 'true' && steps.measure.outputs.artifact2 }}
+        uses: ./.github/actions/upload-firmware
+        with:
+          name: ${{ fromJSON(steps.measure.outputs.artifact2).name }}
+          path: ${{ fromJSON(steps.measure.outputs.artifact2).path }}
+          ota-path: ${{ fromJSON(steps.measure.outputs.artifact2).ota }}
 
   report-binary-sizes:
     runs-on: ubuntu-latest
@@ -435,7 +407,7 @@ jobs:
           exit 1
 
   cross-esp:
-    name: cross-esp (${{ matrix.target.name }}${{ matrix.target.board && format(', {0}', matrix.target.board) || '' }})
+    name: cross-esp (${{ join(matrix.targets.*.platform, ', ') }})
     runs-on: ubuntu-latest
     timeout-minutes: 40
     outputs:
@@ -446,27 +418,26 @@ jobs:
       wt99p4c5-s1: ${{ steps.measure.outputs.wt99p4c5-s1 }}
     strategy:
       matrix:
-        target:
-          # Where a board ships on the chip, build the board: one job covers the
-          # platform and the deployed configuration.
-          - { name: esp32,    arch: xtensa, board: smartevse-v30, size_key: smart-v30 }                # LX6
-          - { name: esp32-s3, arch: xtensa, board: waveshare-esp32-s3-rs485-can, size_key: waveshare-s3-din, coredump: 1 }  # LX7
-          - { name: esp32-c5, arch: riscv  }
-          - { name: esp32-c6, arch: riscv  }
-          - { name: esp32-p4, arch: riscv, board: wt99p4c5-s1, size_key: wt99p4c5-s1 }  # RV32IMAFDCV
+        include:
+          - arch: xtensa
+            targets:
+              - { platform: esp32, board: smartevse-v30, key: smart-v30 }
+              - { platform: esp32-s3, board: waveshare-esp32-s3-rs485-can, key: waveshare-s3-din, coredump: true }
+          - arch: riscv
+            targets:
+              - { platform: esp32-c5 }
+              - { platform: esp32-c6 }
+              - { platform: esp32-p4, board: wt99p4c5-s1 }
       fail-fast: false
     env:
+      UPLOAD_FIRMWARE: ${{ github.event_name != 'pull_request' }}
+      CHECK_CACHE_OFF: "1"
       IDF_REF: v6.1
-      IDF_TARGETS: ${{ matrix.target.arch == 'xtensa' && 'esp32,esp32s3' || 'esp32c5,esp32c6,esp32p4' }}
+      IDF_TARGETS: ${{ matrix.arch == 'xtensa' && 'esp32,esp32s3' || 'esp32c5,esp32c6,esp32p4' }}
       IDF_CCACHE_ENABLE: 1
       CCACHE_BASEDIR: ${{ github.workspace }}
       CCACHE_COMPILERCHECK: content
-      CCACHE_MAXSIZE: 128M
-      COREDUMP: ${{ matrix.target.coredump || '0' }}
-      # A board selects its own platform; bare platforms build the devkit reference config.
-      MAKE_TARGET: ${{ matrix.target.board && format('BOARD={0}', matrix.target.board) || format('PLATFORM={0}', matrix.target.name) }}
-      BIN_DIR: bin/${{ matrix.target.name }}${{ matrix.target.board && format('_{0}', matrix.target.board) || '' }}_release${{ matrix.target.coredump && '_coredump' || '' }}
-      ARTIFACT: firmware_${{ matrix.target.board || format('{0}_devkit', matrix.target.name) }}${{ matrix.target.coredump && '_coredump' || '' }}
+      CCACHE_MAXSIZE: 384M
     steps:
       - name: Check out repository
         uses: actions/checkout@v5
@@ -478,17 +449,7 @@ jobs:
       - name: Setup LDC
         uses: dlang-community/setup-dlang@v2
         with:
-          compiler: ${{ matrix.target.arch == 'xtensa' && 'ldc-1.42.0' || 'ldc' }}
-
-      - name: Start OpenWatt release compile
-        run: |
-          # The D compiler does not need ESP-IDF to produce the bitcode or object.
-          (
-            status=0
-            timeout 180 make $MAKE_TARGET CONFIG=release || status=$?
-            printf '%s\n' "$status" > "$RUNNER_TEMP/esp-d-build.exit"
-          ) > "$RUNNER_TEMP/esp-d-build.log" 2>&1 < /dev/null &
-          echo "ESP_D_BUILD_PID=$!" >> "$GITHUB_ENV"
+          compiler: ${{ matrix.arch == 'xtensa' && 'ldc-1.42.0' || 'ldc' }}
 
       - name: Setup ESP-IDF
         id: esp-idf
@@ -496,7 +457,7 @@ jobs:
         with:
           ref: ${{ env.IDF_REF }}
           targets: ${{ env.IDF_TARGETS }}
-          llc: ${{ matrix.target.arch == 'xtensa' }}
+          llc: ${{ matrix.arch == 'xtensa' }}
 
       - name: Install ccache
         uses: ./.github/actions/apt-install
@@ -507,7 +468,7 @@ jobs:
       - name: Configure ESP-IDF object cache
         run: |
           echo "CCACHE_DIR=$RUNNER_TEMP/esp-idf-ccache" >> "$GITHUB_ENV"
-          echo "IDF_OBJECT_CACHE=esp-idf-objects-v1-$ImageOS-$ARTIFACT-$IDF_REF-" >> "$GITHUB_ENV"
+          echo "IDF_OBJECT_CACHE=esp-idf-objects-v2-$ImageOS-${{ matrix.arch }}-$IDF_REF-" >> "$GITHUB_ENV"
 
       - name: Restore ESP-IDF objects
         id: idf-objects
@@ -517,36 +478,28 @@ jobs:
           key: ${{ env.IDF_OBJECT_CACHE }}${{ hashFiles('platforms/**/sdkconfig*', 'platforms/**/CMakeLists.txt', 'platforms/esp32-common/*.cmake', 'Makefile', 'features.mk') }}
           restore-keys: ${{ env.IDF_OBJECT_CACHE }}
 
-      - name: Build firmware
-        shell: bash
-        env:
-          ESP_IDF_LLC: ${{ steps.esp-idf.outputs.llc }}
-        run: |
-          status_file="$RUNNER_TEMP/esp-d-build.exit"
-          while [ ! -s "$status_file" ] && kill -0 "$ESP_D_BUILD_PID" 2>/dev/null; do
-            sleep 1
-          done
-          cat "$RUNNER_TEMP/esp-d-build.log"
-          test -s "$status_file"
-          test "$(cat "$status_file")" = 0
-          ccache --zero-stats
-          args=()
-          if [ -n "$ESP_IDF_LLC" ]; then
-            args+=("ESPRESSIF_LLC=$ESP_IDF_LLC")
-          fi
-          make esp-idf-build $MAKE_TARGET CONFIG=release "${args[@]}" 2>&1 | tee "$RUNNER_TEMP/esp-firmware.log"
+      - name: Seed a cold cache from individual ESP targets
+        if: steps.idf-objects.outputs.cache-matched-key == ''
+        uses: ./.github/actions/seed-esp-cache
+        with:
+          targets: ${{ toJSON(matrix.targets) }}
 
-      - name: Measure ESP release
+      - name: Build and measure ESP firmware
         id: measure
         env:
-          TARGET: ${{ matrix.target.size_key || matrix.target.name }}
+          TARGETS: ${{ toJSON(matrix.targets) }}
+          ESP_IDF_LLC: ${{ steps.esp-idf.outputs.llc }}
         run: |
-          ldc_version="$(ldc2 --version | sed -n '1s/.*(\([^)]*\)):.*/\1/p')"
-          test -n "$ldc_version"
-          export TOOLCHAIN="LDC $ldc_version / ESP-IDF ${IDF_REF#v}"
-          log="$RUNNER_TEMP/esp-firmware.log"
-          python3 tools/size_ledger.py measure "$TARGET" false "$log" < "$log"
+          python3 test/test_check_isr_safety.py
+          ccache --zero-stats
+          python3 .github/build_firmware.py
 
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: resident-${{ matrix.arch }}
+          path: audit/
+          if-no-files-found: error
       - name: Report ESP-IDF cache statistics
         if: ${{ !cancelled() && steps.idf-objects.outcome == 'success' }}
         run: ccache --show-stats
@@ -558,15 +511,6 @@ jobs:
           path: ${{ env.CCACHE_DIR }}
           key: ${{ steps.idf-objects.outputs.cache-primary-key }}
 
-      # A _devkit artifact carries the reference-board config; flashing one to a
-      # deployed unit strands it. Board artifacts are the flashable ones.
-      - name: Upload firmware
-        if: ${{ github.event_name != 'pull_request' }}
-        uses: actions/upload-artifact@v6
-        with:
-          name: ${{ env.ARTIFACT }}
-          path: |
-            ${{ env.BIN_DIR }}/openwatt.bin
-            ${{ env.BIN_DIR }}/bootloader.bin
-            ${{ env.BIN_DIR }}/partition-table.bin
-            ${{ env.BIN_DIR }}/ota_data_initial.bin
+      - *upload0
+      - *upload1
+      - *upload2
