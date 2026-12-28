@@ -33,7 +33,7 @@ def sources(directory):
 
 
 def archives(ble):
-    names = ["bk7238-ble"] if ble else ["bk7231n-wifi", "bk7238-wifi"]
+    names = ["bk7238-ble"] if ble else ["bk7231n-wifi", "bk7231n-ble", "bk7238-wifi"]
     lines = (line.split() for name in names for line in (MANIFESTS / f"{name}.sha256").read_text().splitlines())
     return {name: digest for digest, name in lines}
 
@@ -70,7 +70,8 @@ def prepare(cache, ble):
             verify_sources(directory / "beken378")
         for name, expected in archives(ble).items():
             target = libs / name
-            if not hit:
+            # A cache from before this archive was needed lacks it.
+            if not target.exists():
                 with urlopen(f"{url}/{name}", timeout=60) as response:
                     target.write_bytes(response.read())
             if sha256(target.read_bytes()).hexdigest() != expected:

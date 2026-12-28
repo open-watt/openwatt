@@ -34,6 +34,15 @@ ifeq ($(BK7238_BLE),1)
     # 2019LuckyLiu/bk7238_quectel_sdk d266bb9ab06b5d5f9160d84bb6059dc20e465a65, ql_kernel/prebuilds
     BEKEN_VENDOR := $(filter-out %/ble_main.c %/ble_rf_port.c,$(BEKEN_VENDOR))
     BEKEN_LIBS += $(addprefix $(BK7238_BLE_SDK)/,libble.a libble_pub.a)
+endif
+ifeq ($(BK7231N_BLE),1)
+    BEKEN_VENDOR += $(addprefix $(BEKEN_BLE_DIR)/,rwip/src/rwip.c rwip/src/rwble.c driver/rf/rf_xvr.c)
+    BEKEN_LIBS += $(BEKEN_SDK)/lib/libble_bk7231n.a
+    BEKEN_RF_INC += $(addprefix $(BEKEN_BLE)/ble_lib/,ip/ble/ll/src ip/hci/api ip/sch/api modules/aes/api \
+        modules/dbg/api modules/ecc_p256/api modules/h4tl/api) $(BEKEN_BLE_DIR)/rwip/import/reg
+endif
+BEKEN_BLE_ON := $(filter 1,$(BK7238_BLE) $(BK7231N_BLE))
+ifneq ($(BEKEN_BLE_ON),)
     DFLAGS += -d-version=BekenBle -L--wrap=rwip_eif_get -L--wrap=ble_send_msg -L--wrap=platform_reset -L--wrap=os_zalloc
 endif
 BEKEN_LOCAL := sdk_shim.c rw_shim.c rw_ap.c radio_flash.c native/abi.c
@@ -79,13 +88,16 @@ $(BEKEN_OBJS): platforms/bk7231/radio.mk
 	arm-none-eabi-gcc $(BEKEN_FLAGS) -MMD -MP -c $(filter %.c,$^) -o $@
 
 -include $(BEKEN_OBJS:.o=.d)
-BK_BEKEN_LIB := $(BEKEN_OUT)/libbeken$(if $(filter 1,$(BK7238_BLE)),-ble).a
+BK_BEKEN_LIB := $(BEKEN_OUT)/libbeken$(if $(BEKEN_BLE_ON),-ble).a
 # Even cached builds must reject a controller with a different heap or IRQ ABI.
 .PHONY: check-beken-sdk
 check-beken-sdk:
 	cd "$(BEKEN_SDK)/lib" && sha256sum -c "$(abspath platforms/bk7231/$(PLATFORM)-wifi.sha256)"
 ifeq ($(BK7238_BLE),1)
 	cd "$(BK7238_BLE_SDK)" && sha256sum -c "$(abspath platforms/bk7231/bk7238-ble.sha256)"
+endif
+ifeq ($(BK7231N_BLE),1)
+	cd "$(BEKEN_SDK)/lib" && sha256sum -c "$(abspath platforms/bk7231/bk7231n-ble.sha256)"
 endif
 
 $(BEKEN_OBJS) $(BK_BEKEN_LIB): | check-beken-sdk

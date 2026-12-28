@@ -26,7 +26,7 @@ def build(target, jobs, directory):
     if platform in ("bk7258", "bk7239n"):
         args.append("BOARD_APP_BYTES=1880064")
     if platform == "bk7231n":
-        args.append("BK_TUYA_UF_LIB=.beken-sdk/libtuya_iot.a")
+        args.extend(["BK_TUYA_UF_LIB=.beken-sdk/libtuya_iot.a", "BK7231N_BLE=1", "WITH=ble"])
     if platform == "bk7238":
         args.extend(["BK7238_RADIO=1", "BK7238_BLE=1", "WITH=dhcp_server",
                      "MODULES=serial shell gpio ble ip_stack inet udp wifi_sta wifi_ap dhcp_client"])
