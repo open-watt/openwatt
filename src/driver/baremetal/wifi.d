@@ -89,6 +89,7 @@ nothrow @nogc:
     bool sta_started;
     uint sta_connected_seq;
     uint sta_disconnected_seq;
+    bool sta_associated;
     uint ap_started_seq;
     uint ap_stopped_seq;
 
@@ -558,13 +559,23 @@ private:
         final switch (event)
         {
             case WifiEvent.sta_started:         sta_started = true; break;
-            case WifiEvent.sta_stopped:         sta_started = false; break;
+            case WifiEvent.sta_stopped:
+                sta_started = false;
+                sta_associated = false;
+                ++sta_disconnected_seq;
+                break;
             case WifiEvent.sta_start_failed:
                 sta_started = false;
                 schedule_mode_update(getTime() + 1.seconds);
                 break;
-            case WifiEvent.sta_connected:       ++sta_connected_seq; break;
-            case WifiEvent.sta_disconnected:    ++sta_disconnected_seq; break;
+            case WifiEvent.sta_connected:
+                sta_associated = true;
+                ++sta_connected_seq;
+                break;
+            case WifiEvent.sta_disconnected:
+                sta_associated = false;
+                ++sta_disconnected_seq;
+                break;
             case WifiEvent.ap_started:          ++ap_started_seq; break;
             case WifiEvent.ap_stopped:          ++ap_stopped_seq; break;
             case WifiEvent.ap_sta_connected:
