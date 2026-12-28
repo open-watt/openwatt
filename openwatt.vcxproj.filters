@@ -16,6 +16,9 @@
     <Filter Include="src\apps\api">
       <UniqueIdentifier>{8e7eb135-c8b1-4d1c-9b24-0b1b9e1f0f07}</UniqueIdentifier>
     </Filter>
+    <Filter Include="src\apps\adoption">
+      <UniqueIdentifier>{b169308b-432e-4a24-8866-44fe56f9bd81}</UniqueIdentifier>
+    </Filter>
     <Filter Include="src\apps\automation">
       <UniqueIdentifier>{c7a2f1b3-9d64-4e28-8a51-2f6b7c0d9e34}</UniqueIdentifier>
     </Filter>
@@ -88,6 +91,9 @@
     </Filter>
     <Filter Include="src\protocol\gpio">
       <UniqueIdentifier>{8d1f7c1a-433e-4b2e-9a76-5b0c2f9d5a21}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="src\protocol\matter">
+      <UniqueIdentifier>{df3a0528-6149-5c10-ab7f-4416228cf60b}</UniqueIdentifier>
     </Filter>
     <Filter Include="src\protocol\modbus">
       <UniqueIdentifier>{aba64285-47d8-4af3-a4bf-5284dbbeea44}</UniqueIdentifier>
@@ -309,6 +315,9 @@
   <ItemGroup>
     <DCompile Include="src\apps\api\package.d">
       <Filter>src\apps\api</Filter>
+    </DCompile>
+    <DCompile Include="src\apps\adoption\package.d">
+      <Filter>src\apps\adoption</Filter>
     </DCompile>
     <DCompile Include="src\apps\automation\automation.d">
       <Filter>src\apps\automation</Filter>
@@ -600,6 +609,9 @@
     </DCompile>
     <DCompile Include="src\main.d">
       <Filter>src</Filter>
+    </DCompile>
+    <DCompile Include="src\manager\adoption.d">
+      <Filter>src\manager</Filter>
     </DCompile>
     <DCompile Include="src\manager\base.d">
       <Filter>src\manager</Filter>
@@ -960,6 +972,54 @@
     </DCompile>
     <DCompile Include="src\protocol\ip\udp.d">
       <Filter>src\protocol\ip</Filter>
+    </DCompile>
+    <DCompile Include="src\protocol\matter\adoption.d">
+      <Filter>src\protocol\matter</Filter>
+    </DCompile>
+    <DCompile Include="src\protocol\matter\binding.d">
+      <Filter>src\protocol\matter</Filter>
+    </DCompile>
+    <DCompile Include="src\protocol\matter\bluetooth.d">
+      <Filter>src\protocol\matter</Filter>
+    </DCompile>
+    <DCompile Include="src\protocol\matter\btp.d">
+      <Filter>src\protocol\matter</Filter>
+    </DCompile>
+    <DCompile Include="src\protocol\matter\case_.d">
+      <Filter>src\protocol\matter</Filter>
+    </DCompile>
+    <DCompile Include="src\protocol\matter\channel.d">
+      <Filter>src\protocol\matter</Filter>
+    </DCompile>
+    <DCompile Include="src\protocol\matter\controller.d">
+      <Filter>src\protocol\matter</Filter>
+    </DCompile>
+    <DCompile Include="src\protocol\matter\discovery.d">
+      <Filter>src\protocol\matter</Filter>
+    </DCompile>
+    <DCompile Include="src\protocol\matter\fabric.d">
+      <Filter>src\protocol\matter</Filter>
+    </DCompile>
+    <DCompile Include="src\protocol\matter\failure.d">
+      <Filter>src\protocol\matter</Filter>
+    </DCompile>
+    <DCompile Include="src\protocol\matter\im.d">
+      <Filter>src\protocol\matter</Filter>
+    </DCompile>
+    <DCompile Include="src\protocol\matter\onboarding.d">
+      <Filter>src\protocol\matter</Filter>
+    </DCompile>
+    <DCompile Include="src\protocol\matter\package.d">
+      <Filter>src\protocol\matter</Filter>
+    </DCompile>
+    <DCompile Include="src\protocol\matter\pase.d">
+      <Filter>src\protocol\matter</Filter>
+    </DCompile>
+    <DCompile Include="src\protocol\matter\test_device.d">
+      <Filter>src\protocol\matter</Filter>
+    </DCompile>
+    <DCompile Include="src\protocol\matter\tlv.d">
+      <Filter>src\protocol\matter</Filter>
     </DCompile>
     <DCompile Include="src\protocol\modbus\binding.d">
       <Filter>src\protocol\modbus</Filter>

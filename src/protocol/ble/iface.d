@@ -3,6 +3,7 @@ module protocol.ble.iface;
 version (ble):
 
 import urt.array;
+import urt.driver.wpan : num_wpan;
 import urt.endian;
 import urt.lifetime;
 import urt.log;
@@ -172,7 +173,8 @@ enum ble_le_1m_bitrate = 1_000_000;
 
 abstract class BLEInterface : BaseInterface
 {
-    alias Properties = AliasSeq!(Prop!("max-in-flight", max_in_flight));
+    alias Properties = AliasSeq!(Prop!("max-in-flight", max_in_flight),
+                                 Elem!("background-scan", bool, Default!(num_wpan == 0), OnChange!update_scan));
 nothrow @nogc:
 
     ~this() {}
@@ -203,6 +205,79 @@ nothrow @nogc:
 
 
     // API...
+
+    // The radio scans while anybody wants it to. `who` only tells them apart, and must take its want back before it goes.
+    final void want_scan(const(void)* who, bool want)
+    {
+        foreach (i, w; _scan_wants[])
+        {
+            if (w is who)
+            {
+                if (!want)
+                {
+                    _scan_wants.remove(i);
+                    update_scan();
+                }
+                return;
+            }
+        }
+        if (want)
+        {
+            _scan_wants ~= who;
+            update_scan();
+        }
+    }
+
+    // Stops scanning whoever wants it, for something that needs the air more. No time at all ends the pause that `who` made.
+    final void pause_scan(const(void)* who, Duration time)
+    {
+        foreach (i, ref p; _scan_pauses[])
+        {
+            if (p.who is who)
+            {
+                _scan_pauses.remove(i);
+                break;
+            }
+        }
+        if (time > Duration.zero)
+            _scan_pauses ~= ScanPause(who, getTime() + time);
+        update_scan();
+    }
+
+    // While it is, a search hears nothing and a connection should not be started.
+    final bool scan_paused() const
+    {
+        const MonoTime now = getTime();
+        foreach (ref p; _scan_pauses[])
+        {
+            if (now < p.until)
+                return true;
+        }
+        return false;
+    }
+
+    // Has the device been heard? Connecting takes its type of address, which is guessed otherwise.
+    abstract bool has_heard(MACAddress peer) const;
+
+    override void heartbeat(MonoTime now)
+    {
+        update_scan();
+        super.heartbeat(now);
+    }
+
+    final void update_scan()
+    {
+        const bool scan = _can_scan && (_scan_wants.length || prop_read!(BLEInterface, "background-scan")) && !scan_paused;
+        if (scan == _scanning)
+            return;
+        if (scan)
+            _scanning = start_scan();
+        else
+        {
+            _scanning = false;
+            stop_scan();
+        }
+    }
 
     final override void abort(int msg_handle, MessageState reason = MessageState.aborted)
     {
@@ -287,6 +362,8 @@ protected:
     override CompletionStatus shutdown()
     {
         _num_adv_entries = 0;
+        _can_scan = false;
+        _scanning = false;
 
         while (_sessions.length > 0)
             destroy_session(_sessions[0]);
@@ -335,6 +412,17 @@ protected:
     // to fail the frame.
     abstract bool submit_frame(QueuedFrame* frame);
 
+    // Backend hooks: a scan that did not start is tried again on the heartbeat.
+    abstract bool start_scan();
+    abstract void stop_scan();
+
+    // For the backend, once its radio is up. shutdown() ends it.
+    final void allow_scan()
+    {
+        _can_scan = true;
+        update_scan();
+    }
+
     // Backend hook: false when the backend can't accept further submissions
     // right now; dequeueing pauses until capacity frees up.
     bool submit_capacity()
@@ -359,6 +447,12 @@ protected:
         MonoTime send_time;
     }
 
+    struct ScanPause
+    {
+        const(void)* who;
+        MonoTime until;
+    }
+
     struct AdvEntry
     {
         MACAddress advertiser;
@@ -366,6 +460,10 @@ protected:
     }
 
     ubyte _max_in_flight = 4;
+    bool _can_scan;
+    bool _scanning;
+    Array!(const(void)*) _scan_wants;
+    Array!ScanPause _scan_pauses;
 
     Array!(BLESession*) _sessions;
 
@@ -615,4 +713,84 @@ struct BLESession
         }
         return null;
     }
+}
+
+
+unittest
+{
+    static final class TestRadio : BLEInterface
+    {
+    nothrow @nogc:
+        enum type_name = "test-ble";
+        enum path = "/interface/test-ble";
+
+        bool fail_start;
+        uint starts, stops;
+
+        this(CID id, ObjectFlags flags = ObjectFlags.none)
+        {
+            super(collection_type_info!TestRadio, id, flags);
+        }
+
+        ~this() {}
+
+        override bool has_heard(MACAddress) const
+            => false;
+
+    protected:
+        override bool start_scan()
+        {
+            ++starts;
+            return !fail_start;
+        }
+
+        override void stop_scan()
+        {
+            ++stops;
+        }
+
+        override bool submit_frame(QueuedFrame*)
+            => false;
+    }
+
+    TestRadio radio = alloc!TestRadio(CID(1));
+    scope(exit) free(radio);
+    int a, b;
+    radio.prop_write!(BLEInterface, "background-scan")(false);
+    radio.want_scan(&a, true);
+    assert(!radio._scanning, "the radio is not up");
+
+    radio.allow_scan();
+    assert(radio._scanning && radio.starts == 1);
+    radio.want_scan(&a, true);
+    radio.want_scan(&b, true);
+    radio.want_scan(&a, false);
+    assert(radio._scanning && radio.stops == 0);
+    radio.want_scan(&b, false);
+    radio.want_scan(&b, false);
+    assert(!radio._scanning && radio.stops == 1);
+
+    radio.prop_write!(BLEInterface, "background-scan")(true);
+    assert(radio._scanning);
+    radio.pause_scan(&a, 60.seconds);
+    radio.pause_scan(&b, 60.seconds);
+    radio.pause_scan(&b, Duration.zero);
+    assert(!radio._scanning && radio.scan_paused);
+    radio.want_scan(&a, true);
+    radio.heartbeat(getTime());
+    assert(!radio._scanning);
+
+    radio.fail_start = true;
+    radio.pause_scan(&a, Duration.zero);
+    assert(!radio._scanning);
+    radio.fail_start = false;
+    radio.heartbeat(getTime());
+    assert(radio._scanning);
+
+    // what was wanted outlives a restart of the radio
+    radio.prop_write!(BLEInterface, "background-scan")(false);
+    radio.shutdown();
+    assert(!radio._scanning);
+    radio.allow_scan();
+    assert(radio._scanning);
 }

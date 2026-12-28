@@ -90,6 +90,9 @@ nothrow @nogc:
         super.service();
     }
 
+    override bool has_heard(MACAddress peer) const
+        => (peer in _addr_types) !is null;
+
 protected:
 
     override bool validate() const
@@ -119,8 +122,7 @@ protected:
 
         _active_radios[_port] = this;
 
-        BLEScanConfig scan_cfg;
-        ble_scan_start(_ble, scan_cfg);
+        allow_scan();
 
         log.info("BLE started on interface '", name, "'");
         return CompletionStatus.complete;
@@ -145,6 +147,19 @@ protected:
         _emu_responses.clear();
 
         return super.shutdown();
+    }
+
+    override bool start_scan()
+    {
+        if (_pending_connect_tag >= 0)
+            return false;       // the radio can't start both
+        BLEScanConfig cfg;
+        return ble_scan_start(_ble, cfg).succeeded;
+    }
+
+    override void stop_scan()
+    {
+        ble_scan_stop(_ble);
     }
 
     override bool submit_capacity()

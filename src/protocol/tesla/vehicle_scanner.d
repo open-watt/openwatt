@@ -72,12 +72,7 @@ nothrow @nogc:
     {
         if (_iface is value)
             return;
-        if (_subscribed)
-        {
-            _iface.unsubscribe(&incoming_packet);
-            _iface.unsubscribe(&iface_state_change);
-            _subscribed = false;
-        }
+        unsubscribe_iface();
         _iface = value;
         mark_set!(typeof(this), "iface")();
         restart();
@@ -199,6 +194,7 @@ protected:
             _iface.subscribe(&incoming_packet, filter);
             _iface.subscribe(&iface_state_change);
             _subscribed = true;
+            dyn_cast!BLEInterface(_iface.get).want_scan(cast(void*)this, true);
 
             version (DebugTeslaScanner)
                 log.trace("scanner subscribed to BLE adverts on '", _iface.get.name[], "', watching ", _vins.length, " VIN(s)");
@@ -209,12 +205,7 @@ protected:
 
     override CompletionStatus shutdown()
     {
-        if (_subscribed)
-        {
-            _iface.unsubscribe(&incoming_packet);
-            _iface.unsubscribe(&iface_state_change);
-            _subscribed = false;
-        }
+        unsubscribe_iface();
 
         // Sessions hold a back-reference to us, so they cannot outlive us.
         foreach (s; Collection!TeslaVehicleSession().values)
@@ -326,6 +317,16 @@ private:
     ObjectRef!Secret _secret;
     Array!VinEntry _vins;
     bool _subscribed;
+
+    void unsubscribe_iface()
+    {
+        if (!_subscribed)
+            return;
+        _subscribed = false;
+        _iface.unsubscribe(&incoming_packet);
+        _iface.unsubscribe(&iface_state_change);
+        dyn_cast!BLEInterface(_iface.get).want_scan(cast(void*)this, false);
+    }
 
     void incoming_packet(const(Packet)* p, BaseInterface, PacketDirection, void*)
     {

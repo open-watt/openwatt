@@ -767,14 +767,19 @@ configuration starts `OpenWatt-BK9231N` at `192.168.4.1` with DHCP. Build with
 
 ### `/interface/ble`
 
-A BLE interface is one Bluetooth LE radio. It scans continuously while running,
-feeding discovered advertisements to `/protocol/ble/device/print`, and carries
-connections opened by `/protocol/ble/client` entries.
+A BLE interface is one Bluetooth LE radio. It scans for advertisements, which feed
+`/protocol/ble/device/print`, and carries connections opened by
+`/protocol/ble/client` entries.
 
 | Property | Access | Values | Default | Description |
 | --- | --- | --- | --- | --- |
 | `port` | read/write | `0` to radio count | `0` | Platform radio index. |
 | `max-in-flight` | read/write | `1` to `255` | `4` | Concurrent unacknowledged frames; must be non-zero. |
+| `background-scan` | read/write | `yes`/`no` | `yes`, but `no` on boards with an 802.15.4 radio | Scan all the time. With `no`, the radio scans only while something needs it: a client looking for its peer, a Matter node looking for its device, or a Tesla vehicle scanner. |
+
+The ESP32-C5 and C6 have one radio for Bluetooth, Thread, Zigbee and WiFi, and lose
+many Thread frames while they scan. A Tesla vehicle scanner keeps them scanning, and
+`/protocol/ble/device/print` shows only what they heard while something needed it.
 
 ### `/interface/ethernet`
 
@@ -1196,6 +1201,34 @@ every `debounce`.
 - PWM blocks: ESP32 LEDC, RP2350 slices, STM32 TIM1-4 and TIM8, and the BL808's two PWM blocks.
   The MT7621 has none.
 
+### `/binding/matter`
+
+Presents a `/protocol/matter/node` as a device. It subscribes to the node, so changes arrive as they
+happen, and setting a writable element sends the matching command. Each endpoint of the node becomes a
+component; its number is added to the name from endpoint 2 on, as in `switch2`.
+
+| Property | Values | Default | Description |
+| --- | --- | --- | --- |
+| `node` | node name | required | The node to present. A node has one binding. |
+| `device` | device id | required | The device to create or add to. |
+
+| Component | Elements | From |
+| --- | --- | --- |
+| `light` | `switch`, `level`, `cct` (all writable) | On/Off, Level Control and Color Control, on a light |
+| `switch` | `switch` (writable) | On/Off, on anything else |
+| `contact` | `open` | Boolean State, on a contact sensor |
+| `sensor` | `temperature`, `humidity`, `illuminance`, `occupied` | the measurement clusters |
+| `battery` | `soc` | Power Source |
+| `meter` | `voltage`, `current`, `power`, `frequency`, `import`, `export` | the electrical measurement clusters |
+| `hvac` | `temperature`, `target_temperature` (writable; the heating setpoint) | Thermostat |
+| `shutter` | `position`, `target_position` (writable); 0% is open | Window Covering |
+
+Other attributes are read with `/protocol/matter/read`.
+
+```
+/binding/matter/add name=lamp node=lamp device=lamp
+```
+
 ### `/binding/obd`
 
 An OBD binding polls a vehicle through an OBD interface and materialises the
@@ -1324,7 +1357,8 @@ stops advertising, so it leaves this list while a client holds it.
 
 ### `/protocol/ble/client`
 
-A BLE client is one GATT connection to a peer device. It connects on startup and
+A BLE client is one GATT connection to a peer device. It connects on startup, after
+listening up to 10 seconds for a peer that the radio has not heard yet, and
 completes service and characteristic discovery before reporting `Running`, so a
 running client always has a populated attribute table.
 
@@ -1376,6 +1410,23 @@ service 0000FFF0-0000-1000-8000-00805F9B34FB  handles 0x0008-0xFFFF
   VALUE   DECL    CCCD    PROPS     UUID
   0x000A  0x0009  0x000B  --CWN---  0000FFF1-0000-1000-8000-00805F9B34FB
   0x000D  0x000C  -       --CW----  0000FFF2-0000-1000-8000-00805F9B34FB
+```
+
+### `/protocol/mdns/browse`
+
+`/protocol/mdns/browse type=<service> interface=<interface> [timeout=<duration>]` lists the instances
+of a DNS-SD service type, given without `.local`.
+
+Each record prints as it arrives, with its name, remaining lifetime in seconds, type and value. A
+lifetime of `0` means the record is being withdrawn. Records a device adds to its reply are shown as
+well, so one browse often gives the host, port and addresses too. Repeated answers print again.
+
+The command ends after `timeout`, which defaults to `3s`. `timeout=0s` keeps listening until Ctrl+C.
+It needs a running `/protocol/mdns/server` that covers the interface, and waits until the timeout if
+there is none. This device's own services are not shown.
+
+```
+/protocol/mdns/browse type=_matterc._udp interface=eth0
 ```
 
 ### `/protocol/ip/*`
@@ -1619,6 +1670,55 @@ the previous one. Use `min` for minutes (`30min`); a bare `m` suffix denotes met
 /protocol/ip/pool6/add name=site prefix=2001:db8:40::/56
 /protocol/ip/ra/add name=lan interface=eth1 pool=site dns="2001:db8:40::53"
 ```
+
+### `/protocol/matter/*`
+
+OpenWatt as a Matter controller: it adds devices to a fabric of its own over IPv6, and reads, writes
+and commands them. The device must be in pairing mode, and either on the network already or a Thread
+device in reach of Bluetooth. The maker's certificate in the device is not checked, so pair only
+devices you hold.
+
+`/protocol/matter/controller` owns the fabric and UDP port 5540:
+
+| Property | Values | Default | Description |
+| --- | --- | --- | --- |
+| `secret` | `/secret` name | required | Every key of the fabric is made from its password, which must be stored as plain text and have 16 characters or more. Whoever has the password controls the devices, and changing it loses them all until they are reset and paired again. |
+| `interface` | interface name | | The network to find devices on by mDNS. Needs a running `/protocol/mdns/server` that covers it. |
+| `bluetooth` | interface name | | The Bluetooth interface to reach devices through that have no network yet. |
+
+`/protocol/matter/node` is a device on the fabric:
+
+| Property | Values | Default | Description |
+| --- | --- | --- | --- |
+| `controller` | controller name | required | The fabric that the device belongs to. |
+| `address` | `"[address%interface]:port"` | | The device's IPv6 address, in quotes. A link-local address needs the interface. The port is 5540 if left out. Leave the address out to find the device each time on the controller's `interface`, by its setup code until it has joined. |
+| `code` | string | | The setup code: 11 or 21 digits, or the text of the QR code (`MT:...`), in quotes. It is cleared once the device has joined. |
+| `network` | `/secret` name | | The Thread network to add the device to, for a device that has none. The secret holds the network's active dataset in hex digits, and allows the `thread` service. The device is paired over the controller's `bluetooth`, joins the network, and must then be found on the controller's `interface` through the network's border router. Not used once the device has joined. |
+| `node-id` | number | | The device's identifier on the fabric, set when it joins. Save the configuration then: without it the device has to be reset and paired again. |
+| `last-failure` | read-only | | Why the device could not be reached, kept while the next attempt runs. A search that finds nothing does not replace what went wrong with the device itself. Empty once the node is running. |
+
+| Command | Description |
+| --- | --- |
+| `/protocol/matter/read node=<name> [endpoint=] [cluster=] [attribute=]` | Print attributes as `endpoint/cluster/attribute = value`. What is left out matches everything. |
+| `/protocol/matter/write node=<name> endpoint= cluster= attribute= value= [signed=yes]` | Write one attribute. Set `signed` when the attribute is a signed number, such as a temperature. |
+| `/protocol/matter/invoke node=<name> endpoint= cluster= command= [signed=yes] [<field>...]` | Send a command, with its fields in order. `signed` makes its whole numbers signed. |
+
+```
+/secret/add name=fabric password="a long password of your own"
+/protocol/mdns/server/add name=local
+/protocol/matter/controller/add name=home secret=fabric interface=eth0
+/protocol/matter/node/add name=lamp controller=home code="3497-011-2332"
+/protocol/matter/invoke node=lamp endpoint=1 cluster=6 command=2
+/protocol/matter/read node=lamp endpoint=1 cluster=6 attribute=0
+```
+
+A Thread device that is new, or has been reset, is given a network as it is paired:
+
+```
+/protocol/matter/controller/set home bluetooth=ble1
+/protocol/matter/node/add name=switch controller=home code="3497-011-2332" network=mesh
+```
+
 ### Linux kernel data plane (`/system/linux`, `/system/netlink`)
 
 Linux builds without the in-tree IP stack let the kernel forward. OpenWatt mirrors its
@@ -1770,6 +1870,29 @@ then explicitly reset. Reset restarts the session and discards pending controls.
 
 Encrypted vehicle responses remain required. Legacy firmware support requires
 development and acceptance testing with an old offline car.
+
+### `/apps/adoption`
+
+Adds a device that needs something done before it can be used, such as pairing. The commands that
+create the device are then run, and saved to `conf/adopt.d/<device>.conf`, which runs at every start.
+Delete the file to forget the device. `/system/config save` also writes what these files created, so
+do not use both.
+
+| Command | Arguments | Description |
+| --- | --- | --- |
+| `kinds` | | List the kinds of device that can be added, with the arguments each takes. Optional ones are in brackets. |
+| `add` | `<kind> [code=] [network=] [address=] [via=] [device=]` | Start adding a device, one at a time. `via` names the interface or controller to use when there is a choice. `device` is a name of up to 32 letters, digits, `_` and `-`; one is made up if left out. |
+| `print` | | Show how the last `add` is going. `error` tells why it ended. A device that is not found is looked for until a time limit, so it can be switched on after `add`. |
+| `stop` | | Give up on the device being added. |
+
+| Kind | Arguments |
+| --- | --- |
+| `matter` | `code` is the setup code. `network` is the `/secret` of the Thread network to put the device on. `address` is used only for pairing. `via` is a `/protocol/matter/controller`, which must have an `interface`. |
+
+```
+/apps/adoption/add matter code="3497-011-2332" device=lamp
+/apps/adoption/print
+```
 
 ### `/apps/energy/appliance`
 
