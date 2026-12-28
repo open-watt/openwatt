@@ -194,12 +194,13 @@ jobs:
       bl618: ${{ steps.measure.outputs.bl618 }}
       bl808: ${{ steps.measure.outputs.bl808 }}
       nicemcu-8720-v1: ${{ steps.measure.outputs.nicemcu-8720-v1 }}
+      rp2-02: ${{ steps.measure.outputs.rp2-02 }}
       rp2350: ${{ steps.measure.outputs.rp2350 }}
       devebox-h7xx-m: ${{ steps.measure.outputs.devebox-h7xx-m }}
       bk7231n: ${{ steps.measure.outputs.bk7231n }}
     strategy:
       matrix:
-        platform: [bl618, bl808, rtl8720, rp2350, stm32h7, bk7231n, mt7621, ipq4018, ipq6010]
+        platform: [bl618, bl808, rtl8720, rp2040, rp2350, stm32h7, bk7231n, mt7621, ipq4018, ipq6010]
         include:
           - platform: bl618
             toolchain: riscv64-unknown-elf
@@ -236,6 +237,11 @@ jobs:
             build_name: rtl8720_nicemcu-8720-v1
             size_key: nicemcu-8720-v1
             image: km4_image2.bin
+          - platform: rp2040
+            toolchain: arm-none-eabi
+            make_args: BOARD=rp2-02
+            build_name: rp2040_rp2-02
+            size_key: rp2-02
           - platform: rp2350
             toolchain: arm-none-eabi
           - platform: stm32h7
@@ -321,6 +327,9 @@ jobs:
             build_failed=true
             image=()
           fi
+          if [ "$TARGET" = rp2040 ]; then
+            python3 third_party/urt/platforms/rp2350/boot2_crc.py --check "$BIN_DIR/fw.bin"
+          fi
           ldc_version="$(ldc2 --version | sed -n '1s/.*(\([^)]*\)):.*/\1/p')"
           test -n "$ldc_version"
           export TOOLCHAIN="$ldc_version/$("$GCC" -dumpfullversion)"
@@ -331,6 +340,17 @@ jobs:
           if [ "$build_failed" = false ]; then
             echo "packed=true" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Check RP2-02 FreeRTOS startup and size
+        if: matrix.platform == 'rp2040'
+        shell: bash
+        run: |
+          test -z "${FREERTOS_KERNEL:-}"
+          if compgen -G 'third_party/urt/obj/FreeRTOS-Kernel-*'; then exit 1; fi
+          timeout 180 make -j$(nproc) BOARD=rp2-02 CONFIG=release OS=freertos
+          bin=bin/rp2040_freertos_rp2-02_release
+          python3 third_party/urt/platforms/rp2350/boot2_crc.py --check "$bin/fw.bin"
+          python3 test/rp2040_freertos.py "$bin" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Upload firmware
         if: ${{ github.event_name == 'push' && steps.measure.outputs.packed == 'true' }}
