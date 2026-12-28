@@ -1,0 +1,84 @@
+name: BLE linked sizes
+on:
+  push:
+    branches: [ow/ble-size-bench]
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: ${{ matrix.runner || 'ubuntu-latest' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        rev: [1162cb9154208a783737a98842bf111a8d72ef06, 264dd421ea5de62cadd9e7b5878b61895082aa4e]
+        platform: [bl808, mt7621, ipq4018]
+        include:
+          - platform: bl808
+            toolchain: riscv64-unknown-elf
+          - platform: mt7621
+            runner: ubuntu-24.04
+            compiler: ldc-1.43.0
+            toolchain: mipsel-linux-gnu
+            apt_key: mipsel
+            packages: gcc-mipsel-linux-gnu meson ninja-build
+            make_args: BOARD=rb760igs
+            build_name: mt7621_rb760igs
+            size_key: rb760igs
+            artifact: rb760igs
+            image: kernel
+          - platform: ipq4018
+            toolchain: arm-none-eabi
+            make_args: BOARD=hap-ac2
+            build_name: ipq4018_hap-ac2
+            size_key: hap-ac2
+            artifact: hap-ac2_routerboot
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ matrix.rev }}
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Setup LDC
+        uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ${{ matrix.compiler || 'ldc' }}
+
+      # arm links newlib's libc.a through the gcc-arm-none-eabi-lib alternative, so newlib
+      # is explicit here; its libstdc++-arm-none-eabi-newlib recommend (463MB) is not linked.
+      - name: Install cross toolchain
+        if: matrix.toolchain != 'aarch64-none-elf'
+        uses: ./.github/actions/apt-install
+        with:
+          key: ${{ matrix.apt_key || matrix.toolchain }}
+          packages: ${{ matrix.packages || format('gcc-{0} picolibc-{0}', matrix.toolchain) }}${{ matrix.toolchain == 'arm-none-eabi' && ' libnewlib-arm-none-eabi' || '' }}
+
+      - name: Install ARM64 cross-toolchain
+        if: matrix.toolchain == 'aarch64-none-elf'
+        run: bash third_party/urt/tools/install-aarch64-none-elf.sh
+
+      - name: Setup MIPS sysroot
+        if: matrix.platform == 'mt7621'
+        uses: ./.github/actions/setup-mips-sysroot
+        with:
+          gcc: ${{ matrix.toolchain }}-gcc
+      - name: Compare linked symbols
+        shell: bash
+        env:
+          ELF: bin/${{ matrix.build_name || matrix.platform }}_release/openwatt
+          CROSS: ${{ matrix.toolchain }}
+        run: |
+          timeout 300 make -j$(nproc) PLATFORM=${{ matrix.platform }} CONFIG=release ${{ matrix.make_args || '' }} > build.log 2>&1 || { tail -30 build.log; exit 1; }
+          git rev-parse HEAD > revision.txt
+          git -C third_party/urt rev-parse HEAD >> revision.txt
+          "$CROSS-size" -A "$ELF" > sections.txt
+          "$CROSS-nm" -S --size-sort --defined-only "$ELF" > symbols.txt
+          test -s symbols.txt
+      - uses: actions/upload-artifact@v6
+        with:
+          name: symbols-${{ matrix.platform }}-${{ matrix.rev }}
+          path: |
+            revision.txt
+            sections.txt
+            symbols.txt
