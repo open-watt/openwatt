@@ -46,6 +46,7 @@ enum NDOption : ubyte
     prefix_info      = 3,
     redirected_hdr   = 4,
     mtu              = 5,
+    route_info       = 24,
 }
 
 
@@ -234,6 +235,12 @@ void on_router_advert(ref IPStack stack, ref const IPv6Header ip, const(ubyte)[]
                 if (length == 32)
                     ra_prefix(stack, station, options[0 .. 32], now);
                 break;
+            case NDOption.route_info:
+                uint lifetime;
+                IPv6NetworkAddress destination;
+                if (read_route_info(options[0 .. length], destination, lifetime))
+                    ra_route(station, destination, router, lifetime, now);
+                break;
             default:
                 break;
         }
@@ -345,6 +352,7 @@ private:
 enum ubyte max_rtr_solicitations     = 3;
 enum Duration rtr_solicitation_interval = 4.seconds;
 enum Duration dad_window             = 1.seconds;
+enum size_t max_routes               = 16;
 enum uint max_lifetime_s             = 0x00FF_FFFF;     // clamp; routers re-advertise long before this
 enum Duration valid_floor            = 7200.seconds;    // RFC 4862 5.5.3(e): unauthenticated RAs cannot cut below this
 
@@ -427,8 +435,10 @@ void send_router_solicit(EthernetStation iface, IPv6Addr source)
 
 void ra_route(EthernetStation iface, IPv6NetworkAddress destination, IPv6Addr gateway, uint lifetime, MonoTime now)
 {
+    size_t learned;
     foreach (i, ref state; _slaac_routes[])
     {
+        learned += state.destination.prefix_len && state.gateway != IPv6Addr.any;
         if (state.destination != destination || state.gateway != gateway || state.iface.get !is iface)
             continue;
         if (lifetime == 0)
@@ -443,6 +453,12 @@ void ra_route(EthernetStation iface, IPv6NetworkAddress destination, IPv6Addr ga
     }
     if (lifetime == 0)
         return;
+    // each is an object, and any host on the link can advertise; default and on-link routes always fit
+    if (learned >= max_routes && destination.prefix_len && gateway != IPv6Addr.any)
+    {
+        log.warning("ignoring an advertised route: too many already");
+        return;
+    }
 
     SlaacRoute state;
     state.destination = destination;
@@ -459,7 +475,7 @@ void ra_route(EthernetStation iface, IPv6NetworkAddress destination, IPv6Addr ga
     if (gateway == IPv6Addr.any)
         log.info("on-link ", destination, " on ", iface.name, " (lifetime ", lifetime, "s)");
     else
-        log.info("default route via ", gateway, " on ", iface.name, " (lifetime ", lifetime, "s)");
+        log.info("route to ", destination, " via ", gateway, " on ", iface.name, " (lifetime ", lifetime, "s)");
 }
 
 IPv6Route create_slaac_route(EthernetStation iface, IPv6NetworkAddress destination, IPv6Addr gateway)
@@ -477,18 +493,38 @@ void remove_slaac_route(size_t index)
     _slaac_routes.removeSwapLast(index);
 }
 
+bool read_prefix(const(ubyte)* address, ubyte length, out IPv6NetworkAddress prefix)
+{
+    if (length > 128)
+        return false;
+    prefix = IPv6NetworkAddress(load_ipv6_address(address), length);
+    prefix.addr = prefix.get_network;
+    return !prefix.addr.is_link_local && !prefix.addr.is_multicast;
+}
+
+// RFC 4191 2.3
+bool read_route_info(const(ubyte)[] option, out IPv6NetworkAddress destination, out uint lifetime)
+{
+    size_t given = option.length - 8;
+    if (given * 8 < option[2] || given > 16)
+        return false;
+    // TODO: honour the preference between two routers for one destination; the reserved value voids the option
+    if ((option[3] & 0x18) == 0x10)
+        return false;
+    align(ushort.sizeof) ubyte[16] prefix = 0;
+    prefix[0 .. given] = option[8 .. $];
+    lifetime = min(option[4 .. 8].bigEndianToNative!uint, max_lifetime_s);
+    return read_prefix(prefix.ptr, option[2], destination);
+}
+
 void ra_prefix(ref IPStack stack, EthernetStation iface, const(ubyte)[] option, MonoTime now)
 {
-    ubyte prefix_length = option[2];
     ubyte flags = option[3];
     // Ethernet frames can leave these fields two bytes off a word boundary.
     uint valid = bigEndianToNative!uint(option[4 .. 8]);
     uint preferred = bigEndianToNative!uint(option[8 .. 12]);
-    if (prefix_length > 128 || preferred > valid)
-        return;
-    IPv6NetworkAddress prefix = IPv6NetworkAddress(load_ipv6_address(option.ptr + 16), prefix_length);
-    prefix.addr = prefix.get_network;
-    if (prefix.addr.is_link_local || prefix.addr.is_multicast)
+    IPv6NetworkAddress prefix;
+    if (preferred > valid || !read_prefix(option.ptr + 16, option[2], prefix))
         return;
     if (valid > max_lifetime_s)
         valid = max_lifetime_s;
@@ -887,4 +923,24 @@ unittest
     options[16] = NDOption.source_link_addr;
     assert(!valid_options(options[]));
     assert(find_option(options[], NDOption.target_link_addr) == mac.b[]);
+
+    // a route is given in as many eights as its prefix needs, or more
+    ubyte[24] route = [NDOption.route_info, 2, 64, 0, 0, 0, 7, 8, 0xFD, 0, 0, 1, 0, 2, 0, 3, 0xFF, 0, 0, 0, 0, 0, 0, 0];
+    IPv6NetworkAddress destination;
+    uint lifetime;
+    foreach (length; 0 .. 3)
+    {
+        bool whole = length > 0;
+        assert(read_route_info(route[0 .. 8 + length * 8], destination, lifetime) == whole);
+        if (whole)
+            assert(destination == IPv6NetworkAddress(IPv6Addr(0xFD00, 1, 2, 3, 0, 0, 0, 0), 64) && lifetime == 0x708);
+    }
+    route[2] = 0;
+    route[4] = 0xFF;
+    assert(read_route_info(route[0 .. 8], destination, lifetime) && destination.prefix_len == 0 && lifetime == max_lifetime_s);
+    route[2] = 129;
+    assert(!read_route_info(route[], destination, lifetime));
+    route[2] = 64;
+    route[3] = 0x10;
+    assert(!read_route_info(route[], destination, lifetime));
 }
