@@ -1787,6 +1787,15 @@ Step 5 boxed the clean modules and compiles all of `src/`; these are what it lef
 - **Fabric and control halves share a module**: modbus (`iface`, `message` vs `binding`, `sunspec`),
   zigbee (`iface`, `aps`, `coordinator` vs `zcl`, `zdo`) and ble (link layer vs GATT and Tesla) each
   box as one key, so a radio coprocessor cannot take the fabric half alone.
+- **Firewall rule engine follow-ups** (`router/firewall/`): the engine compiles and evaluates
+  `/firewall/rule` but no bridge or IP hook calls `run` yet.
+  - `protocol/ip/firewall.d` now reads as placed under the `firewall` key by its basename while boxed
+    `ip_stack`; `modlint --report` lists it. Rename the file or fold its hooks into the engine.
+  - `reset` of an integer property declared with `Prop!` does not write a default: the property's
+    default is not a number, so the setter refuses it and the old value stays while the property is
+    marked unset. Seen on the rule's `order`; every `Prop!` integer property shares the path.
+  - A derived property named `type` is shadowed by `BaseObject`'s read-only `type` and can be neither
+    set nor exported, which is why the rule's field is `frame-type`; `DHCPOption.type` is affected.
 
 ## Infrastructure
 

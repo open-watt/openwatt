@@ -35,6 +35,7 @@ $(call module, ecdsa,         )
 
 $(call module, bridge,        )
 $(call module, vlan,          )
+$(call module, firewall,      )
 $(call module, rdp,           udp)
 $(call module, pcap_binary,   )
 $(call module, pcap_cli,      )
