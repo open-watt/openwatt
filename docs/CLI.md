@@ -1104,6 +1104,9 @@ A WLAN interface is one station association bound to a WiFi radio. Built with th
 | `rssi` | read-only | dBm | `0` | Received signal strength; `0` means unavailable. |
 | `signal-quality` | read-only | `0` to `100` | `0` | Normalized signal quality. |
 
+A `secret` that does not exist, has no usable password or is not enabled for the `wifi` service keeps
+the interface from starting, rather than joining as if the network were open. `status` says which it is.
+
 ### `/interface/xram`
 
 A raw-frame link to the other core of a BL808, over a pair of frame rings in the cores' shared XRAM
