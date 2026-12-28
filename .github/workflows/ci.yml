@@ -435,7 +435,6 @@ jobs:
       fail-fast: false
     env:
       UPLOAD_FIRMWARE: ${{ github.event_name != 'pull_request' }}
-      IDF_REF: v6.1
       IDF_TARGETS: ${{ matrix.arch == 'xtensa' && 'esp32,esp32s3' || 'esp32c5,esp32c6,esp32p4' }}
       IDF_CCACHE_ENABLE: 1
       CCACHE_BASEDIR: ${{ github.workspace }}
@@ -448,7 +447,7 @@ jobs:
           submodules: recursive
           fetch-depth: 1
 
-      # Xtensa passes LDC bitcode to esp-clang's llc, which uses LLVM 21 in IDF v6.1.
+      # Xtensa passes LDC bitcode to esp-clang's llc, which uses LLVM 21 in the pinned IDF.
       - name: Setup LDC
         uses: dlang-community/setup-dlang@v2
         with:
@@ -458,15 +457,14 @@ jobs:
         id: esp-idf
         uses: ./.github/actions/setup-esp-idf
         with:
-          ref: ${{ env.IDF_REF }}
           targets: ${{ env.IDF_TARGETS }}
           llc: ${{ matrix.arch == 'xtensa' }}
 
-      - name: Install ccache
+      - name: Install ESP build tools
         uses: ./.github/actions/apt-install
         with:
-          key: ccache
-          packages: ccache
+          key: ccache-lld
+          packages: ccache lld
 
       - name: Configure ESP-IDF object cache
         run: |

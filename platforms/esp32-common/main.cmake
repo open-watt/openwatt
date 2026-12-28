@@ -15,7 +15,7 @@ set(URT_INTERNAL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../third_party/urt/src/u
 set(MAIN_PRIV_REQUIRES esp_hal_uart esp_rom esp_event esp_timer esp_driver_gpio esp_driver_ledc
                        esp_driver_gptimer esp_adc driver nvs_flash mbedtls app_update)
 list(APPEND MAIN_PRIV_REQUIRES esp_driver_i2c)
-list(APPEND MAIN_PRIV_REQUIRES esp_driver_spi)
+list(APPEND MAIN_PRIV_REQUIRES esp_driver_spi esp_psram)
 list(APPEND MAIN_PRIV_REQUIRES esp_driver_sdmmc)
 if(NOT OW_NO_WIFI)
     list(APPEND MAIN_PRIV_REQUIRES esp_wifi)
@@ -52,6 +52,11 @@ idf_component_register(SRCS ${ESP32_SYS_SOURCES}
                        INCLUDE_DIRS ""
                        PRIV_REQUIRES ${MAIN_PRIV_REQUIRES}
                        WHOLE_ARCHIVE)
+
+file(SHA256 "${IDF_PATH}/components/esp_driver_spi/src/gpspi/spi_common.c" spi_hash)
+if(NOT spi_hash STREQUAL "ce2e385502818a93d9e23ff166329b482ea83c49416597a48c5c03c500e0e8ba")
+    message(FATAL_ERROR "Unexpected IDF SPI implementation. Check the SDK revision and uRT receive buffer rules.")
+endif()
 
 if(PRESERVE_NVS)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE OW_PRESERVE_NVS)

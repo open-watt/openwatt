@@ -85,6 +85,7 @@ ifeq ($(origin BUILD_ID),undefined)
 endif
 
 URT_NOBUILD_GOALS := explain-modules module-versions windows-props modlint release unittest routeros-clean bk7231-clean esp-monitor esp-check-isr
+ESP_IDF_LLD := 1
 include $(URT_DIR)/platforms.mk
 include features.mk
 
@@ -788,7 +789,7 @@ endif
 
 .PHONY: esp-idf-build esp-flash esp-monitor esp-check-isr
 
-ESP_IDF_PATH ?= $(or $(lastword $(sort $(wildcard $(HOME)/.espressif/*/esp-idf))),$(lastword $(sort $(wildcard $(HOME)/esp/esp-idf*))))
+ESP_IDF_PATH ?= $(or $(wildcard $(HOME)/.espressif/$(file <platforms/esp32-common/idf-revision)/esp-idf),$(lastword $(sort $(wildcard $(HOME)/.espressif/*/esp-idf))),$(lastword $(sort $(wildcard $(HOME)/esp/esp-idf*))))
 ifeq ($(PLATFORM),esp32)
     ESP_PROJECT_DIR := platforms/esp32
     ESP_IDF_TARGET  := esp32
@@ -929,6 +930,9 @@ ifdef ESP_PROJECT_DIR
         $(error Missing ESP-IDF log policy $(ESP_IDF_LOG_SDKCONFIG))
     endif
     ESP_SDKCONFIG_DEFAULTS := $(ESP_SDKCONFIG_DEFAULTS);$(ESP_IDF_LOG_SDKCONFIG)
+    ifneq ($(filter esp32-c5 esp32-c6 esp32-p4,$(PLATFORM)),)
+        ESP_SDKCONFIG_DEFAULTS := $(ESP_SDKCONFIG_DEFAULTS);$(abspath platforms/esp32-common/sdkconfig.lld.defaults)
+    endif
     ifneq ($(filter ble,$(MOD_SET)),)
         ESP_SDKCONFIG_DEFAULTS := $(ESP_SDKCONFIG_DEFAULTS);$(abspath platforms/esp32-common/sdkconfig.ble.defaults)
     endif
