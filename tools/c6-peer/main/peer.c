@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include <string.h>
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -20,6 +21,12 @@ static uint16_t counter_handle, conn;
 static uint8_t address_type;
 static struct ble_npl_callout timer;
 static bool finished;
+
+// The tester sends "peer <12 hex digits>" over USB. Only that device is counted, and its address is never printed.
+static uint8_t peer[6];
+static bool watching;
+static unsigned requests, others, adverts;
+static int strongest = -128;
 
 static int access_value(uint16_t connection, uint16_t handle, struct ble_gatt_access_ctxt *ctx, void *arg)
 {
@@ -59,8 +66,10 @@ static void stop_peer(void)
     if (finished)
         return;
     finished = true;
-    if (ble_gap_adv_active())
-        printf("advertising stop %d\n", ble_gap_adv_stop());
+    if (watching)
+        ble_gap_disc_cancel();
+    if (ble_gap_ext_adv_active(0))
+        printf("advertising stop %d\n", ble_gap_ext_adv_stop(0));
     if (state.connected)
         printf("disconnect request %d\n", ble_gap_terminate(conn, BLE_ERR_REM_USER_CONN_TERM));
     puts("fixture ended");
@@ -92,8 +101,22 @@ static int event(struct ble_gap_event *e, void *arg)
         else
             stop_peer();
         break;
+    case BLE_GAP_EVENT_SCAN_REQ_RCVD:
+        if (watching && !memcmp(e->scan_req_rcvd.scan_addr.val, peer, 6))
+            ++requests;
+        else
+            ++others;
+        break;
+    case BLE_GAP_EVENT_EXT_DISC:
+        if (watching && !memcmp(e->ext_disc.addr.val, peer, 6)) {
+            ++adverts;
+            if (e->ext_disc.rssi > strongest)
+                strongest = e->ext_disc.rssi;
+        }
+        break;
     case BLE_GAP_EVENT_ADV_COMPLETE:
-        stop_peer();
+        if (e->adv_complete.reason)
+            stop_peer();
         break;
     }
     return 0;
@@ -105,13 +128,44 @@ static void advertise(void)
         .flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP,
         .uuids128 = id, .num_uuids128 = 1, .uuids128_is_complete = 1
     };
-    struct ble_gap_adv_params params = {
-        .conn_mode = BLE_GAP_CONN_MODE_UND, .disc_mode = BLE_GAP_DISC_MODE_GEN
+    struct ble_gap_ext_adv_params params = {
+        .connectable = 1, .scannable = 1, .legacy_pdu = 1, .scan_req_notif = 1, .own_addr_type = address_type,
+        .itvl_min = BLE_GAP_ADV_FAST_INTERVAL1_MIN, .itvl_max = BLE_GAP_ADV_FAST_INTERVAL1_MAX,
+        .primary_phy = BLE_HCI_LE_PHY_1M, .secondary_phy = BLE_HCI_LE_PHY_1M, .tx_power = 127
     };
-    if (ble_gap_adv_set_fields(&fields) || ble_gap_adv_start(address_type, NULL, 600000, &params, event, NULL))
+    struct os_mbuf *data = os_msys_get_pkthdr(31, 0);
+    if (!data || ble_hs_adv_set_fields_mbuf(&fields, data) || ble_gap_ext_adv_configure(0, &params, NULL, event, NULL) ||
+        ble_gap_ext_adv_set_data(0, data) || ble_gap_ext_adv_start(0, 0, 0))
         stop_peer();
     else
         puts("fixture advertising");
+}
+
+static void watch(void)
+{
+    static char line[24];
+    static unsigned used;
+    for (int c; (c = getchar()) != EOF;) {
+        if (c != '\r' && c != '\n') {
+            if (used < sizeof(line) - 1)
+                line[used++] = c;
+            continue;
+        }
+        line[used] = 0;
+        used = 0;
+        unsigned b[6];
+        if (watching || sscanf(line, "peer %2x%2x%2x%2x%2x%2x", b, b + 1, b + 2, b + 3, b + 4, b + 5) != 6)
+            continue;
+        for (int i = 0; i < 6; ++i)
+            peer[i] = b[5 - i];
+        struct ble_gap_disc_params scan = { .passive = 1, .itvl = 160, .window = 48 };
+        int r = ble_gap_disc(address_type, BLE_HS_FOREVER, &scan, event, NULL);
+        watching = !r;
+        requests = others = 0;
+        printf("watching %d\n", r);
+    }
+    if (watching)
+        printf("peer requests %u adverts %u rssi %d, other requests %u\n", requests, adverts, strongest, others);
 }
 
 static void on_tick(struct ble_npl_event *event)
@@ -122,6 +176,7 @@ static void on_tick(struct ble_npl_event *event)
         stop_peer();
         return;
     }
+    watch();
     if (tick(&state)) {
         struct os_mbuf *om = ble_hs_mbuf_from_flat(&state.counter, 1);
         if (!om || ble_gatts_notify_custom(conn, counter_handle, om)) {

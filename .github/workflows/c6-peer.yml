@@ -1,4 +1,4 @@
-name: Temporary C6 802.15.4 peer
+name: Temporary C6 GATT peer
 on:
   push:
     branches: [xh-wb3s/c6-gatt-fixture]
@@ -16,19 +16,24 @@ jobs:
         with:
           ref: v6.1
           targets: esp32c5,esp32c6,esp32p4
-      - name: Build only the peer app
-        working-directory: tools/c6-wpan
+      - name: Check volatile state and build only the peer app
+        working-directory: tools/c6-peer
         run: |
           set -eo pipefail
+          cc -std=c11 -Wall -Werror test.c -o "$RUNNER_TEMP/test"
+          "$RUNNER_TEMP/test"
           . "$HOME/.espressif/v6.1/esp-idf/export.sh"
           idf.py -DIDF_TARGET=esp32c6 app
           python verify.py
-          cd build && sha256sum wpan_fixture.bin | tee wpan_fixture.sha256
+          esptool image-info build/gatt_fixture.bin
+          sha256sum build/gatt_fixture.bin
       - uses: actions/upload-artifact@v6
         with:
-          name: c6-wpan-app
+          name: c6-gatt-app
           path: |
-            tools/c6-wpan/build/wpan_fixture.bin
-            tools/c6-wpan/build/wpan_fixture.sha256
+            tools/c6-peer/build/gatt_fixture.bin
+            tools/c6-peer/build/gatt_fixture.elf
+            tools/c6-peer/build/symbols.txt
+            tools/c6-peer/sdkconfig
           if-no-files-found: error
           retention-days: 2
