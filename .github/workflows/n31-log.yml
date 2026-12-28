@@ -26,8 +26,20 @@ jobs:
           uf-ref: 0eff617610cc97e0d134bb8136cebb518a2a403b
           uf-sha256: de97f124582080a59e2640cf59831fe18562af3779c40325dbd23bd85be5173e
           packer-version: '4.14.4'
-      - name: Build and show the end of the log
+      - name: Compare module sets
         run: |
-          make -j4 CONFIG=release PLATFORM=bk7231n BK_TUYA_UF_LIB=.beken-sdk/libtuya_iot.a BK7231N_BLE=1 WITH=ble \
-            BK_PACK_PYTHON=.beken-sdk/pack-venv/bin/python build BINSTATS=true > build.log 2>&1 || echo "::notice::make failed with $?"
-          grep -nE "rror|\*\*\*|exceed|OTA image|Serial image|^  (text|rodata|flash|ram) " build.log | cut -c1-600 | tail -12 | while read -r l; do echo "::notice::$l"; done
+          try() {
+            name=$1; shift
+            make -j4 CONFIG=release PLATFORM=bk7231n BK_TUYA_UF_LIB=.beken-sdk/libtuya_iot.a BK_PACK_PYTHON=.beken-sdk/pack-venv/bin/python \
+              BUILD_VARIANT_SUFFIX=_$name "$@" build BINSTATS=true > $name.log 2>&1
+            echo "::notice::$name: $(grep -hE 'OTA image|^  (flash|ram) ' $name.log | sed 's/  */ /g' | tr '\n' ';' | cut -c1-300)"
+          }
+          make PLATFORM=bk7231n BK_TUYA_UF_LIB=.beken-sdk/libtuya_iot.a BK7231N_BLE=1 WITH=ble explain-modules > mods.log 2>&1 || true
+          echo "::notice::modules: $(cut -c1-60 mods.log | tr '\n' ';' | cut -c1-1800)"
+          try wifi
+          try ble BK7231N_BLE=1 WITH=ble
+          try nowpan BK7231N_BLE=1 WITH=ble WITHOUT=wpan
+          try noeth BK7231N_BLE=1 WITH=ble WITHOUT="wpan ethernet spi sfp"
+          try nordp BK7231N_BLE=1 WITH=ble WITHOUT=rdp
+          try nosync BK7231N_BLE=1 WITH=ble WITHOUT=sync
+          try nopcap BK7231N_BLE=1 WITH=ble WITHOUT="pcap_binary pcap_cli"
