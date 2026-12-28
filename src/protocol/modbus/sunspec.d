@@ -21,6 +21,7 @@ import manager.collection;
 import manager.component;
 import manager.device;
 import manager.element;
+import manager.features : is_tiny;
 import manager.plugin;
 import manager.profile : Frequency, freq_to_element_mode, find_known_element, KnownElementTemplate;
 import manager.sample;
@@ -550,6 +551,19 @@ private const(char)[] sunspec_model_name(ushort id) pure nothrow @nogc
 
 // SunspecBinding
 
+struct SunspecModule
+{
+    mixin DeclareStaticModule!"binding.sunspec";
+nothrow @nogc:
+
+    static void init()
+    {
+        g_app.register_enum!SunSpecInverterState();
+        g_app.register_bitfield!SunSpecInverterEvent();
+        g_app.console.register_collection!SunspecBinding();
+    }
+}
+
 final class SunspecBinding : ProtocolBinding
 {
     alias Properties = AliasSeq!(Prop!("node", node),
@@ -714,10 +728,11 @@ nothrow @nogc:
         if (count == 0)
             return false;
         assert(count <= 125);
-        ModbusPDU pdu = createMessage_Read(RegisterType.holding_register, first, count);
+        ubyte[4] buffer = void;
+        ModbusPDU pdu = createMessage_Read(buffer, RegisterType.holding_register, first, count);
         version (DebugSunspecRegs)
             log.tracef("fetch model {0} ({1}): {2} sample, {3} regs at {4}", st.model_id, sunspec_model_name(st.model_id), full ? "low-freq" : "high-freq", count, first);
-        return c.sendRequest(_slave_server.universal_address, pdu, &response_handler, &error_handler, 0, 1000, PCP.be, false);
+        return c.sendRequest(_slave_server.universal_address, pdu, &response_handler, &error_handler, 1000, PCP.be, false);
     }
 
 protected:
@@ -827,8 +842,9 @@ private:
         ushort base = sunspec_bases[_probe_index];
         version (DebugSunspec)
             log.tracef("probing for SunSpec marker at base {0}", base);
-        ModbusPDU pdu = createMessage_Read(RegisterType.holding_register, base, 2);
-        if (!c.sendRequest(_slave_server.universal_address, pdu, &probe_response_handler, &probe_error_handler, 0, 1000))
+        ubyte[4] buffer = void;
+        ModbusPDU pdu = createMessage_Read(buffer, RegisterType.holding_register, base, 2);
+        if (!c.sendRequest(_slave_server.universal_address, pdu, &probe_response_handler, &probe_error_handler, 1000))
             return CompletionStatus.error;
         _in_flight = true;
         return CompletionStatus.continue_;
@@ -866,8 +882,6 @@ private:
 
     void probe_error_handler(ModbusErrorType ty, ref const ModbusPDU, MonoTime)
     {
-        if (ty == ModbusErrorType.Retrying)
-            return;
         _in_flight = false;
         ++_probe_index;  // advance past the failed probe
     }
@@ -963,8 +977,9 @@ private:
         enum ushort ChunkRegs = 125;
         version (DebugSunspec)
             log.tracef("scan: read {0} regs at {1}", ChunkRegs, first);
-        ModbusPDU pdu = createMessage_Read(RegisterType.holding_register, first, ChunkRegs);
-        if (!c.sendRequest(_slave_server.universal_address, pdu, &scan_response_handler, &scan_error_handler, 0, 1000))
+        ubyte[4] buffer = void;
+        ModbusPDU pdu = createMessage_Read(buffer, RegisterType.holding_register, first, ChunkRegs);
+        if (!c.sendRequest(_slave_server.universal_address, pdu, &scan_response_handler, &scan_error_handler, 1000))
             return CompletionStatus.error;
         _in_flight = true;
         return CompletionStatus.continue_;
@@ -1001,8 +1016,6 @@ private:
 
     void scan_error_handler(ModbusErrorType ty, ref const ModbusPDU, MonoTime)
     {
-        if (ty == ModbusErrorType.Retrying)
-            return;
         _in_flight = false;
         // Many devices don't write 0xFFFF terminator AND don't return a Modbus
         // exception past valid data - they just drop the request. Treat that as
@@ -1177,7 +1190,10 @@ private:
             {
                 case ModbusProtocol.rtu:     variant = "rtu";     break;
                 case ModbusProtocol.tcp:     variant = "tcp";     break;
-                case ModbusProtocol.ascii:   variant = "ascii";   break;
+                static if (!is_tiny)
+                {
+                    case ModbusProtocol.ascii: variant = "ascii"; break;
+                }
                 case ModbusProtocol.unknown: variant = "unknown"; break;
             }
             set_const_element(b, modbus, "Modbus", "variant", Variant(variant));
@@ -1526,7 +1542,7 @@ private:
         else
             st.realtime_last = response_time;
 
-        ubyte[] data = resp.data[1 .. 1 + byte_count];
+        const(ubyte)[] data = resp.data[1 .. 1 + byte_count];
         decode_block(*st, first, cast(ushort)(first + count), data, cast(SysTime)response_time, is_full);
     }
 
@@ -1548,7 +1564,7 @@ private:
         return null;
     }
 
-    void decode_block(ref Stripe st, ushort first, ushort last, ubyte[] data, SysTime ts, bool is_full)
+    void decode_block(ref Stripe st, ushort first, ushort last, const(ubyte)[] data, SysTime ts, bool is_full)
     {
         foreach (ref f; st.fields)
         {
@@ -1594,8 +1610,6 @@ private:
 
     void error_handler(ModbusErrorType ty, ref const ModbusPDU req, MonoTime)
     {
-        if (ty == ModbusErrorType.Retrying)
-            return;
         report_poll(false);
         ushort first = (cast(ushort)req.data[0] << 8) | req.data[1];
         ushort count = (cast(ushort)req.data[2] << 8) | req.data[3];

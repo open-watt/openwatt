@@ -1,6 +1,6 @@
 module protocol.modbus.message;
 
-version (modbus):
+version (modbus_iface):
 
 import urt.endian;
 
@@ -70,8 +70,6 @@ enum FunctionCode_MEI : ubyte
     read_device_identification = 0x0E,
 }
 
-enum FunctionCodeName(FunctionCode code) = get_function_code_name(code);
-
 enum ExceptionCode : ubyte
 {
     none = 0,
@@ -91,165 +89,52 @@ enum ExceptionCode : ubyte
 
 struct ModbusPDU
 {
-nothrow @nogc:
     FunctionCode function_code;
+    const(ubyte)[] data;
+}
 
-    this(FunctionCode function_code, const(ubyte)[] data)
+
+ModbusPDU createMessage_Read(return ref ubyte[4] data, RegisterType type, ushort register, ushort count = 1) nothrow @nogc
+{
+    static immutable ubyte[5] code_for_reg_type = [ 1, 2, 0, 4, 3 ];
+    data[0 .. 2] = register.nativeToBigEndian;
+    data[2 .. 4] = count.nativeToBigEndian;
+    return ModbusPDU(cast(FunctionCode)code_for_reg_type[type], data[]);
+}
+
+ModbusPDU createMessage_Write(return ref ubyte[251] data, RegisterType type, ushort register, const(ushort)[] values) nothrow @nogc
+{
+    const bool coil = type == RegisterType.coil;
+    assert(coil || type == RegisterType.holding_register);
+    assert(values.length <= (coil ? 1968 : 123), "too many values for one modbus write");
+    data[0 .. 2] = register.nativeToBigEndian;
+    if (values.length == 1)
     {
-        assert(data.length <= ModbusMessageDataMaxLength);
-        this.function_code = function_code;
-        this.buffer[0 .. data.length] = data[];
-        this.length = cast(ubyte)data.length;
+        data[2 .. 4] = nativeToBigEndian(cast(ushort)(coil ? (values[0] ? 0xFF00 : 0) : values[0]));
+        return ModbusPDU(coil ? FunctionCode.write_single_coil : FunctionCode.write_single_register, data[0 .. 4]);
     }
-
-    inout(ubyte)[] data() inout
-        => buffer[0..length];
-
-    const(char)[] toString() const
+    data[2 .. 4] = nativeToBigEndian(cast(ushort)values.length);
+    data[4] = cast(ubyte)(coil ? (values.length + 7) / 8 : values.length * 2);
+    data[5 .. $] = 0;
+    foreach (i, v; values)
     {
-        import urt.string.format;
-        if (function_code & 0x80)
-            return tformat("exception: {0}({1}) - {2}", data[0], get_function_code_name(cast(FunctionCode)(function_code & 0x7F)), get_exception_code_string(cast(ExceptionCode)data[0]));
-        return tformat("{0}: {1}", get_function_code_name(function_code), cast(void[])data);
-    }
-
-private:
-    ubyte[ModbusMessageDataMaxLength] buffer;
-    ubyte length;
-}
-
-
-string get_function_code_name(FunctionCode function_code) nothrow @nogc
-{
-    __gshared immutable string[FunctionCode.read_fifo_queue] function_code_name = [
-        "ReadCoils", "ReadDiscreteInputs", "ReadHoldingRegisters", "ReadInputRegisters", "WriteSingleCoil",
-        "WriteSingleRegister", "ReadExceptionStatus", "Diagnostics", null, null, "GetComEventCounter", "GetComEventLog",
-        null, null, "WriteMultipleCoils", "WriteMultipleRegisters", "ReportServerID", null, null, "ReadFileRecord",
-        "WriteFileRecord", "MaskWriteRegister", "ReadAndWriteMultipleRegisters", "ReadFIFOQueue" ];
-
-    if (--function_code < FunctionCode.read_fifo_queue)
-        return function_code_name[function_code];
-    if (function_code == FunctionCode.mei - 1)
-        return "MEI";
-    return null;
-}
-
-string get_exception_code_string(ExceptionCode exceptionCode) nothrow @nogc
-{
-    __gshared immutable string[ExceptionCode.gateway_target_device_failed_to_respond] exception_code_name = [
-        "IllegalFunction", "IllegalDataAddress", "IllegalDataValue", "SlaveDeviceFailure", "Acknowledge",
-        "SlaveDeviceBusy", "NegativeAcknowledge", "MemoryParityError", "GatewayPathUnavailable", "GatewayTargetDeviceFailedToRespond" ];
-
-    if (--exceptionCode < ExceptionCode.gateway_target_device_failed_to_respond)
-        return exception_code_name[exceptionCode];
-    return null;
-}
-
-
-ModbusPDU createMessage_Read(RegisterType type, ushort register, ushort registerCount = 1) nothrow @nogc
-{
-    ModbusPDU pdu;
-
-    __gshared immutable FunctionCode[5] code_for_reg_type = [
-        FunctionCode.read_coils,
-        FunctionCode.read_discrete_inputs,
-        cast(FunctionCode)0,
-        FunctionCode.read_input_registers,
-        FunctionCode.read_holding_registers
-    ];
-
-    pdu.function_code = code_for_reg_type[type];
-    pdu.buffer[0..2] = register.nativeToBigEndian;
-    pdu.buffer[2..4] = registerCount.nativeToBigEndian;
-    pdu.length = 4;
-    return pdu;
-}
-
-ModbusPDU createMessage_Write(RegisterType type, ushort register, ushort value) nothrow @nogc
-{
-    return createMessage_Write(type, register, (&value)[0..1]);
-}
-
-ModbusPDU createMessage_WriteCoils(ushort register, const(ubyte)[] packed_bits, ushort count) nothrow @nogc
-{
-    assert(count >= 1 && count <= 1968, "coil count out of range");
-    assert(packed_bits.length == (count + 7) / 8, "packed bit buffer length mismatch");
-
-    ModbusPDU pdu;
-    pdu.function_code = FunctionCode.write_multiple_coils;
-    pdu.buffer[0..2] = register.nativeToBigEndian;
-    pdu.buffer[2..4] = count.nativeToBigEndian;
-    pdu.buffer[4] = cast(ubyte)packed_bits.length;
-    pdu.length = cast(ubyte)(5 + packed_bits.length);
-    pdu.buffer[5 .. 5 + packed_bits.length] = packed_bits[];
-    return pdu;
-}
-
-ModbusPDU createMessage_Write(RegisterType type, ushort register, ushort[] values) nothrow @nogc
-{
-    ModbusPDU pdu;
-
-    if (type == RegisterType.coil)
-    {
-        pdu.buffer[0..2] = register.nativeToBigEndian;
-
-        if (values.length == 1)
-        {
-            pdu.function_code = FunctionCode.write_single_coil;
-            pdu.buffer[2..4] = (cast(ushort)(values[0] ? 0xFF00 : 0x0000)).nativeToBigEndian;
-            pdu.length = 4;
-        }
+        if (coil)
+            data[5 + i / 8] |= (v ? 1 : 0) << (i % 8);
         else
-        {
-            assert(values.length <= 1976, "Exceeded maximum modbus coils for a single write (1976)");
-
-            pdu.function_code = FunctionCode.write_multiple_coils;
-            pdu.buffer[2..4] = (cast(ushort)values.length).nativeToBigEndian;
-            pdu.buffer[4] = cast(ubyte)(values.length + 7) / 8;
-            pdu.length = cast(ubyte)(5 + pdu.buffer[4]);
-            pdu.buffer[5 .. 5 + pdu.buffer[4]] = 0;
-            for (size_t i = 0; i < values.length; ++i)
-                pdu.buffer[5 + i/8] |= (values[i] ? 1 : 0) << (i % 8);
-        }
+            data[5 + i * 2 .. 7 + i * 2][0 .. 2] = v.nativeToBigEndian;
     }
-    else if (type == RegisterType.holding_register)
-    {
-        pdu.buffer[0..2] = register.nativeToBigEndian;
-
-        if (values.length == 1)
-        {
-            pdu.function_code = FunctionCode.write_single_register;
-            pdu.buffer[2..4] = values[0].nativeToBigEndian;
-            pdu.length = 4;
-        }
-        else
-        {
-            assert(values.length <= 123, "Exceeded maximum modbus registers for a single write (123)");
-
-            pdu.function_code = FunctionCode.write_multiple_registers;
-            pdu.buffer[2..4] = (cast(ushort)values.length).nativeToBigEndian;
-            pdu.buffer[4] = cast(ubyte)(values.length * 2);
-            pdu.length = cast(ubyte)(5 + pdu.buffer[4]);
-            for (size_t i = 0; i < values.length; ++i)
-                pdu.buffer[5 + i*2 .. 7 + i*2][0..2] = values[i].nativeToBigEndian;
-        }
-    }
-    else
-        assert(0);
-
-    return pdu;
+    return ModbusPDU(coil ? FunctionCode.write_multiple_coils : FunctionCode.write_multiple_registers, data[0 .. 5 + data[4]]);
 }
 
-ModbusPDU createMessage_GetDeviceInformation() nothrow @nogc
+
+unittest
 {
-    ModbusPDU pdu;
-    pdu.function_code = FunctionCode.mei;
-    pdu.buffer[0] = FunctionCode_MEI.read_device_identification;
-    pdu.buffer[1] = 0x01;
-    pdu.buffer[2] = 0x00;
-    pdu.length = 3;
-    return pdu;
+    ushort[1968] coils = 1;
+    foreach (count; [2, 8, 9, 248, 249, 256, 257, 1968])
+    {
+        ubyte[251] buffer = void;
+        ModbusPDU pdu = createMessage_Write(buffer, RegisterType.coil, 0, coils[0 .. count]);
+        assert(pdu.data.length == 5 + (count + 7) / 8 && pdu.data[4] == (count + 7) / 8);
+        assert(pdu.data[$ - 1] == 0xFF >> (7 - (count - 1) % 8));
+    }
 }
-
-
-private:
