@@ -260,6 +260,7 @@ nothrow @nogc:
         map.model = model.make_string();
 
         remote_servers[universal_address] = map;
+        iface.stations_changed();
 
         import urt.log;
         log_infof(ModuleName, "create modbus server '{0}' uid: {1}  at-interface: {2}({3})", map.name, map.universal_address, iface.name, map.local_address);

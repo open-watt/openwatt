@@ -459,6 +459,17 @@ nothrow @nogc:
         subscribe_master();
     }
 
+    // Stations behind this interface that its master reaches without learning them.
+    void member_stations(scope void delegate(ulong address) nothrow @nogc sink)
+    {
+    }
+
+    final void stations_changed()
+    {
+        if (_master)
+            _master.slave_stations_changed(_slave_id);
+    }
+
     // Process-local zone identity: the InetAddress scope id that names this interface.
     // Dense, never reclaimed, and re-claimed by a same-name recreation; see interface_for_scope.
     final uint scope_id() const pure
@@ -904,6 +915,10 @@ protected:
     void slave_incoming(Packet* packet, byte slave_id)
     {
         assert(false, "Override this method to implement a _master interface");
+    }
+
+    void slave_stations_changed(byte slave_id)
+    {
     }
 
     final void fire_subscribers(const(Packet)* packet, PacketDirection direction = PacketDirection.incoming)

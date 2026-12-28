@@ -9,7 +9,6 @@ import urt.time;
 
 import manager.collection;
 import manager.console;
-import manager.features : has;
 import manager.plugin;
 
 import router.iface;
@@ -105,6 +104,8 @@ nothrow @nogc:
     {
         _vlan_filtering = value;
         mark_set!(typeof(this), "vlan-filtering")();
+        foreach (i; 0 .. _members.length)
+            load_stations(cast(ubyte)i);
         ports_changed();
     }
 
@@ -434,6 +435,12 @@ protected:
         drop(packet);
     }
 
+    final override void slave_stations_changed(byte slave_id)
+    {
+        if (cast(ubyte)slave_id < _members.length)
+            load_stations(cast(ubyte)slave_id);
+    }
+
 private:
 
     void attach_port(BridgePort member)
@@ -442,6 +449,7 @@ private:
             if (m is member)
             {
                 member.iface.set_master(ObjectRef!BaseInterface(this), cast(byte)i);
+                load_stations(cast(ubyte)i);
                 ports_changed();
                 return;
             }
@@ -450,26 +458,7 @@ private:
         BaseInterface iface = member.iface;
         _members ~= ObjectRef!BridgePort(member);
         iface.set_master(ObjectRef!BaseInterface(this), cast(byte)port);
-        static if (has!"modbus")
-        {
-            // TODO: move this logic into the modbus interface...
-            // For modbus member interfaces, we'll pre-populate the MAC table with known device addresses...
-            import protocol.modbus;
-            import protocol.modbus.iface;
-            ModbusInterface mb = dyn_cast!ModbusInterface(iface);
-            if (mb)
-            {
-                ushort vlan = 0;
-
-                auto mod_mb = get_module!ModbusProtocolModule;
-                foreach (ref map; mod_mb.remote_servers.values)
-                {
-                    if (map.iface is iface)
-                        _address_table.insert(ulong(map.universal_address) | (ulong(vlan) << 48) | (ulong(PacketType.modbus) << 60), port);
-                }
-            }
-        }
-
+        load_stations(port);
         ports_changed();
         if (running && (iface.caps & InterfaceCaps.ethernet))
             station_link_up();
@@ -490,6 +479,18 @@ private:
             ports_changed();
             return;
         }
+    }
+
+    void load_stations(ubyte port)
+    {
+        _address_table.remove_static(port);
+        BridgePort member = _members[port];
+        if (!member.iface)
+            return;
+        ulong vlan = _vlan_filtering ? ulong(member.pvid) << 48 : 0;
+        member.iface.member_stations((ulong address) {
+            _address_table.insert_static(address | vlan, port);
+        });
     }
 
     void cancel_port(BaseInterface iface)
@@ -1309,8 +1310,15 @@ unittest
                 callback(17, reason);
         }
 
+        override void member_stations(scope void delegate(ulong address) nothrow @nogc sink)
+        {
+            if (station)
+                sink(station);
+        }
+
         MessageCallback pending;
         uint sends;
+        ulong station;
     }
 
     auto module_ = alloc!BridgeInterfaceModule();
@@ -1506,8 +1514,32 @@ unittest
     uint before = member.sends;
     assert(master.transmit(&packet.packet, null, null) == 0);
     assert(member.sends == before + 1);
+
+    ulong station = 42 | (ulong(PacketType.modbus) << 60);
+    member.station = station;
+    member.stations_changed();
+    assert(master._address_table.get(station) == 0);
+    master._address_table.insert(station, master._attach_port);
+    assert(master._address_table.get(station) == 0);
+    master.vlan_filtering = true;
+    assert(master._address_table.get(station) == -1);
+    assert(master._address_table.get(station | (ulong(port.pvid) << 48)) == 0);
+    assert(port.pvid(7) is null);
+    assert(master._address_table.get(station | (1UL << 48)) == -1);
+    assert(master._address_table.get(station | (7UL << 48)) == 0);
+    member.station = 0;
+    member.stations_changed();
+    assert(master._address_table.get(station | (7UL << 48)) == -1);
+    master.vlan_filtering = false;
     port.destroy();
     master.destroy();
+
+    import manager.features : has;
+    static if (has!"modbus")
+    {
+        import protocol.modbus.iface : test_modbus_bridge_stations;
+        test_modbus_bridge_stations();
+    }
 
     struct ReentrantCompletion
     {
