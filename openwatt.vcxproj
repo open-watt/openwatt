@@ -231,6 +231,7 @@
     <DCompile Include="src\protocol\dns\mdns.d" />
     <DCompile Include="src\protocol\dns\package.d" />
     <DCompile Include="src\protocol\dns\server.d" />
+    <DCompile Include="src\protocol\dns\srp.d" />
     <DCompile Include="src\protocol\esphome\binding.d" />
     <DCompile Include="src\protocol\esphome\client.d" />
     <DCompile Include="src\protocol\esphome\package.d" />
@@ -316,6 +317,9 @@
     <DCompile Include="src\protocol\tesla\vehicle_retry.d" />
     <DCompile Include="src\protocol\tesla\vehicle_scanner.d" />
     <DCompile Include="src\protocol\tesla\vehicle_session.d" />
+    <DCompile Include="src\protocol\thread\iface.d" />
+    <DCompile Include="src\protocol\thread\mle.d" />
+    <DCompile Include="src\protocol\thread\package.d" />
     <DCompile Include="src\protocol\tls\certificate.d" />
     <DCompile Include="src\protocol\tls\package.d" />
     <DCompile Include="src\protocol\tls\stream.d" />
@@ -342,6 +346,7 @@
     <DCompile Include="src\router\iface\rdp.d" />
     <DCompile Include="src\router\iface\sff8472.d" />
     <DCompile Include="src\router\iface\sfp.d" />
+    <DCompile Include="src\router\iface\sixlowpan.d" />
     <DCompile Include="src\router\iface\udp.d" />
     <DCompile Include="src\router\iface\vlan.d" />
     <DCompile Include="src\router\iface\wifi.d" />
