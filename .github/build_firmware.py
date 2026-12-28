@@ -47,9 +47,17 @@ def build(target, jobs, directory):
         raise RuntimeError(f"make exited with {status}")
 
     if esp:
-        args[args.index("esp-idf-build")] = "esp-check-isr"
-        with log.open("ab") as output:
-            subprocess.run(args, env=env, stdout=output, stderr=subprocess.STDOUT, check=True)
+        if env.get("CHECK_CACHE_OFF"):
+            dest = Path("audit") / key
+            dest.mkdir(parents=True)
+            check_args = args.copy()
+            check_args[args.index("esp-idf-build")] = "esp-check-isr"
+            with log.open("ab") as output:
+                subprocess.run(check_args + ["AUDIT_DIR=" + str(dest.resolve())], env=env, stdout=output,
+                               stderr=subprocess.STDOUT, check=True)
+            with (dest / "verify.txt").open("w") as report:
+                audit = subprocess.run(["bash", ".github/audit.sh", str(dest), "obj/" + out.name + "/esp-idf", platform.replace("-", "")], env=env, stdout=report, stderr=subprocess.STDOUT, timeout=120)
+            audit.check_returncode()
         stats = log.read_bytes()
         files = ["openwatt.bin", "bootloader.bin", "partition-table.bin"]
         if (out / "ota_data_initial.bin").exists():

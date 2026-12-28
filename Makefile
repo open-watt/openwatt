@@ -1011,6 +1011,13 @@ ESP_OBJDUMP := $(if $(filter xtensa,$(ARCH)),$(ESPRESSIF_XTENSA_BIN)/xtensa-esp-
 ESP_OBJCOPY := $(if $(filter xtensa,$(ARCH)),$(ESPRESSIF_XTENSA_BIN)/xtensa-esp-elf-objcopy,$(ESPRESSIF_RISCV32_BIN)/riscv32-esp-elf-objcopy)
 
 esp-check-isr:
+ifneq ($(AUDIT_DIR),)
+	@grep -E 'CONFIG_(SPIRAM|FREERTOS|IDF_TARGET|ESP_SYSTEM_ALLOW_STACK_EXTERNAL_MEMORY)' "$(ESP_BUILD_DIR)/sdkconfig" > "$(AUDIT_DIR)/settings.txt"
+	@"$(ESP_OBJDUMP)" -d "$(ESP_BUILD_DIR)/openwatt.elf" | awk '/^[0-9a-f]+ <.*>:/ {show=($$0 ~ /GpioBinding.*(baseline|edge_flag|shutdown|sweep_edges)|Application.*ctor/)} show' > "$(AUDIT_DIR)/registration.asm"
+	@"$(ESP_OBJDUMP)" -h "$(ESP_BUILD_DIR)/openwatt.elf" > "$(AUDIT_DIR)/sections.txt"
+	@"$(ESP_OBJDUMP)" -dz -j .iram0.text "$(ESP_BUILD_DIR)/openwatt.elf" > "$(AUDIT_DIR)/resident.asm"
+	@"$(ESP_OBJDUMP)" -t "$(ESP_BUILD_DIR)/openwatt.elf" > "$(AUDIT_DIR)/symbols.txt"
+endif
 	@python3 test/check_isr_safety.py "$(ESP_BUILD_DIR)/openwatt.elf" --objdump "$(ESP_OBJDUMP)"
 
 esp-flash: esp-idf-build
