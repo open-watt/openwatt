@@ -1066,9 +1066,11 @@ still scans, captures in monitor mode and sends raw frames.
 
 The raw IEEE 802.15.4 radio, present on the ESP32-C5, C6, H2 and S31. On its own it delivers the beacon,
 data, acknowledgement and command frames it hears as `wpan` packets and transmits frames handed to
-it; Zigbee and Thread will layer on top. Multipurpose, fragment and extended frames are not parsed
-and count as `rx-dropped`. With the default `pan-id` and `short-address` the radio has no network
-identity, so only broadcast frames and `promiscuous` capture reach the interface.
+it; `/interface/thread` runs on top, and Zigbee will. Multipurpose, fragment and extended frames are not parsed
+and count as `rx-dropped`. A frame that nobody acknowledges is sent again up to three times, and one
+that finds the air busy up to four, before it counts as `tx-dropped`. With the default `pan-id` and
+`short-address` the radio has no network identity, so only broadcast frames and `promiscuous` capture
+reach the interface.
 
 | Property | Access | Values | Default | Description |
 | --- | --- | --- | --- | --- |
@@ -1082,6 +1084,31 @@ identity, so only broadcast frames and `promiscuous` capture reach the interface
 
 ```text
 /interface/wpan/add name=wpan1 channel=15 promiscuous=yes
+```
+
+### `/interface/thread`
+
+Joins a Thread network as an end device over a `/interface/wpan` radio, and carries IPv6 on it. The
+network must already exist: give the radio its `channel` and `pan-id`, and the secret its network key.
+The interface joins through the router it hears best, and looks for another when that one stops
+answering. The link is up while it is joined.
+
+It adds a link-local and a mesh-local IPv6 address while it runs, and picks new ones each time it is
+created. It sets the radio's `extended-address` and `short-address` itself.
+
+Addresses from a border router, multicast beyond the neighbouring router, commissioning and routing for
+other devices are not supported yet.
+
+| Property | Access | Values | Default | Description |
+| --- | --- | --- | --- | --- |
+| `radio` | read/write | WPAN interface name | required | Radio to use, for this interface alone. |
+| `secret` | read/write | Secret name | required | Network key as 32 hex digits, authorized for the `thread` service. |
+| `rloc16` | read-only | `0x0000` to `0xFFFF` | `0xFFFE` | Short address the network gave this device; `0xFFFE` means it has not joined. |
+
+```text
+/secret add name=mesh password=<network key> services=thread
+/interface/wpan add name=wpan1 channel=15 pan-id=0x1234
+/interface/thread add name=thread1 radio=wpan1 secret=mesh
 ```
 
 ### `/interface/wlan`
