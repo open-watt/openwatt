@@ -30,11 +30,12 @@ ESP_TARGETS = {
     "esp32-c6": "`esp-idf-build PLATFORM=esp32-c6`.",
     "wt99p4c5-s1": "`esp-idf-build BOARD=wt99p4c5-s1`.",
 }
-RETIRED_TARGETS = {"nicemcu-8720-v1", "esp32-h2-switch", "esp32-p4", "esp32-p4x"}
+RETIRED_TARGETS = {"esp32-h2-switch", "esp32-p4", "esp32-p4x"}
 TARGETS = {
     "bl618": "`PLATFORM=bl618`, M0P base firmware image and static RAM.",
     "bl808": "`PLATFORM=bl808`, combined M0+D0 flash image and M0 static RAM.",
     "rtl8720": "`PLATFORM=rtl8720 FEATURES=switch-ip`, KM4 `km4_image2.bin` and static RAM.",
+    "nicemcu-8720-v1": "`BOARD=nicemcu-8720-v1`, KM4 `km4_image2.bin` with Wi-Fi and Bluetooth LE.",
     "rp2040": "`BOARD=rp2-02`, raw `fw.bin`.",
     "bk7258": "`PLATFORM=bk7258`, packed `app.bin` and static RAM.",
     "bk7239n": "`PLATFORM=bk7239n`, packed `app.bin` and static RAM.",
