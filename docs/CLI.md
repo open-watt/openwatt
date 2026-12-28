@@ -1109,6 +1109,9 @@ sync paces its bulk traffic so the ring keeps room for its other frames. A
 frame is at most a quarter of a ring, so three are in flight even across its wrap: 1856 bytes with
 one channel, reported as its `l2mtu`.
 
+Both cores must run firmware from the same build. Always update with the whole `fw.bin`, which carries
+both. Between cores from different builds the link may stay down.
+
 | Property | Access | Values | Default | Description |
 | --- | --- | --- | --- | --- |
 | `channel` | read/write | `0` | `0` | Ring pair to use; both cores name the same channel. |
