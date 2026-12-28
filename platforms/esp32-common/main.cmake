@@ -37,6 +37,7 @@ set(LITTLEFS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../third_party/littlefs")
 
 set(ESP32_SYS_SOURCES "${ESP32_SYS_DIR}/main.c"
                       "${ESP32_SYS_DIR}/idf_shim.c"
+                      "${CMAKE_CURRENT_SOURCE_DIR}/../../../src/driver/esp32/memory.c"
                       "${URT_INTERNAL_DIR}/mbedtls.c")
 if(IDF_LOG_ENABLED)
     list(APPEND ESP32_SYS_SOURCES "${ESP32_SYS_DIR}/idf_log.c")
