@@ -62,6 +62,17 @@ Before you can build OpenWatt, you need a working D compiler. You can find insta
 
     Windows users can also use the Visual Studio solution file (`openwatt.sln`) to build and run the project.
 
+### FreeRTOS on standalone microcontrollers
+
+Add `OS=freertos` to the usual firmware build to run OpenWatt alongside
+native FreeRTOS tasks. For example, run
+`make BOARD=devebox-h7xx-m CONFIG=release OS=freertos`. The first build
+downloads the pinned kernel. See the [uRT build notes](third_party/urt/README.md)
+for offline builds and task memory requirements. Omitting the option keeps
+the bare-metal default on STM32H7, RP2350, NiceMCU WB5E and BW05S.
+For WB5E and BW05S keep the matching BK_IDK_ROOT used by the Wi-Fi build.
+ESP builds retain their SDK kernel.
+
 ## Licensing
 
 This project is dual-licensed.

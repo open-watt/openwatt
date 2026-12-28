@@ -11,6 +11,7 @@ import urt.array;
 import urt.endian;
 import urt.log;
 import urt.map;
+import urt.mem.alloc;
 import urt.mem.temp;
 import urt.time;
 import urt.uuid;
@@ -68,7 +69,7 @@ nothrow @nogc:
         if (_pending_connect_tag >= 0 && now - _pending_connect_time > pending_connect_timeout)
         {
             log.warning("connect to ", _pending_connect_peer, " timed out");
-            ble_connect_cancel(_ble);
+            cancel_connect();
             complete_pending_connect(MessageState.failed);
         }
         super.heartbeat(now);
@@ -80,6 +81,13 @@ nothrow @nogc:
         {
             bool pending = ble_service(_ble);
             account_driver_drops();
+            schedule_deadline();
+            if (running && ble_failed(_ble))
+            {
+                log.error("BLE radio failed; restarting");
+                restart();
+                return;
+            }
             if (pending)
             {
                 import protocol.ble : BLEModule;
@@ -97,27 +105,41 @@ protected:
 
     override CompletionStatus startup()
     {
-        CompletionStatus s = super.startup();
-        if (s != CompletionStatus.complete)
-            return s;
-
-        BLEConfig cfg;
-        auto r = ble_open(_ble, _port, cfg);
-        if (!r)
+        if (!_ble.is_open)
         {
-            log.error("BLE radio init failed");
-            return CompletionStatus.error;
+            CompletionStatus s = super.startup();
+            if (s != CompletionStatus.complete)
+                return s;
+
+            BLEConfig cfg;
+            auto r = ble_open(_ble, _port, cfg);
+            if (!r)
+            {
+                log.error("BLE radio init failed");
+                return CompletionStatus.error;
+            }
+
+            ble_set_scan_callback(_ble, &scan_dispatch);
+            ble_set_conn_callback(_ble, &conn_dispatch);
+            ble_set_discover_callback(_ble, &discover_dispatch);
+            ble_set_read_callback(_ble, &read_dispatch);
+            ble_set_write_callback(_ble, &write_dispatch);
+            ble_set_notify_callback(_ble, &notify_dispatch);
+            ble_set_ready_callback(_ble, &ready_dispatch);
+
+            _active_radios[_port] = this;
+
+            // Opening can signal before the ready callback is set.
+            schedule_deadline();
         }
 
-        ble_set_scan_callback(_ble, &scan_dispatch);
-        ble_set_conn_callback(_ble, &conn_dispatch);
-        ble_set_discover_callback(_ble, &discover_dispatch);
-        ble_set_read_callback(_ble, &read_dispatch);
-        ble_set_write_callback(_ble, &write_dispatch);
-        ble_set_notify_callback(_ble, &notify_dispatch);
-        ble_set_ready_callback(_ble, &ready_dispatch);
-
-        _active_radios[_port] = this;
+        if (ble_failed(_ble))
+        {
+            log.error("BLE radio failed to start");
+            return CompletionStatus.error;
+        }
+        if (ble_starting(_ble))
+            return CompletionStatus.continue_;
 
         BLEScanConfig scan_cfg;
         ble_scan_start(_ble, scan_cfg);
@@ -130,6 +152,11 @@ protected:
     {
         if (_ble.is_open)
         {
+            if (!ble_stop(_ble))
+                return CompletionStatus.continue_;
+            if (_deadline_scheduled)
+                g_app.cancel(&deadline_event);
+            _deadline_scheduled = false;
             ble_set_ready_callback(_ble, null);
             _active_radios[_ble.port] = null;
             ble_close(_ble);
@@ -169,7 +196,7 @@ protected:
     {
         if (_pending_connect_tag != tag)
             return;
-        ble_connect_cancel(_ble);
+        cancel_connect();
         clear_pending_connect();
     }
 
@@ -192,6 +219,7 @@ private:
 
     BLE _ble;
     ubyte _port;
+    bool _deadline_scheduled;
 
     // pending connect state
     enum Duration pending_connect_timeout = 10.seconds;
@@ -208,6 +236,22 @@ private:
     Map!(MACAddress, BLEAdv) _adv_handles;
     Map!(MACAddress, BLEAddrType) _addr_types; // LE address type by device, learnt from adverts
     Array!(Packet*) _emu_responses;
+
+    void schedule_deadline()
+    {
+        if (_deadline_scheduled)
+            g_app.cancel(&deadline_event);
+        MonoTime deadline = _ble.is_open ? ble_service_deadline(_ble) : MonoTime.init;
+        _deadline_scheduled = cast(bool)deadline;
+        if (_deadline_scheduled)
+            g_app.schedule(deadline, &deadline_event);
+    }
+
+    void deadline_event(MonoTime)
+    {
+        _deadline_scheduled = false;
+        service();
+    }
 
     void account_driver_drops()
     {
@@ -426,7 +470,7 @@ private:
                 BLEConn conn = session_conn(session);
 
                 // CCCD write -> platform subscribe
-                foreach (ref c; session.chars[0 .. session.num_chars])
+                foreach (ref c; session.chars[])
                 {
                     if (handle != 0 && emu_cccd(c) == handle)
                     {
@@ -513,7 +557,7 @@ private:
     uint compute_groups(BLESession* session, ref EmuGroup[16] groups)
     {
         uint num;
-        foreach (i; 0 .. session.num_chars)
+        foreach (uint i; 0 .. cast(uint)session.chars.length)
         {
             ref const GattCharacteristic c = session.chars[i];
             if (num > 0 && groups[num - 1].uuid == c.service_uuid)
@@ -601,9 +645,8 @@ private:
         rsp[1] = 21;
         size_t len = 2;
 
-        foreach (i; 0 .. session.num_chars)
+        foreach (ref const GattCharacteristic c; session.chars[])
         {
-            ref const GattCharacteristic c = session.chars[i];
             ushort decl = c.handle >= 1 ? cast(ushort)(c.handle - 1) : 1;
             if (decl < start || decl > end)
                 continue;
@@ -632,9 +675,8 @@ private:
         rsp[1] = 1; // 16-bit uuid format
         size_t len = 2;
 
-        foreach (i; 0 .. session.num_chars)
+        foreach (ref const GattCharacteristic c; session.chars[])
         {
-            ref const GattCharacteristic c = session.chars[i];
             ushort cccd = emu_cccd(c);
             if (cccd == 0 || cccd < start || cccd > end)
                 continue;
@@ -783,7 +825,11 @@ private:
 
             // the connect request completes when the GATT cache is warm, so
             // the client's ATT discovery always answers immediately
-            ble_gatt_discover(_ble, conn);
+            if (!ble_gatt_discover(_ble, conn))
+            {
+                log.error("could not start GATT discovery");
+                abandon(session);
+            }
         }
         else
         {
@@ -820,6 +866,15 @@ private:
         }
     }
 
+    // The link may be up already, and waiting for its GATT cache.
+    void cancel_connect()
+    {
+        ble_connect_cancel(_ble);
+        foreach (session; _sessions[])
+            if (session.client == _pending_connect_client && session.peer == _pending_connect_peer)
+                session.active = false;
+    }
+
     void clear_pending_connect()
     {
         _pending_connect_tag = -1;
@@ -834,44 +889,45 @@ private:
         _queue.complete(tag, state);
     }
 
+    // A link without its GATT cache is no use to the client. Reaping the session closes the link.
+    void abandon(BLESession* session)
+    {
+        if (_pending_connect_tag >= 0 && session.peer == _pending_connect_peer)
+            complete_pending_connect(MessageState.failed);
+        session.active = false;
+    }
+
     void on_discover_complete(BLEConn conn, const(BLEGattChar)[] chars, BLEError error)
     {
         auto session = find_session_by_transport(conn.id);
         if (session is null)
             return;
 
-        bool pending = _pending_connect_tag >= 0 && session.peer == _pending_connect_peer;
-
         if (error != BLEError.none)
         {
             log.error("GATT discovery failed");
-            if (pending)
-                complete_pending_connect(MessageState.failed);
-            session.active = false;
+            abandon(session);
             return;
         }
 
-        session.num_chars = 0;
-        foreach (ref c; chars)
+        free(session.chars);
+        session.chars = cast(GattCharacteristic[])alloc(chars.length * GattCharacteristic.sizeof, GattCharacteristic.alignof);
+        if (session.chars.length != chars.length)
         {
-            if (session.num_chars >= session.chars.length)
-                break;
-            auto gc = &session.chars[session.num_chars++];
-            gc.handle = c.handle;
-            gc.cccd_handle = c.cccd_handle;
-            gc.service_uuid = c.service_uuid;
-            gc.char_uuid = c.char_uuid;
-            gc.properties = c.properties;
+            log.error("no memory for ", chars.length, " GATT characteristics");
+            abandon(session);
+            return;
         }
+        foreach (i, ref c; chars)
+            session.chars[i] = GattCharacteristic(c.handle, c.cccd_handle, c.service_uuid, c.char_uuid, c.properties);
 
-        log.info("GATT cache ready: ", session.num_chars, " characteristics");
-        foreach (i; 0 .. session.num_chars)
+        log.info("GATT cache ready: ", session.chars.length, " characteristics");
+        foreach (ref const GattCharacteristic gc; session.chars[])
         {
-            ref const GattCharacteristic gc = session.chars[i];
             log.trace("  char handle=", gc.handle, " cccd=", gc.cccd_handle, " props=", gc.properties, " svc=", gc.service_uuid, " uuid=", gc.char_uuid);
         }
 
-        if (pending)
+        if (_pending_connect_tag >= 0 && session.peer == _pending_connect_peer)
             complete_pending_connect(MessageState.complete);
     }
 
@@ -968,6 +1024,77 @@ private:
         f.code = ATTOpcode.notification;
 
         on_incoming(p);
+    }
+
+    unittest
+    {
+        import urt.mem;
+
+        // Allocated directly, with the radio closed, so that it refuses to discover.
+        auto iface = alloc!BuiltinBLEInterface(CID(1));
+        scope(exit) free(iface);
+        static struct Outcome
+        {
+            MessageState state;
+
+            void on_message(int, MessageState state) nothrow @nogc
+            {
+                this.state = state;
+            }
+        }
+        Outcome outcome;
+
+        void connect(MACAddress peer)
+        {
+            StackPacket p;
+            p.init!BLEFrame(null);
+            outcome.state = MessageState.queued;
+            assert(iface._queue.enqueue(&p.packet, &outcome.on_message) >= 0);
+            iface._pending_connect_tag = iface._queue.dequeue().tag;
+            iface._pending_connect_client = MACAddress(2, 0, 0, 0, 0, 1);
+            iface._pending_connect_peer = peer;
+        }
+
+        // A connect that cannot fill its cache fails at once, and leaves neither a session nor a pending request.
+        void expect_abandoned()
+        {
+            assert(outcome.state == MessageState.failed && iface._pending_connect_tag < 0);
+            iface.cleanup_dead_sessions();
+            assert(iface._sessions.empty);
+        }
+
+        const peer = MACAddress(2, 0, 0, 0, 0, 2);
+        iface._queue.init(1, 0, PCP.be, iface);
+        connect(peer);
+        iface.on_conn_event(BLEConn(3), true, BLEError.none);
+        expect_abandoned();
+
+        // More characteristics than any memory holds. The list itself is never read.
+        connect(peer);
+        iface.add_session(iface._pending_connect_client, peer, 3);
+        BLEGattChar one;
+        iface.on_discover_complete(BLEConn(3), (&one)[0 .. size_t.max / GattCharacteristic.sizeof], BLEError.none);
+        expect_abandoned();
+
+        connect(peer);
+        iface.add_session(iface._pending_connect_client, peer, 3);
+        one.handle = 7;
+        iface.on_discover_complete(BLEConn(3), (&one)[0 .. 1], BLEError.none);
+        assert(outcome.state == MessageState.complete && iface._sessions[0].find_char(7));
+        iface._sessions[0].active = false;
+        iface.cleanup_dead_sessions();
+
+        // One that is given up while its cache fills does not answer for the next request.
+        connect(peer);
+        iface.add_session(iface._pending_connect_client, peer, 3);
+        const tag = cast(ubyte)iface._pending_connect_tag;
+        iface.abort_frame(tag);
+        iface._queue.complete(tag, MessageState.failed);
+        expect_abandoned();
+        connect(peer);
+        iface.on_discover_complete(BLEConn(3), (&one)[0 .. 1], BLEError.none);
+        assert(outcome.state != MessageState.complete);
+        iface.complete_pending_connect(MessageState.failed);
     }
 }
 
