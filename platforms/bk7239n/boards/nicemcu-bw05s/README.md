@@ -16,8 +16,11 @@ The light marked P18 is the status light, dimmed by PWM.
 
 ## Radio
 
-One radio serves Wi-Fi on 2.4 and 5 GHz, one channel at a time, and Bluetooth LE.
-A station, an access point and Bluetooth can run together. Networks are open or
+One radio serves Wi-Fi on 2.4 and 5 GHz, one channel at a time, Bluetooth LE and
+802.15.4. A station, an access point and Bluetooth can run together, and 802.15.4
+runs beside a station and Bluetooth. They take turns, so frames that arrive during
+another's turn have to be repeated by their sender, and Wi-Fi answers more slowly.
+802.15.4 hears nothing while the board runs an access point. Networks are open or
 WPA2 with a password of 8 to 63 characters. WPA3 is not supported.
 
 - `channel` selects the band for the access point: 1 to 13 on 2.4 GHz, 36 to 48
@@ -28,6 +31,8 @@ WPA2 with a password of 8 to 63 characters. WPA3 is not supported.
   station can operate. The access point stops with a warning and cannot
   start until the station leaves or moves to a supported channel.
 - The access point serves up to four clients.
+- The 802.15.4 radio uses the calibrated power for each channel. You cannot
+  adjust `tx-power` on `/interface/wpan`.
 - `monitor` and `country` are not supported, and a radio with `tx-power` set does
   not start.
 
