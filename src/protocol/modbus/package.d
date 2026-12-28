@@ -27,6 +27,8 @@ import protocol.modbus.binding;
 version (sunspec)
     import protocol.modbus.sunspec;
 
+version (firewall)
+    import router.firewall : MatchField, register_match_field;
 import router.iface;
 
 nothrow @nogc:
@@ -90,6 +92,9 @@ nothrow @nogc:
         g_app.console.register_command!(request_read, "read")("/protocol/modbus/node/request", &this);
         g_app.console.register_command!(request_write, "write")("/protocol/modbus/node/request", &this);
         g_app.console.register_command!(request_read_device_id, "read-device-id")("/protocol/modbus/node/request", &this);
+
+        version (firewall)
+            register_match_field(MatchField.modbus_function, PacketType.modbus, &read_function_code);
     }
 
     uint element_size(uint)
@@ -600,4 +605,50 @@ bool translate_legacy_byte_type(const(char)[] type, char[] output, out size_t le
     if (type.length > value_type.length)
         output[4 .. length] = type[value_type.length .. $];
     return true;
+}
+
+version (firewall)
+{
+    ulong read_function_code(const(Packet)* packet)
+        => packet.hdr!ModbusFrame().function_code;
+
+    unittest
+    {
+        import router.firewall;
+
+        register_match_field(MatchField.modbus_function, PacketType.modbus, &read_function_code);
+
+        ubyte[4] pdu;
+        StackPacket packet;
+        ref frame = packet.init!ModbusFrame(pdu[]);
+        register_packet_codec!ModbusFrame();
+        frame.src_address = 42;
+        frame.function_code = 3;
+        FrameContext ctx = FrameContext(&packet.packet, null, null);
+
+        FirewallRule rule = Collection!FirewallRule().alloc("modbus-test-function");
+        rule.action(FirewallAction.drop);
+        assert(rule.modbus_function(3) is null);
+        assert(rule.ether_type(0x0800) !is null && rule.frame_type(PacketType.ethernet) !is null);
+        Collection!FirewallRule().add(rule);
+
+        assert(run(firewall_place(null), FirewallChain.forward, ctx) == FirewallVerdict.drop);
+        frame.function_code = 16;
+        assert(run(firewall_place(null), FirewallChain.forward, ctx) == FirewallVerdict.accept);
+        assert(rule.modbus_function(16) is null);
+        assert(run(firewall_place(null), FirewallChain.forward, ctx) == FirewallVerdict.drop);
+
+        auto list = Collection!FirewallList().create("modbus-test-list");
+        const(char)[][2] entries = ["mb:42", "00:11:22:33:44:55"];
+        assert(list.addresses(entries[]) is null);
+        assert(rule.src_list(list.name[]) is null);
+        assert(run(firewall_place(null), FirewallChain.forward, ctx) == FirewallVerdict.drop);
+        frame.src_address = 43;
+        assert(run(firewall_place(null), FirewallChain.forward, ctx) == FirewallVerdict.accept);
+        rule.destroy();
+        list.destroy();
+        Collection!FirewallList().update_all();
+        Collection!FirewallRule().update_all();
+        assert(firewall_place(null) is null);
+    }
 }
