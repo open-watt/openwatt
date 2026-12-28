@@ -37,7 +37,7 @@ ifeq ($(PLATFORM):$(origin FEATURES),bk7231n:undefined)
         PLATFORM_WITH := ip_stack inet dhcp_server
     endif
 endif
-ifeq ($(PLATFORM),rtl8720)
+ifneq ($(filter rtl8720 bk7258 bk7239n,$(PLATFORM)),)
     PLATFORM_WITH := ble
 endif
 
