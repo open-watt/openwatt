@@ -753,11 +753,13 @@ unittest
 {
     static class Link : EthernetStation
     {
-        enum type_name = "dhcp-test-link";
+        enum type_name = "dhcp-server-test-link";
     nothrow @nogc:
 
-        ~this() {}
         Array!ubyte sent;
+        MACAddress sent_to;
+
+        ~this() {}
         this(CID id, ObjectFlags flags = ObjectFlags.none)
         {
             super(collection_type_info!Link, id, flags);
@@ -765,125 +767,235 @@ unittest
         }
         override void medium_tx(Packet* packet)
         {
+            assert(sent.empty && packet.eth.ether_type == EtherType.ip4);
             sent = cast(const(ubyte)[])packet.data;
+            sent_to = packet.eth.dst;
             packet_free(packet);
+        }
+        void receive(const(ubyte)[] frame, MACAddress src)
+        {
+            StackPacket p;
+            p.init!Ethernet(frame) = Ethernet(MACAddress.broadcast, src, EtherType.ip4);
+            dispatch(&p.packet);
         }
     }
 
-    enum IPAddr server_ip = IPAddr(10, 9, 1, 1), first = IPAddr(10, 9, 1, 10), second = IPAddr(10, 9, 1, 20);
-    Link link = Collection!Link().create("dhcp-test-link");
-    IPAddress address = Collection!IPAddress().create("dhcp-test-address", ObjectFlags.none,
-        NamedArgument("address", IPNetworkAddress(server_ip, 24)), NamedArgument("interface", cast(BaseInterface)link));
-    auto pools = Collection!IPPool();
-    auto a = pools.create("dhcp-test-a", ObjectFlags.none, NamedArgument("start", first), NamedArgument("end", first));
-    auto b = pools.create("dhcp-test-b", ObjectFlags.none, NamedArgument("start", second), NamedArgument("end", second));
-    auto outside = pools.create("dhcp-test-outside", ObjectFlags.none, NamedArgument("start", IPAddr(10, 9, 2, 5)), NamedArgument("end", IPAddr(10, 9, 2, 5)));
-    auto beyond = pools.create("dhcp-test-beyond", ObjectFlags.none, NamedArgument("start", IPAddr(10, 9, 3, 5)), NamedArgument("end", IPAddr(10, 9, 3, 5)));
-    auto server = Collection!DHCPServer().create("dhcp-test-served", ObjectFlags.none, NamedArgument("interface", cast(BaseInterface)link));
-    assert(link && address && a && b && outside && beyond && server);
+    enum server_ip = IPAddr(10, 9, 1, 1);
+    static IPAddr host(ubyte n) nothrow @nogc
+        => IPAddr(10, 9, 1, n);
+    static MACAddress client(ubyte n) nothrow @nogc
+        => MACAddress(2, 0, 0, 0, 1, n);
 
-    void settle()
+    auto pool = Collection!IPPool().create("dhcp-wire-pool", ObjectFlags.none, NamedArgument("start", host(10)), NamedArgument("end", host(13)));
+    auto link = Collection!Link().create("dhcp-wire-link");
+    auto address = Collection!IPAddress().create("dhcp-wire-address", ObjectFlags.none,
+        NamedArgument("address", IPNetworkAddress(server_ip, 24)), NamedArgument("interface", cast(BaseInterface)link));
+    auto fixed = Collection!DHCPLease().create("dhcp-wire-fixed", ObjectFlags.none, NamedArgument("address", host(13)), NamedArgument("mac", client(9)));
+    auto foreign = Collection!DHCPLease().create("dhcp-wire-foreign", ObjectFlags.none, NamedArgument("address", IPAddr(10, 9, 2, 13)), NamedArgument("mac", client(8)));
+    auto server = Collection!DHCPServer().create("dhcp-wire-server", ObjectFlags.none,
+        NamedArgument("interface", cast(BaseInterface)link), NamedArgument("pool", "dhcp-wire-pool"), NamedArgument("lease-time", 3600.seconds));
+    assert(pool && link && address && fixed && foreign && server && server.running);
+    assert(pool.used == 1, "a static lease reserves its address in the pool");
+
+    static void settle() nothrow @nogc
     {
         foreach (_; 0 .. 8)
             Collection!DHCPServer().update_all();
     }
 
-    // a pool at fault keeps the server down, and the status property follows the fault from one pool to another
-    server.pool(a, outside);
-    settle();
-    assert(!server.running && server.get("status").asString == "pool dhcp-test-outside lies outside the interface subnet");
-    server.pool(a, beyond);
-    settle();
-    assert(!server.running && server.get("status").asString == "pool dhcp-test-beyond lies outside the interface subnet");
-    server.pool(a, b);
-    settle();
-    assert(server.running && server.get("status").asString != "pool dhcp-test-beyond lies outside the interface subnet");
-
-    DhcpMessageType exchange(DhcpMessageType type, MACAddress mac, IPAddr requested, IPAddr ciaddr, out IPAddr yiaddr)
+    static struct Request
     {
-        DhcpBuild msg;
-        msg.start(BootpRequest, mac, 1, 0, true);
-        msg.set_ciaddr(ciaddr);
-        msg.add_message_type(type);
-        if (requested != IPAddr.any)
-        {
-            msg.add_addr_option(DhcpOption.requested_address, requested);
-            msg.add_addr_option(DhcpOption.server_id, server_ip);
-        }
-        assert(msg.finish());
-        StackPacket request;
-        ref eth = request.init!Ethernet(msg.frame(ciaddr, ciaddr == IPAddr.any ? IPAddr.broadcast : server_ip, DhcpClientPort, DhcpServerPort));
-        eth.src = mac;
-        eth.dst = MACAddress.broadcast;
-        eth.ether_type = EtherType.ip4;
+        DhcpMessageType type;
+        MACAddress mac;
+        IPAddr requested, server_id, ciaddr;
+        IPAddr dst = IPAddr.broadcast;
+        bool broadcast;
+    }
+
+    enum silent = cast(DhcpMessageType)0;
+    enum uint xid = 0x12345678;
+    IPAddr yiaddr, ip_dst;
+
+    DhcpMessageType exchange(Request r) nothrow @nogc
+    {
+        DhcpBuild b;
+        b.start(BootpRequest, r.mac, xid, 0, r.broadcast);
+        b.set_ciaddr(r.ciaddr);
+        b.add_message_type(r.type);
+        if (r.requested != IPAddr.any)
+            b.add_addr_option(DhcpOption.requested_address, r.requested);
+        if (r.server_id != IPAddr.any)
+            b.add_addr_option(DhcpOption.server_id, r.server_id);
+        assert(b.finish());
+
         link.sent.clear();
-        server.incoming_packet(&request.packet, link, PacketDirection.incoming, null);
+        link.receive(b.frame(r.ciaddr, r.dst, DhcpClientPort, DhcpServerPort), r.mac);
+        if (link.sent.empty)
+            return silent;
 
         const(IPv4Header)* ip;
         ushort src_port, dst_port;
         const(ubyte)[] dgram;
-        DhcpMessageType reply;
-        if (link.sent.length == 0 || !parse_udp4(link.sent[], ip, src_port, dst_port, dgram))
-            return reply;
-        yiaddr.b = (cast(const DhcpHeader*)dgram.ptr).yiaddr;
-        DhcpParse options;
-        options.options = dgram[DhcpHeader.sizeof .. $];
-        assert(options.message_type(reply));
-        return reply;
+        assert(parse_udp4(link.sent[], ip, src_port, dst_port, dgram) && src_port == DhcpServerPort && dst_port == DhcpClientPort);
+        auto dh = cast(const DhcpHeader*)dgram.ptr;
+        assert(dh.op == BootpReply && dh.xid == [0x12, 0x34, 0x56, 0x78] && dh.chaddr[0 .. 6] == r.mac.b[]);
+        assert(IPAddr(ip.src) == server_ip);
+        yiaddr = IPAddr(dh.yiaddr);
+        ip_dst = IPAddr(ip.dst);
+
+        DhcpParse p;
+        p.options = dgram[DhcpHeader.sizeof .. $];
+        DhcpMessageType type;
+        IPAddr value;
+        assert(p.message_type(type) && p.server_id(value) && value == server_ip);
+        if (type == DhcpMessageType.nak)
+        {
+            assert(ip_dst == IPAddr.broadcast && link.sent_to == MACAddress.broadcast && yiaddr == IPAddr.any);
+            return type;
+        }
+        uint lease_time;
+        assert(p.subnet_mask(value) && value == IPAddr(255, 255, 255, 0));
+        assert(p.router(value) && value == server_ip);
+        assert(p.uint_option(DhcpOption.lease_time, lease_time) && lease_time == 3600);
+        return type;
     }
 
-    // two clients are served from the two pools in order, and a third is refused with both full
-    enum MACAddress[3] client = [ MACAddress(2, 0, 0, 0, 1, 1), MACAddress(2, 0, 0, 0, 1, 2), MACAddress(2, 0, 0, 0, 1, 3) ];
-    static immutable IPAddr[2] leased = [ first, second ];
-    IPAddr yiaddr;
-    foreach (i; 0 .. 2)
-    {
-        assert(exchange(DhcpMessageType.discover, client[i], IPAddr.any, IPAddr.any, yiaddr) == DhcpMessageType.offer && yiaddr == leased[i]);
-        assert(exchange(DhcpMessageType.request, client[i], leased[i], IPAddr.any, yiaddr) == DhcpMessageType.ack && yiaddr == leased[i]);
-        DHCPLease lease = server.find_lease_for_mac(client[i]);
-        assert(lease && lease.address == leased[i] && lease.pool is (i ? b : a) && lease.deadline > getTime() + 3600.seconds);
+    DhcpMessageType discover(MACAddress mac, IPAddr requested = IPAddr.any, bool broadcast = false) nothrow @nogc
+        => exchange(Request(type: DhcpMessageType.discover, mac: mac, requested: requested, broadcast: broadcast));
+    DhcpMessageType select(MACAddress mac, IPAddr requested, IPAddr server_id = server_ip) nothrow @nogc
+        => exchange(Request(type: DhcpMessageType.request, mac: mac, requested: requested, server_id: server_id));
+    DhcpMessageType reboot(MACAddress mac, IPAddr requested) nothrow @nogc
+        => exchange(Request(type: DhcpMessageType.request, mac: mac, requested: requested));
+    DhcpMessageType renew(MACAddress mac, IPAddr ciaddr) nothrow @nogc
+        => exchange(Request(type: DhcpMessageType.request, mac: mac, ciaddr: ciaddr, dst: server_ip));
+    DhcpMessageType rebind(MACAddress mac, IPAddr ciaddr) nothrow @nogc
+        => exchange(Request(type: DhcpMessageType.request, mac: mac, ciaddr: ciaddr));
+    DhcpMessageType decline(MACAddress mac, IPAddr requested) nothrow @nogc
+        => exchange(Request(type: DhcpMessageType.decline, mac: mac, requested: requested, server_id: server_ip));
+    DhcpMessageType release(MACAddress mac, IPAddr ciaddr) nothrow @nogc
+        => exchange(Request(type: DhcpMessageType.release, mac: mac, ciaddr: ciaddr, server_id: server_ip, dst: server_ip));
 
-        // a renewal extends the binding
-        lease.expire_in(60.seconds);
-        assert(exchange(DhcpMessageType.request, client[i], IPAddr.any, leased[i], yiaddr) == DhcpMessageType.ack && yiaddr == leased[i]);
-        assert(lease.deadline > getTime() + 3600.seconds);
-    }
-    exchange(DhcpMessageType.discover, client[2], IPAddr.any, IPAddr.any, yiaddr);
-    assert(link.sent.length == 0 && a.used == 1 && b.used == 1);
+    static DHCPLease lease(const(char)[] name) nothrow @nogc
+        => Collection!DHCPLease().get(name);
+    static bool expires_within(DHCPLease l, Duration least, Duration most) nothrow @nogc
+        => l.deadline >= getTime() + least && l.deadline <= getTime() + most;
 
-    // startup marks the leases of every pool again after the pools lose their reservations
-    assert(a.start(first) is null && b.start(second) is null && a.used == 0 && b.used == 0);
+    alias T = DhcpMessageType;
+    immutable a = client(1), b = client(2), c = client(3), stranger = client(4);
+
+    // discover: a short hold on a fresh offer, addressed by the broadcast flag, and stable when repeated
+    assert(discover(a) == T.offer && yiaddr == host(10) && ip_dst == host(10) && link.sent_to == a);
+    assert(pool.used == 2 && expires_within(lease("10.9.1.10"), 20.seconds, 30.seconds));
+    assert(discover(a, host(12), true) == T.offer && yiaddr == host(10) && ip_dst == IPAddr.broadcast && link.sent_to == MACAddress.broadcast);
+    assert(pool.used == 2);
+
+    // request: only the server chosen binds, and only the address offered
+    assert(select(a, host(10), host(2)) == silent && expires_within(lease("10.9.1.10"), 20.seconds, 30.seconds));
+    assert(select(a, host(11)) == T.nak);
+    assert(select(stranger, host(10)) == T.nak);
+    assert(select(a, host(10)) == T.ack && yiaddr == host(10) && link.sent_to == a);
+    assert(expires_within(lease("10.9.1.10"), 3590.seconds, 3600.seconds));
+    assert(discover(a) == T.offer && expires_within(lease("10.9.1.10"), 3590.seconds, 3600.seconds));
+    assert(reboot(a, host(10)) == T.ack && reboot(a, host(11)) == T.nak && reboot(stranger, host(10)) == silent);
+
+    // renew: the binding extends, a stranger is refused only when it addressed the server
+    lease("10.9.1.10").expire_in(60.seconds);
+    assert(renew(a, host(10)) == T.ack && yiaddr == host(10) && ip_dst == host(10));
+    assert(expires_within(lease("10.9.1.10"), 3590.seconds, 3600.seconds));
+    lease("10.9.1.10").expire_in(60.seconds);
+    assert(rebind(a, host(10)) == T.ack && expires_within(lease("10.9.1.10"), 3590.seconds, 3600.seconds));
+    assert(renew(a, host(11)) == T.nak && renew(stranger, host(10)) == T.nak && rebind(stranger, host(10)) == silent);
+
+    // decline: only the holder can, and the address stays out of the pool while the client moves on
+    assert(discover(b, host(11)) == T.offer && yiaddr == host(11) && select(b, host(11)) == T.ack);
+    assert(decline(stranger, host(11)) == silent && !lease("10.9.1.11").declined);
+    assert(decline(b, host(11)) == silent && lease("10.9.1.11").declined);
+    assert(expires_within(lease("10.9.1.11"), 590.seconds, 600.seconds) && pool.used == 3);
+    assert(renew(b, host(11)) == T.nak);
+    assert(discover(b, host(11)) == T.offer && yiaddr == host(12) && pool.used == 4);
+    assert(discover(c) == silent, "every address is leased, quarantined or static");
+
+    // release: only the holder can, and the address is free for the next client
+    assert(release(stranger, host(10)) == silent && pool.used == 4);
+    assert(release(a, host(10)) == silent && pool.used == 3 && !lease("10.9.1.10"));
+    assert(renew(a, host(10)) == T.nak);
+    assert(discover(c) == T.offer && yiaddr == host(10));
+
+    // a quarantine that runs out returns the address
+    lease("10.9.1.11").destroy();
+    assert(pool.used == 3 && discover(a) == T.offer && yiaddr == host(11));
+
+    // static: offered only to its owner, never shortened, declined or released; one outside the subnet is not ours
+    assert(discover(client(9)) == T.offer && yiaddr == host(13) && select(client(9), host(13)) == T.ack);
+    assert(decline(client(9), host(13)) == silent && !fixed.declined);
+    assert(release(client(9), host(13)) == silent && lease("dhcp-wire-fixed") is fixed);
+    assert(renew(client(9), host(13)) == T.ack);
+    assert(renew(client(8), IPAddr(10, 9, 2, 13)) == T.nak);
+
+    // a restart keeps the bindings and their reservations
     server.restart();
     settle();
-    assert(server.running && a.is_allocated(first) && b.is_allocated(second) && a.used == 1 && b.used == 1);
+    assert(server.running && pool.used == 4 && renew(c, host(10)) == T.ack);
+
+    static immutable string[3] bound = [ "10.9.1.10", "10.9.1.11", "10.9.1.12" ];
+    foreach (name; bound)
+        lease(name).destroy();
+    assert(pool.used == 1);
+
+    // a pool at fault keeps the server down, and the status property follows the fault from one pool to another
+    auto pools = Collection!IPPool();
+    auto first = pools.create("dhcp-wire-first", ObjectFlags.none, NamedArgument("start", host(20)), NamedArgument("end", host(20)));
+    auto second = pools.create("dhcp-wire-second", ObjectFlags.none, NamedArgument("start", host(30)), NamedArgument("end", host(30)));
+    auto outside = pools.create("dhcp-wire-outside", ObjectFlags.none, NamedArgument("start", IPAddr(10, 9, 2, 5)), NamedArgument("end", IPAddr(10, 9, 2, 5)));
+    auto beyond = pools.create("dhcp-wire-beyond", ObjectFlags.none, NamedArgument("start", IPAddr(10, 9, 3, 5)), NamedArgument("end", IPAddr(10, 9, 3, 5)));
+    assert(first && second && outside && beyond);
+    server.pool(first, outside);
+    settle();
+    assert(!server.running && server.get("status").asString == "pool dhcp-wire-outside lies outside the interface subnet");
+    assert(discover(a) == silent);
+    server.pool(first, beyond);
+    settle();
+    assert(!server.running && server.get("status").asString == "pool dhcp-wire-beyond lies outside the interface subnet");
+    server.pool(first, second);
+    settle();
+    assert(server.running && server.get("status").asString != "pool dhcp-wire-beyond lies outside the interface subnet");
+
+    // two clients are served from the two pools in order, and a third is refused with both full
+    assert(discover(a) == T.offer && yiaddr == host(20) && select(a, host(20)) == T.ack && renew(a, host(20)) == T.ack);
+    assert(discover(b) == T.offer && yiaddr == host(30) && select(b, host(30)) == T.ack && renew(b, host(30)) == T.ack);
+    assert(lease("10.9.1.20").pool is first && lease("10.9.1.30").pool is second);
+    assert(discover(c) == silent && first.used == 1 && second.used == 1);
+
+    // startup marks the leases of every pool again after the pools lose their reservations
+    assert(first.start(host(20)) is null && second.start(host(30)) is null && first.used == 0 && second.used == 0);
+    server.restart();
+    settle();
+    assert(server.running && first.used == 1 && second.used == 1);
 
     // a release returns each address to its own pool, where the next client finds it
-    foreach (i; 0 .. 2)
-    {
-        exchange(DhcpMessageType.release, client[i], IPAddr.any, leased[i], yiaddr);
-        assert(link.sent.length == 0 && (i ? b : a).used == 0 && (i ? a : b).used == 1 - i);
-    }
-    assert(exchange(DhcpMessageType.discover, client[2], second, IPAddr.any, yiaddr) == DhcpMessageType.offer && yiaddr == second);
-    assert(server.find_lease_for_mac(client[2]).pool is b && a.used == 0);
+    assert(release(a, host(20)) == silent && first.used == 0 && second.used == 1);
+    assert(release(b, host(30)) == silent && first.used == 0 && second.used == 0);
+    assert(discover(c, host(30)) == T.offer && yiaddr == host(30) && lease("10.9.1.30").pool is second && first.used == 0);
 
     // a range edited over a pool that holds a lease stops the running server before it issues from either
-    assert(a.end(second) is null);
-    exchange(DhcpMessageType.discover, client[0], IPAddr.any, IPAddr.any, yiaddr);
-    assert(link.sent.length == 0 && a.used == 0 && !server.find_lease_for_mac(client[0]));
+    assert(first.end(host(30)) is null);
+    assert(discover(a) == silent && first.used == 0 && !lease("10.9.1.20"));
     settle();
-    assert(!server.running && server.get("status").asString == "pool dhcp-test-b overlaps an earlier pool");
-    assert(a.end(first) is null);
+    assert(!server.running && server.get("status").asString == "pool dhcp-wire-second overlaps an earlier pool");
+    assert(first.end(host(20)) is null);
     settle();
-    assert(server.running);
-    assert(exchange(DhcpMessageType.discover, client[0], IPAddr.any, IPAddr.any, yiaddr) == DhcpMessageType.offer && yiaddr == first);
+    assert(server.running && discover(a) == T.offer && yiaddr == host(20));
 
-    server.find_lease_for_mac(client[0]).destroy();
-    server.find_lease_for_mac(client[2]).destroy();
+    lease("10.9.1.20").destroy();
+    lease("10.9.1.30").destroy();
     server.destroy();
     beyond.destroy();
     outside.destroy();
-    b.destroy();
-    a.destroy();
+    second.destroy();
+    first.destroy();
+    fixed.destroy();
+    foreign.destroy();
     address.destroy();
     link.destroy();
+    pool.destroy();
 }
