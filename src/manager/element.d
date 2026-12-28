@@ -1570,6 +1570,11 @@ private:
         ensure_history().max_records = sync_store_max_records;
     }
 
+    // judged by policy, not origin: explicit retention with sync's exact limits counts too
+    bool has_sync_store() const pure
+        => _history && _history.max_records == sync_store_max_records && !_history.min_records
+            && !_history.min_age && !_history.max_age && !_history.container;
+
     uint start_capacity(uint n, bool follows_full, uint limit) const
     {
         uint cap = follows_full ? limit : min_bucket_bytes / data_format.stride;
@@ -1685,6 +1690,25 @@ ReclaimResult reclaim_element_history(size_t)
     return ReclaimResult.exhausted;
 }
 
+struct SyncStoreUsage
+{
+    uint live;
+    size_t bytes;
+}
+
+SyncStoreUsage sync_store_usage()
+{
+    SyncStoreUsage usage;
+    foreach (e; g_historical_elements[])
+    {
+        if (!e.has_sync_store)
+            continue;
+        ++usage.live;
+        usage.bytes += e._history.resident_bytes;
+    }
+    return usage;
+}
+
 void signal_element_lifecycle(Element* e, ElementLifecycleEvent event)
 {
     foreach (h; _on_element_lifecycle[])
@@ -1785,6 +1809,66 @@ void notify_observers(ref SampleUpdate update, ref Delivery frame)
             s.callback(update);
     }
     frame.next = null;
+}
+
+unittest
+{
+    import manager.ows : SeriesContainer;
+
+    static immutable DataFormat f64_held = DataFormat(ValueType.f64, SeriesKind.held);
+
+    // sync stores count from the first change until configured retention or a container takes them, or the element dies
+    SyncStoreUsage idle = sync_store_usage();
+    Element[2] counted;
+    foreach (ref e; counted)
+    {
+        e.format = register_format(f64_held);
+        e.sync_arm();
+        e.write_sample(0.0, from_unix_time_ns(1_000_000));
+    }
+    SyncStoreUsage first = sync_store_usage();
+    assert(first.live == idle.live + 2);
+    size_t descriptors = 2 * (SeriesStore.sizeof + Bucket.sizeof + counted[0]._history.buckets.capacity * (Bucket*).sizeof);
+    assert(first.bytes == idle.bytes + descriptors + 2 * 4 * (double.sizeof + uint.sizeof));
+    foreach (i; 1 .. 5)
+        counted[0].write_sample(double(i), from_unix_time_ns((1 + i) * 1_000_000));
+    SyncStoreUsage grown = sync_store_usage();
+    assert(grown.live == first.live && grown.bytes == first.bytes + 4 * (double.sizeof + uint.sizeof));
+    size_t open_bytes = counted[0]._history.resident_bytes;
+    counted[0].invalidate(from_unix_time_ns(7_000_000));
+    assert(counted[0]._history.buckets[0].sealed && counted[0]._history.resident_bytes < open_bytes);
+
+    // the bucket and cursor arrays keep their capacity when entries go
+    SeriesStore* shrunk = counted[1]._history;
+    Cursor[3] cursors;
+    foreach (ref c; cursors)
+        c = counted[1].open_series_cursor();
+    foreach (ref c; cursors)
+        counted[1].close_series_cursor(c);
+    foreach (i; 1 .. 4 * Element.bucket_capacity)
+        counted[1].write_sample(double(i), from_unix_time_ns((1 + i) * 1_000_000));
+    assert(shrunk.buckets.length == 4);
+    while (counted[1].reclaim_oldest_history_bucket())
+    {}
+    assert(shrunk.buckets.length == 1 && shrunk.buckets.capacity >= 4 && shrunk.cursors.capacity >= 3);
+    assert(shrunk.resident_bytes == SeriesStore.sizeof + shrunk.buckets.capacity * (Bucket*).sizeof + shrunk.cursors.capacity * CursorSlot.sizeof
+        + Bucket.sizeof + Element.bucket_capacity * (double.sizeof + uint.sizeof));
+
+    SeriesContainer container;
+    counted[0]._history.container = &container;
+    assert(sync_store_usage().live == first.live - 1);
+    counted[0]._history.detach_container();
+    assert(sync_store_usage().live == first.live);
+    counted[0].retention(0, Element.sync_store_max_records);
+    assert(sync_store_usage().live == first.live);
+    counted[0].retention(256, 16_384);
+    assert(sync_store_usage().live == first.live - 1);
+    foreach (ref e; counted)
+    {
+        e.sync_disarm();
+        e.teardown();
+    }
+    assert(sync_store_usage() == idle);
 }
 
 unittest

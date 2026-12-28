@@ -13,6 +13,7 @@ import manager;
 import manager.component;
 import manager.device;
 import manager.element;
+import manager.features : is_tiny;
 import manager.system : node_id;
 
 nothrow @nogc:
@@ -65,6 +66,13 @@ void create_system_device()
         }
     }
 
+    static if (sync_stores_counted)
+    {
+        Component sync = builder.component(mem, "sync");
+        _sync_stores.live = metric(builder, sync, "live", register_value_format!uint());
+        _sync_stores.bytes = metric(builder, sync, "bytes", bytes);
+    }
+
     Component cpu = builder.component("cpu");
 
     FormatId percent = register_value_format!Load();
@@ -114,10 +122,19 @@ struct PageElements
     Element* fails;
 }
 
+struct SyncStoreElements
+{
+    Element* live;
+    Element* bytes;
+}
+
 enum bool pages_counted = __traits(compiles, page_pool_stats(0));
+enum bool sync_stores_counted = !is_tiny;
 
 __gshared PoolElements[MaxMemoryPools] _pools;
 __gshared PageElements[3] _pages;   // small, normal, heap
+static if (sync_stores_counted)
+    __gshared SyncStoreElements _sync_stores;
 __gshared CpuElements _cpu;
 __gshared Element* _stack_peak;
 
@@ -159,5 +176,75 @@ void publish()
                 e.fails.value(s.fail_count, now);
             }
         }
+        static if (sync_stores_counted)
+        {
+            SyncStoreUsage sync = sync_store_usage();
+            _sync_stores.live.value(sync.live, now);
+            _sync_stores.bytes.value(ulong(sync.bytes), now);
+        }
     }
+}
+
+version (unittest)
+package void test_sync_store_stats()
+{
+    publish();
+    Element* live = g_app.find_element("system.mem.sync.live");
+    Element* bytes = g_app.find_element("system.mem.sync.bytes");
+    uint idle = live.read!uint();
+    ulong idle_bytes = bytes.read!ulong();
+
+    Element e;
+    e.format = register_value_format!uint();
+    e.sync_arm();
+    e.write_sample(1u);
+    publish();
+    assert(live.read!uint() == idle + 1 && bytes.read!ulong() > idle_bytes);
+
+    static struct Watcher
+    {
+        uint updates;
+        void count(ref const SampleUpdate) nothrow @nogc
+        {
+            ++updates;
+        }
+    }
+    Watcher watcher;
+    live.subscribe(&watcher.count);
+    bytes.subscribe(&watcher.count);
+    publish();
+    assert(watcher.updates == 0);
+    e.sync_disarm();
+    e.teardown();
+    publish();
+    assert(watcher.updates == 2 && live.read!uint() == idle && bytes.read!ulong() == idle_bytes);
+    live.unsubscribe(&watcher.count);
+    bytes.unsubscribe(&watcher.count);
+
+    // removal moves the last element into the freed slot
+    Element[600] many;
+    foreach (ref m; many)
+    {
+        m.format = register_value_format!uint();
+        m.sync_arm();
+        m.write_sample(1u);
+    }
+    many[0].retention(16);
+    publish();
+    assert(live.read!uint() == idle + 599);
+    many[0].sync_disarm();
+    many[0].teardown();
+    publish();
+    assert(live.read!uint() == idle + 599);
+    many[1].retention(16);
+    many[300].retention(16);
+    publish();
+    assert(live.read!uint() == idle + 597);
+    foreach (ref m; many[1 .. $])
+    {
+        m.sync_disarm();
+        m.teardown();
+    }
+    publish();
+    assert(live.read!uint() == idle && bytes.read!ulong() == idle_bytes);
 }
