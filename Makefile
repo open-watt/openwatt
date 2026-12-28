@@ -73,7 +73,7 @@ ifeq ($(PLATFORM),esp32-s2)
     TINY ?= 0
 endif
 
-ifneq ($(filter bk7231n bk7231t,$(PLATFORM)),)
+ifneq ($(filter bk7231n bk7231t bk7238,$(PLATFORM)),)
     RAM_IMAGE ?= deflate
 endif
 
@@ -296,6 +296,10 @@ else ifeq ($(PLATFORM),esp32-p4x)
     CONF_DIR := platforms/esp32p4x
 else ifeq ($(PLATFORM),rtl8720)
     CONF_DIR := platforms/rtl8720
+else ifeq ($(PLATFORM),bk7258)
+    CONF_DIR := platforms/bk7258
+else ifeq ($(PLATFORM),bk7239n)
+    CONF_DIR := platforms/bk7239n
 else ifeq ($(PLATFORM),mt7621)
     CONF_DIR := platforms/mt7621
 else ifdef STM32_VARIANT
@@ -352,14 +356,14 @@ ifdef BAREMETAL_DIR
     BAREMETAL_LD := $(URT_PLATFORMS)/bl808_d0/bl808_d0.ld
   else ifeq ($(PLATFORM),bl618)
     BAREMETAL_LD := $(URT_PLATFORMS)/bl618/bl618.ld
-  else ifneq ($(filter bk7231n bk7231t,$(PLATFORM)),)
+  else ifneq ($(filter $(BK7231_PLATFORMS),$(PLATFORM)),)
     BAREMETAL_LD := $(URT_PLATFORMS)/bk7231/$(PLATFORM).ld
   else ifeq ($(PLATFORM),rtl8720)
     BAREMETAL_LD := $(URT_PLATFORMS)/ameba/rtl8720.ld
-    # uRT exposes no filesystem partition unless the board reserves a flash window for one.
-    ifdef BOARD_FS_START
-      DFLAGS := $(DFLAGS) -L--defsym=__filesystem_start=$(BOARD_FS_START) -L--defsym=__filesystem_end=$(BOARD_FS_END)
-    endif
+  else ifeq ($(PLATFORM),bk7258)
+    BAREMETAL_LD := $(URT_PLATFORMS)/bk7258/bk7258.ld
+  else ifeq ($(PLATFORM),bk7239n)
+    BAREMETAL_LD := $(URT_PLATFORMS)/bk7239n/bk7239n.ld
   else ifeq ($(PLATFORM),rp2350)
     BAREMETAL_LD := $(URT_PLATFORMS)/rp2350/rp2350.ld
   else ifeq ($(PLATFORM),mt7621)
@@ -370,12 +374,24 @@ ifdef BAREMETAL_DIR
     BAREMETAL_LD := $(STM32_LD)
   endif
 
+  # uRT exposes no filesystem partition here unless the board reserves a flash window for one.
+  ifneq ($(filter rtl8720 bk7258 bk7239n,$(PLATFORM)),)
+    ifdef BOARD_FS_START
+      DFLAGS := $(DFLAGS) -L--defsym=__filesystem_start=$(BOARD_FS_START) -L--defsym=__filesystem_end=$(BOARD_FS_END)
+    endif
+  endif
+
   ifdef BAREMETAL_LD
     DFLAGS := $(DFLAGS) -L-T$(BAREMETAL_LD)
     ifeq ($(CONFIG)/$(COMPILER),release/ldc)
       # Use --keep-unique for functions whose addresses serve as identities.
       DFLAGS += --addrsig -L--icf=all
     endif
+  endif
+
+  ifeq ($(PLATFORM):$(BK7238_RADIO),bk7238:1)
+    BK7238_SDK ?= ../matter_bk7238_lighting_sdk/beken378
+    include platforms/bk7231/bk7238.mk
   endif
 
   # BK7231: link vendor runtime, drivers and WiFi/BLE blobs
@@ -480,7 +496,7 @@ else
 endif
 MODLINT_RUN ?= dmd -run
 BINSTATS_LEDGER = $(if $(filter release,$(CONFIG)),--ledger "$$("$(DC)" --version 2>/dev/null | head -1)" --commit "$$(git rev-parse --short HEAD 2>/dev/null || echo -)" --date "$$(date +%F)")
-BINSTATS_IMAGE := $(if $(filter bl808_d0,$(PLATFORM)),d0fw.bin,$(if $(filter bl618 bk7231n bk7231t rp2350 stm32%,$(PLATFORM)),fw.bin))
+BINSTATS_IMAGE := $(if $(filter bl808_d0,$(PLATFORM)),d0fw.bin,$(if $(filter bl618 $(BK7231_PLATFORMS) rp2350 stm32%,$(PLATFORM)),fw.bin))
 ifneq ($(filter mt7621 ipq4018 ipq6010,$(PLATFORM)),)
     BINSTATS_IMAGE := kernel
 endif
@@ -488,13 +504,16 @@ endif
 ifeq ($(PLATFORM),rtl8720)
     EXTRA_ARTEFACTS := $(TARGETDIR)/km4_image2.bin
 endif
+ifneq ($(filter bk7258 bk7239n,$(PLATFORM)),)
+    EXTRA_ARTEFACTS := $(TARGETDIR)/app.bin
+endif
 ifeq ($(PLATFORM),rp2350)
     EXTRA_ARTEFACTS := $(TARGETDIR)/fw.uf2
 endif
-ifeq ($(PLATFORM),bk7231n)
+ifneq ($(filter bk7231n bk7238,$(PLATFORM)),)
     BK_PACK_PYTHON ?= python3
     BK_IMAGE_TOOL := tools/pack_bk7231n.py
-    BK_IMAGE_STAMP := $(TARGETDIR)/.bk7231n-images
+    BK_IMAGE_STAMP := $(TARGETDIR)/.$(PLATFORM)-images
     EXTRA_ARTEFACTS := $(TARGETDIR)/openwatt.bin $(TARGETDIR)/openwatt.rbl
 endif
 BL808_IMAGE_TOOL := $(URT_DIR)/tools/bl808_image.py
@@ -520,6 +539,12 @@ build: $(TARGET) $(EXTRA_ARTEFACTS)
 ifeq ($(PLATFORM),rtl8720)
 $(TARGETDIR)/km4_image2.bin: $(TARGET) $(URT_DIR)/tools/pack_amebad.py $(BOARD_MAKEFILES)
 	python3 $(URT_DIR)/tools/pack_amebad.py arm-none-eabi-objcopy $< $@ $(BOARD_KM4_BYTES)
+	-@$(BINSTATS) "$<" --image "$@" $(BINSTATS_LEDGER)
+endif
+
+ifneq ($(filter bk7258 bk7239n,$(PLATFORM)),)
+$(TARGETDIR)/app.bin: $(TARGET) $(URT_DIR)/tools/pack_bk7258.py $(BOARD_MAKEFILES)
+	python3 $(URT_DIR)/tools/pack_bk7258.py arm-none-eabi-objcopy $< $@ $(BOARD_APP_BYTES)
 	-@$(BINSTATS) "$<" --image "$@" $(BINSTATS_LEDGER)
 endif
 
@@ -579,7 +604,7 @@ modlint:
 explain-modules:
 	$(mod_explain)@:
 
-$(TARGET): $(SOURCES) $(CONF_SOURCES) $(BAREMETAL_OBJS) $(VENDOR_OBJS) $(BAREMETAL_LD) $(BAREMETAL_LD_DEPS) $(BUILD_CONFIG_DIR)/build_id $(BK_BEKEN_LIB) $(BK_UF_ARCHIVE) $(if $(RAM_IMAGE),$(RAM_IMAGE_PACKER))
+$(TARGET): $(SOURCES) $(CONF_SOURCES) $(BAREMETAL_OBJS) $(VENDOR_OBJS) $(BAREMETAL_LD) $(BAREMETAL_LD_DEPS) $(BUILD_CONFIG_DIR)/build_id $(BK_BEKEN_LIB) $(BK38_LIBS) $(BK_UF_ARCHIVE) $(if $(RAM_IMAGE),$(RAM_IMAGE_PACKER))
 # Through the environment: native Windows make truncates a recipe line past 8K and collapses its backslashes.
 $(TARGET): export OW_SOURCES := $(SOURCES)
 $(TARGET): export OW_STAMP_FLAGS = $(call make_escape,$(BUILD_FLAGS))
@@ -628,7 +653,7 @@ bk7231-clean:
 $(BK_BEKEN_LIB): bk7231-sdk
 endif
 
-ifeq ($(PLATFORM),bk7231n)
+ifneq ($(filter bk7231n bk7238,$(PLATFORM)),)
 $(TARGETDIR)/fw.bin: $(TARGET) $(RAM_IMAGE_PACKER)
 	arm-none-eabi-objcopy -O binary -R .bss -R .tbss -R '.tbss.*' -R .ARM.attributes -R '.debug*' $< $@.tmp
 	python3 $(RAM_IMAGE_PACKER) --nm $(BAREMETAL_NM) --format $(RAM_IMAGE) $< $@.tmp
@@ -639,12 +664,12 @@ $(TARGETDIR)/fw.bin: $(TARGET) $(RAM_IMAGE_PACKER)
 $(EXTRA_ARTEFACTS): | $(BK_IMAGE_STAMP) ;
 
 ifneq ($(words $(wildcard $(EXTRA_ARTEFACTS))),2)
-.PHONY: bk7231n-repack
-$(BK_IMAGE_STAMP): bk7231n-repack
+.PHONY: beken-repack
+$(BK_IMAGE_STAMP): beken-repack
 endif
 
 $(BK_IMAGE_STAMP): $(TARGETDIR)/fw.bin $(BK_IMAGE_TOOL)
-	$(BK_PACK_PYTHON) $(BK_IMAGE_TOOL) $(TARGETDIR)/fw.bin $(TARGETDIR)/openwatt.bin $(TARGETDIR)/openwatt.rbl
+	$(BK_PACK_PYTHON) $(BK_IMAGE_TOOL) $(if $(filter bk7238,$(PLATFORM)),--board xh-wb3s) $(TARGETDIR)/fw.bin $(TARGETDIR)/openwatt.bin $(TARGETDIR)/openwatt.rbl
 	@echo packed > "$@"
 endif
 
@@ -685,7 +710,7 @@ ifneq ($(filter esp%,$(PLATFORM)),)
 	@echo "=== D object ready: $(TARGET) ==="
 	@echo "To build flashable firmware:  make esp-idf-build PLATFORM=$(PLATFORM)$(if $(BOARD), BOARD=$(BOARD)) CONFIG=$(CONFIG)"
 	@echo "To flash:                     make esp-flash PLATFORM=$(PLATFORM)$(if $(BOARD), BOARD=$(BOARD))"
-else ifeq ($(filter bl808 bk7231n ipq4018 ipq6010 rtl8720,$(PLATFORM)),)
+else ifeq ($(filter bl808 bk7231n bk7238 ipq4018 ipq6010 rtl8720 bk7258 bk7239n,$(PLATFORM)),)
 	-@$(BINSTATS) $(TARGET) $(if $(BINSTATS_IMAGE),--image $(TARGETDIR)/$(BINSTATS_IMAGE)) $(BINSTATS_LEDGER)
 endif
 	@tmp=$$(mktemp "$(BUILD_STAMP).XXXXXX") && printf 'STAMPED_FLAGS := |%s|\nSTAMPED_SOURCES := %s\n' "$$OW_STAMP_FLAGS" "$$OW_STAMP_SOURCES" > "$$tmp" && $(call publish_tmp,$(BUILD_STAMP))
