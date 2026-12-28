@@ -1,0 +1,101 @@
+name: Size diagnostic (do not merge)
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  BASE_SHA: 3fbb1cb86ba925ebba0bdf620933f95b39f4c5d1
+  TABLE_SHA: 5d48f8e8f9057ff0767b940be763a900b6061a63
+  SPLIT_SHA: 8a93c39ddb14a51a932fc5c150e389076c77a059
+
+jobs:
+  measure:
+    name: ${{ matrix.board }}
+    runs-on: ${{ matrix.runner || 'ubuntu-latest' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - board: hap-ac2
+            toolchain: arm-none-eabi
+            out: ipq4018_hap-ac2_release
+            args: BOARD=hap-ac2
+          - board: bk7231n
+            runner: ubuntu-24.04
+            toolchain: arm-none-eabi
+            packages: gcc-arm-none-eabi picolibc-arm-none-eabi python3.12-venv
+            out: bk7231n_release
+            args: PLATFORM=bk7231n BK_SDK_ROOT=.beken-sdk BK_TUYA_UF_LIB=.beken-sdk/libtuya_iot.a
+    steps:
+      - name: Check out
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          submodules: recursive
+          fetch-depth: 8
+
+      - name: Setup LDC
+        uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ldc
+
+      - name: Set up cross toolchain
+        uses: ./.github/actions/setup-cross
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          packages: ${{ matrix.packages }}
+
+      - name: Setup BK7231N SDK
+        if: matrix.board == 'bk7231n'
+        uses: ./.github/actions/setup-beken-sdk
+        with:
+          runner-image: ubuntu-24.04
+          sdk-ref: 244bdfe86a1dd4324038814f3ebb8ebb24117dfb
+          uf-ref: 0eff617610cc97e0d134bb8136cebb518a2a403b
+          uf-sha256: de97f124582080a59e2640cf59831fe18562af3779c40325dbd23bd85be5173e
+          packer-version: '4.14.4'
+
+      - name: Build the three commits and compare them
+        env:
+          BOARD_NAME: ${{ matrix.board }}
+          OUT: bin/${{ matrix.out }}
+          ARGS: ${{ matrix.args }}
+          TRIPLE: ${{ matrix.toolchain }}
+          BK_PACK_PYTHON: .beken-sdk/pack-venv/bin/python
+        run: |
+          set -euo pipefail
+          diag="$RUNNER_TEMP/diag"
+          mkdir -p "$diag"
+          cc=()
+          if [ "$BOARD_NAME" = bk7231n ]; then cc=("CC=arm-none-eabi-gcc --specs=picolibc.specs"); fi
+          build() {
+            rm -rf bin obj src
+            git checkout -q "$2" -- src
+            echo "$1: $2 src tree $(git rev-parse "$2:src")" >> "$diag/revisions.txt"
+            timeout 600 make -j"$(nproc)" CONFIG=release $ARGS "${cc[@]}" build BINSTATS=true > "$diag/$1.log" 2>&1 || { tail -80 "$diag/$1.log"; exit 1; }
+            "${TRIPLE}-objdump" -h "$OUT/openwatt" > "$diag/$1.sections"
+            "${TRIPLE}-nm" -S --size-sort "$OUT/openwatt" > "$diag/$1.symbols"
+            ls -l "$OUT" > "$diag/$1.files"
+          }
+          {
+            echo "board: $BOARD_NAME"
+            echo "ldc: $(ldc2 --version | head -1)"
+            echo "gcc: $("${TRIPLE}-gcc" -dumpfullversion)"
+            echo "urt pin: $(git -C third_party/urt rev-parse HEAD)"
+          } > "$diag/revisions.txt"
+          build base "$BASE_SHA"
+          build table "$TABLE_SHA"
+          build split "$SPLIT_SHA"
+          python3 .github/size_diag.py "$diag" base table
+          python3 .github/size_diag.py "$diag" table split
+          python3 .github/size_diag.py "$diag" base split
+
+      - name: Upload report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: size-diag-${{ matrix.board }}
+          path: ${{ runner.temp }}/diag/*.txt
