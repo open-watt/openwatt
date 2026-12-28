@@ -152,6 +152,7 @@ protected:
         WifiStaConfig sta_cfg;
         sta_cfg.ssid = ssid;
         sta_cfg.password = get_password();
+        sta_cfg.band = radio.band;
         if (bssid_filter != MACAddress.init)
             sta_cfg.bssid = bssid_filter.b;
 
