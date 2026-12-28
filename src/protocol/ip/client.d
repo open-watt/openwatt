@@ -196,6 +196,15 @@ nothrow @nogc:
         _stream = null;
     }
 
+    // the next start() uses this instead of connecting
+    version (unittest) void attach(ActiveObject owner, Stream stream)
+    {
+        _owner = owner;
+        _stream = stream;
+        _stream.subscribe(&on_state_change);
+        _subscribed = true;
+    }
+
     void clear_remote()
     {
         stop();
