@@ -1,0 +1,68 @@
+name: Admission rehearsal
+on:
+  pull_request:
+    branches: [master]
+permissions:
+  contents: read
+jobs:
+  rehearse:
+    if: github.head_ref == 'zigbee/admission-rehearsal' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    env:
+      SOURCE: c0305c2d75cdb7da974a9ad4dd4968d11a048dc0
+      URT: 53227f72f7aae5557590ca8a213ef5c8411a330e
+      PROFILES: 8eabfc0e6c41b2328338624409455f24ca5d5094
+      PATCHED: feaa077e8bb4b36f6539e0196ee847f464ac8e53b662a0b8909eb4bc0d7f8350
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: rehearsal
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          path: source
+          ref: ${{ env.SOURCE }}
+          submodules: recursive
+          persist-credentials: false
+      - uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ldc
+      - uses: ./source/.github/actions/apt-install
+        with:
+          key: mbedtls
+          packages: libmbedtls-dev
+      - name: Build the control and the fixture
+        shell: bash
+        working-directory: source
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          test "$(git -C third_party/urt rev-parse HEAD)" = "$URT"
+          test "$(git -C conf/profiles rev-parse HEAD)" = "$PROFILES"
+          test -z "$(git status --porcelain)"
+          ldc2 --version | head -2
+          build() {
+              make -j4 ARCH=arm64 OS=linux COMPILER=ldc BUILD_ID="$1" release
+              install -D bin/arm64_linux_release/openwatt "$RUNNER_TEMP/$2/openwatt"
+              file "$RUNNER_TEMP/$2/openwatt" | grep 'ARM aarch64'
+              grep -aFq "$1" "$RUNNER_TEMP/$2/openwatt"
+          }
+          build c0305c2d-control control
+          git apply --index ../rehearsal/.github/admission-rehearsal/fixture.patch
+          test "$(git diff --cached --name-only)" = src/protocol/zigbee/ezsp.d
+          echo "$PATCHED  src/protocol/zigbee/ezsp.d" | sha256sum -c
+          build c0305c2d-fixture fixture
+          if cmp -s "$RUNNER_TEMP/control/openwatt" "$RUNNER_TEMP/fixture/openwatt"; then echo "the two builds are identical"; exit 1; fi
+          git submodule status --recursive
+          git -C ../rehearsal rev-parse HEAD
+          sha256sum "$RUNNER_TEMP"/{control,fixture}/openwatt ../rehearsal/.github/admission-rehearsal/*
+      - name: Rehearse against simulated radios
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo unshare --net --pid --fork --kill-child --mount-proc \
+              setpriv --reuid="$(id -u)" --regid="$(id -g)" --clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs \
+              env -i PATH=/usr/bin:/bin LANG=C.UTF-8 PYTHONDONTWRITEBYTECODE=1 \
+              python3 rehearsal/.github/admission-rehearsal/rehearse.py "$RUNNER_TEMP/control/openwatt" "$RUNNER_TEMP/fixture/openwatt"

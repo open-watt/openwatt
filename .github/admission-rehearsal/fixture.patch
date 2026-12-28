@@ -1,0 +1,201 @@
+--- a/src/protocol/zigbee/ezsp.d
++++ b/src/protocol/zigbee/ezsp.d
+@@ -31,6 +31,9 @@
+ 
+ nothrow @nogc:
+ 
++
++// Linux spare-radio fixture only. The supervisor stages one empty file in a private directory.
++private extern(C) int unlink(const(char)* path);
+ 
+ final class EzspBackend : ZigbeeBackend
+ {
+@@ -111,7 +114,6 @@
+             free_promise(_init_promise);
+         }
+         _counter_pending = false;
+-        _join_key_pending = false;
+         _last_ping = MonoTime();
+         release_client();
+     }
+@@ -140,10 +142,6 @@
+                     &counter_response_handler, null, pcp_priority_map[PCP.bk], true);
+             }
+         }
+-
+-        // the NCP forgets the key devices join with, and joining is always open
+-        if (_derived_keys && _joining_opened && !_join_key_pending && now >= _join_key_due)
+-            give_join_key(_client);
+ 
+         // TODO: should we poll EZSP_NetworkState? or expect the state change callback to inform us?
+     }
+@@ -271,12 +269,8 @@
+ 
+     bool _hooked;
+     bool _counter_pending;
+-    bool _joining_opened;
+-    bool _derived_keys;
+-    bool _join_key_pending;
+     bool _replace_network;
+     bool _keys_drawn;
+-    MonoTime _join_key_due;
+ 
+     // for the next network: the secret that link keys derive from, then the network key
+     ubyte[32] _new_keys;
+@@ -284,8 +278,7 @@
+     // what a device joins with, until it is given its own
+     enum ubyte[16] _default_link_key = cast(ubyte[16])"ZigBeeAlliance09";
+     enum EmberEUI64 _any_device = [ 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF ];
+-    enum ushort _join_key_lifetime = 300; // seconds
+-    enum Duration _join_key_retry = 30.seconds;
++    enum ushort _join_key_lifetime = 30; // seconds
+ 
+     struct Configuration
+     {
+@@ -318,7 +311,7 @@
+     ];
+ 
+     static immutable Policy[7] _ncp_policies = [
+-        Policy(EzspPolicyId.TRUST_CENTER, cast(EzspDecisionId)(EzspDecisionBitmask.ALLOW_JOINS | EzspDecisionBitmask.ALLOW_UNSECURED_REJOINS)),
++        Policy(EzspPolicyId.TRUST_CENTER, cast(EzspDecisionId)(EzspDecisionBitmask.ALLOW_JOINS)),
+         Policy(EzspPolicyId.TC_KEY_REQUEST, EzspDecisionId.ALLOW_TC_KEY_REQUESTS_AND_SEND_CURRENT_KEY),
+         Policy(EzspPolicyId.APP_KEY_REQUEST, EzspDecisionId.DENY_APP_KEY_REQUESTS),
+         Policy(EzspPolicyId.BINDING_MODIFICATION, EzspDecisionId.ALLOW_BINDING_MODIFICATION),
+@@ -340,6 +333,7 @@
+ 
+     bool init()
+     {
++        const armed = unlink("admit-once") == 0;
+         EZSPClient ezsp = _client;
+ 
+         auto eui = ezsp.request!EZSP_GetEui64();
+@@ -371,10 +365,10 @@
+                         return false;
+                     }
+                     iface.set_network_up(true);
+-                    return sync_network_state(ezsp);
++                    return sync_network_state(ezsp, false);
+ 
+                 case NO_NETWORK:
+-                    return init_network(ezsp);
++                    return init_network(ezsp, armed);
+ 
+                 case JOINED_NETWORK_NO_PARENT:
+                     iface.log.error("Zigbee NCP is joined without a parent; restarting coordinator initialisation");
+@@ -404,9 +398,8 @@
+         ezsp.reboot_ncp();
+     }
+ 
+-    bool init_network(EZSPClient ezsp)
+-    {
+-        _joining_opened = false;
++    bool init_network(EZSPClient ezsp, bool armed)
++    {
+ 
+         // TODO: do we want to know how many physical interfaces there are?
+         //       we should probably have one interface for each one... and are they all coordinators, or some routers? what's the deal?
+@@ -420,6 +413,8 @@
+             auto r = ezsp.request!EZSP_SetConfigurationValue(EzspConfigId(c.id), ushort(c.value));
+             if (!r.ok)
+                 return false;
++            if (r.value != EzspStatus.SUCCESS && c.id == EzspConfigId.TRANSIENT_KEY_TIMEOUT_S)
++                return false;
+             if (r.value != EzspStatus.SUCCESS)
+                 iface.log.warningf("SetConfigurationValue(x{0,02x}, {1}) failed: {2}", ubyte(c.id), c.value, r.value);
+         }
+@@ -427,6 +422,8 @@
+         {
+             auto r = ezsp.request!EZSP_SetPolicy(EzspPolicyId(p.id), EzspDecisionId(p.decision));
+             if (!r.ok)
++                return false;
++            if (r.value != EzspStatus.SUCCESS && p.id == EzspPolicyId.TRUST_CENTER)
+                 return false;
+             if (r.value != EzspStatus.SUCCESS)
+                 iface.log.warningf("SetPolicy(x{0,02x}, {1}) failed: {2}", ubyte(p.id), ubyte(p.decision), r.value);
+@@ -539,15 +536,7 @@
+         // the NCP leaves only a network it has resumed
+         if (_replace_network)
+             return leave_network(ezsp);
+-        return sync_network_state(ezsp);
+-    }
+-
+-    void give_join_key(EZSPClient ezsp)
+-    {
+-        _join_key_due = getTime() + _join_key_retry;
+-        _join_key_pending = true;
+-        if (!ezsp.send_command!EZSP_ImportTransientKey(&join_key_imported, _any_device, sl_zb_sec_man_key(_default_link_key), sl_zigbee_sec_man_flags.NONE))
+-            _join_key_pending = false;
++        return sync_network_state(ezsp, armed);
+     }
+ 
+     bool draw_keys()
+@@ -615,7 +604,7 @@
+         return fnv1a(cast(const ubyte[])endpoint.out_clusters, digest);
+     }
+ 
+-    bool sync_network_state(EZSPClient ezsp)
++    bool sync_network_state(EZSPClient ezsp, bool armed)
+     {
+         auto reply = ezsp.request!EZSP_GetNetworkParameters();
+         if (!reply.ok)
+@@ -645,27 +634,26 @@
+         ZigbeeProtocolModule* mod_zb = get_module!ZigbeeProtocolModule;
+         NodeMap* nm;
+ 
+-        // TODO: are we supposed to permit joining for a little while after network-up?
+-        //       is this for all the clients to re-sync, or will they all join anyway?
+-        //       if this is for new clients to join, then we don't need to do this here...
+-        if (!_joining_opened)
++        auto close = ezsp.request!EZSP_PermitJoining(0);
++        if (!close.ok || close.value != EmberStatus.SUCCESS)
++            return false;
++        auto policy = ezsp.request!EZSP_GetPolicy(EzspPolicyId.TRUST_CENTER);
++        if (!policy.ok || policy.value.status != EzspStatus.SUCCESS ||
++            policy.value.decisionId != cast(EzspDecisionId)EzspDecisionBitmask.ALLOW_JOINS)
++            return false;
++        if (armed)
+         {
+             auto security = ezsp.request!EZSP_GetCurrentSecurityState();
+-            if (!security.ok)
+-                return false;
+             enum derived = EmberCurrentSecurityBitmask.TRUST_CENTER_USES_HASHED_LINK_KEY;
+-            _derived_keys = security.value.status == EmberStatus.SUCCESS && (security.value.state.bitmask & derived) == derived;
+-            if (_derived_keys)
+-                give_join_key(ezsp);
+-            else
+-                iface.log.warning("this network gives every device the same link key; '/protocol/zigbee/form' replaces it with one that does not");
+-
+-            auto permit = ezsp.request!EZSP_PermitJoining(0xFF);
+-            if (!permit.ok)
+-                return false;
+-            _joining_opened = permit.value == EmberStatus.SUCCESS;
+-            if (!_joining_opened)
+-                iface.log.warning("PermitJoining failed - ", permit.value);
++            if (!security.ok || security.value.status != EmberStatus.SUCCESS || !(security.value.state.bitmask & derived))
++                return false;
++            auto key = ezsp.request!EZSP_ImportTransientKey(_any_device, sl_zb_sec_man_key(_default_link_key), sl_zigbee_sec_man_flags.NONE);
++            if (!key.ok || key.value != sl_status.OK)
++                return false;
++            auto permit = ezsp.request!EZSP_PermitJoining(30);
++            if (!permit.ok || permit.value != EmberStatus.SUCCESS)
++                return false;
++            iface.log.notice("fixture admission opened for 30 seconds");
+         }
+ 
+         // pre-populate the node table as best we can...
+@@ -1001,15 +989,6 @@
+             return;
+         iface.log.debugf("child {0} - {1, 04x} [{2}] {3}", joining ? "join" : "left", child_id, eui, cast(NodeType)child_type);
+         coordinator.child_changed(child_id, eui, cast(NodeType)child_type, joining);
+-    }
+-
+-    void join_key_imported(sl_status status) nothrow
+-    {
+-        _join_key_pending = false;
+-        if (status == sl_status.OK)
+-            _join_key_due = getTime() + seconds(_join_key_lifetime / 2);
+-        else
+-            iface.log.warningf("ImportTransientKey failed, so no new device can join until it is tried again: x{0,04x}", uint(status));
+     }
+ 
+     void counter_response_handler(ushort[EmberCounterType.TYPE_COUNT] counters) nothrow
