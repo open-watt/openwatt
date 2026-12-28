@@ -73,7 +73,7 @@ ifeq ($(PLATFORM),esp32-s2)
     TINY ?= 0
 endif
 
-ifneq ($(filter bk7231n bk7231t,$(PLATFORM)),)
+ifneq ($(filter bk7231n bk7231t bk7238,$(PLATFORM)),)
     RAM_IMAGE ?= deflate
 endif
 
@@ -182,7 +182,7 @@ ifneq ($(filter fs_littlefs,$(MOD_SET)),)
   ifeq ($(CONFIG)/$(OS),unittest/linux)
     OW_FS_CC := cc $(if $(filter x86,$(ARCH)),-m32) -O1 -I$(OW_LFS_DIR) -DLFS_NO_DEBUG -DLFS_NO_WARN -DLFS_NO_ERROR
     SOURCES += $(OW_FS_OBJS)
-  else ifeq ($(OS),baremetal)
+  else ifneq ($(filter baremetal,$(OS))$(URT_STOCK_KERNEL),)
     OW_FS_CC = $(BAREMETAL_GCC) $(BAREMETAL_CFLAGS) $(BAREMETAL_SPECS) -ffreestanding -Os -ffunction-sections -fdata-sections -I$(OW_LFS_DIR) -DLFS_NO_DEBUG -DLFS_NO_WARN -DLFS_NO_ERROR
     VENDOR_OBJS += $(OW_FS_OBJS)
   else
@@ -352,7 +352,7 @@ ifdef BAREMETAL_DIR
     BAREMETAL_LD := $(URT_PLATFORMS)/bl808_d0/bl808_d0.ld
   else ifeq ($(PLATFORM),bl618)
     BAREMETAL_LD := $(URT_PLATFORMS)/bl618/bl618.ld
-  else ifneq ($(filter bk7231n bk7231t,$(PLATFORM)),)
+  else ifneq ($(filter $(BK7231_PLATFORMS),$(PLATFORM)),)
     BAREMETAL_LD := $(URT_PLATFORMS)/bk7231/$(PLATFORM).ld
   else ifeq ($(PLATFORM),rtl8720)
     BAREMETAL_LD := $(URT_PLATFORMS)/ameba/rtl8720.ld
@@ -480,7 +480,7 @@ else
 endif
 MODLINT_RUN ?= dmd -run
 BINSTATS_LEDGER = $(if $(filter release,$(CONFIG)),--ledger "$$("$(DC)" --version 2>/dev/null | head -1)" --commit "$$(git rev-parse --short HEAD 2>/dev/null || echo -)" --date "$$(date +%F)")
-BINSTATS_IMAGE := $(if $(filter bl808_d0,$(PLATFORM)),d0fw.bin,$(if $(filter bl618 bk7231n bk7231t rp2350 stm32%,$(PLATFORM)),fw.bin))
+BINSTATS_IMAGE := $(if $(filter bl808_d0,$(PLATFORM)),d0fw.bin,$(if $(filter bl618 $(BK7231_PLATFORMS) rp2350 stm32%,$(PLATFORM)),fw.bin))
 ifneq ($(filter mt7621 ipq4018 ipq6010,$(PLATFORM)),)
     BINSTATS_IMAGE := kernel
 endif
@@ -491,10 +491,10 @@ endif
 ifeq ($(PLATFORM),rp2350)
     EXTRA_ARTEFACTS := $(TARGETDIR)/fw.uf2
 endif
-ifeq ($(PLATFORM),bk7231n)
+ifneq ($(filter bk7231n bk7238,$(PLATFORM)),)
     BK_PACK_PYTHON ?= python3
     BK_IMAGE_TOOL := tools/pack_bk7231n.py
-    BK_IMAGE_STAMP := $(TARGETDIR)/.bk7231n-images
+    BK_IMAGE_STAMP := $(TARGETDIR)/.$(PLATFORM)-images
     EXTRA_ARTEFACTS := $(TARGETDIR)/openwatt.bin $(TARGETDIR)/openwatt.rbl
 endif
 BL808_IMAGE_TOOL := $(URT_DIR)/tools/bl808_image.py
@@ -628,7 +628,7 @@ bk7231-clean:
 $(BK_BEKEN_LIB): bk7231-sdk
 endif
 
-ifeq ($(PLATFORM),bk7231n)
+ifneq ($(filter bk7231n bk7238,$(PLATFORM)),)
 $(TARGETDIR)/fw.bin: $(TARGET) $(RAM_IMAGE_PACKER)
 	arm-none-eabi-objcopy -O binary -R .bss -R .tbss -R '.tbss.*' -R .ARM.attributes -R '.debug*' $< $@.tmp
 	python3 $(RAM_IMAGE_PACKER) --nm $(BAREMETAL_NM) --format $(RAM_IMAGE) $< $@.tmp
@@ -639,12 +639,12 @@ $(TARGETDIR)/fw.bin: $(TARGET) $(RAM_IMAGE_PACKER)
 $(EXTRA_ARTEFACTS): | $(BK_IMAGE_STAMP) ;
 
 ifneq ($(words $(wildcard $(EXTRA_ARTEFACTS))),2)
-.PHONY: bk7231n-repack
-$(BK_IMAGE_STAMP): bk7231n-repack
+.PHONY: beken-repack
+$(BK_IMAGE_STAMP): beken-repack
 endif
 
 $(BK_IMAGE_STAMP): $(TARGETDIR)/fw.bin $(BK_IMAGE_TOOL)
-	$(BK_PACK_PYTHON) $(BK_IMAGE_TOOL) $(TARGETDIR)/fw.bin $(TARGETDIR)/openwatt.bin $(TARGETDIR)/openwatt.rbl
+	$(BK_PACK_PYTHON) $(BK_IMAGE_TOOL) $(if $(filter bk7238,$(PLATFORM)),--board xh-wb3s) $(TARGETDIR)/fw.bin $(TARGETDIR)/openwatt.bin $(TARGETDIR)/openwatt.rbl
 	@echo packed > "$@"
 endif
 
@@ -685,7 +685,7 @@ ifneq ($(filter esp%,$(PLATFORM)),)
 	@echo "=== D object ready: $(TARGET) ==="
 	@echo "To build flashable firmware:  make esp-idf-build PLATFORM=$(PLATFORM)$(if $(BOARD), BOARD=$(BOARD)) CONFIG=$(CONFIG)"
 	@echo "To flash:                     make esp-flash PLATFORM=$(PLATFORM)$(if $(BOARD), BOARD=$(BOARD))"
-else ifeq ($(filter bl808 bk7231n ipq4018 ipq6010 rtl8720,$(PLATFORM)),)
+else ifeq ($(filter bl808 bk7231n bk7238 ipq4018 ipq6010 rtl8720,$(PLATFORM)),)
 	-@$(BINSTATS) $(TARGET) $(if $(BINSTATS_IMAGE),--image $(TARGETDIR)/$(BINSTATS_IMAGE)) $(BINSTATS_LEDGER)
 endif
 	@tmp=$$(mktemp "$(BUILD_STAMP).XXXXXX") && printf 'STAMPED_FLAGS := |%s|\nSTAMPED_SOURCES := %s\n' "$$OW_STAMP_FLAGS" "$$OW_STAMP_SOURCES" > "$$tmp" && $(call publish_tmp,$(BUILD_STAMP))
