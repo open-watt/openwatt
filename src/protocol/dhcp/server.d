@@ -18,6 +18,7 @@ import manager.expression : NamedArgument;
 import protocol.dhcp.lease;
 import protocol.dhcp.message;
 import protocol.dhcp.option;
+import protocol.dhcp.server_ipv4;
 import protocol.ip.address;
 import protocol.ip.pool;
 import protocol.ip : IPv4Header, parse_udp4;
@@ -203,9 +204,8 @@ protected:
             DHCPLease lease = l;
             if (!owns(lease))
                 continue;
-            foreach (ref r; _pools[])
-                if (IPPool p = r.get)
-                    p.reserve(lease.address);
+            foreach (i; 0 .. _pools.length)
+                pool_at(i).reserve(lease.leased);
         }
 
         log.info("serving DHCP on ", _iface.name, " as ", _server_ip,
@@ -314,15 +314,9 @@ private:
 
     void handle_discover(ref const DhcpHeader req, MACAddress client_mac, ref DhcpParse p)
     {
-        DHCPLease lease = find_lease_for_mac(client_mac);
-        IPAddr offer;
-
-        if (lease)
-        {
-            // Existing binding (static or dynamic): re-offer same address.
-            offer = lease.address;
-        }
-        else
+        // an existing binding, static or dynamic, is offered again
+        DHCPLease lease = find_lease(&ipv4_kind, client_mac.b[]);
+        if (!lease)
         {
             if (_pools.length == 0)
             {
@@ -330,7 +324,7 @@ private:
                     log.debug_("no pool configured; ignoring discovery from ", client_mac);
                 return;
             }
-            if (over_mac_limit(client_mac))
+            if (over_client_limit(&ipv4_kind, client_mac.b[]))
             {
                 log.info("refused ", client_mac, ": at mac-limit of ", _mac_limit);
                 return;
@@ -345,38 +339,29 @@ private:
 
             IPAddr requested;
             p.requested_address(requested);
-            IPPool from;
-            offer = allocate(requested, from);
-            if (offer == IPAddr.any)
+            LeaseAddress offer = lease_address(requested);
+            LeasePool from;
+            if (!allocate(offer, from))
             {
                 log.warning("pools exhausted; cannot offer lease to ", client_mac);
                 return;
             }
 
-            const(char)[] lease_name = Collection!DHCPLease().generate_name(addr_string(offer));
-            lease = Collection!DHCPLease().create(
-                lease_name,
-                ObjectFlags.dynamic,
-                NamedArgument("address", offer),
-                NamedArgument("mac", client_mac),
-                NamedArgument("pool", from));
+            lease = create_lease(tconcat(to_ipv4(offer)), offer, client_mac.b[], from);
             if (!lease)
             {
-                from.release(offer);
                 log.error("failed to create lease for ", client_mac);
                 return;
             }
         }
 
-        // Hold a fresh offer briefly; a committed lease keeps whatever it already has (the REQUEST may be lost)
-        if (!lease.is_static_lease() && lease.deadline < getTime() + offer_hold)
-            lease.expire_in(offer_hold);
+        hold_offer(lease);
 
         const(char)[] hostname = p.hostname();
         if (hostname.length > 0)
             lease.hostname = hostname.make_string();
 
-        send_reply(req, client_mac, offer, DhcpMessageType.offer);
+        send_reply(req, client_mac, lease.address, DhcpMessageType.offer);
     }
 
     // RFC 2131 4.3.2: SELECTING names a server, INIT-REBOOT names an address, RENEWING/REBINDING carry ciaddr;
@@ -398,7 +383,7 @@ private:
         }
 
         IPAddr target = has_server_id || ciaddr == IPAddr.any ? requested : ciaddr;
-        DHCPLease lease = find_lease_for_mac(client_mac);
+        DHCPLease lease = find_lease(&ipv4_kind, client_mac.b[]);
         if (target == IPAddr.any || !lease)
         {
             if (has_server_id || (unicast && ciaddr != IPAddr.any))
@@ -411,9 +396,7 @@ private:
             return;
         }
 
-        // Bind / extend.
-        if (!lease.is_static_lease())
-            lease.expire_in(_lease_time);
+        extend(lease);
 
         log.info("issued lease ", target, " to ", client_mac,
                  lease.hostname[].length ? tconcat(" (", lease.hostname[], ")") : "",
@@ -422,20 +405,14 @@ private:
         send_reply(req, client_mac, target, DhcpMessageType.ack);
     }
 
-    // the lease stays as the reservation's owner, unmatchable, until its quarantine runs out
     void handle_decline(ref const DhcpHeader req, MACAddress client_mac, ref DhcpParse p)
     {
         IPAddr declined;
         if (!p.requested_address(declined))
             return;
 
-        DHCPLease lease = find_lease_for_addr_and_mac(declined, client_mac);
-        if (!lease || lease.is_static_lease())
-            return;
-
-        log.warning(client_mac, " declined ", declined, "; quarantined for ", decline_quarantine.as!"seconds", "s");
-        lease.declined = true;
-        lease.expire_in(decline_quarantine);
+        if (quarantine(lease_address(declined), client_mac.b[]))
+            log.warning(client_mac, " declined ", declined, "; quarantined for ", decline_quarantine.as!"seconds", "s");
     }
 
     void handle_release(ref const DhcpHeader req, MACAddress client_mac, ref DhcpParse p)
@@ -445,12 +422,8 @@ private:
         if (ciaddr == IPAddr.any)
             return;
 
-        DHCPLease lease = find_lease_for_addr_and_mac(ciaddr, client_mac);
-        if (!lease || lease.is_static_lease())
-            return;
-
-        log.info(client_mac, " released ", ciaddr);
-        lease.destroy();
+        if (release(lease_address(ciaddr), client_mac.b[]))
+            log.info(client_mac, " released ", ciaddr);
     }
 
     // ---- lookup / policy ----
@@ -467,12 +440,9 @@ private:
             const(char)[] fault;
             if (addr && (!addr.address.contains(p.start) || !addr.address.contains(p.end)))
                 fault = " lies outside the interface subnet";
-            foreach (ref o; _pools[][0 .. i])
-            {
-                const IPPool q = o.get;
-                if (q && p.start <= q.end && q.start <= p.end)
+            foreach (j; 0 .. i)
+                if (pool_at(i).overlaps(pool_at(j)))
                     fault = " overlaps an earlier pool";
-            }
             if (fault)
                 return tconcat("pool ", p.name[], fault);
         }
@@ -483,52 +453,92 @@ private:
     bool owns(const DHCPLease lease) const
     {
         if (lease.is_static_lease())
-            return (lease.address & _subnet_mask) == (_server_ip & _subnet_mask);
-        if (const IPPool pool = lease.pool)
+            return lease.leased.kind is &ipv4_kind && (to_ipv4(lease.leased) & _subnet_mask) == (_server_ip & _subnet_mask);
+        if (const BaseObject pool = lease.source)
             foreach (ref r; _pools[])
                 if (r.get is pool)
                     return true;
         return false;
     }
 
-    // the requested address from whichever pool holds it free, else the first free address in pool order
-    IPAddr allocate(IPAddr requested, out IPPool from)
+    LeasePool pool_at(size_t i) const
+        => LeasePool(&ipv4_kind, cast(BaseObject)_pools[i].get);
+
+    // the address asked for from whichever pool holds it free, else the first free address in pool order
+    bool allocate(ref LeaseAddress address, out LeasePool from)
     {
-        foreach (ref r; _pools[])
-        {
-            IPPool p = r.get;
-            if (p && requested != IPAddr.any && p.reserve(requested))
+        foreach (any; 0 .. 2)
+            foreach (i; 0 .. _pools.length)
             {
-                from = p;
-                return requested;
+                from = pool_at(i);
+                if (any ? from.allocate(address) : from.reserve(address))
+                    return true;
             }
-        }
-        foreach (ref r; _pools[])
+        return false;
+    }
+
+    // takes over the reservation, returning it to the pool when no lease can be made
+    DHCPLease create_lease(const(char)[] name, ref const LeaseAddress address, const(ubyte)[] client, ref LeasePool from)
+    {
+        auto leases = Collection!DHCPLease();
+        DHCPLease lease = leases.alloc(leases.generate_name(name), ObjectFlags.dynamic);
+        if (!lease)
         {
-            IPPool p = r.get;
-            IPAddr addr = p ? p.allocate() : IPAddr.any;
-            if (addr != IPAddr.any)
-            {
-                from = p;
-                return addr;
-            }
+            from.kind.release(from.object, address);
+            return null;
         }
-        return IPAddr.any;
+        lease.bind(address, client, from.object);
+        leases.add(lease);
+        return lease;
+    }
+
+    // a fresh offer is held briefly; a committed lease keeps whatever it already has (the REQUEST may be lost)
+    void hold_offer(DHCPLease lease)
+    {
+        if (!lease.is_static_lease() && lease.deadline < getTime() + offer_hold)
+            lease.expire_in(offer_hold);
+    }
+
+    void extend(DHCPLease lease)
+    {
+        if (!lease.is_static_lease())
+            lease.expire_in(_lease_time);
+    }
+
+    // the lease stays as the reservation's owner, unmatchable, until its quarantine runs out
+    bool quarantine(ref const LeaseAddress address, const(ubyte)[] client)
+    {
+        DHCPLease lease = find_lease(address.kind, client, &address);
+        if (!lease || lease.is_static_lease())
+            return false;
+        lease.declined = true;
+        lease.expire_in(decline_quarantine);
+        return true;
+    }
+
+    bool release(ref const LeaseAddress address, const(ubyte)[] client)
+    {
+        DHCPLease lease = find_lease(address.kind, client, &address);
+        if (!lease || lease.is_static_lease())
+            return false;
+        lease.destroy();
+        return true;
     }
 
     // a quarantined lease still owns its reservation but answers to no client
-    bool matches(const DHCPLease lease, MACAddress mac) const
-        => lease.mac == mac && !lease.declined && owns(lease);
+    bool matches(const DHCPLease lease, const(AddressKind)* kind, const(ubyte)[] client) const
+        => lease.leased.kind is kind && lease.client == client && !lease.declined && owns(lease);
 
-    DHCPLease find_lease_for_mac(MACAddress mac)
+    // the client's lease on an address, else any it holds, preferring a static one
+    DHCPLease find_lease(const(AddressKind)* kind, const(ubyte)[] client, const(LeaseAddress)* address = null)
     {
-        // Prefer static leases (long-lived bindings) over dynamic ones.
         DHCPLease dynamic_match;
-        foreach (l; Collection!DHCPLease().values)
+        foreach (lease; Collection!DHCPLease().values)
         {
-            DHCPLease lease = l;
-            if (!matches(lease, mac))
+            if (!matches(lease, kind, client) || (address && lease.leased != *address))
                 continue;
+            if (address)
+                return lease;
             if (lease.is_static_lease())
                 return lease;
             dynamic_match = lease;
@@ -536,28 +546,14 @@ private:
         return dynamic_match;
     }
 
-    DHCPLease find_lease_for_addr_and_mac(IPAddr addr, MACAddress mac)
-    {
-        foreach (l; Collection!DHCPLease().values)
-        {
-            DHCPLease lease = l;
-            if (lease.address == addr && matches(lease, mac))
-                return lease;
-        }
-        return null;
-    }
-
-    bool over_mac_limit(MACAddress mac)
+    bool over_client_limit(const(AddressKind)* kind, const(ubyte)[] client)
     {
         if (_mac_limit == 0)
             return false;
         uint count = 0;
-        foreach (l; Collection!DHCPLease().values)
-        {
-            DHCPLease lease = l;
-            if (matches(lease, mac))
+        foreach (lease; Collection!DHCPLease().values)
+            if (matches(lease, kind, client))
                 ++count;
-        }
         return count >= _mac_limit;
     }
 
@@ -662,11 +658,6 @@ IPAddress find_iface_address(const BaseInterface iface)
     return null;
 }
 
-const(char)[] addr_string(IPAddr a)
-{
-    return tconcat(a);
-}
-
 
 unittest
 {
@@ -679,21 +670,29 @@ unittest
     assert(server._pools.length == 2);
 
     // a requested address is honoured from whichever pool holds it; a taken or foreign one falls to pool order
-    IPPool from;
-    assert(server.allocate(IPAddr(10, 9, 0, 21), from) == IPAddr(10, 9, 0, 21) && from is high);
-    assert(server.allocate(IPAddr(10, 9, 0, 21), from) == IPAddr(10, 9, 0, 10) && from is low);
-    assert(server.allocate(IPAddr(10, 9, 0, 99), from) == IPAddr(10, 9, 0, 11) && from is low);
+    BaseObject from;
+    IPAddr allocate(IPAddr requested) nothrow @nogc
+    {
+        LeaseAddress address = lease_address(requested);
+        LeasePool pool;
+        bool found = server.allocate(address, pool);
+        from = found ? pool.object : null;
+        return found ? to_ipv4(address) : IPAddr.any;
+    }
+    assert(allocate(IPAddr(10, 9, 0, 21)) == IPAddr(10, 9, 0, 21) && from is high);
+    assert(allocate(IPAddr(10, 9, 0, 21)) == IPAddr(10, 9, 0, 10) && from is low);
+    assert(allocate(IPAddr(10, 9, 0, 99)) == IPAddr(10, 9, 0, 11) && from is low);
 
     // the first pool full, allocation moves to the next, and fails only when every pool is full
-    assert(server.allocate(IPAddr.any, from) == IPAddr(10, 9, 0, 20) && from is high);
-    assert(server.allocate(IPAddr.any, from) == IPAddr.any && from is null);
+    assert(allocate(IPAddr.any) == IPAddr(10, 9, 0, 20) && from is high);
+    assert(allocate(IPAddr.any) == IPAddr.any && from is null);
 
     // a dynamic lease belongs to the server through either pool, and returns its address to that pool
     auto lease = Collection!DHCPLease().create("dhcp-test-lease", ObjectFlags.dynamic,
         NamedArgument("address", IPAddr(10, 9, 0, 20)), NamedArgument("mac", MACAddress(2, 0, 0, 0, 0, 1)), NamedArgument("pool", high));
-    assert(lease && server.owns(lease) && server.matches(lease, MACAddress(2, 0, 0, 0, 0, 1)));
+    assert(lease && server.owns(lease) && server.matches(lease, &ipv4_kind, MACAddress(2, 0, 0, 0, 0, 1).b[]));
     lease.destroy();
-    assert(high.used == 1 && server.allocate(IPAddr.any, from) == IPAddr(10, 9, 0, 20) && from is high);
+    assert(high.used == 1 && allocate(IPAddr.any) == IPAddr(10, 9, 0, 20) && from is high);
 
     // pools sharing an address are named in the fault; one pool listed twice is refused outright
     auto mid = pools.create("dhcp-test-mid", ObjectFlags.none, NamedArgument("start", "10.9.0.11"), NamedArgument("end", "10.9.0.20"));
@@ -705,7 +704,7 @@ unittest
     // a scalar value, as a saved single-pool configuration supplies, is a list of one; a list keeps its order
     Variant value = Variant("dhcp-test-low");
     assert(server.set("pool", value) && server._pools.length == 1 && server._pools[0].get is low);
-    assert(server.allocate(IPAddr.any, from) == IPAddr.any);
+    assert(allocate(IPAddr.any) == IPAddr.any);
     value = server.get("pool");
     assert(value.isArray && value.length == 1 && value[0].asString == "dhcp-test-low");
     Variant[2] names = [ Variant("dhcp-test-high"), Variant("dhcp-test-low") ];
@@ -717,7 +716,7 @@ unittest
     // an empty value leaves the server on static leases only
     IPPool none;
     server.pool(none);
-    assert(server._pools.length == 0 && server.allocate(IPAddr.any, from) == IPAddr.any);
+    assert(server._pools.length == 0 && allocate(IPAddr.any) == IPAddr.any);
 
     server.destroy();
     mid.destroy();
