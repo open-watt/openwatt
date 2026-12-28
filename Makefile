@@ -73,7 +73,7 @@ ifeq ($(PLATFORM),esp32-s2)
     TINY ?= 0
 endif
 
-ifneq ($(filter bk7231n bk7231t,$(PLATFORM)),)
+ifneq ($(filter bk7231n bk7231t ch32v307,$(PLATFORM)),)
     RAM_IMAGE ?= deflate
 endif
 
@@ -182,7 +182,7 @@ ifneq ($(filter fs_littlefs,$(MOD_SET)),)
   ifeq ($(CONFIG)/$(OS),unittest/linux)
     OW_FS_CC := cc $(if $(filter x86,$(ARCH)),-m32) -O1 -I$(OW_LFS_DIR) -DLFS_NO_DEBUG -DLFS_NO_WARN -DLFS_NO_ERROR
     SOURCES += $(OW_FS_OBJS)
-  else ifeq ($(OS),baremetal)
+  else ifneq ($(filter baremetal,$(OS))$(URT_STOCK_KERNEL),)
     OW_FS_CC = $(BAREMETAL_GCC) $(BAREMETAL_CFLAGS) $(BAREMETAL_SPECS) -ffreestanding -Os -ffunction-sections -fdata-sections -I$(OW_LFS_DIR) -DLFS_NO_DEBUG -DLFS_NO_WARN -DLFS_NO_ERROR
     VENDOR_OBJS += $(OW_FS_OBJS)
   else
@@ -298,6 +298,8 @@ else ifeq ($(PLATFORM),rtl8720)
     CONF_DIR := platforms/rtl8720
 else ifeq ($(PLATFORM),mt7621)
     CONF_DIR := platforms/mt7621
+else ifeq ($(PLATFORM),ch32v307)
+    CONF_DIR := platforms/ch32
 else ifdef STM32_VARIANT
     CONF_DIR := platforms/stm32
 endif
@@ -362,6 +364,12 @@ ifdef BAREMETAL_DIR
     endif
   else ifeq ($(PLATFORM),rp2350)
     BAREMETAL_LD := $(URT_PLATFORMS)/rp2350/rp2350.ld
+  else ifeq ($(PLATFORM),ch32v307)
+    BAREMETAL_LD := $(CH32_LD)
+    ifeq ($(RAM_IMAGE)/$(OS),deflate/freertos)
+      # The packer checks the final image against the loader boundary.
+      DFLAGS += -L--defsym=__urt_pack_ram=1
+    endif
   else ifeq ($(PLATFORM),mt7621)
     BAREMETAL_LD := $(URT_PLATFORMS)/mt7621/mt7621.ld
     BOARD_RAM_SIZE ?= 64MB
@@ -480,7 +488,7 @@ else
 endif
 MODLINT_RUN ?= dmd -run
 BINSTATS_LEDGER = $(if $(filter release,$(CONFIG)),--ledger "$$("$(DC)" --version 2>/dev/null | head -1)" --commit "$$(git rev-parse --short HEAD 2>/dev/null || echo -)" --date "$$(date +%F)")
-BINSTATS_IMAGE := $(if $(filter bl808_d0,$(PLATFORM)),d0fw.bin,$(if $(filter bl618 bk7231n bk7231t rp2350 stm32%,$(PLATFORM)),fw.bin))
+BINSTATS_IMAGE := $(if $(filter bl808_d0,$(PLATFORM)),d0fw.bin,$(if $(filter bl618 bk7231n bk7231t rp2350 stm32% ch32v307,$(PLATFORM)),fw.bin))
 ifneq ($(filter mt7621 ipq4018 ipq6010,$(PLATFORM)),)
     BINSTATS_IMAGE := kernel
 endif
@@ -512,6 +520,10 @@ endif
 
 ifneq ($(filter ipq4018 ipq6010,$(PLATFORM)),)
     EXTRA_ARTEFACTS := $(TARGETDIR)/kernel
+endif
+
+ifeq ($(PLATFORM),ch32v307)
+    EXTRA_ARTEFACTS := $(TARGETDIR)/fw.bin
 endif
 
 .PHONY: build
@@ -628,6 +640,14 @@ bk7231-clean:
 $(BK_BEKEN_LIB): bk7231-sdk
 endif
 
+ifeq ($(PLATFORM),ch32v307)
+$(TARGETDIR)/fw.bin: $(TARGET) $(RAM_IMAGE_PACKER)
+	riscv64-unknown-elf-objcopy -O binary $< $@.tmp
+	python3 $(RAM_IMAGE_PACKER) --nm $(BAREMETAL_NM) --format $(RAM_IMAGE) $< $@.tmp
+	mv -f $@.tmp $@
+	-@$(BINSTATS) $(TARGET) --image $@ $(BINSTATS_LEDGER)
+endif
+
 ifeq ($(PLATFORM),bk7231n)
 $(TARGETDIR)/fw.bin: $(TARGET) $(RAM_IMAGE_PACKER)
 	arm-none-eabi-objcopy -O binary -R .bss -R .tbss -R '.tbss.*' -R .ARM.attributes -R '.debug*' $< $@.tmp
@@ -685,7 +705,7 @@ ifneq ($(filter esp%,$(PLATFORM)),)
 	@echo "=== D object ready: $(TARGET) ==="
 	@echo "To build flashable firmware:  make esp-idf-build PLATFORM=$(PLATFORM)$(if $(BOARD), BOARD=$(BOARD)) CONFIG=$(CONFIG)"
 	@echo "To flash:                     make esp-flash PLATFORM=$(PLATFORM)$(if $(BOARD), BOARD=$(BOARD))"
-else ifeq ($(filter bl808 bk7231n ipq4018 ipq6010 rtl8720,$(PLATFORM)),)
+else ifeq ($(filter bl808 bk7231n ch32v307 ipq4018 ipq6010 rtl8720,$(PLATFORM)),)
 	-@$(BINSTATS) $(TARGET) $(if $(BINSTATS_IMAGE),--image $(TARGETDIR)/$(BINSTATS_IMAGE)) $(BINSTATS_LEDGER)
 endif
 	@tmp=$$(mktemp "$(BUILD_STAMP).XXXXXX") && printf 'STAMPED_FLAGS := |%s|\nSTAMPED_SOURCES := %s\n' "$$OW_STAMP_FLAGS" "$$OW_STAMP_SOURCES" > "$$tmp" && $(call publish_tmp,$(BUILD_STAMP))

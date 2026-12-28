@@ -41,6 +41,11 @@ else version (STM32)
     import urt.driver.stm32.watchdog : wdt_feed, wdt_start, wdt_stop;
     version = HardwareWatchdog;
 }
+else version (CH32)
+{
+    import urt.driver.ch32.watchdog : wdt_feed, wdt_start, wdt_stop;
+    version = HardwareWatchdog;
+}
 
 // Elsewhere the hardware watchdog is configured by the platform runtime.
 void watchdog_init(Duration timeout)

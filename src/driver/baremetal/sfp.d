@@ -91,8 +91,7 @@ protected:
         return false;
     }
 
-    override int wire_send(const(ubyte)[] frame)
-        => port_send(_port, frame);
+    mixin PortSend!_port;
 
     override const(char)[] apply_mac(ref MACAddress value)
         => port_apply_mac(_port, value);
@@ -115,9 +114,12 @@ private:
         restart();
     }
 
-    void on_rx(const(ubyte)[] frame, MonoTime ts, const(HwTimestamp)* hw, bool checksum_verified)
+    void on_rx(EthFrame frame, MonoTime ts, const(HwTimestamp)* hw, bool checksum_verified)
     {
-        incoming_ethernet_frame(frame, ts, 0, 0, hw, checksum_verified);
+        static if (has_eth_pages)
+            incoming_ethernet_frame(frame, ts, hw, checksum_verified);
+        else
+            incoming_ethernet_frame(frame, ts, 0, 0, hw, checksum_verified);
     }
 
     void add_rx_drops(uint dropped)

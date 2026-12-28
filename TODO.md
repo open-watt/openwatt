@@ -1262,11 +1262,11 @@ decisions are in [docs/wip/SYSTEM_IO.draft.md](docs/wip/SYSTEM_IO.draft.md). The
   - Nesting a builder asserts, in release too, by choice: find misuse early. Revisit once the
     esphome, goodwe, zigbee, SunSpec, MQTT discovery and SmartEVSE paths have run under it; none of
     them were exercised on the bench.
-  - `open_commit()` (element.d) has no callers: every multi-element write still delivers per
-    element, so a subscriber can run between two fields of one frame and the topology watch can
-    rebuild mid-frame. Wrap each frame boundary in a `CommitScope`: the TWC push, the Modbus,
-    SunSpec, GoodWe and Zigbee response handlers, the MQTT publish path, the tesla vehicle
-    publish functions, the energy publishers, and the sync inbound value path.
+  - Many multi-element writes still deliver per element, so a subscriber can run between two
+    fields of one frame and the topology watch can rebuild mid-frame. Wrap each frame boundary in a
+    `CommitScope`: the SunSpec, HTTP, OBD, CAN, BLE and Zigbee handlers, the MQTT publish path, the
+    tesla vehicle publish functions, the energy publishers, and the sync inbound value path. A
+    binding that hides its own writes with a flag must pass itself as `who` first.
   - `components` / `elements` return writable slices, so a caller can still overwrite a slot without
     the builder; closing it needs a slot-immutable view type.
   - Element name and access edits on a live element are not announced anywhere: sync announces on
