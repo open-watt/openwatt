@@ -7,6 +7,22 @@ on the board's USB serial adapter at 115200 baud.
 
 The red and green light on P24 and P26 is the status light.
 
+## Wi-Fi and Bluetooth
+
+The default build leaves the radio out. For Wi-Fi, run
+`python tools/fetch_beken_radio.py`, then build with `BK7238_RADIO=1` and the
+path it prints.
+
+For Wi-Fi and Bluetooth LE, run the script with `--ble` and pass both paths it
+prints:
+
+```sh
+make BOARD=nicemcu-wb3s-v1 CONFIG=release BK7238_RADIO=1 BK7238_BLE=1 WITH=dhcp_server \
+    MODULES="serial shell gpio ble ip_stack inet udp wifi_sta wifi_ap dhcp_client" ...
+```
+
+The default modules with `ble` added do not fit the update slot.
+
 ## Installing over serial
 
 Back up the full flash first. With `ltchiptool==4.14.4`, write `openwatt.bin` at
