@@ -196,6 +196,7 @@ jobs:
       bl618: ${{ steps.measure.outputs.bl618 }}
       bl808: ${{ steps.measure.outputs.bl808 }}
       rtl8720: ${{ steps.measure.outputs.rtl8720 }}
+      nicemcu-8720-v1: ${{ steps.measure.outputs.nicemcu-8720-v1 }}
       rp2350: ${{ steps.measure.outputs.rp2350 }}
       devebox-h7xx-m: ${{ steps.measure.outputs.devebox-h7xx-m }}
       bk7231n: ${{ steps.measure.outputs.bk7231n }}
@@ -229,6 +230,10 @@ jobs:
               - { platform: ipq4018, board: hap-ac2, artifact: hap-ac2_routerboot, image: kernel }
               - { platform: rtl8720, image: km4_image2.bin }
               - { platform: stm32h7, board: devebox-h7xx-m }
+          - group: nicemcu
+            toolchain: arm-none-eabi
+            targets:
+              - { platform: rtl8720, board: nicemcu-8720-v1, image: km4_image2.bin }
           - group: ipq6010
             toolchain: aarch64-none-elf
             targets:
