@@ -22,8 +22,8 @@ another's turn have to be repeated by their sender, and Wi-Fi answers more slowl
 Networks are open or WPA2 with a password of 8 to 63 characters. WPA3 is not
 supported.
 
-802.15.4 hears nothing while the board runs an access point. It also hears nothing
-after a station joins, until Wi-Fi sleeps between its own frames.
+802.15.4 hears nothing while the board runs an access point or `monitor` is on. It
+also hears nothing after a station joins, until Wi-Fi sleeps between its own frames.
 The board asks Wi-Fi to sleep when the station sends its first packet from an IPv4 or
 routable IPv6 address, or after 15 seconds if it sends none, and 802.15.4 hears frames
 again shortly afterwards. Getting an address is not enough by itself. An IPv6
@@ -41,8 +41,11 @@ link-local address does not count, but an IPv4 one does.
 - The access point serves up to four clients.
 - The 802.15.4 radio uses the calibrated power for each channel. You cannot
   adjust `tx-power` on `/interface/wpan`.
-- `monitor` and `country` are not supported, and a radio with `tx-power` set does
-  not start.
+- `monitor` captures raw frames, alone on `channel` or beside a station or access
+  point on the network's channel. During a scan it follows the radio, and each frame
+  carries the channel it was heard on. On 5 GHz, capture is tested only beside an
+  access point.
+- `country` is not supported, and a radio with `tx-power` set does not start.
 
 ## Flash layout and recovery
 
