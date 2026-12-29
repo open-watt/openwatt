@@ -1057,7 +1057,7 @@ still scans, captures in monitor mode and sends raw frames.
 | `channel` | read/write | `0` to `233` | `0` | Requested channel; `0` selects automatically. |
 | `active-channel` | read-only | `0` to `233` | `0` | Current channel; `0` means unavailable. |
 | `tx-power` | read/write | dBm | `0` | Requested transmit power; `0` selects the platform default. |
-| `country` | read/write | ISO 3166-1 alpha-2 | empty | Regulatory country; empty selects the platform default. |
+| `country` | read/write | ISO 3166-1 alpha-2 | empty | Regulatory country; empty selects the platform default. On BL618, a change applies the next time the radio starts. |
 | `monitor` | read/write | boolean | `false` | Enables monitor capture alongside configured WLAN/AP roles; on BL618, only while no role is in use. |
 | `phy-capability` | read-only | PHY label | empty | Radio ceiling, for example `HE160 2SS`; a concrete `band` reports that band and `any` reports the best supported band. |
 | `wiphy` | read/write | Linux phy or netdev name | required on Linux | Physical Linux radio to manage. |

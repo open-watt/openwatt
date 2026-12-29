@@ -241,6 +241,19 @@ protected:
             cfg.tx_power = tx_power;
             cfg.channel = super.channel;
             cfg.band = band;
+            version (BL618) if (country.length)
+            {
+                import urt.string.ascii : to_upper;
+                if (country.length != cfg.country.length)
+                    return CompletionStatus.error;
+                foreach (i, letter; country)
+                {
+                    const c = to_upper(letter);
+                    if (c < 'A' || c > 'Z')
+                        return CompletionStatus.error;
+                    cfg.country[i] = cast(ubyte)c;
+                }
+            }
 
             if (!wifi_open(_wifi, 0, cfg))
             {
