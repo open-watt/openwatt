@@ -1070,7 +1070,7 @@ still scans, captures in monitor mode and sends raw frames.
 Radios differ in what they support. The NiceMCU 8720 V1 cannot scan, does not support `tx-power` or
 `country`, and runs an access point on 2.4GHz only; see
 [its README](../platforms/rtl8720/boards/nicemcu-8720-v1/README.md#radio). The NiceMCU WB5E and
-BW05S do not support `tx-power`, `country` or `monitor`; see the
+BW05S do not support `tx-power` or `country`; see the
 [WB5E](../platforms/bk7258/boards/nicemcu-wb5e/README.md#radio) and
 [BW05S](../platforms/bk7239n/boards/nicemcu-bw05s/README.md#radio) READMEs.
 
@@ -1083,8 +1083,8 @@ and count as `rx-dropped`. With the default `pan-id` and `short-address` the rad
 identity, so only broadcast frames and `promiscuous` capture reach the interface.
 
 The BK7239N uses the calibrated transmit power for each channel and rejects changes to
-`tx-power`. Its 802.15.4 receiver cannot listen while the Wi-Fi access point is running, nor for up to
-15 seconds after a Wi-Fi station joins; see the
+`tx-power`. Its 802.15.4 receiver cannot listen while the Wi-Fi access point is running or Wi-Fi
+`monitor` is on, nor for up to 15 seconds after a Wi-Fi station joins; see the
 [BW05S README](../platforms/bk7239n/boards/nicemcu-bw05s/README.md#radio).
 
 | Property | Access | Values | Default | Description |
