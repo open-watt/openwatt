@@ -1,0 +1,56 @@
+name: Build the hEX S RAM image
+on:
+  push:
+    branches: [ow/hex-ram-check-6c255c45]
+permissions:
+  contents: read
+jobs:
+  kernel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: 6c255c45949aeaba1e6089bca2f6a6e3d0643450
+          submodules: recursive
+          persist-credentials: false
+      - name: Verify the source and runtime
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = 6c255c45949aeaba1e6089bca2f6a6e3d0643450
+          test "$(git rev-parse HEAD:third_party/urt)" = 8b6285e09f376d60864ce7f5a73c5440a2a8f2d5
+          test "$(git -C third_party/urt rev-parse HEAD)" = 8b6285e09f376d60864ce7f5a73c5440a2a8f2d5
+      - uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ldc-1.43.0
+      - uses: ./.github/actions/setup-cross
+        with:
+          toolchain: mipsel-linux-gnu
+          apt-key: mipsel
+          packages: gcc-mipsel-linux-gnu meson ninja-build
+      - name: Build and record the kernel
+        run: |
+          set -euo pipefail
+          mkdir evidence
+          {
+            git rev-parse HEAD
+            git rev-parse HEAD:third_party/urt
+            git -C third_party/urt rev-parse HEAD
+            ldc2 --version
+            mipsel-linux-gnu-gcc --version
+            mipsel-linux-gnu-ld --version
+            make --version
+            meson --version
+            ninja --version
+            echo 'make -j2 PLATFORM=mt7621 BOARD=rb760igs CONFIG=release'
+          } > evidence/build.txt
+          make -j2 PLATFORM=mt7621 BOARD=rb760igs CONFIG=release
+          cp bin/mt7621_rb760igs_release/kernel evidence/
+          cd evidence
+          sha256sum kernel > SHA256SUMS
+      - uses: actions/upload-artifact@v6
+        with:
+          name: hex-ram-6c255c45
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 3
