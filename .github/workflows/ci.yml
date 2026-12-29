@@ -1,33 +1,44 @@
-name: C5 station bench
+name: C6 Thread bench
 on:
   pull_request:
     branches: [master]
 permissions:
   contents: read
 jobs:
-  station:
+  peer:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: ./.github/actions/setup-esp-idf
+          ref: ${{ github.event.pull_request.head.sha }}
+      - id: cache
+        run: |
+          hash=$(printf '%s|%s|%s' esp32c5,esp32c6,esp32p4 false "$(python3 -V)" | sha256sum | cut -c1-12)
+          echo "key=esp-idf-v6.1-$ImageOS-$hash" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v5
         with:
-          ref: v6.1
-          targets: esp32c5,esp32c6,esp32p4
-      - working-directory: station
+          path: ~/.espressif
+          key: ${{ steps.cache.outputs.key }}
+          fail-on-cache-miss: true
+      - working-directory: peer
         run: |
           source "$HOME/.espressif/v6.1/esp-idf/export.sh"
-          cp ../platforms/esp32c5/partitions.csv .
-          IDF_TARGET=esp32c5 idf.py build
-          sha256sum build/station.bin > digest.txt
+          git -C "$IDF_PATH" rev-parse HEAD > revisions.txt
+          git -C "$IDF_PATH/components/openthread/openthread" rev-parse HEAD >> revisions.txt
+          cp "$IDF_PATH/examples/openthread/ot_cli/main/esp_ot_config.h" main/
+          cp ram.c "$IDF_PATH/components/openthread/src/port/esp_openthread_settings.c"
+          IDF_COMPONENT_MANAGER=0 IDF_TARGET=esp32c6 idf.py build
+          riscv32-esp-elf-nm build/peer.elf > symbols.txt
+          grep -E 'otPlatSettings|nvs_flash_init|nvs_open|nvs_set_|esp_partition_write|app_main|otCliInit|otIp6SetEnabled' symbols.txt > proof.txt
+          sha256sum build/peer.bin build/peer.elf ram.c main/peer.c > digest.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: station
+          name: thread-peer
           path: |
-            station/build/station.bin
-            station/build/partition_table/partition-table.bin
-            station/build/flash_args
-            station/sdkconfig
-            station/digest.txt
+            peer/build/peer.bin
+            peer/sdkconfig
+            peer/revisions.txt
+            peer/proof.txt
+            peer/digest.txt
