@@ -147,8 +147,8 @@ holding action, not an answer. Options, cheapest first:
   and RTC offset restoration. Reconcile the RTC stop/reset contract with the
   ESP32 no-op and RP2350 stop-only implementations.
 - **Boot guard follow-ups**:
-  - **BK7231 and BL618 arm no hardware watchdog.** `driver.baremetal.watchdog` drives one only on
-    the BL808 M0, IPQ4018, IPQ6010, MT7621, RP2350 and STM32, so a hang elsewhere never resets and never counts. Arm
+  - **BK7231 arms no hardware watchdog.** `driver.baremetal.watchdog` drives one only on
+    the BL618, BL808 M0, IPQ4018, IPQ6010, MT7621, RP2350 and STM32, so a hang elsewhere never resets and never counts. Arm
     each part's watchdog from `watchdog_init`; the record already classifies the resulting
     reset (`running` left in place reads as a watchdog). Bouffalo also has no `system_reset()`:
     its reset needs the vendor's clock-switch sequence from TCM (`GLB_SW_System_Reset`), so its
@@ -258,7 +258,6 @@ and the panel left outstanding.
 - **The WS2812 FIFO driver has never met a WS2812**: the M1s Dock's LED is a plain one.
 - **GPIO interrupts and event links are M0's only.** D0's PLIC has no GPIO line, so its edges must
   come from M0; the BL618 has its own CLIC line and wants the M0 backend.
-- **The BL618 has no watchdog**: give it the MCU timer watchdog the BL808 M0 uses.
 - **M0 SRAM runs near full**: 20 of 21 KB with two telnet sessions, 768 B to spare.
 - **M0 resets by watchdog without a known cause**: once during a night idle on the full image, and
   two or three times in the first minute of a `D0=0` image on the bring-up defaults rung, after which
