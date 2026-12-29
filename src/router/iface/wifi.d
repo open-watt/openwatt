@@ -267,8 +267,11 @@ nothrow @nogc:
         => _country[];
     final void country(const(char)[] value)
     {
+        if (country == value)
+            return;
         _country = value.make_string();
         mark_set!(typeof(this), "country")();
+        on_country_changed();
     }
 
     final bool monitor() const pure
@@ -358,6 +361,7 @@ protected:
     void on_channel_changed(ubyte channel) {}
 
     void on_tx_power_changed() {}
+    void on_country_changed() {}
 
     void on_monitor_changed(bool enabled) {}
 
