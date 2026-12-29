@@ -142,7 +142,11 @@ protected:
             return CompletionStatus.continue_;
 
         BLEScanConfig scan_cfg;
-        ble_scan_start(_ble, scan_cfg);
+        if (!ble_scan_start(_ble, scan_cfg))
+        {
+            log.error("BLE scan start failed");
+            return CompletionStatus.error;
+        }
 
         log.info("BLE started on interface '", name, "'");
         return CompletionStatus.complete;
