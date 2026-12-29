@@ -1,0 +1,256 @@
+name: ESP32 software SHA sizes
+on:
+  push:
+    branches: [ow/sha518-size-bench]
+permissions:
+  contents: read
+jobs:
+  baremetal:
+    name: baremetal (${{ matrix.platform }}${{ matrix.size_key && format(', {0}', matrix.size_key) || '' }})
+    runs-on: ${{ matrix.runner || 'ubuntu-latest' }}
+    strategy:
+      matrix:
+        revision: [f2155914bf47e4be5bd963c652f0414ee1835c48, 87fdb24727e62906dddc51766bcaacc0ec1a002b]
+        platform: [bk7231n]
+        include:
+          - platform: bk7231n
+            runner: ubuntu-24.04
+            toolchain: arm-none-eabi
+            packages: gcc-arm-none-eabi picolibc-arm-none-eabi python3.12-venv
+            sdk_ref: 244bdfe86a1dd4324038814f3ebb8ebb24117dfb
+            uf_ref: 0eff617610cc97e0d134bb8136cebb518a2a403b
+            uf_sha256: de97f124582080a59e2640cf59831fe18562af3779c40325dbd23bd85be5173e
+            packer_version: '4.14.4'
+            upload_image: openwatt.bin
+            ota_image: openwatt.rbl
+            # The vendor SDK needs the same C library headers as the firmware.
+            make_args: BK_SDK_ROOT=.beken-sdk BK_TUYA_UF_LIB=.beken-sdk/libtuya_iot.a CC='arm-none-eabi-gcc --specs=picolibc.specs'
+      fail-fast: false
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          repository: open-watt/urt
+          ref: ${{ matrix.revision }}
+          path: third_party/urt
+          persist-credentials: false
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Setup LDC
+        uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ${{ matrix.compiler || 'ldc' }}
+
+      # arm links newlib's libc.a through the gcc-arm-none-eabi-lib alternative, so newlib
+      # is explicit here; its libstdc++-arm-none-eabi-newlib recommend (463MB) is not linked.
+      - name: Install cross toolchain
+        if: matrix.toolchain != 'aarch64-none-elf'
+        uses: ./.github/actions/apt-install
+        with:
+          key: ${{ matrix.apt_key || matrix.toolchain }}
+          packages: ${{ matrix.packages || format('gcc-{0} picolibc-{0}', matrix.toolchain) }}${{ matrix.toolchain == 'arm-none-eabi' && ' libnewlib-arm-none-eabi' || '' }}
+
+      - name: Install ARM64 cross-toolchain
+        if: matrix.toolchain == 'aarch64-none-elf'
+        run: bash third_party/urt/tools/install-aarch64-none-elf.sh
+
+      - name: Setup MIPS sysroot
+        if: matrix.platform == 'mt7621'
+        uses: ./.github/actions/setup-mips-sysroot
+        with:
+          gcc: ${{ matrix.toolchain }}-gcc
+
+      - name: Setup BK7231N SDK
+        if: matrix.platform == 'bk7231n'
+        uses: ./.github/actions/setup-beken-sdk
+        with:
+          runner-image: ${{ matrix.runner }}
+          sdk-ref: ${{ matrix.sdk_ref }}
+          uf-ref: ${{ matrix.uf_ref }}
+          uf-sha256: ${{ matrix.uf_sha256 }}
+          packer-version: ${{ matrix.packer_version }}
+
+      - name: Build and measure image
+        id: measure
+        shell: bash
+        env:
+          TARGET: ${{ matrix.platform }}
+          SIZE_KEY: ${{ matrix.size_key || matrix.platform }}
+          BIN_DIR: bin/${{ matrix.build_name || matrix.platform }}_release
+          GCC: ${{ matrix.toolchain }}-gcc
+          BK_PACK_PYTHON: ${{ matrix.platform == 'bk7231n' && '.beken-sdk/pack-venv/bin/python' || 'python3' }}
+        run: |
+          build_log="$RUNNER_TEMP/firmware-build.log"
+          status=0
+          timeout 180 make -j$(nproc) PLATFORM="$TARGET" CONFIG=release ${{ matrix.make_args || '' }} 2>&1 \
+            | tee "$build_log" || status=$?
+          build_failed=false
+          image=(--image "$BIN_DIR/${{ matrix.image || 'fw.bin' }}")
+          if [ "$status" -ne 0 ]; then
+            if [ "$TARGET" != bk7231n ] || [ "$status" -ne 2 ]; then
+              exit "$status"
+            fi
+            # The measurement script recognizes the packer's overflow and rejects other failures.
+            build_failed=true
+            image=()
+          fi
+          ldc_version="$(ldc2 --version | sed -n '1s/.*(\([^)]*\)):.*/\1/p')"
+          test -n "$ldc_version"
+          export TOOLCHAIN="$ldc_version/$("$GCC" -dumpfullversion)"
+          ldc_bin="$(dirname "$(command -v ldc2)")"
+          rdmd --compiler="$ldc_bin/ldmd2" -defaultlib=phobos2-ldc,druntime-ldc \
+            "-L-L$ldc_bin/../lib" tools/binstats.d "$BIN_DIR/openwatt" "${image[@]}" \
+            | python3 tools/size_ledger.py measure "$SIZE_KEY" "$build_failed" "$build_log"
+          if [ "$build_failed" = false ]; then
+            echo "packed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Record release footprint
+        run: |
+          git rev-parse HEAD > report.txt
+          git -C third_party/urt rev-parse HEAD >> report.txt
+          echo "${{ steps.measure.outputs.bk7231n }}" >> report.txt
+          test -n "${{ steps.measure.outputs.bk7231n }}"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: bk7231n-${{ matrix.revision }}
+          path: report.txt
+      - if: failure()
+        run: tail -n 60 "$RUNNER_TEMP"/*firmware*.log | cut -c1-320 > diagnostic.txt
+      - if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: diagnostic-bk7231n-${{ matrix.revision }}
+          path: diagnostic.txt
+  cross-esp:
+    name: cross-esp (${{ matrix.target.name }}${{ matrix.target.board && format(', {0}', matrix.target.board) || '' }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      matrix:
+        revision: [f2155914bf47e4be5bd963c652f0414ee1835c48, 87fdb24727e62906dddc51766bcaacc0ec1a002b]
+        target:
+          # Where a board ships on the chip, build the board: one job covers the
+          # platform and the deployed configuration.
+          - { name: esp32,    arch: xtensa, board: smartevse-v30, size_key: smart-v30 }                # LX6
+      fail-fast: false
+    env:
+      IDF_REF: v6.1
+      IDF_TARGETS: ${{ matrix.target.arch == 'xtensa' && 'esp32,esp32s3' || 'esp32c5,esp32c6,esp32p4' }}
+      IDF_CCACHE_ENABLE: 1
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_COMPILERCHECK: content
+      CCACHE_MAXSIZE: 128M
+      COREDUMP: ${{ matrix.target.coredump || '0' }}
+      # A board selects its own platform; bare platforms build the devkit reference config.
+      MAKE_TARGET: ${{ matrix.target.board && format('BOARD={0}', matrix.target.board) || format('PLATFORM={0}', matrix.target.name) }}
+      BIN_DIR: bin/${{ matrix.target.name }}${{ matrix.target.board && format('_{0}', matrix.target.board) || '' }}_release${{ matrix.target.coredump && '_coredump' || '' }}
+      ARTIFACT: firmware_${{ matrix.target.board || format('{0}_devkit', matrix.target.name) }}${{ matrix.target.coredump && '_coredump' || '' }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          repository: open-watt/urt
+          ref: ${{ matrix.revision }}
+          path: third_party/urt
+          persist-credentials: false
+          submodules: recursive
+          fetch-depth: 1
+
+      # Xtensa passes LDC bitcode to esp-clang's llc, which uses LLVM 21 in IDF v6.1.
+      - name: Setup LDC
+        uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ${{ matrix.target.arch == 'xtensa' && 'ldc-1.42.0' || 'ldc' }}
+
+      - name: Start OpenWatt release compile
+        run: |
+          # The D compiler does not need ESP-IDF to produce the bitcode or object.
+          (
+            status=0
+            timeout 180 make $MAKE_TARGET CONFIG=release || status=$?
+            printf '%s\n' "$status" > "$RUNNER_TEMP/esp-d-build.exit"
+          ) > "$RUNNER_TEMP/esp-d-build.log" 2>&1 < /dev/null &
+          echo "ESP_D_BUILD_PID=$!" >> "$GITHUB_ENV"
+
+      - name: Setup ESP-IDF
+        id: esp-idf
+        uses: ./.github/actions/setup-esp-idf
+        with:
+          ref: ${{ env.IDF_REF }}
+          targets: ${{ env.IDF_TARGETS }}
+          llc: ${{ matrix.target.arch == 'xtensa' }}
+
+      - name: Install ccache
+        uses: ./.github/actions/apt-install
+        with:
+          key: ccache
+          packages: ccache
+
+      - name: Configure ESP-IDF object cache
+        run: |
+          echo "CCACHE_DIR=$RUNNER_TEMP/esp-idf-ccache" >> "$GITHUB_ENV"
+          echo "IDF_OBJECT_CACHE=esp-idf-objects-v1-$ImageOS-$ARTIFACT-$IDF_REF-" >> "$GITHUB_ENV"
+
+      - name: Restore ESP-IDF objects
+        id: idf-objects
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ env.IDF_OBJECT_CACHE }}${{ hashFiles('platforms/**/sdkconfig*', 'platforms/**/CMakeLists.txt', 'platforms/esp32-common/*.cmake', 'Makefile', 'features.mk') }}
+          restore-keys: ${{ env.IDF_OBJECT_CACHE }}
+
+      - name: Build firmware
+        shell: bash
+        env:
+          ESP_IDF_LLC: ${{ steps.esp-idf.outputs.llc }}
+        run: |
+          status_file="$RUNNER_TEMP/esp-d-build.exit"
+          while [ ! -s "$status_file" ] && kill -0 "$ESP_D_BUILD_PID" 2>/dev/null; do
+            sleep 1
+          done
+          cat "$RUNNER_TEMP/esp-d-build.log"
+          test -s "$status_file"
+          test "$(cat "$status_file")" = 0
+          ccache --zero-stats
+          args=()
+          if [ -n "$ESP_IDF_LLC" ]; then
+            args+=("ESPRESSIF_LLC=$ESP_IDF_LLC")
+          fi
+          make esp-idf-build $MAKE_TARGET CONFIG=release "${args[@]}" 2>&1 | tee "$RUNNER_TEMP/esp-firmware.log"
+
+      - name: Measure ESP release
+        id: measure
+        env:
+          TARGET: ${{ matrix.target.size_key || matrix.target.name }}
+        run: |
+          ldc_version="$(ldc2 --version | sed -n '1s/.*(\([^)]*\)):.*/\1/p')"
+          test -n "$ldc_version"
+          export TOOLCHAIN="LDC $ldc_version / ESP-IDF ${IDF_REF#v}"
+          log="$RUNNER_TEMP/esp-firmware.log"
+          python3 tools/size_ledger.py measure "$TARGET" false "$log" < "$log"
+
+      - name: Record release footprint
+        run: |
+          git rev-parse HEAD > report.txt
+          git -C third_party/urt rev-parse HEAD >> report.txt
+          echo "${{ steps.measure.outputs.smart-v30 }}" >> report.txt
+          test -n "${{ steps.measure.outputs.smart-v30 }}"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: smart-v30-${{ matrix.revision }}
+          path: report.txt
+      - if: failure()
+        run: tail -n 60 "$RUNNER_TEMP"/*firmware*.log | cut -c1-320 > diagnostic.txt
+      - if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: diagnostic-smart-v30-${{ matrix.revision }}
+          path: diagnostic.txt
