@@ -39,6 +39,8 @@ def build(target, jobs, directory):
     if platform == "bk7238":
         args.extend(["WITH=dhcp_server",
                      "MODULES=serial shell gpio ble ip_stack inet udp wifi_sta wifi_ap dhcp_client"])
+    if platform == "bl618":
+        args.extend(["BL618_SDK=.bouffalo-sdk", "WITH=dhcp_server ble"])
     if platform in ("bk7231n", "bk7238"):
         env["BK_PACK_PYTHON"] = ".beken-sdk/pack-venv/bin/python"
 
@@ -48,7 +50,7 @@ def build(target, jobs, directory):
         if env.get("ESP_IDF_LLC"):
             args.append("ESPRESSIF_LLC=" + env["ESP_IDF_LLC"])
     else:
-        args = ["timeout", "180", *args, "build", "BINSTATS=true"]
+        args = ["timeout", "360" if platform == "bl618" else "180", *args, "build", "BINSTATS=true"]
 
     with log.open("wb") as output:
         if platform == "rtl8720":

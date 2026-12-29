@@ -1058,7 +1058,7 @@ still scans, captures in monitor mode and sends raw frames.
 | `active-channel` | read-only | `0` to `233` | `0` | Current channel; `0` means unavailable. |
 | `tx-power` | read/write | dBm | `0` | Requested transmit power; `0` selects the platform default. |
 | `country` | read/write | ISO 3166-1 alpha-2 | empty | Regulatory country; empty selects the platform default. |
-| `monitor` | read/write | boolean | `false` | Enables monitor capture alongside configured WLAN/AP roles. |
+| `monitor` | read/write | boolean | `false` | Enables monitor capture alongside configured WLAN/AP roles; on BL618, only while no role is in use. |
 | `phy-capability` | read-only | PHY label | empty | Radio ceiling, for example `HE160 2SS`; a concrete `band` reports that band and `any` reports the best supported band. |
 | `wiphy` | read/write | Linux phy or netdev name | required on Linux | Physical Linux radio to manage. |
 | `netdev` | read-only | Linux netdev name | empty | Primary Linux virtual interface adopted or created for the radio. |
@@ -1067,6 +1067,8 @@ still scans, captures in monitor mode and sends raw frames.
 Radios differ in what they support. The NiceMCU 8720 V1 cannot scan, does not support `tx-power` or
 `country`, and runs an access point on 2.4GHz only; see
 [its README](../platforms/rtl8720/boards/nicemcu-8720-v1/README.md#radio).
+
+On BL618, `monitor` captures only while no station or access point is in use.
 
 ### `/interface/wpan`
 

@@ -232,7 +232,7 @@ int main(string[] args)
             }
         }
 
-        version (BL618RadioProbe)
+        version (BL618)
         {
             import urt.driver.bl618.wifi_probe : service_wifi_probe;
             service_wifi_probe();
