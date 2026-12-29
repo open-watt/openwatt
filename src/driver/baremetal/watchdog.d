@@ -16,7 +16,7 @@ version (BL808_M0)
     import urt.driver.bl808.watchdog : wdt_feed, wdt_start, wdt_stop;
     version = HardwareWatchdog;
 }
-else version (BL618WifiTrace)
+else version (BL618)
 {
     import urt.driver.bl808.watchdog : watchdog_caused_reset, wdt_feed, wdt_start, wdt_stop;
     version = HardwareWatchdog;
