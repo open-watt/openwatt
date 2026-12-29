@@ -317,7 +317,8 @@ private:
                     return false;
                 if (BLEAdv* old = f.src in _adv_handles)
                 {
-                    if ((*old).is_valid)
+                    // A radio with one slot replaces the old advert in place and returns the same handle.
+                    if ((*old).is_valid && *old != adv)
                         ble_adv_stop(_ble, *old);
                     *old = adv;
                 }
