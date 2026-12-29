@@ -1,0 +1,47 @@
+name: Matter ESP32 serial test
+on:
+  push:
+    branches: [ow/matter-esp32-bench]
+permissions:
+  contents: read
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ldc-1.42.0
+      - id: esp-idf
+        uses: ./.github/actions/setup-esp-idf
+        with:
+          ref: v6.1
+          targets: esp32,esp32s3
+          llc: true
+      - name: Build and check ESP32 application
+        env:
+          ESP_IDF_LLC: ${{ steps.esp-idf.outputs.llc }}
+        shell: bash
+        run: |
+          bash -x .github/matter-esp32.sh 2>&1 | tee bench.log
+      - if: failure()
+        run: |
+          if test -f bench.log; then
+            tail -n 100 bench.log | cut -c1-400 > diagnostic.txt
+            grep -Ei 'error|failed|undefined reference' bench.log | cut -c1-400 | head -n 60 >> diagnostic.txt || true
+          fi
+      - if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: esp32-build-diagnostic
+          path: diagnostic.txt
+      - uses: actions/upload-artifact@v6
+        with:
+          name: matter-esp32-serial
+          path: handoff/
+          if-no-files-found: error
