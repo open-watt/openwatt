@@ -1,0 +1,105 @@
+name: Size diagnostic (do not merge)
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  BASE_SHA: e49f1a7de9c05bc98ab56d95a8fd23a704ee180c
+
+jobs:
+  measure:
+    name: ${{ matrix.key }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - key: rp2350
+            target: PLATFORM=rp2350
+            out: rp2350_release
+            toolchain: arm-none-eabi
+          - key: hap-ac2
+            target: BOARD=hap-ac2
+            out: ipq4018_hap-ac2_release
+            toolchain: arm-none-eabi
+          - key: hap-ax2
+            target: BOARD=hap-ax2
+            out: ipq6010_hap-ax2_release
+            toolchain: aarch64-none-elf
+    steps:
+      - name: Check out candidate
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Setup LDC
+        uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ldc
+
+      - name: Set up cross toolchain
+        uses: ./.github/actions/setup-cross
+        with:
+          toolchain: ${{ matrix.toolchain }}
+
+      - name: Build candidate, candidate with a caller, and base
+        env:
+          KEY: ${{ matrix.key }}
+          TARGET: ${{ matrix.target }}
+          OUT: ${{ matrix.out }}
+          TRIPLE: ${{ matrix.toolchain }}
+        run: |
+          set -euo pipefail
+          elf="bin/$OUT/openwatt"
+          diag="$RUNNER_TEMP/diag"
+          mkdir -p "$diag"
+          build() {
+            rm -rf bin obj
+            timeout 900 make -j"$(nproc)" CONFIG=release "$TARGET" build > "$diag/$1.log" 2>&1 || { tail -80 "$diag/$1.log"; exit 1; }
+            "${TRIPLE}-objdump" -h "$elf" > "$diag/$1.sections"
+            "${TRIPLE}-nm" -S --size-sort "$elf" > "$diag/$1.symbols"
+            "${TRIPLE}-nm" -n "$elf" | grep -Ei ' [A-Za-z] (_+.*(arena|stack|bss|image|heap)|_D.*(g_item_tables|router8firewall.*(indices|offsets|rules|places|_match_fields)))' | cut -c1-170 | sed -n '1,60p' > "$diag/$1.layout" || true
+            ls -l "bin/$OUT" > "$diag/$1.files"
+          }
+          {
+            echo "target: $KEY ($TARGET)"
+            echo "candidate: $(git rev-parse HEAD) (sources of the reviewed head plus this workflow)"
+            echo "caller: candidate plus .github/linked-caller.patch"
+            echo "base: $BASE_SHA"
+            echo "ldc: $(ldc2 --version | head -1)"
+            echo "gcc: $("${TRIPLE}-gcc" -dumpfullversion)"
+            echo "urt pin: $(git -C third_party/urt rev-parse HEAD)"
+            echo "make: CONFIG=release $TARGET build"
+          } > "$diag/revisions.txt"
+          echo "source d253d0661a5ff8426e17068061bcb5977923bdfb, prior 0c154436fcccdb4a29759e537a29ec35ae450cdb" >> "$diag/revisions.txt"
+          grep -rn -A12 -F '.arena' third_party/urt --include='*.ld*' | head -100 >> "$diag/revisions.txt" || true
+          build candidate
+          git apply .github/linked-caller.patch
+          build caller
+          git apply -R .github/linked-caller.patch
+          git apply .github/prior.patch
+          build prior
+          git fetch --depth=1 origin "$BASE_SHA"
+          git restore --source="$BASE_SHA" --staged --worktree -- src docs modules.mk
+          git status --short | head -30 >> "$diag/revisions.txt"
+          build base
+          python3 .github/size_diag.py "$diag" prior candidate > "$diag/report-prior-to-candidate.txt"
+          python3 .github/size_diag.py "$diag" base candidate > "$diag/report-base-to-candidate.txt"
+          python3 .github/size_diag.py "$diag" candidate caller > "$diag/report-candidate-to-caller.txt"
+          cat "$diag/report-base-to-candidate.txt" "$diag/report-candidate-to-caller.txt"
+
+      - name: Upload report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: size-diag-${{ matrix.key }}
+          path: |
+            ${{ runner.temp }}/diag/report-base-to-candidate.txt
+            ${{ runner.temp }}/diag/report-candidate-to-caller.txt
+            ${{ runner.temp }}/diag/revisions.txt
+            ${{ runner.temp }}/diag/report-prior-to-candidate.txt

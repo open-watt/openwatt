@@ -1,0 +1,623 @@
+diff --git a/docs/CLI.md b/docs/CLI.md
+index 9ca1cc82..b3ccc7fe 100644
+--- a/docs/CLI.md
++++ b/docs/CLI.md
+@@ -1131,8 +1131,7 @@ Built with `firewall`. A field that is left out matches every frame.
+ | --- | --- | --- | --- |
+ | `bridge` | interface name | none | Bridge the rule belongs to; may name a bridge that is currently absent. With none the rule belongs to the node. |
+ | `chain` | `prerouting`, `input`, `forward`, `output`, `postrouting` | `forward` | Point in the forwarding path where the rule is evaluated. |
+-| `order` | `0` to `65535` | `100` | Lower numbers run first. |
+-| `fallback` | boolean | `false` | Set the default action for this bridge or node and chain. Only `accept` or `drop` with no match fields is valid. |
++| `order` | `0` to `65535` | `0` | Position within the chain; lower runs first. |
+ | `action` | `accept`, `drop`, `count` | `accept` | What a matching frame meets. |
+ | `in-port` | interface name | any | Interface the frame arrived on. Refused on the `output` chain. |
+ | `out-port` | interface name | any | Interface the frame leaves on. Refused on the `input` chain. |
+@@ -1148,9 +1147,7 @@ Built with `firewall`. A field that is left out matches every frame.
+ The rules of one bridge and chain, or of the node and chain, are evaluated in ascending `order`,
+ and rules with the same `order` by name. The first matching `accept` or `drop` rule decides the
+ frame. A matching `count` rule only updates its counters and evaluation continues with the next
+-rule. If no rule decides the frame, the first enabled fallback in the same order supplies the
+-verdict. Without a fallback the frame is accepted. Fallbacks do not increment counters.
+-A rule with `bridge` applies to frames that
++rule. A frame that no rule decides is accepted. A rule with `bridge` applies to frames that
+ bridge switches and to no other bridge; a rule without it applies to the node.
+ 
+ `src`, `dst` and `ether-type` describe Ethernet frames and `modbus-function` describes Modbus
+@@ -1165,7 +1162,6 @@ In this version the rules are stored and evaluated by the rule engine, but are n
+ /firewall/rule/add name=lan-guest bridge=lan chain=forward order=20 in-port=ether3 dst-list=servers action=drop
+ /firewall/rule/add name=lan-seen bridge=lan chain=input order=1 action=count
+ /firewall/rule/set lan-guest disabled=true
+-/firewall/rule/add name=lan-default bridge=lan chain=forward fallback=true action=drop
+ ```
+ 
+ ### `/firewall/list`
+@@ -1175,10 +1171,10 @@ Changing a list changes every rule that names it.
+ 
+ | Property | Values | Default | Description |
+ | --- | --- | --- | --- |
+-| `addresses` | MAC addresses and `mb:0` to `mb:247` | empty | Ethernet and Modbus addresses may share a list. A rule naming an empty list matches nothing. |
++| `addresses` | list of MAC addresses | empty | Members of the list. A rule naming an empty list matches nothing. |
+ 
+ ```
+-/firewall/list/add name=servers addresses=00:11:22:33:44:55,mb:42
++/firewall/list/add name=servers addresses=00:11:22:33:44:55,00:11:22:33:44:66
+ ```
+ 
+ ### `/binding` common properties
+diff --git a/src/manager/base.d b/src/manager/base.d
+index 65ba27ee..383a5286 100644
+--- a/src/manager/base.d
++++ b/src/manager/base.d
+@@ -127,13 +127,12 @@ package template DynTypeOf(T)
+ }
+ 
+ 
+-template Prop(string name, alias member, string category = null, string flags = null, options...)
++template Prop(string name, alias member, string category = null, string flags = null)
+ {
+     enum n = name;
+     alias p = member;
+     enum c = category;
+     enum f = flags;
+-    alias opts = options;
+ }
+ 
+ template Elem(string name, PropType, options...)
+@@ -199,7 +198,7 @@ struct Property
+         return default_literal;
+     }
+ 
+-    static Property create(string name, alias member, string category = null, string flags = null, options...)()
++    static Property create(string name, alias member, string category = null, string flags = null)()
+     {
+         alias Type = __traits(parent, member);
+         static assert(is(Type : BaseObject), "Type must be a subclass of BaseObject");
+@@ -226,20 +225,10 @@ struct Property
+                     prop.type[0] = StringLit!type;
+             }}
+ 
+-            // Explicit defaults use the same representation as a write through the setter.
++            // default value reflects what get() returns on a freshly-constructed
++            // object, derived from the getter's return type's init value.
+             alias U = Unqual!(ReturnType!(Getters[0]));
+-            alias Def = FindElemOpt!("default", options);
+-            static if (Def.length)
+-            {
+-                static if (is(U == enum))
+-                {
+-                    static assert(__traits(hasMember, U, Def[0].value));
+-                    set_default!(String, Def[0].value)(prop);
+-                }
+-                else
+-                    set_default!(U, Def[0].value)(prop);
+-            }
+-            else static if (is_some_int!U)
++            static if (is_some_int!U)
+                 prop.default_literal = &legacy_integer_default;
+             else static if (is(U == Variant) || is(U == String) || is(U : BaseObject) || !__traits(compiles, { U v = U.init; return to_variant(v); }))
+                 prop.default_literal = &null_default;
+@@ -1592,7 +1581,7 @@ template MaterialProperties(Type)
+             static if (is(typeof(Type.Properties[i].is_elem)))
+                 r[i] = Property.create_elem!(Type.Properties[i], prop_index!(Type, Type.Properties[i].n))();
+             else
+-                r[i] = Property.create!(Type.Properties[i].n, Type.Properties[i].p, Type.Properties[i].c, Type.Properties[i].f, Type.Properties[i].opts)();
++                r[i] = Property.create!(Type.Properties[i].n, Type.Properties[i].p, Type.Properties[i].c, Type.Properties[i].f)();
+         }
+         return r;
+     }
+diff --git a/src/manager/package.d b/src/manager/package.d
+index 44610134..e657e0a6 100644
+--- a/src/manager/package.d
++++ b/src/manager/package.d
+@@ -1692,11 +1692,6 @@ static if (has!"automation" || has!"mqtt") unittest
+     // A second application startup fails on Windows, regardless of test order.
+     auto app = create_application();
+     scope(exit) shutdown_application();
+-    version (firewall)
+-    {
+-        import router.firewall : test_firewall_console;
+-        test_firewall_console();
+-    }
+     version (automation) test_timer_release(app);
+     version (mqtt)
+     {
+diff --git a/src/protocol/modbus/package.d b/src/protocol/modbus/package.d
+index ad47601f..2a983450 100644
+--- a/src/protocol/modbus/package.d
++++ b/src/protocol/modbus/package.d
+@@ -621,8 +621,6 @@ version (firewall)
+         ubyte[4] pdu;
+         StackPacket packet;
+         ref frame = packet.init!ModbusFrame(pdu[]);
+-        register_packet_codec!ModbusFrame();
+-        frame.src_address = 42;
+         frame.function_code = 3;
+         FrameContext ctx = FrameContext(&packet.packet, null, null);
+ 
+@@ -638,16 +636,7 @@ version (firewall)
+         assert(rule.modbus_function(16) is null);
+         assert(run(firewall_place(null), FirewallChain.forward, ctx) == FirewallVerdict.drop);
+ 
+-        auto list = Collection!FirewallList().create("modbus-test-list");
+-        const(char)[][2] entries = ["mb:42", "00:11:22:33:44:55"];
+-        assert(list.addresses(entries[]) is null);
+-        assert(rule.src_list(list.name[]) is null);
+-        assert(run(firewall_place(null), FirewallChain.forward, ctx) == FirewallVerdict.drop);
+-        frame.src_address = 43;
+-        assert(run(firewall_place(null), FirewallChain.forward, ctx) == FirewallVerdict.accept);
+         rule.destroy();
+-        list.destroy();
+-        Collection!FirewallList().update_all();
+         Collection!FirewallRule().update_all();
+         assert(firewall_place(null) is null);
+     }
+diff --git a/src/router/firewall/package.d b/src/router/firewall/package.d
+index 430f027d..a570b83a 100644
+--- a/src/router/firewall/package.d
++++ b/src/router/firewall/package.d
+@@ -6,7 +6,6 @@ import urt.array;
+ import urt.mem.temp : talloc_array;
+ import urt.meta : AliasSeq;
+ import urt.string;
+-import urt.string.format : tconcat;
+ 
+ import manager : g_app;
+ import manager.collection;
+@@ -59,7 +58,7 @@ struct FrameContext
+ struct FirewallPlace
+ {
+ private:
+-    Chain[FirewallChain.max + 1] chains;
++    CompiledRule[][FirewallChain.max + 1] chains;
+     const(void)* owner;
+ }
+ 
+@@ -95,20 +94,21 @@ FirewallVerdict run(FirewallPlace* place, FirewallChain chain, ref const FrameCo
+ {
+     if (!place)
+         return FirewallVerdict.accept;
+-    ref table = place.chains[chain];
+-    if (!table.ends.length)
+-        return table.policy;
++    CompiledRule[] rules = place.chains[chain];
++    if (!rules.length)
++        return FirewallVerdict.accept;
+ 
+     const(Packet)* packet = ctx.packet;
+-    size_t type = packet.type < PacketType.count ? packet.type : PacketType.count;
+-    auto rules = _indices[][table.ends[type] .. table.ends[type + 1]];
++    ushort frame_bit = packet.type < PacketType.count ? type_bit(packet.type) : 0;
+     ushort vid = packet.vid;
+     const(void)* in_port = cast(const(void)*)ctx.in_port;
+     const(void)* out_port = cast(const(void)*)ctx.out_port;
+     ulong src, dst;
+ 
+-    foreach (r; rules)
++    foreach (ref r; rules)
+     {
++        if (!(r.type_mask & frame_bit) && (frame_bit || r.type_mask != ushort.max))
++            continue;
+         if (r.in_port && r.in_port !is in_port)
+             continue;
+         if (r.out_port && r.out_port !is out_port)
+@@ -140,20 +140,19 @@ FirewallVerdict run(FirewallPlace* place, FirewallChain chain, ref const FrameCo
+         if (r.action != FirewallAction.count)
+             return r.action == FirewallAction.drop ? FirewallVerdict.drop : FirewallVerdict.accept;
+     }
+-    return table.policy;
++    return FirewallVerdict.accept;
+ }
+ 
+ final class FirewallRule : BaseObject
+ {
+     alias Properties = AliasSeq!(Prop!("bridge", bridge),
+-                                 Prop!("chain", chain, null, null, Default!"forward"),
+-                                 Prop!("order", order, null, null, Default!100),
+-                                 Prop!("action", action, null, null, Default!"accept"),
+-                                 Prop!("fallback", fallback),
++                                 Prop!("chain", chain),
++                                 Prop!("order", order),
++                                 Prop!("action", action),
+                                  Prop!("in-port", in_port),
+                                  Prop!("out-port", out_port),
+                                  Prop!("vlan", vlan),
+-                                 Prop!("frame-type", frame_type, null, null, Default!"unknown"),
++                                 Prop!("frame-type", frame_type),
+                                  Prop!("src", src),
+                                  Prop!("dst", dst),
+                                  Prop!("src-list", src_list),
+@@ -230,33 +229,11 @@ nothrow @nogc:
+     final FirewallAction action() const pure
+         => _action;
+ 
+-    final bool fallback() const pure
+-        => _fallback;
+-
+-    final const(char)[] fallback(bool value)
+-    {
+-        if (value && (_action == FirewallAction.count || in_port.length || out_port.length || _vlan ||
+-            _frame_type != PacketType.unknown || _src.ul || _dst.ul || src_list.length || dst_list.length))
+-            return invalid_fallback;
+-        foreach (field; _fields)
+-        {
+-            if (value && field)
+-                return invalid_fallback;
+-        }
+-        _fallback = value;
+-        mark_set!(typeof(this), "fallback")();
+-        invalidate();
+-        return null;
+-    }
+-
+-    final const(char)[] action(FirewallAction value)
++    final void action(FirewallAction value)
+     {
+-        if (_fallback && value == FirewallAction.count)
+-            return invalid_fallback;
+         _action = value;
+         mark_set!(typeof(this), "action")();
+         invalidate();
+-        return null;
+     }
+ 
+     final const(char)[] in_port() const pure
+@@ -264,8 +241,6 @@ nothrow @nogc:
+ 
+     final const(char)[] in_port(const(char)[] value)
+     {
+-        if (_fallback && value.length)
+-            return invalid_fallback;
+         if (auto error = port_conflict(_chain, value, out_port))
+             return error;
+         _in_port = ObjectRef!BaseInterface(value);
+@@ -279,8 +254,6 @@ nothrow @nogc:
+ 
+     final const(char)[] out_port(const(char)[] value)
+     {
+-        if (_fallback && value.length)
+-            return invalid_fallback;
+         if (auto error = port_conflict(_chain, in_port, value))
+             return error;
+         _out_port = ObjectRef!BaseInterface(value);
+@@ -294,8 +267,6 @@ nothrow @nogc:
+ 
+     final const(char)[] vlan(ushort value)
+     {
+-        if (_fallback && value)
+-            return invalid_fallback;
+         if (value > 4094)
+             return "invalid vlan id";
+         _vlan = value;
+@@ -309,8 +280,6 @@ nothrow @nogc:
+ 
+     final const(char)[] frame_type(PacketType value)
+     {
+-        if (_fallback && value != PacketType.unknown)
+-            return invalid_fallback;
+         if (value >= PacketType.count && value != PacketType.unknown)
+             return "invalid frame type";
+         PacketType previous = _frame_type;
+@@ -330,8 +299,6 @@ nothrow @nogc:
+ 
+     final const(char)[] src(MACAddress value)
+     {
+-        if (_fallback && value.ul)
+-            return invalid_fallback;
+         MACAddress previous = _src;
+         _src = value;
+         if (!type_mask())
+@@ -349,8 +316,6 @@ nothrow @nogc:
+ 
+     final const(char)[] dst(MACAddress value)
+     {
+-        if (_fallback && value.ul)
+-            return invalid_fallback;
+         MACAddress previous = _dst;
+         _dst = value;
+         if (!type_mask())
+@@ -366,27 +331,21 @@ nothrow @nogc:
+     final const(char)[] src_list() const pure
+         => _src_list.name[];
+ 
+-    final const(char)[] src_list(const(char)[] value)
++    final void src_list(const(char)[] value)
+     {
+-        if (_fallback && value.length)
+-            return invalid_fallback;
+         _src_list = ObjectRef!FirewallList(value);
+         mark_set!(typeof(this), "src-list")();
+         invalidate();
+-        return null;
+     }
+ 
+     final const(char)[] dst_list() const pure
+         => _dst_list.name[];
+ 
+-    final const(char)[] dst_list(const(char)[] value)
++    final void dst_list(const(char)[] value)
+     {
+-        if (_fallback && value.length)
+-            return invalid_fallback;
+         _dst_list = ObjectRef!FirewallList(value);
+         mark_set!(typeof(this), "dst-list")();
+         invalidate();
+-        return null;
+     }
+ 
+     final ushort ether_type() const pure
+@@ -424,7 +383,6 @@ protected:
+         => port_conflict(_chain, in_port, out_port) is null && type_mask() != 0;
+ 
+ private:
+-    enum invalid_fallback = "a fallback requires accept or drop and no match fields";
+     enum mixed_types = "match fields belong to different frame types";
+ 
+     ObjectRef!BaseInterface _bridge;
+@@ -438,8 +396,7 @@ private:
+     MACAddress _src;
+     MACAddress _dst;
+     PacketType _frame_type = PacketType.unknown;
+-    ushort _order = 100;
+-    bool _fallback;
++    ushort _order;
+     ushort _vlan;
+     FirewallChain _chain;
+     FirewallAction _action;
+@@ -456,8 +413,6 @@ private:
+     // zero clears the field
+     const(char)[] set_field(MatchField field, uint value)
+     {
+-        if (_fallback && value)
+-            return invalid_fallback;
+         if (value && !_match_fields[field].read)
+             return "match field is not available in this build";
+         uint previous = _fields[field];
+@@ -565,51 +520,22 @@ nothrow @nogc:
+         invalidate();
+     }
+ 
+-    final const(char)[][] addresses() const
++    final MACAddress[] addresses() const
+     {
+-        auto result = talloc_array!(const(char)[])(_addresses.length);
++        MACAddress[] result = talloc_array!MACAddress(_addresses.length);
+         foreach (i, address; _addresses[])
+-        {
+-            if ((address >> 60) == PacketType.modbus)
+-                result[i] = tconcat("mb:", cast(ubyte)address);
+-            else
+-                result[i] = tconcat(MACAddress.from_ul(address));
+-        }
++            result[i] = MACAddress.from_ul(address);
+         return result;
+     }
+ 
+-    final const(char)[] addresses(const(char)[][] value)
++    final void addresses(MACAddress[] value...)
+     {
+-        auto parsed = talloc_array!ulong(value.length);
+-        foreach (i, text; value)
+-        {
+-            if (text.length > 3 && text[0 .. 3] == "mb:")
+-            {
+-                uint number;
+-                foreach (ch; text[3 .. $])
+-                {
+-                    if (ch < '0' || ch > '9')
+-                        return "invalid Modbus address";
+-                    number = number * 10 + ch - '0';
+-                    if (number > 247)
+-                        return "invalid Modbus address";
+-                }
+-                parsed[i] = (ulong(PacketType.modbus) << 60) | number;
+-            }
+-            else
+-            {
+-                MACAddress mac;
+-                if (!text.length || mac.fromString(text) != text.length)
+-                    return "expected a MAC or mb: address";
+-                parsed[i] = network_address(mac);
+-            }
+-        }
+         _addresses.clear();
+-        foreach (address; parsed)
+-            _addresses ~= address;
++        _addresses.reserve(value.length);
++        foreach (ref mac; value)
++            _addresses ~= network_address(mac);
+         mark_set!(typeof(this), "addresses")();
+         invalidate();
+-        return null;
+     }
+ 
+ private:
+@@ -663,59 +589,8 @@ private:
+ }
+ 
+ 
+-version (unittest)
+-void test_firewall_console()
+-{
+-    import urt.variant : Variant;
+-
+-    auto session = g_app.console.createSession!StringSession();
+-    scope(exit)
+-    {
+-        g_app.console.destroy_session(session);
+-        Collection!Session().update_all();
+-    }
+-    Variant result;
+-    void execute(const(char)[] text)
+-    {
+-        assert(g_app.console.execute(session, text, result) is null);
+-    }
+-
+-    execute("/firewall/list/add name=fw-mixed addresses=00:11:22:33:44:55,mb:42");
+-    auto list = Collection!FirewallList().get("fw-mixed");
+-    assert(list && list.addresses().length == 2 && list.addresses()[1] == "mb:42");
+-    list.destroy();
+-    Collection!FirewallList().update_all();
+-
+-    enum add = "/firewall/rule/add name=fw-reset";
+-    execute(add ~ " chain=input order=7 vlan=4 action=drop frame-type=ethernet");
+-    auto rules = Collection!FirewallRule();
+-    auto rule = rules.get("fw-reset");
+-    assert(rule && rule.chain == FirewallChain.input && rule.order == 7);
+-    execute("/firewall/rule/reset fw-reset chain order action frame-type");
+-    assert(rule.order == 100);
+-    assert(rule.chain == FirewallChain.forward);
+-    assert(rule.action == FirewallAction.accept && rule.frame_type == PacketType.unknown);
+-    MutableString!0 config;
+-    rule.export_config(config, FirewallRule.path);
+-    assert(config[].length && !config[].contains("order=") && !config[].contains("chain="));
+-    rule.destroy();
+-    rules.update_all();
+-    execute(add);
+-    execute(config[]);
+-    auto restored = rules.get("fw-reset");
+-    assert(restored && restored.vlan == 4 && restored.order == 100 && restored.chain == FirewallChain.forward);
+-    restored.destroy();
+-    rules.update_all();
+-}
+-
+ private:
+ 
+-struct Chain
+-{
+-    size_t[] ends;
+-    FirewallVerdict policy;
+-}
+-
+ struct MatchTerm
+ {
+     FieldReader read;
+@@ -747,8 +622,6 @@ struct CompiledRule
+ 
+ __gshared MatchFieldInfo[MatchField._count] _match_fields;
+ __gshared Array!CompiledRule _rules;
+-__gshared Array!(CompiledRule*) _indices;
+-__gshared Array!size_t _offsets;
+ __gshared Array!FirewallPlace _places;
+ __gshared uint _generation;
+ __gshared bool _dirty;
+@@ -805,8 +678,6 @@ void rebuild()
+     ++_generation;
+     _places.clear();
+     _rules.clear();
+-    _indices.clear();
+-    _offsets.clear();
+ 
+     foreach (rule; Collection!FirewallRule().values)
+     {
+@@ -825,16 +696,6 @@ void rebuild()
+         rules[j] = moving;
+     }
+ 
+-    // Reserve before publishing slices. The extra range holds wildcards for unknown frame types.
+-    enum width = PacketType.count + 2;
+-    size_t groups;
+-    foreach (i, ref rule; rules)
+-    {
+-        if (!i || rule.owner !is rules[i - 1].owner || rule.rule._chain != rules[i - 1].rule._chain)
+-            ++groups;
+-    }
+-    if (groups)
+-        _offsets.reserve(groups * width);
+     for (size_t first = 0; first < rules.length;)
+     {
+         FirewallChain chain = rules[first].rule._chain;
+@@ -846,32 +707,7 @@ void rebuild()
+             _places ~= FirewallPlace();
+             _places[$ - 1].owner = rules[first].owner;
+         }
+-        ref table = _places[$ - 1].chains[chain];
+-        bool has_rules, has_policy;
+-        foreach (ref rule; rules[first .. end])
+-        {
+-            if (!rule.rule._fallback)
+-                has_rules = true;
+-            else if (!has_policy)
+-            {
+-                table.policy = rule.action == FirewallAction.drop ? FirewallVerdict.drop : FirewallVerdict.accept;
+-                has_policy = true;
+-            }
+-        }
+-        if (has_rules)
+-        {
+-            foreach (type; 0 .. PacketType.count + 1)
+-            {
+-                _offsets ~= _indices.length;
+-                foreach (ref rule; rules[first .. end])
+-                {
+-                    if (!rule.rule._fallback && (rule.type_mask == ushort.max || (rule.type_mask & (1u << type))))
+-                        _indices ~= &rule;
+-                }
+-            }
+-            _offsets ~= _indices.length;
+-            table.ends = _offsets[][$ - width .. $];
+-        }
++        _places[$ - 1].chains[chain] = rules[first .. end];
+         first = end;
+     }
+ }
+@@ -938,7 +774,7 @@ unittest
+     const(Packet)* p = &packet.packet;
+ 
+     FirewallRule fresh = Collection!FirewallRule().alloc("firewall-test-defaults");
+-    assert(fresh.chain() == forward && fresh.order() == 100 && fresh.action() == FirewallAction.accept);
++    assert(fresh.chain() == forward && fresh.order() == 0 && fresh.action() == FirewallAction.accept);
+     Collection!FirewallRule().add(fresh);
+     fresh.destroy();
+ 
+@@ -946,26 +782,6 @@ unittest
+     FrameContext unfiltered = FrameContext(p, port_a, port_b);
+     assert(run(null, forward, unfiltered) == accept);
+ 
+-    FirewallRule policy = add_rule("firewall-test-policy", lan.name[], forward, 0, FirewallAction.drop);
+-    assert(policy.fallback(true) is null && policy.vlan(2) !is null);
+-    assert(verdict(lan, forward, p, port_a, port_b) == drop);
+-    assert(verdict(lan, FirewallChain.input, null, null, null) == accept);
+-    assert(verdict(plant, forward, p, port_a, port_b) == accept);
+-    FirewallRule allow = add_rule("firewall-test-allow", lan.name[], forward, 10, FirewallAction.accept);
+-    assert(allow.frame_type(PacketType.ethernet) is null);
+-    assert(verdict(lan, forward, p, port_a, port_b) == accept);
+-    FirewallRule wildcard = add_rule("firewall-test-any", lan.name[], forward, 5, FirewallAction.drop);
+-    assert(verdict(lan, forward, p, port_a, port_b) == drop);
+-    wildcard.order(15);
+-    assert(verdict(lan, forward, p, port_a, port_b) == accept);
+-    auto ends = firewall_place(lan).chains[forward].ends;
+-    assert(ends[PacketType.modbus + 1] - ends[PacketType.modbus] == 1);
+-    wildcard.destroy();
+-    assert(allow.frame_type(PacketType.can) is null);
+-    assert(verdict(lan, forward, p, port_a, port_b) == drop);
+-    allow.destroy();
+-    policy.destroy();
+-
+     FirewallRule dropper = add_rule("firewall-test-order-b", lan.name[], forward, 10, FirewallAction.drop);
+     FirewallRule accepter = add_rule("firewall-test-order-a", lan.name[], forward, 20, FirewallAction.accept);
+     assert(firewall_place(lan) !is null);
+@@ -1044,21 +860,15 @@ unittest
+     match.src_list("firewall-test-stations");
+     assert(verdict(plant, forward, p, port_a, port_b) == accept);
+     FirewallList stations = Collection!FirewallList().alloc("firewall-test-stations");
+-    const(char)[][3] entries = ["02:00:00:00:00:03", "02:00:00:00:00:01", "mb:42"];
+-    assert(stations.addresses(entries[]) is null);
+-    entries[2] = "mb:248";
+-    assert(stations.addresses(entries[]) !is null);
+-    assert(stations.addresses()[2] == "mb:42");
+-    assert(stations.type_mask == (type_bit(PacketType.ethernet) | type_bit(PacketType.modbus)));
++    stations.addresses(stranger, station);
+     Collection!FirewallList().add(stations);
+     assert(verdict(plant, forward, p, port_a, port_b) == drop);
+-    assert(stations.addresses(entries[0 .. 1]) is null);
++    stations.addresses(stranger);
+     assert(verdict(plant, forward, p, port_a, port_b) == accept);
+     match.src_list(null);
+     match.dst_list(stations.name[]);
+     assert(verdict(plant, forward, p, port_a, port_b) == accept);
+-    entries[1] = "02:00:00:00:00:02";
+-    assert(stations.addresses(entries[0 .. 2]) is null);
++    stations.addresses(stranger, server);
+     assert(verdict(plant, forward, p, port_a, port_b) == drop);
+     match.dst_list(null);
+     assert(verdict(plant, forward, p, port_a, port_b) == drop);
