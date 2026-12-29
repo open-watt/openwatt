@@ -97,7 +97,7 @@ from the [README](../README.md); outstanding work is in [TODO.md](../TODO.md).
 | Waveshare ESP32-S3-RS485-CAN | Working | The reference industrial gateway board: RS485, CAN, RTC, USB console, AP+STA WiFi. `BOARD=waveshare-esp32-s3-rs485-can`; see [BOARDS.md](BOARDS.md). |
 | SmartEVSE v3.0 | Beta | In-place replacement firmware for the SmartEVSE: EVSE driver, front panel, RS485, setup AP, stock-firmware return path over OTA. `BOARD=smartevse-v30`; see [BOARDS.md](BOARDS.md). |
 | Bouffalo BL808 and BL618 | WIP | Bare-metal D runtime, dual-core IPC, WiFi on the M0 coprocessor. |
-| Beken BK7231N, BK7238 | WIP | Switch tier; Wi-Fi station and AP, alone or together. Bluetooth LE on BK7238. |
+| Beken BK7231N, BK7238 | WIP | Switch tier; Wi-Fi station and AP, alone or together. Bluetooth LE, except that BK7231N cannot start connections. |
 | Beken BK7231T | WIP | Switch tier; station associates. |
 | Beken BK7258 | WIP | Bare metal on one of the three cores: console, GPIO, PWM, watchdog, a flash filesystem, a Wi-Fi station and access point on 2.4 GHz, and Bluetooth LE. `BOARD=nicemcu-wb5e`. |
 | Beken BK7239N | WIP | Bare metal: console, GPIO, PWM, watchdog, a flash filesystem, a Wi-Fi station and access point on 2.4 and 5 GHz, Bluetooth LE and 802.15.4. `BOARD=nicemcu-bw05s`. |

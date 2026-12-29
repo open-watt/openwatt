@@ -165,7 +165,9 @@ as the reference expands.
 Node-wide state and lifecycle.
 
 BK7231N builds need the radio files that `python tools/fetch_beken_radio.py`
-downloads; pass the `BEKEN_SDK` path it prints to `make`.
+downloads; pass the `BEKEN_SDK` path it prints to `make`. Add `BK7231N_BLE=1 WITH=ble`
+for Bluetooth LE. It can scan, advertise and accept connections, but not start them.
+With the Tuya UF filesystem as well, add `WITHOUT=rdp` to keep the image within the OTA limit.
 On BK7231N, pass `BK_TUYA_UF_LIB=/path/to/libtuya_iot.a` to build with Tuya UF.
 `/system/fs` provides `info`, `ls`, `read`, `write`, `rm`, `format` and `mount`
 on builds with the `fs` module; on BK7231N the root is a recognized factory UF
