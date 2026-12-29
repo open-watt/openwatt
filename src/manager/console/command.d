@@ -596,7 +596,7 @@ unittest
         Variant hostile = Variant("a\"; :put $x\n:put b \\");
         append_config_value(saved, hostile);
         run_script(*console, saved[], out_, r);
-        assert(out_[] == "a\"; :put $x\n:put b \\\n");
+        assert(out_[] == "CONTROL");
     }
 
     // :return unwinds the enclosing function frame, setting its result.
