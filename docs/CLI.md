@@ -1822,6 +1822,10 @@ On supported platforms, `reboot-delay` sets the delay between a successful uploa
 the reboot. It defaults to `500ms`. Use `0s` for an immediate reboot. Negative delays
 are rejected when setting or restoring the configuration.
 
+A BK7231N accepts updates of up to 664 KiB. One running a release that stopped at 632 KiB refuses
+a larger update and stays on its current firmware. Flash it over serial, or first install a build of
+this or a later release that fits in 632 KiB. That build accepts the larger update.
+
 ### `/automation`
 
 A rule that runs a console script when a signal fires (see [AUTOMATION.md](AUTOMATION.md)).
