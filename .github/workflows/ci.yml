@@ -274,6 +274,21 @@ jobs:
           apt-key: ${{ matrix.apt_key }}
           packages: ${{ matrix.packages }}
 
+      - name: Check out M0P radio dependencies
+        if: matrix.group == 'riscv'
+        uses: actions/checkout@v5
+        with:
+          repository: bouffalolab/bouffalo_sdk
+          ref: e6e8da79a50aeb4fcb67ac380c3bd8885cd56faf
+          path: .bouffalo-sdk
+          sparse-checkout: |
+            components/utils/log
+            components/wireless/bluetooth/btblecontroller
+            drivers/lhal/include
+            drivers/lhal/src/flash
+            drivers/rfparam
+            drivers/soc/bl616/std
+
       - name: Setup BK7231N SDK
         if: matrix.group == 'bk7231'
         uses: ./.github/actions/setup-beken-sdk
