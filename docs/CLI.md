@@ -1144,6 +1144,7 @@ Built with `firewall`. A field that is left out matches every frame.
 | `src`, `dst` | MAC address | any | Ethernet source and destination address; `00:00:00:00:00:00` clears it. |
 | `src-list`, `dst-list` | `/firewall/list` name | none | The source or destination address is in the named list. |
 | `ether-type` | `1` to `65535` | any | Ethernet protocol number, for example `0x0800`; `0` clears it. |
+| `modbus-function` | `1` to `127` | any | Modbus function code; `0` clears it. Needs `modbus` in the build. |
 | `packets`, `bytes` | counter | read only | Frames and payload bytes that matched the rule. |
 | `disabled` | boolean | `false` | Skip the rule while retaining its configuration. |
 
@@ -1155,8 +1156,9 @@ verdict. Without a fallback the frame is accepted. Fallbacks do not increment co
 A rule with `bridge` applies to frames that
 bridge switches and to no other bridge; a rule without it applies to the node.
 
-`src`, `dst` and `ether-type` match only Ethernet frames. A rule that sets one of them
-cannot specify another `frame-type`. A rule that names an interface or a
+`src`, `dst` and `ether-type` describe Ethernet frames and `modbus-function` describes Modbus
+frames. A rule that sets one of them matches only that frame type, and a rule may not combine
+fields of two frame types or a field with another `frame-type`. A rule that names an interface or a
 list that does not exist matches nothing until it exists.
 
 In this version the rules are stored and evaluated by the rule engine, but are not yet applied to traffic.
@@ -1176,10 +1178,10 @@ Changing a list changes every rule that names it.
 
 | Property | Values | Default | Description |
 | --- | --- | --- | --- |
-| `addresses` | MAC addresses | empty | Members of the list. A rule naming an empty list matches nothing. |
+| `addresses` | MAC addresses and `mb:0` to `mb:247` | empty | Ethernet and Modbus addresses may share a list. A rule naming an empty list matches nothing. |
 
 ```
-/firewall/list/add name=servers addresses=00:11:22:33:44:55
+/firewall/list/add name=servers addresses=00:11:22:33:44:55,mb:42
 ```
 
 ### `/binding` common properties

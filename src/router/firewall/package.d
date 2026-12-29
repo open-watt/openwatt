@@ -43,6 +43,7 @@ enum FirewallVerdict : ubyte
 enum MatchField : ubyte
 {
     ether_type,
+    modbus_function,
     _count
 }
 
@@ -152,6 +153,7 @@ final class FirewallRule : BaseObject
                                  Prop!("src-list", src_list),
                                  Prop!("dst-list", dst_list),
                                  Prop!("ether-type", ether_type),
+                                 Prop!("modbus-function", modbus_function),
                                  Prop!("packets", packets, "traffic", "d"),
                                  Prop!("bytes", bytes, "traffic", "d"));
 nothrow @nogc:
@@ -281,6 +283,12 @@ nothrow @nogc:
 
     final const(char)[] ether_type(ushort value)
         => change_field!"ether-type"(MatchField.ether_type, value);
+
+    final ubyte modbus_function() const pure
+        => cast(ubyte)_fields[MatchField.modbus_function];
+
+    final const(char)[] modbus_function(ubyte value)
+        => value > 127 ? "invalid function code" : change_field!"modbus-function"(MatchField.modbus_function, value);
 
     final ulong packets() const pure
         => _packets;
@@ -454,7 +462,10 @@ nothrow @nogc:
         auto result = talloc_array!(const(char)[])(_addresses.length);
         foreach (i, address; _addresses[])
         {
-            result[i] = tconcat(MACAddress.from_ul(address));
+            if ((address >> 60) == PacketType.modbus)
+                result[i] = tconcat("mb:", cast(ubyte)address);
+            else
+                result[i] = tconcat(MACAddress.from_ul(address));
         }
         return result;
     }
@@ -464,10 +475,26 @@ nothrow @nogc:
         auto parsed = talloc_array!ulong(value.length);
         foreach (i, text; value)
         {
-            MACAddress mac;
-            if (!text.length || mac.fromString(text) != text.length)
-                return "expected a MAC address";
-            parsed[i] = network_address(mac);
+            if (text.length > 3 && text[0 .. 3] == "mb:")
+            {
+                uint number;
+                foreach (ch; text[3 .. $])
+                {
+                    if (ch < '0' || ch > '9')
+                        return "invalid Modbus address";
+                    number = number * 10 + ch - '0';
+                    if (number > 247)
+                        return "invalid Modbus address";
+                }
+                parsed[i] = (ulong(PacketType.modbus) << 60) | number;
+            }
+            else
+            {
+                MACAddress mac;
+                if (!text.length || mac.fromString(text) != text.length)
+                    return "expected a MAC or mb: address";
+                parsed[i] = network_address(mac);
+            }
         }
         _addresses.clear();
         foreach (address; parsed)
@@ -544,6 +571,12 @@ void test_firewall_console()
     {
         assert(g_app.console.execute(session, text, result) is null);
     }
+
+    execute("/firewall/list/add name=fw-mixed addresses=00:11:22:33:44:55,mb:42");
+    auto list = Collection!FirewallList().get("fw-mixed");
+    assert(list && list.addresses().length == 2 && list.addresses()[1] == "mb:42");
+    list.destroy();
+    Collection!FirewallList().update_all();
 
     enum add = "/firewall/rule/add name=fw-reset";
     execute(add ~ " chain=input order=7 vlan=4 action=drop frame-type=ethernet");
@@ -866,8 +899,12 @@ unittest
     match.src_list("firewall-test-stations");
     assert(verdict(plant, forward, p, port_a, port_b) == accept);
     FirewallList stations = Collection!FirewallList().alloc("firewall-test-stations");
-    const(char)[][2] entries = ["02:00:00:00:00:03", "02:00:00:00:00:01"];
+    const(char)[][3] entries = ["02:00:00:00:00:03", "02:00:00:00:00:01", "mb:42"];
     assert(stations.addresses(entries[]) is null);
+    entries[2] = "mb:248";
+    assert(stations.addresses(entries[]) !is null);
+    assert(stations.addresses()[2] == "mb:42");
+    assert(stations.type_mask == (type_bit(PacketType.ethernet) | type_bit(PacketType.modbus)));
     Collection!FirewallList().add(stations);
     assert(verdict(plant, forward, p, port_a, port_b) == drop);
     assert(stations.addresses(entries[0 .. 1]) is null);
