@@ -60,7 +60,7 @@ import manager.device : Device, DeviceBuilder, DeviceLifecycleEvent, register_de
 import manager.element : Access, Cursor, Element, ElementLifecycleEvent, register_element_lifecycle_handler,
                          sample_from_double, SampleUpdate, Subscriber, sweep_dirty;
 import manager.id : EID;
-import manager.path : Address, match_path, pattern_matches, walk_elements, walk_elements_until;
+import manager.path : Address, ElementWalk, match_path, pattern_matches, walk_elements;
 import manager.series : Constraint, DataFormat, format_info, FormatId, RecordBlock, register_format, Scalar,
                         SeriesKind, unbox_scalar, valid, value_compatible, ValueType;
 import manager.console;
@@ -296,7 +296,12 @@ nothrow @nogc:
 
     void tick_peer(SyncPeer p)
     {
-        if (p._introducing)
+        // A transport may keep inviting synchronously. Only a new tick renews the walk.
+        bool resume = !p._model_budget && !p._pending_subs.empty;
+        p._model_budget = SyncPeer.model_slice;
+        if (resume)
+            p.arm_tx();
+        if (p._introducing || !p.running)
             return;
         encoder_for(p._encoder).tick_dirty(p);
         p.flush_logs();
@@ -613,30 +618,21 @@ nothrow @nogc:
             while (!p._pending_subs.empty)
             {
                 ref sub = p._pending_subs[0];
-                bool starved = false;
-
-                uint device_index = 0;
-                foreach (dev; g_app.devices.values)
+                while (sub.device_cursor <= g_app.devices.slot_count)
                 {
-                    if (device_index < sub.device_cursor)
-                    {
-                        ++device_index;
-                        continue;
-                    }
-                    if (!dev.cid || dev.private_)
-                    {
-                        ++device_index;
-                        ++sub.device_cursor;
-                        continue;
-                    }
-
+                    Device dev = g_app.devices.at(sub.device_cursor);
                     if (!sub.device_sent)
                     {
-                        if (p.tx_blocked())
+                        if (!p._model_budget)
+                            return false;
+                        --p._model_budget;
+                        if (!dev || !dev.cid || dev.private_)
                         {
-                            starved = true;
-                            break;
+                            ++sub.device_cursor;
+                            continue;
                         }
+                        if (p.tx_blocked())
+                            return p.tx_full();
                         if (match_path(sub.pattern[], dev.id[]))
                             introduce_device(p, enc, dev);
                         if (!p.send_ok(gen))
@@ -644,18 +640,12 @@ nothrow @nogc:
                         sub.device_sent = true;
                     }
 
-                    uint match_index = 0;
-                    bool complete = walk_elements_until(dev, sub.pattern[], (Element* e, const(char)[] path)
+                    bool complete = p._model_walk.walk(dev, sub.pattern[], p._model_budget, (Element* e, const(char)[] path)
                     {
-                        if (match_index++ < sub.element_cursor)
-                            return true;
-                        if (authored_by(p, e))
-                        {
-                            ++sub.element_cursor;
-                            return true;
-                        }
                         if (p.tx_blocked())
                             return false;
+                        if (authored_by(p, e))
+                            return true;
                         if (sub.arm)
                         {
                             track_live(p, e, sub.from_ms);
@@ -664,28 +654,18 @@ nothrow @nogc:
                         }
                         else if (!send_range(p, enc, e, path, gen, sub))
                             return false;
-                        ++sub.element_cursor;
                         return p.send_ok(gen);
                     });
                     if (!p.send_ok(gen))
                         return false;
                     if (!complete)
-                    {
-                        starved = true;
-                        break;
-                    }
+                        return p._model_budget && p.tx_full();
 
-                    ++device_index;
                     ++sub.device_cursor;
-                    sub.element_cursor = 0;
                     sub.device_sent = false;
                 }
 
-                if (starved)
-                    return p.tx_full();
-
-                // a request's last pattern closes it
-                if (p._pending_subs.length == 1 || p._pending_subs[1].seq != sub.seq)
+                if (sub.reply)
                 {
                     if (p.tx_blocked())
                         return p.tx_full();
@@ -741,6 +721,8 @@ nothrow @nogc:
         }
         p._pending_vals.clear();
         p._pending_subs.clear();
+        p._model_walk = ElementWalk.init;
+        p._model_budget = SyncPeer.model_slice;
         p._pending_live.clear();
         p._pending_refresh.clear();
         p._live_rescan = false;
@@ -1580,6 +1562,7 @@ nothrow @nogc:
             enc.encode_res(from, seq);
             return;
         }
+        staged[$ - 1].reply = true;
         foreach (ref req; staged[])
             from._pending_subs ~= req.move;
         from.arm_tx();
@@ -2633,7 +2616,8 @@ nothrow @nogc:
             bool queued = false;
             foreach (ref req; p._pending_subs[])
             {
-                if (req.pattern[] == a.subject)
+                // Only a walk that has not started can cover additions behind the current cursor.
+                if (req.arm && req.device_cursor == 1 && !req.device_sent && req.pattern[] == a.subject)
                 {
                     queued = true;
                     break;

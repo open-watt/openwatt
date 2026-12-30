@@ -183,6 +183,9 @@ with zero segments.
   armed sends nothing earlier. A node serves a bounded number of sessions with live patterns (32, 4
   on small targets); the next one to arm its first pattern is answered `err {code:"busy"}` and
   nothing is armed.
+  Tree traversal is bounded per peer each tick, even on a writable link. A paused subscription
+  resumes at the same branch and element. If the live queue fills, a fresh scan recovers additions
+  to branches already visited.
 - **`once`** makes the sub a read, answered per match by `val`s carrying the request's `seq`, on
   the control plane, so concurrent reads correlate. Without `from` the read is the latest record, a
   point read; with it, every record from the one holding at `from` through `to` (by default the

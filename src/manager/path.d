@@ -12,6 +12,7 @@ module manager.path;
 // '*' matches one segment, '**' matches zero or more. The object-mirror sub grammar
 // "[=]<type>:<name>" is this grammar with zero segments.
 
+import urt.array : Array;
 import urt.string;
 
 import manager.base;
@@ -109,45 +110,69 @@ alias ElementProbe = bool delegate(Element* e, const(char)[] path) nothrow @nogc
 
 void walk_elements(Component root, const(char)[] pattern, scope ElementVisitor visit, bool star_descends = false)
 {
-    walk_elements_until(root, pattern, (Element* e, const(char)[] path)
+    ElementWalk cursor;
+    uint budget = uint.max;
+    cursor.walk(root, pattern, budget, (Element* e, const(char)[] path)
     {
         visit(e, path);
         return true;
     }, star_descends);
 }
 
-bool walk_elements_until(Component root, const(char)[] pattern, scope ElementProbe probe, bool star_descends = false)
+// Components append elements and children independently. Keep indices, never slices
+// into either array, across a yield. Only the current branch needs a cursor.
+struct ElementWalk
 {
-    MutableString!0 path;
-    bool complete = true;
-    void walk(Component c)
+nothrow @nogc:
+    private struct Position
     {
-        if (!complete)
-            return;
-        size_t reset = path.length;
-        if (reset)
-            path ~= '.';
-        path ~= c.id[];
-        size_t base = path.length;
-        foreach (Element* e; c.elements)
-        {
-            path.append('.', e.id[]);
-            if (match_path(pattern, path[], star_descends) && !probe(e, path[]))
-                complete = false;
-            path.erase(base, path.length - base);
-            if (!complete)
-                break;
-        }
-        foreach (Component child; c.components)
-        {
-            if (!complete)
-                break;
-            walk(child);
-        }
-        path.erase(reset, path.length - reset);
+        uint element;
+        uint child;
     }
-    walk(root);
-    return complete;
+    private Array!Position branch;
+
+    bool walk(Component root, const(char)[] pattern, ref uint budget, scope ElementProbe probe, bool star_descends = false)
+    {
+        MutableString!0 path;
+        bool descend(Component c, size_t depth)
+        {
+            if (depth == branch.length)
+                branch ~= Position.init;
+            size_t reset = path.length;
+            if (reset)
+                path ~= '.';
+            path ~= c.id[];
+            size_t base = path.length;
+            while (depth + 1 == branch.length && branch[depth].element < c.elements.length)
+            {
+                if (!budget)
+                    return false;
+                --budget;
+                Element* e = c.elements[branch[depth].element];
+                path.append('.', e.id[]);
+                if (match_path(pattern, path[], star_descends) && !probe(e, path[]))
+                    return false;
+                ++branch[depth].element;
+                path.erase(base, path.length - base);
+            }
+            while (branch[depth].child < c.components.length)
+            {
+                if (depth + 1 == branch.length)
+                {
+                    if (!budget)
+                        return false;
+                    --budget;
+                }
+                if (!descend(c.components[branch[depth].child], depth + 1))
+                    return false;
+                ++branch[depth].child;
+            }
+            branch.popBack();
+            path.erase(reset, path.length - reset);
+            return true;
+        }
+        return descend(root, 0);
+    }
 }
 
 
@@ -213,6 +238,25 @@ unittest
     h = Hits.init;
     walk_elements(root, "*.voltage", &h.visit, true);
     assert(h.count == 1);
+
+    ElementWalk cursor;
+    uint budget = 3;
+    bool accept(Element* e, const(char)[] path)
+    {
+        h.visit(e, path);
+        return e !is &e1;
+    }
+    h = Hits.init;
+    assert(!cursor.walk(root, "dev.**", budget, &accept) && h.count == 2);
+    Element added;
+    added.id = StringLit!"power";
+    root.attach_element(&added);
+    budget = 1;
+    assert(cursor.walk(root, "dev.**", budget, (Element* e, const(char)[] path) {
+        assert(e is &e1 && path == "dev.battery.voltage");
+        return true;
+    }));
+    assert(!budget);
 
     free(child);
     free(root);
