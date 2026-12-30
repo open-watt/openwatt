@@ -183,6 +183,10 @@ with zero segments.
   armed sends nothing earlier. A node serves a bounded number of sessions with live patterns (32, 4
   on small targets); the next one to arm its first pattern is answered `err {code:"busy"}` and
   nothing is armed.
+  The work of matching is bounded per peer each tick, even on a writable link. The scan takes a
+  device's elements in the order they were created and resumes at the next one. Elements added while it
+  is paused may arrive ahead of older ones. If the live queue fills, a fresh scan recovers additions to
+  devices already visited.
 - **`once`** makes the sub a read, answered per match by `val`s carrying the request's `seq`, on
   the control plane, so concurrent reads correlate. Without `from` the read is the latest record, a
   point read; with it, every record from the one holding at `from` through `to` (by default the

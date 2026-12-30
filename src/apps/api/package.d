@@ -998,3 +998,20 @@ unittest
     append_element(json, listed, "supply", &supply);
     assert(json[] == `"supply":{"value":3.2616000175476074}`);
 }
+
+version (unittest)
+public void test_get_long_path()
+{
+    import manager.series : register_value_format;
+
+    char[300] id = 'x';
+    auto builder = g_app.devices.create("api-long");
+    builder.element(id[], register_value_format!int());
+    GetUnits units;
+    units.paths ~= StringLit!"api-long.*";
+    units.devices ~= builder.device.cid;
+    bool listed;
+    Array!char json;
+    assert(units.next(json, listed) && !units.next(json, listed));
+    assert(json[].contains(tconcat(`"api-long.`, id[], `":{"value":null}`)));
+}
