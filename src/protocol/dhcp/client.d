@@ -19,7 +19,6 @@ import manager.system : system_hostname = hostname;
 import protocol.dhcp.message;
 import protocol.ip.address;
 import protocol.ip.route;
-import protocol.ip : IPv4Header, parse_udp4;
 
 import router.iface;
 import router.iface.ethernet;
@@ -450,28 +449,13 @@ private:
         if (pkt.type != PacketType.ethernet || pkt.eth.ether_type != EtherType.ip4)
             return;
 
-        const(IPv4Header)* ip;
-        ushort src_port, dst_port;
-        const(ubyte)[] dhcp;
-        if (!parse_udp4(cast(const(ubyte)[])pkt.data, ip, src_port, dst_port, dhcp, pkt.checksum_verified)
-            || src_port != DhcpServerPort || dst_port != DhcpClientPort)
-            return;
-        if (dhcp.length < DhcpHeader.sizeof)
+        const dhcp = reply_for(cast(const(ubyte)[])pkt.data, station, pkt.checksum_verified);
+        if (!dhcp.length)
             return;
 
         const dh = cast(const DhcpHeader*)dhcp.ptr;
-        if (dh.op != BootpReply || dh.htype != HType_Ethernet || dh.hlen != 6)
-            return;
-
         uint xid = (uint(dh.xid[0]) << 24) | (uint(dh.xid[1]) << 16) | (uint(dh.xid[2]) << 8) | dh.xid[3];
         if (xid != _xid)
-            return;
-
-        if (dh.chaddr[0 .. 6] != station.mac.b[])
-            return;
-
-        // verify magic cookie
-        if (dh.magic[0] != 0x63 || dh.magic[1] != 0x82 || dh.magic[2] != 0x53 || dh.magic[3] != 0x63)
             return;
 
         DhcpParse p;
@@ -649,4 +633,94 @@ unittest
     t2 = Duration.zero;
     DHCPClient.lease_timers(100.seconds, t1, t2);
     assert(t1 == 10.seconds && t2 == 87_500.msecs);
+}
+
+// Use the application's frame handler and a subscribed client on the same link.
+version (unittest) version (UseInternalIPStack) version (ip_forward)
+public void test_reply_forwarding()
+{
+    import protocol.ip : IPv4Header;
+    import protocol.ip.arp : ArpV4Packet;
+
+    static class Link : EthernetStation
+    {
+        enum type_name = "dhcp-forward-test-link";
+    nothrow @nogc:
+
+        uint frames;
+        ubyte ttl;
+
+        ~this() {}
+        this(CID id, ObjectFlags flags = ObjectFlags.none)
+        {
+            super(collection_type_info!Link, id, flags);
+            adopt_generated_mac();
+        }
+
+        void feed(Packet* packet)
+            => incoming_packet(packet);
+
+        override void medium_tx(Packet* packet)
+        {
+            if (packet.eth.ether_type == EtherType.ip4)
+            {
+                ++frames;
+                ttl = (cast(const IPv4Header*)packet.data.ptr).ttl;
+            }
+            packet_free(packet);
+        }
+    }
+
+    auto wan = Collection!Link().create("dhcp-test-wan");
+    auto lan = Collection!Link().create("dhcp-test-lan");
+    scope(exit) wan.destroy();
+    scope(exit) lan.destroy();
+    assert(wan.link_up && lan.link_up);
+    auto route = Collection!IPRoute().create("dhcp-test-default", ObjectFlags.none,
+        NamedArgument("destination", IPNetworkAddress(IPAddr.any, 0)), NamedArgument("out-interface", cast(BaseInterface)lan));
+    assert(route);
+    scope(exit) route.destroy();
+
+    IPAddr offered = IPAddr(192, 0, 2, 10);
+    IPAddr server = IPAddr(198, 51, 100, 1);
+    MACAddress remote = MACAddress(2, 0, 0, 0, 0, 3);
+    ArpV4Packet arp = ArpV4Packet([0, 1], [8, 0], 6, 4, [0, 2], remote.b, offered.b);
+    StackPacket neighbour;
+    ref header = neighbour.init!Ethernet((cast(ubyte*)&arp)[0 .. arp.sizeof]);
+    header.src = remote;
+    header.dst = lan.mac;
+    header.ether_type = EtherType.arp;
+    lan.feed(&neighbour.packet);
+
+    auto client = Collection!DHCPClient().create("dhcp-test-client", ObjectFlags.none, NamedArgument("interface", cast(BaseInterface)wan));
+    scope(exit) client.destroy();
+    Collection!DHCPClient().update_all();
+    assert(client._phase == DHCPClient.Phase.selecting);
+
+    void reply(DhcpMessageType type, MACAddress mac)
+    {
+        DhcpBuild msg;
+        msg.start(BootpReply, mac, client._xid, 0, false);
+        msg.set_yiaddr(offered);
+        msg.add_message_type(type);
+        msg.add_addr_option(DhcpOption.server_id, server);
+        msg.add_addr_option(DhcpOption.subnet_mask, IPAddr(255, 255, 255, 0));
+        msg.add_uint_option(DhcpOption.lease_time, 3600);
+        assert(msg.finish());
+        StackPacket packet;
+        ref eth = packet.init!Ethernet(msg.frame(server, offered, DhcpServerPort, DhcpClientPort));
+        eth.src = MACAddress(2, 0, 0, 0, 0, 4);
+        eth.dst = wan.mac;
+        eth.ether_type = EtherType.ip4;
+        wan.feed(&packet.packet);
+    }
+
+    reply(DhcpMessageType.ack, remote);
+    assert(lan.frames == 1 && lan.ttl == 63 && client._phase == DHCPClient.Phase.selecting);
+    reply(DhcpMessageType.offer, wan.mac);
+    assert(client._phase == DHCPClient.Phase.requesting && client._address == offered);
+    assert(lan.frames == 1);
+    reply(DhcpMessageType.ack, wan.mac);
+    assert(client._phase == DHCPClient.Phase.bound && client._our_address.get.address.addr == offered);
+    assert(lan.frames == 1 && wan.frames == 0);
 }

@@ -1687,11 +1687,16 @@ private Variant device_display_value(const(Element)* e)
     return value;
 }
 
-static if (has!"automation" || has!"mqtt") unittest
+static if (has!"automation" || has!"mqtt" || (has!"dhcp_client" && has!"ip_forward")) unittest
 {
     // A second application startup fails on Windows, regardless of test order.
     auto app = create_application();
     scope(exit) shutdown_application();
+    version (UseInternalIPStack) version (dhcp_client) version (ip_forward)
+    {
+        import protocol.dhcp.client : test_reply_forwarding;
+        test_reply_forwarding();
+    }
     version (automation) test_timer_release(app);
     version (mqtt)
     {

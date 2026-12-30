@@ -398,7 +398,7 @@ private:
         packet_free(pkt);
     }
 
-    void ingress_v4(Packet* pkt, BaseInterface iface)
+    void ingress_v4(Packet* pkt, EthernetStation iface)
     {
         if (pkt.data.length < IPv4Header.sizeof)
             return packet_free(pkt);
@@ -439,7 +439,18 @@ private:
         if (group_destination)
             r = RouteResult(RouteResult.Kind.local, iface, IPAddr(ip.dst));
         else
+        {
+            // The client already saw the reply as a link subscriber. Its offered address may not be installed yet.
+            version (dhcp_client)
+            {
+                import protocol.dhcp.message : DhcpHeader, reply_for;
+                import router.iface.endpoint : UdpHeader;
+                if (ip.protocol == IPProtocol.udp && total >= hdr_len + UdpHeader.sizeof + DhcpHeader.sizeof
+                    && reply_for(cast(const(ubyte)[])pkt.data, iface, true).length)
+                    return packet_free(pkt);
+            }
             r = route_lookup_v4(pkt);
+        }
         dispatch(pkt, r, firewall_v4, true);
     }
 
