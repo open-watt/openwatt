@@ -181,9 +181,6 @@ nothrow @nogc:
 protected:
     override bool validate() const
     {
-        // The BL808 blob accepts one virtual interface at a time. It exposes
-        // two host-side VIF slots, but MM_ADD_IF_CFM returns CO_FAIL for the
-        // second VIF in both STA-first and AP-first order.
         if (_num_ap > 1 || _num_client > 1)
             return false;
         if (!supports_apsta && _num_ap > 0 && _num_client > 0)
