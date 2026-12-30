@@ -90,8 +90,8 @@ nothrow @nogc:
     uint sta_connected_seq;
     uint sta_disconnected_seq;
     bool sta_associated;
-    uint ap_started_seq;
-    uint ap_stopped_seq;
+    uint[wifi_max_aps] ap_started_seq;
+    uint[wifi_max_aps] ap_stopped_seq;
 
     final ref Wifi wifi() pure { return _wifi; }
 
@@ -147,13 +147,33 @@ nothrow @nogc:
                 ++sta_count;
         }
 
-        if (ap_count > 1)
-            return "only one AP per radio";
+        if (ap_count > wifi_max_aps)
+            return too_many_aps;
         if (sta_count > 1)
             return "only one STA per radio";
         if (!supports_apsta && sta_count > 0 && ap_count > 0)
             return "concurrent AP+STA is not supported by this WiFi firmware";
+        if (sta_count > 0 && ap_count > 1)
+            return ap_pair_with_sta;
         return null;
+    }
+
+    // Gives an access point the first free interface of the radio. False while that one is still stopping.
+    final bool claim_ap(WLANBaseInterface ap, out WifiVif vif)
+    {
+        size_t slot = wifi_max_aps;
+        foreach_reverse (i, a; _aps)
+        {
+            if (a is null || a is ap)
+                slot = i;
+            if (a is ap)
+                break;
+        }
+        if (slot == wifi_max_aps || _ap_stopping[slot])
+            return false;
+        _aps[slot] = ap;
+        vif = cast(WifiVif)(WifiVif.ap + slot);
+        return true;
     }
 
     override void bind_wlan(WLANBaseInterface wlan, bool remove)
@@ -163,6 +183,8 @@ nothrow @nogc:
         else
             _num_client = cast(ubyte)(_num_client + (remove ? -1 : 1));
         super.bind_wlan(wlan, remove);
+        if (remove && wlan.is_ap)
+            release_ap(wlan);
     }
 
     final bool has_sta_bound() const pure
@@ -181,10 +203,7 @@ nothrow @nogc:
 protected:
     override bool validate() const
     {
-        // The BL808 blob accepts one virtual interface at a time. It exposes
-        // two host-side VIF slots, but MM_ADD_IF_CFM returns CO_FAIL for the
-        // second VIF in both STA-first and AP-first order.
-        if (_num_ap > 1 || _num_client > 1)
+        if (_num_ap > wifi_max_aps || _num_client > 1 || (_num_ap > 1 && _num_client > 0))
             return false;
         if (!supports_apsta && _num_ap > 0 && _num_client > 0)
             return false;
@@ -197,12 +216,14 @@ protected:
     {
         if (!wifi_band_supported(0, band))
             return "band is not supported by this radio";
-        if (_num_ap > 1)
-            return "only one AP per radio";
+        if (_num_ap > wifi_max_aps)
+            return too_many_aps;
         if (_num_client > 1)
             return "only one STA per radio";
         if (!supports_apsta && _num_ap > 0 && _num_client > 0)
             return "concurrent AP+STA is not supported by this WiFi firmware";
+        if (_num_ap > 1 && _num_client > 0)
+            return ap_pair_with_sta;
         return super.status_message();
     }
 
@@ -340,7 +361,12 @@ protected:
     }
 
 private:
+    enum too_many_aps = wifi_max_aps > 1 ? "only two APs per radio" : "only one AP per radio";
+    enum ap_pair_with_sta = "two APs cannot run beside a STA";
+
     Wifi _wifi;
+    WLANBaseInterface[wifi_max_aps] _aps;
+    bool[wifi_max_aps] _ap_stopping;
     ubyte _num_ap;
     ubyte _num_client;
     bool _mode_update_warned;
@@ -397,6 +423,24 @@ private:
         _mode_update_warned = false;
     }
 
+    void release_ap(WLANBaseInterface ap)
+    {
+        foreach (i, ref a; _aps)
+        {
+            if (a !is ap)
+                continue;
+            a = null;
+            static if (wifi_max_aps > 1)
+            {
+                if (!running)
+                    continue;
+                _ap_stopping[i] = true;
+                if (wifi_ap_stop(_wifi, cast(WifiVif)(WifiVif.ap + i)).failed)
+                    restart();
+            }
+        }
+    }
+
     void teardown_radio()
     {
         if (_service_deadline_scheduled)
@@ -419,6 +463,7 @@ private:
         }
         atomicStore!(MemoryOrder.release)(_wifi_pump_pending, 0u);
         sta_started = false;
+        _ap_stopping[] = false;
         _mode_update_warned = false;
     }
 
@@ -549,10 +594,13 @@ private:
     {
         if (data.length < 14 || data.length > 1518)
             return;
-        WLANBaseInterface target = vif == WifiVif.ap ? bound_ap : bound_sta;
+        WLANBaseInterface target = vif == WifiVif.sta ? bound_sta : _aps[vif - WifiVif.ap];
         if (target !is null && target.running)
             target.on_radio_rx(data, getTime());
     }
+
+    static size_t ap_slot(const(void)* data) pure
+        => data !is null ? *cast(const(WifiVif)*)data - WifiVif.ap : 0;
 
     final void on_wifi_event(WifiEvent event, const(void)* data = null)
     {
@@ -576,8 +624,11 @@ private:
                 sta_associated = false;
                 ++sta_disconnected_seq;
                 break;
-            case WifiEvent.ap_started:          ++ap_started_seq; break;
-            case WifiEvent.ap_stopped:          ++ap_stopped_seq; break;
+            case WifiEvent.ap_started:          ++ap_started_seq[ap_slot(data)]; break;
+            case WifiEvent.ap_stopped:
+                ++ap_stopped_seq[ap_slot(data)];
+                _ap_stopping[ap_slot(data)] = false;
+                break;
             case WifiEvent.ap_sta_connected:
                 if (data !is null)
                     log.info("STA ", MACAddress((cast(ubyte*)data)[0 .. 6]), " joined AP");
