@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Package a packed OpenWatt BK7231N or XH-WB3S image for UART and the stock OTA bootloader.
+"""Package a packed OpenWatt BK7231N or BK7238 image for UART and the stock OTA bootloader.
 
 Install ltchiptool==4.14.4 before packaging a release.
 """
@@ -18,12 +18,12 @@ def main():
     parser.add_argument("firmware", type=Path)
     parser.add_argument("serial_image", type=Path)
     parser.add_argument("ota_image", type=Path)
-    parser.add_argument("--board", choices=["bk7231n", "xh-wb3s"], default="bk7231n")
+    parser.add_argument("--board", choices=["bk7231n", "bk7238"], default="bk7231n")
     args = parser.parse_args()
 
     firmware = args.firmware.read_bytes()
     signature = firmware[0x100:0x108] == b"BK7238\0\0"
-    if signature != (args.board == "xh-wb3s"):
+    if signature != (args.board == "bk7238"):
         parser.error("BK7238 signature does not match selected board")
     if signature:
         board = Board("xh-wb3s")
