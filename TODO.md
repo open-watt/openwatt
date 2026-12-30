@@ -1156,9 +1156,8 @@ decisions are in [docs/wip/SYSTEM_IO.draft.md](docs/wip/SYSTEM_IO.draft.md). The
    blocks on ESP32, RP2350 and STM32 (TIM1-4 and TIM8); Bouffalo and BK7231 have them too, with
    fixed pin routing that `pwm_hw_reaches` must describe. Demotion has not run on hardware.
 
-8. **Multi-die lights**: `drive=pwm` should take `red-`, `green-`, `blue-`, `white-`, `warm-` and
-   `cool-gpio`, report a read-only `channels` such as `RB` or `RGBW`, and gain `colour` and
-   `indicate_colour` (or `cct` for warm and cool) from its dies, as `drive=ws2812` does.
+8. **Multi-die lights**: a light's `gpio` list covers red, green and blue. White, warm and cool dies
+   need a way to say which line is which, a `channels` such as `RGBW`, and `cct` for warm and cool.
 
 9. **Network indication**: once #749's wifi mirror moves from the SmartEVSE binding into
    `system.status.network`.

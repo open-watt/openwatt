@@ -3,6 +3,13 @@
 Client-visible changes land here as dated task sections; UX clients (sync consumers) work
 through them and remove sections as they are absorbed.
 
+## 2026-12-30: GPIO lights take a list of lines
+
+- `/binding/gpio`'s `gpio` is now a list. One line works as before; a light with two lines is red
+  and green, and with three is red, green and blue, in that order.
+- `drive` is `io` or `ws2812`. `pwm` and `rgb` are gone: every light on a platform with PWM has
+  `level`, and a light with more than one line has `colour`. `channels` can now be `RG`.
+
 ## 2026-12-12 IPv4 connected routes
 
 - Show dynamic connected rows in the IPv4 route table for manual and DHCP

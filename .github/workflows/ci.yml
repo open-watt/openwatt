@@ -253,7 +253,7 @@ jobs:
             packer_version: '4.14.4'
             targets:
               - { platform: bk7231n, upload: openwatt.bin, ota: openwatt.rbl }
-              - { platform: bk7238, board: xh-wb3s, key: bk7238, artifact: bk7238, upload: openwatt.bin, ota: openwatt.rbl }
+              - { platform: bk7238, board: nicemcu-wb3s-v1, key: bk7238, artifact: bk7238, upload: openwatt.bin, ota: openwatt.rbl }
       fail-fast: false
     steps:
       - name: Check out repository
