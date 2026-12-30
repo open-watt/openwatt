@@ -40,6 +40,8 @@ link-local address does not count, but an IPv4 one does.
   station can operate. The access point stops with a warning and cannot
   start until the station leaves or moves to a supported channel.
 - The access point serves up to four clients.
+- Without a station, the radio can run two access points on one channel. They
+  share the four clients.
 - The 802.15.4 radio uses the calibrated power for each channel. You cannot
   adjust `tx-power` on `/interface/wpan`.
 - `monitor` captures raw frames, alone on `channel` or beside a station or access
