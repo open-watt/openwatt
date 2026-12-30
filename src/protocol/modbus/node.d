@@ -148,9 +148,7 @@ protected:
 
     override CompletionStatus startup()
     {
-        if (!_iface)
-            restart();
-        if (!_iface.running)
+        if (!_iface || !_iface.running)
             return CompletionStatus.continue_;
 
         if (_address == 0)
@@ -302,6 +300,8 @@ private:
     {
         if (signal == StateSignal.offline)
             restart();
+        else if (signal == StateSignal.destroyed)
+            _subscribed = false;
     }
 
     void incoming_packet(const(Packet)* p, BaseInterface iface, PacketDirection dir, void* user_data) nothrow @nogc

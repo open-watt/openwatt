@@ -181,7 +181,7 @@ protected:
 
     override CompletionStatus startup()
     {
-        if (!_ezsp_client.running)
+        if (!_ezsp_client || !_ezsp_client.running)
             return CompletionStatus.continue_;
 
         if (!_subscribed)
@@ -607,6 +607,8 @@ private:
     void set_ezsp_callbacks(bool enable) nothrow
     {
         _sender_eui = EUI64();
+        if (!_ezsp_client)
+            return;
         _ezsp_client.set_message_handler(enable ? &ezsp_message : null);
         _ezsp_client.set_callback_handler!EZSP_StackStatusHandler(enable ? &status_handler : null);
         _ezsp_client.set_callback_handler!EZSP_MessageSentHandler(enable ? &message_sent_handler : null);
@@ -620,6 +622,8 @@ private:
         // an ASH reconnect resets the NCP, so the network never survives the client going down
         if (signal == StateSignal.offline || signal == StateSignal.destroyed)
             restart();
+        if (signal == StateSignal.destroyed)
+            _subscribed = false;
     }
 
     void status_handler(EmberStatus status)

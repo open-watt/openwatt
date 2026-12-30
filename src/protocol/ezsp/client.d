@@ -376,7 +376,8 @@ protected:
 
         if (!_ash)
         {
-            if (_ash_ext)
+            _owns_ash = !_ash_ext;
+            if (!_owns_ash)
                 _ash = _ash_ext;
             else
             {
@@ -452,7 +453,7 @@ protected:
         {
             _ash.unsubscribe(&incoming_packet);
             _ash.unsubscribe(&ash_state_change);
-            if (_stream)
+            if (_owns_ash)
                 _ash.destroy();
             _ash = null;
         }
@@ -535,6 +536,7 @@ private:
     String _stack_version;
 
     ubyte _sequence_number;
+    bool _owns_ash;
 
     ObjectRef!Stream _stream;
     ObjectRef!ASHInterface _ash_ext;

@@ -248,7 +248,10 @@ private:
     void parent_state_change(ActiveObject, StateSignal signal)
     {
         if (signal == StateSignal.destroyed)
+        {
+            unsubscribe_parent();
             restart();
+        }
         else if (signal == StateSignal.online)
             take_parent_limits();
         else if (running && (signal == StateSignal.link_up || signal == StateSignal.link_down))

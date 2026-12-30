@@ -184,6 +184,8 @@ private:
             set_device_online(false);
             restart();
         }
+        else if (signal == StateSignal.destroyed)
+            _subscribed = false;
     }
 
     void message_handler(uint msg_type, const(ubyte)[] frame)

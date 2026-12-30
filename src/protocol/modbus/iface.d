@@ -358,24 +358,25 @@ protected:
 
     override CompletionStatus startup()
     {
+        Stream s = _stream;
         static if (has!"tcp")
         {
-            if (!_stream && _conn.has_remote())
+            if (!s && _conn.has_remote())
             {
                 if (!_conn.start(this, _tls ? 802 : 502, _tls))
                     return CompletionStatus.error;
+                s = _conn.get;
                 if (_protocol == ModbusProtocol.unknown)
                     _protocol = ModbusProtocol.tcp;
             }
         }
 
-        Stream s = active_stream();
         debug assert(s); // validate should prevent this!
-        if (!_subscribed)
+        if (!_active)
         {
             s.rx_handler = &incoming_bytes;
             s.subscribe(&stream_state);
-            _subscribed = true;
+            _active = s;
         }
         return s.running ? CompletionStatus.complete : CompletionStatus.continue_;
     }
@@ -450,8 +451,7 @@ protected:
 
     override void update()
     {
-        Stream s = active_stream();
-        debug assert(s.running, "why didn't the stream's offline signal take us offline?");
+        debug assert(_active.running, "why didn't the stream's offline signal take us offline?");
 
         super.update();
 
@@ -564,7 +564,7 @@ private:
     }
 
     ObjectRef!Stream _stream;
-    bool _subscribed;
+    Stream _active;     // the configured or dialled stream, while our handlers are on it
     static if (has!"tcp")
     {
         import protocol.ip.client : IPClient;
@@ -596,16 +596,6 @@ private:
     ubyte[260] _tail;
     ushort _tail_bytes;
 
-    Stream active_stream()
-    {
-        if (_stream)
-            return _stream;
-        static if (has!"tcp")
-            return _conn.get;
-        else
-            return null;
-    }
-
     void stream_state(ActiveObject, StateSignal signal)
     {
         if (signal == StateSignal.online)
@@ -613,20 +603,21 @@ private:
             if (_state == State.starting)
                 set_state(State.running);
         }
-        else if (signal == StateSignal.offline)
+        else if (signal == StateSignal.offline || signal == StateSignal.destroyed)
+        {
+            if (signal == StateSignal.destroyed)
+                unsubscribe_stream();
             restart();
+        }
     }
 
     void unsubscribe_stream()
     {
-        if (_subscribed)
+        if (_active)
         {
-            if (Stream s = active_stream())
-            {
-                s.unsubscribe(&stream_state);
-                s.release_rx_handler(&incoming_bytes);
-            }
-            _subscribed = false;
+            _active.unsubscribe(&stream_state);
+            _active.release_rx_handler(&incoming_bytes);
+            _active = null;
         }
     }
 
@@ -775,7 +766,7 @@ private:
                 text[$ - 2 .. $] = "\r\n";
         }
 
-        return send_frame(active_stream(), page);
+        return send_frame(_active, page);
     }
 
     void send_queued_messages()
@@ -968,8 +959,8 @@ private:
             set_link_speed(serial.baud_rate);
         else if (_protocol != ModbusProtocol.tcp)
             set_link_speed(_user_baud != 0 ? _user_baud : _estimated_baud);
-        else if (Stream s = active_stream())
-            set_link_speed(s.tx_link_speed, s.rx_link_speed);
+        else if (_active)
+            set_link_speed(_active.tx_link_speed, _active.rx_link_speed);
         else
             set_link_speed(0);
     }

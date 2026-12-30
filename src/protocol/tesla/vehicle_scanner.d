@@ -397,6 +397,8 @@ private:
     {
         if (signal == StateSignal.offline)
             restart();
+        else if (signal == StateSignal.destroyed)
+            _subscribed = false;
     }
 
     const(char)[] advert_local_name(const(ubyte)[] payload) pure
