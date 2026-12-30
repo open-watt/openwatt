@@ -1687,11 +1687,30 @@ private Variant device_display_value(const(Element)* e)
     return value;
 }
 
-static if (has!"automation" || has!"mqtt") unittest
+static if (has!"automation" || has!"mqtt" || has!"sync") unittest
 {
     // A second application startup fails on Windows, regardless of test order.
     auto app = create_application();
     scope(exit) shutdown_application();
+    static if (has!"sync")
+    {
+        import manager.sync.peer : test_model_subscription;
+        static struct Counter
+        {
+            uint beats;
+            void beat(MonoTime) nothrow @nogc { ++beats; }
+        }
+        Counter counter;
+        app.register_heartbeat_handler(&counter.beat);
+        scope(exit) app._heartbeat_handlers.popBack();
+        test_model_subscription({
+            uint before = counter.beats;
+            app.cancel(&app.heartbeat);
+            app.schedule(getTime(), &app.heartbeat);
+            app.process_due();
+            assert(counter.beats == before + 1);
+        });
+    }
     version (automation) test_timer_release(app);
     version (mqtt)
     {

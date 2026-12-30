@@ -136,6 +136,7 @@ nothrow @nogc:
         debug assert(find_element(e.id[]) is null, "element already exists");
         e.parent = this;
         _elements ~= e;
+        e.ensure_eid();     // model walks go by index
         mutated(e);
     }
 

@@ -619,10 +619,10 @@ package:
         ulong  range_cursor = ulong.max;   // the element's next record or span; max until its add is sent
         uint   seq;
         uint   points;                     // spans a one-shot range reduces to; 0 sends every record
-        uint   device_cursor;
-        uint   element_cursor;
+        uint   device_cursor = 1;
+        uint   element_cursor;             // 0 is the device itself
         bool   arm;
-        bool   device_sent;
+        bool   reply;                      // last pattern of a client request, never a recovery scan
     }
 
     // a device whose classification changed after this session may have been introduced to it
@@ -921,6 +921,8 @@ package:
     Map!(ulong, LiveNode) _live_nodes;   // EID.raw of armed nodes -> next unsent record index
     Array!EID        _pending_vals;      // dirty matched nodes awaiting this tick's flush
 
+    enum model_slice = 256;
+    uint _model_budget = model_slice;
     Array!PendingSub _pending_subs;
     Array!EID        _pending_live;
     Array!PendingRefresh _pending_refresh;
@@ -1806,11 +1808,9 @@ unittest
     assert(peer.send_limit == 200);
 }
 
-unittest
+version (unittest)
+private struct SyncFixture
 {
-    import manager.sync.binary_encoder : BinaryEncoder;
-    import manager.sync.json_encoder : JsonEncoder;
-
     static final class Capture : BaseInterface
     {
         enum type_name = "sync-test-capture";
@@ -1866,7 +1866,109 @@ unittest
         bool hold(BaseInterface)
             => true;
     }
+}
 
+version (unittest)
+public void test_model_subscription(scope void delegate() nothrow @nogc heartbeat)
+{
+    import manager.series : register_value_format;
+    alias Capture = SyncFixture.Capture;
+    alias Live = SyncFixture.Live;
+
+    enum count = 2048;
+    static immutable string[2] names = ["energy-first", "energy-test"];
+    g_app.devices.create(names[0]);
+    auto builder = g_app.devices.create(names[1]);
+    foreach (i; 0 .. count)
+        builder.element(tconcat("bus", i / 32, ".p", i), register_value_format!float());
+    builder.commit();
+
+    SyncModule* sync = get_module!SyncModule;
+    foreach (blocked; [false, true])
+    {
+        Capture link = Collection!Capture().create("model-sink");
+        Live client = alloc!Live(CID(13));
+        scope(exit)
+        {
+            sync.detach_peer(client);
+            client.live(false);
+            free(client);
+            link.destroy();
+            Collection!Capture().table.free_pending();
+        }
+        link.reliable(true);
+        link.room = blocked ? 17 : size_t.max;
+        client._transport = link;
+        client._encoder = SyncEncoderKind.json;
+        client.live(true);
+        sync.attach_peer(client);
+        encoder_for(client._encoder).decode_and_dispatch(client, cast(const(ubyte)[])`{"kind":"sub","seq":7,"patterns":["device:energy-*.**"]}`);
+        assert(!link.frames.empty && !client._pending_subs.empty);
+        heartbeat();
+        assert(!client._pending_subs.empty);
+        enum appended = SyncPeer.max_pending_live + 3;
+        if (blocked)
+        {
+            assert((cast(const(char)[])link.frames[$ - 1][]).contains("device:energy-test.bus0."));
+            // one the walk has passed and the one it is on
+            foreach (name; names)
+            {
+                auto edit = g_app.devices.open(name);
+                foreach (i; 0 .. appended)
+                    edit.element(tconcat("late", i), register_value_format!float());
+                edit.commit();
+            }
+            assert(client._live_rescan);
+        }
+        uint ticks;
+        while (!client._pending_subs.empty || client._live_rescan || !client._pending_live.empty)
+        {
+            assert(++ticks < 256);
+            if (blocked)
+            {
+                link.room += 17;
+                link.invite_tx();
+            }
+            sync.update();
+        }
+
+        uint adds, replies;
+        uint[2] late;
+        foreach (ref frame; link.frames[])
+        {
+            auto line = cast(const(char)[])frame[];
+            if (line.contains("device:energy-test.bus"))
+            {
+                assert(!replies && line.contains(tconcat("device:energy-test.bus", adds / 32, ".p", adds, '"')));
+                ++adds;
+            }
+            foreach (i, name; names)
+            {
+                if (line.contains(tconcat("device:", name, ".late")))
+                {
+                    assert(line.contains(tconcat("device:", name, ".late", late[i], '"')));
+                    ++late[i];
+                }
+            }
+            if (line.contains(`"kind":"res"`))
+            {
+                assert(line == `{"kind":"res","seq":7}`);
+                ++replies;
+            }
+        }
+        assert(adds == count && replies == 1);
+        foreach (n; late)
+            assert(n == (blocked ? appended : 0), "overflow must recover every addition");
+    }
+}
+
+unittest
+{
+    import manager.sync.binary_encoder : BinaryEncoder;
+    import manager.sync.json_encoder : JsonEncoder;
+
+    alias Capture = SyncFixture.Capture;
+    alias Live = SyncFixture.Live;
     Capture link = Collection!Capture().create("sync-test-capture");
     Live peer = alloc!Live(CID(11));
     scope (exit)
