@@ -319,9 +319,10 @@ private:
                 if (session !is null)
                 {
                     log.info("disconnecting from ", session.peer);
-                    if (_pending_connect_tag >= 0 && session.peer == _pending_connect_peer)
-                        complete_pending_connect(MessageState.failed);
+                    const bool pending = _pending_connect_tag >= 0 && session.peer == _pending_connect_peer;
                     destroy_session(session);
+                    if (pending)
+                        complete_pending_connect(MessageState.failed);
                 }
                 _queue.complete(frame.tag, MessageState.complete);
                 return true;
@@ -802,6 +803,10 @@ private:
             {
                 log.info("disconnected from ", session.peer);
 
+                // whoever hears of it may free the session
+                MACAddress client = session.client;
+                session.active = false;
+
                 // dropped while the GATT cache was still warming
                 if (_pending_connect_tag >= 0 && session.peer == _pending_connect_peer)
                     complete_pending_connect(MessageState.failed);
@@ -810,12 +815,10 @@ private:
                 StackPacket p;
                 ref f = p.init!BLEFrame(null);
                 f.src = _bd_addr;
-                f.dst = session.client;
+                f.dst = client;
                 f.kind = BLEFrameKind.control;
                 f.code = BLEControl.disconnected;
                 on_incoming(&p.packet);
-
-                session.active = false;
             }
         }
     }
@@ -845,9 +848,9 @@ private:
         if (error != BLEError.none)
         {
             log.error("GATT discovery failed");
+            session.active = false;
             if (pending)
                 complete_pending_connect(MessageState.failed);
-            session.active = false;
             return;
         }
 

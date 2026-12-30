@@ -250,6 +250,20 @@ package:
     Map!(MACAddress, ubyte) _adv_instances;
     ubyte _next_adv_instance = 1;
 
+    version (unittest)
+    {
+        void open_session(MACAddress peer, int fd)
+        {
+            add_session(MACAddress(2, 0, 0, 0, 1, 0), peer, cast(uint)fd);
+        }
+
+        void close_session(MACAddress peer)
+        {
+            if (auto session = find_session_by_peer(peer))
+                destroy_session(session);
+        }
+    }
+
     // socket servicing entry, driven by the fdwatch waiter via the module
     void service_sockets()
     {
@@ -496,12 +510,14 @@ private:
 
     void pump_sessions()
     {
-        foreach (session; _sessions[])
+        // whoever gets a frame may close the connection, which frees the session
+        for (size_t i = 0; i < _sessions.length; )
         {
-            if (!session.active || session.transport == uint.max)
-                continue;
+            BLESession* session = _sessions[i];
+            bool alive()
+                => i < _sessions.length && _sessions[i] is session;
 
-            while (true)
+            while (alive && session.active && session.transport != uint.max)
             {
                 ubyte[517] buf = void;
                 ptrdiff_t n = recv(session_fd(session), buf.ptr, buf.length, 0);
@@ -526,6 +542,7 @@ private:
 
                 // orderly close or socket error: connection is gone
                 log.info("disconnected from ", session.peer);
+                session.active = false;
 
                 StackPacket p;
                 ref f = p.init!BLEFrame(null);
@@ -534,10 +551,10 @@ private:
                 f.kind = BLEFrameKind.control;
                 f.code = BLEControl.disconnected;
                 on_incoming(&p.packet);
-
-                session.active = false;
                 break;
             }
+            if (alive)
+                ++i;
         }
     }
 }
@@ -1061,6 +1078,76 @@ extern(C) nothrow @nogc
     dirent* readdir(void* dirp);
     int closedir(void* dirp);
     int* __errno_location();
+    version (unittest) int socketpair(int domain, int type, int protocol, int* sockets);
 }
 
 int last_errno() => *__errno_location();
+
+unittest
+{
+    import urt.mem : alloc, free;
+
+    static struct Closer
+    {
+    nothrow @nogc:
+        LinuxBLEInterface iface;
+        MACAddress victim;
+        uint from_victim, from_other, disconnects;
+
+        void recv(const(Packet)* p, BaseInterface, PacketDirection, void*)
+        {
+            ref f = p.hdr!BLEFrame;
+            if (f.kind == BLEFrameKind.control)
+                ++disconnects;
+            else if (f.src != victim)
+            {
+                ++from_other;
+                return;
+            }
+            else
+                ++from_victim;
+            iface.close_session(victim);
+        }
+    }
+
+    enum af_unix = 1;
+    auto iface = alloc!LinuxBLEInterface(CID(1));
+    scope(exit) free(iface);
+
+    int[2][3] fds;
+    MACAddress[3] peers = [MACAddress(2, 0, 0, 0, 0, 1), MACAddress(2, 0, 0, 0, 0, 2), MACAddress(2, 0, 0, 0, 0, 3)];
+    ubyte[3] pdu = [0x1B, 1, 0];
+    foreach (i, ref pair; fds)
+    {
+        assert(socketpair(af_unix, sock_seqpacket | sock_nonblock, 0, pair.ptr) == 0);
+        iface.open_session(peers[i], pair[0]);
+        foreach (_; 0 .. 2)
+            assert(send(pair[1], pdu.ptr, pdu.length, 0) == pdu.length);
+    }
+    scope(exit)
+    {
+        iface.close_session(peers[2]);
+        close(fds[0][1]);
+    }
+
+    auto closer = Closer(iface, peers[0]);
+    PacketFilter filter = PacketFilter(PacketType.ble);
+    iface.subscribe(&closer.recv, filter);
+
+    iface.pump_sessions();
+    assert(closer.from_victim == 1 && closer.from_other == 4 && closer.disconnects == 0);
+    assert(!iface.find_session_by_peer(peers[0]) && iface.find_session_by_peer(peers[1]));
+
+    // closing an earlier connection moves the one that was lost
+    closer.victim = peers[1];
+    close(fds[2][1]);
+    iface.pump_sessions();
+    iface.pump_sessions();
+    assert(closer.disconnects == 1);
+
+    // closing the lost one itself
+    iface.open_session(peers[0], fds[1][1]);
+    closer.victim = peers[0];
+    iface.pump_sessions();
+    assert(closer.disconnects == 2 && !iface.find_session_by_peer(peers[0]));
+}
