@@ -674,7 +674,7 @@ nothrow @nogc:
         => _stream;
     final void stream(Stream value)
     {
-        if (_stream is value)
+        if (_stream.refers_to(value))
             return;
         unsubscribe();
         _stream = value;
@@ -825,6 +825,8 @@ private:
     {
         if (signal == StateSignal.offline)
             restart();
+        else if (signal == StateSignal.destroyed)
+            unsubscribe();
     }
 
     void unsubscribe()

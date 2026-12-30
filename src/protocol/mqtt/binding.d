@@ -97,7 +97,7 @@ nothrow @nogc:
         => _broker.get;
     final void broker(MQTTBroker value)
     {
-        if (_broker.get is value)
+        if (_broker.refers_to(value))
             return;
         detach_source();
         _broker = value;
@@ -111,7 +111,7 @@ nothrow @nogc:
         => _client.get;
     final void client(MQTTClient value)
     {
-        if (_client.get is value)
+        if (_client.refers_to(value))
             return;
         detach_source();
         _client = value;

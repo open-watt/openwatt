@@ -570,7 +570,7 @@ nothrow @nogc:
         => _node.get;
     final void node(ModbusNode value)
     {
-        if (_node.get is value)
+        if (_node.refers_to(value))
             return;
         teardown_node();
         _node = value;
@@ -788,7 +788,7 @@ private:
 
     void teardown_node()
     {
-        if (_subscribed && _node.get)
+        if (_subscribed)
         {
             _node.unsubscribe(&node_state_change);
             _subscribed = false;
@@ -799,6 +799,8 @@ private:
     {
         if (signal == StateSignal.offline)
             restart();
+        else if (signal == StateSignal.destroyed)
+            teardown_node();
     }
 
     // Discovery: probe every candidate base. Each base that returns a "SunS"

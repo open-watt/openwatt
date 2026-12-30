@@ -49,7 +49,7 @@ nothrow @nogc:
 
     final void evse(SmartEVSE value)
     {
-        if (_evse.get is value)
+        if (_evse.refers_to(value))
             return;
         unsubscribe();
         _evse = value;

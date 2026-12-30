@@ -82,7 +82,7 @@ nothrow @nogc:
         => _pool;
     final void pool(IPPool value)
     {
-        if (_pool is value)
+        if (_pool.refers_to(value))
             return;
         _pool = value;
         mark_set!(typeof(this), "pool")();
@@ -237,6 +237,8 @@ private:
     {
         if (signal == StateSignal.offline)
             restart();
+        else if (signal == StateSignal.destroyed)
+            _subscribed = false;
     }
 
     void incoming_packet(const(Packet)* pkt, BaseInterface, PacketDirection dir, void* user_data)

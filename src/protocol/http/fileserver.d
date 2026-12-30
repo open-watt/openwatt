@@ -68,7 +68,7 @@ nothrow @nogc:
         => _server.get;
     void http_server(HTTPServer value)
     {
-        if (_server.get is value)
+        if (_server.refers_to(value))
             return;
         if (_registered)
         {

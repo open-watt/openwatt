@@ -419,18 +419,9 @@ nothrow @nogc:
         => _radio;
     final void radio(WiFiInterface value)
     {
-        if (_radio is value)
+        if (_radio.refers_to(value))
             return;
-        if (_subscribed)
-        {
-            _radio.unsubscribe(&radio_state_change);
-            _subscribed = false;
-        }
-        if (_bound)
-        {
-            _radio.bind_wlan(this, true);
-            _bound = false;
-        }
+        release_radio();
         _radio = value;
         mark_set!(typeof(this), "radio")();
         restart();
@@ -451,7 +442,7 @@ nothrow @nogc:
         => _secret;
     final void secret(Secret value)
     {
-        if (_secret.get is value)
+        if (_secret.refers_to(value))
             return;
         _secret = value;
         mark_set!(typeof(this), "secret")();
@@ -491,9 +482,8 @@ protected:
             if (!_bound)
             {
                 _radio.bind_wlan(this, false);
-                _bound = true;
                 _radio.subscribe(&radio_state_change);
-                _subscribed = true;
+                _bound = true;
             }
 
             if (!_radio.running)
@@ -505,16 +495,7 @@ protected:
 
     override CompletionStatus shutdown()
     {
-        if (_subscribed)
-        {
-            _radio.unsubscribe(&radio_state_change);
-            _subscribed = false;
-        }
-        if (_bound)
-        {
-            _radio.bind_wlan(this, true);
-            _bound = false;
-        }
+        release_radio();
         return super.shutdown();
     }
 
@@ -559,14 +540,24 @@ private:
     ObjectRef!WiFiInterface _radio;
     ObjectRef!Secret _secret;
     PhyText _phy_mode;
-    bool _subscribed;
     bool _bound;
     bool _is_ap;
     String _ssid;
 
+    void release_radio()
+    {
+        if (!_bound)
+            return;
+        _radio.unsubscribe(&radio_state_change);
+        _radio.bind_wlan(this, true);
+        _bound = false;
+    }
+
     void radio_state_change(ActiveObject, StateSignal signal)
     {
-        if (signal == StateSignal.offline && running)
+        if (signal == StateSignal.destroyed)
+            release_radio();
+        if (signal == StateSignal.destroyed || (signal == StateSignal.offline && running))
             restart();
     }
 }

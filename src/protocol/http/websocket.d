@@ -129,7 +129,7 @@ nothrow @nogc:
         => _stream;
     final void stream(Stream stream)
     {
-        if (_stream is stream)
+        if (_stream.refers_to(stream))
             return;
         detach_stream();
         _conn.clear_remote();

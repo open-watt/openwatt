@@ -56,7 +56,7 @@ nothrow @nogc:
         => _iface.get;
     final void iface(BaseInterface value) nothrow
     {
-        if (_iface.get is value)
+        if (_iface.refers_to(value))
             return;
         unsubscribe_iface();
         _iface = value;

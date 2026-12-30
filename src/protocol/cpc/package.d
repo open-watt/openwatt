@@ -153,7 +153,7 @@ nothrow @nogc:
         => _stream;
     final void stream(Stream stream)
     {
-        if (_stream.get is stream)
+        if (_stream.refers_to(stream))
             return;
         if (_subscribed)
         {
@@ -604,6 +604,11 @@ private:
     {
         if (signal == StateSignal.offline)
             restart();
+        else if (signal == StateSignal.destroyed)
+        {
+            _stream.release_rx_handler(&on_bytes);
+            _subscribed = false;
+        }
     }
 
     // Recover a wedged channel: bounce the child (guarded, since a destroying-but-still-registered
@@ -1299,7 +1304,7 @@ nothrow @nogc:
         => _cpc;
     final void cpc(CPCInterface value)
     {
-        if (_cpc.get is value)
+        if (_cpc.refers_to(value))
             return;
         detach();
         _cpc = value;

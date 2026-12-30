@@ -193,7 +193,7 @@ nothrow @nogc:
         => _stream;
     final void stream(Stream value)
     {
-        if (_stream.get is value)
+        if (_stream.refers_to(value))
             return;
         unsubscribe_stream();
         _stream = value;

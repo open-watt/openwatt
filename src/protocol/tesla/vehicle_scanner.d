@@ -70,7 +70,7 @@ nothrow @nogc:
         => _iface;
     void iface(BaseInterface value)
     {
-        if (_iface is value)
+        if (_iface.refers_to(value))
             return;
         if (_subscribed)
         {
@@ -87,7 +87,7 @@ nothrow @nogc:
         => _secret.get;
     void secret(Secret value)
     {
-        if (_secret.get is value)
+        if (_secret.refers_to(value))
             return;
         _secret = value;
         foreach (ref e; _vins[])
@@ -397,6 +397,8 @@ private:
     {
         if (signal == StateSignal.offline)
             restart();
+        else if (signal == StateSignal.destroyed)
+            _subscribed = false;
     }
 
     const(char)[] advert_local_name(const(ubyte)[] payload) pure

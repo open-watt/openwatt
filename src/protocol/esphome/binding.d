@@ -57,7 +57,7 @@ nothrow @nogc:
         => _client.get;
     final void client(ESPHomeClient value)
     {
-        if (_client.get is value)
+        if (_client.refers_to(value))
             return;
         if (_subscribed)
         {
@@ -184,6 +184,8 @@ private:
             set_device_online(false);
             restart();
         }
+        else if (signal == StateSignal.destroyed)
+            _subscribed = false;
     }
 
     void message_handler(uint msg_type, const(ubyte)[] frame)

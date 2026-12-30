@@ -54,7 +54,7 @@ nothrow @nogc:
         => _client.get;
     final void client(BLEClient value)
     {
-        if (_client.get is value)
+        if (_client.refers_to(value))
             return;
         release_client();
         _client = value;
@@ -238,6 +238,8 @@ private:
     {
         if (signal == StateSignal.offline)
             restart();
+        else if (signal == StateSignal.destroyed)
+            release_client();
     }
 
     void on_rx(ushort, const(ubyte)[] value)
