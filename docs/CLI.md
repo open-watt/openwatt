@@ -756,9 +756,10 @@ The existing `add bridge=... interface=...` form still works; omitting `name` ge
 
 An AP interface is one BSS served by a WiFi radio. Built with the `wifi_ap` module; Windows and BK7231T have no AP and leave it out.
 
-A BK7231N or BK7238 AP takes two clients, or one while the same radio also runs
-a station. With a station, the AP starts once the station has connected and uses
-its channel. The BK7231N bring-up configuration starts `OpenWatt-BK9231N` at
+A BK7231N or BK7238 radio takes two clients, or one while it also runs a
+station. With a station, the AP starts once the station has connected and uses
+its channel. Without one, the radio can run two APs. They share the two clients
+and must use the same channel. The BK7231N bring-up configuration starts `OpenWatt-BK9231N` at
 `192.168.4.1` with DHCP. Build with `WITHOUT=wifi_ap` to omit AP support. A
 custom module selection needs `wifi_ap`, `inet` and `dhcp_server` to include the
 bring-up configuration.
