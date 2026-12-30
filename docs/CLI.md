@@ -1812,6 +1812,11 @@ On supported platforms, `reboot-delay` sets the delay between a successful uploa
 the reboot. It defaults to `500ms`. Use `0s` for an immediate reboot. Negative delays
 are rejected when setting or restoring the configuration.
 
+If an upload is cut off, send it again from the start. The device refuses a second
+upload with `503` while one is in progress. If the first client vanished without
+closing its connection, a new upload is accepted once ten seconds have passed without
+data from the old one.
+
 ### `/automation`
 
 A rule that runs a console script when a signal fires (see [AUTOMATION.md](AUTOMATION.md)).
