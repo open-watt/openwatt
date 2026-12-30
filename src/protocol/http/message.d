@@ -15,7 +15,6 @@ import urt.mem;
 import urt.meta.enuminfo;
 import urt.string;
 import urt.time;
-import urt.zip;
 
 import router.stream : Stream;
 
@@ -24,6 +23,7 @@ nothrow @nogc:
 alias HTTPParam = KVP!(String, String);
 
 alias HTTPMessageHandler = int delegate(ref const HTTPMessage) nothrow @nogc;
+alias HTTPBodyHandler = int delegate(ref const HTTPMessage response, const(ubyte)[] chunk) nothrow @nogc;
 
 alias HeadersReadyHandler = int delegate(ref const HTTPMessage, out StreamingChunkHandler chunk_handler) nothrow @nogc;
 alias StreamingChunkHandler = int delegate(ref const HTTPMessage message, const(ubyte)[] chunk, bool final_chunk, ref Stream stream) nothrow @nogc;
@@ -31,6 +31,9 @@ alias StreamingChunkHandler = int delegate(ref const HTTPMessage message, const(
 enum int http_response_deferred = 2;
 
 enum ulong unknown_length = ulong.max;
+
+// inflating holds the compressed and the inflated body at once
+version (Embedded) enum inflate_bodies = false; else enum inflate_bodies = true;
 
 enum HTTPMethod : ubyte
 {
@@ -131,6 +134,7 @@ nothrow @nogc:
     Array!HTTPParam query_params;   // Query parameters
 
     HTTPMessageHandler response_handler;
+    HTTPBodyHandler body_handler;   // takes the response body as it arrives; response_handler still completes it
     SysTime timestamp;
 
     bool is_request() const pure
@@ -179,6 +183,8 @@ nothrow @nogc:
     {
         None = 0,
         Chunked = 1,
+        NoBody = 2,
+        Interim = 4,
     }
 
     HTTPMessage message;
@@ -195,6 +201,7 @@ nothrow @nogc:
     Flags flags;
 
     size_t max_buffered_body;
+    HTTPMethod request_method;      // what the next response answers
 
     private StreamingChunkHandler _chunk_handler;
 
@@ -204,6 +211,15 @@ nothrow @nogc:
     this(HTTPMessageHandler message_handler)
     {
         this.message_handler = message_handler;
+    }
+
+    bool idle() const pure
+        => state == ParseState.Pending && tail.empty;
+
+    // the rest of the message goes to the handler, and is not limited or decoded
+    void divert_body(StreamingChunkHandler handler)
+    {
+        _chunk_handler = handler;
     }
 
     int resume(Stream stream)
@@ -260,6 +276,14 @@ nothrow @nogc:
                 if (state == ParseState.ReadingTailHeaders || message.method == HTTPMethod.HEAD)
                     goto message_done;
 
+                // RFC 9112 6.3: these end with their headers, whatever length those give
+                if (!message.is_request && (request_method == HTTPMethod.HEAD || message.status_code < 200 || message.status_code == 204 || message.status_code == 304))
+                {
+                    // 101 is final: what follows it is another protocol
+                    flags = message.status_code < 200 && message.status_code != 101 ? Flags.Interim : Flags.NoBody;
+                    goto message_done;
+                }
+
                 if (message.header("Transfer-Encoding") == "chunked")
                 {
                     flags |= Flags.Chunked;
@@ -302,6 +326,8 @@ nothrow @nogc:
             case ParseState.ReadingBody:
                 if (chunk_data_remaining > 0)
                 {
+                    if (msg.empty)
+                        break;
                     size_t take = chunk_data_remaining < msg.length ? chunk_data_remaining : msg.length;
                     if (_chunk_handler !is null)
                     {
@@ -360,7 +386,7 @@ nothrow @nogc:
                     }
 
                     if (_chunk_handler is null && max_buffered_body != 0
-                        && message.contentLength + chunk_size > max_buffered_body)
+                        && (chunk_size > max_buffered_body || message.contentLength + chunk_size > max_buffered_body))
                         return -1;
 
                     chunk_data_remaining = chunk_size;
@@ -370,35 +396,32 @@ nothrow @nogc:
                 }
 
             message_done:
+                message.timestamp = getSysTime();
+
                 int handler_result;
-                if (_chunk_handler !is null)
+                if (flags == Flags.Interim) {}
+                else if (_chunk_handler !is null)
                 {
                     handler_result = _chunk_handler(message, null, true, stream);
                     _chunk_handler = null;
-                    if (handler_result < 0)
-                        return -1;
-                    deferred = handler_result == http_response_deferred;
                 }
                 else
                 {
-                    int result = handle_encoding();
-                    if (result != 0)
+                    if (flags != Flags.NoBody && handle_encoding() != 0)
                         return -1;
-
-                    message.timestamp = getSysTime();
 
                     current_leftover = cast(const(ubyte)[])msg;
                     handler_result = message_handler(message);
                     current_leftover = null;
-                    if (handler_result < 0)
-                        return -1;
-                    if (handler_result == http_response_deferred)
-                        deferred = true;
-                    else if (handler_result > 0)
-                        return 1; // connection upgraded, handler owns any leftover bytes
                 }
+                if (handler_result < 0)
+                    return -1;
+                deferred = handler_result == http_response_deferred;
+                if (handler_result > 0 && !deferred)
+                    return 1; // the handler took the connection, with any leftover bytes, or closed it
 
-                if (!stream.running)
+                // a handler may have closed it, but none ran for an interim response
+                if (flags != Flags.Interim && (!stream || !stream.running))
                     msg = null;
 
                 message = HTTPMessage();
@@ -443,6 +466,7 @@ private:
             return false;
 
         msg = msg[http.length..$];
+        const(char)[] text = msg;
 
         bool success;
         int major = msg.parse_int_fast(success);
@@ -457,7 +481,7 @@ private:
 
         if (major >= 16 || minor >= 16)
         {
-            writeError("Error writing session history.");
+            writeError("HTTP version ", text[0 .. $ - msg.length], " is not supported");
             return false;
         }
 
@@ -574,18 +598,22 @@ private:
 
     int handle_encoding()
     {
-        switch (message.header("Content-Encoding")[])
-        {
-            case "":
-            case "identity":
-                break;
+        String encoding = message.header("Content-Encoding");
+        if (encoding.empty || encoding[] == "identity")
+            return 0;
 
-            case "gzip":
-            case "x-gzip":
+        static if (inflate_bodies)
+        {
+            if (encoding[] == "gzip" || encoding[] == "x-gzip")
+            {
+                import urt.zip;
+
                 Array!ubyte uncompressed;
                 size_t uncompressedLen;
 
                 if (!gzip_uncompressed_length(message.content[], uncompressedLen))
+                    return -1;
+                if (max_buffered_body != 0 && uncompressedLen > max_buffered_body)
                     return -1;
                 uncompressed.resize(uncompressedLen);
                 if (!gzip_uncompress(message.content[], uncompressed[], uncompressedLen))
@@ -596,25 +624,10 @@ private:
                 // update the message
                 message.content = uncompressed.move;
                 message.contentLength = message.content.length;
-                break;
-
-            case "deflate":
-                // trouble with deflate, is we don't know how big the uncompressed buffer should be!
-                assert(false, "TODO");
-                break;
-
-            case "compress":    // LZW
-            case "x-compress":  //  "
-            case "br":          // Brotli compression
-            case "zstd":        // Zstandard
-                // we don't have decompression for these...
-                assert(false, "Not supported!");
-
-            default:
-                assert(false, "Unknown encoding!");
+                return 0;
+            }
         }
-
-        return 0;
+        return -1;
     }
 
     static int read_headers(ref const(char)[] msg, ref HTTPMessage message)
@@ -795,7 +808,7 @@ Array!char format_message_head(ref HTTPMessage message, const(char)[] host, bool
             msg.append("Host: ", host, "\r\n");
         if (!(message.flags & HTTPFlags.NoDefaults))
         {
-            msg.append("User-Agent: OpenWatt\r\nAccept-Encoding: gzip, deflate\r\n");
+            msg.append("User-Agent: OpenWatt\r\nAccept-Encoding: ", inflate_bodies && !message.body_handler ? "gzip" : "identity", "\r\n");
             if (message.http_version == HTTPVersion.V1_1 && !message.header("Connection"))
                 msg.append("Connection: keep-alive\r\n");
         }
