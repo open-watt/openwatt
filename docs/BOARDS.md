@@ -108,7 +108,7 @@ network access and services for first boot.
 | [RP2-02](../platforms/rp2040/README.md) | `rp2-02` | `rp2040` | 4 MB | none |
 | [NiceMCU WB5E](../platforms/bk7258/boards/nicemcu-wb5e/README.md#flash-layout-and-recovery) | `nicemcu-wb5e` | `bk7258` | 8 MB | none |
 | [NiceMCU BW05S](../platforms/bk7239n/boards/nicemcu-bw05s/README.md#flash-layout-and-recovery) | `nicemcu-bw05s` | `bk7239n` | 4 MB | none |
-| NiceMCU WB3S V1 | `nicemcu-wb3s-v1` | `bk7238` | 2 MB | none |
+| [NiceMCU WB3S V1](../platforms/bk7231/boards/nicemcu-wb3s-v1/README.md#flash-layout) | `nicemcu-wb3s-v1` | `bk7238` | 2 MB | none |
 | ESP32-S31-Function-CoreBoard-1 | `esp32-s31-function-coreboard-1` | `esp32-s31` | 16 MB | 16 MB |
 | Wireless-Tag WT99P4C5-S1 | `wt99p4c5-s1` | `esp32-p4` | 16 MB | 32 MB |
 | mcudev DevEBox STM32H7XX_M | `devebox-h7xx-m` | `stm32h7` | 2 MB | none |
@@ -120,7 +120,6 @@ slot limit and reserve the correct filesystem region.
 - **SmartEVSE v3.0**: Follow the [installation and stock firmware recovery guide](../platforms/esp32/boards/smartevse-v30/MIGRATION.md).
 - **Waveshare ESP32-S3-RS485-CAN**: Connect to the `OpenWatt-Waveshare` setup network with password `openwatt-setup` for console access over Telnet.
 - **Wireless-Tag WT99P4C5-S1**: Use Ethernet with DHCP or the serial console on `USB_UART`. Wireless networking is unavailable.
-- **NiceMCU WB3S V1** uses the onboard USB serial adapter at 115200 8N1. Install `ltchiptool==4.14.4` and run `make BOARD=nicemcu-wb3s-v1 CONFIG=release`. Flash `openwatt.bin` at physical offset `0x11000` over UART. It includes the CRC16 after every 32 bytes that the loader requires. The default serial build (`FEATURES=switch`) produces `openwatt.rbl` for staging with the stock loader. It has no network upload service. Network updates require the HTTP OTA app (`FEATURES=switch-http` or an explicit `ota` module selection) and a working network interface. Only direct staging and loader installation have been tested on this board. Preserve the loader and all sectors from `0x132000` during UART flashing. The loader declares a 696 KiB download area. OpenWatt limits OTA to 632 KiB and reserves the last 64 KiB for LittleFS (`0x1D0000` to `0x1DFFFF`). On a new board, back up the full flash and confirm this region is unused before running `/system/fs/format` once and rebooting. Factory data starts at `0x1E0000`.
 - **DevEBox STM32H7XX_M**: Hold K1 through reset or run `/system/reboot bootloader=1`, then flash over USB with `make BOARD=devebox-h7xx-m CONFIG=release stm32-flash`. Use the USART1 console on PA9/PA10.
 - **JZ-F407VET6**: The current image exceeds the available flash.
 
