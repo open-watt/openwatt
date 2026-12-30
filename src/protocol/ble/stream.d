@@ -238,6 +238,8 @@ private:
     {
         if (signal == StateSignal.offline)
             restart();
+        else if (signal == StateSignal.destroyed)
+            release_client();
     }
 
     void on_rx(ushort, const(ubyte)[] value)

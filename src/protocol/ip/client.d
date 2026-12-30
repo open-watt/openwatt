@@ -179,7 +179,6 @@ nothrow @nogc:
             return false;
 
         _stream.subscribe(&on_state_change);
-        _subscribed = true;
         return true;
     }
 
@@ -187,11 +186,7 @@ nothrow @nogc:
     {
         if (_stream is null)
             return;
-        if (_subscribed)
-        {
-            _stream.unsubscribe(&on_state_change);
-            _subscribed = false;
-        }
+        _stream.unsubscribe(&on_state_change);
         _stream.destroy();
         _stream = null;
     }
@@ -211,16 +206,14 @@ private:
     InetAddress _addr;
     ushort _port;
     bool _keepalive;
-    bool _subscribed;
 
     void on_state_change(ActiveObject, StateSignal signal)
     {
-        if (signal == StateSignal.offline)
+        if (signal == StateSignal.offline || signal == StateSignal.destroyed)
         {
-            _subscribed = false;
+            _stream.unsubscribe(&on_state_change);
             _stream = null;
-            if (_owner)
-                _owner.restart();
+            _owner.restart();
         }
     }
 }

@@ -263,6 +263,8 @@ private:
             set_device_online(false);
             restart();
         }
+        else if (signal == StateSignal.destroyed)
+            _subscribed = false;
     }
 
     void response_handler(bool success, ref const AA55Request request, MonoTime response_time, const(ubyte)[] response, void* user_data)

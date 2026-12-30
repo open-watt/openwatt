@@ -184,6 +184,8 @@ private:
             set_device_online(false);
             restart();
         }
+        else if (signal == StateSignal.destroyed)
+            _subscribed = false;
     }
 
     void packet_handler(const(Packet)* p, BaseInterface i, PacketDirection dir, void* u)

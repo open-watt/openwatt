@@ -319,6 +319,8 @@ private:
     {
         if (signal == StateSignal.link_down && running)
             restart();
+        else if (signal == StateSignal.destroyed)
+            _subscribed = false;
     }
 
     // The pool's tree is gone with it; whatever it hands out next is a fresh reservation

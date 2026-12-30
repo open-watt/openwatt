@@ -441,6 +441,8 @@ private:
     {
         if (signal == StateSignal.offline)
             restart();
+        else if (signal == StateSignal.destroyed)
+            release_source();
     }
 
     void deliver_message(uint src_id, bool extended, const(ubyte)[] message, MonoTime rx_time)

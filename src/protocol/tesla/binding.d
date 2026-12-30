@@ -404,6 +404,8 @@ private:
             set_device_online(false);
             restart();
         }
+        else if (signal == StateSignal.destroyed)
+            _subscribed = false;
     }
 
     void on_target_current_change(ref const SampleUpdate update)

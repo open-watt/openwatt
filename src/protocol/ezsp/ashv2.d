@@ -378,6 +378,11 @@ private:
     {
         if (signal == StateSignal.offline)
             restart();
+        else if (signal == StateSignal.destroyed)
+        {
+            _stream.release_rx_handler(&on_bytes);
+            _subscribed = false;
+        }
     }
 
     void on_bytes(Stream, const(void)[] data, MonoTime rx_time)
