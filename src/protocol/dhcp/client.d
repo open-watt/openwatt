@@ -348,7 +348,7 @@ private:
             log.debug_("tx DISCOVER xid=", _xid);
 
         DhcpBuild b;
-        b.start(BootpRequest, station.mac, _xid, secs_field, true);
+        b.start(BootpRequest, station.mac, _xid, secs_field);
         b.add_message_type(DhcpMessageType.discover);
         b.add_client_identifier(station.mac);
         add_hostname(b);
@@ -364,7 +364,7 @@ private:
             log.debug_("tx REQUEST (selecting) xid=", _xid, " offered=", _address, " server=", _server_id);
 
         DhcpBuild b;
-        b.start(BootpRequest, station.mac, _xid, secs_field, true);
+        b.start(BootpRequest, station.mac, _xid, secs_field);
         b.add_message_type(DhcpMessageType.request);
         b.add_client_identifier(station.mac);
         b.add_addr_option(DhcpOption.requested_address, _address);
@@ -382,7 +382,7 @@ private:
             log.debug_("tx REQUEST (renew) xid=", _xid, " ciaddr=", _address, " server=", _server_id);
 
         DhcpBuild b;
-        b.start(BootpRequest, station.mac, _xid, secs_field, false);
+        b.start(BootpRequest, station.mac, _xid, secs_field);
         b.set_ciaddr(_address);
         b.add_message_type(DhcpMessageType.request);
         b.add_client_identifier(station.mac);
@@ -400,7 +400,7 @@ private:
             log.debug_("tx REQUEST (rebind) xid=", _xid, " ciaddr=", _address);
 
         DhcpBuild b;
-        b.start(BootpRequest, station.mac, _xid, secs_field, true);
+        b.start(BootpRequest, station.mac, _xid, secs_field);
         b.set_ciaddr(_address);
         b.add_message_type(DhcpMessageType.request);
         b.add_client_identifier(station.mac);
@@ -432,7 +432,7 @@ private:
         // RFC 2131 4.4.4: RELEASE is unicast to the server with ciaddr set.
         // TODO: ARP-resolve _server_id MAC; for now broadcast at L2 (same shortcut as renew).
         DhcpBuild b;
-        b.start(BootpRequest, station.mac, rand(), 0, false);
+        b.start(BootpRequest, station.mac, rand(), 0);
         b.set_ciaddr(_address);
         b.add_message_type(DhcpMessageType.release);
         b.add_client_identifier(station.mac);
