@@ -154,10 +154,12 @@ nothrow @nogc:
     Map!(uint, PendingSyncConsole) pending_sync_consoles;
     uint                       next_seq;
     uint                       _timebase_version;  // our version as a clock authority
+    ubyte                      _model_doorbell;
     SyncPeer                   _applying_push;     // peer whose delta push we're applying
 
     void init()
     {
+        _model_doorbell = register_doorbell(&resume_models, EventPriority.bulk);
         g_app.register_enum!SyncEncoderKind();
 
         g_json_encoder = alloc!JsonEncoder(&this);
@@ -294,14 +296,22 @@ nothrow @nogc:
         }
     }
 
+    // A doorbell rung during this pass runs after timers on the next pass.
+    static void resume_models(MonoTime)
+    {
+        get_module!SyncModule.each_running_peer((SyncPeer p) {
+            if (!p._model_budget)
+            {
+                p._model_budget = SyncPeer.model_slice;
+                if (!p._pending_subs.empty)
+                    p.arm_tx();
+            }
+        });
+    }
+
     void tick_peer(SyncPeer p)
     {
-        // A transport may keep inviting synchronously. Only a new tick renews the walk.
-        bool resume = !p._model_budget && !p._pending_subs.empty;
-        p._model_budget = SyncPeer.model_slice;
-        if (resume)
-            p.arm_tx();
-        if (p._introducing || !p.running)
+        if (p._introducing)
             return;
         encoder_for(p._encoder).tick_dirty(p);
         p.flush_logs();
@@ -583,6 +593,10 @@ nothrow @nogc:
         SyncEncoder enc = encoder_for(p._encoder);
         uint gen = p.begin_burst();
         Array!char path_buf;
+
+        scope(exit)
+            if (!p._model_budget)
+                ring(_model_doorbell);
 
         // Draining pending subscriptions makes room for the remaining rescan.
         for (;;)

@@ -69,6 +69,70 @@ enum TxQueue : ubyte
 }
 
 
+// Slots are permanent within a session. The reverse index stores only slot + 1,
+// so forgetting a node leaves the probe chain intact without reusing its handle.
+private struct HandleTable
+{
+nothrow @nogc:
+    Array!EID nodes;
+
+    uint find(EID node) const
+    {
+        if (!node || index.empty)
+            return uint.max;
+        return index[probe(node)] - 1;
+    }
+
+    void bind(size_t slot, EID node)
+    {
+        if (slot == nodes.length)
+            nodes ~= EID.invalid;
+        if (!node || nodes[slot])
+            return;
+        nodes[][slot] = node;
+        if (nodes.length > index.length / 2 + index.length / 4)
+        {
+            size_t size = index.empty ? 8 : index.length * 2;
+            while (size <= nodes.length)
+                size *= 2;
+            index.clear();
+            index.resize(size);
+            foreach (i, n; nodes[])
+                if (n)
+                    insert(i, n);
+        }
+        else
+            insert(slot, node);
+    }
+
+    void clear()
+    {
+        nodes.clear();
+        index.clear();
+    }
+
+private:
+    Array!uint index;
+
+    size_t probe(EID node) const
+    {
+        import urt.hash : fnv1a;
+        size_t mask = index.length - 1;
+        size_t i = fnv1a((cast(const(ubyte)*)&node)[0 .. EID.sizeof]) & mask;
+        while (index[i] && nodes[index[i] - 1] != node)
+            i = (i + 1) & mask;
+        return i;
+    }
+
+    void insert(size_t slot, EID node)
+    {
+        size_t i = probe(node);
+        // Multiple remote names can resolve to one local node, even out of order.
+        if (!index[i] || slot < index[i] - 1)
+            index[][i] = cast(uint)slot + 1;
+    }
+}
+
 class SyncPeer : ActiveObject
 {
     version (rdp)
@@ -316,17 +380,18 @@ nothrow @nogc:
 
     final SyncHandle introduce(EID node)
     {
-        foreach (i, n; _introduced[])
-            if (n == node)
-                return SyncHandle(i) << 1;
-        SyncHandle idx = _introduced.length;
-        _introduced ~= node;
-        return idx << 1;
+        uint idx = _introduced.find(node);
+        if (idx == uint.max)
+        {
+            idx = cast(uint)_introduced.nodes.length;
+            _introduced.bind(idx, node);
+        }
+        return SyncHandle(idx) << 1;
     }
 
     // announced handles are sender-side, dense and ascending: a new one extends the table by exactly one
     final bool adoptable(SyncHandle handle) const pure
-        => (handle & 1) == 0 && (handle >> 1) <= _adopted.length;
+        => (handle & 1) == 0 && (handle >> 1) <= _adopted.nodes.length;
 
     final void adopt(SyncHandle handle, EID local)
     {
@@ -336,14 +401,12 @@ nothrow @nogc:
             return;
         }
         size_t idx = cast(size_t)(handle >> 1);
-        if (idx == _adopted.length)
-            _adopted ~= EID.invalid;
-        if (_adopted[idx] && _adopted[idx] != local)
+        if (idx < _adopted.nodes.length && _adopted.nodes[idx] && _adopted.nodes[idx] != local)
         {
             log.warning("peer '", name[], "' re-announced handle ", handle, " for a different name");
             return;
         }
-        _adopted[][idx] = local;
+        _adopted.bind(idx, local);
     }
 
     final SyncHandle handle_of(BaseObject obj)
@@ -354,21 +417,19 @@ nothrow @nogc:
 
     final SyncHandle handle_of(EID node)
     {
-        foreach (i, n; _adopted[])
-            if (n == node)
-                return (SyncHandle(i) << 1) | 1;
-        foreach (i, n; _introduced[])
-            if (n == node)
-                return SyncHandle(i) << 1;
-        return invalid_handle;
+        uint slot = _adopted.find(node);
+        if (slot != uint.max)
+            return (SyncHandle(slot) << 1) | 1;
+        slot = _introduced.find(node);
+        return slot == uint.max ? invalid_handle : SyncHandle(slot) << 1;
     }
 
     final EID node_of(SyncHandle handle)
     {
         size_t idx = cast(size_t)(handle >> 1);
         if (handle & 1)
-            return idx < _introduced.length ? _introduced[idx] : EID.invalid;
-        return idx < _adopted.length ? _adopted[idx] : EID.invalid;
+            return idx < _introduced.nodes.length ? _introduced.nodes[idx] : EID.invalid;
+        return idx < _adopted.nodes.length ? _adopted.nodes[idx] : EID.invalid;
     }
 
     // legacy object-mirror accessor; dissolves with the mirror verbs
@@ -405,13 +466,9 @@ nothrow @nogc:
 
     final void forget(BaseObject obj)
     {
-        EID node = EID(obj.id);
-        foreach (ref n; _introduced[])
-            if (n == node)
-            {
-                n = EID.invalid;
-                return;
-            }
+        uint slot = _introduced.find(EID(obj.id));
+        if (slot != uint.max)
+            _introduced.nodes[][slot] = EID.invalid;
     }
 
     // Log tap. request_logs asks the remote to stream us its logs (we hold the
@@ -717,8 +774,8 @@ package:
     Array!String     _subscriptions;
     Array!BaseObject _bound;             // objects we've sent bind{...} to this peer
     Array!BaseObject _authoritative;     // proxies we hold on this peer's behalf
-    Array!EID        _introduced;        // handle table: nodes we announced (slot = handle >> 1)
-    Array!EID        _adopted;           // handle table: local ids for names the peer announced
+    HandleTable      _introduced;        // handle table: nodes we announced (slot = handle >> 1)
+    HandleTable      _adopted;           // handle table: local ids for names the peer announced
     uint[max_warned_names] _warned_names;
     ubyte            _warned_name_count;
     SyncEncoderKind  _encoder = SyncEncoderKind.binary;
@@ -1390,18 +1447,46 @@ unittest
     assert(!p.adoptable(ulong.max - 1));
 
     p.adopt(0, EID(CID(2)));
-    assert(p._adopted.length == 1);
+    assert(p._adopted.nodes.length == 1);
     assert(p.adoptable(2));
 
     p.adopt(ulong.max - 1, EID(CID(3)));
-    assert(p._adopted.length == 1);
+    assert(p._adopted.nodes.length == 1);
 
     // an announcement that can't be resolved still advances, and resolves later
     p.adopt(2, EID.invalid);
-    assert(p._adopted.length == 2);
+    assert(p._adopted.nodes.length == 2);
     assert(p.adoptable(4));
     p.adopt(2, EID(CID(4)));
-    assert(p._adopted[1] == EID(CID(4)));
+    assert(p._adopted.nodes[1] == EID(CID(4)));
+
+    EID shared_node = EID(CID(5));
+    assert(p.introduce(shared_node) == 0);
+    p.adopt(4, EID.invalid);
+    p.adopt(6, shared_node);
+    assert(p.handle_of(shared_node) == 7);
+    p.adopt(4, shared_node);
+    assert(p.handle_of(shared_node) == 5 && p.introduce(shared_node) == 0);
+    foreach (i; 1 .. 1025)
+    {
+        EID node = EID(CID(5), cast(ushort)i);
+        assert(p.introduce(node) == 2 * i);
+        p.adopt(6 + 2 * i, node);
+    }
+    assert(p.handle_of(shared_node) == 5);
+    SyncHandle retired = p.introduce(p);
+    p.forget(p);
+    assert(p.handle_of(p) == SyncPeer.invalid_handle && !p.node_of(retired | 1));
+    assert(p.introduce(p) != retired);
+    foreach (i; 1 .. 1025)
+    {
+        EID node = EID(CID(5), cast(ushort)i);
+        assert(p.introduce(node) == 2 * i && p.handle_of(node) == 7 + 2 * i);
+        assert(p.node_of(2 * i + 1) == node && p.node_of(6 + 2 * i) == node);
+    }
+    p._introduced.clear();
+    p._adopted.clear();
+    assert(p.handle_of(shared_node) == SyncPeer.invalid_handle && p.introduce(shared_node) == 0);
 
     assert(p.first_sighting("wifi-ap"));
     assert(!p.first_sighting("wifi-ap"));
@@ -1924,19 +2009,19 @@ public void test_model_subscription(scope void delegate() nothrow @nogc heartbea
             }
             assert(client._live_rescan);
         }
-        uint ticks;
+        uint passes;
         while (!client._pending_subs.empty || client._live_rescan || !client._pending_live.empty)
         {
-            assert(++ticks < 256);
+            assert(++passes < 256);
             uint slot = client._pending_subs.empty ? 0 : client._pending_subs[0].device_cursor;
             if (blocked)
             {
                 link.room += 17;
                 link.invite_tx();
             }
-            sync.update();
+            flush_doorbells();
             uint reached = client._pending_subs.empty ? g_app.devices.slot_count + 1 : client._pending_subs[0].device_cursor;
-            // an invitation can spend one slice before the tick renews it
+            // an invitation can spend one slice before it is renewed
             assert(!slot || reached <= slot + (blocked ? 2 : 1) * SyncPeer.model_slice, "skipped devices must use up the budget");
         }
 
@@ -2555,7 +2640,7 @@ unittest
     foreach (p; [authority, member])
     {
         assert(!sync.produce(p));
-        assert(p._introduced.empty && p._introducing);
+        assert(p._introduced.nodes.empty && p._introducing);
     }
     sync.fan_out_add_name(objects[2]);
     assert(objects[0].frames.empty && objects[1].frames.empty);
