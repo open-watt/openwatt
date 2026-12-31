@@ -31,15 +31,19 @@ jobs:
           cp ram.c "$IDF_PATH/components/openthread/src/port/esp_openthread_settings.c"
           IDF_COMPONENT_MANAGER=0 IDF_TARGET=esp32c6 idf.py build
           riscv32-esp-elf-nm build/peer.elf > symbols.txt
-          grep -E 'otPlatSettings|nvs_flash_|nvs_open|nvs_set_|esp_core_dump|esp_partition_write|esp_flash_write|esp_partition_erase|esp_openthread_auto_start|otCliPing|otPingSenderStart|app_main|otCliInit|otIp6SetEnabled' symbols.txt > proof.txt
-          awk '/^Cross Reference Table/{table=1} table && /^[^ ]/{show=($1 ~ /^(nvs_open|nvs_set_blob|nvs_flash_init|esp_partition_write|esp_flash_write|esp_partition_erase_range)$/)} show' build/peer.map > refs.txt
+          grep -E 'otPlatSettings|nvs_flash_|nvs_open|nvs_set_|esp_core_dump|esp_partition_|esp_ota_get_running_partition|esp_flash_write|esp_openthread_auto_start|otCliPing|otPingSenderStart|app_main|otCliInit|otIp6SetEnabled' symbols.txt > proof.txt
+          awk '/^Cross Reference Table/{table=1} table && /^[^ ]/{show=($1 ~ /^(esp_partition_find|esp_partition_find_first|esp_ota_get_running_partition|nvs_open|nvs_set_blob|nvs_flash_init|esp_partition_write|esp_flash_write|esp_partition_erase_range)$/)} show' build/peer.map > refs.txt
           echo 'end' >> refs.txt
+          grep -qx CONFIG_PARTITION_TABLE_OFFSET=0x8000 sdkconfig
+          sha256sum build/partition_table/partition-table.bin build/bootloader/bootloader.bin > layout.txt
           sha256sum build/peer.bin build/peer.elf ram.c main/peer.c > digest.txt
       - uses: actions/upload-artifact@v4
         with:
           name: thread-peer
           path: |
             peer/build/peer.bin
+            peer/build/partition_table/partition-table.bin
+            peer/layout.txt
             peer/sdkconfig
             peer/revisions.txt
             peer/proof.txt
