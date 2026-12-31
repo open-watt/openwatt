@@ -1,0 +1,111 @@
+diff --git a/platforms/bl618/vendor/wifi/frame_io.c b/platforms/bl618/vendor/wifi/frame_io.c
+index 9b1e6967..4536b374 100644
+--- a/platforms/bl618/vendor/wifi/frame_io.c
++++ b/platforms/bl618/vendor/wifi/frame_io.c
+@@ -350,6 +350,9 @@ int bl618_send_ethernet(const uint8_t address[6], const void *data, uint16_t len
+  * then, take only login frames meant for us. */
+ extern int __real_rxu_cntrl_frame_handle(void *frame);
+ 
++/* DIAGNOSTIC: frames per station slot: dropped by the check, let in as login, let in after login. */
++uint32_t d_gate[STATIONS][3];
++uint8_t d_from[STATIONS];
+ static bool is_login(const uint8_t *header, unsigned size)
+ {
+     static const uint8_t eapol[] = { 0xaa, 0xaa, 3, 0, 0, 0, 0x88, 0x8e };
+@@ -377,6 +380,11 @@ int __wrap_rxu_cntrl_frame_handle(void *frame)
+         const uint8_t *header = (*(const uint8_t *const *const *)(descriptor + DATA_BUFFER))[2];
+         const unsigned size = *(const uint16_t *)(descriptor + LENGTH);
+         const unsigned station = (status >> 15 & 0x3ff) - 8;
++        if (size >= 24 && (header[0] & TYPE) == DATA && station < STATIONS) {
++            const bool open = sta_info_tab[station][PORT] == PORT_OPEN;
++            ++d_gate[station][open ? 2 : is_login(header, size) ? 1 : 0];
++            d_from[station] = header[15];
++        }
+         if (size < 2 || ((header[0] & TYPE) == DATA && (station >= STATIONS ||
+             (sta_info_tab[station][PORT] != PORT_OPEN && !is_login(header, size)))))
+             return 0;
+diff --git a/src/urt/driver/bl618/wifi.d b/src/urt/driver/bl618/wifi.d
+index f99baed1..8dd22dd2 100644
+--- a/src/urt/driver/bl618/wifi.d
++++ b/src/urt/driver/bl618/wifi.d
+@@ -146,6 +146,12 @@ bool wifi_hw_tx(ubyte port, WifiVif vif, const(ubyte)[] data)
+ {
+     if (!(vif == WifiVif.sta ? sta_connected : aps[vif - WifiVif.ap].running) || data.length < 14 || data.length > ushort.max)
+         return false;
++    // DIAGNOSTIC: an ARP request for .250 holds the receive queue, and one for .251 lets it go.
++    if (vif != WifiVif.sta && data.length >= 42 && data[12] == 8 && data[13] == 6 && data[21] == 1 && (data[41] == 250 || data[41] == 251))
++    {
++        d_until = data[41] == 250 ? getTime() + 60.seconds : MonoTime();
++        d_line(data[41] == 250 ? "!!HOLD" : "!!FREE", write_index - read_index);
++    }
+     version (BL618WifiTrace)
+         const previous = trace_checkpoint(0x0304);
+     const sent = vif == WifiVif.sta ? sta_send(data) : ap_send(cast(ubyte)(vif - WifiVif.ap), data);
+@@ -216,11 +222,16 @@ bool wifi_hw_service(ubyte port, size_t budget)
+             event_callback(Wifi(port), event.type, event.vif == WifiVif.sta ? null : &event.vif);
+         --budget;
+     }
+-    while (opened && budget && read_index != write_index)
++    d_report();
++    while (opened && budget && read_index != write_index && !d_holding())
+     {
+         auto frame = &frames[read_index++ % frames.length];
+         version (BL618WifiTrace) trace_checkpoint(0x0303);
+-        if ((frame.vif == WifiVif.sta ? sta_receive(*frame) : ap_receive(cast(ubyte)(frame.vif - WifiVif.ap), *frame)) && rx_callback)
++        const d_stale = frame.vif != WifiVif.sta && frame.station == clients.host, d_plain = frame.vif != WifiVif.sta && !aps[frame.vif - WifiVif.ap].forwards;
++        const d_take = frame.vif == WifiVif.sta ? sta_receive(*frame) : ap_receive(cast(ubyte)(frame.vif - WifiVif.ap), *frame);
++        if (frame.vif != WifiVif.sta)
++            d_line("!!Q", frame.vif - WifiVif.ap, d_plain, d_stale, d_take, frame.bytes[11], frame.bytes[12] << 8 | frame.bytes[13]);
++        if (d_take && rx_callback)
+             rx_callback(Wifi(port), frame.vif, frame.bytes[0 .. frame.length]);
+         --budget;
+     }
+@@ -455,6 +466,48 @@ void wifi_hw_set_raw_rx_callback(ubyte port, WifiRawRxCallback callback) { raw_c
+ 
+ private:
+ 
++extern(C) extern __gshared uint[3][6] d_gate;
++extern(C) extern __gshared ubyte[6] d_from;
++__gshared MonoTime d_until, d_next;
++__gshared uint[3][6] d_seen;
++
++bool d_holding()
++{
++    const hold = getTime() < d_until;
++    if (hold && write_index - read_index != d_queued)
++        d_line("!!HELD", d_queued = write_index - read_index);
++    return hold;
++}
++__gshared uint d_queued;
++
++void d_line(const(char)[] name, const(uint)[] values...)
++{
++    import urt.driver.bl_common.uart : uart0_hw_puts;
++    uart0_hw_puts(name);
++    foreach (v; values)
++    {
++        char[9] t = void;
++        t[0] = ' ';
++        foreach (i; 0 .. 8)
++            t[i + 1] = "0123456789abcdef"[v >> (28 - 4 * i) & 15];
++        uart0_hw_puts(t[]);
++    }
++    uart0_hw_puts("\r\n");
++}
++
++void d_report()
++{
++    if (getTime() < d_next)
++        return;
++    d_next = getTime() + 1.seconds;
++    foreach (i; 0 .. 6)
++        if (d_gate[i] != d_seen[i])
++        {
++            d_seen[i] = d_gate[i];
++            d_line("!!G", cast(uint)i, d_from[i], d_gate[i][0], d_gate[i][1], d_gate[i][2]);
++        }
++}
++
+ struct Frame
+ {
+     ubyte[1518] bytes;

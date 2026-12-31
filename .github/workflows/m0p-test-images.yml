@@ -1,0 +1,102 @@
+name: M0P test images
+
+on:
+  pull_request:
+    branches: [ "master" ]
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        name: [ m0p-r8, m0p-diag8 ]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          fetch-depth: 1
+          ref: ${{ github.event.pull_request.head.sha }}
+
+      - uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ldc-1.43.0
+
+      - uses: ./.github/actions/setup-cross
+        with:
+          toolchain: riscv64-unknown-elf
+
+      - uses: actions/checkout@v5
+        with:
+          repository: bouffalolab/bouffalo_sdk
+          ref: e6e8da79a50aeb4fcb67ac380c3bd8885cd56faf
+          path: .bouffalo-sdk
+          sparse-checkout: |
+            components/utils/log
+            components/wireless/bluetooth/btblecontroller
+            drivers/lhal/include
+            drivers/lhal/src/flash
+            drivers/rfparam
+            drivers/soc/bl616/std
+
+      - name: Add the diagnostics
+        if: matrix.name == 'm0p-diag8'
+        run: git -C third_party/urt apply -v $PWD/.github/diag.patch
+
+      - name: Build
+        run: |
+          make PLATFORM=bl618 CONFIG=release BUILD_ID=${{ matrix.name }} BL618_SDK=$PWD/.bouffalo-sdk "WITH=dhcp_server ble wpan" "WITHOUT=esphome goodwe obd snmp tesla_twc tesla_vehicle" -j4
+          riscv64-unknown-elf-nm bin/bl618_release/openwatt | grep -E 'lmac154_recvInfo|__wrap_(rxu|tx_desc|fhost|mm_hw)'
+          riscv64-unknown-elf-size bin/bl618_release/openwatt
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: ${{ matrix.name }}
+          path: |
+            bin/bl618_release/openwatt
+            bin/bl618_release/fw.bin
+          if-no-files-found: error
+
+  thread-locals:
+    name: ${{ matrix.platform }} ${{ matrix.align }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [ bl808, bl808_d0, ch32v307 ]
+        align: [ new, old ]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          fetch-depth: 1
+          ref: ${{ github.event.pull_request.head.sha }}
+
+      - uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ldc-1.43.0
+
+      - uses: ./.github/actions/setup-cross
+        with:
+          toolchain: riscv64-unknown-elf
+
+      - name: Put the old alignment back
+        if: matrix.align == 'old'
+        run: |
+          sed -i 's/\.tdata : ALIGN(16)/.tdata : ALIGN(${{ matrix.platform == 'bl808' && 4 || 8 }})/' third_party/urt/platforms/bl808_d0/bl808_d0.ld third_party/urt/platforms/bl808_m0/bl808_m0.ld third_party/urt/platforms/ch32/ch32v307.ld 
+          git -C third_party/urt diff
+
+      - name: Build
+        run: |
+          make PLATFORM=${{ matrix.platform }} CONFIG=release ${{ matrix.platform == 'ch32v307' && 'BOARD=ebyte-nb183' || '' }} -j4
+          for e in $(find bin -name 'openwatt*' -type f); do
+            head -c4 $e | grep -q ELF || continue
+            echo "=== $e"
+            riscv64-unknown-elf-readelf -lW $e | grep -E 'Type|TLS'
+            riscv64-unknown-elf-readelf -SW $e | grep -E '\.tdata|\.tbss'
+            riscv64-unknown-elf-nm $e | grep -iE '_tdata_start|_tbss|_strtok|tls' || true
+          done
