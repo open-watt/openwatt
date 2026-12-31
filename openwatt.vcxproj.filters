@@ -1090,6 +1090,9 @@
     <DCompile Include="src\protocol\tesla\vehicle_crypto.d">
       <Filter>src\protocol\tesla</Filter>
     </DCompile>
+    <DCompile Include="src\protocol\tesla\vehicle_current.d">
+      <Filter>src\protocol\tesla</Filter>
+    </DCompile>
     <DCompile Include="src\protocol\tesla\vehicle_retry.d">
       <Filter>src\protocol\tesla</Filter>
     </DCompile>
@@ -1097,6 +1100,9 @@
       <Filter>src\protocol\tesla</Filter>
     </DCompile>
     <DCompile Include="src\protocol\tesla\vehicle_session.d">
+      <Filter>src\protocol\tesla</Filter>
+    </DCompile>
+    <DCompile Include="src\protocol\tesla\vehicle_telemetry.d">
       <Filter>src\protocol\tesla</Filter>
     </DCompile>
     <DCompile Include="src\protocol\tls\certificate.d">

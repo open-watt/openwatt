@@ -793,9 +793,8 @@ one primitive (most belong in urt) and its copies deleted:
 - **[P3, style-audit deferrals] Preserve outstanding design work**: validate
   appliance port names against a profile-authoritative or explicit namespace
   instead of accepting every unknown string property as a circuit binding.
-  Add borrowed protobuf byte fields so vehicle decoding can avoid one owned
-  allocation per bytes field. These existing deferrals were moved out of long
-  source comments during reconciliation.
+  This existing deferral was moved out of a long source comment during
+  reconciliation.
 
 ## Energy
 
@@ -1003,6 +1002,10 @@ one primitive (most belong in urt) and its copies deleted:
 - **[#683] Validate vehicle write-back on hardware**: from the web UI, exercise charging
   enable, current setpoint (including 5 A), HVAC power and target temperature on the S3.
   Repeat after disconnect/reconnect and VIN removal; check existing and fresh sync mirrors.
+- **Validate the charge current override on a car**: change the current in the Tesla app while
+  OpenWatt drives it, and record how soon `charging_amps` shows each side's change, what the car
+  reports for a command below 5 A or above the supply limit, and whether it moves its own current
+  when a charge starts. `ChargeCurrent` (`src/protocol/tesla/vehicle_current.d`) assumes these.
 
 - **Honor addr_type in Windows BLE connect**: `ble_hw_connect` in urt's Windows driver drops
   its `addr_type` argument; `FromBluetoothAddressAsync` assumes a public address, so connecting

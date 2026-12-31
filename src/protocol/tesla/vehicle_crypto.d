@@ -1,6 +1,7 @@
 module protocol.tesla.vehicle_crypto;
 
-import urt.array;
+import urt.digest.sha;
+import urt.endian : nativeToBigEndian;
 
 import manager.features : has;
 
@@ -48,101 +49,80 @@ enum RoutableFlag : uint
 
 enum uint encrypt_response_mask = 1u << cast(uint)RoutableFlag.encrypt_response;
 
-// Append a TLV record (tag | len | value) to buf. Caller must add records in
-// ascending tag order; metadata is serialised this way to make HMAC inputs
-// canonical. The terminator 0xFF byte is appended separately by the caller.
-void append_tlv(ref Array!ubyte buf, SigTag tag, const(ubyte)[] value)
+// The signed fields as tag | length | value. The car rebuilds these bytes, so tags must ascend.
+struct SignedMetadata
 {
-    assert(value.length <= 255, "metadata field too long");
-    buf ~= cast(ubyte)tag;
-    buf ~= cast(ubyte)value.length;
-    buf ~= value;
+nothrow @nogc:
+
+    void add(SigTag tag, const(ubyte)[] value)
+    {
+        assert(value.length <= 255, "metadata field too long");
+        _buffer[_length++] = tag;
+        _buffer[_length++] = cast(ubyte)value.length;
+        _buffer[_length .. _length + value.length] = value[];
+        _length += value.length;
+    }
+
+    void add_byte(SigTag tag, ubyte value)
+    {
+        add(tag, (&value)[0 .. 1]);
+    }
+
+    void add_uint(SigTag tag, uint value)
+    {
+        ubyte[4] wire = nativeToBigEndian(value);
+        add(tag, wire[]);
+    }
+
+    const(ubyte)[] end()
+    {
+        _buffer[_length++] = SigTag.end;
+        return _buffer[0 .. _length];
+    }
+
+private:
+    ubyte[64] _buffer;
+    size_t _length;
 }
 
-// Build the AAD metadata-TLV string for an AES-GCM-PERSONALIZED command. The
-// caller passes the SHA256 of this buffer to aes_gcm_encrypt as AAD; the vehicle
-// rebuilds the same bytes from the signature_data fields and SHA256s independently.
-// Field order (ascending tag, per spec):
-//   TAG_SIGNATURE_TYPE = AES_GCM_PERSONALIZED
-//   TAG_DOMAIN
-//   TAG_PERSONALIZATION = VIN
-//   TAG_EPOCH = 16 bytes
-//   TAG_EXPIRES_AT = 4 bytes BE u32
-//   TAG_COUNTER = 4 bytes BE u32
-//   TAG_FLAGS = 4 bytes BE u32 (omitted if zero)
-//   0xFF terminator
-Array!ubyte build_signed_command_metadata(TeslaDomain domain, const(char)[] vin,
-                                          const(ubyte)[] epoch, uint expires_at,
-                                          uint counter, uint flags)
+ubyte[32] digest(const(ubyte)[] data)
+{
+    SHA256Context sha;
+    sha_init(sha);
+    sha_update(sha, data);
+    return sha_finalise(sha);
+}
+
+const(ubyte)[] command_metadata(ref SignedMetadata meta, TeslaDomain domain, const(char)[] vin, const(ubyte)[] epoch, uint expires_at, uint counter, uint flags)
 {
     assert(epoch.length == 16);
 
-    Array!ubyte meta;
-    ubyte[1] sig_type = [cast(ubyte)SigType.aes_gcm_personalized];
-    append_tlv(meta, SigTag.signature_type, sig_type[]);
-    ubyte[1] dom = [cast(ubyte)domain];
-    append_tlv(meta, SigTag.domain, dom[]);
-    append_tlv(meta, SigTag.personalization, cast(const(ubyte)[])vin);
-    append_tlv(meta, SigTag.epoch, epoch);
-    ubyte[4] exp_be = [
-        cast(ubyte)(expires_at >> 24), cast(ubyte)(expires_at >> 16),
-        cast(ubyte)(expires_at >> 8), cast(ubyte)expires_at
-    ];
-    append_tlv(meta, SigTag.expires_at, exp_be[]);
-    ubyte[4] ctr_be = [
-        cast(ubyte)(counter >> 24), cast(ubyte)(counter >> 16),
-        cast(ubyte)(counter >> 8), cast(ubyte)counter
-    ];
-    append_tlv(meta, SigTag.counter, ctr_be[]);
+    meta.add_byte(SigTag.signature_type, SigType.aes_gcm_personalized);
+    meta.add_byte(SigTag.domain, domain);
+    meta.add(SigTag.personalization, cast(const(ubyte)[])vin);
+    meta.add(SigTag.epoch, epoch);
+    meta.add_uint(SigTag.expires_at, expires_at);
+    meta.add_uint(SigTag.counter, counter);
     if (flags != 0)
-    {
-        ubyte[4] flg_be = [
-            cast(ubyte)(flags >> 24), cast(ubyte)(flags >> 16),
-            cast(ubyte)(flags >> 8), cast(ubyte)flags
-        ];
-        append_tlv(meta, SigTag.flags, flg_be[]);
-    }
-    meta ~= cast(ubyte)SigTag.end;
-    return meta;
+        meta.add_uint(SigTag.flags, flags);
+    return meta.end();
 }
 
-Array!ubyte build_response_metadata(TeslaDomain domain, const(char)[] vin,
-                                    uint counter, uint flags,
-                                    const(ubyte)[] request_tag, uint fault)
+const(ubyte)[] response_metadata(ref SignedMetadata meta, TeslaDomain domain, const(char)[] vin, uint counter, uint flags, const(ubyte)[] request_tag, uint fault)
 {
     assert(request_tag.length == 16);
 
-    Array!ubyte meta;
-    ubyte[1] sig_type = [cast(ubyte)SigType.aes_gcm_response];
-    append_tlv(meta, SigTag.signature_type, sig_type[]);
-    ubyte[1] dom = [cast(ubyte)domain];
-    append_tlv(meta, SigTag.domain, dom[]);
-    append_tlv(meta, SigTag.personalization, cast(const(ubyte)[])vin);
-
-    ubyte[4] ctr_be = [
-        cast(ubyte)(counter >> 24), cast(ubyte)(counter >> 16),
-        cast(ubyte)(counter >> 8), cast(ubyte)counter
-    ];
-    append_tlv(meta, SigTag.counter, ctr_be[]);
-
-    ubyte[4] flg_be = [
-        cast(ubyte)(flags >> 24), cast(ubyte)(flags >> 16),
-        cast(ubyte)(flags >> 8), cast(ubyte)flags
-    ];
-    append_tlv(meta, SigTag.flags, flg_be[]);
-
+    meta.add_byte(SigTag.signature_type, SigType.aes_gcm_response);
+    meta.add_byte(SigTag.domain, domain);
+    meta.add(SigTag.personalization, cast(const(ubyte)[])vin);
+    meta.add_uint(SigTag.counter, counter);
+    meta.add_uint(SigTag.flags, flags);
     ubyte[17] request_hash = void;
-    request_hash[0] = cast(ubyte)SigType.aes_gcm_personalized;
+    request_hash[0] = SigType.aes_gcm_personalized;
     request_hash[1 .. $] = request_tag[];
-    append_tlv(meta, SigTag.request_hash, request_hash[]);
-
-    ubyte[4] fault_be = [
-        cast(ubyte)(fault >> 24), cast(ubyte)(fault >> 16),
-        cast(ubyte)(fault >> 8), cast(ubyte)fault
-    ];
-    append_tlv(meta, SigTag.fault, fault_be[]);
-    meta ~= cast(ubyte)SigTag.end;
-    return meta;
+    meta.add(SigTag.request_hash, request_hash[]);
+    meta.add_uint(SigTag.fault, fault);
+    return meta.end();
 }
 
 // Test vectors from teslamotors/vehicle-command protocol.md.
@@ -150,7 +130,6 @@ unittest
 {
     import urt.crypto.aes : aes_gcm_encrypt;
     import urt.digest.hmac;
-    import urt.digest.sha;
     import urt.encoding : HexDecode;
     import urt.result;
 
@@ -165,14 +144,13 @@ unittest
     static immutable ubyte[] expected_metadata = HexDecode!(
         "000106021135594a333031323334353637383941424306101588d5a30eabc6f8fc9a951b11f6fd11ff");
 
-    Array!ubyte meta;
-    ubyte[1] sig_type_hmac = [cast(ubyte)SigType.hmac];
-    append_tlv(meta, SigTag.signature_type, sig_type_hmac[]);
-    append_tlv(meta, SigTag.personalization, cast(const(ubyte)[])"5YJ30123456789ABC");
+    SignedMetadata hmac_meta;
+    hmac_meta.add_byte(SigTag.signature_type, SigType.hmac);
+    hmac_meta.add(SigTag.personalization, cast(const(ubyte)[])"5YJ30123456789ABC");
     static immutable ubyte[16] challenge = HexDecode!"1588d5a30eabc6f8fc9a951b11f6fd11";
-    append_tlv(meta, SigTag.challenge, challenge[]);
-    meta ~= cast(ubyte)SigTag.end;
-    assert(meta[] == expected_metadata);
+    hmac_meta.add(SigTag.challenge, challenge[]);
+    const(ubyte)[] meta = hmac_meta.end();
+    assert(meta == expected_metadata);
 
 
     // ---- SESSION_INFO_KEY = HMAC-SHA256(K, "session info") ----
@@ -207,17 +185,13 @@ unittest
     // protocol.md "Turn HVAC on": VIN 5YJ30123456789ABC, domain INFOTAINMENT,
     // expires_at 2655, counter 7, plaintext = CarServer.Action{hvacAutoAction{power_on:true}}
     static immutable ubyte[16] hvac_epoch = HexDecode!"4c463f9cc0d3d26906e982ed224adde6";
-    Array!ubyte hvac_meta = build_signed_command_metadata(TeslaDomain.infotainment,
-                                                          "5YJ30123456789ABC", hvac_epoch[],
-                                                          2655, 7, 0);
+    SignedMetadata hvac_fields;
+    const(ubyte)[] hvac_meta = command_metadata(hvac_fields, TeslaDomain.infotainment, "5YJ30123456789ABC", hvac_epoch[], 2655, 7, 0);
     static immutable ubyte[] hvac_expected_meta = HexDecode!(
         "000105010103021135594a333031323334353637383941424303104c463f9cc0d3d26906e982ed224adde6040400000a5f050400000007ff");
-    assert(hvac_meta[] == hvac_expected_meta);
+    assert(hvac_meta == hvac_expected_meta);
 
-    SHA256Context sha_ctx;
-    sha_init(sha_ctx);
-    sha_update(sha_ctx, hvac_meta[]);
-    ubyte[32] hvac_aad = sha_finalise(sha_ctx);
+    ubyte[32] hvac_aad = digest(hvac_meta);
 
     static immutable ubyte[6] hvac_plaintext = HexDecode!"120452020801";
     static immutable ubyte[12] hvac_nonce = HexDecode!"dbf79447fa156674dae1caed";
@@ -234,12 +208,11 @@ unittest
 
     // ---- Response metadata layout ----
     static immutable ubyte[16] request_tag = HexDecode!"000102030405060708090a0b0c0d0e0f";
-    Array!ubyte response_meta = build_response_metadata(
-        TeslaDomain.infotainment, "5YJ30123456789ABC",
-        0x01020304, encrypt_response_mask, request_tag[], 28);
+    SignedMetadata response_fields;
+    const(ubyte)[] response_meta = response_metadata(response_fields, TeslaDomain.infotainment, "5YJ30123456789ABC", 0x01020304, encrypt_response_mask, request_tag[], 28);
     static immutable ubyte[] expected_response_meta = HexDecode!(
         "000109010103021135594a3330313233343536373839414243"
         ~ "050401020304070400000002081105000102030405060708090a0b0c0d0e0f"
         ~ "09040000001cff");
-    assert(response_meta[] == expected_response_meta);
+    assert(response_meta == expected_response_meta);
 }

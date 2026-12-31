@@ -1771,6 +1771,28 @@ ordinary reconnect or unrelated successful command does not clear a latch.
 Changing vehicle permissions does not itself notify OpenWatt: correct the cause,
 then explicitly reset. Reset restarts the session and discards pending controls.
 
+A charge current changed in the Tesla app or on the car's screen takes precedence for the rest of
+that charge. The vehicle's `charge.control.setpoint` follows the car and becomes read-only, so
+energy policies and other controls leave it alone. Control returns when the car reaches its charge
+limit, is unplugged, or restarts its count of energy added. `set-amps` follows the same rule: it is
+refused while the car's setting holds, and until the session has read that setting.
+
+The car reports the current but not who set it, so OpenWatt infers it. A new reading counts as
+OpenWatt's if it matches a current OpenWatt asked for in the last 20 seconds, and as the user's if
+no such request was made in the last 40; between the two it can go either way. If OpenWatt misses a
+change this way, pick another current. A request the car shows later than that, for instance after a
+lost connection, is taken as the user's and holds for the charge. A change that arrives together
+with a new supply limit is taken as the car's own. These rules have not been checked on a car.
+
+The override survives a BLE reconnect but not an OpenWatt restart. The wall connector's own limits,
+including the TWC `max-current` circuit budget, still apply.
+
+`get-charge` is refused while an earlier charge reading is still on its way. Try again after the reply, or
+after 15 seconds without one.
+
+`get-climate` asks for a new reading and prints the device's current values, with temperatures in Celsius.
+A target temperature or power state you have just requested appears here before the car confirms it.
+
 ### `/protocol/tesla/vehicle-scanner`
 
 | Command | Arguments | Description |

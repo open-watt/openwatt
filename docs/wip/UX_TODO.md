@@ -3,6 +3,11 @@
 Client-visible changes land here as dated task sections; UX clients (sync consumers) work
 through them and remove sections as they are absorbed.
 
+## 2026-12-31: Tesla defrost modes read correctly
+
+- A Tesla vehicle's `hvac.defrost` was one step off: off read `unknown`, normal read `off` and max
+  read `normal`. It now reads `off`, `normal` or `max`. Remove any mapping that made up for it.
+
 ## 2026-12-30: GPIO lights take a list of lines
 
 - `/binding/gpio`'s `gpio` is now a list. One line works as before; a light with two lines is red
