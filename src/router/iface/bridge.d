@@ -202,7 +202,7 @@ nothrow @nogc:
         }
 
         ulong src = source_address(packet);
-        if (!src.is_multicast_address)
+        if (!src.is_multicast_address && !is_own_address(src))
             _address_table.insert(src, _cpu_port);
 
         send(packet, _cpu_port);
@@ -410,7 +410,7 @@ protected:
         }
 
         src_address = source_address(packet);
-        if (!src_address.is_multicast_address)
+        if (!src_address.is_multicast_address && !is_own_address(src_address))
             _address_table.insert(src_address, src_port);
 
         debug
@@ -644,6 +644,21 @@ private:
     {
         ulong address = get_network_src_address(packet);
         return _vlan_filtering || packet.vlan_tag == VlanTag.none ? address : address & ~network_address_vid_mask;
+    }
+
+    // A port can reflect our own frames. Learning our address there would drop everything sent to us through that port.
+    // Another station may have the same address on a VLAN where we have none.
+    bool is_own_address(ulong address)
+    {
+        ulong key(MACAddress station, ushort vlan)
+            => station.ul | (_vlan_filtering ? ulong(vlan) << 48 : 0) | (ulong(PacketType.ethernet) << 60);
+
+        if (address == key(mac, _bridge_port.pvid))
+            return true;
+        foreach (vif; _vlans[])
+            if (address == key(vif.mac, vif.vlan))
+                return true;
+        return false;
     }
 
     ulong destination_address(const(Packet)* packet)
@@ -1443,6 +1458,36 @@ unittest
     }
     assert(master.rx_dropped == dropped + 2);
 
+    // A reflected frame must not move the bridge's own address to the port.
+    link_frame.dst = MACAddress(0xff, 0xff, 0xff, 0xff, 0xff, 0xff);
+    link_frame.src = master.mac;
+    member.receive(&link_local.packet);
+    ulong own = master.source_address(&link_local.packet);
+    assert(master._address_table.get(own) == BridgeInterface._local_port);
+    link_frame.src = MACAddress(2, 0, 0, 0, 0, 8);
+    link_frame.dst = master.mac;
+    ulong delivered = master.rx_packets;
+    member.receive(&link_local.packet);
+    assert(master.rx_packets == delivered + 1);
+
+    // The same address is another station's on a VLAN where the bridge has no interface.
+    master.vlan_filtering = true;
+    port.ingress_filtering = false;
+    link_frame.src = master.mac;
+    link_frame.dst = MACAddress(0xff, 0xff, 0xff, 0xff, 0xff, 0xff);
+    ulong native = own | (1UL << 48);
+    master._address_table.insert(native, BridgeInterface._local_port);
+    link_local.packet.vlan = 0;
+    link_local.packet.vlan_tag = VlanTag.none;
+    member.receive(&link_local.packet);
+    assert(master._address_table.get(native) == BridgeInterface._local_port);
+    link_local.packet.vlan = 20;
+    link_local.packet.vlan_tag = VlanTag._8100;
+    member.receive(&link_local.packet);
+    assert(master._address_table.get(own | (20UL << 48)) == 0);
+    port.ingress_filtering = true;
+    master.vlan_filtering = false;
+
     member.disabled = true;
     assert(master.running);
     member.destroy();
@@ -1499,6 +1544,15 @@ unittest
     master.cpu_port_incoming(&packet.packet);
     ulong learned = master.source_address(&packet.packet);
     assert(master._address_table.get(learned) == master._cpu_port);
+    packet.eth.src = master.mac;
+    packet.eth.dst = MACAddress(0xff, 0xff, 0xff, 0xff, 0xff, 0xff);
+    master.cpu_port_incoming(&packet.packet);
+    assert(master._address_table.get(master.source_address(&packet.packet)) == BridgeInterface._local_port);
+    packet.eth.src = MACAddress(2, 0, 0, 0, 0, 9);
+    packet.eth.dst = master.mac;
+    delivered = master.rx_packets;
+    master.cpu_port_incoming(&packet.packet);
+    assert(master.rx_packets == delivered + 1);
     master.detach_cpu_port();
     assert(master._address_table.get(learned) == -1);
     packet.eth.dst = packet.eth.src;
