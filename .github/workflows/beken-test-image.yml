@@ -1,0 +1,41 @@
+name: Beken test image
+on:
+  pull_request:
+    branches: [ "master" ]
+permissions:
+  contents: read
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          fetch-depth: 1
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ldc-1.43.0
+      - uses: ./.github/actions/setup-cross
+        with:
+          toolchain: arm-none-eabi
+          packages: gcc-arm-none-eabi picolibc-arm-none-eabi python3.12-venv
+      - uses: ./.github/actions/setup-beken-sdk
+        with:
+          runner-image: ubuntu-24.04
+          sdk-ref: 244bdfe86a1dd4324038814f3ebb8ebb24117dfb
+          uf-ref: 0eff617610cc97e0d134bb8136cebb518a2a403b
+          uf-sha256: de97f124582080a59e2640cf59831fe18562af3779c40325dbd23bd85be5173e
+          packer-version: '4.14.4'
+      - id: measure
+        env:
+          TARGETS: '[{"platform":"bk7231n","upload":"openwatt.bin","ota":"openwatt.rbl"}]'
+          GCC: arm-none-eabi-gcc
+        run: python3 .github/build_firmware.py
+      - uses: actions/upload-artifact@v6
+        with:
+          name: bk7231n-r7
+          path: |
+            bin/**/openwatt.bin
+            bin/**/openwatt.rbl
+          if-no-files-found: error
