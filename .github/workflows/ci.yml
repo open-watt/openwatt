@@ -34,6 +34,7 @@ jobs:
           grep -E 'ram_its_|ram_set|ram_get|ram_info|ram_remove|esp_psa_its_|psa_its_|StoreNetworkKey|otPlatSettings|nvs_flash_|nvs_open|nvs_set_|esp_core_dump|esp_partition_|esp_ota_get_running_partition|esp_flash_write|esp_openthread_auto_start|otCliPing|otPingSenderStart|app_main|otCliInit|otIp6SetEnabled' symbols.txt > proof.txt
           awk '/^Cross Reference Table/{table=1} table && /^[^ ]/{show=($1 ~ /^(esp_partition_find|esp_partition_find_first|esp_ota_get_running_partition|nvs_open|nvs_set_blob|nvs_flash_init|esp_partition_write|esp_flash_write|esp_partition_erase_range)$/)} show' build/peer.map > refs.txt
           echo 'end' >> refs.txt
+          grep -qx CONFIG_LOG_DEFAULT_LEVEL_ERROR=y sdkconfig
           grep -qx CONFIG_PARTITION_TABLE_OFFSET=0x8000 sdkconfig
           grep -qx CONFIG_MBEDTLS_PSA_ITS_CUSTOM_STORAGE_BACKEND=y sdkconfig
           grep -q esp_psa_its_register_custom_backend proof.txt
@@ -44,6 +45,7 @@ jobs:
           name: thread-peer
           path: |
             peer/build/peer.bin
+            peer/build/peer.elf
             peer/build/partition_table/partition-table.bin
             peer/layout.txt
             peer/sdkconfig
