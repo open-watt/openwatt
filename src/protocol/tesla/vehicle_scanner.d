@@ -18,6 +18,7 @@ import protocol.ble.client;
 import protocol.ble.device;
 import protocol.ble.iface;
 import protocol.tesla.vehicle_codec;
+import protocol.tesla.vehicle_current;
 import protocol.tesla.vehicle_session;
 import protocol.tesla.vehicle_retry;
 import protocol.tesla.vehicle_device : vehicle_for;
@@ -135,6 +136,7 @@ nothrow @nogc:
             version (DebugTeslaScanner)
                 log.trace("registered VIN '", t[], "' -> hash [ ", cast(void[])hash[], " ]");
             DeviceBuilder builder = vehicle.edit();
+            // Tesla vehicles taper to 5A; the generic vehicle default of 6A is a J1772 EVSE floor.
             builder.constant("charge.control.min", Quantity!(int, ScaledUnits.ampere)(minimum_charge_amps));
             updated ~= VinEntry(String(t.move), hash, vehicle);
             foreach (ref existing; _vins[])
@@ -142,6 +144,7 @@ nothrow @nogc:
                 {
                     updated[$ - 1].retry = existing.retry;
                     updated[$ - 1].retry_key = existing.retry_key;
+                    updated[$ - 1].current = existing.current;
                     break;
                 }
         }
@@ -156,9 +159,6 @@ nothrow @nogc:
             if (session.scanner is this && !device_for_vin(session.vin))
                 session.destroy();
     }
-
-    // Tesla vehicles taper to 5A; the generic vehicle default of 6A is a J1772 EVSE floor.
-    enum minimum_charge_amps = 5;
 
     Device device_for_vin(const(char)[] vin)
     {
@@ -256,6 +256,19 @@ protected:
     }
 
 package:
+    version (unittest) void register(String vin, Device device)
+    {
+        _vins ~= VinEntry(vin, (ubyte[8]).init, device);
+    }
+
+    inout(ChargeCurrent)* charge_current(const(char)[] vin) inout pure
+    {
+        foreach (ref e; _vins[])
+            if (e.vin[] == vin)
+                return &e.current;
+        return null;
+    }
+
     const(VehicleRetryState)* retry_state(const(char)[] vin) const pure
     {
         const Secret key = _secret.get;
@@ -320,6 +333,7 @@ private:
         Device device;
         VehicleRetryState retry;
         ubyte[64] retry_key;
+        ChargeCurrent current;
     }
 
     ObjectRef!BaseInterface _iface;

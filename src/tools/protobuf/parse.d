@@ -67,6 +67,7 @@ struct ProtoField
     ProtoOption[] opts;
     bool repeated;
     bool optional;
+    ubyte oneof;
     ubyte reserved;
     uint id;
     ubyte wire_type;
@@ -239,12 +240,27 @@ ProtoMessage parse_message(ref string data)
         assert(false, "Expected 'message'");
     data = data[7..$];
     ProtoMessage r;
+    ubyte oneofs;
     r.name = data.take_identifier();
     data.expect('{');
     while (!data.check('}'))
     {
         if (data.starts_with_keyword("option", true))
             r.opts ~= data.parse_option(true);
+        else if (data.starts_with_keyword("oneof"))
+        {
+            data.expect("oneof");
+            data.take_identifier();
+            data.expect('{');
+            ++oneofs;
+            while (!data.check('}'))
+            {
+                ProtoField field = data.parse_field();
+                field.optional = true;
+                field.oneof = oneofs;
+                r.fields ~= field;
+            }
+        }
         else
             r.fields ~= data.parse_field();
     }
@@ -567,7 +583,7 @@ string generate_message(ref const ProtoMessage msg, uint syntax)
     result ~= "  this(this) @disable;\n";
     foreach (ref field; msg.fields)
         if (!field.reserved)
-            result ~= "  @FieldInfo(" ~ field.id.to_string() ~ ", " ~ field.wire_type.to_string() ~ ", " ~ field.logical_type.to_string() ~ ") " ~
+            result ~= "  @FieldInfo(" ~ field.id.to_string() ~ ", " ~ field.wire_type.to_string() ~ ", " ~ field.logical_type.to_string() ~ ", " ~ field.oneof.to_string() ~ ") " ~
             make_type_for(field) ~ " " ~ field.name ~ ";\n";
     result ~= "}\n\n";
     return result;
@@ -688,6 +704,15 @@ version (unittest)
         return field.optional
             && field.id == 16
             && field.make_type_for() == "ProtoOptional!(long)";
+    }());
+
+    static assert(() {
+        string data = "message M { int32 a = 1; oneof kind { int32 b = 2; int32 c = 3; } oneof other { int32 d = 4; } }";
+        ProtoMessage message = data.parse_message();
+        return message.fields.length == 4
+            && !message.fields[0].optional && message.fields[0].oneof == 0
+            && message.fields[1].optional && message.fields[1].oneof == 1
+            && message.fields[2].oneof == 1 && message.fields[3].oneof == 2;
     }());
 
     static assert(!valid_field_id(0));
