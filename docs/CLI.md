@@ -1068,7 +1068,8 @@ Radios differ in what they support. The NiceMCU 8720 V1 cannot scan, does not su
 `country`, and runs an access point on 2.4GHz only; see
 [its README](../platforms/rtl8720/boards/nicemcu-8720-v1/README.md#radio).
 
-On BL618, `monitor` captures only while no station or access point is in use.
+On BL618, `monitor` captures only while no station or access point is in use, and without a station
+the radio can run two access points. They share its four clients and must use the same channel.
 
 ### `/interface/wpan`
 

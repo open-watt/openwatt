@@ -209,7 +209,7 @@ protected:
         if (value == MACAddress.init || value.is_multicast)
             return "not a valid unicast hardware address";
         auto r = dyn_cast!BuiltinWiFi(radio);
-        if (r && r.running && r.drv_set_mac(_vif, value).failed)
+        if (r && r.running && r.holds(this, _vif) && r.drv_set_mac(_vif, value).failed)
             return "hardware address rejected by driver";
         _assigned_mac = value;
         _mac_pushed = false;
