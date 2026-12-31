@@ -27,6 +27,8 @@ with a password of 8 to 63 characters. WPA3 is not supported.
 - The access point serves up to four clients.
 - Without a station, the radio can run two access points on one channel. They
   share the four clients.
+- The access point accepts a station with `four-address` set, without a setting of
+  its own.
 - `monitor` captures raw frames, alone on `channel` or beside a station or access
   point on the network's channel. During a scan it follows the radio, and each frame
   carries the channel it was heard on.
