@@ -267,8 +267,10 @@ leaves the node running.
 
 ### `/ping`
 
-`/ping address=<IPv4|IPv6|MAC> [count=<count>] [iface=<interface>]` selects
-ICMP, ICMPv6 or 802.1ag loopback from the destination address. The default is
+`/ping address=<peer>[,<peer>...] [count=<count>] [iface=<interface>]` selects
+ICMP, ICMPv6 or 802.1ag loopback for each IPv4, IPv6 or Ethernet destination.
+A list probes all destinations concurrently and reports each separately.
+The count and interface apply to every peer. The default is
 four requests, one per second; `count=0` sends one request. Use address literals
 without ports. An IPv6 literal may carry a zone suffix naming an interface
 (`fe80::1%eth0`); a numeric zone is a host-stack interface index and is not an
@@ -278,6 +280,26 @@ available in builds using host networking.
 `iface` selects an Ethernet station for MAC ping. Without it, MAC requests go
 out through every running Ethernet station. MAC destinations must be unicast;
 use `/interface/ethernet/discover` for discovery.
+
+For raw IEEE 802.15.4, use `wpan:0002` for a short address or
+`wpan:02:11:22:33:44:55:66:77` for an EUI-64. With `iface=wpan1` the
+EUI-64 can omit `wpan:`. Without a selected WPAN interface, the same
+eight groups are an IPv6 address. An optional four-digit PAN ID
+precedes the address, as in `wpan:1234:0002`. Short addresses require
+either a PAN ID or an interface with a configured PAN. An EUI-64 without
+a PAN uses the broadcast PAN ID and still targets one device.
+
+Without `iface`, each eligible radio sends on its current channel. A PAN
+restricts sending to matching radios. Both ends need a local address of
+the selected width. Promiscuous or slaved radios do not participate.
+With an explicit interface, an omitted short-address PAN and its configured
+value identify the same target. Differently scoped entries remain distinct.
+If one radio goes offline or changes configuration, ping cancels all radios
+for that destination and reports their reply counts. Ctrl-C removes queued
+requests. Frames already on air cannot be recalled.
+Only a matching response within one second counts. On an interactive
+console, `count=0` keeps WPAN requests running until Ctrl-C. Use a
+positive count for the web console and API.
 
 For IP ping, `iface` constrains the selected route and receiving interface.
 It is required for IPv6 link-local/multicast and IPv4 multicast/broadcast
@@ -293,11 +315,12 @@ Group requests remain open after an error and report at most 64 distinct error
 sources per request.
 
 ```
-/ping address=192.0.2.1 count=3
+/ping address=192.0.2.1,192.0.2.2 count=3
 /ping address=2001:db8::1
 /ping address=fe80::1 iface=eth0
 /ping address=fe80::1%eth0
 /ping address=02:13:37:aa:bb:64 iface=eth0
+/ping iface=wpan1 address=wpan:0002,02:11:22:33:44:55:66:88 count=0
 ```
 
 ### `/log`
@@ -1098,8 +1121,17 @@ The BK7239N uses the calibrated transmit power for each channel and rejects chan
 | `cca` | read/write | boolean | `true` | Clear-channel assessment before each transmission. |
 
 ```text
-/interface/wpan/add name=wpan1 channel=15 promiscuous=yes
+/interface/wpan/add name=wpan1 channel=15 pan-id=0x1234 short-address=0x0001
+/ping address=wpan:1234:0002
 ```
+
+OpenWatt WPAN ping uses unencrypted 2006 data frames with PAN compression,
+matching source and destination address widths and no ACK request
+(frame control `0x9841` or `0xdc41`). The nine payload bytes are
+`3f 4f 57 50`, operation (`01` request or `02` reply), and a little-endian
+32-bit token. The responder swaps the addresses and returns the same token.
+A MAC acknowledgement alone never counts. Use this for reachability checks
+on a test PAN. A reply does not authenticate the sender.
 
 ### `/interface/wlan`
 
@@ -1183,7 +1215,7 @@ otherwise one to three presses each within `click-gap` of the last are a
 | Property | Values | Default | Description |
 | --- | --- | --- | --- |
 | `kind` | `capture`, `button`, `switch`, `light` | `capture` | What the line is. |
-| `gpio` | line number | required | The line. |
+| `gpio` | line number, or a list of up to three for a `light` | required | The line. Two lines make a red and green light and three a red, green and blue one, listed in that order and sharing one `active` level. Every other kind, and a `ws2812` light, takes one line. A line can belong to one binding only, except that `ws2812` lights share theirs. |
 | `chip` | controller index | `0` | The GPIO controller, on hosts with several (`/dev/gpiochipN`). Only `capture` reaches a controller other than `0`. |
 | `component` | component path | required except for `capture` | Where the component goes in `device`. |
 | `active` | `high`, `low` | `high` | The line level that means pressed or on. |
@@ -1191,12 +1223,16 @@ otherwise one to three presses each within `click-gap` of the last are a
 | `debounce` | duration | `30ms` for `button`, `0` otherwise | How long a level must hold. |
 | `hold` | duration | `1s` | Press duration that makes a `hold`. |
 | `click-gap` | duration | `300ms` | Longest gap between the presses of a multi-click. |
-| `drive` | `io`, `pwm`, `ws2812`, `rgb` | `io` | `io` switches a pin. `pwm` adds `level` when available. `ws2812` drives one pixel. `rgb` reserves three consecutive pins from `gpio` (R, G, B) with one polarity. Pins without PWM switch on for any nonzero value. |
+| `drive` | `io`, `ws2812` | `io` | `io` drives the light's own lines. `ws2812` drives one pixel of a chain on `gpio`. |
 | `index` | `0` to `15` | `0` | The light's pixel on a `ws2812` chain; several lights on one `gpio` share the chain. |
-| `pwm-channel` | read-only | | `hardware`, `software` or `none`. RGB reports the first active PWM channel in R, G, B order. |
+| `pwm-channel` | read-only | | `hardware`, `software` or `none`, for the first line that has a channel. |
 
-Both `rgb` and `ws2812` support `colour`, `indicate_colour`, `channels` and `rainbow`.
-RGB exposes `level` when at least one pin has PWM. WS2812 always exposes it.
+A light has `level` where the platform has PWM or the light is a WS2812 pixel. A line takes a PWM channel
+when it is first set between off and full, and keeps it until the binding restarts. If no channel is
+free, the line is on at any level above zero.
+
+A WS2812 pixel or a light with two or three lines also has `colour`, `indicate_colour`, `channels` and the
+`rainbow` effect. A red and green light shows blue as yellow.
 
 `capture` also reports `records`, `buckets`, `edge-rate`, `last-edge`,
 `backend`, `clock`, `stream-start` and `anchor-error` as status. A `button`'s `backend` is
@@ -1206,6 +1242,7 @@ every `debounce`.
 ```
 /binding/gpio add name=reset-button device=system component=panel.reset kind=button gpio=18 active=low
 /binding/gpio add name=power-led device=system component=panel.status kind=light gpio=16
+/binding/gpio add name=rgb-led device=system component=panel.rgb kind=light gpio=12,13,14 active=low
 /element/set element=system.panel.status.indicate value=blink
 ```
 
