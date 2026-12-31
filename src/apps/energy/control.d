@@ -92,6 +92,9 @@ nothrow @nogc:
     MonoTime last_on;
     float current_setpoint = float.nan;
 
+    bool can_drive() const pure
+        => setpoint_e ? (setpoint_e.access & Access.write) != 0 : enable_e !is null;
+
     ControlKind kind() const
     {
         if (kind_e)
