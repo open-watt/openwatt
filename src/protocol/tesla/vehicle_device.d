@@ -1,6 +1,5 @@
 module protocol.tesla.vehicle_device;
 
-import urt.meta : Alias;
 import urt.si.unit;
 import urt.string;
 import urt.time : SysTime;
@@ -26,21 +25,13 @@ nothrow @nogc:
 
 void register_vehicle_formats()
 {
-    foreach (i, ref f; vehicle_element_formats)
-    {
-        DataFormat fmt;
-        final switch (vehicle_element_types[i]) with (VehicleElementType)
-        {
-            case string_: fmt = data_format_of!String(); break;
-            case int_:    fmt = data_format_of!int(); break;
-            case bool_:   fmt = data_format_of!bool(); break;
-            case float_:  fmt = data_format_of!float(); break;
-            case time:    fmt = data_format_of!SysTime(); break;
-        }
-        if (vehicle_element_units[i] != none)
-            fmt = DataFormat(fmt.type, SeriesKind.held, vehicle_element_units[i]);
-        f = register_format(fmt);
-    }
+    vehicle_formats[Format.text] = register_value_format!String();
+    vehicle_formats[Format.flag] = register_value_format!bool();
+    vehicle_formats[Format.time] = register_value_format!SysTime();
+    foreach (i, unit; integer_units)
+        vehicle_formats[Format.integer + i] = register_format(DataFormat(ValueType.s32, SeriesKind.held, unit));
+    foreach (i, unit; number_units)
+        vehicle_formats[Format.number + i] = register_format(DataFormat(ValueType.f32, SeriesKind.held, unit));
 }
 
 Device vehicle_for(const(char)[] vin)
@@ -62,20 +53,54 @@ Device vehicle_for(const(char)[] vin)
 }
 
 
-private:
+package:
 
-enum VehicleElementType : ubyte
+template vehicle_element(string path)
 {
-    string_,
-    int_,
-    bool_,
-    float_,
-    time,
+    enum ubyte vehicle_element = cast(ubyte)vehicle_elements.find_first(path);
+    static assert(vehicle_element < vehicle_elements.length, "no vehicle element '" ~ path ~ "'");
 }
 
-enum element_id(string id) = Alias!(vehicle_elements.find_first(id));
+Element* find_vehicle_element(Device vehicle, ubyte element)
+    => vehicle.find_element(vehicle_elements[element][]);
 
-alias Type = VehicleElementType;
+// the unit the car reports in; an existing element may store another
+ScaledUnit vehicle_element_unit(ubyte element)
+{
+    Format format = vehicle_element_formats[element];
+    return format < Format.number ? integer_units[format - Format.integer] : number_units[format - Format.number];
+}
+
+
+private:
+
+enum Format : ubyte
+{
+    text,
+    flag,
+    time,
+    integer,
+    minutes,
+    percent,
+    volts,
+    amps,
+    watts,
+    kilowatts,
+    number,
+    celsius,
+    kilowatt_hours,
+    kilometres_per_hour,
+    kilometres,
+    degrees,
+    metres,
+    bar,
+}
+
+struct VehicleElement
+{
+    string path;
+    Format format;
+}
 
 struct VINInfo
 {
@@ -86,7 +111,18 @@ struct VINInfo
     int model_year;
 }
 
-__gshared FormatId[vehicle_elements.length] vehicle_element_formats;
+__gshared FormatId[Format.max + 1] vehicle_formats;
+
+static immutable ScaledUnit[Format.number - Format.integer] integer_units =
+[
+    ScaledUnit(), ScaledUnits.minute, ScaledUnits.percent, ScaledUnits.volt, ScaledUnits.ampere, ScaledUnits.watt, ScaledUnits.kilowatt,
+];
+
+static immutable ScaledUnit[Format.max + 1 - Format.number] number_units =
+[
+    ScaledUnit(), ScaledUnits.celsius, ScaledUnits.kilowatt_hour, ScaledUnits.kilometre_per_hour, ScaledUnits.kilometre, ScaledUnits.degree,
+    ScaledUnits.metre, ScaledUnits.bar,
+];
 
 static immutable vehicle_components = make_table!([
     "info", "DeviceInfo",
@@ -105,117 +141,126 @@ static immutable vehicle_components = make_table!([
     "tyres", "VehicleTyres",
 ]);
 
-static immutable vehicle_elements = make_table!([
-    "info.name",
-    "info.type",
-    "info.serial_number",
-    "info.manufacturer_name",
-    "info.manufacturer_id",
-    "info.model_name",
-    "info.manufacture_location",
-    "info.model_year",
-    "info.software_version",
-    "connected",
-    "last_seen",
-    "charging_state",
-    "minutes_to_full",
-    "charging.enabled",
-    "charging.target_soc",
-    "charging.scheduled",
-    "charging.schedule_time",
-    "charging.port_open",
-    "battery.soc",
-    "battery.usable_soc",
-    "battery.full_capacity",
-    "battery.capacity_confidence",
-    "charge.role",
-    "charge.flow",
-    "charge.circuit",
-    "charge.meter.voltage",
-    "charge.meter.current",
-    "charge.meter.power",
-    "charge.session.import",
-    "charge.meter.type",
-    "charge.control.kind",
-    "charge.control.direction",
-    "charge.control.unit",
-    "charge.control.min",
-    "charge.control.max",
-    "charge.control.step",
-    "charge.control.setpoint",
-    "hvac.power",
-    "hvac.state",
-    "hvac.mode",
-    "hvac.temperature",
-    "hvac.outside_temperature",
-    "hvac.target_temperature",
-    "hvac.passenger_target_temperature",
-    "hvac.min_temperature",
-    "hvac.max_temperature",
-    "hvac.fan_speed",
-    "hvac.preconditioning",
-    "hvac.defrost",
-    "hvac.climate_keeper_mode",
-    "hvac.battery.heating",
-    "access.locked",
-    "access.user_present",
-    "closures.driver_front",
-    "closures.passenger_front",
-    "closures.driver_rear",
-    "closures.passenger_rear",
-    "closures.trunk",
-    "closures.frunk",
-    "closures.charge_port",
-    "drive.gear",
-    "drive.speed",
-    "drive.power",
-    "drive.odometer",
-    "location.latitude",
-    "location.longitude",
-    "location.heading",
-    "location.accuracy",
-    "tyres.front_left.pressure",
-    "tyres.front_right.pressure",
-    "tyres.rear_left.pressure",
-    "tyres.rear_right.pressure",
-    "tyres.front_left.warning",
-    "tyres.front_right.warning",
-    "tyres.rear_left.warning",
-    "tyres.rear_right.warning",
-    "hvac.steering_wheel.heating_level",
-    "hvac.steering_wheel.heater",
-    "hvac.seats.front_left.heating_level",
-    "hvac.seats.front_right.heating_level",
-    "hvac.seats.rear_left.heating_level",
-    "hvac.seats.rear_center.heating_level",
-    "hvac.seats.rear_right.heating_level",
-    "hvac.seats.rear_left_back.heating_level",
-    "hvac.seats.rear_right_back.heating_level",
-    "hvac.seats.third_row_left.heating_level",
-    "hvac.seats.third_row_right.heating_level",
-    "hvac.seats.front_left.cooling_level",
-    "hvac.seats.front_right.cooling_level",
-    "charge.plugged",
-    "charge.session.start",
-]);
-
-static immutable VehicleElementType[vehicle_elements.length] vehicle_element_types =
+static immutable VehicleElement[] vehicle_element_rows =
 [
-    Type.string_, Type.string_, Type.string_, Type.string_, Type.string_, Type.string_,
-    Type.string_, Type.int_, Type.string_, Type.bool_, Type.time, Type.string_, Type.int_,
-    Type.bool_, Type.int_, Type.bool_, Type.int_, Type.bool_, Type.int_, Type.int_,
-    Type.float_, Type.float_, Type.string_, Type.string_, Type.string_, Type.int_, Type.int_, Type.int_, Type.float_, Type.string_,
-    Type.string_, Type.string_, Type.string_, Type.int_, Type.int_, Type.int_, Type.int_,
-    Type.bool_, Type.string_, Type.string_, Type.float_, Type.float_, Type.float_,
-    Type.float_, Type.float_, Type.float_, Type.int_, Type.bool_, Type.string_,
-    Type.string_, Type.bool_, Type.bool_, Type.bool_, Type.string_, Type.string_,
-    Type.string_, Type.string_, Type.string_, Type.string_, Type.string_, Type.string_,
-    Type.float_, Type.int_, Type.float_, Type.float_, Type.float_, Type.float_, Type.float_,
-    Type.float_, Type.float_, Type.float_, Type.float_, Type.bool_, Type.bool_, Type.bool_,
-    Type.bool_,
-    Type.int_, Type.bool_, Type.int_, Type.int_, Type.int_, Type.int_, Type.int_, Type.int_, Type.int_, Type.int_, Type.int_, Type.int_, Type.int_,
-    Type.bool_, Type.time,
+    VehicleElement("info.name", Format.text),
+    VehicleElement("info.type", Format.text),
+    VehicleElement("info.serial_number", Format.text),
+    VehicleElement("info.manufacturer_name", Format.text),
+    VehicleElement("info.manufacturer_id", Format.text),
+    VehicleElement("info.model_name", Format.text),
+    VehicleElement("info.manufacture_location", Format.text),
+    VehicleElement("info.model_year", Format.integer),
+    VehicleElement("info.software_version", Format.text),
+    VehicleElement("connected", Format.flag),
+    VehicleElement("last_seen", Format.time),
+    VehicleElement("charging_state", Format.text),
+    VehicleElement("minutes_to_full", Format.minutes),
+    VehicleElement("charging.enabled", Format.flag),
+    VehicleElement("charging.target_soc", Format.percent),
+    VehicleElement("charging.scheduled", Format.flag),
+    VehicleElement("charging.schedule_time", Format.integer),
+    VehicleElement("charging.port_open", Format.flag),
+    VehicleElement("battery.soc", Format.percent),
+    VehicleElement("battery.usable_soc", Format.percent),
+    VehicleElement("battery.full_capacity", Format.kilowatt_hours),
+    VehicleElement("battery.capacity_confidence", Format.number),
+    VehicleElement("charge.role", Format.text),
+    VehicleElement("charge.flow", Format.text),
+    VehicleElement("charge.circuit", Format.text),
+    VehicleElement("charge.meter.voltage", Format.volts),
+    VehicleElement("charge.meter.current", Format.amps),
+    VehicleElement("charge.meter.power", Format.watts),
+    VehicleElement("charge.session.import", Format.kilowatt_hours),
+    VehicleElement("charge.meter.type", Format.text),
+    VehicleElement("charge.control.kind", Format.text),
+    VehicleElement("charge.control.direction", Format.text),
+    VehicleElement("charge.control.unit", Format.text),
+    VehicleElement("charge.control.min", Format.amps),
+    VehicleElement("charge.control.max", Format.amps),
+    VehicleElement("charge.control.step", Format.amps),
+    VehicleElement("charge.control.setpoint", Format.amps),
+    VehicleElement("hvac.power", Format.flag),
+    VehicleElement("hvac.state", Format.text),
+    VehicleElement("hvac.mode", Format.text),
+    VehicleElement("hvac.temperature", Format.celsius),
+    VehicleElement("hvac.outside_temperature", Format.celsius),
+    VehicleElement("hvac.target_temperature", Format.celsius),
+    VehicleElement("hvac.passenger_target_temperature", Format.celsius),
+    VehicleElement("hvac.min_temperature", Format.celsius),
+    VehicleElement("hvac.max_temperature", Format.celsius),
+    VehicleElement("hvac.fan_speed", Format.integer),
+    VehicleElement("hvac.preconditioning", Format.flag),
+    VehicleElement("hvac.defrost", Format.text),
+    VehicleElement("hvac.climate_keeper_mode", Format.text),
+    VehicleElement("hvac.battery.heating", Format.flag),
+    VehicleElement("access.locked", Format.flag),
+    VehicleElement("access.user_present", Format.flag),
+    VehicleElement("closures.driver_front", Format.text),
+    VehicleElement("closures.passenger_front", Format.text),
+    VehicleElement("closures.driver_rear", Format.text),
+    VehicleElement("closures.passenger_rear", Format.text),
+    VehicleElement("closures.trunk", Format.text),
+    VehicleElement("closures.frunk", Format.text),
+    VehicleElement("closures.charge_port", Format.text),
+    VehicleElement("drive.gear", Format.text),
+    VehicleElement("drive.speed", Format.kilometres_per_hour),
+    VehicleElement("drive.power", Format.kilowatts),
+    VehicleElement("drive.odometer", Format.kilometres),
+    VehicleElement("location.latitude", Format.degrees),
+    VehicleElement("location.longitude", Format.degrees),
+    VehicleElement("location.heading", Format.degrees),
+    VehicleElement("location.accuracy", Format.metres),
+    VehicleElement("tyres.front_left.pressure", Format.bar),
+    VehicleElement("tyres.front_right.pressure", Format.bar),
+    VehicleElement("tyres.rear_left.pressure", Format.bar),
+    VehicleElement("tyres.rear_right.pressure", Format.bar),
+    VehicleElement("tyres.front_left.warning", Format.flag),
+    VehicleElement("tyres.front_right.warning", Format.flag),
+    VehicleElement("tyres.rear_left.warning", Format.flag),
+    VehicleElement("tyres.rear_right.warning", Format.flag),
+    VehicleElement("hvac.steering_wheel.heating_level", Format.integer),
+    VehicleElement("hvac.steering_wheel.heater", Format.flag),
+    VehicleElement("hvac.seats.front_left.heating_level", Format.integer),
+    VehicleElement("hvac.seats.front_right.heating_level", Format.integer),
+    VehicleElement("hvac.seats.rear_left.heating_level", Format.integer),
+    VehicleElement("hvac.seats.rear_center.heating_level", Format.integer),
+    VehicleElement("hvac.seats.rear_right.heating_level", Format.integer),
+    VehicleElement("hvac.seats.rear_left_back.heating_level", Format.integer),
+    VehicleElement("hvac.seats.rear_right_back.heating_level", Format.integer),
+    VehicleElement("hvac.seats.third_row_left.heating_level", Format.integer),
+    VehicleElement("hvac.seats.third_row_right.heating_level", Format.integer),
+    VehicleElement("hvac.seats.front_left.cooling_level", Format.integer),
+    VehicleElement("hvac.seats.front_right.cooling_level", Format.integer),
+    VehicleElement("charge.plugged", Format.flag),
+    VehicleElement("charge.session.start", Format.time),
 ];
+
+enum vehicle_element_paths = () {
+    string[vehicle_element_rows.length] paths;
+    foreach (i, ref row; vehicle_element_rows)
+        paths[i] = row.path;
+    return paths;
+}();
+
+static immutable vehicle_elements = make_table!vehicle_element_paths;
+
+static immutable Format[vehicle_elements.length] vehicle_element_formats = () {
+    Format[vehicle_elements.length] formats;
+    foreach (i, ref row; vehicle_element_rows)
+        formats[i] = row.format;
+    return formats;
+}();
+
+static immutable text_defaults = make_table!([
+    "info.type", "vehicle",
+    "charge.role", "connection",
+    "charge.flow", "consume",
+    "charge.control.kind", "continuous",
+    "charge.control.direction", "consume",
+    "charge.control.unit", "A",
+    "charge.meter.type", "single-phase",
+]);
 
 static immutable ubyte['Y' - '1' + 1] vin_year_ordinals =
 [
@@ -241,66 +286,37 @@ __gshared const String[12] nhtsa_element_ids = [
     StringLit!"info.electrification",
 ];
 
-enum none = ScaledUnit.init;
-
-static immutable ScaledUnit[vehicle_elements.length] vehicle_element_units =
-[
-    none, none, none, none, none, none, none, none, none, none, none, none, ScaledUnits.minute, none,
-    ScaledUnits.percent, none, none, none, ScaledUnits.percent, ScaledUnits.percent, ScaledUnits.kilowatt_hour,
-    none, none, none, none, ScaledUnits.volt, ScaledUnits.ampere, ScaledUnits.watt, ScaledUnits.kilowatt_hour, none, none, none, none,
-    ScaledUnits.ampere, ScaledUnits.ampere, ScaledUnits.ampere, ScaledUnits.ampere, none, none, none,
-    ScaledUnits.celsius, ScaledUnits.celsius, ScaledUnits.celsius, ScaledUnits.celsius, ScaledUnits.celsius,
-    ScaledUnits.celsius, none, none, none, none, none, none, none, none, none, none, none, none, none, none, none,
-    ScaledUnits.kilometre_per_hour, ScaledUnits.kilowatt, ScaledUnits.kilometre, ScaledUnits.degree,
-    ScaledUnits.degree, ScaledUnits.degree, ScaledUnits.metre, ScaledUnit(Pascal, 5), ScaledUnit(Pascal, 5),
-    ScaledUnit(Pascal, 5), ScaledUnit(Pascal, 5), none, none, none, none,
-    none, none, none, none, none, none, none, none, none, none, none, none, none,
-    none, none,
-];
-
-
-static assert(VehicleElementType.sizeof == 1);
 static assert(vehicle_components.length % 2 == 0);
-static assert(vehicle_elements.length == vehicle_element_types.length);
-static assert(vehicle_elements.length == vehicle_element_units.length);
+static assert(text_defaults.length % 2 == 0);
 
-bool materialise_vehicle(ref DeviceBuilder b, const(char)[] vin, bool changed)
+package bool materialise_vehicle(ref DeviceBuilder b, const(char)[] vin, bool changed)
 {
     Device vehicle = b.device;
     foreach (i; 0 .. vehicle_components.length / 2)
         ensure_component(b, vehicle, vehicle_components[i * 2][], vehicle_components[i * 2 + 1][], changed);
 
     foreach (i; 0 .. vehicle_elements.length)
-        define_element(b, vehicle, vehicle_elements[i][], vehicle_element_formats[i], changed);
+        define_element(b, vehicle, vehicle_elements[i][], vehicle_formats[vehicle_element_formats[i]], changed);
 
-    changed |= set_default(vehicle, vehicle_elements[element_id!"info.type"][], StringLit!"vehicle");
-    Element* serial = vehicle.find_element(vehicle_elements[element_id!"info.serial_number"][]);
-    if (serial && serial.record_update() == SysTime())
-    {
-        serial.value(vin.make_string());
-        changed = true;
-    }
-    changed |= set_default(vehicle, vehicle_elements[element_id!"charge.role"][], StringLit!"connection");
-    changed |= set_default(vehicle, vehicle_elements[element_id!"charge.flow"][], StringLit!"consume");
-    changed |= set_default(vehicle, vehicle_elements[element_id!"charge.circuit"][], vin.make_string());
-    changed |= set_default(vehicle, vehicle_elements[element_id!"charge.control.kind"][], StringLit!"continuous");
-    changed |= set_default(vehicle, vehicle_elements[element_id!"charge.control.direction"][], StringLit!"consume");
-    changed |= set_default(vehicle, vehicle_elements[element_id!"charge.control.unit"][], StringLit!"A");
-    changed |= set_default(vehicle, vehicle_elements[element_id!"charge.control.min"][], 6);
-    changed |= set_default(vehicle, vehicle_elements[element_id!"charge.control.step"][], 1);
-    changed |= set_default(vehicle, vehicle_elements[element_id!"charge.meter.type"][], StringLit!"single-phase");
+    foreach (i; 0 .. text_defaults.length / 2)
+        changed |= set_default(vehicle, text_defaults[i * 2][], text_defaults[i * 2 + 1]);
+    String vehicle_vin = vin.make_string();
+    changed |= set_default(vehicle, "info.serial_number", vehicle_vin);
+    changed |= set_default(vehicle, "charge.circuit", vehicle_vin);
+    changed |= set_default(vehicle, "charge.control.min", 6);
+    changed |= set_default(vehicle, "charge.control.step", 1);
 
     VINInfo vi = decode_vin(vin);
     if (vi.manufacturer_name)
-        changed |= set_default(vehicle, vehicle_elements[element_id!"info.manufacturer_name"][], vi.manufacturer_name);
+        changed |= set_default(vehicle, "info.manufacturer_name", vi.manufacturer_name);
     if (vi.manufacturer_id)
-        changed |= set_default(vehicle, vehicle_elements[element_id!"info.manufacturer_id"][], vi.manufacturer_id);
+        changed |= set_default(vehicle, "info.manufacturer_id", vi.manufacturer_id);
     if (vi.model_name)
-        changed |= set_default(vehicle, vehicle_elements[element_id!"info.model_name"][], vi.model_name);
+        changed |= set_default(vehicle, "info.model_name", vi.model_name);
     if (vi.manufacture_location)
-        changed |= set_default(vehicle, vehicle_elements[element_id!"info.manufacture_location"][], vi.manufacture_location);
+        changed |= set_default(vehicle, "info.manufacture_location", vi.manufacture_location);
     if (vi.model_year != 0)
-        changed |= set_default(vehicle, vehicle_elements[element_id!"info.model_year"][], vi.model_year);
+        changed |= set_default(vehicle, "info.model_year", vi.model_year);
     return changed;
 }
 
