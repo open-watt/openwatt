@@ -267,25 +267,28 @@ leaves the node running.
 
 ### `/ping`
 
-`/ping address=<IPv4|IPv6|MAC> [count=<count>] [iface=<interface>]` selects
-ICMP, ICMPv6 or 802.1ag loopback from the destination address. The default is
-four requests, one per second; `count=0` sends one request. Use address literals
-without ports. An IPv6 literal may carry a zone suffix naming an interface
-(`fe80::1%eth0`); a numeric zone is a host-stack interface index and is not an
-OpenWatt interface. IP ping requires the internal IP stack; MAC ping is also
-available in builds using host networking.
+`/ping address=<peer>[,<peer>...] [count=<count>] [iface=<interface>]` probes
+IPv4, IPv6 and MAC addresses. A list probes every peer at once and reports each
+separately. Tiny builds take one address. The default is four requests, one per
+second; `count=0` sends one request. Use address literals without ports. An IPv6
+literal may carry a zone suffix naming an interface (`fe80::1%eth0`); a numeric
+zone is a host-stack interface index and is not an OpenWatt interface. IP ping
+requires the internal IP stack; MAC ping is also available in builds using host
+networking.
 
-`iface` selects an Ethernet station for MAC ping. Without it, MAC requests go
-out through every running Ethernet station. MAC destinations must be unicast;
-use `/interface/ethernet/discover` for discovery.
+`iface` sends every request through one interface, and ping cancels if that
+interface goes offline or is removed. Without it, IP requests follow the routes
+and other requests go out through every running interface of the peer's kind.
 
-For IP ping, `iface` constrains the selected route and receiving interface.
-It is required for IPv6 link-local/multicast and IPv4 multicast/broadcast
-addresses; an IPv6 zone suffix selects the interface the same way, and the two
-must agree when both are given. The command cancels if the selected interface goes offline or is
-removed. Group requests accept up to 64 distinct unicast responders during
-one second; duplicates count once per request. Reply counts can exceed request
-counts when probing a group or sending MAC requests on several interfaces.
+MAC ping uses 802.1ag loopback. The destination must be unicast; use
+`/interface/ethernet/discover` for discovery.
+
+For IP ping, `iface` is required for IPv6 link-local/multicast and IPv4
+multicast/broadcast addresses; an IPv6 zone suffix selects the interface the
+same way, and the two must agree when both are given. Group requests accept up
+to 64 distinct unicast responders during one second; duplicates count once per
+request. Reply counts can exceed request counts when probing a group or sending
+through several interfaces.
 
 Correlated ICMP errors identify the reporting host/router and error code,
 with MTU or parameter pointer where applicable. Errors do not count as replies.
@@ -293,7 +296,7 @@ Group requests remain open after an error and report at most 64 distinct error
 sources per request.
 
 ```
-/ping address=192.0.2.1 count=3
+/ping address=192.0.2.1,192.0.2.2 count=3
 /ping address=2001:db8::1
 /ping address=fe80::1 iface=eth0
 /ping address=fe80::1%eth0
@@ -799,8 +802,8 @@ broadcast.
 Without `iface`, MAC ping requests go out every running Ethernet station.
 Each reply prints as `reply from <mac>: time=<rtt>`, with the
 responder's name appended when its LBR carried a Sender ID TLV. A summary of
-`<replies> replies for <sent> requests` closes the command, and Ctrl+C cancels
-it early.
+`<mac>: <replies> replies for <sent> requests` closes the command, and Ctrl+C
+cancels it early.
 
 `discover` broadcasts an OW address query from every running station and
 collects the reports, printing each responder's mac address and name followed

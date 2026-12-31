@@ -1055,11 +1055,15 @@ unittest
     scope(exit) free(session);
     size_t pending = _pending_pings.length;
     auto command = alloc!(InterfaceModule.MacPingState)(session, remote, 4, first);
-    assert(_pending_pings.length == pending + 1);
+    command.last_send = getTime();
+    command.update();
+    command.update();
+    assert(command.sent == 1 && _pending_pings.length == pending + 1);
     free(command);
     assert(_pending_pings.length == pending);
     command = alloc!(InterfaceModule.MacPingState)(session, remote, 4, first);
-    assert(command.subscribed);
+    command.update();
+    assert(command.subscribed && _pending_pings.length == pending + 1);
     first.disabled(true);
     assert(!command.subscribed && _pending_pings.length == pending);
     free(command);

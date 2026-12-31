@@ -2592,7 +2592,6 @@ nothrow @nogc:
                     iface.subscribe(&iface_state_change);
                     subscribed = true;
                 }
-                send_round();
             }
 
             ~this()
@@ -2611,12 +2610,16 @@ nothrow @nogc:
                 }
                 if (state != CommandCompletionState.in_progress)
                     return state;
-                if (getTime() - last_send >= 1.seconds)
+                if (!sent || getTime() - last_send >= 1.seconds)
                 {
                     cancel_round();
                     if (sent >= count)
                     {
-                        session.write_line(replies, " replies for ", sent, " requests");
+                        if (dst.family == AddressFamily.ipv4)
+                            session.write(dst._a.ipv4.addr);
+                        else static if (has!"inet6")
+                            session.write(dst._a.ipv6.addr, zone());
+                        session.write_line(": ", replies, " replies for ", sent, " requests");
                         state = CommandCompletionState.finished;
                     }
                     else
@@ -2645,6 +2648,14 @@ nothrow @nogc:
             uint replies;
             ushort seq;
             bool subscribed;
+
+            const(char)[] zone()
+            {
+                static if (has!"inet6")
+                    if (dst.family == AddressFamily.ipv6 && dst._a.ipv6.scope_id)
+                        return tconcat('%', iface.name);
+                return null;
+            }
 
             void cancel_round()
             {
@@ -2703,7 +2714,7 @@ nothrow @nogc:
             void on_reply(Addr)(Addr from, Duration rtt)
             {
                 ++replies;
-                session.write_line("reply from ", from, ": time=", rtt);
+                session.write_line("reply from ", from, zone(), ": time=", rtt);
             }
 
             void on_error_v4(IPAddr from, ubyte type, ubyte code, uint data)
@@ -2736,6 +2747,166 @@ nothrow @nogc:
                     default: session.write_line("ICMPv6 error from ", from, ": type=", type, " code=", code); break;
                 }
             }
+        }
+
+        version (Tiny) {} else
+        static if (has!"inet6")
+        unittest
+        {
+            import manager.base : CID, ObjectFlags;
+            import manager.console.session : StringSession;
+            import manager.expression : NamedArgument;
+            import protocol.ip.icmp : icmp_input, pending4 = test_pending_count;
+            import protocol.ip.icmp6 : icmp6_input, pending6 = test_pending_count;
+            import router.iface.packet : Packet, StackPacket, RawFrame, packet_free;
+            import urt.mem : free;
+            import urt.mem.temp : tconcat;
+            import urt.variant : Variant;
+
+            static class Link : EthernetStation
+            {
+                enum type_name = "ping-group-link";
+            nothrow @nogc:
+                uint sent;
+                align(4) ubyte[60] v4;
+                align(4) ubyte[80] v6;
+                ~this() {}
+                this(CID id, ObjectFlags flags = ObjectFlags.none)
+                {
+                    super(collection_type_info!Link, id, flags);
+                    _state = State.running;
+                    set_l2mtu(1500);
+                }
+                override void medium_tx(Packet* packet)
+                {
+                    auto data = cast(const(ubyte)[])packet.data;
+                    if (data.length == 60)
+                        v4[] = data;
+                    else if (data.length == 80)
+                        v6[] = data;
+                    ++sent;
+                    packet_free(packet);
+                }
+            }
+            auto link = Collection!Link().create("ping-dual");
+            auto local = IPAddr(192, 0, 2, 1), peer = IPAddr(192, 0, 2, 2);
+            auto local6 = IPv6AddrLit!"fe80::1", peer6 = IPv6AddrLit!"fe80::2";
+            auto a = Collection!IPAddress().create("ping-group-v4", ObjectFlags.none,
+                NamedArgument("address", IPNetworkAddress(local, 24)), NamedArgument("interface", cast(BaseInterface)link));
+            auto b = Collection!IPv6Address().create("ping-group-v6", ObjectFlags.none,
+                NamedArgument("address", IPv6NetworkAddress(local6, 64)), NamedArgument("interface", cast(BaseInterface)link));
+            auto route = Collection!IPRoute().create("ping-group-route", ObjectFlags.none,
+                NamedArgument("destination", IPNetworkAddress(peer, 32)),
+                NamedArgument("out-interface", cast(BaseInterface)link));
+            auto stack = &IPModule.module_state._stack;
+            scope(exit)
+            {
+                stack.forget_interface(link);
+                route.destroy();
+                b.destroy();
+                a.destroy();
+                link.destroy();
+            }
+            ubyte[6] mac = [2, 0, 0, 0, 0, 2];
+            assert(link.running && a && b && route);
+            assert(stack.route_lookup_v4_dst(peer).out_iface is link);
+            stack.neighbour_v4_cache.learn(peer, link, mac[]);
+            stack.neighbour_v6_cache.learn(peer6, link, mac[]);
+            InterfaceModule router;
+            auto console = alloc!Console(null, StringLit!"test.ping-group");
+            scope(exit) free(console);
+            console.register_command!(InterfaceModule.ping, "ping")("/", &router);
+            console.register_command!(InterfaceModule.ping_peer, "ping-peer")("/", &router);
+            auto session = console.createSession!StringSession();
+            scope(exit)
+            {
+                console.destroy_session(session);
+                Collection!Session().update_all();
+            }
+            Variant result;
+            enum prefix = "/ping iface=ping-dual address=192.0.2.2,";
+            assert(!console.execute(session, prefix ~ "invalid", result));
+            assert(!link.sent && !pending4() && !pending6());
+            session.clearOutput();
+            assert(!console.execute(session, tconcat(prefix, "fe80::2,fe80::2%", link.scope_id), result));
+            assert(!link.sent && session.getOutput().contains("duplicate ping destination"));
+            session.clearOutput();
+            auto command = console.execute(session, prefix ~ "fe80::2 count=3", result);
+            scope(exit) free(command);
+            assert(command);
+            assert(pending4() == 1);
+            assert(pending6() == 1);
+            assert(link.sent == 2);
+            assert(link.v4[20] == 8 && link.v6[40] == 128);
+            StackPacket packet;
+            auto ip = cast(IPv4Header*)link.v4.ptr;
+            ip.src = peer.b;
+            ip.dst = local.b;
+            link.v4[20] = 0;
+            link.v4[22 .. 24] = 0;
+            link.v4[22 .. 24] = nativeToBigEndian(internet_checksum(link.v4[20 .. $]));
+            packet.init!RawFrame(link.v4[]);
+            icmp_input(*stack, &packet.packet, link);
+            assert(!pending4() && pending6() == 1 && session.getOutput().contains("reply from 192.0.2.2"));
+            session.clearOutput();
+            auto ip6 = cast(IPv6Header*)link.v6.ptr;
+            ip6.src_addr = peer6;
+            ip6.dst_addr = local6;
+            link.v6[40] = 129;
+            link.v6[42 .. 44] = 0;
+            auto pseudo = pseudo_header_checksum_v6(ip6.src, ip6.dst, 40, IPProtocol.icmp6);
+            link.v6[42 .. 44] = nativeToBigEndian(internet_checksum(link.v6[40 .. $], pseudo));
+            packet.init!RawFrame(link.v6[]);
+            icmp6_input(*stack, &packet.packet, 40, link);
+            assert(!pending6() && session.getOutput().contains("reply from fe80::2"));
+            command.request_cancel();
+            assert(command.update() == CommandCompletionState.cancelled);
+            auto again = console.execute(session, prefix ~ "fe80::2 count=3", result);
+            scope(exit) free(again);
+            assert(again && pending4() && pending6());
+            again.request_cancel();
+            assert(again.update() == CommandCompletionState.cancelled);
+            assert(!pending4() && !pending6() && link.sent == 4);
+
+            // Tiny builds register ping_peer as /ping.
+            assert(!console.execute(session, "/ping-peer iface=ping-dual address=192.0.2.2,fe80::2", result));
+            assert(!pending4() && !pending6() && link.sent == 4);
+            auto one = console.execute(session, "/ping-peer iface=ping-dual address=192.0.2.2", result);
+            scope(exit) free(one);
+            assert(one && pending4() == 1 && link.sent == 5);
+            one.request_cancel();
+            assert(one.update() == CommandCompletionState.cancelled);
+
+            foreach (dst; [InetAddress(peer, 0), InetAddress(peer6, 0)])
+            {
+                session.clearOutput();
+                auto probe = alloc!PingState(stack, session, dst, 1, link);
+                scope(exit) free(probe);
+                probe.last_send = getTime();
+                assert(probe.update() == CommandCompletionState.in_progress && probe.sent == 1);
+                assert(probe.update() == CommandCompletionState.in_progress && probe.sent == 1);
+                probe.last_send -= 1.seconds;
+                assert(probe.update() == CommandCompletionState.finished);
+                assert(session.getOutput().contains(dst.family == AddressFamily.ipv4 ? "192.0.2.2: 0 replies for 1 requests" : "fe80::2: 0 replies for 1 requests"));
+            }
+
+            // One link-local address on two interfaces is two peers.
+            auto other = Collection!Link().create("ping-other");
+            scope(exit) other.destroy();
+            session.clearOutput();
+            foreach (i, l; [link, other])
+            {
+                auto probe = alloc!PingState(stack, session, InetAddress(peer6, 0, 0, l.scope_id), 1, l);
+                scope(exit) free(probe);
+                assert(probe.update() == CommandCompletionState.in_progress);
+                if (i == 0)
+                    probe.on_reply(peer6, 1.msecs);
+                probe.last_send -= 1.seconds;
+                assert(probe.update() == CommandCompletionState.finished);
+            }
+            assert(session.getOutput().contains("reply from fe80::2%ping-dual: time="));
+            assert(session.getOutput().contains("fe80::2%ping-dual: 1 replies for 1 requests"));
+            assert(session.getOutput().contains("fe80::2%ping-other: 0 replies for 1 requests"));
         }
 
         unittest
@@ -2771,7 +2942,7 @@ nothrow @nogc:
             IPStack stack;
             PingState command = alloc!PingState(&stack, session, InetAddress(IPAddr.loopback, 0), 4, link);
             scope(exit) free(command);
-            assert(command.subscribed && command.sent == 1);
+            assert(command.subscribed && command.update() == CommandCompletionState.in_progress && command.sent == 1);
             link.disabled(true);
             assert(!command.subscribed);
             link.destroy();
