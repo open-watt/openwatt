@@ -14,6 +14,7 @@ nothrow @nogc:
 abstract class WLANInterface : WLANBaseInterface
 {
     alias Properties = AliasSeq!(Prop!("bssid-filter",   bssid_filter,   "configuration"),
+                                 Prop!("four-address",   four_address,   "configuration"),
                                  Prop!("bssid",          bssid,          "configuration"),
                                  Prop!("rssi",           rssi,           "configuration"),
                                  Prop!("signal-quality", signal_quality, "configuration"));
@@ -39,6 +40,20 @@ nothrow @nogc:
         restart();
     }
 
+    final bool four_address() const pure
+        => _four_address;
+    final const(char)[] four_address(bool value)
+    {
+        if (value && !supports_four_address)
+            return "this radio can't send four-address frames";
+        if (_four_address == value)
+            return null;
+        _four_address = value;
+        mark_set!(typeof(this), "four-address")();
+        restart();
+        return null;
+    }
+
     MACAddress bssid() const
         => MACAddress();
 
@@ -48,6 +63,11 @@ nothrow @nogc:
     ubyte signal_quality() const
         => 0; // 0..100
 
+protected:
+    bool supports_four_address() const pure
+        => false;
+
 private:
     MACAddress _bssid_filter;
+    bool _four_address;
 }
