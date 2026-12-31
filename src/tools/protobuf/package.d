@@ -69,6 +69,136 @@ struct ProtoOptional(T)
     }
 }
 
+// walks one message; bytes borrows from the buffer
+struct ProtoReader
+{
+pure nothrow @nogc:
+
+    const(ubyte)[] buffer;
+    uint id;
+    WireType wire;
+    bool failed;
+    ulong value;
+    const(ubyte)[] bytes;
+
+    this(const(ubyte)[] buffer)
+    {
+        this.buffer = buffer;
+    }
+
+    bool next()
+    {
+        import urt.endian : littleEndianToNative;
+
+        if (failed || !buffer.length)
+            return false;
+
+        failed = true;
+        ulong tag;
+        ptrdiff_t taken = get_varint(buffer, tag);
+        ulong field_id = tag >> 3;
+        if (taken <= 0 || field_id == 0 || field_id > max_field_id)
+            return false;
+        buffer = buffer[taken .. $];
+        id = cast(uint)field_id;
+        wire = cast(WireType)(tag & 7);
+
+        switch (wire)
+        {
+            case WireType.varint:
+                taken = get_varint(buffer, value);
+                break;
+            case WireType.length_delimited:
+                taken = get_length_delimited(buffer, bytes);
+                break;
+            case WireType.fixed32:
+                if (buffer.length < 4)
+                    return false;
+                value = buffer[0 .. 4].littleEndianToNative!uint;
+                taken = 4;
+                break;
+            case WireType.fixed64:
+                if (buffer.length < 8)
+                    return false;
+                value = buffer[0 .. 8].littleEndianToNative!ulong;
+                taken = 8;
+                break;
+            default:
+                return false;
+        }
+        if (taken <= 0)
+            return false;
+        buffer = buffer[taken .. $];
+        failed = false;
+        return true;
+    }
+}
+
+// Fills its buffer from the end: write fields last to first, then close a message once its length is known.
+struct ProtoWriter
+{
+pure nothrow @nogc:
+
+    this(ubyte[] buffer)
+    {
+        _buffer = buffer;
+        _start = buffer.length;
+    }
+
+    const(ubyte)[] data() const
+        => _buffer[_start .. $];
+
+    size_t length() const
+        => _buffer.length - _start;
+
+    void raw(const(ubyte)[] value)
+    {
+        assert(value.length <= _start, "message too long");
+        size_t end = _start;
+        _start -= value.length;
+        _buffer[_start .. end] = value[];
+    }
+
+    void varint(uint id, ulong value)
+    {
+        put(value);
+        put(ulong(id) << 3 | WireType.varint);
+    }
+
+    void fixed32(uint id, uint value)
+    {
+        import urt.endian : nativeToLittleEndian;
+        ubyte[4] wire = value.nativeToLittleEndian;
+        raw(wire[]);
+        put(ulong(id) << 3 | WireType.fixed32);
+    }
+
+    void bytes(uint id, const(ubyte)[] value)
+    {
+        size_t mark = length;
+        raw(value);
+        close(id, mark);
+    }
+
+    // mark is the length before the message's own fields were written
+    void close(uint id, size_t mark)
+    {
+        put(length - mark);
+        put(ulong(id) << 3 | WireType.length_delimited);
+    }
+
+private:
+    ubyte[] _buffer;
+    size_t _start;
+
+    void put(ulong value)
+    {
+        ubyte[10] wire = void;
+        size_t taken = put_varint(wire[], value);
+        raw(wire[0 .. taken]);
+    }
+}
+
 size_t buffer_len(T)(ref const T msg) pure nothrow @nogc
 {
     static assert(is(typeof(T.syntax)), "T must be a protobuf message struct");
@@ -696,4 +826,40 @@ unittest
     SFixed64Message decoded_sfixed64;
     assert(proto_deserialise(sfixed64_wire[], decoded_sfixed64) == sfixed64_wire.length);
     assert(decoded_sfixed64.value == -2);
+}
+
+unittest
+{
+    static immutable ubyte[22] wire = [0x08, 0x96, 0x01, 0x12, 0x02, 0xAA, 0xBB, 0x1D, 1, 0, 0, 0x80, 0x21, 2, 0, 0, 0, 0, 0, 0, 0, 0x08];
+    ProtoReader reader = ProtoReader(wire[0 .. 21]);
+    assert(reader.next() && reader.id == 1 && reader.wire == WireType.varint && reader.value == 150);
+    assert(reader.next() && reader.id == 2 && reader.wire == WireType.length_delimited && reader.bytes == wire[5 .. 7]);
+    assert(reader.next() && reader.id == 3 && reader.wire == WireType.fixed32 && reader.value == 0x80000001);
+    assert(reader.next() && reader.id == 4 && reader.wire == WireType.fixed64 && reader.value == 2);
+    assert(!reader.next() && !reader.failed);
+
+    foreach (end; [1, 2, 4, 6, 10, 20, 22])
+    {
+        reader = ProtoReader(wire[0 .. end]);
+        while (reader.next()) {}
+        assert(reader.failed);
+        assert(!reader.next());
+    }
+    static immutable ubyte[2] group = [0x0B, 0x0C];
+    reader = ProtoReader(group[]);
+    assert(!reader.next() && reader.failed);
+}
+
+unittest
+{
+    ubyte[32] buffer;
+    ProtoWriter writer = ProtoWriter(buffer[]);
+    static immutable ubyte[2] payload = [0xAA, 0xBB];
+    writer.bytes(16, payload[]);
+    size_t mark = writer.length;
+    writer.fixed32(2, 0x04030201);
+    writer.varint(1, 300);
+    writer.close(3, mark);
+    static immutable ubyte[15] expected = [0x1A, 8, 0x08, 0xAC, 0x02, 0x15, 1, 2, 3, 4, 0x82, 0x01, 2, 0xAA, 0xBB];
+    assert(writer.data == expected[]);
 }

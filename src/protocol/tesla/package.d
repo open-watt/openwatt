@@ -15,9 +15,12 @@ import router.iface;
 static if (has!"tesla_vehicle")
 {
     import urt.meta.nullable;
+    import urt.string : make_table;
     import urt.time;
 
     import manager.console.session;
+    import manager.device;
+    import manager.element;
 
     import protocol.tesla.vehicle_codec;
     import protocol.tesla.vehicle_device : register_vehicle_formats;
@@ -158,7 +161,9 @@ nothrow @nogc:
 
     void vehicle_set_amps(Session session, TeslaVehicleSession vehicle, int amps)
     {
-        if (!vehicle.set_charging_amps(amps))
+        if (!vehicle.owns_charge_current)
+            session.write_line("charge current is not known yet, or was set at the car for this charge");
+        else if (!vehicle.set_charging_amps(amps))
             session.write_line("failed to send set_charging_amps");
         else
             session.writef("set_charging_amps({0}A) sent\n", amps);
@@ -171,26 +176,31 @@ nothrow @nogc:
             session.write_line("failed to send climate state request");
             return;
         }
-        ref const climate = vehicle.climate_state;
-        if (!vehicle.has_climate_state)
+        Device device = vehicle.scanner.device_for_vin(vehicle.vin);
+        if (!device || !vehicle.has_climate_state)
         {
             session.write_line("request sent - no cached climate state yet, response pending");
             return;
         }
-        if (climate.inside_temperature.present)
-            session.writef("inside_temperature: {0}C\n", climate.inside_temperature.value);
-        if (climate.outside_temperature.present)
-            session.writef("outside_temperature: {0}C\n", climate.outside_temperature.value);
-        if (climate.driver_temperature.present)
-            session.writef("driver_temperature: {0}C\n", climate.driver_temperature.value);
-        if (climate.passenger_temperature.present)
-            session.writef("passenger_temperature: {0}C\n", climate.passenger_temperature.value);
-        if (climate.fan_speed.present)
-            session.writef("fan_speed: {0}\n", climate.fan_speed.value);
-        if (climate.climate_on.present)
-            session.writef("climate_on: {0}\n", climate.climate_on.value);
-        if (climate.preconditioning.present)
-            session.writef("preconditioning: {0}\n", climate.preconditioning.value);
+        static immutable lines = make_table!([
+            "inside_temperature: {0}C\n", "hvac.temperature",
+            "outside_temperature: {0}C\n", "hvac.outside_temperature",
+            "driver_temperature: {0}C\n", "hvac.target_temperature",
+            "passenger_temperature: {0}C\n", "hvac.passenger_target_temperature",
+            "fan_speed: {0}\n", "hvac.fan_speed",
+            "climate_on: {0}\n", "hvac.power",
+            "preconditioning: {0}\n", "hvac.preconditioning",
+        ]);
+        for (size_t i = 0; i < lines.length; i += 2)
+        {
+            Element* element = device.find_element(lines[i + 1][]);
+            if (!element || !element.has_value)
+                continue;
+            if (element.value.isBool)
+                session.writef(lines[i][], element.value.asBool);
+            else
+                session.writef(lines[i][], cast(float)element.value.asQuantity!double().value);
+        }
         session.write_line("(refresh requested - values above are last cached)");
     }
 

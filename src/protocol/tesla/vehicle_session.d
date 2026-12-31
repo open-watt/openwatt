@@ -28,7 +28,9 @@ import protocol.ble.device;
 import protocol.ble.iface;
 import protocol.tesla.vehicle_codec;
 import protocol.tesla.vehicle_crypto;
+import protocol.tesla.vehicle_current;
 import protocol.tesla.vehicle_scanner;
+import protocol.tesla.vehicle_telemetry;
 public import protocol.tesla.vehicle_retry;
 
 import router.iface;
@@ -87,42 +89,56 @@ nothrow @nogc:
     final bool has_charge_state() const pure => _has_charge_state;
     final bool has_climate_state() const pure => _has_climate_state;
     final ref const(TeslaChargeState) charge_state() const pure => _charge_state;
-    final ref const(TeslaClimateState) climate_state() const pure => _climate_state;
 
+    // one at a time: replies carry no sample time, so an overtaken one would pass for a change at the car
     bool refresh_charge_state()
-        => send_signed_action(TeslaDomain.infotainment, build_action_get_charge_state()[], VehicleCommandKind.get_charge_state);
+        => charge_reply_deadline() <= getTime() && send_command(VehicleCommandKind.get_charge_state);
 
     bool refresh_climate_state()
-        => send_signed_action(TeslaDomain.infotainment, build_action_get_climate_state()[], VehicleCommandKind.get_climate_state);
+        => send_command(VehicleCommandKind.get_climate_state);
 
     bool refresh_vehicle_state()
     {
         if (!select_vehicle_category(getTime()))
             return false;
-        bool sent = send_signed_action(TeslaDomain.infotainment, build_action_get_vehicle_category(_vehicle_category)[], VehicleCommandKind.get_vehicle_state);
+        bool sent = send_command(VehicleCommandKind.get_vehicle_state, _vehicle_category);
         if (sent)
             _vehicle_category = (_vehicle_category + 1) % 4;
         return sent;
     }
 
     final bool charging_start()
-        => send_signed_action(TeslaDomain.infotainment, build_action_charging_start_stop(true)[], VehicleCommandKind.charging_start);
+        => send_command(VehicleCommandKind.charging_start);
     final bool charging_stop()
-        => send_signed_action(TeslaDomain.infotainment, build_action_charging_start_stop(false)[], VehicleCommandKind.charging_stop);
+        => send_command(VehicleCommandKind.charging_stop);
+
+    // Not ours until this session has read the car's own setting, nor while the user's holds.
+    final bool owns_charge_current()
+    {
+        const(ChargeCurrent)* current = _scanner ? _scanner.charge_current(name[]) : null;
+        return _has_charge_current && current && !current.overridden;
+    }
 
     final bool set_charging_amps(int amps)
-        => send_signed_action(TeslaDomain.infotainment, build_action_set_charging_amps(amps)[], VehicleCommandKind.set_charging_amps);
+    {
+        if (!owns_charge_current)
+            return false;
+        if (!send_command(VehicleCommandKind.set_charging_amps, amps))
+            return false;
+        _scanner.charge_current(name[]).command(amps, getTime());
+        return true;
+    }
 
     final bool climate_power(bool enabled)
-        => send_signed_action(TeslaDomain.infotainment, build_action_climate_power(enabled)[], VehicleCommandKind.climate_power);
+        => send_command(VehicleCommandKind.climate_power, 0, enabled);
 
     final bool climate_temperature(float celsius)
-        => send_signed_action(TeslaDomain.infotainment, build_action_climate_temperature(celsius, celsius)[], VehicleCommandKind.climate_temperature);
+        => send_command(VehicleCommandKind.climate_temperature, 0, false, celsius);
 
     final bool schedule_charging(bool enabled, TimeOfDay start)
     {
         int minutes_after_midnight = cast(int)start.hour * 60 + start.minute;
-        return send_signed_action(TeslaDomain.infotainment, build_action_schedule_charging(enabled, minutes_after_midnight)[], VehicleCommandKind.schedule_charging);
+        return send_command(VehicleCommandKind.schedule_charging, minutes_after_midnight, enabled);
     }
 
     final MonoTime last_seen() const pure
@@ -253,7 +269,6 @@ protected:
         _rx_handle = 0;
         _rx_buffer.clear();
         _aes_key[] = 0;
-        _vehicle_pubkey[] = 0;
         _epoch[] = 0;
         _routing_address[] = 0;
         _request_uuid[] = 0;
@@ -261,8 +276,8 @@ protected:
         _vehicle_category = 0;
         _pending_commands[] = PendingCommand.init;
         _charge_state = TeslaChargeState.init;
-        _climate_state = TeslaClimateState.init;
         _has_charge_state = false;
+        _has_charge_current = false;
         _has_climate_state = false;
         _last_poll_time = MonoTime.init;
         _last_climate_poll_time = MonoTime.init;
@@ -382,6 +397,8 @@ private:
     enum Duration vehicle_poll_interval = 15.seconds;
 
     Device _control_device;
+    enum uint charge_state_field = 3;
+
     TeslaVehicleScanner _scanner;
     MACAddress _peer;
     BLEClient _client;
@@ -413,15 +430,24 @@ private:
     Element* _hvac_power;
     Element* _hvac_target_temperature;
 
-    MonoTime next_poll_time() const
+    MonoTime next_poll_time(MonoTime now) const
     {
         import urt.util : min, max;
-        MonoTime charge = max(_last_poll_time + poll_interval_for_state(), retry_time(VehicleCommandKind.get_charge_state));
+        MonoTime charge = max(_last_poll_time + poll_interval_for_state(now), max(charge_reply_deadline(), retry_time(VehicleCommandKind.get_charge_state)));
         MonoTime climate = max(_last_climate_poll_time + climate_poll_interval, retry_time(VehicleCommandKind.get_climate_state));
         MonoTime vehicle = MonoTime(ulong.max);
         foreach (ubyte category; 0 .. 4)
             vehicle = min(vehicle, max(_last_vehicle_poll_time + vehicle_poll_interval, retry_time(VehicleCommandKind.get_vehicle_state, category)));
         return min(charge, min(climate, vehicle));
+    }
+
+    // when to give up on the charge query in flight, or the past if there is none
+    MonoTime charge_reply_deadline() const pure
+    {
+        foreach (ref pending; _pending_commands)
+            if (pending.active && pending.kind == VehicleCommandKind.get_charge_state)
+                return pending.sent_at + pending_command_timeout;
+        return MonoTime();
     }
 
     MonoTime retry_time(VehicleCommandKind kind, ubyte category = 0) const
@@ -450,7 +476,7 @@ private:
         final switch (kind)
         {
             case PollKind.none: return false;
-            case PollKind.charge: return retry_time(VehicleCommandKind.get_charge_state) <= now;
+            case PollKind.charge: return charge_reply_deadline() <= now && retry_time(VehicleCommandKind.get_charge_state) <= now;
             case PollKind.climate: return retry_time(VehicleCommandKind.get_climate_state) <= now;
             case PollKind.vehicle: return select_vehicle_category(now);
         }
@@ -463,7 +489,7 @@ private:
             kind = _retry_poll = PollKind.none;
         if (kind == PollKind.none)
         {
-            if (now - _last_poll_time >= poll_interval_for_state() && poll_available(PollKind.charge, now))
+            if (now - _last_poll_time >= poll_interval_for_state(now) && poll_available(PollKind.charge, now))
                 kind = PollKind.charge;
             else if (now - _last_climate_poll_time >= climate_poll_interval && poll_available(PollKind.climate, now))
                 kind = PollKind.climate;
@@ -474,7 +500,7 @@ private:
         bool sent;
         final switch (kind)
         {
-            case PollKind.none: return next_poll_time();
+            case PollKind.none: return next_poll_time(now);
             case PollKind.charge:
                 sent = refresh_charge_state();
                 if (sent)
@@ -493,7 +519,7 @@ private:
         }
         _retry_poll = sent ? PollKind.none : kind;
         if (sent)
-            return next_poll_time();
+            return next_poll_time(now);
 
         MonoTime expiry = MonoTime(ulong.max);
         foreach (ref pending; _pending_commands)
@@ -532,8 +558,11 @@ private:
             schedule_poll(getTime());
     }
 
-    Duration poll_interval_for_state() const pure
+    Duration poll_interval_for_state(MonoTime now) const
     {
+        const(ChargeCurrent)* current = _scanner ? _scanner.charge_current(name[]) : null;
+        if (current && current.echo_pending(now))
+            return poll_charging;
         if (_has_charge_state && _charge_state.charging_state.present)
         {
             int state = charging_state_kind(_charge_state.charging_state.value);
@@ -558,7 +587,7 @@ private:
         _hvac_target_temperature = vehicle.find_element("hvac.target_temperature");
 
         subscribe_vehicle_control(vehicle, _charging_enabled);
-        subscribe_vehicle_control(vehicle, _charging_amps);
+        subscribe_vehicle_control(vehicle, _charging_amps, charge_current_access());
         subscribe_vehicle_control(vehicle, _hvac_power);
         subscribe_vehicle_control(vehicle, _hvac_target_temperature);
         _control_device = vehicle;
@@ -581,11 +610,14 @@ private:
         _control_device = null;
     }
 
-    void subscribe_vehicle_control(Device vehicle, Element* element)
+    Access charge_current_access()
+        => owns_charge_current ? Access.read_write : Access.read;
+
+    void subscribe_vehicle_control(Device vehicle, Element* element, Access access = Access.read_write)
     {
         if (!element)
             return;
-        vehicle.attach_binding(this, element, Access.read_write);
+        vehicle.attach_binding(this, element, access);
         element.subscribe(&vehicle_control_change);
     }
 
@@ -618,7 +650,6 @@ private:
     }
 
     ubyte[16] _aes_key;
-    ubyte[65] _vehicle_pubkey;
     ubyte[64] _signer_pubkey;
     enum ubyte auth_failure_limit = 3;
     ubyte _auth_failures;
@@ -631,6 +662,8 @@ private:
     enum max_pending_commands = 8;
     enum Duration pending_command_timeout = 15.seconds;
     enum size_t max_frame_size = 16 * 1024;
+    enum size_t max_request_size = 256;
+    enum size_t max_action_size = 32;
 
     struct PendingCommand
     {
@@ -645,8 +678,8 @@ private:
     PendingCommand[max_pending_commands] _pending_commands;
 
     TeslaChargeState _charge_state;
-    TeslaClimateState _climate_state;
     bool _has_charge_state;
+    bool _has_charge_current;
     bool _has_climate_state;
     ubyte _vehicle_category;
 
@@ -664,40 +697,39 @@ private:
         restart();
     }
 
-    // NFC authorises the unsigned AddKey request.
-    bool send_add_key_request()
+    const(ubyte)[] signer_public_key()
     {
         Secret secret = _scanner.secret;
         if (!secret)
-            return false;
-        const(ubyte)[] pub = secret.public_key_raw;
-        if (pub.length != 64)
-        {
-            log.error("secret public key not available (Secret kind != ec_p256 or not loaded)");
-            return false;
-        }
+            return null;
+        const(ubyte)[] key = secret.public_key_raw;
+        if (key.length == 64)
+            return key;
+        log.error("secret public key not available (Secret kind != ec_p256 or not loaded)");
+        return null;
+    }
 
-        Array!ubyte msg = build_add_key_request(pub);
-        return write_tesla_frame(msg[]);
+    // NFC authorises the unsigned AddKey request.
+    bool send_add_key_request()
+    {
+        const(ubyte)[] key = signer_public_key();
+        if (!key)
+            return false;
+
+        ubyte[max_request_size] buffer = void;
+        ProtoWriter message = ProtoWriter(buffer[]);
+        write_add_key_request(message, key);
+        return write_tesla_frame(message);
     }
 
     // Tesla BLE frames are length-prefixed and may exceed the ATT payload.
-    bool write_tesla_frame(const(ubyte)[] payload)
+    bool write_tesla_frame(ref ProtoWriter message)
     {
-        if (payload.length > 0xFFFF)
-        {
-            log.error("Tesla message too large: ", payload.length, " bytes");
-            return false;
-        }
-
-        Array!ubyte framed;
-        framed.reserve(2 + payload.length);
-        framed ~= cast(ubyte)(payload.length >> 8);
-        framed ~= cast(ubyte)(payload.length & 0xFF);
-        framed ~= payload;
-
         version (DebugTeslaSession)
-            log.trace("TX ", payload.length, " bytes to handle ", _tx_handle);
+            log.trace("TX ", message.length, " bytes to handle ", _tx_handle);
+
+        ubyte[2] header = [cast(ubyte)(message.length >> 8), cast(ubyte)message.length];
+        message.raw(header[]);
 
         ushort mtu = _client.att_mtu;
         if (mtu <= 3)
@@ -706,13 +738,13 @@ private:
             return false;
         }
         size_t max_write = mtu - 3;
-        const(ubyte)[] rem = framed[];
+        const(ubyte)[] rem = message.data;
         while (rem.length)
         {
             size_t n = rem.length > max_write ? max_write : rem.length;
             if (!_client.write(_tx_handle, rem[0 .. n], true, n == rem.length ? &write_complete : null))
             {
-                log.error("BLE write failed at offset ", framed.length - rem.length);
+                log.error("BLE write failed at offset ", message.length - rem.length);
                 return false;
             }
             rem = rem[n .. $];
@@ -723,19 +755,9 @@ private:
     // The fresh request UUID is the SessionInfo HMAC challenge.
     bool send_session_info_request(TeslaDomain domain)
     {
-        Secret secret = _scanner.secret;
-        if (!secret)
+        const(ubyte)[] key = signer_public_key();
+        if (!key)
             return false;
-        const(ubyte)[] pub_xy = secret.public_key_raw;
-        if (pub_xy.length != 64)
-        {
-            log.error("secret public key not available (Secret kind != ec_p256 or not loaded)");
-            return false;
-        }
-
-        ubyte[65] sec1 = void;
-        sec1[0] = 0x04;
-        sec1[1 .. 65] = pub_xy[];
 
         if (!_routing_seeded)
         {
@@ -745,9 +767,11 @@ private:
         crypto_random_bytes(_request_uuid[]);
         _info_domain = domain;
 
-        Array!ubyte msg = build_session_info_request(domain, sec1[], _routing_address[], _request_uuid[]);
+        ubyte[max_request_size] buffer = void;
+        ProtoWriter message = ProtoWriter(buffer[]);
+        write_session_info_request(message, domain, key, _routing_address[], _request_uuid[]);
         _last_request_time = getTime();
-        return write_tesla_frame(msg[]);
+        return write_tesla_frame(message);
     }
 
     // Frames may span multiple ATT notifications.
@@ -973,7 +997,6 @@ private:
         _signer_pubkey[] = _scanner.secret.public_key_raw;
 
         // Controls use INFOTAINMENT, not the VCSEC pairing session.
-        _vehicle_pubkey[] = info.public_key[];
         _epoch[] = info.epoch[];
         _counter = info.counter;
         _epoch_start = getTime() - info.clock_time.seconds;
@@ -1010,42 +1033,21 @@ private:
         if (payload.length == 0)
             return;
 
-        TeslaCommandResponse response;
-        if (!decode_carserver_response(payload, response))
+        CommandResponse response;
+        if (!decode_carserver_response(payload, response) || !read_vehicle_data(response.vehicle_data, false))
         {
             log.warning("failed to decode CarServer.Response for VIN '", name[], "'");
             return;
         }
 
-        if (response.action_status.present)
+        if (response.has_status && response.result != 0)
         {
-            ref status = response.action_status.value;
-            if (status.result.present && status.result.value != 0)
-            {
-                const(char)[] reason = "Vehicle rejected action";
-                if (status.result_reason.present && status.result_reason.value.plain_text.present)
-                    reason = status.result_reason.value.plain_text.value[];
-                log.warning("vehicle rejected ", vehicle_command_names[cast(size_t)kind], " for VIN '", name[], "': ", reason);
-                record_failure(kind, category, reason, false);
-                return;
-            }
-
-            if (VehicleRetryState* retry = retry_state())
-            {
-                retry.succeeded(VehicleRetryState.index(kind, category));
-                retry.succeeded(0);
-                write_status();
-            }
-
-            bool query = kind == VehicleCommandKind.get_charge_state || kind == VehicleCommandKind.get_climate_state || kind == VehicleCommandKind.get_vehicle_state;
-            if (!query)
-            {
-                log.info("vehicle accepted ", vehicle_command_names[cast(size_t)kind], " for VIN '", name[], "'");
-                return;
-            }
+            const(char)[] reason = response.reason.length ? response.reason : "Vehicle rejected action";
+            log.warning("vehicle rejected ", vehicle_command_names[cast(size_t)kind], " for VIN '", name[], "': ", reason);
+            record_failure(kind, category, reason, false);
+            return;
         }
-
-        if (!response.vehicle_data.present)
+        if (!response.has_status && !response.has_vehicle_data)
             return;
 
         if (VehicleRetryState* retry = retry_state())
@@ -1055,37 +1057,45 @@ private:
             write_status();
         }
 
-        ref data = response.vehicle_data.value;
-        if (data.charge_state.present)
-        {
-            move(data.charge_state.value, _charge_state);
-            _has_charge_state = true;
-            publish_charge_state(_charge_state);
-        }
+        bool query = kind == VehicleCommandKind.get_charge_state || kind == VehicleCommandKind.get_climate_state || kind == VehicleCommandKind.get_vehicle_state;
+        if (response.has_status && !query)
+            log.info("vehicle accepted ", vehicle_command_names[cast(size_t)kind], " for VIN '", name[], "'");
+        else
+            read_vehicle_data(response.vehicle_data, true);
+    }
 
-        if (data.climate_state.present)
+    // A reply is checked whole before any of it is published.
+    bool read_vehicle_data(const(ubyte)[] data, bool publish)
+    {
+        ProtoReader reader = ProtoReader(data);
+        while (reader.next())
         {
-            move(data.climate_state.value, _climate_state);
-            _has_climate_state = true;
-            publish_climate_state(_climate_state);
-        }
+            if (reader.wire != WireType.length_delimited)
+                continue;
+            if (reader.id == charge_state_field)
+            {
+                TeslaChargeState charge;
+                if (proto_deserialise(reader.bytes, charge) != reader.bytes.length)
+                    return false;
+                if (!publish)
+                    continue;
+                move(charge, _charge_state);
+                _has_charge_state = true;
+                publish_charge_state(_charge_state);
+                continue;
+            }
 
-        if (data.drive_state.present)
-        {
-            publish_drive_state(data.drive_state.value);
+            Telemetry telemetry;
+            if (!telemetry.decode(reader.id, reader.bytes))
+                return false;
+            if (!publish)
+                continue;
+            if (reader.id == TelemetryGroup.climate)
+                _has_climate_state = true;
+            if (Device vehicle = vehicle_for_update())
+                telemetry.publish(vehicle, getSysTime(), &vehicle_control_change);
         }
-        if (data.location_state.present)
-        {
-            publish_location_state(data.location_state.value);
-        }
-        if (data.closures_state.present)
-        {
-            publish_closures_state(data.closures_state.value);
-        }
-        if (data.tire_pressure_state.present)
-        {
-            publish_tire_pressure_state(data.tire_pressure_state.value);
-        }
+        return !reader.failed;
     }
 
     PendingCommand* reserve_pending_command(const(ubyte)[] uuid, const(ubyte)[] request_tag, VehicleCommandKind kind)
@@ -1137,18 +1147,13 @@ private:
 
     void publish_charge_state(ref const TeslaChargeState cs)
     {
-        Device v = _scanner.device_for_vin(name[]);
+        Device v = vehicle_for_update();
         if (v is null)
             return;
 
         SysTime now = getSysTime();
-        v.write_element("connected", true, now);
-        v.write_element("last_seen", now, now);
-
-        if (cs.battery_level.present)
-            v.write_element("battery.soc", Quantity!(int, Percent)(cs.battery_level.value), now);
-        if (cs.usable_battery_level.present)
-            v.write_element("battery.usable_soc", Quantity!(int, Percent)(cs.usable_battery_level.value), now);
+        publish_integer(v, "battery.soc", cs.battery_level, now);
+        publish_integer(v, "battery.usable_soc", cs.usable_battery_level, now);
 
         int state = cs.charging_state.present ? charging_state_kind(cs.charging_state.value) : 0;
         if (cs.charging_state.present)
@@ -1164,10 +1169,8 @@ private:
             else if (state == 2 || state == 7)
                 v.write_element("charging.enabled", false, now, &vehicle_control_change);
         }
-        if (cs.minutes_to_full_charge.present)
-            v.write_element("minutes_to_full", Quantity!(int, Minute)(cs.minutes_to_full_charge.value), now);
-        if (cs.charge_limit_soc.present)
-            v.write_element("charging.target_soc", Quantity!(int, Percent)(cs.charge_limit_soc.value), now);
+        publish_integer(v, "minutes_to_full", cs.minutes_to_full_charge, now);
+        publish_integer(v, "charging.target_soc", cs.charge_limit_soc, now);
         if (cs.scheduled_charging_pending.present)
             v.write_element("charging.scheduled", cs.scheduled_charging_pending.value, now);
         if (cs.scheduled_charging_start_time_minutes.present)
@@ -1178,20 +1181,30 @@ private:
             v.write_element("closures.charge_port", closure_name(cs.charge_port_open.value), now);
         }
 
-        if (cs.charger_voltage.present)
-            v.write_element("charge.meter.voltage", Quantity!(int, ScaledUnits.volt)(cs.charger_voltage.value), now);
-        if (cs.charger_actual_current.present)
-            v.write_element("charge.meter.current", Quantity!(int, ScaledUnits.ampere)(cs.charger_actual_current.value), now);
+        publish_integer(v, "charge.meter.voltage", cs.charger_voltage, now);
+        publish_integer(v, "charge.meter.current", cs.charger_actual_current, now);
         if (cs.charger_power.present)
             v.write_element("charge.meter.power", Quantity!(int, ScaledUnits.watt)(cs.charger_power.value * 1000), now);
         else if (Element* power = v.find_element("charge.meter.power"))
             power.invalidate(now);
         publish_session(v, cs, state, now);
 
-        if (cs.charge_current_request_max.present)
-            v.write_element("charge.control.max", Quantity!(int, ScaledUnits.ampere)(cs.charge_current_request_max.value), now);
+        publish_integer(v, "charge.control.max", cs.charge_current_request_max, now);
+        if (ChargeCurrent* current = _scanner.charge_current(name[]))
+        {
+            bool overridden = current.overridden;
+            current.track_charge(state, cs.charge_energy_added.present ? cs.charge_energy_added.value : float.nan);
+            if (cs.charging_amps.present)
+            {
+                current.observe(cs.charging_amps.value, cs.charge_current_request_max.present ? cs.charge_current_request_max.value : -1, getTime());
+                _has_charge_current = true;
+            }
+            if (current.overridden != overridden)
+                log.info(overridden ? "charge current is ours to set again" : "charge current set at the car, kept for this charge");
+        }
         if (cs.charging_amps.present)
             v.write_element("charge.control.setpoint", Quantity!(int, ScaledUnits.ampere)(cs.charging_amps.value), now, &vehicle_control_change);
+        v.set_binding_access(this, _charging_amps, charge_current_access());
     }
 
     // charge_energy_added counts from plug-in, so it is the session's import
@@ -1216,156 +1229,12 @@ private:
         v.write_element("charge.session.import", Quantity!(float, KilowattHour)(kwh), now);
     }
 
-    void publish_climate_state(ref const TeslaClimateState climate)
+    static void publish_integer(Device v, const(char)[] path, ref const ProtoOptional!int field, SysTime now)
     {
-        Device v = _scanner.device_for_vin(name[]);
-        if (v is null)
+        if (!field.present)
             return;
-
-        SysTime now = getSysTime();
-        v.write_element("connected", true, now);
-        v.write_element("last_seen", now, now);
-        if (climate.inside_temperature.present)
-            v.write_element("hvac.temperature", Quantity!(float, Celsius)(climate.inside_temperature.value), now);
-        if (climate.outside_temperature.present)
-            v.write_element("hvac.outside_temperature", Quantity!(float, Celsius)(climate.outside_temperature.value), now);
-        if (climate.driver_temperature.present)
-            v.write_element("hvac.target_temperature", Quantity!(float, Celsius)(climate.driver_temperature.value), now, &vehicle_control_change);
-        if (climate.passenger_temperature.present)
-            v.write_element("hvac.passenger_target_temperature", Quantity!(float, Celsius)(climate.passenger_temperature.value), now);
-        if (climate.fan_speed.present)
-            v.write_element("hvac.fan_speed", climate.fan_speed.value, now);
-        if (climate.min_temperature.present)
-            v.write_element("hvac.min_temperature", Quantity!(float, Celsius)(climate.min_temperature.value), now);
-        if (climate.max_temperature.present)
-            v.write_element("hvac.max_temperature", Quantity!(float, Celsius)(climate.max_temperature.value), now);
-        if (climate.climate_on.present)
-        {
-            v.write_element("hvac.power", climate.climate_on.value, now, &vehicle_control_change);
-            v.write_element("hvac.state", climate.climate_on.value ? StringLit!"on" : StringLit!"off", now);
-            v.write_element("hvac.mode", climate.climate_on.value ? StringLit!"auto" : StringLit!"off", now);
-        }
-        if (climate.preconditioning.present)
-            v.write_element("hvac.preconditioning", climate.preconditioning.value, now);
-        if (climate.battery_heater.present)
-            v.write_element("hvac.battery.heating", climate.battery_heater.value, now);
-        if (climate.steering_wheel_heat_level.present)
-            v.write_element("hvac.steering_wheel.heating_level", climate.steering_wheel_heat_level.value, now);
-        else if (climate.steering_wheel_heater.present)
-            v.write_element("hvac.steering_wheel.heater", climate.steering_wheel_heater.value, now);
-        if (climate.seat_front_left_heating.present)
-            v.write_element("hvac.seats.front_left.heating_level", climate.seat_front_left_heating.value, now);
-        if (climate.seat_front_right_heating.present)
-            v.write_element("hvac.seats.front_right.heating_level", climate.seat_front_right_heating.value, now);
-        if (climate.seat_rear_left_heating.present)
-            v.write_element("hvac.seats.rear_left.heating_level", climate.seat_rear_left_heating.value, now);
-        if (climate.seat_rear_center_heating.present)
-            v.write_element("hvac.seats.rear_center.heating_level", climate.seat_rear_center_heating.value, now);
-        if (climate.seat_rear_right_heating.present)
-            v.write_element("hvac.seats.rear_right.heating_level", climate.seat_rear_right_heating.value, now);
-        if (climate.seat_rear_left_back_heating.present)
-            v.write_element("hvac.seats.rear_left_back.heating_level", climate.seat_rear_left_back_heating.value, now);
-        if (climate.seat_rear_right_back_heating.present)
-            v.write_element("hvac.seats.rear_right_back.heating_level", climate.seat_rear_right_back_heating.value, now);
-        if (climate.seat_third_row_left_heating.present)
-            v.write_element("hvac.seats.third_row_left.heating_level", climate.seat_third_row_left_heating.value, now);
-        if (climate.seat_third_row_right_heating.present)
-            v.write_element("hvac.seats.third_row_right.heating_level", climate.seat_third_row_right_heating.value, now);
-        if (climate.seat_front_left_cooling.present)
-            v.write_element("hvac.seats.front_left.cooling_level", climate.seat_front_left_cooling.value, now);
-        if (climate.seat_front_right_cooling.present)
-            v.write_element("hvac.seats.front_right.cooling_level", climate.seat_front_right_cooling.value, now);
-        if (climate.defrost_mode.present)
-            v.write_element("hvac.defrost", defrost_name(defrost_mode_kind(climate.defrost_mode.value)), now);
-        if (climate.climate_keeper_mode.present)
-            v.write_element("hvac.climate_keeper_mode", climate_keeper_name(climate_keeper_mode_kind(climate.climate_keeper_mode.value)), now);
-    }
-
-    void publish_drive_state(ref const TeslaDriveState drive)
-    {
-        Component v = vehicle_for_update();
-        if (!v)
-            return;
-
-        SysTime now = getSysTime();
-        if (drive.gear.present)
-            v.write_element("drive.gear", gear_name(shift_state_kind(drive.gear.value)), now);
-        if (drive.speed_float.present || drive.speed.present)
-        {
-            float speed_mph = drive.speed_float.present ? drive.speed_float.value : drive.speed.value;
-            v.write_element("drive.speed", Quantity!(float, ScaledUnits.kilometre_per_hour)(speed_mph * 1.609344f), now);
-        }
-        if (drive.power.present)
-            v.write_element("drive.power", Quantity!(int, Kilowatt)(drive.power.value), now);
-        if (drive.odometer_hundredths_mile.present)
-            v.write_element("drive.odometer", Quantity!(float, Kilometre)(drive.odometer_hundredths_mile.value * 0.01609344f), now);
-    }
-
-    void publish_location_state(ref const TeslaLocationState location)
-    {
-        Component v = vehicle_for_update();
-        if (!v)
-            return;
-
-        SysTime now = getSysTime();
-        if (location.latitude.present)
-            v.write_element("location.latitude", Quantity!(float, Degree)(location.latitude.value), now);
-        if (location.longitude.present)
-            v.write_element("location.longitude", Quantity!(float, Degree)(location.longitude.value), now);
-        if (location.heading.present)
-            v.write_element("location.heading", Quantity!(uint, Degree)(location.heading.value), now);
-        if (location.accuracy.present)
-            v.write_element("location.accuracy", Quantity!(float, ScaledUnits.metre)(location.accuracy.value), now);
-    }
-
-    void publish_closures_state(ref const TeslaClosuresState closures)
-    {
-        Component v = vehicle_for_update();
-        if (!v)
-            return;
-
-        SysTime now = getSysTime();
-        if (closures.locked.present)
-            v.write_element("access.locked", closures.locked.value, now);
-        if (closures.user_present.present)
-            v.write_element("access.user_present", closures.user_present.value, now);
-        if (closures.driver_front_open.present)
-            v.write_element("closures.driver_front", closure_name(closures.driver_front_open.value), now);
-        if (closures.passenger_front_open.present)
-            v.write_element("closures.passenger_front", closure_name(closures.passenger_front_open.value), now);
-        if (closures.driver_rear_open.present)
-            v.write_element("closures.driver_rear", closure_name(closures.driver_rear_open.value), now);
-        if (closures.passenger_rear_open.present)
-            v.write_element("closures.passenger_rear", closure_name(closures.passenger_rear_open.value), now);
-        if (closures.frunk_open.present)
-            v.write_element("closures.frunk", closure_name(closures.frunk_open.value), now);
-        if (closures.trunk_open.present)
-            v.write_element("closures.trunk", closure_name(closures.trunk_open.value), now);
-    }
-
-    void publish_tire_pressure_state(ref const TeslaTirePressureState tyres)
-    {
-        Component v = vehicle_for_update();
-        if (!v)
-            return;
-
-        SysTime now = getSysTime();
-        if (tyres.front_left_pressure.present)
-            v.write_element("tyres.front_left.pressure", Quantity!(float, ScaledUnits.bar)(tyres.front_left_pressure.value), now);
-        if (tyres.front_right_pressure.present)
-            v.write_element("tyres.front_right.pressure", Quantity!(float, ScaledUnits.bar)(tyres.front_right_pressure.value), now);
-        if (tyres.rear_left_pressure.present)
-            v.write_element("tyres.rear_left.pressure", Quantity!(float, ScaledUnits.bar)(tyres.rear_left_pressure.value), now);
-        if (tyres.rear_right_pressure.present)
-            v.write_element("tyres.rear_right.pressure", Quantity!(float, ScaledUnits.bar)(tyres.rear_right_pressure.value), now);
-        if (tyres.front_left_hard_warning.present || tyres.front_left_soft_warning.present)
-            v.write_element("tyres.front_left.warning", tyres.front_left_hard_warning.value || tyres.front_left_soft_warning.value, now);
-        if (tyres.front_right_hard_warning.present || tyres.front_right_soft_warning.present)
-            v.write_element("tyres.front_right.warning", tyres.front_right_hard_warning.value || tyres.front_right_soft_warning.value, now);
-        if (tyres.rear_left_hard_warning.present || tyres.rear_left_soft_warning.present)
-            v.write_element("tyres.rear_left.warning", tyres.rear_left_hard_warning.value || tyres.rear_left_soft_warning.value, now);
-        if (tyres.rear_right_hard_warning.present || tyres.rear_right_soft_warning.present)
-            v.write_element("tyres.rear_right.warning", tyres.rear_right_hard_warning.value || tyres.rear_right_soft_warning.value, now);
+        if (Element* element = v.find_element(path))
+            element.value(Quantity!int(field.value, element.data_format.unit), now);
     }
 
     Device vehicle_for_update()
@@ -1383,25 +1252,7 @@ private:
     static const(char)[] closure_name(bool open) pure
         => open ? "open" : "closed";
 
-    static const(char)[] gear_name(int gear) pure
-    {
-        static immutable string[7] names = ["unknown", "invalid", "park", "reverse", "neutral", "drive", "unavailable"];
-        return gear > 0 && gear < names.length ? names[gear] : names[0];
-    }
-
-    static const(char)[] defrost_name(int mode) pure
-    {
-        static immutable string[5] names = ["unknown", "unknown", "off", "normal", "max"];
-        return mode > 0 && mode < names.length ? names[mode] : names[0];
-    }
-
-    static const(char)[] climate_keeper_name(int mode) pure
-    {
-        static immutable string[6] names = ["unknown", "unknown", "off", "on", "dog", "party"];
-        return mode > 0 && mode < names.length ? names[mode] : names[0];
-    }
-
-    bool send_signed_action(TeslaDomain domain, const(ubyte)[] plaintext, VehicleCommandKind kind)
+    bool send_command(VehicleCommandKind kind, int value = 0, bool enabled = false, float celsius = 0)
     {
         retry_state();
         if (retry_time(kind, kind == VehicleCommandKind.get_vehicle_state ? _vehicle_category : 0) > getTime())
@@ -1414,15 +1265,9 @@ private:
         if (!signer_unchanged())
             return false;
 
-        Secret secret = _scanner.secret;
-        if (!secret)
+        const(ubyte)[] key = signer_public_key();
+        if (!key)
             return false;
-        const(ubyte)[] pub_xy = secret.public_key_raw;
-        if (pub_xy.length != 64)
-            return false;
-        ubyte[65] signer_sec1 = void;
-        signer_sec1[0] = 0x04;
-        signer_sec1[1 .. 65] = pub_xy[];
 
         ++_counter;
 
@@ -1432,35 +1277,30 @@ private:
 
         enum uint flags = encrypt_response_mask;
 
-        Array!ubyte meta = build_signed_command_metadata(domain, name[], _epoch[], expires_at, _counter, flags);
-
-        SHA256Context sha;
-        sha_init(sha);
-        sha_update(sha, meta[]);
-        ubyte[32] aad = sha_finalise(sha);
+        SignedMetadata metadata;
+        ubyte[32] aad = digest(command_metadata(metadata, TeslaDomain.infotainment, name[], _epoch[], expires_at, _counter, flags));
 
         ubyte[12] nonce = void;
         crypto_random_bytes(nonce[]);
 
-        Array!ubyte ciphertext;
-        ciphertext.resize(plaintext.length);
+        ubyte[max_action_size] action_buffer = void, cipher_buffer = void;
+        ProtoWriter action = ProtoWriter(action_buffer[]);
+        write_action(action, kind, value, enabled, celsius);
+        ubyte[] ciphertext = cipher_buffer[0 .. action.length];
         ubyte[16] tag = void;
-        Result enc = aes_gcm_encrypt(_aes_key[], nonce[], aad[], plaintext, ciphertext[], tag[]);
+        Result enc = aes_gcm_encrypt(_aes_key[], nonce[], aad[], action.data, ciphertext, tag[]);
         if (enc.failed)
         {
             log.error("AES-GCM encrypt failed: ", enc.system_code);
             return false;
         }
 
-        if (!_routing_seeded)
-        {
-            crypto_random_bytes(_routing_address[]);
-            _routing_seeded = true;
-        }
         ubyte[16] uuid = void;
         crypto_random_bytes(uuid[]);
 
-        Array!ubyte msg = build_signed_routable_message(domain, ciphertext[], signer_sec1[], _epoch[], nonce[], _counter, expires_at, tag[], _routing_address[], uuid[], flags);
+        ubyte[max_request_size] buffer = void;
+        ProtoWriter message = ProtoWriter(buffer[]);
+        write_signed_message(message, TeslaDomain.infotainment, ciphertext, key, _epoch[], nonce[], _counter, expires_at, tag[], _routing_address[], uuid[], flags);
         PendingCommand* pending = reserve_pending_command(uuid[], tag[], kind);
         if (pending is null)
         {
@@ -1472,7 +1312,7 @@ private:
             *pending = PendingCommand.init;
             return false;
         }
-        if (!write_tesla_frame(msg[]))
+        if (!write_tesla_frame(message))
         {
             *pending = PendingCommand.init;
             return false;
@@ -1504,17 +1344,14 @@ private:
         hmac_update(kdf, cast(const(ubyte)[])"session info");
         ubyte[32] session_info_key = hmac_finalise(kdf);
 
-        ubyte[1] sig_hmac = [cast(ubyte)SigType.hmac];
-
-        Array!ubyte meta;
-        append_tlv(meta, SigTag.signature_type, sig_hmac[]);
-        append_tlv(meta, SigTag.personalization, cast(const(ubyte)[])name[]);
-        append_tlv(meta, SigTag.challenge, _request_uuid[]);
-        meta ~= cast(ubyte)SigTag.end;
+        SignedMetadata metadata;
+        metadata.add_byte(SigTag.signature_type, SigType.hmac);
+        metadata.add(SigTag.personalization, cast(const(ubyte)[])name[]);
+        metadata.add(SigTag.challenge, _request_uuid[]);
 
         HMACContext!SHA256Context tag_ctx;
         hmac_init(tag_ctx, session_info_key[]);
-        hmac_update(tag_ctx, meta[]);
+        hmac_update(tag_ctx, metadata.end());
         hmac_update(tag_ctx, r.session_info);
         ubyte[32] expected = hmac_finalise(tag_ctx);
 
@@ -1719,11 +1556,8 @@ unittest
     signature.nonce.ensure().extend(12)[] = nonce[];
     signature.counter.set(1);
     signature.tag.ensure().extend(16)[] = 0;
-    Array!ubyte metadata = build_response_metadata(TeslaDomain.infotainment, receiver.name[], 1, 0, tag[], 0);
-    SHA256Context digest;
-    sha_init(digest);
-    sha_update(digest, metadata[]);
-    ubyte[32] aad = sha_finalise(digest);
+    SignedMetadata metadata;
+    ubyte[32] aad = digest(response_metadata(metadata, TeslaDomain.infotainment, receiver.name[], 1, 0, tag[], 0));
     ubyte[16] response_tag;
     assert(aes_gcm_encrypt(receiver._aes_key[], nonce[], aad[], null, null, response_tag[]).succeeded);
     signature.tag.value[] = response_tag[];
@@ -1742,10 +1576,8 @@ unittest
     response.signed_message_status.value.signed_message_fault.set(15);
     deliver();
     assert(pending.active && receiver._phase == receiver.Phase.ready && receiver._auth_failures == 1);
-    metadata = build_response_metadata(TeslaDomain.infotainment, receiver.name[], 1, 0, tag[], 15);
-    sha_init(digest);
-    sha_update(digest, metadata[]);
-    aad = sha_finalise(digest);
+    metadata = SignedMetadata.init;
+    aad = digest(response_metadata(metadata, TeslaDomain.infotainment, receiver.name[], 1, 0, tag[], 15));
     assert(aes_gcm_encrypt(receiver._aes_key[], nonce[], aad[], null, null, response_tag[]).succeeded);
     signature.tag.value[] = response_tag[];
     deliver();
@@ -1846,4 +1678,307 @@ unittest
     s._last_rx_time = now;
     assert(s.advance(now) == CompletionStatus.error);
     assert(!s.validate() && !s.retry.failures[0].latched);
+}
+
+unittest
+{
+    import urt.mem : alloc, free;
+    import manager.series : register_value_format;
+
+    alias Current = Quantity!(int, ScaledUnits.ampere);
+
+    static class Session : TeslaVehicleSession
+    {
+    nothrow @nogc:
+
+        ~this() {}
+        this() { super(CID(6)); }
+        uint charges;
+        override bool refresh_charge_state() { ++charges; return true; }
+    }
+    Session s = alloc!Session();
+    scope(exit) free(s);
+    TeslaVehicleScanner scanner = alloc!TeslaVehicleScanner(CID(7));
+    scope(exit) free(scanner);
+    s.attach(scanner, MACAddress(2, 3, 4, 5, 6, 7));
+
+    DeviceTable devices;
+    DeviceBuilder builder = devices.create("session-current");
+    Device vehicle = builder.device;
+    scope(exit) free(vehicle);
+    builder.element("connected", register_value_format!bool());
+    builder.element("last_seen", register_value_format!SysTime());
+    builder.element("charging_state", register_value_format!String());
+    builder.element("charging.enabled", register_value_format!bool());
+    builder.element("charge.control.max", register_value_format!Current());
+    Element* setpoint = builder.element("charge.control.setpoint", register_value_format!Current());
+    builder.commit();
+    scanner.register(s.name, vehicle);
+    s._phase = s.Phase.ready;
+    s.subscribe_vehicle_controls();
+    assert(setpoint.access == Access.read);
+
+    TeslaChargeState cs;
+    void report(int amps, Access expect)
+    {
+        if (amps)
+            cs.charging_amps.set(amps);
+        else
+            cs.charging_amps = typeof(cs.charging_amps).init;
+        s._has_charge_state = true;
+        s.publish_charge_state(cs);
+        assert(setpoint.access == expect);
+        assert(s.owns_charge_current == (expect == Access.read_write));
+        assert(!amps || setpoint.normalised_value() == amps);
+    }
+
+    cs.charging_state.ensure().charging.ensure();
+    cs.charge_current_request_max.set(32);
+    report(0, Access.read);
+    report(32, Access.read_write);
+    scanner.charge_current(s.vin).command(5, getTime());
+    report(5, Access.read_write);
+    report(32, Access.read);
+    report(0, Access.read);
+
+    // a refused command must not reach the signing path, which would fail this keyless session
+    assert(!s.set_charging_amps(5) && s._phase == s.Phase.ready);
+    setpoint.value(Current(5));
+    assert(s._phase == s.Phase.ready);
+
+    // the override outlives a reconnect
+    s.unsubscribe_vehicle_controls();
+    s._has_charge_current = false;
+    s.subscribe_vehicle_controls();
+    report(0, Access.read);
+    report(32, Access.read);
+
+    // a charge that ends in a reply without a current still releases it
+    cs.charging_state = typeof(cs.charging_state).init;
+    cs.charging_state.ensure().complete.ensure();
+    report(0, Access.read_write);
+    cs.charging_state = typeof(cs.charging_state).init;
+    cs.charging_state.ensure().charging.ensure();
+    report(16, Access.read_write);
+    report(20, Access.read);
+
+    // so does an energy count that restarts
+    cs.charge_energy_added.set(4);
+    report(0, Access.read);
+    cs.charge_energy_added.set(1);
+    report(0, Access.read_write);
+
+    // an idle car is polled quickly until the echo expires, even when its replies carry no current
+    MonoTime now = getTime();
+    s._last_poll_time = now - s.poll_idle;
+    s._last_climate_poll_time = s._last_vehicle_poll_time = now + 3600.seconds;
+    assert(s.poll(now) == now + s.poll_idle);
+    scanner.charge_current(s.vin).command(7, now);
+    s.charges = 0;
+    MonoTime next = now + s.poll_charging;
+    while (next <= now + 40.seconds)
+    {
+        next = s.poll(next);
+        report(0, Access.read_write);
+    }
+    assert(s.charges >= 9 && next == s._last_poll_time + s.poll_idle);
+
+    // the next charge query waits for the last one's reply, or for its timeout
+    ubyte[16] uuid, tag;
+    auto query = s.reserve_pending_command(uuid[], tag[], VehicleCommandKind.get_charge_state);
+    s.charges = 0;
+    query.sent_at = next;
+    MonoTime deadline = next + s.pending_command_timeout;
+    s._last_poll_time = next - s.poll_idle;
+    assert(s.poll(next) == deadline && s.charges == 0);
+    s._retry_poll = s.PollKind.charge;
+    assert(s.poll(next) == deadline && s.charges == 0);
+    *query = s.PendingCommand.init;
+    s.poll(next);
+    assert(s.charges == 1);
+    query.active = true;
+    query.kind = VehicleCommandKind.get_charge_state;
+    query.sent_at = next;
+    s._last_poll_time = next - s.poll_idle;
+    s.poll(deadline);
+    assert(s.charges == 2);
+    s.unsubscribe_vehicle_controls();
+}
+
+unittest
+{
+    import urt.encoding : HexDecode;
+    import urt.mem : alloc, free;
+    import protocol.tesla.vehicle_device : materialise_vehicle, register_vehicle_formats;
+
+    static class Session : TeslaVehicleSession
+    {
+    nothrow @nogc:
+
+        ~this() {}
+        this() { super(CID(8)); }
+        uint asked;
+        override bool signer_unchanged() { ++asked; return false; }
+    }
+    Session s = alloc!Session();
+    scope(exit) free(s);
+
+    // the query on its way is refused before anything is signed, whoever asks for the next one
+    s._phase = s.Phase.ready;
+    assert(!s.refresh_charge_state() && s.asked == 1);
+    ubyte[16] uuid, tag;
+    auto query = s.reserve_pending_command(uuid[], tag[], VehicleCommandKind.get_charge_state);
+    assert(!s.refresh_charge_state() && s.asked == 1);
+    query.sent_at -= s.pending_command_timeout;
+    assert(!s.refresh_charge_state() && s.asked == 2);
+
+    TeslaVehicleScanner scanner = alloc!TeslaVehicleScanner(CID(9));
+    scope(exit) free(scanner);
+    s.attach(scanner, MACAddress(2, 3, 4, 5, 6, 7));
+    register_vehicle_formats();
+    DeviceTable devices;
+    DeviceBuilder builder = devices.create("session-telemetry");
+    Device vehicle = builder.device;
+    scope(exit) free(vehicle);
+    materialise_vehicle(builder, "5YJ3E1EA5KF000001", true);
+    builder.commit();
+    scanner.register(s.name, vehicle);
+
+    void number(const(char)[] path, double expect)
+    {
+        double difference = vehicle.find_element(path).value.asQuantity!double().value - expect;
+        assert(difference < 0.001 && difference > -0.001);
+    }
+    void flag(const(char)[] path, bool expect)
+    {
+        assert(vehicle.find_element(path).value.asBool == expect);
+    }
+    void text(const(char)[] path, const(char)[] expect)
+    {
+        assert(vehicle.find_element(path).value.asString == expect);
+    }
+
+    static immutable ubyte[] charging = HexDecode!"12321a300a022a00c00650900737980736a50700004841b807e601c8070fd0070bd8075af80701900801d00820a80910b009a403";
+    s.handle_command_response(charging, VehicleCommandKind.get_charge_state);
+    assert(s.has_charge_state);
+    flag("connected", true);
+    text("charging_state", "charging");
+    flag("charging.enabled", true);
+    number("charging.target_soc", 80);
+    flag("charging.scheduled", true);
+    number("charging.schedule_time", 420);
+    flag("charging.port_open", true);
+    text("closures.charge_port", "open");
+    number("battery.soc", 55);
+    number("battery.usable_soc", 54);
+    number("minutes_to_full", 90);
+    number("charge.meter.voltage", 230);
+    number("charge.meter.current", 15);
+    number("charge.meter.power", 11000);
+    number("charge.session.import", 12.5);
+    flag("charge.plugged", true);
+    number("charge.control.max", 32);
+    number("charge.control.setpoint", 16);
+
+    static immutable ubyte[] unplugged = HexDecode!"120c1a0a0a021200900738f80700";
+    s.handle_command_response(unplugged, VehicleCommandKind.get_charge_state);
+    text("charging_state", "disconnected");
+    flag("charging.enabled", false);
+    text("closures.charge_port", "closed");
+    flag("charge.plugged", false);
+    number("battery.soc", 56);
+    number("battery.usable_soc", 54);
+    assert(!vehicle.find_element("charge.meter.power").has_value);
+    assert(!vehicle.find_element("charge.session.import").has_value);
+
+    static immutable ubyte[] climate_on = HexDecode!"12632261f2010222009a02021200ad060000ac41b50600000441bd060000a041c50600009c41e80603f00601fd060000704185070000e041880701900702980703a00704a80705b00706b80707c00708c80709d00701e80701800801d8080be0080ca00903";
+    s.handle_command_response(climate_on, VehicleCommandKind.get_climate_state);
+    assert(s.has_climate_state);
+    number("hvac.temperature", 21.5);
+    number("hvac.outside_temperature", 8.25);
+    number("hvac.target_temperature", 20);
+    number("hvac.passenger_target_temperature", 19.5);
+    number("hvac.min_temperature", 15);
+    number("hvac.max_temperature", 28);
+    number("hvac.fan_speed", 3);
+    flag("hvac.power", true);
+    text("hvac.state", "on");
+    text("hvac.mode", "auto");
+    flag("hvac.preconditioning", true);
+    flag("hvac.battery.heating", true);
+    text("hvac.defrost", "normal");
+    text("hvac.climate_keeper_mode", "dog");
+    number("hvac.steering_wheel.heating_level", 3);
+    assert(!vehicle.find_element("hvac.steering_wheel.heater").has_value);
+    number("hvac.seats.front_left.heating_level", 1);
+    number("hvac.seats.front_right.heating_level", 2);
+    number("hvac.seats.rear_left.heating_level", 3);
+    number("hvac.seats.rear_right.heating_level", 4);
+    number("hvac.seats.rear_center.heating_level", 5);
+    number("hvac.seats.rear_right_back.heating_level", 6);
+    number("hvac.seats.rear_left_back.heating_level", 7);
+    number("hvac.seats.third_row_right.heating_level", 8);
+    number("hvac.seats.third_row_left.heating_level", 9);
+    number("hvac.seats.front_left.cooling_level", 11);
+    number("hvac.seats.front_right.cooling_level", 12);
+
+    static immutable ubyte[] climate_off = HexDecode!"120d220b9a02020a00f00600e80701";
+    s.handle_command_response(climate_off, VehicleCommandKind.get_climate_state);
+    flag("hvac.power", false);
+    text("hvac.state", "off");
+    text("hvac.mode", "off");
+    text("hvac.defrost", "off");
+    flag("hvac.steering_wheel.heater", true);
+    number("hvac.temperature", 21.5);
+    static immutable ubyte[] defrosting = HexDecode!"120722059a02021a00";
+    s.handle_command_response(defrosting, VehicleCommandKind.get_climate_state);
+    text("hvac.defrost", "max");
+
+    static immutable ubyte[] driving = HexDecode!"12202a1e0a022a00b0060ab806f9ffffffffffffffff01c806c0c407d50600004841";
+    s.handle_command_response(driving, VehicleCommandKind.get_vehicle_state);
+    text("drive.gear", "drive");
+    number("drive.speed", 20.1168);
+    number("drive.power", -7);
+    number("drive.odometer", 1986.832);
+    static immutable ubyte[] parked = HexDecode!"12092a070a021200b0060a";
+    s.handle_command_response(parked, VehicleCommandKind.get_vehicle_state);
+    text("drive.gear", "park");
+    number("drive.speed", 16.09344);
+
+    static immutable ubyte[] located = HexDecode!"12184216ad060000dcc1b50600401943b8068e02b50700009040";
+    s.handle_command_response(located, VehicleCommandKind.get_vehicle_state, 1);
+    number("location.latitude", -27.5);
+    number("location.longitude", 153.25);
+    number("location.heading", 270);
+    number("location.accuracy", 4.5);
+
+    static immutable ubyte[] closures = HexDecode!"121a4a18a80601b00600b80600c00601c80601d00600880701900700";
+    s.handle_command_response(closures, VehicleCommandKind.get_vehicle_state, 2);
+    text("closures.driver_front", "open");
+    text("closures.driver_rear", "closed");
+    text("closures.passenger_front", "closed");
+    text("closures.passenger_rear", "open");
+    text("closures.frunk", "open");
+    text("closures.trunk", "closed");
+    flag("access.locked", true);
+    flag("access.user_present", false);
+
+    static immutable ubyte[] tyres = HexDecode!"12259a012215000020401d0000304025000040402d000050405001580068007000800101880100";
+    s.handle_command_response(tyres, VehicleCommandKind.get_vehicle_state, 3);
+    number("tyres.front_left.pressure", 2.5);
+    number("tyres.front_right.pressure", 2.75);
+    number("tyres.rear_left.pressure", 3);
+    number("tyres.rear_right.pressure", 3.25);
+    flag("tyres.front_left.warning", true);
+    flag("tyres.front_right.warning", false);
+    flag("tyres.rear_left.warning", true);
+    flag("tyres.rear_right.warning", false);
+
+    // a reply cut short changes nothing
+    s.handle_command_response(parked[0 .. $ - 1], VehicleCommandKind.get_vehicle_state);
+    s.handle_command_response(climate_on[0 .. $ - 1], VehicleCommandKind.get_climate_state);
+    static immutable ubyte[] second_part_broken = HexDecode!"12092a03b006142202f006";
+    s.handle_command_response(second_part_broken, VehicleCommandKind.get_vehicle_state);
+    number("drive.speed", 16.09344);
+    text("hvac.defrost", "max");
 }
