@@ -155,6 +155,8 @@ protected:
         sta_cfg.band = radio.band;
         if (bssid_filter != MACAddress.init)
             sta_cfg.bssid = bssid_filter.b;
+        static if (wifi_has_four_address)
+            sta_cfg.four_address = four_address;
 
         if (!wifi_sta_configure(radio.wifi, sta_cfg))
         {
