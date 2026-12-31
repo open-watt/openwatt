@@ -1,1 +1,1 @@
-idf_component_register(SRCS "peer.c" "ram_its.c" INCLUDE_DIRS "." REQUIRES openthread esp_event vfs mbedtls)
+idf_component_register(SRCS "raw.c" INCLUDE_DIRS "." REQUIRES ieee802154 esp_timer)
