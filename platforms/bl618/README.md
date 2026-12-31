@@ -9,7 +9,7 @@ git -C ../bouffalo-sdk sparse-checkout set components/utils/log \
     components/wireless/bluetooth/btblecontroller drivers/lhal/include drivers/lhal/src/flash \
     drivers/rfparam drivers/soc/bl616/std
 git -C ../bouffalo-sdk checkout --detach e6e8da79a50aeb4fcb67ac380c3bd8885cd56faf
-make PLATFORM=bl618 CONFIG=release WITH='dhcp_server ble'
+make PLATFORM=bl618 CONFIG=release WITH='dhcp_server ble wpan'
 python3 tools/bl618-image.py bin/bl618_release/fw.bin m0p-original-flash.bin m0p.bin
 ```
 
@@ -21,7 +21,8 @@ OpenWatt handles IP and DHCP. The uRT adapter delivers authentication frames to 
 vendor supplicant and handles its local control messages without linking lwIP.
 
 `BL618_SDK` names the SDK checkout if it is elsewhere. Wi-Fi is always included.
-OpenWatt links the BLE controller whenever the resolved module set includes `ble`.
+OpenWatt links the BLE controller whenever the resolved module set includes `ble`, and the
+802.15.4 radio whenever it includes `wpan`.
 For Wi-Fi alone, use `WITH=dhcp_server WITHOUT=ble`.
 The default AP is open, named `OpenWatt-BL618`, and serves DHCP at 192.168.4.1/24.
 The AP starts on channel 6 and follows an associated station. Verify DS and HT primary
@@ -29,7 +30,7 @@ channel fields on a second device after association. Set `country` on the Wi-Fi 
 to the local two-letter code. The driver applies it even when BLE started the radio first.
 Changing the country restarts the Wi-Fi interface.
 
-BLE shares the on-chip radio with Wi-Fi. The controller uses 32 KiB of exchange memory
+BLE and 802.15.4 share the on-chip radio with Wi-Fi. The controller uses 32 KiB of exchange memory
 and runs on the same uRT fibres as the Wi-Fi manager. Scanning takes 10 ms of every 100 ms.
 Scanning, advertising, connections and GATT are tested on this board. The controller has one
 advertising slot, so a new advertisement replaces the old one, whichever source sent it.
