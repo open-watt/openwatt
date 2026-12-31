@@ -18,9 +18,9 @@ void esp_ieee802154_transmit_failed(const uint8_t *f,esp_ieee802154_tx_error_t e
 }
 static bool arm(void)
 {
-    const char *want="GO677!";
+    const char *want="LONGGO!";
     int64_t limit=esp_timer_get_time()+20000000;
-    puts("RAW677 READY");
+    puts("LONG677 READY");
     fflush(stdout);
     while (esp_timer_get_time()<limit) {
         char c;
@@ -39,10 +39,10 @@ void app_main(void)
     if (esp_ieee802154_set_rx_when_idle(false)!=ESP_OK ||
         esp_ieee802154_set_channel(25)!=ESP_OK || esp_ieee802154_get_channel()!=25 ||
         esp_ieee802154_set_txpower(0)!=ESP_OK) goto end;
-    puts("RAW677 START");
+    puts("LONG677 START");
     fflush(stdout);
     int64_t start=esp_timer_get_time();
-    for (unsigned n=0;n<1200;n++) {
+    for (unsigned n=0;n<9000;n++) {
         int64_t due=start+100000LL*n;
         while (esp_timer_get_time()<due) vTaskDelay(1);
         if (esp_timer_get_time()-due>30000) break;
@@ -61,6 +61,6 @@ void app_main(void)
     }
 end:
     if (esp_ieee802154_sleep()!=ESP_OK || esp_ieee802154_disable()!=ESP_OK) puts("STOP FAILED");
-    else printf("RAW677 OFF %u %u\n",sent,busy);
+    else printf("LONG677 OFF %u %u\n",sent,busy);
     fflush(stdout);
 }
