@@ -1,6 +1,6 @@
 diff -ru --strip-trailing-cr dt0/src/urt/driver/bl618/wifi_rtos.d dt/src/urt/driver/bl618/wifi_rtos.d
 --- a/src/urt/driver/bl618/wifi_rtos.d	2026-12-31 21:38:06.000000000 +1000
-+++ b/src/urt/driver/bl618/wifi_rtos.d	2026-12-31 21:39:37.670661300 +1000
++++ b/src/urt/driver/bl618/wifi_rtos.d	2026-12-31 21:50:17.571146800 +1000
 @@ -11,8 +11,10 @@
  nothrow @nogc:
  
@@ -14,7 +14,7 @@ diff -ru --strip-trailing-cr dt0/src/urt/driver/bl618/wifi_rtos.d dt/src/urt/dri
          import urt.driver.bl618.wifi_trace : trace_checkpoint, trace_restore;
 diff -ru --strip-trailing-cr dt0/src/urt/driver/bl618/wpan.d dt/src/urt/driver/bl618/wpan.d
 --- a/src/urt/driver/bl618/wpan.d	2026-12-31 21:38:06.000000000 +1000
-+++ b/src/urt/driver/bl618/wpan.d	2026-12-31 21:39:37.669664500 +1000
++++ b/src/urt/driver/bl618/wpan.d	2026-12-31 21:50:17.568149500 +1000
 @@ -142,9 +142,12 @@
  
      // When the radio is busy the library keeps the frame, and its interrupt handler sends it later.
@@ -30,7 +30,7 @@ diff -ru --strip-trailing-cr dt0/src/urt/driver/bl618/wpan.d dt/src/urt/driver/b
  }
  
  void wpan_hw_set_rx_callback(uint port, WpanRxCallback cb)
-@@ -208,6 +211,65 @@
+@@ -208,6 +211,66 @@
  
  private:
  
@@ -66,6 +66,7 @@ diff -ru --strip-trailing-cr dt0/src/urt/driver/bl618/wpan.d dt/src/urt/driver/b
 +    if (now < d_end - 1000)
 +    {
 +        if (transmitting || done || now < d_next) return;
++        if (!(d_mode & 1)) tune();
 +        d_send();
 +        if (d_mode & 1)
 +        {
@@ -96,7 +97,7 @@ diff -ru --strip-trailing-cr dt0/src/urt/driver/bl618/wpan.d dt/src/urt/driver/b
  enum uint irq_line = 64;
  enum byte max_power = 14;           // dBm
  enum uint max_backoffs = 4;         // macMaxCsmaBackoffs
-@@ -285,7 +347,7 @@
+@@ -285,7 +348,7 @@
  void start()
  {
      lmac154_init();
@@ -105,7 +106,7 @@ diff -ru --strip-trailing-cr dt0/src/urt/driver/bl618/wpan.d dt/src/urt/driver/b
      lmac154_enableCoex();
      share_radio();
      lmac154_setTxRetry(0);
-@@ -440,6 +502,9 @@
+@@ -440,6 +503,9 @@
  void on_transmitted(int status, uint* frame, uint length)
  {
      tx_status = status;
