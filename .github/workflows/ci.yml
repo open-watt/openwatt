@@ -41,7 +41,7 @@ jobs:
           ./ports
           ldmd2 -checkaction=C -ofcheck check.d four.d
           ./check
-          ldmd2 -unittest -main -oftable ../target/third_party/urt/src/urt/driver/four_address.d
+          ldmd2 -preview=bitfields -preview=rvaluerefparam -preview=in -unittest -main -oftable ../target/third_party/urt/src/urt/driver/four_address.d
           ./table
       - uses: ./target/.github/actions/apt-install
         with:
