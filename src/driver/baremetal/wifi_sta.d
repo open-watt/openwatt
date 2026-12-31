@@ -71,6 +71,9 @@ nothrow @nogc:
     }
 
 protected:
+    override bool supports_four_address() const pure
+        => wifi_has_four_address;
+
     override bool validate() const
     {
         if (!super.validate())
@@ -155,6 +158,7 @@ protected:
         sta_cfg.band = radio.band;
         if (bssid_filter != MACAddress.init)
             sta_cfg.bssid = bssid_filter.b;
+        sta_cfg.four_address = four_address;
 
         if (!wifi_sta_configure(radio.wifi, sta_cfg))
         {
