@@ -304,6 +304,11 @@ nothrow @nogc:
                     result = _waiting_on.result.move;
                     free(_waiting_on);
                     _waiting_on = null;
+                    if (cs == CommandCompletionState.cancelled)
+                    {
+                        _state = State.done;
+                        return cs;
+                    }
                     ++_stmt;
                     _state = State.next_stmt;
                     break;
