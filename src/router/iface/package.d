@@ -1508,20 +1508,103 @@ nothrow @nogc:
         }
     }
 
-    CommandState ping(Session session, const(char)[] address, Nullable!uint count, Nullable!BaseInterface iface)
+    CommandState ping(Session session, const(char)[][] address, Nullable!uint count, Nullable!BaseInterface iface)
     {
         import urt.inet : InetAddress, AddressFamily;
-        InetAddress destination;
-        if (!parse_ping_address(address, destination) || destination.addr_any)
+        PingList list;
+        if (address.length > 1)
+            list = alloc!PingList(session);
+        foreach (text; address)
         {
-            session.write_line("ping requires an IPv4, IPv6 or MAC destination address");
-            return null;
+            InetAddress destination;
+            if (!parse_ping_address(text, destination) || destination.addr_any)
+            {
+                session.write_line("ping requires an IPv4, IPv6 or MAC destination address");
+                free(list);
+                return null;
+            }
+            if (!list)
+                return ping_one(session, destination, count, iface, false);
+            // iface fixes the zone, so a peer is the same with or without it
+            InetAddress key = destination;
+            if (iface && key.family == AddressFamily.ipv6)
+                key._a.ipv6.scope_id = 0;
+            foreach (ref item; list.items[])
+                if (item.key == key)
+                {
+                    session.write_line("duplicate ping destination ", text);
+                    free(list);
+                    return null;
+                }
+            auto probe = ping_one(session, destination, count, iface, true);
+            if (!probe)
+            {
+                free(list);
+                return null;
+            }
+            list.items ~= PingList.Item(key, probe);
         }
+        return list;
+    }
+
+    // Grouped probes defer their first send until every destination has been checked.
+    private static final class PingList : CommandState
+    {
+    nothrow @nogc:
+        struct Item
+        {
+            InetAddress key;
+            CommandState probe;
+        }
+        Array!Item items;
+        bool cancelled;
+
+        this(Session session) { super(session); }
+        ~this()
+        {
+            foreach (ref item; items[])
+                free(item.probe);
+        }
+
+        override void request_cancel()
+        {
+            cancelled = true;
+            foreach (ref item; items[])
+                if (item.probe)
+                    item.probe.request_cancel();
+        }
+
+        override CommandCompletionState update()
+        {
+            bool pending;
+            foreach (ref item; items[])
+            {
+                if (!item.probe)
+                    continue;
+                auto state = item.probe.update();
+                if (state == CommandCompletionState.cancelled)
+                    cancelled = true;
+                if (state < CommandCompletionState.finished)
+                    pending = true;
+                else
+                {
+                    free(item.probe);
+                    item.probe = null;
+                }
+            }
+            if (pending)
+                return CommandCompletionState.in_progress;
+            return cancelled ? CommandCompletionState.cancelled : CommandCompletionState.finished;
+        }
+    }
+
+    private CommandState ping_one(Session session, InetAddress destination, Nullable!uint count, Nullable!BaseInterface iface, bool grouped)
+    {
         if (destination.family == AddressFamily.ether)
         {
             MACAddress mac;
             mac.b = destination._a.ether.addr;
-            return mac_ping(session, mac, count, iface ? iface.value : null);
+            return mac_ping(session, mac, count, iface ? iface.value : null, grouped);
         }
         BaseInterface selected = iface ? iface.value : null;
         if (destination.family == AddressFamily.ipv6 && destination._a.ipv6.scope_id)
@@ -1538,7 +1621,7 @@ nothrow @nogc:
         version (UseInternalIPStack)
         {
             import protocol.ip : IPModule;
-            return get_module!IPModule.ping(session, destination, count, selected);
+            return get_module!IPModule.ping(session, destination, count, selected, grouped);
         }
         session.write_line("IP ping is unavailable in this build");
         return null;
@@ -1614,9 +1697,17 @@ nothrow @nogc:
         session.clearOutput();
         console.execute(session, "/ping address=garbage", result);
         assert(session.getOutput().contains("requires an IPv4, IPv6 or MAC destination address"));
+        session.clearOutput();
+        assert(!console.execute(session, "/ping address=02:13:37:aa:bb:64,021337aabb64", result));
+        assert(session.getOutput().contains("duplicate ping destination"));
+        auto group = console.execute(session, "/ping address=02:13:37:aa:bb:64,02:13:37:aa:bb:65 count=2", result);
+        assert(group && group.update() == CommandCompletionState.in_progress);
+        group.request_cancel();
+        assert(group.update() == CommandCompletionState.cancelled);
+        free(group);
     }
 
-    private MacPingState mac_ping(Session session, MACAddress address, Nullable!uint count, BaseInterface iface)
+    private MacPingState mac_ping(Session session, MACAddress address, Nullable!uint count, BaseInterface iface, bool grouped)
     {
         if (!address)
         {
@@ -1634,7 +1725,7 @@ nothrow @nogc:
             session.write_line("MAC ping requires an Ethernet station");
             return null;
         }
-        return alloc!MacPingState(session, address, count ? count.value : 4, station);
+        return alloc!MacPingState(session, address, count ? count.value : 4, station, grouped);
     }
 
     static final class MacPingState : CommandState
@@ -1642,6 +1733,7 @@ nothrow @nogc:
     nothrow @nogc:
 
         CommandCompletionState state = CommandCompletionState.in_progress;
+        bool grouped;
 
         MACAddress dst;
         uint count;
@@ -1652,10 +1744,11 @@ nothrow @nogc:
         ObjectRef!EthernetStation iface;
         bool subscribed;
 
-        this(Session session, MACAddress dst, uint count, EthernetStation iface)
+        this(Session session, MACAddress dst, uint count, EthernetStation iface, bool grouped = false)
         {
             super(session, null);
             this.dst = dst;
+            this.grouped = grouped;
             this.count = count ? count : 1;
             this.iface = iface;
             if (iface)
@@ -1668,7 +1761,8 @@ nothrow @nogc:
                 iface.subscribe(&iface_state_change);
                 subscribed = true;
             }
-            send_round();
+            if (!grouped)
+                send_round();
         }
 
         ~this()
@@ -1687,12 +1781,17 @@ nothrow @nogc:
             }
             if (state != CommandCompletionState.in_progress)
                 return state;
-            if (getTime() - last_send >= 1.seconds)
+            if (!sent)
+                send_round();
+            else if (getTime() - last_send >= 1.seconds)
             {
                 cancel_round();
                 if (sent >= count)
                 {
-                    session.write_line(replies, " replies for ", sent, " requests");
+                    if (grouped)
+                        session.write_line(dst, ": requests=", sent, " replies=", replies);
+                    else
+                        session.write_line(replies, " replies for ", sent, " requests");
                     state = CommandCompletionState.finished;
                 }
                 else
