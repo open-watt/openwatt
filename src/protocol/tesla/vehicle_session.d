@@ -28,6 +28,7 @@ import protocol.ble.device;
 import protocol.ble.iface;
 import protocol.tesla.vehicle_codec;
 import protocol.tesla.vehicle_crypto;
+import protocol.tesla.vehicle_current;
 import protocol.tesla.vehicle_scanner;
 public import protocol.tesla.vehicle_retry;
 
@@ -89,8 +90,9 @@ nothrow @nogc:
     final ref const(TeslaChargeState) charge_state() const pure => _charge_state;
     final ref const(TeslaClimateState) climate_state() const pure => _climate_state;
 
+    // one at a time: replies carry no sample time, so an overtaken one would pass for a change at the car
     bool refresh_charge_state()
-        => send_signed_action(TeslaDomain.infotainment, build_action_get_charge_state()[], VehicleCommandKind.get_charge_state);
+        => charge_reply_deadline() <= getTime() && send_signed_action(TeslaDomain.infotainment, build_action_get_charge_state()[], VehicleCommandKind.get_charge_state);
 
     bool refresh_climate_state()
         => send_signed_action(TeslaDomain.infotainment, build_action_get_climate_state()[], VehicleCommandKind.get_climate_state);
@@ -110,8 +112,22 @@ nothrow @nogc:
     final bool charging_stop()
         => send_signed_action(TeslaDomain.infotainment, build_action_charging_start_stop(false)[], VehicleCommandKind.charging_stop);
 
+    // Not ours until this session has read the car's own setting, nor while the user's holds.
+    final bool owns_charge_current()
+    {
+        const(ChargeCurrent)* current = _scanner ? _scanner.charge_current(name[]) : null;
+        return _has_charge_current && current && !current.overridden;
+    }
+
     final bool set_charging_amps(int amps)
-        => send_signed_action(TeslaDomain.infotainment, build_action_set_charging_amps(amps)[], VehicleCommandKind.set_charging_amps);
+    {
+        if (!owns_charge_current)
+            return false;
+        if (!send_signed_action(TeslaDomain.infotainment, build_action_set_charging_amps(amps)[], VehicleCommandKind.set_charging_amps))
+            return false;
+        _scanner.charge_current(name[]).command(amps, getTime());
+        return true;
+    }
 
     final bool climate_power(bool enabled)
         => send_signed_action(TeslaDomain.infotainment, build_action_climate_power(enabled)[], VehicleCommandKind.climate_power);
@@ -263,6 +279,7 @@ protected:
         _charge_state = TeslaChargeState.init;
         _climate_state = TeslaClimateState.init;
         _has_charge_state = false;
+        _has_charge_current = false;
         _has_climate_state = false;
         _last_poll_time = MonoTime.init;
         _last_climate_poll_time = MonoTime.init;
@@ -413,15 +430,24 @@ private:
     Element* _hvac_power;
     Element* _hvac_target_temperature;
 
-    MonoTime next_poll_time() const
+    MonoTime next_poll_time(MonoTime now) const
     {
         import urt.util : min, max;
-        MonoTime charge = max(_last_poll_time + poll_interval_for_state(), retry_time(VehicleCommandKind.get_charge_state));
+        MonoTime charge = max(_last_poll_time + poll_interval_for_state(now), max(charge_reply_deadline(), retry_time(VehicleCommandKind.get_charge_state)));
         MonoTime climate = max(_last_climate_poll_time + climate_poll_interval, retry_time(VehicleCommandKind.get_climate_state));
         MonoTime vehicle = MonoTime(ulong.max);
         foreach (ubyte category; 0 .. 4)
             vehicle = min(vehicle, max(_last_vehicle_poll_time + vehicle_poll_interval, retry_time(VehicleCommandKind.get_vehicle_state, category)));
         return min(charge, min(climate, vehicle));
+    }
+
+    // when to give up on the charge query in flight, or the past if there is none
+    MonoTime charge_reply_deadline() const pure
+    {
+        foreach (ref pending; _pending_commands)
+            if (pending.active && pending.kind == VehicleCommandKind.get_charge_state)
+                return pending.sent_at + pending_command_timeout;
+        return MonoTime();
     }
 
     MonoTime retry_time(VehicleCommandKind kind, ubyte category = 0) const
@@ -450,7 +476,7 @@ private:
         final switch (kind)
         {
             case PollKind.none: return false;
-            case PollKind.charge: return retry_time(VehicleCommandKind.get_charge_state) <= now;
+            case PollKind.charge: return charge_reply_deadline() <= now && retry_time(VehicleCommandKind.get_charge_state) <= now;
             case PollKind.climate: return retry_time(VehicleCommandKind.get_climate_state) <= now;
             case PollKind.vehicle: return select_vehicle_category(now);
         }
@@ -463,7 +489,7 @@ private:
             kind = _retry_poll = PollKind.none;
         if (kind == PollKind.none)
         {
-            if (now - _last_poll_time >= poll_interval_for_state() && poll_available(PollKind.charge, now))
+            if (now - _last_poll_time >= poll_interval_for_state(now) && poll_available(PollKind.charge, now))
                 kind = PollKind.charge;
             else if (now - _last_climate_poll_time >= climate_poll_interval && poll_available(PollKind.climate, now))
                 kind = PollKind.climate;
@@ -474,7 +500,7 @@ private:
         bool sent;
         final switch (kind)
         {
-            case PollKind.none: return next_poll_time();
+            case PollKind.none: return next_poll_time(now);
             case PollKind.charge:
                 sent = refresh_charge_state();
                 if (sent)
@@ -493,7 +519,7 @@ private:
         }
         _retry_poll = sent ? PollKind.none : kind;
         if (sent)
-            return next_poll_time();
+            return next_poll_time(now);
 
         MonoTime expiry = MonoTime(ulong.max);
         foreach (ref pending; _pending_commands)
@@ -532,8 +558,11 @@ private:
             schedule_poll(getTime());
     }
 
-    Duration poll_interval_for_state() const pure
+    Duration poll_interval_for_state(MonoTime now) const
     {
+        const(ChargeCurrent)* current = _scanner ? _scanner.charge_current(name[]) : null;
+        if (current && current.echo_pending(now))
+            return poll_charging;
         if (_has_charge_state && _charge_state.charging_state.present)
         {
             int state = charging_state_kind(_charge_state.charging_state.value);
@@ -558,7 +587,7 @@ private:
         _hvac_target_temperature = vehicle.find_element("hvac.target_temperature");
 
         subscribe_vehicle_control(vehicle, _charging_enabled);
-        subscribe_vehicle_control(vehicle, _charging_amps);
+        subscribe_vehicle_control(vehicle, _charging_amps, charge_current_access());
         subscribe_vehicle_control(vehicle, _hvac_power);
         subscribe_vehicle_control(vehicle, _hvac_target_temperature);
         _control_device = vehicle;
@@ -581,11 +610,14 @@ private:
         _control_device = null;
     }
 
-    void subscribe_vehicle_control(Device vehicle, Element* element)
+    Access charge_current_access()
+        => owns_charge_current ? Access.read_write : Access.read;
+
+    void subscribe_vehicle_control(Device vehicle, Element* element, Access access = Access.read_write)
     {
         if (!element)
             return;
-        vehicle.attach_binding(this, element, Access.read_write);
+        vehicle.attach_binding(this, element, access);
         element.subscribe(&vehicle_control_change);
     }
 
@@ -647,6 +679,7 @@ private:
     TeslaChargeState _charge_state;
     TeslaClimateState _climate_state;
     bool _has_charge_state;
+    bool _has_charge_current;
     bool _has_climate_state;
     ubyte _vehicle_category;
 
@@ -1190,8 +1223,21 @@ private:
 
         if (cs.charge_current_request_max.present)
             v.write_element("charge.control.max", Quantity!(int, ScaledUnits.ampere)(cs.charge_current_request_max.value), now);
+        if (ChargeCurrent* current = _scanner.charge_current(name[]))
+        {
+            bool overridden = current.overridden;
+            current.track_charge(state, cs.charge_energy_added.present ? cs.charge_energy_added.value : float.nan);
+            if (cs.charging_amps.present)
+            {
+                current.observe(cs.charging_amps.value, cs.charge_current_request_max.present ? cs.charge_current_request_max.value : -1, getTime());
+                _has_charge_current = true;
+            }
+            if (current.overridden != overridden)
+                log.info(overridden ? "charge current is ours to set again" : "charge current set at the car, kept for this charge");
+        }
         if (cs.charging_amps.present)
             v.write_element("charge.control.setpoint", Quantity!(int, ScaledUnits.ampere)(cs.charging_amps.value), now, &vehicle_control_change);
+        v.set_binding_access(this, _charging_amps, charge_current_access());
     }
 
     // charge_energy_added counts from plug-in, so it is the session's import
@@ -1846,4 +1892,129 @@ unittest
     s._last_rx_time = now;
     assert(s.advance(now) == CompletionStatus.error);
     assert(!s.validate() && !s.retry.failures[0].latched);
+}
+
+unittest
+{
+    import urt.mem : alloc, free;
+    import manager.series : register_value_format;
+
+    alias Current = Quantity!(int, ScaledUnits.ampere);
+
+    static class Session : TeslaVehicleSession
+    {
+    nothrow @nogc:
+
+        ~this() {}
+        this() { super(CID(6)); }
+        uint charges;
+        override bool refresh_charge_state() { ++charges; return true; }
+    }
+    Session s = alloc!Session();
+    scope(exit) free(s);
+    TeslaVehicleScanner scanner = alloc!TeslaVehicleScanner(CID(7));
+    scope(exit) free(scanner);
+    s.attach(scanner, MACAddress(2, 3, 4, 5, 6, 7));
+
+    DeviceTable devices;
+    DeviceBuilder builder = devices.create("session-current");
+    Device vehicle = builder.device;
+    scope(exit) free(vehicle);
+    builder.element("connected", register_value_format!bool());
+    builder.element("last_seen", register_value_format!SysTime());
+    builder.element("charging_state", register_value_format!String());
+    builder.element("charging.enabled", register_value_format!bool());
+    builder.element("charge.control.max", register_value_format!Current());
+    Element* setpoint = builder.element("charge.control.setpoint", register_value_format!Current());
+    builder.commit();
+    scanner.register(s.name, vehicle);
+    s._phase = s.Phase.ready;
+    s.subscribe_vehicle_controls();
+    assert(setpoint.access == Access.read);
+
+    TeslaChargeState cs;
+    void report(int amps, Access expect)
+    {
+        if (amps)
+            cs.charging_amps.set(amps);
+        else
+            cs.charging_amps = typeof(cs.charging_amps).init;
+        s._has_charge_state = true;
+        s.publish_charge_state(cs);
+        assert(setpoint.access == expect);
+        assert(s.owns_charge_current == (expect == Access.read_write));
+        assert(!amps || setpoint.normalised_value() == amps);
+    }
+
+    cs.charging_state.ensure().charging.ensure();
+    cs.charge_current_request_max.set(32);
+    report(0, Access.read);
+    report(32, Access.read_write);
+    scanner.charge_current(s.vin).command(5, getTime());
+    report(5, Access.read_write);
+    report(32, Access.read);
+    report(0, Access.read);
+
+    // a refused command must not reach the signing path, which would fail this keyless session
+    assert(!s.set_charging_amps(5) && s._phase == s.Phase.ready);
+    setpoint.value(Current(5));
+    assert(s._phase == s.Phase.ready);
+
+    // the override outlives a reconnect
+    s.unsubscribe_vehicle_controls();
+    s._has_charge_current = false;
+    s.subscribe_vehicle_controls();
+    report(0, Access.read);
+    report(32, Access.read);
+
+    // a charge that ends in a reply without a current still releases it
+    cs.charging_state = typeof(cs.charging_state).init;
+    cs.charging_state.ensure().complete.ensure();
+    report(0, Access.read_write);
+    cs.charging_state = typeof(cs.charging_state).init;
+    cs.charging_state.ensure().charging.ensure();
+    report(16, Access.read_write);
+    report(20, Access.read);
+
+    // so does an energy count that restarts
+    cs.charge_energy_added.set(4);
+    report(0, Access.read);
+    cs.charge_energy_added.set(1);
+    report(0, Access.read_write);
+
+    // an idle car is polled quickly until the echo expires, even when its replies carry no current
+    MonoTime now = getTime();
+    s._last_poll_time = now - s.poll_idle;
+    s._last_climate_poll_time = s._last_vehicle_poll_time = now + 3600.seconds;
+    assert(s.poll(now) == now + s.poll_idle);
+    scanner.charge_current(s.vin).command(7, now);
+    s.charges = 0;
+    MonoTime next = now + s.poll_charging;
+    while (next <= now + 40.seconds)
+    {
+        next = s.poll(next);
+        report(0, Access.read_write);
+    }
+    assert(s.charges >= 9 && next == s._last_poll_time + s.poll_idle);
+
+    // the next charge query waits for the last one's reply, or for its timeout
+    ubyte[16] uuid, tag;
+    auto query = s.reserve_pending_command(uuid[], tag[], VehicleCommandKind.get_charge_state);
+    s.charges = 0;
+    query.sent_at = next;
+    MonoTime deadline = next + s.pending_command_timeout;
+    s._last_poll_time = next - s.poll_idle;
+    assert(s.poll(next) == deadline && s.charges == 0);
+    s._retry_poll = s.PollKind.charge;
+    assert(s.poll(next) == deadline && s.charges == 0);
+    *query = s.PendingCommand.init;
+    s.poll(next);
+    assert(s.charges == 1);
+    query.active = true;
+    query.kind = VehicleCommandKind.get_charge_state;
+    query.sent_at = next;
+    s._last_poll_time = next - s.poll_idle;
+    s.poll(deadline);
+    assert(s.charges == 2);
+    s.unsubscribe_vehicle_controls();
 }

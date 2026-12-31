@@ -158,7 +158,9 @@ nothrow @nogc:
 
     void vehicle_set_amps(Session session, TeslaVehicleSession vehicle, int amps)
     {
-        if (!vehicle.set_charging_amps(amps))
+        if (!vehicle.owns_charge_current)
+            session.write_line("charge current is not known yet, or was set at the car for this charge");
+        else if (!vehicle.set_charging_amps(amps))
             session.write_line("failed to send set_charging_amps");
         else
             session.writef("set_charging_amps({0}A) sent\n", amps);
