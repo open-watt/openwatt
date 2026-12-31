@@ -1,0 +1,117 @@
+diff -ru --strip-trailing-cr dt0/src/urt/driver/bl618/wifi_rtos.d dt/src/urt/driver/bl618/wifi_rtos.d
+--- a/src/urt/driver/bl618/wifi_rtos.d	2026-12-31 21:38:06.000000000 +1000
++++ b/src/urt/driver/bl618/wifi_rtos.d	2026-12-31 21:39:37.670661300 +1000
+@@ -11,8 +11,10 @@
+ nothrow @nogc:
+ 
+ 
++extern(C) void d_wpan();
+ void service_radio_tasks()
+ {
++    d_wpan();
+     version (BL618WifiTrace)
+     {
+         import urt.driver.bl618.wifi_trace : trace_checkpoint, trace_restore;
+diff -ru --strip-trailing-cr dt0/src/urt/driver/bl618/wpan.d dt/src/urt/driver/bl618/wpan.d
+--- a/src/urt/driver/bl618/wpan.d	2026-12-31 21:38:06.000000000 +1000
++++ b/src/urt/driver/bl618/wpan.d	2026-12-31 21:39:37.669664500 +1000
+@@ -142,9 +142,12 @@
+ 
+     // When the radio is busy the library keeps the frame, and its interrupt handler sends it later.
+     auto guard = irq_critical();
++    ++d_sent;
+     transmitting = true;
+-    lmac154_triggerParamTx(&transmission);
+-    return true;
++    const r = lmac154_triggerParamTx(&transmission);
++    ++d_ret[r & 7];
++    if (d_old && r) transmitting = false;
++    return transmitting;
+ }
+ 
+ void wpan_hw_set_rx_callback(uint port, WpanRxCallback cb)
+@@ -208,6 +211,65 @@
+ 
+ private:
+ 
++__gshared uint d_sent, d_done, d_extra, d_next, d_end, d_mode, d_reopens;
++__gshared uint[8] d_ret, d_status;
++__gshared bool d_old, d_busy;
++void d_line(const(char)[] n, const uint[] v)
++{
++    import urt.driver.bl_common.uart : uart0_hw_puts;
++    char[10] t = void;
++    uart0_hw_puts("!!"); uart0_hw_puts(n);
++    foreach (x; v)
++    {
++        size_t i = t.length; uint y = x;
++        do { t[--i] = cast(char)('0' + y % 10); y /= 10; } while (y);
++        uart0_hw_puts(" "); uart0_hw_puts(t[i .. $]);
++    }
++    uart0_hw_puts("\r\n");
++}
++void d_send()
++{
++    ubyte[15] f = [0x41, 0x98, cast(ubyte)d_sent, 0x18, 0x06, 0xff, 0xff, 0x18, 0x06, 'O', 'W', '1', '8', 0, 0];
++    wpan_hw_tx(0, f[], true);
++}
++extern(C) void d_wpan()
++{
++    if (!up || d_busy || d_mode == 8) return;
++    d_busy = true;
++    scope(exit) d_busy = false;
++    import urt.driver.bl618.timer : mtime_freq_hz, mtime_read;
++    const now = cast(uint)(mtime_read() * 1000 / mtime_freq_hz);
++    if (!d_end) { d_end = now + 8000; return; }
++    if (now < d_end - 1000)
++    {
++        if (transmitting || done || now < d_next) return;
++        d_send();
++        if (d_mode & 1)
++        {
++            d_next = now + 100;
++            auto rx = received; auto tx = completed;
++            wpan_hw_close(0);
++            wpan_hw_open(0, config);
++            received = rx; completed = tx;
++            wpan_hw_service(0, 1);
++            ++d_reopens;
++            d_send();
++        }
++    }
++    else if (now >= d_end)
++    {
++        const uint[6] a = [d_mode, d_sent, d_done, d_extra, d_reopens, lmac154_txParam_list !is null];
++        d_line("TX", a[]); d_line("RET", d_ret[]); d_line("STATUS", d_status[]);
++        auto guard = irq_critical();
++        lmac154_txParam_list = null;
++        transmitting = false;
++        d_sent = d_done = d_extra = d_reopens = 0; d_ret[] = 0; d_status[] = 0;
++        ++d_mode;
++        d_old = (d_mode & 2) != 0;
++        d_end = now + 8000;
++    }
++}
++
+ enum uint irq_line = 64;
+ enum byte max_power = 14;           // dBm
+ enum uint max_backoffs = 4;         // macMaxCsmaBackoffs
+@@ -285,7 +347,7 @@
+ void start()
+ {
+     lmac154_init();
+-    lmac154_txParam_list = null;
++    if (!d_old) lmac154_txParam_list = null;
+     lmac154_enableCoex();
+     share_radio();
+     lmac154_setTxRetry(0);
+@@ -440,6 +502,9 @@
+ void on_transmitted(int status, uint* frame, uint length)
+ {
+     tx_status = status;
++    ++d_done;
++    if (!transmitting) ++d_extra;
++    ++d_status[status & 7];
+     ack_length = 0;
+     if (status == TxStatus.acknowledged && length > wpan_fcs_length && length <= wpan_max_frame)
+     {

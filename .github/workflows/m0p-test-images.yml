@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        name: [ m0p-final ]
+        name: [ m0p-txdiag ]
     steps:
       - uses: actions/checkout@v5
         with:
@@ -42,6 +42,9 @@ jobs:
             drivers/lhal/src/flash
             drivers/rfparam
             drivers/soc/bl616/std
+
+      - name: Add the self-test
+        run: git -C third_party/urt apply -v $PWD/.github/txdiag.patch
 
       - name: Build
         run: |
