@@ -1,10 +1,16 @@
 module router.iface.wpan;
 
+import urt.array;
+import urt.driver.wpan : num_wpan;
 import urt.endian;
+import urt.inet : InetAddress;
+import urt.mem : alloc, free;
+import urt.time;
 
 import manager;
 import manager.base;
 import manager.collection;
+import manager.console;
 import manager.plugin;
 
 import router.iface;
@@ -13,6 +19,9 @@ import router.iface.packet;
 
 nothrow @nogc:
 
+
+version (unittest) enum has_ping = true;
+else enum has_ping = num_wpan > 0;
 
 enum WpanFrameType : ubyte
 {
@@ -313,6 +322,32 @@ nothrow @nogc:
         on_promiscuous_changed(value);
     }
 
+    version (wpan)
+    static CommandState ping(Session session, InetAddress.Wpan destination, uint count, BaseInterface selected)
+    {
+        static if (has_ping)
+            if (!WpanInterfaceModule.listening())
+            {
+                session.write_line("WPAN echo handler unavailable");
+                return null;
+            }
+        if (!destination.extended && destination.pan == wpan_broadcast_pan && !selected)
+        {
+            session.write_line("short WPAN address requires a PAN or interface");
+            return null;
+        }
+        auto state = alloc!WpanPing(session, destination, count);
+        foreach (iface; Collection!BaseInterface().values)
+            if (!selected || selected is iface)
+                if (auto radio = dyn_cast!WpanInterface(iface))
+                    state.add(radio);
+        if (state.targets.length)
+            return state;
+        free(state);
+        session.write_line("no eligible WPAN radio for this unicast destination");
+        return null;
+    }
+
 protected:
 
     override bool validate() const
@@ -365,17 +400,329 @@ private:
 
     bool channel_valid() const pure
         => _channel >= 11 && _channel <= 26;
+
+    version (wpan):
+
+    Array!WpanPing _pings;
+    ubyte _sequence;
+
+    bool can_ping() const
+        => running && !promiscuous && !(flags & ObjectFlags.slave);
+
+    EUI64 local(bool extended) const
+    {
+        if (extended)
+            return extended_address;
+        EUI64 address;
+        address.ul = short_address;
+        return address;
+    }
+
+    // Version 2006 data with PAN compression and no ACK request. The first
+    // payload byte selects non-LoWPAN dispatch.
+    enum ushort short_echo = 0x9841;
+    enum ushort extended_echo = 0xDC41;
+    static immutable ubyte[4] signature = [0x3F, 'O', 'W', 'P'];
+
+    int echo(bool extended, ushort pan, EUI64 peer, uint token, bool reply, MessageCallback callback = null)
+    {
+        const width = extended ? 8 : 2;
+        const offset = 5 + width * 2;
+        Packet* packet = alloc_packet!WpanFrame(offset + 9);
+        if (!packet)
+            return -1;
+        ubyte[] data = cast(ubyte[])packet.payload;
+        data[0 .. 2] = (extended ? extended_echo : short_echo).nativeToLittleEndian;
+        data[2] = _sequence++;
+        data[3 .. 5] = pan.nativeToLittleEndian;
+        if (extended)
+        {
+            foreach (i; 0 .. 8)
+            {
+                data[5 + i] = peer.b[7 - i];
+                data[13 + i] = _extended_address.b[7 - i];
+            }
+        }
+        else
+        {
+            data[5 .. 7] = (cast(ushort)peer.ul).nativeToLittleEndian;
+            data[7 .. 9] = short_address.nativeToLittleEndian;
+        }
+        data[offset .. offset + 4] = signature[];
+        data[offset + 4] = reply ? 2 : 1;
+        data[offset + 5 .. $] = token.nativeToLittleEndian;
+        packet.hdr!WpanFrame.parse(data);
+        QueuePolicy policy;
+        policy.set_deadline(1.seconds, PCP.be);
+        return forward(packet, callback, &policy);
+    }
+
+    void receive_echo(const(ubyte)[] data)
+    {
+        if (!can_ping || (data.length != 18 && data.length != 30))
+            return;
+        WpanFrame frame;
+        immutable offset = frame.parse(data);
+        bool extended = frame.frame_control == extended_echo;
+        if ((!extended && frame.frame_control != short_echo) ||
+            (frame.dst_pan == wpan_broadcast_pan ? !extended : frame.dst_pan != pan_id) ||
+            offset + 9 != data.length || data[offset .. offset + 4] != signature[])
+            return;
+        if (frame.dst != local(extended) || !valid_pair(extended, frame.src, frame.dst))
+            return;
+        uint token = data[offset + 5 .. $][0 .. 4].littleEndianToNative!uint;
+        if (data[offset + 4] == 1)
+            echo(extended, frame.dst_pan, frame.src, token, true);
+        else if (data[offset + 4] == 2)
+            foreach (ping; _pings[])
+                if (ping.receive(this, extended, frame.dst_pan, frame.src, token))
+                    return;
+    }
 }
 
 
+version (wpan)
+private bool valid_pair(bool extended, EUI64 peer, EUI64 local) pure
+{
+    if (peer == local)
+        return false;
+    if (extended)
+        return peer.ul && local.ul && !peer.is_multicast && !local.is_multicast;
+    return peer.ul < wpan_no_short_address && local.ul < wpan_no_short_address;
+}
+
+
+version (wpan)
+private final class WpanPing : CommandState
+{
+nothrow @nogc:
+
+    this(Session session, InetAddress.Wpan destination, uint count)
+    {
+        super(session);
+        this.count = count;
+        extended = destination.extended;
+        pan = destination.pan;
+        if (extended)
+            peer.b = destination.addr;
+        else
+            peer.ul = destination.short_address;
+    }
+
+    ~this() { request_cancel(); }
+
+    void add(WpanInterface radio)
+    {
+        ushort wire_pan = !extended && pan == wpan_broadcast_pan ? radio.pan_id : pan;
+        if (!radio.can_ping || (wire_pan == wpan_broadcast_pan ? !extended : radio.pan_id != wire_pan))
+            return;
+        auto local = radio.local(extended);
+        if (valid_pair(extended, peer, local))
+        {
+            targets ~= Target(radio, local, radio.channel, radio.pan_id, wire_pan);
+            radio._pings ~= this;
+            radio.subscribe(&changed);
+        }
+    }
+
+    override void request_cancel()
+    {
+        if (cancelled)
+            return;
+        cancelled = true;
+        foreach (ref target; targets[])
+        {
+            target.abort_request();
+            auto radio = target.radio;
+            radio.unsubscribe(&changed);
+            foreach (i, ping; radio._pings[])
+                if (ping is this)
+                {
+                    radio._pings.removeSwapLast(i);
+                    break;
+                }
+        }
+    }
+
+    override CommandCompletionState update()
+    {
+        if (cancelled)
+            return CommandCompletionState.cancelled;
+        if (started)
+        {
+            if (getTime() - sent < 1.seconds)
+                return CommandCompletionState.in_progress;
+            foreach (ref target; targets[])
+                if (target.pending)
+                {
+                    label(target);
+                    session.write_line(": timeout");
+                }
+            foreach (ref target; targets[])
+                target.abort_request();
+            if (rounds == count && count)
+            {
+                request_cancel();
+                foreach (ref target; targets[])
+                {
+                    label(target);
+                    session.write_line(": requests=", rounds, " replies=", target.replies);
+                }
+                return CommandCompletionState.finished;
+            }
+        }
+        started = true;
+        ++rounds;
+        sent = getTime();
+        foreach (ref target; targets[])
+        {
+            if (cancelled || !current(target))
+            {
+                changed(null, StateSignal.offline);
+                return CommandCompletionState.cancelled;
+            }
+            target.token = ++next_token;
+            target.pending = true;
+            // forward can retire a tag synchronously, before returning it.
+            target.handle = -1;
+            int tag = target.radio.echo(extended, target.wire_pan, peer, target.token, false, &target.retired);
+            if (target.handle < 0)
+                target.handle = tag > 0 ? tag : 0;
+            if (cancelled)
+            {
+                target.abort_request();
+                return CommandCompletionState.cancelled;
+            }
+            if (tag < 0)
+            {
+                target.pending = false;
+                label(target);
+                session.write_line(": send failed");
+            }
+        }
+        return CommandCompletionState.in_progress;
+    }
+
+private:
+    struct Target
+    {
+        WpanInterface radio;
+        EUI64 local;
+        ubyte channel;
+        ushort configured_pan, wire_pan;
+        uint token, replies;
+        bool pending;
+        int handle;
+
+        void retired(int tag, MessageState state) nothrow @nogc
+        {
+            if (state >= MessageState.complete && (handle < 0 || tag == handle))
+                handle = 0;
+        }
+
+        void abort_request() nothrow @nogc
+        {
+            if (handle > 0)
+            {
+                int tag = handle;
+                handle = 0;
+                radio.abort(tag);
+            }
+        }
+    }
+
+    static __gshared uint next_token;
+    Array!Target targets;
+    EUI64 peer;
+    uint count, rounds;
+    MonoTime sent;
+    ushort pan;
+    bool extended, started, cancelled;
+
+    void label(ref Target target)
+    {
+        if (extended)
+            session.writef("{0} {1}", target.radio.name[], peer);
+        else
+            session.writef("{0} 0x{1,04x}", target.radio.name[], cast(ushort)peer.ul);
+    }
+
+    void changed(ActiveObject, StateSignal signal)
+    {
+        if (!cancelled && (signal == StateSignal.offline || signal == StateSignal.destroyed))
+        {
+            request_cancel();
+            foreach (ref target; targets[])
+            {
+                label(target);
+                session.write_line(": cancelled after radio change, replies=", target.replies);
+            }
+        }
+    }
+
+    bool current(ref Target target)
+        => target.radio.can_ping && target.radio.pan_id == target.configured_pan &&
+           target.radio.channel == target.channel && target.radio.local(extended) == target.local;
+
+    bool receive(WpanInterface radio, bool mode, ushort received_pan, EUI64 source, uint token)
+    {
+        if (mode != extended || source != peer)
+            return false;
+        foreach (ref target; targets[])
+        {
+            if (radio !is target.radio || target.wire_pan != received_pan || !target.pending || target.token != token || !current(target))
+                continue;
+            Duration elapsed = getTime() - sent;
+            if (elapsed >= 1.seconds)
+                return false;
+            target.pending = false;
+            ++target.replies;
+            label(target);
+            session.write_line(": reply time=", elapsed);
+            return true;
+        }
+        return false;
+    }
+}
+
+
+version (wpan)
 struct WpanInterfaceModule
 {
     mixin DeclareStaticModule!"interface.wpan";
 nothrow @nogc:
 
-    static void init()
+    static if (has_ping)
     {
-        register_packet_codec!WpanFrame();
+        static __gshared WpanInterfaceModule module_state;
+
+        void init()
+        {
+            register_packet_codec!WpanFrame();
+            if (!register_frame_handler(PacketType.wpan, &input))
+                return;
+        }
+
+        void deinit()
+        {
+            if (_frame_handlers[PacketType.wpan] == &input)
+                unregister_frame_handler(PacketType.wpan);
+        }
+
+        static bool listening()
+            => _frame_handlers[PacketType.wpan] == &module_state.input;
+
+    private:
+        void input(Packet* packet, BaseInterface iface)
+        {
+            scope(exit) packet_free(packet);
+            if (auto radio = dyn_cast!WpanInterface(iface))
+                radio.receive_echo(cast(const(ubyte)[])packet.data);
+        }
+    }
+    else
+    {
+        static void init() { register_packet_codec!WpanFrame(); }
     }
 }
 
@@ -472,4 +819,171 @@ unittest
     wire[0] = 0x01;
     wire[1] = 0x14;
     assert(WpanFrame.decode_ow_header(&q.packet, wire[0 .. WpanFrame.ow_header_size]) == -1);
+}
+
+version (wpan)
+unittest
+{
+    import urt.string;
+    import urt.mem.temp : tconcat;
+    import urt.variant : Variant;
+    static final class Radio : WpanInterface
+    {
+        enum type_name = "test-wpan-ping";
+    nothrow @nogc:
+        ~this() {}
+        this(CID id, ObjectFlags flags = ObjectFlags.none)
+        {
+            super(collection_type_info!Radio, id, flags);
+            _state = State.running;
+            channel = 25;
+            pan_id = 0x1234;
+        }
+        ubyte[30][8] frames;
+        size_t sent;
+        Packet* queued;
+        MessageCallback done;
+        bool defer_send;
+        override void abort(int handle, MessageState reason)
+        {
+            assert(handle == 11 && queued);
+            packet_free(queued);
+            queued = null;
+            auto notify = done;
+            done = null;
+            notify(handle, reason);
+        }
+        override int transmit(Packet* packet, MessageCallback callback, const(QueuePolicy)*)
+        {
+            if (defer_send)
+            {
+                assert(!queued && callback);
+                queued = packet;
+                done = callback;
+                return 11;
+            }
+            frames[sent++][0 .. packet.length] = cast(const(ubyte)[])packet.data;
+            packet_free(packet);
+            return 0;
+        }
+        void inject(Packet* packet) { incoming_packet(packet); }
+        void stop() { _state = State.disabled; set_offline(); }
+    }
+    auto a = Collection!Radio().create("test-wpan-a");
+    auto b = Collection!Radio().create("test-wpan-b");
+    scope(exit)
+    {
+        a.destroy();
+        b.destroy();
+        Collection!BaseInterface().update_all();
+    }
+    Console* console = alloc!Console(null, StringLit!"test.wpan-ping");
+    scope(exit) free(console);
+    StringSession session = console.createSession!StringSession();
+    scope(exit)
+    {
+        console.destroy_session(session);
+        Collection!Session().update_all();
+    }
+
+    auto single = InetAddress.wpan(0xffff, 2)._a.wpan;
+    assert(!WpanInterface.ping(session, single, 1, a));
+    a.short_address = 1;
+    WpanInterfaceModule listener;
+    assert(register_frame_handler(PacketType.wpan, &listener.input));
+    auto owner = &WpanInterfaceModule.module_state;
+    (*owner).init();
+    assert(!WpanInterface.ping(session, single, 1, a));
+    owner.deinit();
+    assert(_frame_handlers[PacketType.wpan] == &listener.input);
+    listener.deinit();
+    (*owner).init();
+    scope(exit) owner.deinit();
+    b.short_address = 2;
+    EUI64 addr;
+    addr.fromString("02:11:22:33:44:55:66:77");
+    a.adopt_extended_address(addr);
+    addr.fromString("02:11:22:33:44:55:66:88");
+    b.adopt_extended_address(addr);
+    enum peers = "wpan:0002,02:11:22:33:44:55:66:88";
+    InterfaceModule router;
+    console.register_command!(InterfaceModule.ping, "ping")("/", &router);
+    Variant result;
+    foreach (invalid; ["wpan:0001", "wpan:0002,wpan:0002", "wpan:0002,wpan:1234:0002", "wpan:ffff", "wpan:fffe",
+                       "wpan:012g", "wpan:123", "wpan:ffffffffffffffff", "wpan:0211223344556677"])
+        assert(!console.execute(session, tconcat("/ping iface=test-wpan-a address=", invalid), result));
+    assert(!console.execute(session, "/ping address=wpan:0002", result));
+    assert(!console.execute(session, "/ping iface=test-wpan-a address=wpan:0002 count=0", result));
+    assert(session.getOutput().contains("interactive") && a.sent == 0);
+    auto context = console.execute(session, "/ping iface=test-wpan-a address=" ~ peers ~ " count=1", result);
+    scope(exit) free(context);
+    WpanInterface radio = a;
+    assert(context && a.sent == 2 && radio._pings.length == 2);
+    auto cmd = radio._pings[0];
+    auto ext = radio._pings[1];
+    assert(a.frames[1][3] == 0xff && a.frames[1][4] == 0xff);
+    static immutable ubyte[14] prefix = [0x41, 0x98, 0, 0x34, 0x12, 2, 0, 1, 0, 0x3f, 0x4f, 0x57, 0x50, 1];
+    assert(a.frames[0][0 .. 14] == prefix[]);
+    assert(a.frames[1][1] == 0xdc && a.frames[1][5] == 0x88 && a.frames[1][13] == 0x77);
+    // Wrong frame type, security, PAN, destination, dispatch, operation or length.
+    foreach (i; [0, 1, 3, 5, 9, 13])
+    {
+        auto bad = a.frames[0];
+        bad[i] ^= i == 0 ? 8 : 1;
+        b.receive_echo(bad[0 .. 18]);
+    }
+    b.receive_echo(a.frames[0][0 .. 17]);
+    b.promiscuous = true;
+    b.receive_echo(a.frames[0][0 .. 18]);
+    b.promiscuous = false;
+    assert(!b.sent);
+    b.inject(alloc_packet!WpanFrame(a.frames[1][]));
+    b.receive_echo(a.frames[0][0 .. 18]);
+    assert(b.sent == 2 && b.frames[0][25] == 2 && b.frames[1][13] == 2);
+    foreach (i; [7, 14])
+    {
+        auto bad = b.frames[1];
+        bad[i] ^= 1;
+        a.receive_echo(bad[0 .. 18]);
+    }
+    a.receive_echo(b.frames[0][]);
+    a.receive_echo(b.frames[0][]);
+    assert(ext.targets[0].replies == 1 && !cmd.targets[0].replies);
+    cmd.sent = ext.sent = getTime() - 1.seconds;
+    a.receive_echo(b.frames[1][0 .. 18]);
+    assert(!cmd.targets[0].replies);
+    assert(context.update() == CommandCompletionState.finished);
+    assert(session.getOutput().contains("0x0002: timeout"));
+    assert(session.getOutput().contains("requests=1 replies=1"));
+    auto loop = cast(WpanPing)WpanInterface.ping(session, single, 0, a);
+    scope(exit) free(loop);
+    assert(loop.update() == CommandCompletionState.in_progress);
+    loop.sent = getTime() - 1.seconds;
+    assert(loop.update() == CommandCompletionState.in_progress && a.sent == 4);
+    a.receive_echo(b.frames[1][0 .. 18]);
+    assert(!loop.targets[0].replies);
+    auto other = cast(WpanPing)WpanInterface.ping(session, single, 1, a);
+    scope(exit) free(other);
+    assert(other.update() == CommandCompletionState.in_progress);
+    b.receive_echo(a.frames[4][0 .. 18]);
+    a.receive_echo(b.frames[2][0 .. 18]);
+    assert(other.targets[0].replies == 1 && !loop.targets[0].replies);
+    other.request_cancel();
+    assert(other.update() == CommandCompletionState.cancelled);
+    auto flood = cast(WpanPing)WpanInterface.ping(session, InetAddress.wpan(0xffff, EUI64(2,1,2,3,4,5,6,7).b)._a.wpan, 1, null);
+    scope(exit) free(flood);
+    assert(flood && flood.targets.length == 2);
+    assert(flood.update() == CommandCompletionState.in_progress && a.sent == 6 && b.sent == 4);
+    a.defer_send = true;
+    auto queued = console.execute(session, "/ping iface=test-wpan-a address=wpan:0002", result);
+    scope(exit) free(queued);
+    assert(queued && a.queued && a.done);
+    queued.request_cancel();
+    assert(queued.update() == CommandCompletionState.cancelled);
+    assert(!a.queued && !a.done && a.sent == 6);
+    a.stop();
+    assert(loop.update() == CommandCompletionState.cancelled);
+    assert(flood.update() == CommandCompletionState.cancelled);
+    assert(session.getOutput().contains("cancelled after radio change"));
+    assert(!radio._pings.length && !(cast(WpanInterface)b)._pings.length);
 }

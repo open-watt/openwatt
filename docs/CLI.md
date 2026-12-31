@@ -281,6 +281,26 @@ available in builds using host networking.
 out through every running Ethernet station. MAC destinations must be unicast;
 use `/interface/ethernet/discover` for discovery.
 
+For raw IEEE 802.15.4, use `wpan:0002` for a short address or
+`wpan:02:11:22:33:44:55:66:77` for an EUI-64. With `iface=wpan1` the
+EUI-64 can omit `wpan:`. Without a selected WPAN interface, the same
+eight groups are an IPv6 address. An optional four-digit PAN ID
+precedes the address, as in `wpan:1234:0002`. Short addresses require
+either a PAN ID or an interface with a configured PAN. An EUI-64 without
+a PAN uses the broadcast PAN ID and still targets one device.
+
+Without `iface`, each eligible radio sends on its current channel. A PAN
+restricts sending to matching radios. Both ends need a local address of
+the selected width. Promiscuous or slaved radios do not participate.
+With an explicit interface, an omitted short-address PAN and its configured
+value identify the same target. Differently scoped entries remain distinct.
+If one radio goes offline or changes configuration, ping cancels all radios
+for that destination and reports their reply counts. Ctrl-C removes queued
+requests. Frames already on air cannot be recalled.
+Only a matching response within one second counts. On an interactive
+console, `count=0` keeps WPAN requests running until Ctrl-C. Use a
+positive count for the web console and API.
+
 For IP ping, `iface` constrains the selected route and receiving interface.
 It is required for IPv6 link-local/multicast and IPv4 multicast/broadcast
 addresses; an IPv6 zone suffix selects the interface the same way, and the two
@@ -300,6 +320,7 @@ sources per request.
 /ping address=fe80::1 iface=eth0
 /ping address=fe80::1%eth0
 /ping address=02:13:37:aa:bb:64 iface=eth0
+/ping iface=wpan1 address=wpan:0002,02:11:22:33:44:55:66:88 count=0
 ```
 
 ### `/log`
@@ -1088,8 +1109,17 @@ identity, so only broadcast frames and `promiscuous` capture reach the interface
 | `cca` | read/write | boolean | `true` | Clear-channel assessment before each transmission. |
 
 ```text
-/interface/wpan/add name=wpan1 channel=15 promiscuous=yes
+/interface/wpan/add name=wpan1 channel=15 pan-id=0x1234 short-address=0x0001
+/ping address=wpan:1234:0002
 ```
+
+OpenWatt WPAN ping uses unencrypted 2006 data frames with PAN compression,
+matching source and destination address widths and no ACK request
+(frame control `0x9841` or `0xdc41`). The nine payload bytes are
+`3f 4f 57 50`, operation (`01` request or `02` reply), and a little-endian
+32-bit token. The responder swaps the addresses and returns the same token.
+A MAC acknowledgement alone never counts. Use this for reachability checks
+on a test PAN. A reply does not authenticate the sender.
 
 ### `/interface/wlan`
 

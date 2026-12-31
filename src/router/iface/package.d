@@ -1517,7 +1517,7 @@ nothrow @nogc:
         foreach (text; address)
         {
             InetAddress destination;
-            if (!parse_ping_address(text, destination) || destination.addr_any)
+            if (!parse_ping_address(text, destination, iface ? iface.value : null) || destination.addr_any)
             {
                 session.write_line("ping requires an IPv4, IPv6 or MAC destination address");
                 free(list);
@@ -1525,6 +1525,11 @@ nothrow @nogc:
             }
             if (!list)
                 return ping_one(session, destination, count, iface, false);
+            static if (has!"wpan" && router.iface.wpan.has_ping)
+                if (destination.family == AddressFamily.wpan && iface && !destination._a.wpan.extended &&
+                    destination._a.wpan.pan == router.iface.wpan.wpan_broadcast_pan)
+                    if (auto radio = dyn_cast!(router.iface.wpan.WpanInterface)(iface.value))
+                        destination._a.wpan.pan = radio.pan_id;
             foreach (ref item; list.items[])
                 if (item.destination == destination)
                 {
@@ -1596,6 +1601,30 @@ nothrow @nogc:
 
     private CommandState ping_one(Session session, InetAddress destination, Nullable!uint count, Nullable!BaseInterface iface, bool grouped)
     {
+        static if (has!"wpan" && router.iface.wpan.has_ping)
+        {
+            import router.iface.wpan : WpanInterface;
+            if (destination.family == AddressFamily.wpan)
+            {
+                if (count && !count.value && !session.stream)
+                {
+                    session.write_line("Continuous WPAN ping requires an interactive console. Use a positive count.");
+                    return null;
+                }
+                BaseInterface selected = iface ? iface.value : null;
+                if (destination._a.wpan.scope_id)
+                {
+                    auto zone = interface_for_scope(destination._a.wpan.scope_id);
+                    if (!zone || (selected && selected !is zone))
+                    {
+                        session.write_line("invalid or conflicting WPAN interface");
+                        return null;
+                    }
+                    selected = zone;
+                }
+                return WpanInterface.ping(session, destination._a.wpan, count ? count.value : 4, selected);
+            }
+        }
         if (destination.family == AddressFamily.ether)
         {
             MACAddress mac;
@@ -1623,11 +1652,27 @@ nothrow @nogc:
         return null;
     }
 
-    private static bool parse_ping_address(const(char)[] text, out InetAddress address)
+    private static bool parse_ping_address(const(char)[] text, out InetAddress address, BaseInterface iface = null)
     {
         import urt.inet : InetAddress, IPAddr, IPv6Addr;
         if (!text.length)
             return false;
+        static if (has!"wpan" && router.iface.wpan.has_ping)
+        {
+            if (text.length >= 5 && text[0 .. 5] == "wpan:")
+                return address.fromString(text) == text.length;
+            // Eight two-digit groups also form an IPv6 address.
+            if (iface && dyn_cast!(router.iface.wpan.WpanInterface)(iface))
+            {
+                import router.iface.mac : EUI64;
+                EUI64 peer;
+                if (peer.fromString(text) == text.length)
+                {
+                    address = InetAddress.wpan(0xffff, peer.b);
+                    return true;
+                }
+            }
+        }
         IPAddr v4;
         if (v4.fromString(text) == text.length)
         {
@@ -1669,6 +1714,7 @@ nothrow @nogc:
         assert(parse_ping_address("192.0.2.1", address) && address.family == AddressFamily.ipv4);
         assert(parse_ping_address("2001:db8::1", address) && address.family == AddressFamily.ipv6);
         assert(parse_ping_address("fe80::1", address) && address.family == AddressFamily.ipv6);
+        assert(parse_ping_address("02:11:22:33:44:55:66:77", address) && address.family == AddressFamily.ipv6);
         assert(parse_ping_address("::1", address) && address.family == AddressFamily.ipv6);
         assert(parse_ping_address("02:13:37:aa:bb:64", address) && address.family == AddressFamily.ether);
         assert(parse_ping_address("021337aabb64", address) && address.family == AddressFamily.ether);
