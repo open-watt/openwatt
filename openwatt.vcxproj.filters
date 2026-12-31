@@ -1135,6 +1135,9 @@
     <DCompile Include="src\protocol\zigbee\zdo.d">
       <Filter>src\protocol\zigbee</Filter>
     </DCompile>
+    <DCompile Include="src\router\iface\address.d">
+      <Filter>src\router\iface</Filter>
+    </DCompile>
     <DCompile Include="src\router\iface\address_table.d">
       <Filter>src\router\iface</Filter>
     </DCompile>
