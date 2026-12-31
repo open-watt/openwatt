@@ -1,0 +1,272 @@
+diff --git a/src/urt/driver/baremetal/heap.d b/src/urt/driver/baremetal/heap.d
+index bf9aa2b..af37705 100644
+--- a/src/urt/driver/baremetal/heap.d
++++ b/src/urt/driver/baremetal/heap.d
+@@ -220,13 +220,18 @@ void[] alloc_impl(size_t size, size_t alignment, MemFlags flags)
+     {
+         auto guard = _heap_lock.acquire();
+         init_pools();
++        wp_off();
++        scope(exit) wp_on(p);
+ 
+         if (!leaves_reserve(size, flags))
+             return null;
+ 
+         static if (dynamic_dma)
+             if (flags & MemFlags.dma)
+-                return alloc_dma(size, alignment);
++            {
++                p = alloc_dma(size, alignment).ptr;
++                return p ? p[0 .. size] : null;
++            }
+ 
+         size_t primary = pool_by_flags[flags & 7];
+         p = allocate(_pools[primary], size, alignment);
+@@ -265,6 +270,8 @@ void[] realloc_impl(void[] mem, size_t new_size, size_t alignment, MemFlags flag
+ 
+     {
+         auto guard = _heap_lock.acquire();
++        wp_off();
++        scope(exit) wp_on(null);
+         if (new_size > mem.length && !leaves_reserve(new_size - mem.length, flags))
+             return null;
+         bool may_resize = true;
+@@ -318,6 +325,9 @@ void[] realloc_impl(void[] mem, size_t new_size, size_t alignment, MemFlags flag
+ void free_impl(void* ptr)
+ {
+     auto guard = _heap_lock.acquire();
++    wp_off();
++    wp_free(ptr);
++    scope(exit) wp_on(null);
+     static if (dynamic_dma)
+         if (is_dma(ptr))
+         {
+@@ -567,3 +577,68 @@ void log_failover(size_t size, size_t alignment, MemFlags flags)
+     import urt.log;
+     log_debug("heap.alloc", "preferred pool full, fell back - size=", size, " align=", alignment, " flags=", cast(int)flags);
+ }
++
++// 32 bytes, so the heap keeps its alignment.
++__gshared uint[8] wpv;
++
++void wp_puts(const(char)[] n, uint v)
++{
++    import urt.driver.bl_common.uart : uart0_hw_puts;
++    char[9] t = void;
++    foreach (i; 0 .. 8)
++        t[i] = "0123456789abcdef"[v >> (28 - 4 * i) & 15];
++    t[8] = ' ';
++    uart0_hw_puts(n);
++    uart0_hw_puts(t[]);
++}
++void wp_trace(const(char)[] n, uint v)
++{
++    import urt.driver.bl_common.uart : uart0_hw_puts;
++    uint sp;
++    asm nothrow @nogc { "mv %0, sp" : "=r" (sp); }
++    wp_puts(n, v);
++    uint found;
++    for (uint a = sp; a < sp + 640 && found < 14; a += 4)
++    {
++        const w = *cast(uint*)cast(size_t)a;
++        if (w > 0xa0000400 && w < 0xa0230000) { wp_puts("", w); ++found; }
++    }
++    uart0_hw_puts("\r\n");
++}
++uint wp_header()
++{
++    return *cast(uint*)_pools[0].base;
++}
++void wp_off()
++{
++    if (!_pools[0].base) return;
++    wp_check(1);
++    asm nothrow @nogc { "csrw 0x7a0, %0; csrw 0x7a1, zero; csrw 0x7a0, %1; csrw 0x7a1, zero" :: "r" (0), "r" (1); }
++}
++bool wp_mine(void* p) => p && (cast(uint)cast(size_t)p | 0x40000000) == cast(uint)cast(size_t)_pools[0].base + 8;
++void wp_free(void* p)
++{
++    if (wp_mine(p)) wp_trace("!!WF ", cast(uint)cast(size_t)p);
++}
++void wp_on(void* p)
++{
++    if (!_pools[0].base) return;
++    if (wp_mine(p)) wp_trace("!!WA ", cast(uint)cast(size_t)p);
++    const cached = cast(uint)cast(size_t)_pools[0].base, uncached = cached & ~0x40000000;
++    uint t0, t1;
++    asm nothrow @nogc { "csrw 0x7a0, %2; csrw 0x7a2, %4; csrw 0x7a1, %6; csrr %0, 0x7a1; csrw 0x7a0, %3; csrw 0x7a2, %5; csrw 0x7a1, %6; csrr %1, 0x7a1"
++        : "=&r" (t0), "=&r" (t1) : "r" (0), "r" (1), "r" (cached), "r" (uncached), "r" (0x20000042); }
++    if (!wpv[0])
++    {
++        wpv[0] = 1;
++        wp_puts("!!WP ", cached); wp_puts("", t0); wp_puts("", t1); wp_puts("", wp_header());
++    }
++    wpv[1] = wp_header();
++}
++extern(C) void wp_check(uint where)
++{
++    if (!wpv[0] || wpv[2] || wp_header() == wpv[1]) return;
++    if ((wp_header() ^ wpv[1]) & ~3) wpv[2] = 1;
++    wp_puts("!!WX ", where); wp_puts("", wpv[1]);
++    wp_trace("", wp_header());
++}
+diff --git a/src/urt/driver/bl618/wifi.d b/src/urt/driver/bl618/wifi.d
+index c10148f..e8a13c5 100644
+--- a/src/urt/driver/bl618/wifi.d
++++ b/src/urt/driver/bl618/wifi.d
+@@ -669,6 +669,15 @@ extern(C) void stop_ap(void* context)
+ 
+ bool try_stop(ref const AccessPoint ap)
+ {
++    {
++        import urt.driver.bl_common.uart : uart0_hw_puts;
++        __gshared uint tries;
++        const refused = ++tries % 4 != 0;
++        uart0_hw_puts(&ap == &aps[0] ? "!!STOP 0" : "!!STOP 1");
++        uart0_hw_puts(refused ? " refused\r\n" : " tried\r\n");
++        if (refused)
++            return false;
++    }
+     lock_ap_control();
+     scope(exit) changing_ap = false;
+     return (&ap == &aps[0] ? wifi_mgmr_ap_stop() :
+diff --git a/src/urt/driver/bl618/wifi_rtos.d b/src/urt/driver/bl618/wifi_rtos.d
+index 1632a24..7599aa8 100644
+--- a/src/urt/driver/bl618/wifi_rtos.d
++++ b/src/urt/driver/bl618/wifi_rtos.d
+@@ -11,8 +11,13 @@ import urt.system : get_sysinfo;
+ nothrow @nogc:
+ 
+ 
++extern(C) void d_wpan();
++extern(C) void wp_check(uint);
+ void service_radio_tasks()
+ {
++    wp_check(2);
++    scope(exit) wp_check(3);
++    d_wpan();
+     version (BL618WifiTrace)
+     {
+         import urt.driver.bl618.wifi_trace : trace_checkpoint, trace_restore;
+diff --git a/src/urt/driver/bl618/wpan.d b/src/urt/driver/bl618/wpan.d
+index 58ce669..2322f83 100644
+--- a/src/urt/driver/bl618/wpan.d
++++ b/src/urt/driver/bl618/wpan.d
+@@ -142,9 +142,11 @@ bool wpan_hw_tx(uint port, const(ubyte)[] frame, bool cca)
+ 
+     // When the radio is busy the library keeps the frame, and its interrupt handler sends it later.
+     auto guard = irq_critical();
++    ++d_sent;
+     transmitting = true;
+-    if (lmac154_triggerParamTx(&transmission) < 0)
+-        transmitting = false;
++    const r = lmac154_triggerParamTx(&transmission);
++    ++d_ret[r & 7];
++    if (d_old ? r != 0 : r < 0) transmitting = false;
+     return transmitting;
+ }
+ 
+@@ -209,6 +211,76 @@ bool wpan_hw_service(uint port, size_t budget)
+ 
+ private:
+ 
++__gshared uint d_sent, d_done, d_extra, d_next, d_end, d_mode, d_reopens, d_windows, d_second;
++__gshared uint[8] d_ret, d_status;
++__gshared bool d_old, d_busy;
++void d_line(const(char)[] n, const uint[] v)
++{
++    import urt.driver.bl_common.uart : uart0_hw_puts;
++    char[10] t = void;
++    uart0_hw_puts("!!"); uart0_hw_puts(n);
++    foreach (x; v)
++    {
++        size_t i = t.length; uint y = x;
++        do { t[--i] = cast(char)('0' + y % 10); y /= 10; } while (y);
++        uart0_hw_puts(" "); uart0_hw_puts(t[i .. $]);
++    }
++    uart0_hw_puts("\r\n");
++}
++void d_send()
++{
++    ubyte[15] f = [0x41, 0x98, cast(ubyte)d_sent, 0x18, 0x06, 0xff, 0xff, 0x18, 0x06, 'O', 'W', '1', '8', 0, 0];
++    wpan_hw_tx(0, f[], true);
++}
++extern(C) void d_wpan()
++{
++    if (!up || d_busy || d_mode == 5) return;
++    d_busy = true;
++    scope(exit) d_busy = false;
++    import urt.driver.bl618.timer : mtime_freq_hz, mtime_read;
++    const now = cast(uint)(mtime_read() * 1000 / mtime_freq_hz);
++    if (!d_end) { d_end = now + 8000; return; }
++    if (now < d_end - 1000)
++    {
++        if (transmitting || done || now < d_next) return;
++        const busy = d_mode >= 2;
++        if (busy)
++            d_windows += lmac154_enableRxTimed(1250, config.channel - wpan_min_channel) == 0;
++        d_send();
++        if (busy)
++        {
++            const n = d_sent;
++            d_send();
++            d_second += d_sent - n;
++            d_next = now + 60;
++        }
++        if (d_mode == 1 || d_mode == 3)
++        {
++            d_next = now + 100;
++            auto rx = received; auto tx = completed;
++            wpan_hw_close(0);
++            wpan_hw_open(0, config);
++            received = rx; completed = tx;
++            wpan_hw_service(0, 1);
++            ++d_reopens;
++            d_send();
++        }
++    }
++    else if (now >= d_end)
++    {
++        const uint[8] a = [d_mode, d_sent, d_done, d_extra, d_reopens, lmac154_txParam_list !is null, d_windows, d_second];
++        d_line("TX", a[]); d_line("RET", d_ret[]); d_line("STATUS", d_status[]);
++        auto guard = irq_critical();
++        lmac154_txParam_list = null;
++        transmitting = false;
++        d_windows = d_second = d_sent = d_done = d_extra = d_reopens = 0; d_ret[] = 0; d_status[] = 0;
++        ++d_mode;
++        d_old = d_mode >= 4;
++        tune();
++        d_end = now + 8000;
++    }
++}
++
+ enum uint irq_line = 64;
+ enum byte max_power = 14;           // dBm
+ enum uint max_backoffs = 4;         // macMaxCsmaBackoffs
+@@ -286,7 +358,7 @@ __gshared
+ void start()
+ {
+     lmac154_init();
+-    lmac154_txParam_list = null;
++    if (!d_old) lmac154_txParam_list = null;
+     lmac154_enableCoex();
+     share_radio();
+     lmac154_setTxRetry(0);
+@@ -441,6 +513,9 @@ void on_received(int status, Reception* info, uint* frame)
+ void on_transmitted(int status, uint* frame, uint length)
+ {
+     tx_status = status;
++    ++d_done;
++    if (!transmitting) ++d_extra;
++    ++d_status[status & 7];
+     ack_length = 0;
+     if (status == TxStatus.acknowledged && length > wpan_fcs_length && length <= wpan_max_frame)
+     {
+@@ -485,6 +560,7 @@ bool lmac154_registerEventCallback(int, void function(int, Reception*, uint*) no
+ void* lmac154_getInterruptCallback();
+ void lmac154_enableRx();
+ void lmac154_disableRx();
++int lmac154_enableRxTimed(int, int);
+ void lmac154_setChannel(int);
+ int lmac154_getChannel();
+ void lmac154_setTxPower(int);
