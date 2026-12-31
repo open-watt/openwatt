@@ -26,6 +26,7 @@ import manager.features;
 import manager.panel : LightEffect;
 import manager.plugin;
 
+import router.iface.address;
 import router.iface.endpoint;
 import router.iface.ethernet;
 import router.iface.group;
@@ -1510,8 +1511,8 @@ nothrow @nogc:
 
     CommandState ping_peer(Session session, const(char)[] address, Nullable!uint count, Nullable!BaseInterface iface)
     {
-        InetAddress destination;
-        if (parse_ping_address(address, destination) && !destination.addr_any)
+        NetAddress destination;
+        if (parse_ping_address(address, destination, iface ? iface.value : null))
             return ping_one(session, destination, count, iface);
         session.write_line("ping requires an IPv4, IPv6 or MAC destination address");
         return null;
@@ -1527,17 +1528,25 @@ nothrow @nogc:
         PingList list = alloc!PingList(session);
         foreach (text; address)
         {
-            InetAddress destination;
-            if (!parse_ping_address(text, destination) || destination.addr_any)
+            NetAddress destination;
+            if (!parse_ping_address(text, destination, iface ? iface.value : null))
             {
                 session.write_line("ping requires an IPv4, IPv6 or MAC destination address");
                 free(list);
                 return null;
             }
-            // iface fixes the zone, so a peer is the same with or without it
-            InetAddress key = destination;
-            if (iface && key.family == AddressFamily.ipv6)
-                key._a.ipv6.scope_id = 0;
+            // iface fixes the zone and the PAN, so a peer is the same with or without them
+            NetAddress key = destination;
+            if (iface)
+            {
+                if (auto peer = key.inet.as_ipv6)
+                    peer.scope_id = 0;
+                static if (router.iface.wpan.has_ping)
+                    if (auto peer = key.as_wpan)
+                        if (!peer.extended && peer.pan == wpan_broadcast_pan)
+                            if (auto radio = dyn_cast!(router.iface.wpan.WpanInterface)(iface.value))
+                                peer.pan = radio.pan_id;
+            }
             foreach (ref item; list.items[])
                 if (item.key == key)
                 {
@@ -1562,7 +1571,7 @@ nothrow @nogc:
     nothrow @nogc:
         struct Item
         {
-            InetAddress key;
+            NetAddress key;
             CommandState probe;
         }
         Array!Item items;
@@ -1607,8 +1616,22 @@ nothrow @nogc:
         }
     }
 
-    private CommandState ping_one(Session session, InetAddress destination, Nullable!uint count, Nullable!BaseInterface iface)
+    private CommandState ping_one(Session session, ref const NetAddress address, Nullable!uint count, Nullable!BaseInterface iface)
     {
+        static if (router.iface.wpan.has_ping)
+        {
+            import router.iface.wpan : WpanInterface;
+            if (auto peer = address.as_wpan)
+            {
+                if (count && !count.value && !session.stream)
+                {
+                    session.write_line("Continuous WPAN ping requires an interactive console. Use a positive count.");
+                    return null;
+                }
+                return WpanInterface.ping(session, *peer, count ? count.value : 4, iface ? iface.value : null);
+            }
+        }
+        const InetAddress* destination = &address.inet;
         if (destination.family == AddressFamily.ether)
         {
             MACAddress mac;
@@ -1630,64 +1653,54 @@ nothrow @nogc:
         version (UseInternalIPStack)
         {
             import protocol.ip : IPModule;
-            return get_module!IPModule.ping(session, destination, count, selected);
+            return get_module!IPModule.ping(session, *destination, count, selected);
         }
         session.write_line("IP ping is unavailable in this build");
         return null;
     }
 
-    private static bool parse_ping_address(const(char)[] text, out InetAddress address)
+    private static bool parse_ping_address(const(char)[] text, out NetAddress address, BaseInterface iface = null)
     {
-        import urt.inet : InetAddress, IPAddr, IPv6Addr;
-        if (!text.length)
-            return false;
-        IPAddr v4;
-        if (v4.fromString(text) == text.length)
+        static if (router.iface.wpan.has_ping)
         {
-            address = InetAddress(v4, 0);
-            return true;
-        }
-        IPv6Addr v6;
-        ptrdiff_t taken = v6.fromString(text);
-        if (taken == text.length)
-        {
-            address = InetAddress(v6, 0);
-            return true;
-        }
-        if (taken > 0 && text[taken] == '%')
-        {
-            import urt.inet : inet_scope_parse;
-            uint scope_id;
-            ptrdiff_t zone = inet_scope_parse(text[taken + 1 .. $], scope_id);
-            if (zone > 0 && taken + 1 + zone == text.length)
+            // eight two-digit groups also form an IPv6 address
+            EUI64 eui;
+            if (iface && dyn_cast!(router.iface.wpan.WpanInterface)(iface) && eui.fromString(text) == text.length)
             {
-                address = InetAddress(v6, 0, 0, scope_id);
+                address = NetAddress(WpanAddress(wpan_broadcast_pan, eui));
                 return true;
             }
         }
-        MACAddress mac;
-        if (mac.fromString(text) == text.length)
+        if (address.fromString(text) != text.length)
         {
-            address = InetAddress(mac.b, 0);
-            return true;
+            // a MAC may leave out its separators
+            MACAddress mac;
+            if (mac.fromString(text) != text.length)
+                return false;
+            address = NetAddress(InetAddress(mac.b, 0));
         }
-        return false;
+        static if (router.iface.wpan.has_ping)
+            if (address.as_wpan)
+                return true;
+        return !address.inet.addr_any && !address.inet.port;
     }
 
     unittest
     {
-        import urt.inet : AddressFamily;
+        import urt.inet : IPAddr;
         import urt.variant : Variant;
-        InetAddress address;
-        assert(parse_ping_address("192.0.2.1", address) && address.family == AddressFamily.ipv4);
-        assert(parse_ping_address("2001:db8::1", address) && address.family == AddressFamily.ipv6);
-        assert(parse_ping_address("fe80::1", address) && address.family == AddressFamily.ipv6);
-        assert(parse_ping_address("::1", address) && address.family == AddressFamily.ipv6);
-        assert(parse_ping_address("02:13:37:aa:bb:64", address) && address.family == AddressFamily.ether);
-        assert(parse_ping_address("021337aabb64", address) && address.family == AddressFamily.ether);
-        assert(parse_ping_address("0213:37aa:bb64", address) && address.family == AddressFamily.ether);
-        assert(parse_ping_address("fe80::1%3", address) && address._a.ipv6.scope_id == 3);
-        foreach (text; ["", "host.example", "192.0.2.1:80", "[::1]:80", "fe80::1%eth0", "fe80::1%", "fe80::1%3:80", "2001:db8::1junk", "02:13:37:aa:bb:64junk"])
+        NetAddress address;
+        assert(parse_ping_address("192.0.2.1", address) && address.family == NetFamily.ipv4);
+        assert(parse_ping_address("2001:db8::1", address) && address.family == NetFamily.ipv6);
+        assert(parse_ping_address("fe80::1", address) && address.family == NetFamily.ipv6);
+        assert(parse_ping_address("02:11:22:33:44:55:66:77", address) && address.family == NetFamily.ipv6);
+        assert(parse_ping_address("::1", address) && address.family == NetFamily.ipv6);
+        assert(parse_ping_address("02:13:37:aa:bb:64", address) && address.family == NetFamily.ether);
+        assert(parse_ping_address("021337aabb64", address) && address.family == NetFamily.ether);
+        assert(parse_ping_address("0213:37aa:bb64", address) && address.family == NetFamily.ether);
+        assert(parse_ping_address("192.0.2.1:0", address) && address == NetAddress(InetAddress(IPAddr(192, 0, 2, 1), 0)));
+        assert(parse_ping_address("fe80::1%3", address) && address.inet._a.ipv6.scope_id == 3);
+        foreach (text; ["", "host.example", "192.0.2.1:80", "[::1]:80", "fe80::1%eth0", "::", "fe80::1%", "fe80::1%3:80", "2001:db8::1junk", "02:13:37:aa:bb:64junk"])
             assert(!parse_ping_address(text, address));
 
         InterfaceModule* module_ = alloc!InterfaceModule();
