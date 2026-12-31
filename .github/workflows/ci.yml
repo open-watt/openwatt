@@ -37,9 +37,9 @@ jobs:
           mkdir check && cd check
           sed 's/^module urt.driver.ipq4018.four;/module four;/' ../target/third_party/urt/src/urt/driver/ipq4018/four.d > four.d
           cp ../proposal/bench/fixtures/*.d .
-          ldmd2 -betterC -ofports ports.d four.d ../target/third_party/urt/src/urt/driver/four_address.d
+          ldmd2 -checkaction=C -ofports ports.d four.d ../target/third_party/urt/src/urt/driver/four_address.d
           ./ports
-          ldmd2 -betterC -ofcheck check.d four.d
+          ldmd2 -checkaction=C -ofcheck check.d four.d
           ./check
           ldmd2 -unittest -main -oftable ../target/third_party/urt/src/urt/driver/four_address.d
           ./table
