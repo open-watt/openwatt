@@ -19,7 +19,7 @@ bl_flags = -march=rv32imafc -mabi=ilp32f $(BAREMETAL_SPECS) -ffreestanding -Os -
     -DEF_CTRL_EF_IF_0_BUSY_MASK=EF_CTRL_EF_IF_0_BUSY_MSK -DEF_CTRL_EF_IF_0_AUTOLOAD_DONE_MASK=EF_CTRL_EF_IF_0_AUTOLOAD_DONE_MSK
 BL618_RADIO_FRAME_OBJ := $(bl_obj)/frame_io.o
 BL618_RADIO_PROBE_LIBS := $(bl_vendor)/lib/libwifi6.a $(bl_vendor)/lib/librf.a $(bl_obj)/radio.a
-BL618_RADIO_PROBE_FLAGS := -L--wrap=net_l2_socket_create -L--wrap=net_l2_socket_delete -L--wrap=net_quick_dhcp_restore -L--wrap=net_quick_dhcp_stop -L--wrap=rfparam_init -L--wrap=udelay -L--wrap=chan_tbtt_start -L--wrap=fhost_tx_start -L--wrap=rxu_cntrl_frame_handle -L--defsym=close=_close -L--defsym=read=_read -L--defsym=write=_write -L--defsym=lseek=_lseek
+BL618_RADIO_PROBE_FLAGS := -L--wrap=net_l2_socket_create -L--wrap=net_l2_socket_delete -L--wrap=net_quick_dhcp_restore -L--wrap=net_quick_dhcp_stop -L--wrap=rfparam_init -L--wrap=udelay -L--wrap=chan_tbtt_start -L--wrap=fhost_tx_start -L--wrap=rxu_cntrl_frame_handle -L--wrap=fhost_cntrl_cfgrwnx_cmd_send -L--wrap=fhost_rx_set_mgmt_cb -L--defsym=close=_close -L--defsym=read=_read -L--defsym=write=_write -L--defsym=lseek=_lseek
 vpath %.c $(sort $(dir $(bl_sources))) $(bl_vendor)
 bl_compile = $(BAREMETAL_GCC) $(bl_flags) $(addprefix -I,$(bl_includes)) -MMD -MP -c $< -o $@
 $(bl_obj)/%.o: %.c platforms/bl618/radio.mk
