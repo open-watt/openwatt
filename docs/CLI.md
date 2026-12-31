@@ -1068,7 +1068,8 @@ still scans, captures in monitor mode and sends raw frames.
 | `adapter` | read/write | Windows adapter name | required on Windows | Physical Windows WiFi adapter to manage. |
 
 Radios differ in what they support. On BL618, `monitor` captures only while no station or access
-point is in use.
+point is in use, and without a station the radio can run two access points. They share its four
+clients and must use the same channel.
 
 ### `/interface/wpan`
 
