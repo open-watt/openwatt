@@ -267,8 +267,10 @@ leaves the node running.
 
 ### `/ping`
 
-`/ping address=<IPv4|IPv6|MAC> [count=<count>] [iface=<interface>]` selects
-ICMP, ICMPv6 or 802.1ag loopback from the destination address. The default is
+`/ping address=<peer>[,<peer>...] [count=<count>] [iface=<interface>]` selects
+ICMP, ICMPv6 or 802.1ag loopback for each IPv4, IPv6 or Ethernet destination.
+A list probes all destinations concurrently and reports each separately.
+The count and interface apply to every peer. The default is
 four requests, one per second; `count=0` sends one request. Use address literals
 without ports. An IPv6 literal may carry a zone suffix naming an interface
 (`fe80::1%eth0`); a numeric zone is a host-stack interface index and is not an
@@ -282,7 +284,8 @@ use `/interface/ethernet/discover` for discovery.
 For IP ping, `iface` constrains the selected route and receiving interface.
 It is required for IPv6 link-local/multicast and IPv4 multicast/broadcast
 addresses; an IPv6 zone suffix selects the interface the same way, and the two
-must agree when both are given. The command cancels if the selected interface goes offline or is
+must agree when both are given. In a list, an address with that zone and the
+same address without it are duplicates. The command cancels if the selected interface goes offline or is
 removed. Group requests accept up to 64 distinct unicast responders during
 one second; duplicates count once per request. Reply counts can exceed request
 counts when probing a group or sending MAC requests on several interfaces.
@@ -293,7 +296,7 @@ Group requests remain open after an error and report at most 64 distinct error
 sources per request.
 
 ```
-/ping address=192.0.2.1 count=3
+/ping address=192.0.2.1,192.0.2.2 count=3
 /ping address=2001:db8::1
 /ping address=fe80::1 iface=eth0
 /ping address=fe80::1%eth0

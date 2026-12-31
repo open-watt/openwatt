@@ -507,6 +507,8 @@ nothrow @nogc:
             Variant iter_result = current_iter.result.move;
             free(current_iter);
             current_iter = null;
+            if (cs == CommandCompletionState.cancelled)
+                return cs;
 
             if (evaluating_cond)
             {
