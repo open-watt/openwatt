@@ -29,7 +29,7 @@ def build(target, jobs, directory):
         args.extend(["BK_SDK_ROOT=.beken-sdk", "BK_TUYA_UF_LIB=.beken-sdk/libtuya_iot.a",
                      "CC=arm-none-eabi-gcc --specs=picolibc.specs"])
     if platform == "bl618":
-        args.extend(["BL618_SDK=.bouffalo-sdk", "WITH=dhcp_server ble"])
+        args.extend(["BL618_SDK=.bouffalo-sdk", "WITH=dhcp_server ble wpan"])
     if platform in ("bk7231n", "bk7238"):
         env["BK_PACK_PYTHON"] = ".beken-sdk/pack-venv/bin/python"
 
