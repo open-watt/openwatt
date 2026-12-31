@@ -1115,6 +1115,7 @@ A WLAN interface is one station association bound to a WiFi radio. Built with th
 | `secret` | read/write | Secret name | empty | Credentials authorized for the `wifi` service. |
 | `phy-mode` | read-only | PHY label | empty | Negotiated PHY, for example `VHT80 2SS`; unavailable parts are omitted. |
 | `bssid-filter` | read/write | MAC address | none | Restricts association to one AP. |
+| `four-address` | read/write | boolean | `no` | Carries other devices' frames, so the station can join a bridge, if the AP supports it too. Only on radios that can send them. |
 | `bssid` | read-only | MAC address | empty | Currently associated AP. |
 | `rssi` | read-only | dBm | `0` | Received signal strength; `0` means unavailable. |
 | `signal-quality` | read-only | `0` to `100` | `0` | Normalized signal quality. |
@@ -1122,6 +1123,16 @@ A WLAN interface is one station association bound to a WiFi radio. Built with th
 A `secret` that does not exist, has no usable password or is not enabled for the `wifi` service keeps
 the interface from starting, rather than joining as if the network were open. `status` says which it is.
 The NiceMCU 8720 V1 does not support `bssid-filter`, and a station that sets it does not connect.
+
+An AP normally accepts only frames that come from the station itself. To bridge a network over WiFi, set
+`four-address` before adding the station to a bridge. An AP on a BK7258 or BK7239N accepts it without any
+setting. On an AP that doesn't support it, the station still works by itself but can't bridge. Radios that can't
+do this don't have the property.
+
+```text
+/interface/wlan/set wlan1 four-address=yes
+/interface/bridge/port/add bridge=br0 interface=wlan1
+```
 
 ### `/interface/xram`
 
