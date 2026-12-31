@@ -1167,7 +1167,7 @@ otherwise one to three presses each within `click-gap` of the last are a
 | Property | Values | Default | Description |
 | --- | --- | --- | --- |
 | `kind` | `capture`, `button`, `switch`, `light` | `capture` | What the line is. |
-| `gpio` | line number | required | The line. |
+| `gpio` | line number, or a list of up to three for a `light` | required | The line. Two lines make a red and green light and three a red, green and blue one, listed in that order and sharing one `active` level. Every other kind, and a `ws2812` light, takes one line. A line can belong to one binding only, except that `ws2812` lights share theirs. |
 | `chip` | controller index | `0` | The GPIO controller, on hosts with several (`/dev/gpiochipN`). Only `capture` reaches a controller other than `0`. |
 | `component` | component path | required except for `capture` | Where the component goes in `device`. |
 | `active` | `high`, `low` | `high` | The line level that means pressed or on. |
@@ -1175,12 +1175,16 @@ otherwise one to three presses each within `click-gap` of the last are a
 | `debounce` | duration | `30ms` for `button`, `0` otherwise | How long a level must hold. |
 | `hold` | duration | `1s` | Press duration that makes a `hold`. |
 | `click-gap` | duration | `300ms` | Longest gap between the presses of a multi-click. |
-| `drive` | `io`, `pwm`, `ws2812`, `rgb` | `io` | `io` switches a pin. `pwm` adds `level` when available. `ws2812` drives one pixel. `rgb` reserves three consecutive pins from `gpio` (R, G, B) with one polarity. Pins without PWM switch on for any nonzero value. |
+| `drive` | `io`, `ws2812` | `io` | `io` drives the light's own lines. `ws2812` drives one pixel of a chain on `gpio`. |
 | `index` | `0` to `15` | `0` | The light's pixel on a `ws2812` chain; several lights on one `gpio` share the chain. |
-| `pwm-channel` | read-only | | `hardware`, `software` or `none`. RGB reports the first active PWM channel in R, G, B order. |
+| `pwm-channel` | read-only | | `hardware`, `software` or `none`, for the first line that has a channel. |
 
-Both `rgb` and `ws2812` support `colour`, `indicate_colour`, `channels` and `rainbow`.
-RGB exposes `level` when at least one pin has PWM. WS2812 always exposes it.
+A light has `level` where the platform has PWM or the light is a WS2812 pixel. A line takes a PWM channel
+when it is first set between off and full, and keeps it until the binding restarts. If no channel is
+free, the line is on at any level above zero.
+
+A WS2812 pixel or a light with two or three lines also has `colour`, `indicate_colour`, `channels` and the
+`rainbow` effect. A red and green light shows blue as yellow.
 
 `capture` also reports `records`, `buckets`, `edge-rate`, `last-edge`,
 `backend`, `clock`, `stream-start` and `anchor-error` as status. A `button`'s `backend` is
@@ -1190,6 +1194,7 @@ every `debounce`.
 ```
 /binding/gpio add name=reset-button device=system component=panel.reset kind=button gpio=18 active=low
 /binding/gpio add name=power-led device=system component=panel.status kind=light gpio=16
+/binding/gpio add name=rgb-led device=system component=panel.rgb kind=light gpio=12,13,14 active=low
 /element/set element=system.panel.status.indicate value=blink
 ```
 

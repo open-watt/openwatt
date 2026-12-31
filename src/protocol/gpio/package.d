@@ -14,6 +14,7 @@ import urt.si.quantity : Quantity;
 import urt.si.unit : Percent;
 import urt.string;
 import urt.time;
+import urt.util : max;
 import urt.variant : Variant;
 
 import manager;
@@ -54,9 +55,7 @@ enum PwmChannel : ubyte
 enum LightDrive : ubyte
 {
     io,
-    pwm,
     ws2812,
-    rgb,
 }
 
 final class GpioBinding : ProtocolBinding
@@ -148,15 +147,17 @@ nothrow @nogc:
         restart();
     }
 
-    final uint gpio() const pure
-        => _gpio;
-    final void gpio(uint value)
+    final inout(ushort)[] gpio() inout pure
+        => _gpio[0 .. _width];
+    final const(char)[] gpio(ushort[] value...)
     {
-        if (_gpio == value)
-            return;
-        _gpio = value;
+        if (value.length > _gpio.length)
+            return "Expected one to three lines";
+        _width = cast(ubyte)value.length;
+        _gpio[0 .. _width] = value[];
         mark_set!(typeof(this), "gpio")();
         restart();
+        return null;
     }
 
     final ref const(String) component() const pure
@@ -268,15 +269,15 @@ nothrow @nogc:
 
     final override bool validate() const
     {
-        if (_device.empty || _gpio == uint.max)
+        if (_device.empty || !_width || (_width > 1 && (_kind != GpioKind.light || _drive == LightDrive.ws2812)))
             return false;
         if (_kind == GpioKind.capture)
             return true;
-        immutable count = gpio_count();
-        if (_component.empty || _chip != 0 || _gpio >= count)
+        if (_component.empty || _chip != 0)
             return false;
-        if (rgb && count - _gpio < 3)
-            return false;
+        foreach (line; _gpio[0 .. _width])
+            if (line >= gpio_count())
+                return false;
         if ((_pull == Pull.up && !has_pull_up) || (_pull == Pull.down && !has_pull_down))
             return false;
         return _kind != GpioKind.button || debounce > Duration.zero;
@@ -314,11 +315,11 @@ nothrow @nogc:
                 DataFormat pulse = data_format_of!bool();
                 pulse.kind = SeriesKind.point;
                 _pulse = report(bind_element(builder, c, "pulse", register_format(pulse), Access.write));
-                _level = pwm_channel != PwmChannel.none || _ws.is_open ? report(bind_element(builder, c, "level", register_value_format!Level(), Access.read_write)) : null;
-                _colour = _ws.is_open || _drive == LightDrive.rgb ? report(bind_element(builder, c, "colour", register_value_format!Colour(), Access.read_write)) : null;
+                _level = num_pwm || _ws.is_open ? report(bind_element(builder, c, "level", register_value_format!Level(), Access.read_write)) : null;
+                _colour = _ws.is_open || _width > 1 ? report(bind_element(builder, c, "colour", register_value_format!Colour(), Access.read_write)) : null;
                 _indicate_colour = _colour ? report(bind_element(builder, c, "indicate_colour", register_value_format!Colour(), Access.read_write)) : null;
                 if (_colour)
-                    builder.constant(c, "channels", "RGB");
+                    builder.constant(c, "channels", _ws.is_open ? "RGB" : "RGB"[0 .. _width]);
                 goto case;
             }
             case GpioKind.switch_:
@@ -330,50 +331,17 @@ nothrow @nogc:
 
     override CompletionStatus startup()
     {
-        if (!_chip)
+        if (_kind == GpioKind.light && _drive == LightDrive.ws2812)
         {
-            immutable ubyte width = rgb ? 3 : 1;
-            foreach (GpioBinding other; Collection!GpioBinding().values)
+            if (!ws2812_open(_ws, GpioLine(_chip, _gpio[0])))
             {
-                if (other is this || !other._span || (width == 1 && other._span == 1))
-                    continue;
-                if (overlaps(_gpio, width, other._claimed, other._span))
-                {
-                    log.error("gpio range overlaps ", other.name);
-                    return CompletionStatus.error;
-                }
+                _fail_reason = "Cannot drive a WS2812 chain on this line";
+                return CompletionStatus.error;
             }
-            _claimed = _gpio;
-            _span = width;
+            _pixel = _index;
         }
-        if (_kind == GpioKind.light)
-        {
-            final switch (_drive)
-            {
-                case LightDrive.io:
-                    break;
-                case LightDrive.rgb:
-                case LightDrive.pwm:
-                {
-                    foreach (uint i; 0 .. _span)
-                    {
-                        immutable line = GpioLine(_chip, _gpio + i);
-                        if (!pwm_acquire(_pwm[i], PwmConfig(line, pwm_frequency, pwm_period, 0, _active == ActiveLevel.low)))
-                            log.warning("no PWM channel for gpio ", line.line, "; it switches on and off only");
-                    }
-                    mark_set!(typeof(this), "pwm-channel")();
-                    break;
-                }
-                case LightDrive.ws2812:
-                    if (!ws2812_open(_ws, GpioLine(_chip, _gpio)))
-                    {
-                        log.error("cannot drive a WS2812 chain on gpio ", _gpio);
-                        return CompletionStatus.error;
-                    }
-                    _pixel = _index;
-                    break;
-            }
-        }
+        else if (_kind != GpioKind.capture && !claim_lines())
+            return CompletionStatus.error;
         CompletionStatus materialised = materialise();
         if (materialised != CompletionStatus.complete)
             return materialised;
@@ -419,17 +387,14 @@ nothrow @nogc:
             ws2812_set(_ws, _pixel, 0);
             ws2812_close(_ws);
         }
-        foreach (uint i; 0 .. _span)
+        foreach (i, line; _claimed[0 .. _lines])
         {
             if (_pwm[i].is_open)
                 pwm_close(_pwm[i]);
             else static if (has_gpio)
-            {
-                if (i < _lines)
-                    gpio_release(_claimed + i);
-            }
+                gpio_release(line);
         }
-        _lines = _span = 0;
+        _lines = 0;
         _element = null;
         _effect = _indicate = _pulse = _level = _colour = _indicate_colour = null;
         _clicks = 0;
@@ -505,18 +470,18 @@ private:
     Duration _hold = 1.seconds;
     Duration _click_gap = 300.msecs;
     uint _chip = 0;
-    uint _gpio = uint.max;
-    uint _claimed;
+    ushort[3] _gpio;
+    ushort[3] _claimed;
     Link _link;
     Pwm[3] _pwm;
-    ubyte _span, _lines;
+    ubyte _width, _lines;
     Ws2812 _ws;
     version (Espressif)
     {
         // Links own a pin exclusively. Keep its flag in internal RAM even if the binding uses PSRAM.
         alias EdgeFlag = bool;
         static shared EdgeFlag[num_gpio] _edges;
-        shared(EdgeFlag)* edge_flag() => &_edges[_claimed];
+        shared(EdgeFlag)* edge_flag() => &_edges[_claimed[0]];
     }
     else
     {
@@ -539,11 +504,26 @@ private:
     bool _unsettled;
     bool _phase;
 
-    bool rgb() const pure
-        => _kind == GpioKind.light && _drive == LightDrive.rgb;
-
-    static bool overlaps(uint a, uint na, uint b, uint nb) pure
-        => a <= b ? b - a < na : a - b < nb;
+    // this binding's earlier lines count too, so a line can't be listed twice
+    bool claim_lines()
+    {
+        foreach (line; _gpio[0 .. _width])
+        {
+            foreach (GpioBinding other; Collection!GpioBinding().values)
+            {
+                foreach (used; other._claimed[0 .. other._lines])
+                {
+                    if (used == line)
+                    {
+                        _fail_reason = "GPIO line is already in use";
+                        return false;
+                    }
+                }
+            }
+            _claimed[_lines++] = line;
+        }
+        return true;
+    }
 
     static Element* report(Element* e)
     {
@@ -555,10 +535,10 @@ private:
     {
         static if (has_gpio_sampler)
         {
-            Result r = gpio_sampler_open(_chip, _gpio, _sampler, _pull, cast(uint)debounce.as!"usecs");
+            Result r = gpio_sampler_open(_chip, _gpio[0], _sampler, _pull, cast(uint)debounce.as!"usecs");
             if (r.failed)
             {
-                log.error("failed to open gpio sampler chip=", _chip, " line=", _gpio, " (error ", r.system_code, ")");
+                log.error("failed to open gpio sampler chip=", _chip, " line=", _gpio[0], " (error ", r.system_code, ")");
                 return CompletionStatus.error;
             }
             if (!g_app.reactor.watch_fd(_sampler.fd, false, &on_ready))
@@ -568,7 +548,7 @@ private:
                 return CompletionStatus.error;
             }
             _watched = true;
-            log.info("gpio sampler backend=", _sampler.backend_name(), " chip=", _chip, " line=", _gpio);
+            log.info("gpio sampler backend=", _sampler.backend_name(), " chip=", _chip, " line=", _gpio[0]);
             _element.ensure_history();   // scaffold retains everything; retention policy TODO
             _edges_at_window = _element.record_count;
             _window_start = getTime();
@@ -591,8 +571,7 @@ private:
     {
         static if (has_gpio)
         {
-            gpio_input_init(_gpio, _pull);
-            _lines = 1;
+            gpio_input_init(_gpio[0], _pull);
             g_app.schedule(getTime() + debounce, &baseline);
             set_device_online(true);
             return CompletionStatus.complete;
@@ -610,14 +589,14 @@ private:
         _pressed = read_pressed();
         _element.value(_pressed);
         _observing = true;
-        if (!link_acquire(_link, gpio_event(GpioLine(_chip, _gpio), GpioInterruptTrigger.change), isr_task!input_edge(cast(void*)edge_flag())))
+        if (!link_acquire(_link, gpio_event(GpioLine(_chip, _claimed[0]), GpioInterruptTrigger.change), isr_task!input_edge(cast(void*)edge_flag())))
             g_app.schedule(now + debounce, &sample);
     }
 
     bool read_pressed()
     {
         static if (has_gpio)
-            return gpio_input_read(_gpio) != (_active == ActiveLevel.low);
+            return gpio_input_read(_claimed[0]) != (_active == ActiveLevel.low);
         else
             return false;
     }
@@ -715,13 +694,8 @@ private:
                     _colour.value(Colour(255, 255, 255));
             }
             watch_outputs(true);
-            if (!_ws.is_open)
-            {
-                _lines = _span;
-                foreach (uint i; 0 .. _lines)
-                    if (!_pwm[i].is_open)
-                        gpio_output_init(_claimed + i, _active == ActiveLevel.low);
-            }
+            foreach (line; _claimed[0 .. _lines])
+                gpio_output_init(line, _active == ActiveLevel.low);
             render();
             set_device_online(true);
             return CompletionStatus.complete;
@@ -867,14 +841,24 @@ private:
             return;
         }
 
+        // a red and green light shows blue as yellow
+        if (_lines == 2)
+        {
+            c.r = max(c.r, c.b);
+            c.g = max(c.g, c.b);
+        }
         ubyte[3] channels = [ c.r, c.g, c.b ];
-        foreach (uint i; 0 .. _span)
+        foreach (i, line; _claimed[0 .. _lines])
         {
             uint duty = channels[i] * intensity / 255;
+            immutable low = _active == ActiveLevel.low;
+            // PWM channels are scarce, so a line takes one when it first has to dim
+            if (duty % pwm_period && !_pwm[i].is_open && pwm_acquire(_pwm[i], PwmConfig(GpioLine(0, line), pwm_frequency, pwm_period, 0, low)))
+                mark_set!(typeof(this), "pwm-channel")();
             if (_pwm[i].is_open)
                 pwm_set_duty(_pwm[i], duty);
             else static if (has_gpio)
-                gpio_output_set(_claimed + i, (duty != 0) != (_active == ActiveLevel.low));
+                gpio_output_set(line, (duty != 0) != low);
         }
     }
 
@@ -982,9 +966,6 @@ private:
             _clock.add_anchor(0, _stream_start);    // always anchor, so to_wall never falls back to epoch
         }
     }
-
-    static assert(overlaps(12, 3, 14, 1) && overlaps(14, 1, 12, 3));
-    static assert(overlaps(12, 3, 10, 3) && !overlaps(12, 3, 15, 1));
 }
 
 
