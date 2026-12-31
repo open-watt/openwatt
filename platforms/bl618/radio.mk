@@ -42,4 +42,12 @@ ifneq ($(filter ble,$(MOD_SET)),)
   DFLAGS += $(VERSION_FLAG)BL618Ble
   BL618_RADIO_PROBE_LIBS += $(BL618_SDK)/components/wireless/bluetooth/btblecontroller/lib/libbtblecontroller_bl616_ble1m10s1bredr0.a
 endif
+ifneq ($(filter wpan,$(MOD_SET)),)
+  DFLAGS += $(VERSION_FLAG)BL618Wpan -L--defsym=arch_memcpy=memcpy
+  BL618_RADIO_PROBE_LIBS += $(bl_obj)/liblmac154.a
+  BL618_RADIO_PROBE_FLAGS += -L--wrap=mm_hw_idle_evt
+endif
+$(bl_obj)/liblmac154.a: third_party/urt/platforms/bl618/vendor/wpan/lib/liblmac154.a
+	@mkdir -p $(@D)
+	riscv64-unknown-elf-objcopy --globalize-symbol=lmac154_recvInfo $< $@
 $(TARGET): $(BL618_RADIO_PROBE_LIBS)
