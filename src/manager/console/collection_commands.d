@@ -93,66 +93,9 @@ CommandState collection_add_exec(ref Command, Session session, Scope* _scope, co
         return null;
     }
 
-    // find the name if it was given
-    const(char)[] name = null;
-    foreach (ref arg; named_args)
-    {
-        if (arg.name == "name")
-        {
-            assert(arg.value.isString, "TODO: what if it's not a string?!");
-            name = arg.value.asString();
-            if (collection.get(name))
-            {
-                session.write_line("Item with name '", name, "' already exists");
-                return null;
-            }
-            break;
-        }
-    }
-
-    // create an instance
-    BaseObject item = collection.alloc(name);
-    if (!item)
-    {
-        if (collection.type_info.singleton)
-            session.write_line("Only one local ", collection.type_info.type[], " is allowed");
-        else
-            session.write_line("Cannot allocate item");
-        return null;
-    }
-    if (const(char)[] error = BaseObject.check_name(item.name[]))
-    {
+    const(char)[] error;
+    if (!collection.create_for_user(named_args, error))
         session.write_line(error);
-        free(item);
-        return null;
-    }
-
-    // set all the properties...
-    foreach (ref arg; named_args)
-    {
-        if (arg.name[] == "name")
-            continue;
-        StringResult r = item.set(arg.name, arg.value);
-        if (!r)
-        {
-            session.write_line("Invalid value for property: ", arg.name, "=", arg.value, " - ", r.message);
-            free(item);
-            return null;
-        }
-    }
-    collection.add(item);
-    g_app.config_dirty = true;
-
-    // TODO: maybe something better? perhaps a virtual on the object which lets it supply a creation message?
-    //       how do we know what properties are relevant for the create logs?
-    item.log.info("created");
-
-    // HACK: advance the state machine synchronously so subsequent script lines
-    // have a chance to work when the early startup creates things.
-    // this should be removed, and replaced by a more comprehensive latent startup tolerance.
-    if (auto active = dyn_cast!ActiveObject(item))
-        active.do_update();
-
     return null;
 }
 
