@@ -100,10 +100,13 @@ protected:
             return CompletionStatus.continue_;
         }
 
-        if (!_ap_config_sent && !radio.claim_ap(this, _vif))
+        static if (wifi_max_aps > 1)
         {
-            _status_detail = "Waiting for an AP to stop";
-            return CompletionStatus.continue_;
+            if (!_ap_config_sent && !radio.claim_ap(this, _vif))
+            {
+                _status_detail = "Waiting for an AP to stop";
+                return CompletionStatus.continue_;
+            }
         }
 
         CompletionStatus mac_state = sync_mac(radio);
@@ -260,7 +263,10 @@ private:
 
     const(char)[] _status_detail;
     MACAddress _assigned_mac;
-    WifiVif _vif = WifiVif.ap;
+    static if (wifi_max_aps > 1)
+        WifiVif _vif = WifiVif.ap;
+    else
+        enum _vif = WifiVif.ap;
     bool _ap_config_sent;
     bool _mac_synced;
     bool _mac_pushed;
