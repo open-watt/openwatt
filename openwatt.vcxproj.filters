@@ -403,6 +403,9 @@
     <DCompile Include="src\driver\baremetal\wifi_ap.d">
       <Filter>src\driver\baremetal</Filter>
     </DCompile>
+    <DCompile Include="src\driver\baremetal\wifi_scan.d">
+      <Filter>src\driver\baremetal</Filter>
+    </DCompile>
     <DCompile Include="src\driver\baremetal\wifi_sta.d">
       <Filter>src\driver\baremetal</Filter>
     </DCompile>
@@ -539,6 +542,9 @@
       <Filter>src\driver\linux</Filter>
     </DCompile>
     <DCompile Include="src\driver\linux\wifi_ap.d">
+      <Filter>src\driver\linux</Filter>
+    </DCompile>
+    <DCompile Include="src\driver\linux\wifi_scan.d">
       <Filter>src\driver\linux</Filter>
     </DCompile>
     <DCompile Include="src\driver\linux\wifi_sta.d">

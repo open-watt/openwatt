@@ -34,6 +34,13 @@ int main(string[] args)
     expect("umbrella drops", ["MODULES=ip", "WITHOUT=tcp"], ["inet", "udp"], ["ip", "tcp"]);
     expect("weak require", ["MODULES=gateway", "WITHOUT=inet6"], ["ip_forward", "dhcp_server"], ["ipv6_ra"]);
     expect("weak require taken", ["MODULES=gateway ipv6"], ["ipv6_ra"]);
+    version (Posix)
+    {
+        expect("wifi umbrella", ["MODULES=wifi shell"], ["wifi_radio", "wifi_sta", "wifi_ap", "wifi_scan"]);
+        expect("wifi without shell", ["MODULES=wifi"], ["wifi_radio", "wifi_sta", "wifi_ap"], ["wifi_scan", "shell"]);
+        expect("tiny", ["TINY=1"], ["wifi_sta", "shell"], ["wifi_scan"]);
+        expect("tiny with scan", ["TINY=1", "WITH=wifi_scan"], ["wifi_scan"]);
+    }
     expect("pcap umbrella", ["MODULES=pcap"], ["pcap", "pcap_binary", "pcap_cli"], ["fs", "tcp"]);
     expect("pcap CLI only", ["MODULES=pcap_cli sync"], ["pcap_cli", "sync"], ["pcap", "pcap_binary", "fs", "tcp"]);
     expect("pcap binary only", ["MODULES=pcap_binary"], ["pcap_binary"], ["pcap", "pcap_cli", "fs", "tcp"]);
