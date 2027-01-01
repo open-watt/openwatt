@@ -253,6 +253,24 @@ bool udp_join(ref IPStack stack, UdpPcb* pcb, IPAddr group, IPAddr local)
     return true;
 }
 
+void udp_leave(ref IPStack stack, UdpPcb* pcb, IPAddr group, IPAddr local)
+{
+    if (pcb.multicast_group != group)
+        return;
+    foreach (i, joined; pcb.multicast_interfaces[])
+    {
+        if (joined != local)
+            continue;
+        igmp_leave(stack, group, local);
+        pcb.multicast_interfaces.remove(i);
+        break;
+    }
+    if (!pcb.multicast_interfaces.length)
+        pcb.multicast_group = IPAddr.any;
+    if (pcb.outbound_interface == local)
+        pcb.outbound_interface = pcb.multicast_interfaces.length ? pcb.multicast_interfaces[0] : IPAddr.any;
+}
+
 void udp_leave_all(ref IPStack stack, UdpPcb* pcb)
 {
     foreach (local; pcb.multicast_interfaces[])
@@ -282,6 +300,29 @@ bool udp_send(ref IPStack stack, UdpPcb* pcb, ref const InetAddress dst, const(u
     IPAddr remote = dst._a.ipv4.addr;
     IPAddr local = remote.is_multicast && pcb.outbound_interface ? pcb.outbound_interface : pcb.local_addr;
     return udp_output(stack, local, pcb.local_port, remote, dst.port, payload, pcp);
+}
+
+bool udp_send_on(ref IPStack stack, UdpPcb* pcb, ref const InetAddress dst, BaseInterface link, const(ubyte)[] payload, PCP pcp = PCP.be)
+{
+    if (!link || dst.family != pcb.family)
+        return false;
+    static if (has!"inet6")
+    {
+        if (pcb.family == AddressFamily.ipv6)
+        {
+            if (dst._a.ipv6.scope_id && dst._a.ipv6.scope_id != link.scope_id)
+                return false;
+            BaseInterface iface;
+            if (!udp_send_link(pcb, link.scope_id, iface))
+                return false;
+            return udp_output6(stack, pcb.local_addr6, pcb.local_port, dst._a.ipv6.addr, dst.port, iface, payload, pcp, true);
+        }
+    }
+    IPAddr remote = dst._a.ipv4.addr;
+    IPAddr local = pcb.local_addr != IPAddr.any ? pcb.local_addr : source_on_interface(link, remote);
+    if (!interface_has_address(link, local))
+        return false;
+    return udp_output(stack, local, pcb.local_port, remote, dst.port, payload, pcp, link);
 }
 
 static if (has!"inet6")
@@ -342,18 +383,6 @@ static if (has!"inet6")
         pcb.outbound_iface6 = iface;
         pcb.outbound_pinned6 = true;
         return true;
-    }
-
-    bool udp_send_on(ref IPStack stack, UdpPcb* pcb, ref const InetAddress dst, BaseInterface link, const(ubyte)[] payload, PCP pcp = PCP.be)
-    {
-        if (!link || dst.family != AddressFamily.ipv6 || pcb.family != AddressFamily.ipv6)
-            return false;
-        if (dst._a.ipv6.scope_id && dst._a.ipv6.scope_id != link.scope_id)
-            return false;
-        BaseInterface iface;
-        if (!udp_send_link(pcb, link.scope_id, iface))
-            return false;
-        return udp_output6(stack, pcb.local_addr6, pcb.local_port, dst._a.ipv6.addr, dst.port, iface, payload, pcp, true);
     }
 
     bool udp_send_link(const UdpPcb* pcb, uint zone, out BaseInterface iface)
@@ -502,7 +531,7 @@ static if (has!"inet6")
 // Build and emit a UDP datagram with IP header.
 // Caller supplies destination, source (typically 0.0.0.0 -> stack picks egress IP),
 // and the payload bytes. Returns true on success; false if no route, no source, etc.
-bool udp_output(ref IPStack stack, IPAddr src_addr, ushort src_port, IPAddr dst_addr, ushort dst_port, const(ubyte)[] payload, PCP pcp = PCP.be)
+bool udp_output(ref IPStack stack, IPAddr src_addr, ushort src_port, IPAddr dst_addr, ushort dst_port, const(ubyte)[] payload, PCP pcp = PCP.be, BaseInterface link = null)
 {
     enum size_t max_size = 1500;
     size_t total = IPv4Header.sizeof + UdpHeader.sizeof + payload.length;
@@ -514,7 +543,7 @@ bool udp_output(ref IPStack stack, IPAddr src_addr, ushort src_port, IPAddr dst_
         if (selected != IPAddr.any)
             src_addr = selected;
     }
-    BaseInterface iface = src_addr != IPAddr.any ? interface_for_address(src_addr) : null;
+    BaseInterface iface = link ? link : src_addr != IPAddr.any ? interface_for_address(src_addr) : null;
     if (dst_addr.is_multicast && src_addr != IPAddr.any && !iface)
         return false;
 
@@ -550,7 +579,7 @@ bool udp_output(ref IPStack stack, IPAddr src_addr, ushort src_port, IPAddr dst_
 
     pkt.pcp = pcp;
     pkt.checksum_pending = true;
-    if (iface && (dst_addr.is_multicast || is_broadcast_for_interface(iface, dst_addr)))
+    if (link || iface && (dst_addr.is_multicast || is_broadcast_for_interface(iface, dst_addr)))
         stack.output_v4_routed(pkt, iface, dst_addr);
     else
         stack.output_v4(pkt);
@@ -935,6 +964,29 @@ unittest
             routes[i] = Collection!IPv6Route().create(i ? "udp6-test-b" : "udp6-test-a", ObjectFlags.none, NamedArgument("destination", IPv6NetworkAddress(IPv6AddrLit!"2001:db8:9::", 64)), NamedArgument("out-interface", link));
             assert(addresses[i] && routes[i]);
             stack.neighbour_v6_cache.learn(peer, link, mac[]);
+        }
+        {
+            IPAddr peer4 = IPAddrLit!"192.0.2.99";
+            IPAddr[2] own4 = [ IPAddrLit!"192.0.2.1", IPAddrLit!"192.0.2.2" ];
+            IPAddress[2] addresses4;
+            foreach (i; 0 .. 2)
+            {
+                addresses4[i] = Collection!IPAddress().create(i ? "udp4-test-b" : "udp4-test-a", ObjectFlags.none, NamedArgument("address", IPNetworkAddress(own4[i], 24)), NamedArgument("interface", cast(BaseInterface)links[i]));
+                stack.neighbour_v4_cache.learn(peer4, links[i], mac[]);
+            }
+            UdpPcb reply4;
+            reply4.family = AddressFamily.ipv4;
+            assert(udp_bind(&reply4, InetAddress(IPAddr.any, 5564)));
+            foreach (i; [ 0, 1, 0, 1 ])
+            {
+                clear_frames();
+                assert(transmitted(udp_send_on(stack, &reply4, InetAddress(peer4, 5353), links[i], payload[])) is links[i]);
+                assert(IPAddr((cast(const(IPv4Header)*)links[i].frame.ptr).src) == own4[i]);
+            }
+            clear_frames();
+            assert(transmitted(udp_send_on(stack, &reply4, InetAddress(peer4, 5353), link_c, payload[])) is null, "no address to send from");
+            foreach (address; addresses4)
+                address.destroy();
         }
         UdpPcb reply;
         reply.family = AddressFamily.ipv6;
