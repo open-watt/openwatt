@@ -19,8 +19,9 @@ fce4fd3806126f8a718d625c453d72d157b121426d6560a8fad22d68ce45d48e  third_party/ur
 7e65b1898b30b9e3e594530612245bf24abb4bc0491255061f62f8fac300359f  third_party/urt/src/urt/driver/four_address.d
 2e06db7f6946735e0fea9b9f6d42eb6842b33f4d021f0a26c856f476935de90d  third_party/urt/src/urt/driver/ipq4018/four.d
 49b8d4de82d7a5fd0161b59c8fed911df638d4b5178c78c6525938811b91d6c6  third_party/urt/src/urt/driver/ipq4018/radio.d
-1b343df99e6ddc32d8c6b19617ba62a1294890a05e518cedee0952fe8e8924bc  third_party/urt/src/urt/driver/ipq4018/wifi.d
+6ece73e202a9300768f66847cd5a2c99e63581cd60f79fdee89d4cf5f5b6fa3a  third_party/urt/src/urt/driver/ipq4018/wifi.d
 99b1a90acdeab44533f039ad432f8bc9c63c629b4a2b34bd8cee5110802c26e7  third_party/urt/src/urt/driver/qualcomm/gcc.d
 1a65e857fc77c85eae4776416543260a12572f226c2cdfb072a89ccfb03bf411  third_party/urt/src/urt/driver/qualcomm/qup.d
 6fe16ce167f65caf6691fec2f38c658178bb504d89dfd27a7a5ae58c3092a1e7  third_party/urt/src/urt/driver/qualcomm/trng.d
 42dbf0b2b2b4b1b246e083a6432237df74c3a0dad8594b2067f853c3e2068ac6  third_party/urt/src/urt/driver/wifi.d
+0a5113f97fe1c3fce10570067a834522af0e7eea8fe9de8c4b1de46c7fca3b5d  third_party/urt/src/urt/driver/wpa/ht.d

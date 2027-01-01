@@ -1497,6 +1497,15 @@
  enum byte noise_floor = -95;
  enum ubyte streams = 2;
  enum ubyte default_power = 10, highest_power = 17, antenna_gain = 3;
+@@ -267,7 +296,7 @@
+ // The newest frame of each traffic class, to tell repeats and replays.
+ struct Heard
+ {
+-    ushort[no_tid + 1] sequence = ushort.max;
++    ushort[no_tid + 1] sequence;     // one above the newest, or zero before the first
+     ulong[no_tid + 1] packet_number;
+ }
+ 
 @@ -275,7 +304,8 @@
  {
      ubyte[6] mac;
@@ -1538,7 +1547,7 @@
      ubyte[528] owners;
      Ability own;
      WifiBandwidth ap_width, station_width, width_limit;
-@@ -307,19 +350,15 @@
+@@ -307,24 +350,20 @@
      WifiRegion region;
      MonoTime next_refusal;
      bool region_known;
@@ -1563,6 +1572,12 @@
  
      // Station
      Station station;
+     ubyte[32] network;
+-    char[64] password;
++    char[64] password = 0;
+     ubyte network_length, password_length, attempts;
+     bool join_wanted, derived, report_loss, station_peer_gone;
+     ubyte station_peers;
 @@ -373,14 +412,18 @@
          channel = cfg.channel;
          failures = 0;
@@ -1772,6 +1787,15 @@
          if (!running)
          {
              station = Station.idle;
+@@ -1242,7 +1307,7 @@
+         heard = Heard.init;
+         group_number = 0;
+         group_changed = false;
+-        group_sequence = ushort.max;
++        group_sequence = 0;
+         last_heard = getTime();
+         station_deadline = last_heard + seconds(10);
+         if (!password_length)
 @@ -1257,15 +1322,45 @@
          authorise(station_link, bss.bssid);
          station = Station.connected;
@@ -2460,7 +2484,16 @@
          radio.unpack(item, &take);
      }
  
-@@ -1971,47 +2140,167 @@
+@@ -1965,53 +2134,174 @@
+ 
+     static bool repeated(ref const Received info, ref ushort last)
+     {
+-        if (info.retry && info.sequence == last)
++        const next = cast(ushort)(info.sequence + 1);
++        if (info.retry && next == last)
+             return true;
+-        last = info.sequence;
++        last = next;
          return false;
      }
  
@@ -2658,7 +2691,7 @@
          }
          if (station == Station.connected && on_receive)
              on_receive(Wifi(index), WifiVif.sta, frame);
-@@ -2022,28 +2311,27 @@
+@@ -2022,28 +2312,27 @@
          if (!running || frame.length < 14)
              return false;
          if (vif == WifiVif.sta)
@@ -2703,7 +2736,15 @@
          irq_line_disable(interrupt_line + index);
          radio.stop();
      }
-@@ -2080,26 +2368,28 @@
+@@ -2070,6 +2359,7 @@
+     wake();
+ }
+ 
++static assert(__traits(isZeroInit, Port), "the radio state would be stored in the image");
+ __gshared Port[num_wifi] _ports;
+ __gshared Port* _current;
+ __gshared WifiReadyCallback _ready;
+@@ -2080,26 +2370,28 @@
          _ready();
  }
  
@@ -3044,3 +3085,22 @@
 +    => vif < WifiVif.ap + wifi_max_aps;
 +
  __gshared ubyte _init_refcount;
+--- a/third_party/urt/src/urt/driver/wpa/ht.d
++++ b/third_party/urt/src/urt/driver/wpa/ht.d
+@@ -27,7 +27,7 @@
+     ubyte ampdu;
+     ubyte[2] ht_rates;
+     uint vht_caps;
+-    ushort vht_receive = 0xffff, vht_send = 0xffff, vht_receive_rate, vht_send_rate;
++    ushort vht_receive, vht_send, vht_receive_rate, vht_send_rate;
+     // What the network runs at now, or for a client the widest it takes.
+     WifiBandwidth width;
+     ubyte primary, centre40, centre80;
+@@ -36,6 +36,7 @@
+ Ability parse_ability(scope const(ubyte)[] elements) pure
+ {
+     Ability found;
++    found.vht_receive = found.vht_send = 0xffff;
+     const wmm = find_wmm(elements), caps = find_element(elements, 45);
+     found.wmm = wmm.length != 0;
+     if (caps.length < 26)
