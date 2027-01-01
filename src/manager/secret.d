@@ -332,6 +332,14 @@ nothrow @nogc:
         return ecdh_p256_compute_shared(_privkey_d[], _pubkey_xy[], peer_xy, shared_x);
     }
 
+    version (unittest)
+    static if (has!"ecdsa")
+    bool generate_unsaved_key()
+    {
+        Array!ubyte exported;
+        return install_key(null, true, exported);
+    }
+
 private:
     struct Service
     {

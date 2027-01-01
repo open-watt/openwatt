@@ -720,9 +720,25 @@ private:
         return true;
     }
 
+    bool draw_random(ubyte[] dst)
+    {
+        static __gshared bool failing;
+        bool ok = crypto_random_bytes(dst).succeeded;
+        version (unittest)
+            ok &= !fail_random;
+        if (!ok && !failing)
+            log.error("secure random source failed, vehicle requests are refused until it recovers");
+        failing = !ok;
+        return ok;
+    }
+
+    version (unittest)
+        static __gshared bool fail_random;
+
     // The fresh request UUID is the SessionInfo HMAC challenge.
     bool send_session_info_request(TeslaDomain domain)
     {
+        _last_request_time = getTime();
         Secret secret = _scanner.secret;
         if (!secret)
             return false;
@@ -737,16 +753,18 @@ private:
         sec1[0] = 0x04;
         sec1[1 .. 65] = pub_xy[];
 
+        ubyte[32] random = void;
+        if (!draw_random(random[]))
+            return false;
+        _request_uuid[] = random[0 .. 16];
         if (!_routing_seeded)
         {
-            crypto_random_bytes(_routing_address[]);
+            _routing_address[] = random[16 .. 32];
             _routing_seeded = true;
         }
-        crypto_random_bytes(_request_uuid[]);
         _info_domain = domain;
 
         Array!ubyte msg = build_session_info_request(domain, sec1[], _routing_address[], _request_uuid[]);
-        _last_request_time = getTime();
         return write_tesla_frame(msg[]);
     }
 
@@ -921,6 +939,9 @@ private:
 
     void handle_session_info_response(ref const RoutableResponse r)
     {
+        // before the first request the routing address and challenge are zeros anyone could answer
+        if (!_routing_seeded)
+            return;
         if (r.request_uuid.length == 16 && r.request_uuid[] != _request_uuid[])
             return;
         if (r.has_from_domain && r.from_domain != _info_domain)
@@ -992,8 +1013,8 @@ private:
         else
         {
             log.info("trust verified for VIN '", name[], "', establishing infotainment session");
-            send_session_info_request(TeslaDomain.infotainment);
-            _phase = Phase.info_xchg;
+            // unsent, the VCSEC challenge still stands and a replayed answer must not make us ready
+            _phase = send_session_info_request(TeslaDomain.infotainment) ? Phase.info_xchg : Phase.session_info_xchg;
         }
     }
 
@@ -1424,6 +1445,12 @@ private:
         signer_sec1[0] = 0x04;
         signer_sec1[1 .. 65] = pub_xy[];
 
+        ubyte[28] random = void;
+        if (!draw_random(random[]))
+            return false;
+        const(ubyte)[] nonce = random[0 .. 12];
+        const(ubyte)[] uuid = random[12 .. 28];
+
         ++_counter;
 
         long elapsed = (getTime() - _epoch_start).as!"seconds";
@@ -1439,29 +1466,18 @@ private:
         sha_update(sha, meta[]);
         ubyte[32] aad = sha_finalise(sha);
 
-        ubyte[12] nonce = void;
-        crypto_random_bytes(nonce[]);
-
         Array!ubyte ciphertext;
         ciphertext.resize(plaintext.length);
         ubyte[16] tag = void;
-        Result enc = aes_gcm_encrypt(_aes_key[], nonce[], aad[], plaintext, ciphertext[], tag[]);
+        Result enc = aes_gcm_encrypt(_aes_key[], nonce, aad[], plaintext, ciphertext[], tag[]);
         if (enc.failed)
         {
             log.error("AES-GCM encrypt failed: ", enc.system_code);
             return false;
         }
 
-        if (!_routing_seeded)
-        {
-            crypto_random_bytes(_routing_address[]);
-            _routing_seeded = true;
-        }
-        ubyte[16] uuid = void;
-        crypto_random_bytes(uuid[]);
-
-        Array!ubyte msg = build_signed_routable_message(domain, ciphertext[], signer_sec1[], _epoch[], nonce[], _counter, expires_at, tag[], _routing_address[], uuid[], flags);
-        PendingCommand* pending = reserve_pending_command(uuid[], tag[], kind);
+        Array!ubyte msg = build_signed_routable_message(domain, ciphertext[], signer_sec1[], _epoch[], nonce, _counter, expires_at, tag[], _routing_address[], uuid, flags);
+        PendingCommand* pending = reserve_pending_command(uuid, tag[], kind);
         if (pending is null)
         {
             log.warning("too many vehicle commands awaiting responses for VIN '", name[], "'");
@@ -1846,4 +1862,215 @@ unittest
     s._last_rx_time = now;
     assert(s.advance(now) == CompletionStatus.error);
     assert(!s.validate() && !s.retry.failures[0].latched);
+}
+
+// called from the shared application's unittest, since the step to ready needs an application
+version (unittest)
+void test_failed_requests()
+{
+    import urt.mem : alloc, free;
+
+    static class Client : BLEClient
+    {
+    nothrow @nogc:
+
+        ~this() {}
+        this() { super(CID(6)); }
+        Array!ubyte sent;
+        bool refuse;
+        override bool write(ushort, const(ubyte)[] data, bool, void delegate(const(ubyte)[], ATTError) nothrow @nogc)
+        {
+            if (refuse)
+                return false;
+            sent ~= data;
+            return true;
+        }
+        TeslaRoutableMessage take()
+        {
+            TeslaRoutableMessage msg;
+            assert(sent.length > 2 && sent.length == 2 + (sent[0] << 8 | sent[1]));
+            assert(proto_deserialise(sent[2 .. $], msg) == sent.length - 2);
+            sent.clear();
+            return msg;
+        }
+    }
+    static class Session : TeslaVehicleSession
+    {
+    nothrow @nogc:
+
+        ~this() {}
+        this() { super(CID(7)); }
+        VehicleRetryState retry;
+        override VehicleRetryState* retry_state() => &retry;
+        override const(VehicleRetryState)* retry_state() const pure => &retry;
+    }
+    static Secret make_key(const(char)[] name)
+    {
+        Secret key = Collection!Secret().create(name, cast(ObjectFlags)(ObjectFlags.dynamic | ObjectFlags.temporary));
+        key.kind = SecretKind.ec_p256;
+        assert(key.generate_unsaved_key());
+        return key;
+    }
+    static void count_errors(void* context, scope ref const LogMessage msg)
+    {
+        if (msg.severity == Severity.error)
+            ++*cast(uint*)context;
+    }
+
+    Secret ours = make_key("vehicle-random-ours");
+    Secret theirs = make_key("vehicle-random-theirs");
+    TeslaVehicleScanner scanner = alloc!TeslaVehicleScanner(CID(8));
+    Client client = alloc!Client();
+    Session s = alloc!Session();
+    uint errors;
+    auto sink = register_log_sink(&count_errors, &errors);
+    scope(exit)
+    {
+        TeslaVehicleSession.fail_random = false;
+        unregister_log_sink(sink);
+        free(s);
+        free(client);
+        free(scanner);
+        ours.destroy();
+        theirs.destroy();
+    }
+    scanner.secret = ours;
+    s.attach(scanner, MACAddress(2, 3, 4, 5, 6, 8));
+    s._client = client;
+    s._last_rx_time = getTime();
+
+    // the vehicle's answer to a request, less the sender domain, which the tag does not cover
+    Array!ubyte answer(ref TeslaRoutableMessage request)
+    {
+        ubyte[65] sec1 = 0x04;
+        sec1[1 .. 65] = theirs.public_key_raw[];
+        TeslaSessionInfo info;
+        info.counter.set(9);
+        info.public_key.ensure().extend(65)[] = sec1[];
+        info.epoch.ensure().extend(16)[] = 0x77;
+        Array!ubyte info_bytes;
+        info_bytes.resize(buffer_len(info));
+        proto_serialise(info_bytes[], info);
+
+        ubyte[32] shared_x;
+        assert(theirs.ecdh_compute_shared(ours.public_key_raw, shared_x[]).succeeded);
+        SHA1Context sha;
+        sha_init(sha);
+        sha_update(sha, shared_x[]);
+        auto digest = sha_finalise(sha);
+        HMACContext!SHA256Context mac;
+        hmac_init(mac, digest[0 .. 16]);
+        hmac_update(mac, cast(const(ubyte)[])"session info");
+        ubyte[32] key = hmac_finalise(mac);
+
+        ubyte[1] kind = [cast(ubyte)SigType.hmac];
+        Array!ubyte meta;
+        append_tlv(meta, SigTag.signature_type, kind[]);
+        append_tlv(meta, SigTag.personalization, cast(const(ubyte)[])s.name[]);
+        append_tlv(meta, SigTag.challenge, request.uuid.value[]);
+        meta ~= cast(ubyte)SigTag.end;
+        hmac_init(mac, key[]);
+        hmac_update(mac, meta[]);
+        hmac_update(mac, info_bytes[]);
+        ubyte[32] tag = hmac_finalise(mac);
+
+        TeslaRoutableMessage msg;
+        msg.to_destination.ensure().routing_address.ensure().extend(16)[] = request.from_destination.value.routing_address.value[];
+        msg.session_info.ensure().extend(info_bytes.length)[] = info_bytes[];
+        msg.signature_data.ensure().session_info_tag.ensure().tag.ensure().extend(32)[] = tag[];
+        Array!ubyte wire;
+        wire.resize(buffer_len(msg));
+        proto_serialise(wire[], msg);
+        return wire;
+    }
+
+    static immutable ubyte[16] zeros;
+    alias Phase = TeslaVehicleSession.Phase;
+
+    // first contact
+    TeslaVehicleSession.fail_random = true;
+    s._phase = Phase.gatt_ready;
+    foreach (i; 0 .. 5)
+        assert(s.advance() == CompletionStatus.continue_);
+    assert(client.sent.empty && !s._routing_seeded && errors == 1);
+    assert(s._routing_address == zeros && s._request_uuid == zeros);
+    assert(getTime() - s._last_request_time < s.retry_interval);
+
+    TeslaRoutableMessage forged;
+    forged.from_destination.ensure().routing_address.ensure().extend(16)[] = 0;
+    forged.uuid.ensure().extend(16)[] = 0;
+    s.dispatch_response(answer(forged)[]);
+    assert(s._phase == Phase.session_info_xchg && s._counter == 0);
+
+    TeslaVehicleSession.fail_random = false;
+    s._last_request_time = getTime() - s.retry_interval - 1.seconds;
+    s.advance();
+    TeslaRoutableMessage first = client.take();
+    assert(s._routing_seeded && first.uuid.value[] != zeros[] && first.uuid.value[] == s._request_uuid[]);
+    assert(first.from_destination.value.routing_address.value[] != zeros[]);
+
+    // the infotainment request fails to draw: the old answer, replayed, must not complete the session
+    Array!ubyte trusted = answer(first);
+    TeslaVehicleSession.fail_random = true;
+    foreach (i; 0 .. 2)
+    {
+        s.dispatch_response(trusted[]);
+        assert(s._phase == Phase.session_info_xchg && client.sent.empty);
+    }
+    assert(errors == 2 && s._request_uuid[] == first.uuid.value[]);
+
+    // it draws, but the write is refused: the challenge has moved on, so the old answer is no use
+    TeslaVehicleSession.fail_random = false;
+    client.refuse = true;
+    s.dispatch_response(trusted[]);
+    assert(s._phase == Phase.session_info_xchg && s._request_uuid[] != first.uuid.value[]);
+    ubyte[16] unsent = s._request_uuid;
+    client.refuse = false;
+    foreach (i; 0 .. 2)
+    {
+        s.dispatch_response(trusted[]);
+        assert(s._phase == Phase.session_info_xchg && client.sent.empty && s._request_uuid == unsent);
+    }
+
+    s._last_request_time = getTime() - s.retry_interval - 1.seconds;
+    s.advance();
+    TeslaRoutableMessage retried = client.take();
+    assert(retried.to_destination.value.domain.value == TeslaDomain.vehicle_security);
+    s.dispatch_response(answer(retried)[]);
+    assert(s._phase == Phase.info_xchg);
+    TeslaRoutableMessage second = client.take();
+    assert(second.to_destination.value.domain.value == TeslaDomain.infotainment);
+    assert(second.uuid.value[] != first.uuid.value[]);
+    assert(second.from_destination.value.routing_address.value[] == first.from_destination.value.routing_address.value[]);
+
+    s.dispatch_response(trusted[]);
+    assert(s._phase == Phase.info_xchg);
+    s.dispatch_response(answer(second)[]);
+    assert(s._phase == Phase.ready && s._counter == 9 && s._signer_pubkey[] == ours.public_key_raw[]);
+
+    // signed commands
+    errors = 0;
+    assert(s.charging_start());
+    TeslaRoutableMessage command = client.take();
+    assert(s._counter == 10);
+    TeslaVehicleSession.fail_random = true;
+    foreach (i; 0 .. 5)
+        assert(!s.charging_start());
+    MonoTime now = getTime();
+    s._retry_poll = s.PollKind.charge;
+    assert(s.poll(now) == now + 1.seconds && s._retry_poll == s.PollKind.charge);
+    assert(client.sent.empty && s._counter == 10 && errors == 1);
+    uint active;
+    foreach (ref pending; s._pending_commands)
+        active += pending.active;
+    assert(active == 1 && !s.retry.status.length && s._phase == Phase.ready);
+
+    TeslaVehicleSession.fail_random = false;
+    assert(s.charging_start());
+    TeslaRoutableMessage later = client.take();
+    ref before = command.signature_data.value.aes_gcm_personalized.value;
+    ref after = later.signature_data.value.aes_gcm_personalized.value;
+    assert(s._counter == 11 && before.counter.value == 10 && after.counter.value == 11);
+    assert(before.nonce.value[] != after.nonce.value[] && command.uuid.value[] != later.uuid.value[]);
+    assert(s.find_pending_command(command.uuid.value[]) && s.find_pending_command(later.uuid.value[]));
 }
