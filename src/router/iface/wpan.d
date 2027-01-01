@@ -544,6 +544,11 @@ private:
         {
             if (cancelled)
                 return CommandCompletionState.cancelled;
+            // The radio cannot receive a reply while it sends the next request.
+            foreach (ref target; targets[])
+                foreach (ping; target.radio._pings[])
+                    if (ping.started && getTime() - ping.sent < spacing)
+                        return CommandCompletionState.in_progress;
             if (started)
             {
                 if (getTime() - sent < 1.seconds)
@@ -624,6 +629,7 @@ private:
             }
         }
 
+        enum spacing = 20.msecs;
         static __gshared uint next_token;
         Array!Target targets;
         WpanAddress peer;
@@ -924,9 +930,11 @@ unittest
     auto context = console.execute(session, "/ping iface=test-wpan-a address=" ~ peers ~ " count=1", result);
     scope(exit) free(context);
     WpanInterface radio = a;
-    assert(context && a.sent == 2 && radio._pings.length == 2);
+    assert(context && a.sent == 1 && radio._pings.length == 2);
     auto cmd = radio._pings[0];
     auto ext = radio._pings[1];
+    cmd.sent = getTime() - WpanInterface.WpanPing.spacing;
+    assert(context.update() == CommandCompletionState.in_progress && a.sent == 2);
     assert(a.frames[1][3] == 0xff && a.frames[1][4] == 0xff);
     static immutable ubyte[14] prefix = [0x41, 0x98, 0, 0x34, 0x12, 2, 0, 1, 0, 0x3f, 0x4f, 0x57, 0x50, 1];
     assert(a.frames[0][0 .. 14] == prefix[]);
@@ -994,16 +1002,19 @@ unittest
     assert(!loop.targets[0].replies);
     auto other = cast(WpanInterface.WpanPing)WpanInterface.ping(session, single, 1, a);
     scope(exit) free(other);
+    loop.sent = getTime() - WpanInterface.WpanPing.spacing;
     assert(other.update() == CommandCompletionState.in_progress);
     b.receive_echo(a.frames[4][0 .. 18]);
     a.receive_echo(b.frames[2][0 .. 18]);
     assert(other.targets[0].replies == 1 && !loop.targets[0].replies);
     other.request_cancel();
     assert(other.update() == CommandCompletionState.cancelled);
+    loop.sent = getTime() - WpanInterface.WpanPing.spacing;
     auto flood = cast(WpanInterface.WpanPing)WpanInterface.ping(session, WpanAddress(wpan_broadcast_pan, EUI64(2,1,2,3,4,5,6,7)), 1, null);
     scope(exit) free(flood);
     assert(flood && flood.targets.length == 2);
     assert(flood.update() == CommandCompletionState.in_progress && a.sent == 6 && b.sent == 4);
+    flood.sent = getTime() - WpanInterface.WpanPing.spacing;
     a.defer_send = true;
     auto queued = console.execute(session, "/ping iface=test-wpan-a address=wpan:0002", result);
     scope(exit) free(queued);
