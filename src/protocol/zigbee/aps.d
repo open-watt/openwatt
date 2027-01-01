@@ -250,15 +250,6 @@ ptrdiff_t format_aps_frame(ref const APSFrame frame, void[] buffer) pure
     return i;
 }
 
-private bool valid_aps_shape(APSFrameType type, APSDeliveryMode mode, bool addressed, bool extended) pure
-{
-    if (type == APSFrameType.inter_pan || mode == APSDeliveryMode.reserved)
-        return false;
-    if (type == APSFrameType.ack && mode == APSDeliveryMode.group)
-        return false;
-    return addressed || (mode != APSDeliveryMode.group && !extended);
-}
-
 const(char)[] profile_name(ushort profile)
 {
     import urt.mem.temp : tformat;
@@ -277,6 +268,18 @@ const(char)[] profile_name(ushort profile)
         default:
             return tformat("{0, 04x}", profile);
     }
+}
+
+
+private:
+
+bool valid_aps_shape(APSFrameType type, APSDeliveryMode mode, bool addressed, bool extended) pure
+{
+    if (type == APSFrameType.inter_pan || mode == APSDeliveryMode.reserved)
+        return false;
+    if (type == APSFrameType.ack && mode == APSDeliveryMode.group)
+        return false;
+    return addressed || (mode != APSDeliveryMode.group && !extended);
 }
 
 
@@ -321,6 +324,9 @@ unittest
 
     static immutable ubyte[8] reserved_mode = [0x04, 0x01, 0x06, 0x00, 0x04, 0x01, 0x02, 0x2D];
     assert(parse_aps_frame(reserved_mode[], f) == -1);
+    assert(parse_aps_frame(broadcast[], f) == 8);
+    f.delivery_mode = APSDeliveryMode.reserved;
+    assert(format_aps_frame(f, buffer[]) == -1);
     assert(parse_aps_frame(group[0 .. 8], f) == -1);
 
     static immutable ubyte[10] fragment = [0xC0, 0x01, 0x06, 0x00, 0x04, 0x01, 0x02, 0x2C, 0x01, 0x03];
@@ -374,4 +380,7 @@ unittest
 
     static immutable ubyte[10] reserved_fragmentation = [0x80, 0x01, 0x06, 0x00, 0x04, 0x01, 0x02, 0x2C, 0x03, 0x00];
     assert(parse_aps_frame(reserved_fragmentation[], f) == -1);
+    assert(parse_aps_frame(fragment[], f) == 10);
+    f.fragmentation = APSFragmentation.reserved;
+    assert(format_aps_frame(f, buffer[]) == -1);
 }

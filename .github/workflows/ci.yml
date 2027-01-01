@@ -139,6 +139,11 @@ jobs:
         shell: bash
         run: dmd -run test/modules.d ARCH=x86_64 OS=${{ matrix.os }}
 
+      - name: Build Zigbee without EZSP
+        if: ${{ matrix.arch == 'x86_64' && matrix.compiler == 'dmd' && matrix.os == 'linux' }}
+        shell: bash
+        run: make ARCH=x86_64 OS=linux CONFIG=debug MODULES=zigbee
+
       - name: Lint modules
         if: ${{ matrix.arch == 'x86_64' && matrix.compiler == 'dmd' }}
         shell: bash
