@@ -32,6 +32,8 @@ runs:
         image="${ImageOS:-$( . /etc/os-release && echo "$ID$VERSION_ID" )}"
         hash=$({
             printf '%s|%s\n' "$PACKAGES" "$FOREIGN_ARCH"
+            # Ubuntu publishes amd64v3 builds under the same version; the image chooses which apt fetches.
+            apt-config dump APT::Architecture-Variants
             [ "$PINNED" = 'true' ] || dpkg-query -W -f='${binary:Package}=${Version}\n'
         } | sha256sum | cut -c1-12)
         # The cache restore untars as the runner user, so the parent must not be root-owned.

@@ -24,6 +24,7 @@ jobs:
       - uses: actions/checkout@v5
       - name: Install part of the requested set first
         run: |
+          apt-config dump APT::Architecture-Variants
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ${{ matrix.preinstall }}
           dpkg-query -W ${{ matrix.preinstall }}
