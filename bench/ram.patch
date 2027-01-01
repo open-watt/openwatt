@@ -1032,6 +1032,621 @@
      bool _secured;
      uint _seq;
 --- /dev/null
++++ b/src/driver/wifi_mac/access_point.d
+@@ -0,0 +1,612 @@
++/// Access points and their clients. These are members of driver.wifi_mac.port.WifiPort, which keeps the state.
++module driver.wifi_mac.access_point;
++
++mixin template AccessPointPart()
++{
++nothrow @nogc:
++
++    void step_aps(MonoTime now)
++    {
++        step_keys();
++        ubyte[ap_count] occupied;
++        foreach (ref client; present)
++        {
++            step_client(client, now);
++            occupied[client.ap] += client.state != ClientState.free;
++        }
++        const tick = now >= next_tick;
++        if (tick)
++            next_tick = now + msecs(50);
++        foreach (i; 0 .. aps.length)
++        {
++            step_ap(i, occupied[i] != 0);
++            if (tick && occupied[i] && aps[i].reported && aps[i].secured)
++                login(i).tick((now - MonoTime.init).as!"usecs");
++        }
++        // Clients that only know the older rates change what every beacon says.
++        if (mixed != mixed_clients)
++        {
++            mixed = !mixed;
++            foreach (i, ref ap; aps)
++                if (ap.beacons_due)
++                    refresh_beacon(i);
++        }
++    }
++
++    // Radios with room for many clients mostly have few, so nothing looks beyond the last one.
++    inout(Client)[] present() inout
++        => clients[0 .. with_aps ? client_count : 0];
++
++    // The radio sends this by itself from now on, with its own timestamp and map of sleeping clients.
++    void refresh_beacon(size_t which)
++    {
++        const ap = &aps[which];
++        const link = ap_link(which);
++        ubyte[512] frame = void;
++        size_t size = build_beacon_head(frame[], macs[link], ap.hidden ? null : ap.ssid, ap_current, ap.secured);
++        const tim = size;
++        static immutable ubyte[6] empty = [5, 4, 0, 1, 0, 0];
++        frame[size .. size + empty.length] = empty;
++        size += empty.length;
++        size += build_beacon_tail(frame[size .. $], ap.secured, index != 0);
++        size = put_abilities(frame[], size, true, own);
++        radio.set_beacon(link, frame[0 .. size], tim);
++    }
++
++    bool mixed_clients() const
++    {
++        foreach (ref client; present)
++        {
++            if (client.state >= ClientState.answering && client.state <= ClientState.open && !client.ability.ht)
++                return true;
++        }
++        return false;
++    }
++
++    bool ap_up() const
++    {
++        foreach (link; links[first_ap_link .. $])
++            if (link == Link.up)
++                return true;
++        return false;
++    }
++
++    // The shared WPA code calls back without saying which access point it serves.
++    ref WpaApAuthenticator login(size_t ap) return
++    {
++        serving = cast(ubyte)ap;
++        return aps[ap].authenticator;
++    }
++
++    void report_ap(WifiEvent event, size_t ap)
++    {
++        const vif = cast(WifiVif)(WifiVif.ap + ap);
++        report(event, &vif);
++    }
++
++    bool configure_ap(int which, ref const WifiApConfig cfg)
++    {
++        if (which < 0 || which >= aps.length || aps[which].stopping)
++            return false;
++        auto ap = &aps[which];
++        const link = ap_link(which);
++        bool other;
++        foreach (i, ref a; aps)
++            other |= i != which && a.wanted;
++        const secured = cfg.auth == WifiAuth.wpa2_psk;
++        // All access points use one channel, and the first to be set up chooses it.
++        const ubyte number = other ? ap_channel : cfg.channel ? cfg.channel : fixed_channel ? fixed_channel : index ? 36 : 1;
++        if (!runs_ap || !cfg.ssid.length || cfg.ssid.length > 32 || (!secured && cfg.auth != WifiAuth.open))
++            return false;
++        if (secured && (cfg.password.length < 8 || cfg.password.length > 63))
++            return false;
++        if (!may_start(number))
++        {
++            log_warning("wifi", "radio ", index, " may not start an access point on channel ", number, region_known ? " in this country" : " until its country is set");
++            return false;
++        }
++        const same = ap.authenticator.have_pmk && ap.ssid == cfg.ssid && ap.password[0 .. ap.password_length] == cfg.password;
++        ap.name[0 .. cfg.ssid.length] = cast(const(ubyte)[])cfg.ssid;
++        ap.name_length = cast(ubyte)cfg.ssid.length;
++        if (secured && !same)
++        {
++            ap.password[0 .. cfg.password.length] = cfg.password;
++            ap.password_length = cast(ubyte)cfg.password.length;
++            if (!ap.authenticator.configure_deferred(ap.password[0 .. ap.password_length], ap.ssid, macs[link], wpa2_psk_ccmp_rsn_ie[]).succeeded)
++                return false;
++        }
++        ap_channel = number;
++        ap.secured = secured;
++        ap.hidden = cfg.hidden;
++        ap.isolated = cfg.client_isolation;
++        ap.max_clients = cfg.max_clients < Radio.clients ? cfg.max_clients : Radio.clients;
++        ap.wanted = true;
++        ap.restart = links[link] != Link.down;
++        ap.reported = false;
++        return true;
++    }
++
++    // A key takes most of a second, so they are worked out one at a time in small pieces.
++    void step_keys()
++    {
++        deriving = false;
++        foreach (ref ap; aps)
++        {
++            if (!ap.wanted || ap.has_key)
++                continue;
++            deriving = true;
++            ap.authenticator.pmk_step(32);
++            return;
++        }
++    }
++
++    void step_ap(size_t which, bool occupied)
++    {
++        auto ap = &aps[which];
++        const link = ap_link(which);
++        final switch (links[link])
++        {
++        case Link.down:
++            ap.restart = false;
++            if (ap.stopping && !occupied)
++            {
++                ap.stopping = false;
++                report_ap(WifiEvent.ap_stopped, which);
++                return;
++            }
++            const joining = station >= Station.clearing && station != Station.connected;
++            if (!ap.wanted || !ap.has_key || occupied || joining || scan != Scan.none || links_moving || links[monitor_link] == Link.up)
++                return;
++            if (!ap_up)
++            {
++                ap_current = station == Station.connected ? bss.channel : ap_channel;
++                ap_width = station == Station.connected ? station_width : fit_width(ap_channel, own.width);
++                while (station != Station.connected && ap_width > WifiBandwidth.bw_20mhz && !link_limit(region, index, ap_current, ap_width, true))
++                    --ap_width;
++                ap_centre = station == Station.connected ? station_centre : centre_channel(ap_current, ap_width);
++            }
++            if (!link_limit(region, index, ap_current, ap_width, true, ap_centre) || (ap.secured && !ap.authenticator.renew_group_key()))
++            {
++                ap.wanted = false;
++                report_ap(WifiEvent.ap_stopped, which);
++                return;
++            }
++            ap.group_installed = false;
++            if (!ap.created)
++                radio.create_link(link, kind_of(link), macs[link]);
++            ap.created = true;
++            start_link(link, ap_current, ap_width, own.ht, ap.name[0 .. ap.name_length], ap.hidden);
++            return;
++
++        case Link.starting:
++        case Link.stopping:
++            return;
++
++        case Link.refused:
++            links[link] = Link.down;
++            if (!ap.wanted)
++                return;
++            ap.wanted = false;
++            report_ap(WifiEvent.ap_stopped, which);
++            return;
++
++        case Link.up:
++            if (!ap.wanted || ap.restart)
++                return stop_ap(which);
++            if (!ap.beacons_due)
++            {
++                ap.beacons_due = true;
++                channel = ap_current;
++                refresh_beacon(which);
++                radio.raise_link(link, 0, macs[link]);
++            }
++            if (!ap.reported)
++            {
++                ap.reported = true;
++                report_ap(WifiEvent.ap_started, which);
++            }
++            return;
++        }
++    }
++
++    void stop_ap(size_t which)
++    {
++        aps[which].beacons_due = false;
++        foreach (ref client; present)
++        {
++            if (client.ap != which)
++                continue;
++            client.rejoin = false;
++            dismiss(client);
++        }
++        radio.lower_link(ap_link(which));
++        stop_link(ap_link(which));
++    }
++
++    Client* find_client(scope const(ubyte)[] mac, size_t ap)
++    {
++        foreach (ref client; present)
++        {
++            if (client.state != ClientState.free && client.ap == ap && client.mac[] == mac)
++                return &client;
++        }
++        return null;
++    }
++
++    void release(ref Client client)
++    {
++        client = Client.init;
++        while (client_count && clients[client_count - 1].state == ClientState.free)
++            --client_count;
++    }
++
++    uint number_of(ref const Client client) const
++        => cast(uint)(&client - clients.ptr) + 1;
++
++    void step_client(ref Client client, MonoTime now)
++    {
++        if (client.state == ClientState.free || client.state == ClientState.open && !client.evict)
++            return;
++        if (client.state == ClientState.leaving)
++        {
++            if (client.response && !client.rejoin && now < client.deadline)
++                return;
++            if (client.peers)
++            {
++                if (now > client.deadline)
++                    fault("client did not leave");
++                return;
++            }
++            // The firmware confirms with an unmap, so an address it never mapped just waits a moment.
++            if (!client.unmapped && now + msecs(2900) < client.deadline)
++                return;
++            const again = client.rejoin && links[ap_link(client.ap)] == Link.up;
++            if (again)
++                admit(client);
++            else
++                release(client);
++            return;
++        }
++        if (client.evict || now > client.deadline)
++            dismiss(client);
++        // The radio can be too busy to take the answer.
++        else if (client.state == ClientState.answering && !client.response)
++            accept(client);
++    }
++
++    void admit(ref Client client)
++    {
++        routes.leave(slot(client));
++        client.state = ClientState.mapping;
++        client.rejoin = client.evict = client.moved = false;
++        client.heard = Heard.init;
++        client.response = 0;
++        client.unheard = 0;
++        client.deadline = getTime() + seconds(2);
++        radio.add_peer(ap_link(client.ap), client.mac);
++    }
++
++    void dismiss(ref Client client)
++    {
++        if (client.state == ClientState.free || client.state == ClientState.leaving)
++            return;
++        routes.leave(slot(client));
++        const was_open = client.state == ClientState.open;
++        client.response = 0;
++        client.unheard = 0;
++        if (client.state >= ClientState.answering && !client.rejoin && !client.moved)
++            client.response = cast(ushort)(send_away(client.ap, client.mac, 1) + 1);
++        drop_windows(number_of(client));
++        aps[client.ap].authenticator.station_leave(client.mac);
++        client.state = ClientState.leaving;
++        client.evict = client.unmapped = false;
++        client.deadline = getTime() + seconds(3);
++        radio.remove_peer(ap_link(client.ap), client.mac);
++        if (was_open)
++            report(WifiEvent.ap_sta_disconnected, client.mac.ptr);
++    }
++
++    int send_away(size_t ap, ref const ubyte[6] mac, ushort reason)
++    {
++        ubyte[32] frame = void;
++        const link = ap_link(ap);
++        return send_management(link, frame[0 .. build_leave(frame[], Subtype.deauth, mac, macs[link], macs[link], reason)]);
++    }
++
++    // A client that missed being dismissed would otherwise go on sending into nothing.
++    void turn_away()
++    {
++        const now = getTime();
++        if (now < next_refusal || (original[0] & 0x0c) != 8 || original[10] & 1)
++            return;
++        foreach (i; 0 .. aps.length)
++        {
++            const link = ap_link(i);
++            if (links[link] != Link.up || original[4 .. 10] != macs[link] || find_client(original[10 .. 16], i))
++                continue;
++            next_refusal = now + msecs(100);
++            const ubyte[6] mac = original[10 .. 16];
++            send_away(i, mac, 7);
++            return;
++        }
++    }
++
++    void answer(ref Client client)
++    {
++        radio.set_peer(ap_link(client.ap), client.mac, number_of(client), client.capability, client.rates[0 .. client.rate_count], client.ability, ap_width, aps[client.ap].secured);
++        client.state = ClientState.answering;
++        client.deadline = getTime() + seconds(2);
++        accept(client);
++    }
++
++    void accept(ref Client client)
++    {
++        const slot = respond(client.ap, client.mac, client.again, 0, cast(ushort)number_of(client), client.ability);
++        client.response = cast(ushort)(slot + 1);
++    }
++
++    int respond(size_t ap, ref const ubyte[6] to, bool again, ushort status, ushort id, Ability peer = Ability.init)
++    {
++        ubyte[256] frame = void;
++        size_t size = build_assoc_response(frame[], again, to, macs[ap_link(ap)], aps[ap].secured, index != 0, status, id);
++        if (peer.ht || peer.wmm)
++            size = put_abilities(frame[], size, true, peer);
++        return send_management(ap_link(ap), frame[0 .. size]);
++    }
++
++    void handle_association(size_t ap, scope const(ubyte)[] frame)
++    {
++        AssocRequest request;
++        const ubyte[6] from = frame[10 .. 16];
++        const again = frame[0] == Subtype.reassoc_request;
++        if (!parse_assoc_request(frame, request) || request.ssid != aps[ap].name[0 .. aps[ap].name_length])
++            return;
++        if (aps[ap].secured && !request.wpa2_psk)
++        {
++            respond(ap, from, again, 43, 0);
++            return;
++        }
++        // A client that changes from one access point to the other has already left the first.
++        foreach (i; 0 .. aps.length)
++            if (i != ap)
++                if (auto before = find_client(from[], i))
++                    before.moved = before.evict = true;
++        auto client = find_client(from[], ap);
++        if (client && (client.state == ClientState.mapping || client.state == ClientState.answering))
++            return;
++        // A client that tired of waiting asked twice, and the answer to its first request has reached it since.
++        if (client && client.state == ClientState.keying && getTime() + msecs(9500) < client.deadline)
++            return;
++        if (!client)
++        {
++            uint used;
++            foreach (ref candidate; clients)
++            {
++                if (candidate.state != ClientState.free)
++                    used += candidate.ap == ap;
++                else if (!client)
++                    client = &candidate;
++            }
++            if (!client || used >= aps[ap].max_clients)
++            {
++                respond(ap, from, again, 17, 0);
++                return;
++            }
++            client.mac = from;
++            client.ap = cast(ubyte)ap;
++            if (number_of(*client) > client_count)
++                client_count = cast(ubyte)number_of(*client);
++        }
++        client.again = again;
++        client.rates = request.rates;
++        client.rate_count = request.rate_count;
++        client.ability = common(request.ability);
++        client.capability = request.capability;
++        if (client.state == ClientState.free)
++            return admit(*client);
++        client.rejoin = true;
++        dismiss(*client);
++        client.rejoin = true;
++    }
++
++    void handle_ap_management(size_t ap, scope const(ubyte)[] frame)
++    {
++        const link = ap_link(ap);
++        const ubyte[6] from = frame[10 .. 16];
++        ubyte[256] reply = void;
++        if (frame[0] == Subtype.probe_request)
++        {
++            const name = aps[ap].ssid;
++            if (!matches_ap_probe(frame, name, aps[ap].hidden) || radio.transmit_pending > 32)
++                return;
++            size_t size = build_beacon_head(reply[], macs[link], name, ap_current, aps[ap].secured);
++            size += build_beacon_tail(reply[size .. $], aps[ap].secured, index != 0);
++            size = put_abilities(reply[], size, true, own);
++            reply[0] = Subtype.probe_response;
++            reply[4 .. 10] = from;
++            send_management(link, reply[0 .. size]);
++            return;
++        }
++        if (frame[4 .. 10] != macs[link] || frame[16 .. 22] != macs[link] || from[0] & 1)
++            return;
++        switch (frame[0])
++        {
++        case Subtype.auth:
++            if (frame.length < 30 || frame[26] != 1 || frame[27])
++                return;
++            const open_system = !frame[24] && !frame[25];
++            const size = build_auth(reply[], from, macs[link], macs[link], 2, open_system ? 0 : 13);
++            reply[24] = frame[24];
++            reply[25] = frame[25];
++            send_management(link, reply[0 .. size]);
++            break;
++        case Subtype.assoc_request:
++        case Subtype.reassoc_request:
++            handle_association(ap, frame);
++            break;
++        case Subtype.deauth:
++        case Subtype.disassoc:
++            if (auto client = find_client(from[], ap))
++            {
++                client.rejoin = false;
++                client.evict = true;
++            }
++            break;
++        default:
++            break;
++        }
++    }
++
++    void sent(uint slot, bool acknowledged)
++    {
++        static if (with_aps)
++        foreach (ref client; present)
++        {
++            if (client.response != slot + 1)
++                continue;
++            client.response = 0;
++            if (client.state == ClientState.leaving)
++            {
++                if (!acknowledged && !client.rejoin && ++client.unheard < 4)
++                    client.response = cast(ushort)(send_away(client.ap, client.mac, 1) + 1);
++                return;
++            }
++            if (client.state != ClientState.answering)
++                continue;
++            if (!acknowledged)
++            {
++                // A busy channel loses acknowledgements, and dropping the client then would cost it the whole login.
++                if (++client.unheard < 4)
++                    accept(client);
++                else
++                    client.evict = true;
++                return;
++            }
++            client.deadline = getTime() + seconds(10);
++            if (!aps[client.ap].secured)
++                return welcome(client);
++            client.state = ClientState.keying;
++            if (!login(client.ap).station_join(client.mac))
++                client.evict = true;
++            return;
++        }
++    }
++
++    void welcome(ref Client client)
++    {
++        client.state = ClientState.open;
++        routes.join(slot(client), client.ap, client.mac);
++        radio.authorise(ap_link(client.ap), client.mac);
++        report(WifiEvent.ap_sta_connected, client.mac.ptr);
++    }
++
++    ubyte slot(ref Client client) => cast(ubyte)(number_of(client) - 1);
++
++    bool forward_air(size_t ap, scope const(ubyte)[] frame, Route path, ubyte from)
++    {
++        const link = ap_link(ap);
++        bool sent = true;
++        foreach (i, ref client; present)
++            if (routes.sends(path, cast(ubyte)ap, from, cast(ubyte)i))
++                sent &= send_four(link, client.mac[], frame, client.ability.wmm);
++        if (!path.air)
++            return sent;
++        if (frame[0] & 1)
++        {
++            foreach (i, ref client; present)
++                if (i != from && client.ap == ap && client.state == ClientState.open && !routes.bridges(cast(ubyte)i))
++                    return radio.transmit(link, frame, Encapsulation.ethernet) >= 0 && sent;
++            return sent;
++        }
++        // Do not queue an Ethernet unicast without an associated destination.
++        auto direct = find_client(frame[0 .. 6], ap);
++        if (!direct || direct.state != ClientState.open)
++            return sent;
++        return radio.transmit(link, frame, Encapsulation.ethernet, false,
++                              direct.ability.wmm ? traffic_class(frame) : 16) >= 0 && sent;
++    }
++
++    void receive_client(const(ubyte)[] frame, ref Client client)
++    {
++        import urt.driver.wpa.four : matches;
++        if (client.state < ClientState.keying || client.state > ClientState.open)
++            return;
++        const from = slot(client), ap = client.ap;
++        const link = ap_link(ap);
++        ubyte[6] dest = frame[0 .. 6];
++        if (four_frame())
++        {
++            if (client.state != ClientState.open ||
++                !matches(original[], frame, macs[link][], client.mac[], aps[ap].secured))
++                return;
++            ubyte[6] source = frame[6 .. 12];
++            if (source != client.mac && (find_client(source[], ap) || source == macs[station_link]))
++                return;
++            routes.bridging(from);
++            if (is_announcement(frame))
++            {
++                if (dest == macs[link] && source == client.mac)
++                {
++                    auto reply = announcement(client.mac, macs[link]);
++                    send_four(link, client.mac[], reply[], client.ability.wmm);
++                }
++                return;
++            }
++            routes.learn(ap, from, source);
++        }
++        else
++        {
++            // A peer can still be waiting for our reply.
++            if (frame[6 .. 12] != client.mac)
++                return;
++            if (aps[ap].secured && is_key_frame(frame))
++            {
++                if (dest == macs[link])
++                    login(ap).handle_eapol(client.mac, frame[14 .. $]);
++                return;
++            }
++            if (client.state != ClientState.open)
++                return;
++        }
++        if (dest != macs[link])
++        {
++            const path = routes.route(ap, from, dest);
++            if (!aps[ap].isolated)
++                forward_air(ap, frame, path, from);
++            if (!path.host)
++                return;
++        }
++        if (on_receive)
++            on_receive(Wifi(index), cast(WifiVif)(WifiVif.ap + ap), frame);
++    }
++
++    // The shared WPA code calls these without saying which radio or access point it serves.
++    static bool ap_send_key(const(ubyte)[6] sta, const(ubyte)[] payload)
++    {
++        return current.send_key_frame(ap_link(current.serving), sta, payload, true);
++    }
++
++    static bool ap_install_pair(const(ubyte)[6] sta, const(ubyte)[] key)
++        => current.radio.install_key(ap_link(current.serving), sta, 0, false, key);
++
++    // Installing a group key again would restart its packet numbers, so each one goes in once.
++    static bool ap_install_group(const(ubyte)[6] sta, ubyte key_index, const(ubyte)[] key, const(ubyte)[] start)
++    {
++        auto ap = &current.aps[current.serving];
++        const link = ap_link(current.serving);
++        if (!ap.group_installed)
++            ap.group_installed = current.radio.install_key(link, current.macs[link], key_index, true, key);
++        return ap.group_installed;
++    }
++
++    static void ap_handshake(const(ubyte)[6] sta, bool success, ushort reason)
++    {
++        auto client = current.find_client(sta[], current.serving);
++        if (!client)
++            return;
++        if (success)
++            current.welcome(*client);
++        else
++            client.evict = true;
++    }
++}
+--- /dev/null
 +++ b/src/driver/wifi_mac/events.d
 @@ -0,0 +1,401 @@
 +/// Moves what a radio reports to where the Wi-Fi MAC runs.
@@ -1711,6 +2326,71 @@
 +    assert(parse_rsn(wpa2_psk_ccmp_rsn_ie[2 .. $], psk, sae, pmf) && psk && !pmf);
 +}
 --- /dev/null
++++ b/src/driver/wifi_mac/monitor.d
+@@ -0,0 +1,62 @@
++/// Passing on every frame that the radio hears. These are members of driver.wifi_mac.port.WifiPort, which keeps the state.
++module driver.wifi_mac.monitor;
++
++mixin template MonitorPart()
++{
++nothrow @nogc:
++
++    // Capture follows the channel of a running link, and steps aside while another link starts or moves.
++    void step_monitor()
++    {
++        const ap = ap_up, joined = links[station_link] == Link.up;
++        bool moving = station > Station.finding && station != Station.connected;
++        foreach (i, ref a; aps)
++            moving |= a.wanted && (links[ap_link(i)] != Link.up || a.restart);
++        const wanted = opened && !moving && (mode == WifiMode.monitor || (on_raw && mode != WifiMode.none));
++        const ubyte number = ap ? ap_current : joined ? bss.channel : fixed_channel ? fixed_channel : index ? 36 : 1;
++        const width = ap ? ap_width : joined ? station_width : WifiBandwidth.bw_20mhz;
++        const ubyte centre = ap ? ap_centre : joined ? station_centre : number;
++        final switch (links[monitor_link])
++        {
++        case Link.down:
++            if (!wanted || links_moving || station == Station.finding || scan != Scan.none)
++                return;
++            if (!monitor_created)
++                radio.create_link(monitor_link, kind_of(monitor_link), macs[monitor_link]);
++            monitor_created = true;
++            monitor_channel = number;
++            monitor_width = width;
++            monitor_centre = centre;
++            start_link(monitor_link, number, width, ap ? own.ht : joined && bss.ability.ht);
++            return;
++        case Link.up:
++            if (!monitor_raised)
++            {
++                monitor_raised = true;
++                channel = number;
++                radio.raise_link(monitor_link, 0, macs[station_link]);
++            }
++            if (!wanted || monitor_channel != number || monitor_width != width || monitor_centre != centre)
++            {
++                monitor_raised = false;
++                radio.lower_link(monitor_link);
++                stop_link(monitor_link);
++            }
++            return;
++        case Link.refused:
++            links[monitor_link] = Link.down;
++            if (!ap && !joined)
++                fixed_channel = 0;
++            return;
++        case Link.starting:
++        case Link.stopping:
++            return;
++        }
++    }
++
++    void take_raw(const(ubyte)[] frame)
++    {
++        if (on_raw && links[monitor_link] == Link.up)
++            on_raw(Wifi(index), frame, monitor_rssi, channel);
++    }
++}
+--- /dev/null
 +++ b/src/driver/wifi_mac/package.d
 @@ -0,0 +1,262 @@
 +/// The Wi-Fi functions that the interfaces call. They are urt.driver.wifi's own where the chip runs stations and
@@ -1977,13 +2657,17 @@
 +    => ok ? Result.success : InternalResult.failed;
 --- /dev/null
 +++ b/src/driver/wifi_mac/port.d
-@@ -0,0 +1,2007 @@
+@@ -0,0 +1,835 @@
 +/// Our own station and access points, for any radio that can send and receive frames.
 +module driver.wifi_mac.port;
 +
++import driver.wifi_mac.access_point : AccessPointPart;
 +import driver.wifi_mac.events : EventQueue;
 +import driver.wifi_mac.mlme;
++import driver.wifi_mac.monitor : MonitorPart;
 +import driver.wifi_mac.reorder : ReorderWindow;
++import driver.wifi_mac.scan : ScanPart;
++import driver.wifi_mac.station : StationPart;
 +import urt.driver.wifi;
 +import urt.driver.wifi_radio;
 +import urt.driver.wpa;
@@ -2388,33 +3072,10 @@
 +            failures = 0;
 +    }
 +
-+    void step_aps(MonoTime now)
-+    {
-+        step_keys();
-+        ubyte[ap_count] occupied;
-+        foreach (ref client; present)
-+        {
-+            step_client(client, now);
-+            occupied[client.ap] += client.state != ClientState.free;
-+        }
-+        const tick = now >= next_tick;
-+        if (tick)
-+            next_tick = now + msecs(50);
-+        foreach (i; 0 .. aps.length)
-+        {
-+            step_ap(i, occupied[i] != 0);
-+            if (tick && occupied[i] && aps[i].reported && aps[i].secured)
-+                login(i).tick((now - MonoTime.init).as!"usecs");
-+        }
-+        // Clients that only know the older rates change what every beacon says.
-+        if (mixed != mixed_clients)
-+        {
-+            mixed = !mixed;
-+            foreach (i, ref ap; aps)
-+                if (ap.beacons_due)
-+                    refresh_beacon(i);
-+        }
-+    }
++    mixin ScanPart;
++    mixin StationPart;
++    mixin AccessPointPart;
++    mixin MonitorPart;
 +
 +    // ---- links ----
 +
@@ -2441,22 +3102,6 @@
 +    {
 +        links[link] = Link.stopping;
 +        radio.stop_link(link);
-+    }
-+
-+    // The radio sends this by itself from now on, with its own timestamp and map of sleeping clients.
-+    void refresh_beacon(size_t which)
-+    {
-+        const ap = &aps[which];
-+        const link = ap_link(which);
-+        ubyte[512] frame = void;
-+        size_t size = build_beacon_head(frame[], macs[link], ap.hidden ? null : ap.ssid, ap_current, ap.secured);
-+        const tim = size;
-+        static immutable ubyte[6] empty = [5, 4, 0, 1, 0, 0];
-+        frame[size .. size + empty.length] = empty;
-+        size += empty.length;
-+        size += build_beacon_tail(frame[size .. $], ap.secured, index != 0);
-+        size = put_abilities(frame[], size, true, own);
-+        radio.set_beacon(link, frame[0 .. size], tim);
 +    }
 +
 +    size_t put_abilities(ubyte[] dst, size_t p, bool network, ref const Ability peer)
@@ -2487,16 +3132,6 @@
 +        return both;
 +    }
 +
-+    bool mixed_clients() const
-+    {
-+        foreach (ref client; present)
-+        {
-+            if (client.state >= ClientState.answering && client.state <= ClientState.open && !client.ability.ht)
-+                return true;
-+        }
-+        return false;
-+    }
-+
 +    int send_management(uint link, ubyte[] frame)
 +    {
 +        sequence = (sequence + 1) & 0xfff;
@@ -2520,7 +3155,517 @@
 +        return radio.transmit(link, frame[0 .. 14 + payload.length], Encapsulation.ethernet, plain, wmm && !plain ? 7 : 16) >= 0;
 +    }
 +
-+    // ---- scan ----
++    bool links_moving() const
++    {
++        foreach (link; links)
++        {
++            if (link == Link.starting || link == Link.stopping)
++                return true;
++        }
++        return false;
++    }
++
++    bool monitor_created, monitor_raised;
++    ubyte monitor_channel, monitor_centre;
++    WifiBandwidth monitor_width;
++
++    // ---- what the radio reported ----
++
++    void link_started(uint link, bool ok)
++    {
++        if (link < links.length && links[link] == Link.starting)
++            links[link] = ok ? Link.up : Link.refused;
++    }
++
++    void link_stopped(uint link)
++    {
++        if (link < links.length && links[link] == Link.stopping)
++            links[link] = Link.down;
++    }
++
++    void peer_lost(scope const(ubyte)[] mac)
++    {
++        bool known;
++        foreach (i; 0 .. aps.length)
++        {
++            if (auto client = find_client(mac, i))
++                known = client.evict = true;
++        }
++        if (with_station && !known && station == Station.connected && bss.bssid == mac)
++            fail_station("Access point stopped answering");
++    }
++
++    void management(scope const(ubyte)[] frame, byte rssi, ubyte number)
++    {
++        // Management frames only, and nothing encrypted, because no peer is offered protection.
++        if (frame.length < management_header || frame[0] & 0x0f || frame[1] & 0x40)
++            return;
++        if (frame[0] == Subtype.beacon || frame[0] == Subtype.probe_response)
++        {
++            Bss heard;
++            if (scan >= Scan.running && parse_bss(frame, heard))
++            {
++                if (!heard.channel)
++                    heard.channel = number;
++                record(heard, rssi);
++            }
++            if (station >= Station.keying && station <= Station.connected && frame[16 .. 22] == bss.bssid)
++            {
++                last_heard = getTime();
++                station_rssi = rssi;
++            }
++            return;
++        }
++        static if (with_aps)
++        foreach (i, ref ap; aps)
++            if (ap.beacons_due)
++                handle_ap_management(i, frame);
++        if (with_station && station >= Station.authenticating && station <= Station.connected && frame[10 .. 16] == bss.bssid && frame[16 .. 22] == bss.bssid)
++            handle_station_management(frame);
++    }
++
++    void peer_added(uint link, scope const(ubyte)[] mac, uint peer, bool ok)
++    {
++        if (!ok)
++            return peer_refused(link, mac);
++        if (peer >= owners.length)
++            return;
++        if (with_aps && is_ap(link))
++        {
++            auto client = find_client(mac, ap_of(link));
++            if (!client)
++                return;
++            const owner = cast(ubyte)number_of(*client);
++            if (owners[peer] != owner)
++                ++client.peers;
++            owners[peer] = owner;
++            if (client.state == ClientState.mapping)
++                answer(*client);
++        }
++        else if (link == station_link && station >= Station.mapping && mac == bss.bssid)
++        {
++            if (owners[peer] != station_owner)
++                ++station_peers;
++            owners[peer] = station_owner;
++        }
++    }
++
++    // The radio has no place left.
++    void peer_refused(uint link, scope const(ubyte)[] mac)
++    {
++        if (with_station && link == station_link && station == Station.mapping)
++            return fail_station("Radio did not accept the access point");
++        auto client = with_aps && is_ap(link) ? find_client(mac, ap_of(link)) : null;
++        if (!client || client.state != ClientState.mapping)
++            return;
++        respond(client.ap, client.mac, client.again, 17, 0);
++        release(*client);
++    }
++
++    void peer_removed(uint peer)
++    {
++        if (peer >= owners.length)
++            return;
++        const owner = owners[peer];
++        owners[peer] = 0;
++        if (owner == station_owner)
++            --station_peers;
++        else if (owner)
++        {
++            auto client = &clients[owner - 1];
++            client.unmapped = !--client.peers;
++        }
++    }
++
++    bool received(ref const Received info, uint item)
++    {
++        arrived(info, item);
++        return true;
++    }
++
++    void arrived(ref const Received info, uint item)
++    {
++        const rssi = cast(byte)(Radio.noise_floor + (info.rssi < 95 ? info.rssi : 95));
++        if (info.raw)
++        {
++            monitor_rssi = rssi;
++            return radio.unpack(item, &take_raw);
++        }
++        const owner = !info.stranger && info.peer < owners.length ? owners[info.peer] : 0;
++        if (!owner)
++        {
++            if (with_aps && !info.group && ap_up)
++            {
++                radio.header(item, original);
++                turn_away();
++            }
++            return radio.recycle(item);
++        }
++        passing = owner == station_owner ? 0 : owner;
++        if (passing)
++            clients[passing - 1].rssi = rssi;
++        else
++            station_rssi = rssi;
++        if (info.tid == no_tid || info.group || !windows[passing][info.tid].active)
++            return pass(info, item);
++        if (!windows[passing][info.tid].offer(info.sequence, item, getTime(), &pass_held))
++            radio.recycle(item);
++        if (radio.crowded)
++            give_back();
++    }
++
++    void session(uint peer, uint tid, uint size)
++    {
++        const owner = peer < owners.length ? owners[peer] : 0;
++        if (!owner || tid >= no_tid)
++            return;
++        passing = owner == station_owner ? 0 : owner;
++        auto window = &windows[passing][tid];
++        window.close(&pass_held);
++        if (size)
++            window.open(size);
++    }
++
++    void step_windows(MonoTime now)
++    {
++        if (!radio.held)
++            return;
++        foreach (i, ref peer; windows[0 .. client_count + 1])
++        {
++            foreach (ref window; peer)
++            {
++                passing = cast(ubyte)i;
++                if (window.held && now - window.since > msecs(100))
++                    window.skip(now, &pass_held);
++            }
++        }
++    }
++
++    // The radio has to have somewhere to put the frames that the held ones wait for.
++    void give_back()
++    {
++        const current = passing, now = getTime();
++        foreach (i, ref peer; windows[0 .. client_count + 1])
++        {
++            foreach (ref window; peer)
++            {
++                passing = cast(ubyte)i;
++                while (window.held)
++                    window.skip(now, &pass_held);
++            }
++        }
++        passing = current;
++    }
++
++    void drop_windows(uint peer)
++    {
++        foreach (ref window; windows[peer])
++            window.close(&radio.recycle);
++    }
++
++    void pass_held(uint item)
++    {
++        Received info;
++        radio.describe(item, info);
++        pass(info, item);
++    }
++
++    // Repeats and replays are judged once for the whole frame, in the order it takes its place.
++    void pass(ref const Received info, uint item)
++    {
++        const secured = passing ? aps[clients[passing - 1].ap].secured : password_length != 0;
++        auto last = passing ? &clients[passing - 1].heard : &heard;
++        const group = !passing && info.group;
++        if (repeated(info, group ? group_sequence : last.sequence[info.tid]))
++            return radio.recycle(item);
++        passing_plain = secured && info.encryption == unencrypted;
++        if (secured && !passing_plain)
++        {
++            // A new group key counts from its own start, whenever the access point begins to use it.
++            if (group && group_changed && info.packet_number <= group_number && info.packet_number > next_group_number)
++            {
++                group_number = next_group_number;
++                group_changed = false;
++            }
++            auto number = group ? &group_number : &last.packet_number[info.tid];
++            if (info.encryption != ccmp || info.packet_number <= *number)
++                return radio.recycle(item);
++            *number = info.packet_number;
++        }
++        radio.header(item, original);
++        radio.unpack(item, &take);
++    }
++
++    void take(const(ubyte)[] frame)
++    {
++        // Only the key exchange may arrive unencrypted.
++        if (frame.length < 14 || (passing_plain && !is_key_frame(frame)))
++            return;
++        if (with_aps && passing)
++            receive_client(frame, clients[passing - 1]);
++        else if (with_station && !passing)
++            receive_station(frame);
++    }
++
++    byte monitor_rssi;
++    enum ubyte ccmp = 6, unencrypted = 7;
++
++    static bool is_key_frame(scope const(ubyte)[] frame) => frame[12] == 0x88 && frame[13] == 0x8e;
++
++    static bool repeated(ref const Received info, ref ushort last)
++    {
++        const next = cast(ushort)(info.sequence + 1);
++        if (info.retry && next == last)
++            return true;
++        last = next;
++        return false;
++    }
++
++    bool station_four;
++    ubyte[32] original;
++
++    // Only the current MPDU may supply a four-address path. The receive
++    // descriptor survives until radio.unpack returns.
++    bool four_frame() const => (original[1] & 3) == 3;
++
++    bool send_four(uint link, scope const(ubyte)[] receiver, scope const(ubyte)[] frame, bool wmm)
++    {
++        import urt.driver.wpa.four : encode;
++        ubyte[1952] packet = void;
++        const size = encode(packet[], frame, receiver, macs[link][],
++                            is_ap(link) ? aps[ap_of(link)].secured : password_length != 0);
++        return size && radio.transmit(link, packet[0 .. size], Encapsulation.native, false,
++            wmm ? traffic_class(frame) : 16) >= 0;
++    }
++
++    import urt.driver.four_address : FourAddress, Route, announcement, is_announcement;
++    alias Table = FourAddress!(max_clients ? max_clients : 1);
++    Table routes;
++    bool confirmed;
++    ubyte announcements;
++    MonoTime announce_at;
++
++    bool send(WifiVif vif, scope const(ubyte)[] frame)
++    {
++        if (!running || frame.length < 14)
++            return false;
++        if (vif == WifiVif.sta)
++        {
++            if (!with_station || station != Station.connected)
++                return false;
++            if (station_four && !is_key_frame(frame) && (confirmed || frame[6 .. 12] != macs[station_link]))
++                return send_four(station_link, bss.bssid[], frame, bss.ability.wmm);
++            return radio.transmit(station_link, frame, Encapsulation.ethernet, false,
++                                  bss.ability.wmm ? traffic_class(frame) : 16) >= 0;
++        }
++        const ap = cast(ubyte)(vif - WifiVif.ap);
++        if (!with_aps || ap >= aps.length || !aps[ap].beacons_due)
++            return false;
++        if (is_key_frame(frame))
++            return forward_air(ap, frame, Route(air: true), Table.host);
++        ubyte[6] source = frame[6 .. 12], dest = frame[0 .. 6];
++        routes.learn(ap, Table.host, source);
++        return forward_air(ap, frame, routes.route(ap, Table.host, dest), Table.host);
++    }
++
++    void fault(string message)
++    {
++        log_error("wifi", "radio ", index, ": ", message, " station=", links[0], " monitor=", links[1], " peers=", station_peers);
++        radio.stop();
++    }
++
++    void report(WifiEvent event, const(void)* data = null)
++    {
++        if (on_event)
++            on_event(Wifi(index), event, data);
++    }
++
++    __gshared WifiPort* current;
++}
++
++enum ubyte station_owner = 0xff;
++
++// The priority bits of an IP or VLAN header, which WMM takes as they are.
++uint traffic_class(scope const(ubyte)[] frame) pure
++{
++    if (frame.length < 16)
++        return 0;
++    const type = frame[12] << 8 | frame[13];
++    return type == 0x0800 ? frame[15] >> 5 : type == 0x86dd ? (frame[14] & 0xf) >> 1 : type == 0x8100 ? frame[14] >> 5 : 0;
++}
+--- /dev/null
++++ b/src/driver/wifi_mac/reorder.d
+@@ -0,0 +1,161 @@
++// Puts the frames of one block-acknowledgement session back in order.
++module driver.wifi_mac.reorder;
++
++import urt.time;
++
++nothrow @nogc:
++
++// Holds a caller's handles, each a frame. A frame that never arrives holds up the rest until skip().
++struct ReorderWindow
++{
++nothrow @nogc:
++
++    enum uint slots = 64;
++
++    alias Release = void delegate(uint item) nothrow @nogc;
++
++    bool active;
++    ubyte held;
++    MonoTime since;
++
++    void open(uint size)
++    {
++        assert(!held, "close the window first");
++        active = true;
++        _started = false;
++        _size = size && size < slots ? cast(ubyte)size : slots;
++    }
++
++    // Returns false for a frame that is late or repeated, which stays with the caller. A callback may close the window.
++    bool offer(uint sequence, uint item, MonoTime now, scope Release release)
++    {
++        if (!_started)
++        {
++            _started = true;
++            _head = cast(ushort)sequence;
++        }
++        const ahead = (sequence - _head) & 0xfff;
++        if (ahead >= 0x800)
++            return false;
++        if (ahead >= _size)
++        {
++            const uint target = (sequence - _size + 1) & 0xfff;
++            while (active && held && _head != target)
++                step(release);
++            if (!active)
++                return false;
++            _head = cast(ushort)target;
++        }
++        auto slot = &_items[sequence % slots];
++        if (*slot)
++            return false;
++        *slot = item;
++        if (!held++ || _items[_head % slots])
++            since = now;
++        run(release);
++        return true;
++    }
++
++    // Gives up on the frames before the first one held.
++    void skip(MonoTime now, scope Release release)
++    {
++        while (held && !_items[_head % slots])
++            _head = (_head + 1) & 0xfff;
++        since = now;
++        run(release);
++    }
++
++    void close(scope Release release)
++    {
++        active = false;
++        while (held)
++            step(release);
++    }
++
++private:
++    bool _started;
++    ubyte _size;
++    ushort _head;
++    uint[slots] _items;
++
++    void run(scope Release release)
++    {
++        while (held && _items[_head % slots])
++            step(release);
++    }
++
++    void step(scope Release release)
++    {
++        const item = _items[_head % slots];
++        _items[_head % slots] = 0;
++        _head = (_head + 1) & 0xfff;
++        if (!item)
++            return;
++        --held;
++        release(item);
++    }
++}
++
++
++unittest
++{
++    static struct Sink
++    {
++    nothrow @nogc:
++        uint[256] seen;
++        uint count;
++        ReorderWindow* close_at;
++        void take(uint item)
++        {
++            seen[count++] = item;
++            if (close_at)
++            {
++                auto window = close_at;
++                close_at = null;
++                window.close(&take);
++            }
++        }
++        const(uint)[] drain()
++        {
++            const n = count;
++            count = 0;
++            return seen[0 .. n];
++        }
++    }
++
++    ReorderWindow window;
++    Sink sink;
++    const MonoTime now = getTime();
++    bool offer(uint sequence) => window.offer(sequence & 0xfff, sequence + 1, now, &sink.take);
++
++    window.open(64);
++    // Starts wherever the first frame says, and carries on across the end of the numbers.
++    assert(offer(4094) && offer(4095));
++    assert(sink.drain() == [4095, 4096]);
++    assert(offer(4096) && sink.drain() == [4097]);
++
++    // Out of order, repeated, late.
++    window.close(&sink.take);
++    window.open(8);
++    assert(offer(10) && offer(12) && offer(13) && !offer(12) && !offer(10));
++    assert(window.held == 2 && sink.drain() == [11]);
++    assert(offer(11) && window.held == 0 && sink.drain() == [12, 13, 14]);
++
++    // A frame that never comes is passed over in time, or when the window has to move.
++    assert(offer(15) && offer(17) && !sink.count);
++    window.skip(now, &sink.take);
++    assert(sink.drain() == [16] && window.held == 1);
++    window.skip(now, &sink.take);
++    assert(sink.drain() == [18]);
++    assert(offer(20) && offer(27) && sink.drain() == [21]);
++    assert(offer(200) && sink.drain() == [28] && window.held == 1);
++    assert(offer(193) && sink.drain() == [194]);
++    window.close(&sink.take);
++    assert(sink.drain() == [201] && !window.held && !window.active);
++
++    // Whatever takes a frame may close the window under it.
++    window.open(8);
++    assert(offer(1) && offer(3) && offer(4) && sink.drain() == [2]);
++    sink.close_at = &window;
++    assert(offer(2) && sink.drain() == [3, 4, 5] && !window.held && !window.active);
++}
+--- /dev/null
++++ b/src/driver/wifi_mac/scan.d
+@@ -0,0 +1,125 @@
++/// Looking for networks, for the user or before a join. These are members of driver.wifi_mac.port.WifiPort, which keeps the state.
++module driver.wifi_mac.scan;
++
++mixin template ScanPart()
++{
++nothrow @nogc:
 +
 +    bool request_scan(ref const WifiScanConfig cfg)
 +    {
@@ -2547,16 +3692,6 @@
 +            scan = Scan.stopping;
 +            radio.stop_scan();
 +        }
-+    }
-+
-+    bool links_moving() const
-+    {
-+        foreach (link; links)
-+        {
-+            if (link == Link.starting || link == Link.stopping)
-+                return true;
-+        }
-+        return false;
 +    }
 +
 +    void step_scan(MonoTime now)
@@ -2649,8 +3784,16 @@
 +        }
 +        return count;
 +    }
++}
+--- /dev/null
++++ b/src/driver/wifi_mac/station.d
+@@ -0,0 +1,402 @@
++/// Joining a network and staying on it. These are members of driver.wifi_mac.port.WifiPort, which keeps the state.
++module driver.wifi_mac.station;
 +
-+    // ---- station ----
++mixin template StationPart()
++{
++nothrow @nogc:
 +
 +    bool configure_station(ref const WifiStaConfig cfg)
 +    {
@@ -2911,406 +4054,6 @@
 +        report(WifiEvent.sta_connected);
 +    }
 +
-+    // ---- access points ----
-+
-+    bool ap_up() const
-+    {
-+        foreach (link; links[first_ap_link .. $])
-+            if (link == Link.up)
-+                return true;
-+        return false;
-+    }
-+
-+    // The shared WPA code calls back without saying which access point it serves.
-+    ref WpaApAuthenticator login(size_t ap) return
-+    {
-+        serving = cast(ubyte)ap;
-+        return aps[ap].authenticator;
-+    }
-+
-+    void report_ap(WifiEvent event, size_t ap)
-+    {
-+        const vif = cast(WifiVif)(WifiVif.ap + ap);
-+        report(event, &vif);
-+    }
-+
-+    bool configure_ap(int which, ref const WifiApConfig cfg)
-+    {
-+        if (which < 0 || which >= aps.length || aps[which].stopping)
-+            return false;
-+        auto ap = &aps[which];
-+        const link = ap_link(which);
-+        bool other;
-+        foreach (i, ref a; aps)
-+            other |= i != which && a.wanted;
-+        const secured = cfg.auth == WifiAuth.wpa2_psk;
-+        // All access points use one channel, and the first to be set up chooses it.
-+        const ubyte number = other ? ap_channel : cfg.channel ? cfg.channel : fixed_channel ? fixed_channel : index ? 36 : 1;
-+        if (!runs_ap || !cfg.ssid.length || cfg.ssid.length > 32 || (!secured && cfg.auth != WifiAuth.open))
-+            return false;
-+        if (secured && (cfg.password.length < 8 || cfg.password.length > 63))
-+            return false;
-+        if (!may_start(number))
-+        {
-+            log_warning("wifi", "radio ", index, " may not start an access point on channel ", number, region_known ? " in this country" : " until its country is set");
-+            return false;
-+        }
-+        const same = ap.authenticator.have_pmk && ap.ssid == cfg.ssid && ap.password[0 .. ap.password_length] == cfg.password;
-+        ap.name[0 .. cfg.ssid.length] = cast(const(ubyte)[])cfg.ssid;
-+        ap.name_length = cast(ubyte)cfg.ssid.length;
-+        if (secured && !same)
-+        {
-+            ap.password[0 .. cfg.password.length] = cfg.password;
-+            ap.password_length = cast(ubyte)cfg.password.length;
-+            if (!ap.authenticator.configure_deferred(ap.password[0 .. ap.password_length], ap.ssid, macs[link], wpa2_psk_ccmp_rsn_ie[]).succeeded)
-+                return false;
-+        }
-+        ap_channel = number;
-+        ap.secured = secured;
-+        ap.hidden = cfg.hidden;
-+        ap.isolated = cfg.client_isolation;
-+        ap.max_clients = cfg.max_clients < Radio.clients ? cfg.max_clients : Radio.clients;
-+        ap.wanted = true;
-+        ap.restart = links[link] != Link.down;
-+        ap.reported = false;
-+        return true;
-+    }
-+
-+    // A key takes most of a second, so they are worked out one at a time in small pieces.
-+    void step_keys()
-+    {
-+        deriving = false;
-+        foreach (ref ap; aps)
-+        {
-+            if (!ap.wanted || ap.has_key)
-+                continue;
-+            deriving = true;
-+            ap.authenticator.pmk_step(32);
-+            return;
-+        }
-+    }
-+
-+    void step_ap(size_t which, bool occupied)
-+    {
-+        auto ap = &aps[which];
-+        const link = ap_link(which);
-+        final switch (links[link])
-+        {
-+        case Link.down:
-+            ap.restart = false;
-+            if (ap.stopping && !occupied)
-+            {
-+                ap.stopping = false;
-+                report_ap(WifiEvent.ap_stopped, which);
-+                return;
-+            }
-+            const joining = station >= Station.clearing && station != Station.connected;
-+            if (!ap.wanted || !ap.has_key || occupied || joining || scan != Scan.none || links_moving || links[monitor_link] == Link.up)
-+                return;
-+            if (!ap_up)
-+            {
-+                ap_current = station == Station.connected ? bss.channel : ap_channel;
-+                ap_width = station == Station.connected ? station_width : fit_width(ap_channel, own.width);
-+                while (station != Station.connected && ap_width > WifiBandwidth.bw_20mhz && !link_limit(region, index, ap_current, ap_width, true))
-+                    --ap_width;
-+                ap_centre = station == Station.connected ? station_centre : centre_channel(ap_current, ap_width);
-+            }
-+            if (!link_limit(region, index, ap_current, ap_width, true, ap_centre) || (ap.secured && !ap.authenticator.renew_group_key()))
-+            {
-+                ap.wanted = false;
-+                report_ap(WifiEvent.ap_stopped, which);
-+                return;
-+            }
-+            ap.group_installed = false;
-+            if (!ap.created)
-+                radio.create_link(link, kind_of(link), macs[link]);
-+            ap.created = true;
-+            start_link(link, ap_current, ap_width, own.ht, ap.name[0 .. ap.name_length], ap.hidden);
-+            return;
-+
-+        case Link.starting:
-+        case Link.stopping:
-+            return;
-+
-+        case Link.refused:
-+            links[link] = Link.down;
-+            if (!ap.wanted)
-+                return;
-+            ap.wanted = false;
-+            report_ap(WifiEvent.ap_stopped, which);
-+            return;
-+
-+        case Link.up:
-+            if (!ap.wanted || ap.restart)
-+                return stop_ap(which);
-+            if (!ap.beacons_due)
-+            {
-+                ap.beacons_due = true;
-+                channel = ap_current;
-+                refresh_beacon(which);
-+                radio.raise_link(link, 0, macs[link]);
-+            }
-+            if (!ap.reported)
-+            {
-+                ap.reported = true;
-+                report_ap(WifiEvent.ap_started, which);
-+            }
-+            return;
-+        }
-+    }
-+
-+    void stop_ap(size_t which)
-+    {
-+        aps[which].beacons_due = false;
-+        foreach (ref client; present)
-+        {
-+            if (client.ap != which)
-+                continue;
-+            client.rejoin = false;
-+            dismiss(client);
-+        }
-+        radio.lower_link(ap_link(which));
-+        stop_link(ap_link(which));
-+    }
-+
-+    Client* find_client(scope const(ubyte)[] mac, size_t ap)
-+    {
-+        foreach (ref client; present)
-+        {
-+            if (client.state != ClientState.free && client.ap == ap && client.mac[] == mac)
-+                return &client;
-+        }
-+        return null;
-+    }
-+
-+    // Radios with room for many clients mostly have few, so nothing looks beyond the last one.
-+    inout(Client)[] present() inout
-+        => clients[0 .. with_aps ? client_count : 0];
-+
-+    void release(ref Client client)
-+    {
-+        client = Client.init;
-+        while (client_count && clients[client_count - 1].state == ClientState.free)
-+            --client_count;
-+    }
-+
-+    uint number_of(ref const Client client) const
-+        => cast(uint)(&client - clients.ptr) + 1;
-+
-+    void step_client(ref Client client, MonoTime now)
-+    {
-+        if (client.state == ClientState.free || client.state == ClientState.open && !client.evict)
-+            return;
-+        if (client.state == ClientState.leaving)
-+        {
-+            if (client.response && !client.rejoin && now < client.deadline)
-+                return;
-+            if (client.peers)
-+            {
-+                if (now > client.deadline)
-+                    fault("client did not leave");
-+                return;
-+            }
-+            // The firmware confirms with an unmap, so an address it never mapped just waits a moment.
-+            if (!client.unmapped && now + msecs(2900) < client.deadline)
-+                return;
-+            const again = client.rejoin && links[ap_link(client.ap)] == Link.up;
-+            if (again)
-+                admit(client);
-+            else
-+                release(client);
-+            return;
-+        }
-+        if (client.evict || now > client.deadline)
-+            dismiss(client);
-+        // The radio can be too busy to take the answer.
-+        else if (client.state == ClientState.answering && !client.response)
-+            accept(client);
-+    }
-+
-+    void admit(ref Client client)
-+    {
-+        routes.leave(slot(client));
-+        client.state = ClientState.mapping;
-+        client.rejoin = client.evict = client.moved = false;
-+        client.heard = Heard.init;
-+        client.response = 0;
-+        client.unheard = 0;
-+        client.deadline = getTime() + seconds(2);
-+        radio.add_peer(ap_link(client.ap), client.mac);
-+    }
-+
-+    void dismiss(ref Client client)
-+    {
-+        if (client.state == ClientState.free || client.state == ClientState.leaving)
-+            return;
-+        routes.leave(slot(client));
-+        const was_open = client.state == ClientState.open;
-+        client.response = 0;
-+        client.unheard = 0;
-+        if (client.state >= ClientState.answering && !client.rejoin && !client.moved)
-+            client.response = cast(ushort)(send_away(client.ap, client.mac, 1) + 1);
-+        drop_windows(number_of(client));
-+        aps[client.ap].authenticator.station_leave(client.mac);
-+        client.state = ClientState.leaving;
-+        client.evict = client.unmapped = false;
-+        client.deadline = getTime() + seconds(3);
-+        radio.remove_peer(ap_link(client.ap), client.mac);
-+        if (was_open)
-+            report(WifiEvent.ap_sta_disconnected, client.mac.ptr);
-+    }
-+
-+    int send_away(size_t ap, ref const ubyte[6] mac, ushort reason)
-+    {
-+        ubyte[32] frame = void;
-+        const link = ap_link(ap);
-+        return send_management(link, frame[0 .. build_leave(frame[], Subtype.deauth, mac, macs[link], macs[link], reason)]);
-+    }
-+
-+    // A client that missed being dismissed would otherwise go on sending into nothing.
-+    void turn_away()
-+    {
-+        const now = getTime();
-+        if (now < next_refusal || (original[0] & 0x0c) != 8 || original[10] & 1)
-+            return;
-+        foreach (i; 0 .. aps.length)
-+        {
-+            const link = ap_link(i);
-+            if (links[link] != Link.up || original[4 .. 10] != macs[link] || find_client(original[10 .. 16], i))
-+                continue;
-+            next_refusal = now + msecs(100);
-+            const ubyte[6] mac = original[10 .. 16];
-+            send_away(i, mac, 7);
-+            return;
-+        }
-+    }
-+
-+    void answer(ref Client client)
-+    {
-+        radio.set_peer(ap_link(client.ap), client.mac, number_of(client), client.capability, client.rates[0 .. client.rate_count], client.ability, ap_width, aps[client.ap].secured);
-+        client.state = ClientState.answering;
-+        client.deadline = getTime() + seconds(2);
-+        accept(client);
-+    }
-+
-+    void accept(ref Client client)
-+    {
-+        const slot = respond(client.ap, client.mac, client.again, 0, cast(ushort)number_of(client), client.ability);
-+        client.response = cast(ushort)(slot + 1);
-+    }
-+
-+    int respond(size_t ap, ref const ubyte[6] to, bool again, ushort status, ushort id, Ability peer = Ability.init)
-+    {
-+        ubyte[256] frame = void;
-+        size_t size = build_assoc_response(frame[], again, to, macs[ap_link(ap)], aps[ap].secured, index != 0, status, id);
-+        if (peer.ht || peer.wmm)
-+            size = put_abilities(frame[], size, true, peer);
-+        return send_management(ap_link(ap), frame[0 .. size]);
-+    }
-+
-+    void handle_association(size_t ap, scope const(ubyte)[] frame)
-+    {
-+        AssocRequest request;
-+        const ubyte[6] from = frame[10 .. 16];
-+        const again = frame[0] == Subtype.reassoc_request;
-+        if (!parse_assoc_request(frame, request) || request.ssid != aps[ap].name[0 .. aps[ap].name_length])
-+            return;
-+        if (aps[ap].secured && !request.wpa2_psk)
-+        {
-+            respond(ap, from, again, 43, 0);
-+            return;
-+        }
-+        // A client that changes from one access point to the other has already left the first.
-+        foreach (i; 0 .. aps.length)
-+            if (i != ap)
-+                if (auto before = find_client(from[], i))
-+                    before.moved = before.evict = true;
-+        auto client = find_client(from[], ap);
-+        if (client && (client.state == ClientState.mapping || client.state == ClientState.answering))
-+            return;
-+        // A client that tired of waiting asked twice, and the answer to its first request has reached it since.
-+        if (client && client.state == ClientState.keying && getTime() + msecs(9500) < client.deadline)
-+            return;
-+        if (!client)
-+        {
-+            uint used;
-+            foreach (ref candidate; clients)
-+            {
-+                if (candidate.state != ClientState.free)
-+                    used += candidate.ap == ap;
-+                else if (!client)
-+                    client = &candidate;
-+            }
-+            if (!client || used >= aps[ap].max_clients)
-+            {
-+                respond(ap, from, again, 17, 0);
-+                return;
-+            }
-+            client.mac = from;
-+            client.ap = cast(ubyte)ap;
-+            if (number_of(*client) > client_count)
-+                client_count = cast(ubyte)number_of(*client);
-+        }
-+        client.again = again;
-+        client.rates = request.rates;
-+        client.rate_count = request.rate_count;
-+        client.ability = common(request.ability);
-+        client.capability = request.capability;
-+        if (client.state == ClientState.free)
-+            return admit(*client);
-+        client.rejoin = true;
-+        dismiss(*client);
-+        client.rejoin = true;
-+    }
-+
-+    void handle_ap_management(size_t ap, scope const(ubyte)[] frame)
-+    {
-+        const link = ap_link(ap);
-+        const ubyte[6] from = frame[10 .. 16];
-+        ubyte[256] reply = void;
-+        if (frame[0] == Subtype.probe_request)
-+        {
-+            const name = aps[ap].ssid;
-+            if (!matches_ap_probe(frame, name, aps[ap].hidden) || radio.transmit_pending > 32)
-+                return;
-+            size_t size = build_beacon_head(reply[], macs[link], name, ap_current, aps[ap].secured);
-+            size += build_beacon_tail(reply[size .. $], aps[ap].secured, index != 0);
-+            size = put_abilities(reply[], size, true, own);
-+            reply[0] = Subtype.probe_response;
-+            reply[4 .. 10] = from;
-+            send_management(link, reply[0 .. size]);
-+            return;
-+        }
-+        if (frame[4 .. 10] != macs[link] || frame[16 .. 22] != macs[link] || from[0] & 1)
-+            return;
-+        switch (frame[0])
-+        {
-+        case Subtype.auth:
-+            if (frame.length < 30 || frame[26] != 1 || frame[27])
-+                return;
-+            const open_system = !frame[24] && !frame[25];
-+            const size = build_auth(reply[], from, macs[link], macs[link], 2, open_system ? 0 : 13);
-+            reply[24] = frame[24];
-+            reply[25] = frame[25];
-+            send_management(link, reply[0 .. size]);
-+            break;
-+        case Subtype.assoc_request:
-+        case Subtype.reassoc_request:
-+            handle_association(ap, frame);
-+            break;
-+        case Subtype.deauth:
-+        case Subtype.disassoc:
-+            if (auto client = find_client(from[], ap))
-+            {
-+                client.rejoin = false;
-+                client.evict = true;
-+            }
-+            break;
-+        default:
-+            break;
-+        }
-+    }
-+
 +    void handle_station_management(scope const(ubyte)[] frame)
 +    {
 +        if (frame[4 .. 10] != macs[station_link])
@@ -3347,393 +4090,11 @@
 +        }
 +    }
 +
-+    // ---- monitor ----
-+
-+    // Capture follows the channel of a running link, and steps aside while another link starts or moves.
-+    void step_monitor()
-+    {
-+        const ap = ap_up, joined = links[station_link] == Link.up;
-+        bool moving = station > Station.finding && station != Station.connected;
-+        foreach (i, ref a; aps)
-+            moving |= a.wanted && (links[ap_link(i)] != Link.up || a.restart);
-+        const wanted = opened && !moving && (mode == WifiMode.monitor || (on_raw && mode != WifiMode.none));
-+        const ubyte number = ap ? ap_current : joined ? bss.channel : fixed_channel ? fixed_channel : index ? 36 : 1;
-+        const width = ap ? ap_width : joined ? station_width : WifiBandwidth.bw_20mhz;
-+        const ubyte centre = ap ? ap_centre : joined ? station_centre : number;
-+        final switch (links[monitor_link])
-+        {
-+        case Link.down:
-+            if (!wanted || links_moving || station == Station.finding || scan != Scan.none)
-+                return;
-+            if (!monitor_created)
-+                radio.create_link(monitor_link, kind_of(monitor_link), macs[monitor_link]);
-+            monitor_created = true;
-+            monitor_channel = number;
-+            monitor_width = width;
-+            monitor_centre = centre;
-+            start_link(monitor_link, number, width, ap ? own.ht : joined && bss.ability.ht);
-+            return;
-+        case Link.up:
-+            if (!monitor_raised)
-+            {
-+                monitor_raised = true;
-+                channel = number;
-+                radio.raise_link(monitor_link, 0, macs[station_link]);
-+            }
-+            if (!wanted || monitor_channel != number || monitor_width != width || monitor_centre != centre)
-+            {
-+                monitor_raised = false;
-+                radio.lower_link(monitor_link);
-+                stop_link(monitor_link);
-+            }
-+            return;
-+        case Link.refused:
-+            links[monitor_link] = Link.down;
-+            if (!ap && !joined)
-+                fixed_channel = 0;
-+            return;
-+        case Link.starting:
-+        case Link.stopping:
-+            return;
-+        }
-+    }
-+
-+    bool monitor_created, monitor_raised;
-+    ubyte monitor_channel, monitor_centre;
-+    WifiBandwidth monitor_width;
-+
-+    // ---- what the radio reported ----
-+
-+    void link_started(uint link, bool ok)
-+    {
-+        if (link < links.length && links[link] == Link.starting)
-+            links[link] = ok ? Link.up : Link.refused;
-+    }
-+
-+    void link_stopped(uint link)
-+    {
-+        if (link < links.length && links[link] == Link.stopping)
-+            links[link] = Link.down;
-+    }
-+
-+    void peer_lost(scope const(ubyte)[] mac)
-+    {
-+        bool known;
-+        foreach (i; 0 .. aps.length)
-+        {
-+            if (auto client = find_client(mac, i))
-+                known = client.evict = true;
-+        }
-+        if (with_station && !known && station == Station.connected && bss.bssid == mac)
-+            fail_station("Access point stopped answering");
-+    }
-+
 +    void beacons_lost(uint link)
 +    {
 +        if (with_station && link == station_link && station == Station.connected)
 +            fail_station("Access point stopped transmitting");
 +    }
-+
-+    void management(scope const(ubyte)[] frame, byte rssi, ubyte number)
-+    {
-+        // Management frames only, and nothing encrypted, because no peer is offered protection.
-+        if (frame.length < management_header || frame[0] & 0x0f || frame[1] & 0x40)
-+            return;
-+        if (frame[0] == Subtype.beacon || frame[0] == Subtype.probe_response)
-+        {
-+            Bss heard;
-+            if (scan >= Scan.running && parse_bss(frame, heard))
-+            {
-+                if (!heard.channel)
-+                    heard.channel = number;
-+                record(heard, rssi);
-+            }
-+            if (station >= Station.keying && station <= Station.connected && frame[16 .. 22] == bss.bssid)
-+            {
-+                last_heard = getTime();
-+                station_rssi = rssi;
-+            }
-+            return;
-+        }
-+        static if (with_aps)
-+        foreach (i, ref ap; aps)
-+            if (ap.beacons_due)
-+                handle_ap_management(i, frame);
-+        if (with_station && station >= Station.authenticating && station <= Station.connected && frame[10 .. 16] == bss.bssid && frame[16 .. 22] == bss.bssid)
-+            handle_station_management(frame);
-+    }
-+
-+    void peer_added(uint link, scope const(ubyte)[] mac, uint peer, bool ok)
-+    {
-+        if (!ok)
-+            return peer_refused(link, mac);
-+        if (peer >= owners.length)
-+            return;
-+        if (with_aps && is_ap(link))
-+        {
-+            auto client = find_client(mac, ap_of(link));
-+            if (!client)
-+                return;
-+            const owner = cast(ubyte)number_of(*client);
-+            if (owners[peer] != owner)
-+                ++client.peers;
-+            owners[peer] = owner;
-+            if (client.state == ClientState.mapping)
-+                answer(*client);
-+        }
-+        else if (link == station_link && station >= Station.mapping && mac == bss.bssid)
-+        {
-+            if (owners[peer] != station_owner)
-+                ++station_peers;
-+            owners[peer] = station_owner;
-+        }
-+    }
-+
-+    // The radio has no place left.
-+    void peer_refused(uint link, scope const(ubyte)[] mac)
-+    {
-+        if (with_station && link == station_link && station == Station.mapping)
-+            return fail_station("Radio did not accept the access point");
-+        auto client = with_aps && is_ap(link) ? find_client(mac, ap_of(link)) : null;
-+        if (!client || client.state != ClientState.mapping)
-+            return;
-+        respond(client.ap, client.mac, client.again, 17, 0);
-+        release(*client);
-+    }
-+
-+    void peer_removed(uint peer)
-+    {
-+        if (peer >= owners.length)
-+            return;
-+        const owner = owners[peer];
-+        owners[peer] = 0;
-+        if (owner == station_owner)
-+            --station_peers;
-+        else if (owner)
-+        {
-+            auto client = &clients[owner - 1];
-+            client.unmapped = !--client.peers;
-+        }
-+    }
-+
-+    void sent(uint slot, bool acknowledged)
-+    {
-+        static if (with_aps)
-+        foreach (ref client; present)
-+        {
-+            if (client.response != slot + 1)
-+                continue;
-+            client.response = 0;
-+            if (client.state == ClientState.leaving)
-+            {
-+                if (!acknowledged && !client.rejoin && ++client.unheard < 4)
-+                    client.response = cast(ushort)(send_away(client.ap, client.mac, 1) + 1);
-+                return;
-+            }
-+            if (client.state != ClientState.answering)
-+                continue;
-+            if (!acknowledged)
-+            {
-+                // A busy channel loses acknowledgements, and dropping the client then would cost it the whole login.
-+                if (++client.unheard < 4)
-+                    accept(client);
-+                else
-+                    client.evict = true;
-+                return;
-+            }
-+            client.deadline = getTime() + seconds(10);
-+            if (!aps[client.ap].secured)
-+                return welcome(client);
-+            client.state = ClientState.keying;
-+            if (!login(client.ap).station_join(client.mac))
-+                client.evict = true;
-+            return;
-+        }
-+    }
-+
-+    void welcome(ref Client client)
-+    {
-+        client.state = ClientState.open;
-+        routes.join(slot(client), client.ap, client.mac);
-+        radio.authorise(ap_link(client.ap), client.mac);
-+        report(WifiEvent.ap_sta_connected, client.mac.ptr);
-+    }
-+
-+    bool received(ref const Received info, uint item)
-+    {
-+        arrived(info, item);
-+        return true;
-+    }
-+
-+    void arrived(ref const Received info, uint item)
-+    {
-+        const rssi = cast(byte)(Radio.noise_floor + (info.rssi < 95 ? info.rssi : 95));
-+        if (info.raw)
-+        {
-+            monitor_rssi = rssi;
-+            return radio.unpack(item, &take_raw);
-+        }
-+        const owner = !info.stranger && info.peer < owners.length ? owners[info.peer] : 0;
-+        if (!owner)
-+        {
-+            if (with_aps && !info.group && ap_up)
-+            {
-+                radio.header(item, original);
-+                turn_away();
-+            }
-+            return radio.recycle(item);
-+        }
-+        passing = owner == station_owner ? 0 : owner;
-+        if (passing)
-+            clients[passing - 1].rssi = rssi;
-+        else
-+            station_rssi = rssi;
-+        if (info.tid == no_tid || info.group || !windows[passing][info.tid].active)
-+            return pass(info, item);
-+        if (!windows[passing][info.tid].offer(info.sequence, item, getTime(), &pass_held))
-+            radio.recycle(item);
-+        if (radio.crowded)
-+            give_back();
-+    }
-+
-+    void session(uint peer, uint tid, uint size)
-+    {
-+        const owner = peer < owners.length ? owners[peer] : 0;
-+        if (!owner || tid >= no_tid)
-+            return;
-+        passing = owner == station_owner ? 0 : owner;
-+        auto window = &windows[passing][tid];
-+        window.close(&pass_held);
-+        if (size)
-+            window.open(size);
-+    }
-+
-+    void step_windows(MonoTime now)
-+    {
-+        if (!radio.held)
-+            return;
-+        foreach (i, ref peer; windows[0 .. client_count + 1])
-+        {
-+            foreach (ref window; peer)
-+            {
-+                passing = cast(ubyte)i;
-+                if (window.held && now - window.since > msecs(100))
-+                    window.skip(now, &pass_held);
-+            }
-+        }
-+    }
-+
-+    // The radio has to have somewhere to put the frames that the held ones wait for.
-+    void give_back()
-+    {
-+        const current = passing, now = getTime();
-+        foreach (i, ref peer; windows[0 .. client_count + 1])
-+        {
-+            foreach (ref window; peer)
-+            {
-+                passing = cast(ubyte)i;
-+                while (window.held)
-+                    window.skip(now, &pass_held);
-+            }
-+        }
-+        passing = current;
-+    }
-+
-+    void drop_windows(uint peer)
-+    {
-+        foreach (ref window; windows[peer])
-+            window.close(&radio.recycle);
-+    }
-+
-+    void pass_held(uint item)
-+    {
-+        Received info;
-+        radio.describe(item, info);
-+        pass(info, item);
-+    }
-+
-+    // Repeats and replays are judged once for the whole frame, in the order it takes its place.
-+    void pass(ref const Received info, uint item)
-+    {
-+        const secured = passing ? aps[clients[passing - 1].ap].secured : password_length != 0;
-+        auto last = passing ? &clients[passing - 1].heard : &heard;
-+        const group = !passing && info.group;
-+        if (repeated(info, group ? group_sequence : last.sequence[info.tid]))
-+            return radio.recycle(item);
-+        passing_plain = secured && info.encryption == unencrypted;
-+        if (secured && !passing_plain)
-+        {
-+            // A new group key counts from its own start, whenever the access point begins to use it.
-+            if (group && group_changed && info.packet_number <= group_number && info.packet_number > next_group_number)
-+            {
-+                group_number = next_group_number;
-+                group_changed = false;
-+            }
-+            auto number = group ? &group_number : &last.packet_number[info.tid];
-+            if (info.encryption != ccmp || info.packet_number <= *number)
-+                return radio.recycle(item);
-+            *number = info.packet_number;
-+        }
-+        radio.header(item, original);
-+        radio.unpack(item, &take);
-+    }
-+
-+    void take(const(ubyte)[] frame)
-+    {
-+        // Only the key exchange may arrive unencrypted.
-+        if (frame.length < 14 || (passing_plain && !is_key_frame(frame)))
-+            return;
-+        if (with_aps && passing)
-+            receive_client(frame, clients[passing - 1]);
-+        else if (with_station && !passing)
-+            receive_station(frame);
-+    }
-+
-+    void take_raw(const(ubyte)[] frame)
-+    {
-+        if (on_raw && links[monitor_link] == Link.up)
-+            on_raw(Wifi(index), frame, monitor_rssi, channel);
-+    }
-+
-+    byte monitor_rssi;
-+    enum ubyte ccmp = 6, unencrypted = 7;
-+
-+    static bool is_key_frame(scope const(ubyte)[] frame) => frame[12] == 0x88 && frame[13] == 0x8e;
-+
-+    static bool repeated(ref const Received info, ref ushort last)
-+    {
-+        const next = cast(ushort)(info.sequence + 1);
-+        if (info.retry && next == last)
-+            return true;
-+        last = next;
-+        return false;
-+    }
-+
-+    bool station_four;
-+    ubyte[32] original;
-+
-+    // Only the current MPDU may supply a four-address path. The receive
-+    // descriptor survives until radio.unpack returns.
-+    bool four_frame() const => (original[1] & 3) == 3;
-+
-+    bool send_four(uint link, scope const(ubyte)[] receiver, scope const(ubyte)[] frame, bool wmm)
-+    {
-+        import urt.driver.wpa.four : encode;
-+        ubyte[1952] packet = void;
-+        const size = encode(packet[], frame, receiver, macs[link][],
-+                            is_ap(link) ? aps[ap_of(link)].secured : password_length != 0);
-+        return size && radio.transmit(link, packet[0 .. size], Encapsulation.native, false,
-+            wmm ? traffic_class(frame) : 16) >= 0;
-+    }
-+
-+    import urt.driver.four_address : FourAddress, Route, announcement, is_announcement;
-+    alias Table = FourAddress!(max_clients ? max_clients : 1);
-+    Table routes;
-+    bool confirmed;
-+    ubyte announcements;
-+    MonoTime announce_at;
-+
-+    ubyte slot(ref Client client) => cast(ubyte)(number_of(client) - 1);
 +
 +    void end_four()
 +    {
@@ -3760,84 +4121,6 @@
 +        announce_at = now + msecs(300);
 +        auto frame = announcement(bss.bssid, macs[station_link]);
 +        send_four(station_link, bss.bssid[], frame[], bss.ability.wmm);
-+    }
-+
-+    bool forward_air(size_t ap, scope const(ubyte)[] frame, Route path, ubyte from)
-+    {
-+        const link = ap_link(ap);
-+        bool sent = true;
-+        foreach (i, ref client; present)
-+            if (routes.sends(path, cast(ubyte)ap, from, cast(ubyte)i))
-+                sent &= send_four(link, client.mac[], frame, client.ability.wmm);
-+        if (!path.air)
-+            return sent;
-+        if (frame[0] & 1)
-+        {
-+            foreach (i, ref client; present)
-+                if (i != from && client.ap == ap && client.state == ClientState.open && !routes.bridges(cast(ubyte)i))
-+                    return radio.transmit(link, frame, Encapsulation.ethernet) >= 0 && sent;
-+            return sent;
-+        }
-+        // Do not queue an Ethernet unicast without an associated destination.
-+        auto direct = find_client(frame[0 .. 6], ap);
-+        if (!direct || direct.state != ClientState.open)
-+            return sent;
-+        return radio.transmit(link, frame, Encapsulation.ethernet, false,
-+                              direct.ability.wmm ? traffic_class(frame) : 16) >= 0 && sent;
-+    }
-+
-+    void receive_client(const(ubyte)[] frame, ref Client client)
-+    {
-+        import urt.driver.wpa.four : matches;
-+        if (client.state < ClientState.keying || client.state > ClientState.open)
-+            return;
-+        const from = slot(client), ap = client.ap;
-+        const link = ap_link(ap);
-+        ubyte[6] dest = frame[0 .. 6];
-+        if (four_frame())
-+        {
-+            if (client.state != ClientState.open ||
-+                !matches(original[], frame, macs[link][], client.mac[], aps[ap].secured))
-+                return;
-+            ubyte[6] source = frame[6 .. 12];
-+            if (source != client.mac && (find_client(source[], ap) || source == macs[station_link]))
-+                return;
-+            routes.bridging(from);
-+            if (is_announcement(frame))
-+            {
-+                if (dest == macs[link] && source == client.mac)
-+                {
-+                    auto reply = announcement(client.mac, macs[link]);
-+                    send_four(link, client.mac[], reply[], client.ability.wmm);
-+                }
-+                return;
-+            }
-+            routes.learn(ap, from, source);
-+        }
-+        else
-+        {
-+            // A peer can still be waiting for our reply.
-+            if (frame[6 .. 12] != client.mac)
-+                return;
-+            if (aps[ap].secured && is_key_frame(frame))
-+            {
-+                if (dest == macs[link])
-+                    login(ap).handle_eapol(client.mac, frame[14 .. $]);
-+                return;
-+            }
-+            if (client.state != ClientState.open)
-+                return;
-+        }
-+        if (dest != macs[link])
-+        {
-+            const path = routes.route(ap, from, dest);
-+            if (!aps[ap].isolated)
-+                forward_air(ap, frame, path, from);
-+            if (!path.host)
-+                return;
-+        }
-+        if (on_receive)
-+            on_receive(Wifi(index), cast(WifiVif)(WifiVif.ap + ap), frame);
 +    }
 +
 +    void receive_station(const(ubyte)[] frame)
@@ -3875,73 +4158,6 @@
 +            on_receive(Wifi(index), WifiVif.sta, frame);
 +    }
 +
-+    bool send(WifiVif vif, scope const(ubyte)[] frame)
-+    {
-+        if (!running || frame.length < 14)
-+            return false;
-+        if (vif == WifiVif.sta)
-+        {
-+            if (!with_station || station != Station.connected)
-+                return false;
-+            if (station_four && !is_key_frame(frame) && (confirmed || frame[6 .. 12] != macs[station_link]))
-+                return send_four(station_link, bss.bssid[], frame, bss.ability.wmm);
-+            return radio.transmit(station_link, frame, Encapsulation.ethernet, false,
-+                                  bss.ability.wmm ? traffic_class(frame) : 16) >= 0;
-+        }
-+        const ap = cast(ubyte)(vif - WifiVif.ap);
-+        if (!with_aps || ap >= aps.length || !aps[ap].beacons_due)
-+            return false;
-+        if (is_key_frame(frame))
-+            return forward_air(ap, frame, Route(air: true), Table.host);
-+        ubyte[6] source = frame[6 .. 12], dest = frame[0 .. 6];
-+        routes.learn(ap, Table.host, source);
-+        return forward_air(ap, frame, routes.route(ap, Table.host, dest), Table.host);
-+    }
-+
-+    void fault(string message)
-+    {
-+        log_error("wifi", "radio ", index, ": ", message, " station=", links[0], " monitor=", links[1], " peers=", station_peers);
-+        radio.stop();
-+    }
-+
-+    void report(WifiEvent event, const(void)* data = null)
-+    {
-+        if (on_event)
-+            on_event(Wifi(index), event, data);
-+    }
-+
-+    __gshared WifiPort* current;
-+
-+    // The shared WPA code calls these without saying which radio or access point it serves.
-+    static bool ap_send_key(const(ubyte)[6] sta, const(ubyte)[] payload)
-+    {
-+        return current.send_key_frame(ap_link(current.serving), sta, payload, true);
-+    }
-+
-+    static bool ap_install_pair(const(ubyte)[6] sta, const(ubyte)[] key)
-+        => current.radio.install_key(ap_link(current.serving), sta, 0, false, key);
-+
-+    // Installing a group key again would restart its packet numbers, so each one goes in once.
-+    static bool ap_install_group(const(ubyte)[6] sta, ubyte key_index, const(ubyte)[] key, const(ubyte)[] start)
-+    {
-+        auto ap = &current.aps[current.serving];
-+        const link = ap_link(current.serving);
-+        if (!ap.group_installed)
-+            ap.group_installed = current.radio.install_key(link, current.macs[link], key_index, true, key);
-+        return ap.group_installed;
-+    }
-+
-+    static void ap_handshake(const(ubyte)[6] sta, bool success, ushort reason)
-+    {
-+        auto client = current.find_client(sta[], current.serving);
-+        if (!client)
-+            return;
-+        if (success)
-+            current.welcome(*client);
-+        else
-+            client.evict = true;
-+    }
-+
 +    static bool station_send_key(const(ubyte)[] payload)
 +        => current.send_key_frame(station_link, current.bss.bssid, payload, current.station != Station.connected);
 +
@@ -3973,181 +4189,6 @@
 +            current.join_complete();
 +        return true;
 +    }
-+}
-+
-+enum ubyte station_owner = 0xff;
-+
-+// The priority bits of an IP or VLAN header, which WMM takes as they are.
-+uint traffic_class(scope const(ubyte)[] frame) pure
-+{
-+    if (frame.length < 16)
-+        return 0;
-+    const type = frame[12] << 8 | frame[13];
-+    return type == 0x0800 ? frame[15] >> 5 : type == 0x86dd ? (frame[14] & 0xf) >> 1 : type == 0x8100 ? frame[14] >> 5 : 0;
-+}
---- /dev/null
-+++ b/src/driver/wifi_mac/reorder.d
-@@ -0,0 +1,161 @@
-+// Puts the frames of one block-acknowledgement session back in order.
-+module driver.wifi_mac.reorder;
-+
-+import urt.time;
-+
-+nothrow @nogc:
-+
-+// Holds a caller's handles, each a frame. A frame that never arrives holds up the rest until skip().
-+struct ReorderWindow
-+{
-+nothrow @nogc:
-+
-+    enum uint slots = 64;
-+
-+    alias Release = void delegate(uint item) nothrow @nogc;
-+
-+    bool active;
-+    ubyte held;
-+    MonoTime since;
-+
-+    void open(uint size)
-+    {
-+        assert(!held, "close the window first");
-+        active = true;
-+        _started = false;
-+        _size = size && size < slots ? cast(ubyte)size : slots;
-+    }
-+
-+    // Returns false for a frame that is late or repeated, which stays with the caller. A callback may close the window.
-+    bool offer(uint sequence, uint item, MonoTime now, scope Release release)
-+    {
-+        if (!_started)
-+        {
-+            _started = true;
-+            _head = cast(ushort)sequence;
-+        }
-+        const ahead = (sequence - _head) & 0xfff;
-+        if (ahead >= 0x800)
-+            return false;
-+        if (ahead >= _size)
-+        {
-+            const uint target = (sequence - _size + 1) & 0xfff;
-+            while (active && held && _head != target)
-+                step(release);
-+            if (!active)
-+                return false;
-+            _head = cast(ushort)target;
-+        }
-+        auto slot = &_items[sequence % slots];
-+        if (*slot)
-+            return false;
-+        *slot = item;
-+        if (!held++ || _items[_head % slots])
-+            since = now;
-+        run(release);
-+        return true;
-+    }
-+
-+    // Gives up on the frames before the first one held.
-+    void skip(MonoTime now, scope Release release)
-+    {
-+        while (held && !_items[_head % slots])
-+            _head = (_head + 1) & 0xfff;
-+        since = now;
-+        run(release);
-+    }
-+
-+    void close(scope Release release)
-+    {
-+        active = false;
-+        while (held)
-+            step(release);
-+    }
-+
-+private:
-+    bool _started;
-+    ubyte _size;
-+    ushort _head;
-+    uint[slots] _items;
-+
-+    void run(scope Release release)
-+    {
-+        while (held && _items[_head % slots])
-+            step(release);
-+    }
-+
-+    void step(scope Release release)
-+    {
-+        const item = _items[_head % slots];
-+        _items[_head % slots] = 0;
-+        _head = (_head + 1) & 0xfff;
-+        if (!item)
-+            return;
-+        --held;
-+        release(item);
-+    }
-+}
-+
-+
-+unittest
-+{
-+    static struct Sink
-+    {
-+    nothrow @nogc:
-+        uint[256] seen;
-+        uint count;
-+        ReorderWindow* close_at;
-+        void take(uint item)
-+        {
-+            seen[count++] = item;
-+            if (close_at)
-+            {
-+                auto window = close_at;
-+                close_at = null;
-+                window.close(&take);
-+            }
-+        }
-+        const(uint)[] drain()
-+        {
-+            const n = count;
-+            count = 0;
-+            return seen[0 .. n];
-+        }
-+    }
-+
-+    ReorderWindow window;
-+    Sink sink;
-+    const MonoTime now = getTime();
-+    bool offer(uint sequence) => window.offer(sequence & 0xfff, sequence + 1, now, &sink.take);
-+
-+    window.open(64);
-+    // Starts wherever the first frame says, and carries on across the end of the numbers.
-+    assert(offer(4094) && offer(4095));
-+    assert(sink.drain() == [4095, 4096]);
-+    assert(offer(4096) && sink.drain() == [4097]);
-+
-+    // Out of order, repeated, late.
-+    window.close(&sink.take);
-+    window.open(8);
-+    assert(offer(10) && offer(12) && offer(13) && !offer(12) && !offer(10));
-+    assert(window.held == 2 && sink.drain() == [11]);
-+    assert(offer(11) && window.held == 0 && sink.drain() == [12, 13, 14]);
-+
-+    // A frame that never comes is passed over in time, or when the window has to move.
-+    assert(offer(15) && offer(17) && !sink.count);
-+    window.skip(now, &sink.take);
-+    assert(sink.drain() == [16] && window.held == 1);
-+    window.skip(now, &sink.take);
-+    assert(sink.drain() == [18]);
-+    assert(offer(20) && offer(27) && sink.drain() == [21]);
-+    assert(offer(200) && sink.drain() == [28] && window.held == 1);
-+    assert(offer(193) && sink.drain() == [194]);
-+    window.close(&sink.take);
-+    assert(sink.drain() == [201] && !window.held && !window.active);
-+
-+    // Whatever takes a frame may close the window under it.
-+    window.open(8);
-+    assert(offer(1) && offer(3) && offer(4) && sink.drain() == [2]);
-+    sink.close_at = &window;
-+    assert(offer(2) && sink.drain() == [3, 4, 5] && !window.held && !window.active);
 +}
 --- /dev/null
 +++ b/src/driver/wifi_mac/testing.d
