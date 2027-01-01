@@ -1703,6 +1703,11 @@ static if (has!"automation" || has!"mqtt") unittest
         import protocol.ip : test_udp6_links;
         test_udp6_links();
     }
+    version (ota)
+    {
+        import apps.ota : test_ota;
+        test_ota(app);
+    }
 }
 
 version (unittest) version (automation)

@@ -260,6 +260,15 @@ nothrow @nogc:
         return old;
     }
 
+    // runs with no listener, and serves `connection` if there is one
+    version (unittest)
+    void test_serve(Stream connection)
+    {
+        set_state(State.running);
+        if (connection)
+            accept_http_connection(connection, InetAddress(), null);
+    }
+
 
 protected:
 
