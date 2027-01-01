@@ -69,6 +69,28 @@ nothrow @nogc:
         _cell_spans ~= span;
     }
 
+    // For text a stranger chose, such as a network name: control characters and broken UTF-8 become '?'.
+    void untrusted_cell(const(char)[] text)
+    {
+        import urt.string.uni : next_dchar;
+
+        while (text.length)
+        {
+            size_t length;
+            const c = next_dchar(text, length);
+            const size_t shortest = c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x1_0000 ? 3 : 4;
+            const bool control = c < 0x20 || c >= 0x7f && c < 0xa0;
+            const bool character = c <= 0x10_ffff && (c < 0xd800 || c >= 0xe000);
+            if (!control && character && length == shortest)
+                _text_buf ~= text[0 .. length];
+            else
+                _text_buf ~= '?';
+            text = text[length .. $];
+        }
+        _cell_ends ~= cast(uint)_text_buf.length;
+        _cell_spans ~= cast(ubyte)1;
+    }
+
     void cell(ref const Variant value)
     {
         if (value.isNull)
@@ -1070,5 +1092,32 @@ unittest
         assert(built.update() == CommandCompletionState.finished);
         free(built);
         assert(session.getOutput() == "KEY   VALUE\x1b[K\nrow0      0\x1b[K\nrow1    100\x1b[K\nrow2    200\x1b[K\n\nOTHER\x1b[K\nlast\x1b[K\n");
+    }
+}
+
+
+unittest
+{
+    static immutable string[2][9] names = [
+        ["Home network", "Home network"],
+        ["Café 東京 😀", "Café 東京 😀"],
+        ["\x1b[2J\x1b]0;owned\x07", "?[2J?]0;owned?"],
+        ["two\r\nlines\0\x7f", "two??lines??"],
+        ["\xc2\x9b31m", "?31m"],                  // the one-character form of ESC [
+        ["\xc0\x9b31m", "?31m"],                  // ESC in two bytes
+        ["\xff\xe2\x82", "??"],
+        ["\xed\xa0\x80\xf4\x90\x80\x80", "??"],
+        ["", ""],
+    ];
+    Table table;
+    table.add_column("SSID");
+    foreach (row, ref name; names)
+    {
+        table.add_row();
+        table.untrusted_cell(name[0]);
+        char[128] buf = void;
+        const size_t[1] widths = [32];
+        const length = table.format_row(buf[], widths[], cast(int)row);
+        assert(buf[0 .. length - 3] == name[1] && buf[length - 3 .. length] == "\x1b[K");
     }
 }

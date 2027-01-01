@@ -149,20 +149,23 @@ size_t wifi_ap_get_clients(ref Wifi wifi, WifiStaInfo[] buf)
     return count;
 }
 
-Result wifi_scan_start(ref Wifi wifi, ref const WifiScanConfig cfg)
+version (wifi_scan)
 {
-    const started = _ports[wifi.port].request_scan(cfg);
-    _ports[wifi.port].wake();
-    return outcome(started);
-}
+    Result wifi_scan_start(ref Wifi wifi, ref const WifiScanConfig cfg)
+    {
+        const started = _ports[wifi.port].request_scan(cfg);
+        _ports[wifi.port].wake();
+        return outcome(started);
+    }
 
-void wifi_scan_stop(ref Wifi wifi)
-{
-    _ports[wifi.port].stop_scan();
-}
+    void wifi_scan_stop(ref Wifi wifi)
+    {
+        _ports[wifi.port].stop_scan();
+    }
 
-size_t wifi_scan_get_results(ref Wifi wifi, WifiScanResult[] buf)
-    => _ports[wifi.port].scan_results(buf);
+    size_t wifi_scan_get_results(ref Wifi wifi, WifiScanResult[] buf)
+        => _ports[wifi.port].scan_results(buf);
+}
 
 Result wifi_tx(ref Wifi wifi, WifiVif vif, const(ubyte)[] data)
     => outcome((vif == WifiVif.sta || is_ap_vif(vif)) && _ports[wifi.port].send(vif, data));
@@ -273,7 +276,9 @@ version (wifi_sta) enum with_station = true;
 else enum with_station = false;
 version (wifi_ap) enum with_aps = true;
 else enum with_aps = false;
-alias Port = WifiPort!(WifiRadio, with_station, with_aps || !with_station);
+version (wifi_scan) enum with_scan = true;
+else enum with_scan = false;
+alias Port = WifiPort!(WifiRadio, with_station, with_aps || !with_station, with_scan);
 
 static assert(WifiRadio.access_points == wifi_max_aps && WifiRadio.clients == wifi_max_ap_clients);
 static assert(__traits(isZeroInit, Port), "the Wi-Fi state would be stored in the image");
