@@ -10,6 +10,7 @@ import manager;
 import manager.collection;
 import manager.console.session;
 import manager.expression : NamedArgument;
+import manager.features : has;
 import manager.plugin;
 import manager.secret;
 
@@ -28,7 +29,8 @@ nothrow @nogc:
     static void init()
     {
         g_app.console.register_collection!ThreadInterface();
-        g_app.console.register_command!(new_network, "new-network")("/interface/thread", cast(void*)null);
+        static if (has!"thread_leader")
+            g_app.console.register_command!(new_network, "new-network")("/interface/thread", cast(void*)null);
     }
 }
 

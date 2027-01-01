@@ -268,6 +268,8 @@ private:
         enum takes_services = false;
     }
 
+    enum can_lead = has!"thread_leader";
+
     enum Phase : ubyte
     {
         idle,           // no request is out, so no answer is due
@@ -450,10 +452,14 @@ private:
     bool _holding;                          // until the radio knows that nothing is held
     bool _expiring;                         // a timer is set for unfinished datagrams
 
+    // always false in a build that can't lead, so the compiler leaves out what only a leader does
+    bool leads() const pure
+        => can_lead && _phase == Phase.leader;
+
     void radio_state_change(ActiveObject, StateSignal signal)
     {
         // a network outlives a restart of its leader's radio
-        if (_phase == Phase.leader && signal != StateSignal.destroyed)
+        if (leads && signal != StateSignal.destroyed)
         {
             set_link(carrier);
             foreach (ref c; _children[])
@@ -478,7 +484,7 @@ private:
         _exit = up;
         if (_phase == Phase.attached && !publish())
             arm(5.seconds);
-        if (_phase != Phase.leader)
+        if (!leads)
             return;
         _network_data[0 .. 22] = thread_network_data(_contexts.prefix[routable_context], routable_context, _rloc16, up);
         ++_data_version;
@@ -659,7 +665,7 @@ private:
             if (!may_use(max(_mac_counter, _mle_counter) + counters_kept / 2))
                 save();
         }
-        if (_phase == Phase.leader)
+        if (leads)
             advertise();
         else if (_phase == Phase.attached)
             check_parent();
@@ -685,7 +691,7 @@ private:
     {
         leave();
         // a sender told of its lost datagram may have stopped this interface
-        if (!_subscribed || _attempts >= 3 && _dataset.length && form())
+        if (!_subscribed || can_lead && _attempts >= 3 && _dataset.length && form())
             return;
         arm((1 << _attempts).seconds);
         if (crypto_random_bytes(_challenge[]).succeeded)
@@ -722,11 +728,14 @@ private:
     // Carries nothing more for others.
     void halt()
     {
-        foreach (ref c; _children[])
-            release(c);
-        _children.clear();
-        cancel(&drop_held);
-        _held = Outgoing.init;
+        static if (can_lead)
+        {
+            foreach (ref c; _children[])
+                release(c);
+            _children.clear();
+            cancel(&drop_held);
+            _held = Outgoing.init;
+        }
         stop_serving();
         _receiver.reset();
         cancel(&expire_fragments);
@@ -1223,7 +1232,7 @@ private:
 
     bool sleeps(ushort rloc16) const
     {
-        const(Child)* child = find_child(rloc16);
+        const(Child)* child = can_lead ? find_child(rloc16) : null;
         return child && child.sleeps;
     }
 
@@ -1415,7 +1424,7 @@ private:
         }
         if (request.code != CoapCode.post)
             return true;
-        if (_phase != Phase.leader)
+        if (!leads)
             return false;
         ubyte[16] from = d[8 .. 24];
         const(ubyte)[] target = mle_find(request.payload, TmfTlv.target);
@@ -1493,7 +1502,7 @@ private:
     // the short address of the neighbour that a datagram goes to next, or wpan_no_short_address
     ushort next_hop(const(ubyte)[] destination) const
     {
-        if (_phase != Phase.leader)
+        if (!leads)
             return _parent.rloc16;
         if (destination[0] == 0xFF)
             return wpan_broadcast_short;
@@ -1596,7 +1605,7 @@ private:
     // when none has.
     bool answer()
     {
-        if (!_asked)
+        if (!can_lead || !_asked)
             return false;
         drop_held(getTime());
         _asked = false;
@@ -1667,7 +1676,7 @@ private:
     // What goes next, or one without a tag. One whose address was found goes before those that have not been looked at.
     Outgoing next_datagram()
     {
-        if (_holding)
+        if (can_lead && _holding)
             drop_held(getTime());
         foreach (ref held; _held)
         {
@@ -1682,7 +1691,7 @@ private:
         while (const(QueuedFrame)* datagram = _queue.dequeue())
         {
             auto o = Outgoing(datagram.tag, next_hop(destination(datagram.packet)));
-            if (!must_wait(o.hop) || !hold(o))
+            if (!can_lead || !must_wait(o.hop) || !hold(o))
                 return o;
         }
         return Outgoing.init;
@@ -1791,7 +1800,7 @@ private:
 
         ubyte[max_frame] clear = void;
         const(ubyte)[] payload = frame[start .. $];
-        bool secured = (h.frame_control & FrameControl.security) != 0, leading = _phase == Phase.leader;
+        bool secured = (h.frame_control & FrameControl.security) != 0, leading = leads;
         if (secured)
         {
             Child* child = !leading ? null : short_source ? find_child(cast(ushort)h.src.ul) : find_child(h.src);
@@ -1903,7 +1912,7 @@ private:
         uint counter = d[MleField.counter .. MleField.sequence][0 .. 4].littleEndianToNative!uint;
         uint sequence = d[MleField.sequence .. MleField.key_index][0 .. 4].bigEndianToNative!uint;
         ulong stamp = ulong(sequence) << 32 | counter;
-        bool seeking = _phase == Phase.seeking, leading = _phase == Phase.leader;
+        bool seeking = _phase == Phase.seeking, leading = leads;
         Child* child = leading ? find_child(sender) : null;
         if (_phase < Phase.seeking || leading && child && stamp < child.peer.mle_next || !seeking && !leading && (sender != _parent.address || stamp < _parent.mle_next))
             return;
