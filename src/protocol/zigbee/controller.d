@@ -692,11 +692,10 @@ private:
                     ushort start_attr = payload[0..2].littleEndianToNative!ushort;
                     ubyte max_attrs = payload[2];
 
-                    // DOES CONTROLLER HAVE ANY RECORDS TO REPORT?
-
-                    response[0] = 1; // complete message, nothing to report...
-
-                    _endpoint.send_zcl_response(aps.src, aps.src_endpoint, aps.profile_id, aps.cluster_id, ZCLCommand.discover_attributes_response, zcl, response[0..1]);
+                    ubyte[4] page = [ 1, 0, 0, ZCLDataType.uint8 ];
+                    size_t length = aps.cluster_id == 0 && start_attr == 0 && max_attrs ? 4 : 1;
+                    int tag = _endpoint.send_zcl_response(aps.src, aps.src_endpoint, aps.profile_id, aps.cluster_id, ZCLCommand.discover_attributes_response, zcl, page[0 .. length]);
+                    log.debugf("Plain discovery cluster={0,04x} seq={1} length={2} tag={3}", aps.cluster_id, zcl.seq, length, tag);
                     reply = ZCLReply.sent;
                     return;
 
@@ -707,14 +706,8 @@ private:
                         break;
                     }
 
-                    ushort start_attr = payload[0..2].littleEndianToNative!ushort;
-                    ubyte max_attrs = payload[2];
-
-                    // DOES CONTROLLER HAVE ANY RECORDS TO REPORT?
-
-                    response[0] = 1; /// complete message, nothing to report...
-
-                    _endpoint.send_zcl_response(aps.src, aps.src_endpoint, aps.profile_id, aps.cluster_id, ZCLCommand.discover_attributes_extended_response, zcl, response[0..1]);
+                    int tag = send_default_response(aps.src, aps.src_endpoint, aps.profile_id, aps.cluster_id, zcl, zcl.command, ZCLStatus.unsup_general_command);
+                    log.debugf("Extended discovery refused cluster={0,04x} seq={1} status=82 tag={2}", aps.cluster_id, zcl.seq, tag);
                     reply = ZCLReply.sent;
                     return;
 

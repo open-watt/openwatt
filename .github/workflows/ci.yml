@@ -1,6 +1,7 @@
 name: CI Matrix
 'on':
-  workflow_dispatch: null
+  push:
+    branches: [zigbee/standalone-c6-discovery-peer]
 permissions:
   contents: read
 env:
@@ -19,8 +20,6 @@ jobs:
     strategy:
       matrix:
         target:
-        - name: esp32-c5
-          arch: riscv
         - name: esp32-c6
           arch: riscv
       fail-fast: false
@@ -46,7 +45,7 @@ jobs:
       with:
         compiler: ${{ matrix.target.arch == 'xtensa' && 'ldc-1.42.0' || 'ldc' }}
     - name: Start OpenWatt release compile
-      run: "# The D compiler does not need ESP-IDF to produce the bitcode or object.\n(\n  status=0\n  timeout 180 make $MAKE_TARGET CONFIG=release || status=$?\n  printf '%s\\n' \"$status\" > \"$RUNNER_TEMP/esp-d-build.exit\"\n) > \"$RUNNER_TEMP/esp-d-build.log\" 2>&1 < /dev/null &\necho \"ESP_D_BUILD_PID=$!\" >> \"$GITHUB_ENV\"\n"
+      run: "# The D compiler does not need ESP-IDF to produce the bitcode or object.\n(\n  status=0\n  timeout 180 make $MAKE_TARGET CONFIG=release MODULES='serial shell zigbee_nwk' PRESERVE_NVS=1 || status=$?\n  printf '%s\\n' \"$status\" > \"$RUNNER_TEMP/esp-d-build.exit\"\n) > \"$RUNNER_TEMP/esp-d-build.log\" 2>&1 < /dev/null &\necho \"ESP_D_BUILD_PID=$!\" >> \"$GITHUB_ENV\"\n"
     - name: Setup ESP-IDF
       id: esp-idf
       uses: ./.github/actions/setup-esp-idf
@@ -76,42 +75,17 @@ jobs:
       shell: bash
       env:
         ESP_IDF_LLC: ${{ steps.esp-idf.outputs.llc }}
-      run: "status_file=\"$RUNNER_TEMP/esp-d-build.exit\"\nwhile [ ! -s \"$status_file\" ] && kill -0 \"$ESP_D_BUILD_PID\" 2>/dev/null; do\n  sleep 1\ndone\ncat \"$RUNNER_TEMP/esp-d-build.log\"\ntest -s \"$status_file\"\ntest \"$(cat \"$status_file\")\" = 0\nccache --zero-stats\nargs=()\nif [ -n \"$ESP_IDF_LLC\" ]; then\n  args+=(\"ESPRESSIF_LLC=$ESP_IDF_LLC\")\nfi\nmake esp-idf-build $MAKE_TARGET CONFIG=release \"${args[@]}\" 2>&1 | tee \"$RUNNER_TEMP/esp-firmware.log\"\n"
-    - name: Measure ESP release
-      id: measure
-      env:
-        TARGET: ${{ matrix.target.size_key || matrix.target.name }}
-      run: 'ldc_version="$(ldc2 --version | sed -n ''1s/.*(\([^)]*\)):.*/\1/p'')"
-
-        test -n "$ldc_version"
-
-        export TOOLCHAIN="LDC $ldc_version / ESP-IDF ${IDF_REF#v}"
-
-        log="$RUNNER_TEMP/esp-firmware.log"
-
-        python3 tools/size_ledger.py measure "$TARGET" false "$log" < "$log"
-
-        '
-    - name: Report ESP-IDF cache statistics
-      if: ${{ !cancelled() && steps.idf-objects.outcome == 'success' }}
-      run: ccache --show-stats
-    - name: Save ESP-IDF objects
-      if: ${{ !cancelled() && github.event_name != 'pull_request' && steps.idf-objects.outcome == 'success' && steps.idf-objects.outputs.cache-hit != 'true' }}
-      uses: actions/cache/save@v5
-      with:
-        path: ${{ env.CCACHE_DIR }}
-        key: ${{ steps.idf-objects.outputs.cache-primary-key }}
-    - name: Upload firmware
-      if: ${{ github.event_name != 'pull_request' }}
+      run: "status_file=\"$RUNNER_TEMP/esp-d-build.exit\"\nwhile [ ! -s \"$status_file\" ] && kill -0 \"$ESP_D_BUILD_PID\" 2>/dev/null; do\n  sleep 1\ndone\ncat \"$RUNNER_TEMP/esp-d-build.log\"\ntest -s \"$status_file\"\ntest \"$(cat \"$status_file\")\" = 0\nccache --zero-stats\nargs=()\nif [ -n \"$ESP_IDF_LLC\" ]; then\n  args+=(\"ESPRESSIF_LLC=$ESP_IDF_LLC\")\nfi\nmake esp-idf-build $MAKE_TARGET CONFIG=release MODULES='serial shell zigbee_nwk' PRESERVE_NVS=1 \"${args[@]}\" 2>&1 | tee \"$RUNNER_TEMP/esp-firmware.log\"\n"
+    - name: Check factory geometry and app size
+      run: |
+        cd "$BIN_DIR"
+        echo 'e7fbaaaf56ab27907ec822400a58fd6a37709b5c623150aae51ce15f670c148b  partition-table.bin' | sha256sum -c -
+        test "$(stat -c%s openwatt.bin)" -le "$((0x1e0000))"
+        sha256sum openwatt.bin
+    - name: Save peer
       uses: actions/upload-artifact@v6
       with:
-        name: ${{ env.ARTIFACT }}
-        path: '${{ env.BIN_DIR }}/openwatt.bin
-
-          ${{ env.BIN_DIR }}/bootloader.bin
-
+        name: c6-discovery-peer
+        path: |
+          ${{ env.BIN_DIR }}/openwatt.bin
           ${{ env.BIN_DIR }}/partition-table.bin
-
-          ${{ env.BIN_DIR }}/ota_data_initial.bin
-
-          '
