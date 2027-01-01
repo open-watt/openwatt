@@ -176,7 +176,8 @@ void ether_neighbour_learn(MACAddress mac, EthernetStation station)
 
 // `local` binds a receive address/port (null binds any:ephemeral); when `remote` is set,
 // send() targets it and the endpoint only delivers datagrams from that peer.
-UDPEndpoint* udp_open(const(InetAddress)* local, const(InetAddress)* remote, UDPRecvHandler on_recv, EthernetStation iface = null)
+// `shared_port` lets other programs on the host bind the same port; the in-tree IP stack ignores it.
+UDPEndpoint* udp_open(const(InetAddress)* local, const(InetAddress)* remote, UDPRecvHandler on_recv, EthernetStation iface = null, bool shared_port = false)
 {
     if (on_recv is null)
         return null;
@@ -217,7 +218,7 @@ UDPEndpoint* udp_open(const(InetAddress)* local, const(InetAddress)* remote, UDP
         static if (has!"ip_stack")
         {
             ep._ip = IPUDPState.init;
-            if (!ep._ip.open(ep, local, remote))
+            if (!ep._ip.open(ep, local, remote, shared_port))
             {
                 free(ep);
                 return null;
@@ -285,6 +286,15 @@ nothrow @nogc:
             return false;
     }
 
+    void leave(IPAddr group, IPAddr interface_)
+    {
+        static if (has!"ip_stack")
+        {
+            if (_family == AddressFamily.ipv4)
+                _ip.leave(group, interface_);
+        }
+    }
+
     bool outbound_interface(IPAddr interface_)
     {
         static if (has!"ip_stack")
@@ -332,11 +342,11 @@ nothrow @nogc:
         return sendto_backend(data, dst, pcp);
     }
 
-    static if (has!"inet6")
+    static if (has!"ip_stack")
     {
         ptrdiff_t sendto(scope const(void)[] data, InetAddress dst, BaseInterface link, PCP pcp = PCP.be)
         {
-            if (_closing || !link || _family != AddressFamily.ipv6 || dst.family != _family || (_connected && dst != _remote))
+            if (_closing || !link || _family == AddressFamily.ether || dst.family != _family || (_connected && dst != _remote))
                 return 0;
             return _ip.sendto(data, dst, link, pcp);
         }
