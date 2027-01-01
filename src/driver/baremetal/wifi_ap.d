@@ -2,7 +2,7 @@ module driver.baremetal.wifi_ap;
 
 version (wifi_ap):
 
-import urt.driver.wifi;
+import driver.wifi_mac;
 
 static if (num_wifi > 0) {
 
@@ -51,12 +51,12 @@ nothrow @nogc:
     }
 
 protected:
-    override void on_max_clients_changed(ubyte value)
+    override void on_max_clients_changed(WifiClientCount value)
     {
         auto r = dyn_cast!BuiltinWiFi(radio);
         if (!r || !running || !r.running)
             return;
-        if (!wifi_ap_set_max_clients(r.wifi, value))
+        if (!wifi_ap_set_max_clients(r.wifi, value, _vif))
             restart();
     }
 
@@ -138,22 +138,22 @@ protected:
         final switch (auth)
         {
             case router.iface.wifi_ap.WifiAuth.open:
-                ap_cfg.auth = urt.driver.wifi.WifiAuth.open;
+                ap_cfg.auth = driver.wifi_mac.WifiAuth.open;
                 break;
             case router.iface.wifi_ap.WifiAuth.wpa2:
-                ap_cfg.auth = urt.driver.wifi.WifiAuth.wpa2_psk;
+                ap_cfg.auth = driver.wifi_mac.WifiAuth.wpa2_psk;
                 break;
             case router.iface.wifi_ap.WifiAuth.wpa3:
-                ap_cfg.auth = urt.driver.wifi.WifiAuth.wpa3_psk;
+                ap_cfg.auth = driver.wifi_mac.WifiAuth.wpa3_psk;
                 break;
             case router.iface.wifi_ap.WifiAuth.wpa2_wpa3:
-                ap_cfg.auth = urt.driver.wifi.WifiAuth.wpa2_wpa3_psk;
+                ap_cfg.auth = driver.wifi_mac.WifiAuth.wpa2_wpa3_psk;
                 break;
             case router.iface.wifi_ap.WifiAuth.wpa2_enterprise:
-                ap_cfg.auth = urt.driver.wifi.WifiAuth.wpa2_enterprise;
+                ap_cfg.auth = driver.wifi_mac.WifiAuth.wpa2_enterprise;
                 break;
             case router.iface.wifi_ap.WifiAuth.wpa3_enterprise:
-                ap_cfg.auth = urt.driver.wifi.WifiAuth.wpa3_enterprise;
+                ap_cfg.auth = driver.wifi_mac.WifiAuth.wpa3_enterprise;
                 break;
         }
         ap_cfg.channel = radio.channel != 0 ? radio.channel : radio.active_channel;
@@ -169,6 +169,7 @@ protected:
                 ap_cfg.channel = radio.active_channel;
             }
         ap_cfg.max_clients = max_clients;
+        ap_cfg.client_isolation = client_isolation;
         ap_cfg.hidden = hidden;
 
         _ap_started_seq_start = radio.ap_started_seq[_vif - WifiVif.ap];
