@@ -193,10 +193,6 @@ int main(string[] args)
 
     Session startup_session = g_app.console.createSession!Session();
     Indication booting = indicate(Gesture.booting);
-    {
-        import manager.format_probe : probe_calls;
-        probe_calls(startup_session, 200, -5, 70000, -70000, "text");
-    }
 
     // stop the computer from sleeping while this application is running...
     set_system_idle_params(IdleParams.system_required);

@@ -1,0 +1,106 @@
+name: Measure format variants
+on:
+  push:
+    branches: [measure/format-fold-args]
+permissions:
+  contents: read
+env:
+  OLD: 99135ad24c9e359e3cf84c48f899573347a9bfba 5fce043e
+  PUT: 2f5c435ccc7a305c91af80aa9fb02935e302646a ef1983e20779f102b8bf937c68de64ee9929d06c
+  PLAIN: e1fba75ea9e11e3cdcdd7d91b62efee4413f7ad5 ef1983e20779f102b8bf937c68de64ee9929d06c
+  PROBE: 7fb43602bb27dd4b1bdaa62a7e3ebcb7cbdefecf ef1983e20779f102b8bf937c68de64ee9929d06c
+jobs:
+  firmware:
+    name: ${{ matrix.board.key }}
+    runs-on: ${{ matrix.board.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        board:
+          - { key: bk7231n, builds: PROBE, runner: ubuntu-24.04, compiler: ldc, toolchain: arm-none-eabi, packages: gcc-arm-none-eabi picolibc-arm-none-eabi python3.12-venv, targets: '[{"platform":"bk7231n","upload":"openwatt.bin","ota":"openwatt.rbl"}]' }
+          - { key: smart-v30, builds: PROBE, runner: ubuntu-latest, compiler: ldc-1.42.0, idf: 'esp32,esp32s3', arch: xtensa, targets: '[{"platform":"esp32","board":"smartevse-v30","key":"smart-v30"}]' }
+          - { key: esp32-c6, builds: OLD PUT PLAIN PROBE, runner: ubuntu-latest, compiler: ldc, idf: 'esp32c5,esp32c6,esp32p4', arch: riscv, targets: '[{"platform":"esp32-c6"}]' }
+          - { key: bl808, builds: OLD PUT PLAIN PROBE, runner: ubuntu-24.04, compiler: ldc-1.43.0, toolchain: riscv64-unknown-elf, targets: '[{"platform":"bl808"}]' }
+          - { key: hap-ac2, builds: OLD PUT PLAIN, runner: ubuntu-latest, compiler: ldc, toolchain: arm-none-eabi, targets: '[{"platform":"ipq4018","board":"hap-ac2","artifact":"hap-ac2_routerboot","image":"kernel"}]' }
+    env:
+      IDF_CCACHE_ENABLE: 1
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_COMPILERCHECK: content
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          fetch-depth: 10
+          persist-credentials: false
+      - uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ${{ matrix.board.compiler }}
+      - if: matrix.board.toolchain
+        uses: ./.github/actions/setup-cross
+        with:
+          toolchain: ${{ matrix.board.toolchain }}
+          packages: ${{ matrix.board.packages }}
+      - if: matrix.board.key == 'bk7231n'
+        uses: ./.github/actions/setup-beken-sdk
+        with:
+          runner-image: ubuntu-24.04
+          sdk-ref: 244bdfe86a1dd4324038814f3ebb8ebb24117dfb
+          uf-ref: 0eff617610cc97e0d134bb8136cebb518a2a403b
+          uf-sha256: de97f124582080a59e2640cf59831fe18562af3779c40325dbd23bd85be5173e
+          packer-version: '4.14.4'
+      - if: matrix.board.idf
+        id: esp-idf
+        uses: ./.github/actions/setup-esp-idf
+        with:
+          targets: ${{ matrix.board.idf }}
+          llc: ${{ matrix.board.arch == 'xtensa' }}
+      - if: matrix.board.idf
+        uses: ./.github/actions/apt-install
+        with:
+          key: ccache-lld
+          packages: ccache lld
+      - if: matrix.board.idf
+        run: echo "CCACHE_DIR=$RUNNER_TEMP/esp-idf-ccache" >> "$GITHUB_ENV"
+      - if: matrix.board.idf
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: esp-idf-objects-v2-none
+          restore-keys: esp-idf-objects-v2-ubuntu24-${{ matrix.board.arch }}-
+      - name: Build each uRT version
+        env:
+          TARGETS: ${{ matrix.board.targets }}
+          GCC: ${{ matrix.board.toolchain }}-gcc
+          ESP_IDF_LLC: ${{ steps.esp-idf.outputs.llc }}
+          KEY: ${{ matrix.board.key }}
+          BUILDS: ${{ matrix.board.builds }}
+          PREFIX: ${{ matrix.board.toolchain && format('{0}-', matrix.board.toolchain) || (matrix.board.arch == 'xtensa' && 'xtensa-esp-elf-' || 'riscv32-esp-elf-') }}
+        run: |
+          [ -n "$ESP_IDF_LLC" ] || unset ESP_IDF_LLC
+          git -C third_party/urt remote add public https://github.com/open-watt/urt.git
+          git -C third_party/urt fetch -q --depth 200 public ef1983e20779f102b8bf937c68de64ee9929d06c
+          tool() { command -v "$PREFIX$1" || find ~/.espressif -name "$PREFIX$1" -type f | head -1; }
+          mkdir symbols
+          status=0
+          for name in $BUILDS; do
+            read -r source urt <<< "${!name}"; dir=$RUNNER_TEMP/$name
+            rm -rf src; git checkout -q "$source" -- src docs
+            git -C third_party/urt checkout -q --force "$urt"
+            rm -rf bin obj; mkdir -p "$dir"
+            if ! RUNNER_TEMP=$dir GITHUB_OUTPUT=$dir/out python3 .github/build_firmware.py > "$dir/log" 2>&1; then
+              echo "== $KEY $name FAILED"; grep -nE 'rror|exceed|overflow' "$dir/log" | head -30; tail -30 "$dir/log"; status=1; continue
+            fi
+            echo "== $KEY $name $(cat "$dir/$KEY/sizes")"
+            elf=$(find obj bin -name openwatt.elf -size +100k | head -1); [ -n "$elf" ] || elf=$(find bin -name openwatt -type f | head -1)
+            "$(tool nm)" -S -n "$elf" > "symbols/$name.nm"
+            "$(tool objdump)" -h "$elf" > "symbols/$name.sections"
+            "$(tool objdump)" -d --no-show-raw-insn "$elf" | xz -T0 -3 > "symbols/$name.asm.xz"
+            "$(tool size)" "$elf"
+          done
+          exit $status
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: final-${{ matrix.board.key }}
+          path: symbols
