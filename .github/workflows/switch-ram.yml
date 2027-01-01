@@ -1,0 +1,90 @@
+name: Build the three switch RAM kernels
+on:
+  push:
+    branches: [ow/switch-ram-f6e9fc88]
+permissions:
+  contents: read
+jobs:
+  kernels:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      HAP: f6e9fc889ee85e7e936bf66b152ef96718da4cee
+      HAP_URT: 0fe6548aa67f55f1f1697382b6b5e841a0a118c6
+      HEX: 1a2dec21ed89c928e833c676d05d81aec742df8f
+      HEX_URT: 684d5f3f05a290e0a89f36006a76664403d85f5a
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.HAP }}
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.HEX }}
+          path: hex-src
+          submodules: recursive
+          persist-credentials: false
+      - name: Verify both source trees
+        run: |
+          set -eu
+          verify() {
+            test "$(git -C "$1" rev-parse HEAD)" = "$2"
+            test "$(git -C "$1" rev-parse HEAD:third_party/urt)" = "$3"
+            test "$(git -C "$1/third_party/urt" rev-parse HEAD)" = "$3"
+          }
+          verify . "$HAP" "$HAP_URT"
+          verify hex-src "$HEX" "$HEX_URT"
+      - uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ldc-1.43.0
+      - uses: ./.github/actions/setup-cross
+        with:
+          toolchain: mipsel-linux-gnu
+          apt-key: mipsel
+          packages: gcc-mipsel-linux-gnu meson ninja-build
+      - uses: ./.github/actions/setup-cross
+        with:
+          toolchain: arm-none-eabi
+      - uses: ./.github/actions/setup-cross
+        with:
+          toolchain: aarch64-none-elf
+      - name: Build and record release kernels
+        run: |
+          set -euo pipefail
+          build() (
+            cd "$1"
+            test "$(git rev-parse HEAD)" = "$5"
+            test "$(git rev-parse HEAD:third_party/urt)" = "$6"
+            test "$(git -C third_party/urt rev-parse HEAD)" = "$6"
+            git diff --exit-code --quiet
+            git -C third_party/urt diff --exit-code --quiet
+            out="$GITHUB_WORKSPACE/evidence/$3"
+            mkdir -p "$out"
+            cmd=(make -j2 "PLATFORM=$2" "BOARD=$3" CONFIG=release)
+            {
+              git rev-parse HEAD
+              git rev-parse HEAD:third_party/urt
+              git -C third_party/urt rev-parse HEAD
+              ldc2 --version
+              "$4-gcc" --version
+              "$4-ld" --version
+              make --version
+              meson --version
+              ninja --version
+              echo "${cmd[*]}"
+            } > "$out/build.txt"
+            "${cmd[@]}"
+            cp "bin/${2}_${3}_release/kernel" "$out/"
+            cd "$out"
+            sha256sum kernel > SHA256SUMS
+          )
+          build hex-src mt7621 rb760igs mipsel-linux-gnu "$HEX" "$HEX_URT"
+          build . ipq4018 hap-ac2 arm-none-eabi "$HAP" "$HAP_URT"
+          build . ipq6010 hap-ax2 aarch64-none-elf "$HAP" "$HAP_URT"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: switch-ram-f6e9fc88
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 3
