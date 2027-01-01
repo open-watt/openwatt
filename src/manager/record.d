@@ -229,8 +229,8 @@ private:
 }
 
 
-// the mean of each span [from + k * width, from + (k + 1) * width) up to to holding numeric records, from span k on, stamped with its last record's time
-uint mean_spans(Element* e, ulong from, ulong to, ulong width, ulong k, Sample[] means)
+// the mean of each span [from + k * width, from + (k + 1) * width) up to to holding numeric records, from span k on, stamped with its last record's time; scanned counts the records read
+uint mean_spans(Element* e, ulong from, ulong to, ulong width, ulong k, Sample[] means, ref uint scanned)
 {
     ulong start = from + k * width;
     ulong idx = e.index_for_time(from_unix_time_ns(start));
@@ -243,6 +243,7 @@ uint mean_spans(Element* e, ulong from, ulong to, ulong width, ulong k, Sample[]
     double sum = 0;
     walk: for (RecordBlock blk = c.next(256); blk.count; blk = c.next(256))
     {
+        scanned += blk.count;
         foreach (i; 0 .. blk.count)
         {
             ulong t = unixTimeNs(blk.time(i));
@@ -281,9 +282,10 @@ void query_local(Element* e, ulong from, ulong to, uint max_points, QueryMode mo
     {
         Sample[64] means = void;
         ulong width = bucket_width ? bucket_width : 1;
+        uint scanned;
         for (ulong k = 0; ; )
         {
-            uint n = mean_spans(e, from, to, width, k, means[]);
+            uint n = mean_spans(e, from, to, width, k, means[], scanned);
             result ~= means[0 .. n];
             if (n < means.length)
                 return;
@@ -401,9 +403,10 @@ unittest
     spans.write_sample(10.0, from_unix_time_ns(12_000_000));
     spans.write_sample(20.0, from_unix_time_ns(31_000_000));
     Sample[1] one;
-    assert(mean_spans(&spans, 0, 30_000_000, 10_000_000, 0, one[]) == 1 && one[0].time == 5_000_000 && one[0].value == 2);
-    assert(mean_spans(&spans, 0, 30_000_000, 10_000_000, 1, one[]) == 1 && one[0].time == 12_000_000 && one[0].value == 10);
-    assert(mean_spans(&spans, 0, 30_000_000, 10_000_000, 2, one[]) == 0);
+    uint scanned;
+    assert(mean_spans(&spans, 0, 30_000_000, 10_000_000, 0, one[], scanned) == 1 && one[0].time == 5_000_000 && one[0].value == 2);
+    assert(mean_spans(&spans, 0, 30_000_000, 10_000_000, 1, one[], scanned) == 1 && one[0].time == 12_000_000 && one[0].value == 10);
+    assert(mean_spans(&spans, 0, 30_000_000, 10_000_000, 2, one[], scanned) == 0);
     spans.teardown();
 
     // sample-and-hold: time-weighted mean per bucket, seeded at the left edge

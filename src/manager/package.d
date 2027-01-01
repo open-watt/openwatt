@@ -1694,7 +1694,7 @@ static if (has!"api" || has!"automation" || has!"mqtt" || has!"sync") unittest
     scope(exit) shutdown_application();
     static if (has!"sync")
     {
-        import manager.sync.peer : test_model_subscription;
+        import manager.sync.peer : test_history_read, test_model_subscription;
         static struct Counter
         {
             uint beats;
@@ -1703,6 +1703,7 @@ static if (has!"api" || has!"automation" || has!"mqtt" || has!"sync") unittest
         Counter counter;
         app.register_heartbeat_handler(&counter.beat);
         scope(exit) app._heartbeat_handlers.popBack();
+        test_history_read();   // first, as walking the large model takes whole passes
         test_model_subscription({
             uint before = counter.beats;
             app.cancel(&app.heartbeat);

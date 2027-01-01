@@ -980,6 +980,8 @@ package:
 
     enum model_slice = 256;
     uint _model_budget = model_slice;
+    enum records_slice = 2048;           // history records that use up the budget
+    uint _records_read;
     Array!PendingSub _pending_subs;
     Array!EID        _pending_live;
     Array!PendingRefresh _pending_refresh;
@@ -2055,6 +2057,95 @@ public void test_model_subscription(scope void delegate() nothrow @nogc heartbea
         foreach (n; late)
             assert(n == (blocked ? appended : 0), "overflow must recover every addition");
     }
+}
+
+version (unittest)
+public void test_history_read()
+{
+    import manager.series : register_value_format;
+    import urt.time : from_unix_time_ns;
+
+    // the second of three series uses up a pass
+    enum records = SyncPeer.records_slice * 3 / 4;
+    auto builder = g_app.devices.create("history-test");
+    Element* e;
+    foreach (s; 0 .. 3)
+    {
+        e = builder.element(tconcat('s', s), register_value_format!float());
+        e.ensure_history();
+        foreach (i; 0 .. records)
+            e.write_sample(cast(float)i, from_unix_time_ns((i + 1) * 1_000_000_000UL));
+    }
+    builder.commit();
+
+    auto link = Collection!(SyncFixture.Capture)().create("history-sink");
+    auto client = alloc!(SyncFixture.Live)(CID(14));
+    scope(exit)
+    {
+        get_module!SyncModule.detach_peer(client);
+        client.live(false);
+        free(client);
+        link.destroy();
+        Collection!(SyncFixture.Capture)().table.free_pending();
+    }
+    link.reliable(true);
+    client._transport = link;
+    client._encoder = SyncEncoderKind.json;
+    client.live(true);
+    get_module!SyncModule.attach_peer(client);
+
+    foreach (uint points; [0, 100])
+    {
+        Array!char unsplit;
+        foreach (i, pattern; ["s0", "s1", "s2", "*", "*"])
+        {
+            bool blocked = i == 4;
+            link.frames.clear();
+            link.room = blocked ? 1 : size_t.max;
+            client._model_budget = SyncPeer.model_slice;
+            client._records_read = 0;
+            encoder_for(client._encoder).decode_and_dispatch(client, cast(const(ubyte)[])tconcat(
+                `{"kind":"sub","seq":9,"once":true,"patterns":["device:history-test.`, pattern, `"],"from":1000,"to":`, records * 1000, `,"points":`, points, `}`));
+            if (i == 3)
+            {
+                assert(!client._pending_subs.empty);
+                assert(client._pending_subs[0].element_cursor == e.eid.index && client._pending_subs[0].range_cursor == ulong.max, "a pass must stop between series");
+            }
+            while (!client._pending_subs.empty)
+            {
+                if (blocked)
+                {
+                    link.room = link.frames.length + 1;
+                    link.invite_tx();
+                }
+                flush_doorbells();
+            }
+            Array!char answer;
+            uint samples;
+            foreach (ref frame; link.frames[])
+            {
+                auto text = cast(const(char)[])frame[];
+                if (!text.contains(`"kind":"val"`))
+                    continue;
+                text = text[0] == '[' ? text[1 .. $ - 1] : text;
+                answer.append(text, ',');
+                foreach (c; 1 .. text.length)
+                    samples += text[c] == ']' && text[c - 1] != ']';
+            }
+            assert(samples == (points ? points : records) * (i < 3 ? 1 : 3));
+            if (i < 3)
+                unsplit ~= answer[];
+            else
+                assert(answer[] == unsplit[], "a split read must not lose, repeat or change a sample");
+        }
+    }
+
+    // a window of one record still pays for the rest of its block
+    link.room = size_t.max;
+    client._model_budget = SyncPeer.model_slice;
+    client._records_read = SyncPeer.records_slice - 200;
+    encoder_for(client._encoder).decode_and_dispatch(client, cast(const(ubyte)[])`{"kind":"sub","seq":9,"once":true,"patterns":["device:history-test.*"],"from":1000,"to":1000}`);
+    assert(client._pending_subs[0].element_cursor == e.eid.index - 1);
 }
 
 unittest
