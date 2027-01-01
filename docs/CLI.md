@@ -774,7 +774,9 @@ configuration starts `OpenWatt-BK9231N` at `192.168.4.1` with DHCP. Build with
 
 A BLE interface is one Bluetooth LE radio. It scans continuously while running,
 feeding discovered advertisements to `/protocol/ble/device/print`, and carries
-connections opened by `/protocol/ble/client` entries.
+connections opened by `/protocol/ble/client` entries. On Linux, scanning pauses
+while connecting, and an attempt that times out after about 10 seconds is
+followed by about 10 seconds of scanning before the next one.
 
 | Property | Access | Values | Default | Description |
 | --- | --- | --- | --- | --- |
@@ -1067,6 +1069,10 @@ still scans, captures in monitor mode and sends raw frames.
 | `netdev` | read-only | Linux netdev name | empty | Primary Linux virtual interface adopted or created for the radio. |
 | `adapter` | read/write | Windows adapter name | required on Windows | Physical Windows WiFi adapter to manage. |
 
+Radios differ in what they support. The NiceMCU 8720 V1 cannot scan, does not support `tx-power` or
+`country`, and runs an access point on 2.4GHz only; see
+[its README](../platforms/rtl8720/boards/nicemcu-8720-v1/README.md#radio).
+
 ### `/interface/wpan`
 
 The raw IEEE 802.15.4 radio, present on the ESP32-C5, C6, H2 and S31. On its own it delivers the beacon,
@@ -1103,6 +1109,10 @@ A WLAN interface is one station association bound to a WiFi radio. Built with th
 | `bssid` | read-only | MAC address | empty | Currently associated AP. |
 | `rssi` | read-only | dBm | `0` | Received signal strength; `0` means unavailable. |
 | `signal-quality` | read-only | `0` to `100` | `0` | Normalized signal quality. |
+
+A `secret` that does not exist, has no usable password or is not enabled for the `wifi` service keeps
+the interface from starting, rather than joining as if the network were open. `status` says which it is.
+The NiceMCU 8720 V1 does not support `bssid-filter`, and a station that sets it does not connect.
 
 ### `/interface/xram`
 
@@ -1387,6 +1397,16 @@ service 0000FFF0-0000-1000-8000-00805F9B34FB  handles 0x0008-0xFFFF
   0x000A  0x0009  0x000B  --CWN---  0000FFF1-0000-1000-8000-00805F9B34FB
   0x000D  0x000C  -       --CW----  0000FFF2-0000-1000-8000-00805F9B34FB
 ```
+
+### `/protocol/zigbee`
+
+| Command | Syntax | Description |
+| --- | --- | --- |
+| `nodes` | `/protocol/zigbee/nodes` | List known nodes. |
+| `describe` | `/protocol/zigbee/describe <node>` | Show everything known about a node, by EUI-64, name or address (`0x1205`). |
+
+`ACCESS`: `r` read, `w` write, `p` reported, `?` unknown.
+Interview stages: `n` node, `p` power, `e` endpoints, `c` clusters, `a` attributes, `b`/`B` basic info requested/received.
 
 ### `/protocol/ip/*`
 
@@ -1801,6 +1821,11 @@ lifecycle work in `TODO.md`.
 On supported platforms, `reboot-delay` sets the delay between a successful upload and
 the reboot. It defaults to `500ms`. Use `0s` for an immediate reboot. Negative delays
 are rejected when setting or restoring the configuration.
+
+If an upload is cut off, send it again from the start. The device refuses a second
+upload with `503` while one is in progress. If the first client vanished without
+closing its connection, a new upload is accepted once ten seconds have passed without
+data from the old one.
 
 ### `/automation`
 

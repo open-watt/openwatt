@@ -872,6 +872,12 @@ protected:
         return tag > 0 ? ZDOReply.sent : ZDOReply.impossible;
     }
 
+package:
+    version (unittest)
+    void receive_for_test(const(Packet)* p)
+    {
+        incoming_packet(p, _interface, PacketDirection.incoming, null);
+    }
 
 private:
 

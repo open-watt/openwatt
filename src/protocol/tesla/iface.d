@@ -148,6 +148,7 @@ protected:
         if (Stream s = _stream)
             s.release_rx_handler(&stream_rx);
         _rx_length = 0;
+        _rx_escaped = false;
         return CompletionStatus.complete;
     }
 
@@ -173,43 +174,37 @@ protected:
     override int transmit(Packet* packet, MessageCallback, const(QueuePolicy)*) nothrow @nogc
     {
         scope (exit) packet_free(packet);
-        if (packet.type != PacketType.tesla_twc)
+        if (packet.type != PacketType.tesla_twc || packet.length > max_message)
         {
             add_tx_drop();
             return -1;
         }
 
-        const(ubyte)[] msg = cast(ubyte[])packet.data;
-        ubyte checksum = 0;
-        foreach (b; msg.length ? msg[1 .. $] : msg)
-            checksum += b;
+        ubyte[2 * (max_message + 1) + 3] frame = void;
+        size_t length;
+        void put(ubyte b)
+        {
+            if (b == frame_end || b == escape)
+            {
+                frame[length++] = escape;
+                b = b == frame_end ? escaped_end : escaped_escape;
+            }
+            frame[length++] = b;
+        }
 
-        // the checksum is escaped with the message, as a TWC expects
-        size_t length = 1 + msg.length + 1 + 2 + (checksum == 0xC0 || checksum == 0xDB);
+        const(ubyte)[] msg = cast(ubyte[])packet.data;
+        frame[length++] = frame_end;
         foreach (b; msg)
-            length += b == 0xC0 || b == 0xDB;
+            put(b);
+        put(checksum(msg));
+        frame[length++] = frame_end;
+        // It works without this byte, but I always receive it from a real device!
+        frame[length++] = 0xFD;
+
         Page* page = frame_page(length);
         if (!page)
             return -1;
-        ubyte[] t = cast(ubyte[])page.data;
-        size_t offset = 1;
-        void put(ubyte b)
-        {
-            if (b == 0xC0 || b == 0xDB)
-            {
-                t[offset++] = 0xDB;
-                t[offset++] = b == 0xC0 ? 0xDC : 0xDD;
-            }
-            else
-                t[offset++] = b;
-        }
-        t[0] = 0xC0;
-        foreach (b; msg)
-            put(b);
-        put(checksum);
-        t[offset++] = 0xC0;
-        // It works without this byte, but I always receive it from a real device!
-        t[offset++] = 0xFD;
+        page.data[] = frame[0 .. length];
         if (send_frame(_stream, page) < 0)
             return -1;
 
@@ -222,91 +217,197 @@ protected:
     }
 
 private:
-    // a message SLIP-escaped with its start, checksum and end bytes fills the 64-byte transmit buffer
     enum ushort max_message = 30;
 
-    ObjectRef!Stream _stream;
-    ubyte[2 * max_message + 2] _rx;   // the escaped bytes since the last frame byte
-    ubyte _rx_length;
+    // SLIP framing
+    enum ubyte frame_end = 0xC0;
+    enum ubyte escape = 0xDB;
+    enum ubyte escaped_end = 0xDC;
+    enum ubyte escaped_escape = 0xDD;
 
-    // every 0xC0 ends what came before it; whatever is not a valid message is dropped
+    ObjectRef!Stream _stream;
+    ubyte[max_message + 1] _rx;     // a message and its checksum
+    ubyte _rx_length;               // past the buffer once the frame is spoilt
+    bool _rx_escaped;
+
+    // every frame byte ends what came before it; whatever is not a valid message is dropped
     void stream_rx(Stream, const(void)[] data, MonoTime rx_time)
     {
-        foreach (b; cast(const(ubyte)[])data)
+        foreach (ubyte b; cast(const(ubyte)[])data)
         {
-            if (b == 0xC0)
+            if (b == frame_end)
             {
-                if (_rx_length)
+                if (!_rx_escaped && _rx_length <= _rx.length)
                     frame_received(_rx[0 .. _rx_length], rx_time);
                 _rx_length = 0;
+                _rx_escaped = false;
+                continue;
             }
-            else if (_rx_length < _rx.length)
+            if (_rx_escaped)
+            {
+                _rx_escaped = false;
+                if (b == escaped_end)
+                    b = frame_end;
+                else if (b == escaped_escape)
+                    b = escape;
+                else
+                    _rx_length = ubyte.max;
+            }
+            else if (b == escape)
+            {
+                _rx_escaped = true;
+                continue;
+            }
+            if (_rx_length < _rx.length)
                 _rx[_rx_length++] = b;
+            else
+                _rx_length = ubyte.max;
         }
     }
 
-    void frame_received(ubyte[] msg, MonoTime rx_time)
-    {
-        // let's check if the message looks valid...
-        if (msg.length < 13)
-            return;
-        msg = unescape_msg(msg);
-        if (!msg)
-            return;
-        ubyte checksum = 0;
-        for (size_t i = 1; i < msg.length - 1; i++)
-            checksum += msg[i];
-        if (checksum != msg[$ - 1])
-            return;
-        msg = msg[0 .. $-1];
-
-        incoming_frame(msg, rx_time);
-    }
-
-    void incoming_frame(const(ubyte)[] msg, MonoTime recv_time)
+    void frame_received(const(ubyte)[] frame, MonoTime rx_time)
     {
         debug assert(running, "Shouldn't receive packets while not running...?");
 
-        // we need to extract the sender/receiver addresses...
-        TWCMessage message;
-        bool r = msg.parse_twc_message(message);
-        if (!r)
+        if (!frame.length || checksum(frame[0 .. $ - 1]) != frame[$ - 1])
+            return;
+        TWCMessage msg = TWCMessage(frame[0 .. $ - 1]);
+        if (!msg.valid)
             return;
 
         StackPacket p;
-        ref TWCFrame twc = p.init!TWCFrame(msg, recv_time);
-        twc.src = message.sender;
-        twc.dst = message.receiver ? message.receiver : TWCFrame.broadcast;
+        ref TWCFrame twc = p.init!TWCFrame(msg.data, rx_time);
+        twc.src = msg.sender;
+        ushort receiver = msg.receiver;
+        twc.dst = receiver ? receiver : TWCFrame.broadcast;
 
         incoming_packet(&p.packet);
     }
+
+    // the first byte is left out
+    static ubyte checksum(const(ubyte)[] msg) pure
+    {
+        ubyte sum = 0;
+        foreach (i, b; msg)
+            if (i)
+                sum += b;
+        return sum;
+    }
 }
 
-
-private:
-
-ubyte[] unescape_msg(ubyte[] msg) nothrow @nogc
+unittest
 {
-    size_t offset = 0;
-    for (size_t i = 0; i < msg.length; i++)
+    import urt.mem.pagepool : page_free;
+
+    static final class TestStream : Stream
     {
-        if (msg[i] == 0xDB)
+        enum type_name = "twc-test-stream";
+    nothrow @nogc:
+
+        ~this() {}
+        ubyte[80] output;
+        size_t output_length;
+        ubyte[32] message;
+        size_t message_length;
+        uint messages;
+        TWCFrame header;
+
+        this(CID id, ObjectFlags flags = ObjectFlags.none) { super(collection_type_info!TestStream, id, flags); }
+        void start() { _state = State.running; }
+        override size_t tx_request() const => 1024;
+        void receive(const(Packet)* p, BaseInterface, PacketDirection, void*)
         {
-            if (++i >= msg.length)
-                return null;
-            else if (msg[i] == 0xDC)
-                msg[offset++] = 0xC0;
-            else if (msg[i] == 0xDD)
-                msg[offset++] = 0xDB;
-            else
-                return null;
+            ++messages;
+            header = p.hdr!TWCFrame;
+            message_length = p.length;
+            message[0 .. p.length] = cast(const(ubyte)[])p.data;
         }
-        else
+
+    protected:
+        override void queue_tx_page(Page* page)
         {
-            if (offset < i)
-                msg[offset] = msg[i];
-            offset++;
+            output_length = page.length;
+            output[0 .. page.length] = cast(const(ubyte)[])page.data;
+            page_free(page);
         }
     }
-    return msg[0 .. offset];
+
+    TestStream stream = Collection!TestStream().alloc("twc-test-stream");
+    Collection!TestStream().add(stream);
+    stream.start();
+    TeslaInterface iface = Collection!TeslaInterface().alloc("twc-test-framing");
+    iface.stream = stream;
+    Collection!TeslaInterface().add(iface);
+    foreach (_; 0 .. 4)
+        Collection!BaseInterface().update_all();
+    assert(iface.running);
+    iface.subscribe(&stream.receive, PacketFilter(type: PacketType.tesla_twc));
+
+    // both framing bytes in the message, and a checksum that needs escaping
+    static immutable ubyte[15] message = [0xFB, 0xE0, 0xC0, 0xDB, 0x12, 0x34, 0x05, 0x01, 0xF4, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05];
+    static immutable ubyte[22] framed = [
+        0xC0, 0xFB, 0xE0, 0xDB, 0xDC, 0xDB, 0xDD, 0x12, 0x34, 0x05, 0x01,
+        0xF4, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0xDB, 0xDC, 0xC0, 0xFD
+    ];
+    StackPacket p;
+    ref TWCFrame twc = p.init!TWCFrame(message[]);
+    twc.src = 0xC0DB;
+    twc.dst = 0x1234;
+    assert(iface.forward(&p.packet) == 0);
+    assert(stream.output[0 .. stream.output_length] == framed[]);
+
+    // the longest message, with every byte escaped
+    ubyte[TeslaInterface.max_message + 1] longest = 0xC0;
+    ref TWCFrame full = p.init!TWCFrame(longest[0 .. $ - 1]);
+    full.dst = 0x1234;
+    assert(iface.forward(&p.packet) == 0);
+    assert(stream.output_length == 1 + 2 * longest.length + 2);
+    assert(stream.output[0] == 0xC0 && stream.output[stream.output_length - 2] == 0xC0 && stream.output[stream.output_length - 1] == 0xFD);
+    foreach (i; 0 .. longest.length)
+        assert(stream.output[1 + i * 2] == 0xDB && stream.output[2 + i * 2] == 0xDC);
+
+    // one byte more is dropped whole, whether or not the sender went through forward()
+    stream.output_length = 0;
+    ulong dropped = iface.tx_dropped;
+    ref TWCFrame over = p.init!TWCFrame(longest[]);
+    over.dst = 0x1234;
+    assert(iface.forward(&p.packet) == -1);
+    assert(iface.transmit(alloc_packet!TWCFrame(longest[]), null, null) == -1);
+    assert(stream.output_length == 0 && iface.tx_dropped == dropped + 2);
+
+    void receive(const(ubyte)[] bytes)
+    {
+        foreach (ref b; bytes)
+            iface.stream_rx(stream, (&b)[0 .. 1], getTime());
+    }
+    receive(framed[]);
+    assert(stream.messages == 1 && stream.message[0 .. stream.message_length] == message[]);
+    assert(stream.header.src == 0xC0DB && stream.header.dst == 0x1234);
+
+    // damaged frames are dropped, and none spoils the one after it
+    static immutable ubyte[3] unknown_escape = [0xDB, 0x00, 0xC0];
+    static immutable ubyte[3] cut_escape = [0xFB, 0xDB, 0xC0];
+    static immutable ubyte[17] too_short = [0xC0, 0xFD, 0xE0, 0x12, 0x34, 0xDB, 0xDC, 0xDB, 0xDD, 0x01, 0x0C, 0x80, 0x0C, 0x1C, 0x00, 0x76, 0xC0];
+    ubyte[300] too_long = 0;
+    ubyte[framed.length] wrong = framed[];
+    wrong[7] ^= 1;
+    foreach (i, damaged; [unknown_escape[], cut_escape[], too_short[], cast(const(ubyte)[])too_long[], cast(const(ubyte)[])wrong[]])
+    {
+        receive(damaged);
+        assert(stream.messages == i + 1);
+        receive(framed[]);
+        assert(stream.messages == i + 2);
+    }
+
+    // a protocol 1 heartbeat ends at 13 bytes
+    static immutable ubyte[18] heartbeat = [0xC0, 0xFD, 0xE0, 0x12, 0x34, 0xDB, 0xDC, 0xDB, 0xDD, 0x01, 0x0C, 0x80, 0x0C, 0x1C, 0x00, 0x00, 0x76, 0xC0];
+    receive(heartbeat[]);
+    assert(stream.messages == 7 && stream.message_length == 13);
+    assert(stream.header.src == 0x1234 && stream.header.dst == 0xC0DB);
+
+    iface.unsubscribe(&stream.receive);
+    iface.destroy();
+    Collection!BaseInterface().update_all();
+    stream.destroy();
+    Collection!Stream().update_all();
 }

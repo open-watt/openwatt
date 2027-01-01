@@ -21,7 +21,7 @@ def build(target, jobs, directory):
     log = directory / "build.log"
     env = dict(os.environ, TMPDIR=str(directory), GITHUB_OUTPUT=str(directory / "sizes"))
     args = ["make", f"-j{jobs}", "CONFIG=release", "BOARD=" + board if board else "PLATFORM=" + platform]
-    if platform == "rtl8720":
+    if platform == "rtl8720" and not board:
         args.extend(["FEATURES=switch-ip", "BOARD_KM4_BYTES=962560"])
     if platform in ("bk7258", "bk7239n"):
         args.append("BOARD_APP_BYTES=1880064")
@@ -40,6 +40,9 @@ def build(target, jobs, directory):
         args = ["timeout", "180", *args, "build", "BINSTATS=true"]
 
     with log.open("wb") as output:
+        if board == "nicemcu-8720-v1":
+            subprocess.run(["sh", "third_party/urt/tools/fetch_ameba_sdk.sh", "third_party/urt/.ameba-sdk"],
+                           stdout=output, stderr=subprocess.STDOUT, check=True)
         status = subprocess.call(args, env=env, stdout=output, stderr=subprocess.STDOUT)
     # Only the BK7231N packer can report a measurable overflow. The ledger
     # rejects any other failure, including a different make error with status 2.
@@ -56,6 +59,8 @@ def build(target, jobs, directory):
             files.append("ota_data_initial.bin")
         name = (board or platform + "_devkit") + suffix
     else:
+        if board == "nicemcu-8720-v1":
+            subprocess.run(["python3", "third_party/urt/tools/tests/rtl8720_wlan_symbols.py", out / "openwatt"], check=True)
         if platform == "rp2040":
             subprocess.run(["python3", "third_party/urt/platforms/rp2/boot2_crc.py", "--check", image], check=True)
         if platform == "ch32v307" and image.stat().st_size > 487424:
@@ -85,7 +90,8 @@ def build(target, jobs, directory):
 
 def main():
     targets = json.loads(os.environ["TARGETS"])
-    workers = min(len(targets), 2)
+    # Most of an ESP build is one single-threaded D compile that needs over 4 GB, so a 16 GB runner fits three.
+    workers = min(len(targets), 3 if "IDF_REF" in os.environ else 2)
     jobs = max(1, len(os.sched_getaffinity(0)) // workers)
     version = subprocess.check_output(["ldc2", "--version"], text=True).splitlines()[0]
     ldc = re.search(r"\(([^)]+)\):", version).group(1)
