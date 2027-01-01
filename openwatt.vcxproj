@@ -319,6 +319,10 @@
     <DCompile Include="src\protocol\tls\certificate.d" />
     <DCompile Include="src\protocol\tls\package.d" />
     <DCompile Include="src\protocol\tls\stream.d" />
+    <DCompile Include="src\protocol\usb\acm.d" />
+    <DCompile Include="src\protocol\usb\iface.d" />
+    <DCompile Include="src\protocol\usb\package.d" />
+    <DCompile Include="src\protocol\usb\packet.d" />
     <DCompile Include="src\protocol\zigbee\aps.d" />
     <DCompile Include="src\protocol\zigbee\client.d" />
     <DCompile Include="src\protocol\zigbee\controller.d" />
@@ -593,6 +597,9 @@
     <DCompile Include="third_party\urt\src\urt\driver\esp32\uart.d">
       <ExcludedFromBuild>true</ExcludedFromBuild>
     </DCompile>
+    <DCompile Include="third_party\urt\src\urt\driver\esp32\usb.d">
+      <ExcludedFromBuild>true</ExcludedFromBuild>
+    </DCompile>
     <DCompile Include="third_party\urt\src\urt\driver\esp32\wifi.d">
       <ExcludedFromBuild>true</ExcludedFromBuild>
     </DCompile>
@@ -762,6 +769,9 @@
     <DCompile Include="third_party\urt\src\urt\driver\timer_queue.d" />
     <DCompile Include="third_party\urt\src\urt\driver\uart.d" />
     <DCompile Include="third_party\urt\src\urt\driver\uart_core.d" />
+    <DCompile Include="third_party\urt\src\urt\driver\usb.d" />
+    <DCompile Include="third_party\urt\src\urt\driver\usb_core.d" />
+    <DCompile Include="third_party\urt\src\urt\driver\usb_loopback.d" />
     <DCompile Include="third_party\urt\src\urt\driver\wifi.d" />
     <DCompile Include="third_party\urt\src\urt\driver\windows\alloc.d" />
     <DCompile Include="third_party\urt\src\urt\driver\windows\ble.d" />

@@ -110,6 +110,9 @@
     <Filter Include="src\protocol\ezsp">
       <UniqueIdentifier>{ba691bb2-9acf-4496-a2e1-134bf2130294}</UniqueIdentifier>
     </Filter>
+    <Filter Include="src\protocol\usb">
+      <UniqueIdentifier>{c239f754-60f0-56b8-a1cd-cb899e0b793e}</UniqueIdentifier>
+    </Filter>
     <Filter Include="src\protocol\zigbee">
       <UniqueIdentifier>{ba691bb2-9acf-4496-a2e1-134bf2130294}</UniqueIdentifier>
     </Filter>
@@ -1108,6 +1111,18 @@
     <DCompile Include="src\protocol\tls\stream.d">
       <Filter>src\protocol\tls</Filter>
     </DCompile>
+    <DCompile Include="src\protocol\usb\acm.d">
+      <Filter>src\protocol\usb</Filter>
+    </DCompile>
+    <DCompile Include="src\protocol\usb\iface.d">
+      <Filter>src\protocol\usb</Filter>
+    </DCompile>
+    <DCompile Include="src\protocol\usb\package.d">
+      <Filter>src\protocol\usb</Filter>
+    </DCompile>
+    <DCompile Include="src\protocol\usb\packet.d">
+      <Filter>src\protocol\usb</Filter>
+    </DCompile>
     <DCompile Include="src\protocol\zigbee\aps.d">
       <Filter>src\protocol\zigbee</Filter>
     </DCompile>
@@ -1534,6 +1549,9 @@
     <DCompile Include="third_party\urt\src\urt\driver\esp32\uart.d">
       <Filter>third_party\urt\src\urt\driver\esp32</Filter>
     </DCompile>
+    <DCompile Include="third_party\urt\src\urt\driver\esp32\usb.d">
+      <Filter>third_party\urt\src\urt\driver\esp32</Filter>
+    </DCompile>
     <DCompile Include="third_party\urt\src\urt\driver\esp32\wifi.d">
       <Filter>third_party\urt\src\urt\driver\esp32</Filter>
     </DCompile>
@@ -1739,6 +1757,15 @@
       <Filter>third_party\urt\src\urt\driver</Filter>
     </DCompile>
     <DCompile Include="third_party\urt\src\urt\driver\uart_core.d">
+      <Filter>third_party\urt\src\urt\driver</Filter>
+    </DCompile>
+    <DCompile Include="third_party\urt\src\urt\driver\usb.d">
+      <Filter>third_party\urt\src\urt\driver</Filter>
+    </DCompile>
+    <DCompile Include="third_party\urt\src\urt\driver\usb_core.d">
+      <Filter>third_party\urt\src\urt\driver</Filter>
+    </DCompile>
+    <DCompile Include="third_party\urt\src\urt\driver\usb_loopback.d">
       <Filter>third_party\urt\src\urt\driver</Filter>
     </DCompile>
     <DCompile Include="third_party\urt\src\urt\driver\wifi.d">
