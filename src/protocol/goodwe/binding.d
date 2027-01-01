@@ -295,35 +295,11 @@ private:
 
             assert(e.offset + e.length <= response.length, "response too small for element data?!");
             const(void)[] wire = response[e.offset .. e.offset + e.length];
-            SysTime t = cast(SysTime)response_time;
-
-            Element* el = e.element;
-            const(DataFormat)* fmt = e.desc.fmt;
-            if (fmt.is_scalar)
-            {
-                Scalar s;
-                s.u = 0;
-                if (!sample_record(wire, e.desc, s.raw[0 .. fmt.stride]))
-                    continue;
-                if (el.format == e.desc.format)
-                    el.write_record(s.raw[0 .. fmt.stride], t);
-                else
-                    el.value(box_record(s.raw.ptr, *fmt), t);
-            }
-            else if (fmt.type == ValueType.char_)
-            {
-                char[256] buf = void;
-                el.value(Variant(sample_text(wire, e.desc, buf)), t);
-            }
-            else
-            {
-                ubyte[256] rec = void;
-                if (fmt.stride <= rec.length && sample_record(wire, e.desc, rec[0 .. fmt.stride]))
-                    el.value(box_record(rec.ptr, *fmt), t);
-            }
+            if (!store_sample(e.element, wire, e.desc, cast(SysTime)response_time))
+                continue;
 
             version (DebugGoodWeBinding)
-                log.debugf("sample - offset: {0} element: {1} = {2}", e.offset, el.id, el.value);
+                log.debugf("sample - offset: {0} element: {1} = {2}", e.offset, e.element.id, e.element.value);
         }
     }
 
