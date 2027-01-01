@@ -6,7 +6,7 @@ permissions:
   contents: read
 env:
   OLD: 72fccb54 5fce043e
-  NEW: 2c8c507b37ba63cb2bc129cc2d5071df72ae0fa7 997f99d8e3f86464bc2ddfc0cd4f8f16d99fff3a
+  NEW: 2c8c507b37ba63cb2bc129cc2d5071df72ae0fa7 f347d1a378628ea3ae8c1899aa849d675b07783c
 jobs:
   build:
     name: ${{ matrix.key }} ${{ matrix.version }}
@@ -15,8 +15,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        key: [arm64]
-        version: [OLD, NEW]
+        key: [bk7231n, smart-v30]
+        version: [NEW]
     steps:
       - uses: actions/checkout@v5
         with:
@@ -33,7 +33,7 @@ jobs:
           read -r source urt <<< "$PAIR"
           git checkout -q "$source" -- src/manager/console/session.d
           git -C third_party/urt remote add public https://github.com/open-watt/urt.git
-          git -C third_party/urt fetch -q --depth 200 public 997f99d8e3f86464bc2ddfc0cd4f8f16d99fff3a
+          git -C third_party/urt fetch -q --depth 200 public f347d1a378628ea3ae8c1899aa849d675b07783c
           git -C third_party/urt checkout -q --force "$urt"
           git diff --stat HEAD
       - if: matrix.key == 'arm64'
