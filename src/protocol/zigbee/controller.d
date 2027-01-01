@@ -2439,6 +2439,8 @@ void test_zigbee_controller(bool sampling)
         controller.add_sample_element(&sample, sensor.eui, desc, mapping, 1);
         auto item = controller.find_sample_element(sensor.eui, 1, vendor, 7, code);
         radio.set_network_up(true);
+        radio.router(coord);
+        scope(exit) radio.router(null);
         controller.set_test_running(true);
         scope(exit)
         {
