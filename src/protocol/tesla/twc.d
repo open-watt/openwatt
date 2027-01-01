@@ -1,30 +1,28 @@
 module protocol.tesla.twc;
 
-import urt.endian;
-
 nothrow @nogc:
 
 
-enum TWCMessageType : byte
+// a message opens with its type
+enum TWCMessageType : ushort
 {
-    Unknown = -1,
-    MasterLinkReady1 = 0,   // FCE1
-    MasterLinkReady2,       // FBE2
-    SlaveLinkReady,         // FDE2
-    MasterHeartbeat,        // FBE0
-    SlaveHeartbeat,         // FDE0
-    ReqChargeInfo,          // FBEB
-    Req_FBEC,               // FBEC
-    ReqTWCSerialNumber,     // FBED
-    ReqVIN1,                // FBEE
-    ReqVIN2,                // FBEF
-    ReqVIN3,                // FBF1
-    ChargeInfo,             // FDEB
-    _FDEC,                  // FDEC
-    TWCSerialNumber,        // FDED
-    VIN1,                   // FDEE
-    VIN2,                   // FDEF
-    VIN3,                   // FDF1
+    MasterLinkReady1 = 0xFCE1,
+    MasterLinkReady2 = 0xFBE2,
+    SlaveLinkReady = 0xFDE2,
+    MasterHeartbeat = 0xFBE0,
+    SlaveHeartbeat = 0xFDE0,
+    ReqChargeInfo = 0xFBEB,
+    Req_FBEC = 0xFBEC,
+    ReqTWCSerialNumber = 0xFBED,
+    ReqVIN1 = 0xFBEE,
+    ReqVIN2 = 0xFBEF,
+    ReqVIN3 = 0xFBF1,
+    ChargeInfo = 0xFDEB,
+    _FDEC = 0xFDEC,
+    TWCSerialNumber = 0xFDED,
+    VIN1 = 0xFDEE,
+    VIN2 = 0xFDEF,
+    VIN3 = 0xFDF1,
 }
 
 enum TWCState : ubyte
@@ -47,192 +45,189 @@ enum TWCState : ubyte
     _F                  // ??? Reported once, no idea!
 }
 
+// reads a message where it lies; each group of fields belongs to the types named above it
 struct TWCMessage
 {
-    ushort cmd;
-    ushort sender;
-    ushort receiver;
-    TWCMessageType type = TWCMessageType.Unknown;
-    ubyte ver;
-    union
-    {
-        LinkReady link_ready;
-        Heartbeat heartbeat;
-        ChargeInfo charge_info;
-        char[11] sn;            // Charger serial number
-        char[7] vin;            // VIN bytes
-    }
+pure nothrow @nogc:
+    const(ubyte)[] data;    // without the checksum
 
-    struct LinkReady
+    bool valid() const
     {
-        ubyte signature;        // A weird byte that changes each reset, but is like a device 'signature'?
-        ushort amps;            // A * 100
-    }
-    struct Heartbeat
-    {
-        TWCState state;
-        ushort current;
-        ushort current_in_use;
-        bool has_current;
-        bool has_current_in_use;
-    }
-    struct ChargeInfo
-    {
-        uint lifetime_energy;   // Lifetime energy delivery for this charger
-        ushort voltage1;        // V - Phase 1
-        ushort voltage2;        // V - Phase 2
-        ushort voltage3;        // V - Phase 3
-        ubyte current;          // A * 2
-    }
-}
-
-// slave-originated messages are the 0xFDxx family; everything else is a master's
-bool is_master_message(TWCMessageType type) pure
-    => cast(uint)type <= TWCMessageType.max && (g_message_code[type] >> 8) != 0xFD;
-
-bool parse_twc_message(const(ubyte)[] data, out TWCMessage msg)
-{
-    ushort cmd = data[0..2].bigEndianToNative!ushort;
-    foreach (i, c; g_message_code[])
-    {
-        if (c == cmd)
+        if (data.length < 13)
+            return false;
+        switch (type)
         {
-            msg.type = cast(TWCMessageType)i;
-            break;
+            case TWCMessageType.MasterHeartbeat:
+            case TWCMessageType.SlaveHeartbeat:
+                return state <= TWCState.max;
+            case TWCMessageType.ChargeInfo:
+            case TWCMessageType.TWCSerialNumber:
+            case TWCMessageType.VIN1:
+            case TWCMessageType.VIN2:
+            case TWCMessageType.VIN3:
+                return data.length == 19;
+            case TWCMessageType.MasterLinkReady1:
+            case TWCMessageType.MasterLinkReady2:
+            case TWCMessageType.SlaveLinkReady:
+            case TWCMessageType.ReqChargeInfo:
+            case TWCMessageType.Req_FBEC:
+            case TWCMessageType.ReqTWCSerialNumber:
+            case TWCMessageType.ReqVIN1:
+            case TWCMessageType.ReqVIN2:
+            case TWCMessageType.ReqVIN3:
+            case TWCMessageType._FDEC:
+                return true;
+            default:
+                return false;
         }
     }
-    if (msg.type == TWCMessageType.Unknown)
-        return false;
 
-    msg.cmd = cmd;
-    msg.ver = data.length == 13 ? 1 : data.length == 15 ? 2 : 0;
+    TWCMessageType type() const
+        => cast(TWCMessageType)word(0);
+    bool from_master() const
+        => data[0] != 0xFD;
+    ushort sender() const
+        => word(2);
+    // 0 for a broadcast
+    ushort receiver() const
+        => type == TWCMessageType.SlaveHeartbeat || (data[0] == 0xFB && type != TWCMessageType.MasterLinkReady2) ? word(4) : 0;
 
-    switch (msg.type)
+    // SlaveLinkReady; currents are in A * 100
+    ushort max_current() const
+        => word(5);
+
+    // MasterHeartbeat and SlaveHeartbeat; the state says which currents are present
+    TWCState state() const
+        => cast(TWCState)data[6];
+    ushort offered_current() const
+        => state_in(1 << TWCState.Busy | 1 << TWCState.StartingToCharge | 1 << TWCState.LimitCurrent) ? word(7) : 0;
+    bool has_accepted_current() const
+        => state_in(measuring_states | 1 << TWCState.Ready | 1 << TWCState.PluggedIn_DoNotCharge);
+    ushort accepted_current() const
+        => has_accepted_current ? word(7) : 0;
+    bool has_measured_current() const
+        => state_in(measuring_states);
+    ushort measured_current() const
+        => has_measured_current ? word(9) : 0;
+
+    // ChargeInfo
+    uint lifetime_energy() const    // kWh
+        => word(4) << 16 | word(6);
+    ushort voltage(size_t phase) const
+        => word(8 + phase * 2);
+    ushort coarse_current() const   // sent in half amps
+        => cast(ushort)(data[14] * 50);
+
+    // TWCSerialNumber
+    const(char)[] serial_number() const
+        => cast(const(char)[])data[4 .. 15];
+    // letters and digits, which may be padded at the end
+    bool has_serial_number() const
     {
-        case TWCMessageType.MasterLinkReady1:
-        case TWCMessageType.MasterLinkReady2:
-            msg.sender = data[2..4].bigEndianToNative!ushort;
-            msg.link_ready.signature = data[4];
-            break;
-        case TWCMessageType.SlaveLinkReady:
-            msg.sender = data[2..4].bigEndianToNative!ushort;
-            msg.link_ready.signature = data[4];
-            msg.link_ready.amps = data[5..7].bigEndianToNative!ushort;
-            break;
-        case TWCMessageType.MasterHeartbeat:
-            msg.sender = data[2..4].bigEndianToNative!ushort;
-            msg.receiver = data[4..6].bigEndianToNative!ushort;
-            if (!msg.ver == 2)
+        import urt.string.ascii : is_alpha_numeric;
+
+        const(char)[] text = serial_number;
+        while (text.length && (text[$ - 1] == 0 || text[$ - 1] == ' '))
+            text = text[0 .. $ - 1];
+        foreach (c; text)
+            if (!is_alpha_numeric(c))
                 return false;
-            ubyte[9] params = data[6..15];
-            msg.heartbeat.state = cast(TWCState)params[0];
-            if (msg.heartbeat.state > 0xF)
-                return false;
-            switch (msg.heartbeat.state)
-            {
-                case 0x05:
-                case 0x08:
-                case 0x09:
-                    msg.heartbeat.current = params[1..3].bigEndianToNative!ushort;
-                    break;
-                default:
-                    break;
-            }
-            break;
-        case TWCMessageType.SlaveHeartbeat:
-            msg.sender = data[2..4].bigEndianToNative!ushort;
-            msg.receiver = data[4..6].bigEndianToNative!ushort;
-            if (!msg.ver == 2)
-                return false;
-            ubyte[9] params = data[6..15];
-            msg.heartbeat.state = cast(TWCState)params[0];
-            if (msg.heartbeat.state > 0xF)
-                return false;
-            switch (msg.heartbeat.state)
-            {
-                case 0x01:
-                case 0x06:
-                case 0x07:
-                case 0x09:
-                case 0x0A:
-                    msg.heartbeat.current_in_use = params[3..5].bigEndianToNative!ushort;
-                    msg.heartbeat.has_current_in_use = true;
-                    goto case;
-                case 0x00:
-                case 0x03:
-                    msg.heartbeat.current = params[1..3].bigEndianToNative!ushort;
-                    msg.heartbeat.has_current = true;
-                    break;
-                default:
-                    break;
-            }
-            break;
-        case TWCMessageType.ReqChargeInfo:
-        case TWCMessageType.Req_FBEC:
-        case TWCMessageType.ReqTWCSerialNumber:
-        case TWCMessageType.ReqVIN1:
-        case TWCMessageType.ReqVIN2:
-        case TWCMessageType.ReqVIN3:
-            msg.sender = data[2..4].bigEndianToNative!ushort;
-            msg.receiver = data[4..6].bigEndianToNative!ushort;
-            break;
-        case TWCMessageType.ChargeInfo:
-            msg.sender = data[2..4].bigEndianToNative!ushort;
-            if (data.length != 19)
-                return false;
-            msg.ver = 2;
-            ubyte[15] params = data[4..19];
-            msg.charge_info.lifetime_energy = params[0..4].bigEndianToNative!uint;
-            msg.charge_info.voltage1 = params[4..6].bigEndianToNative!ushort;
-            msg.charge_info.voltage2 = params[6..8].bigEndianToNative!ushort;
-            msg.charge_info.voltage3 = params[8..10].bigEndianToNative!ushort;
-            msg.charge_info.current = params[10];
-            break;
-        case TWCMessageType._FDEC:
-            msg.sender = data[2..4].bigEndianToNative!ushort;
-            break;
-        case TWCMessageType.TWCSerialNumber:
-            msg.sender = data[2..4].bigEndianToNative!ushort;
-            if (data.length != 19)
-                return false;
-            msg.ver = 2;
-            msg.sn[] = cast(char[])data[4..15];
-            break;
-        case TWCMessageType.VIN1:
-            msg.sender = data[2..4].bigEndianToNative!ushort;
-            if (data.length != 19)
-                return false;
-            msg.ver = 2;
-            msg.vin[] = cast(char[])data[4..11];
-            break;
-        case TWCMessageType.VIN2:
-            msg.sender = data[2..4].bigEndianToNative!ushort;
-            if (data.length != 19)
-                return false;
-            msg.ver = 2;
-            msg.vin[] = cast(char[])data[4..11];
-            break;
-        case TWCMessageType.VIN3:
-            msg.sender = data[2..4].bigEndianToNative!ushort;
-            if (data.length != 19)
-                return false;
-            msg.ver = 2;
-            msg.vin[0..3] = cast(char[])data[4..7];
-            break;
-        default:
-            assert(false);
+        return text.length != 0;
     }
-    return true;
-}
 
-
+    // VIN1, VIN2 and VIN3 carry 7, 7 and 3 characters, or zeros with no car
+    bool has_vin() const
+        => data[4] != 0;
+    const(char)[] vin() const
+        => cast(const(char)[])data[4 .. type == TWCMessageType.VIN3 ? 7 : 11];
 
 private:
+    enum uint measuring_states = 1 << TWCState.Charging | 1 << TWCState.RaisingCurrent | 1 << TWCState.LoweringCurrent | 1 << TWCState.LimitCurrent | 1 << TWCState._A;
 
-__gshared immutable ushort[17] g_message_code = [
-    0xFCE1, 0xFBE2, 0xFDE2, 0xFBE0,
-    0xFDE0, 0xFBEB, 0xFBEC, 0xFBED,
-    0xFBEE, 0xFBEF, 0xFBF1, 0xFDEB,
-    0xFDEC, 0xFDED, 0xFDEE, 0xFDEF,
-    0xFDF1
-];
+    bool state_in(uint states) const
+        => (states >> state & 1) != 0;
+
+    ushort word(size_t offset) const
+        => cast(ushort)(data[offset] << 8 | data[offset + 1]);
+}
+
+unittest
+{
+    import urt.endian : nativeToBigEndian;
+
+    static immutable ubyte[13] short_heartbeat = [0xFD, 0xE0, 0x12, 0x34, 0x77, 0x77, TWCState.Charging, 0x06, 0x40, 0x05, 0xDC, 0, 0];
+    TWCMessage msg = TWCMessage(short_heartbeat[]);
+    assert(msg.valid && !msg.from_master && msg.sender == 0x1234 && msg.receiver == 0x7777);
+    assert(msg.accepted_current == 1600 && msg.measured_current == 1500);
+    assert(!TWCMessage(short_heartbeat[0 .. 12]).valid && !TWCMessage(null).valid);
+
+    ubyte[19] wire = 0;
+    void set(TWCMessageType type)
+    {
+        wire[0] = type >> 8;
+        wire[1] = type & 0xFF;
+    }
+    // the currents each state carries: offered by a master, accepted and measured by a charger
+    static immutable ubyte[16] currents = [2, 6, 0, 2, 0, 1, 6, 6, 1, 7, 6, 0, 0, 0, 0, 0];
+    wire[7 .. 9] = ushort(500).nativeToBigEndian;
+    wire[9 .. 11] = ushort(600).nativeToBigEndian;
+    set(TWCMessageType.SlaveHeartbeat);
+    foreach (ubyte state, carried; currents)
+    {
+        wire[6] = state;
+        msg = TWCMessage(wire[0 .. 15]);
+        assert(msg.valid && msg.state == state);
+        assert(msg.offered_current == (carried & 1 ? 500 : 0));
+        assert(msg.has_accepted_current == ((carried & 2) != 0) && msg.accepted_current == (carried & 2 ? 500 : 0));
+        assert(msg.has_measured_current == ((carried & 4) != 0) && msg.measured_current == (carried & 4 ? 600 : 0));
+    }
+    wire[6] = 16;
+    assert(!msg.valid);
+
+    wire = 0;
+    wire[4 .. 8] = 123_456.nativeToBigEndian;
+    wire[9] = 240;
+    wire[11] = 241;
+    wire[13] = 242;
+    wire[14] = 31;
+    set(TWCMessageType.ChargeInfo);
+    msg = TWCMessage(wire[]);
+    assert(msg.valid && !msg.receiver && msg.lifetime_energy == 123_456 && msg.coarse_current == 1550);
+    assert(msg.voltage(0) == 240 && msg.voltage(1) == 241 && msg.voltage(2) == 242);
+    assert(!TWCMessage(wire[0 .. 15]).valid);
+
+    wire[4 .. 15] = cast(const(ubyte)[])"A12B3456789";
+    set(TWCMessageType.TWCSerialNumber);
+    assert(msg.valid && msg.has_serial_number && msg.serial_number == "A12B3456789");
+    wire[14] = 0;
+    assert(msg.has_serial_number);
+    wire[8] = 0;
+    assert(!msg.has_serial_number);
+    wire[8] = 0xFF;
+    assert(!msg.has_serial_number);
+    wire[4 .. 15] = 0;
+    assert(!msg.has_serial_number);
+    wire[4 .. 15] = ' ';
+    assert(!msg.has_serial_number);
+    wire[4 .. 15] = cast(const(ubyte)[])"A12B3456789";
+    set(TWCMessageType.VIN2);
+    assert(msg.has_vin && msg.vin == "A12B345");
+    set(TWCMessageType.VIN3);
+    assert(msg.vin == "A12");
+    wire[4] = 0;
+    assert(!msg.has_vin);
+
+    set(TWCMessageType.SlaveLinkReady);
+    wire[5 .. 7] = ushort(3200).nativeToBigEndian;
+    assert(msg.valid && msg.max_current == 3200 && !msg.receiver);
+    foreach (type; [TWCMessageType.MasterLinkReady1, TWCMessageType.MasterLinkReady2])
+    {
+        set(type);
+        assert(msg.valid && msg.from_master && !msg.receiver);
+    }
+    wire[4 .. 6] = ushort(0x1234).nativeToBigEndian;
+    set(TWCMessageType.ReqVIN3);
+    assert(msg.valid && msg.from_master && msg.receiver == 0x1234);
+    wire[1] = 0xF0;
+    assert(!msg.valid);
+}

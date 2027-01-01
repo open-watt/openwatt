@@ -1,10 +1,8 @@
 module protocol.tesla.binding;
 
-import urt.array;
 import urt.log;
 import urt.mem;
 import urt.meta : AliasSeq;
-import urt.meta.enuminfo : enum_info;
 import urt.si;
 import urt.si.quantity;
 import urt.string;
@@ -94,38 +92,33 @@ nothrow @nogc:
             _fail_reason = "charger already has a binding";
             return CompletionStatus.error;
         }
-        if (_target_current.has_value)
-            m.set_target_current(_slave_id, (cast(CentiAmps)_target_current.record_value().asQuantity()).value);
-        if (_current_cap.has_value)
-            m.set_cap(_slave_id, (cast(CentiAmps)_current_cap.record_value().asQuantity()).value);
         _master.subscribe(&master_state_change);
+        foreach (i; controls)
+            if (Element* e = _elements[i])
+            {
+                if (e.has_value)
+                {
+                    Variant value = e.record_value();
+                    apply_control(e, value);
+                }
+                e.subscribe(&on_control_change);
+            }
         _subscribed = true;
 
-        if (_target_current)
-            _target_current.subscribe(&on_target_current_change);
-        if (_current_cap)
-            _current_cap.subscribe(&on_cap_change);
-        _elem_subscribed = true;
-
+        // these are not sent again, so publish what arrived before we were bound
+        Push known = Push.vehicle;
         if (charger.link_ready_at != SysTime())
-            push_samples(*charger, Push.link_ready);
+            known |= Push.link_ready;
+        if (charger.flags & 4)
+            known |= Push.serial;
+        push_samples(*charger, known);
         return CompletionStatus.complete;
     }
 
     override CompletionStatus shutdown()
     {
-        if (_elem_subscribed)
-        {
-            if (_target_current)
-                _target_current.unsubscribe(&on_target_current_change);
-            if (_current_cap)
-                _current_cap.unsubscribe(&on_cap_change);
-            _elem_subscribed = false;
-        }
         detach();
-        _target_current = null;
-        _current_cap = null;
-        _elements.clear();
+        _elements[] = null;
         _built = false;
         return super.shutdown();
     }
@@ -136,13 +129,14 @@ package:
         if (!_built)
             return;
         Access access = writable ? Access.read_write : Access.read;
-        _bound_device.set_binding_access(this, _target_current, access);
-        _bound_device.set_binding_access(this, _current_cap, access);
+        foreach (i; controls)
+            _bound_device.set_binding_access(this, _elements[i], access);
     }
 
     // the elements a wire event can move; a push covers only the groups the master says changed
     enum Push : ubyte
     {
+        none = 0,
         heartbeat = 1,
         charge_info = 2,
         link_ready = 4,
@@ -161,41 +155,41 @@ package:
         SysTime timestamp = getSysTime();
         CommitScope commit = open_commit();
 
-        foreach (ref e; _elements)
+        foreach (i, ref sample; samples)
         {
-            if (!(push_groups[e.kind] & groups))
+            Element* e = _elements[i];
+            if (!e || !(sample.groups & groups))
                 continue;
-            final switch (e.kind)
+
+            const(void)[] record = (cast(const(void)*)&charger + sample.offset)[0 .. sample.size];
+            if (sample.format == Format.text)
             {
-                case SampleKind.setpoint:
-                    if (e.element.record_update() == SysTime())
-                        write_sample(e, charger.target_current, charger.link_ready_at, &on_target_current_change);
-                    break;
-                case SampleKind.allocated:       write_sample(e, charger.offered_current, timestamp); break;
-                case SampleKind.accepted:        write_sample(e, charger.charge_current_target, timestamp); break;
-                case SampleKind.state:           write_sample(e, cast(ubyte)charger.charger_state, timestamp); break;
-                case SampleKind.twc_state:       write_sample(e, cast(ubyte)charger.state, timestamp); break;
-                case SampleKind.max:             write_sample(e, charger.device_max_current, charger.link_ready_at); break;
-                case SampleKind.current:         write_sample(e, charger.current, timestamp); break;
-                case SampleKind.voltage1:        write_sample(e, charger.voltage1, timestamp); break;
-                case SampleKind.voltage2:        write_sample(e, charger.voltage2, timestamp); break;
-                case SampleKind.voltage3:        write_sample(e, charger.voltage3, timestamp); break;
-                case SampleKind.power:           write_sample(e, charger.total_power, timestamp); break;
-                case SampleKind.power1:          write_sample(e, charger.power1, timestamp); break;
-                case SampleKind.power2:          write_sample(e, charger.power2, timestamp); break;
-                case SampleKind.power3:          write_sample(e, charger.power3, timestamp); break;
-                case SampleKind.import_:
-                case SampleKind.lifetime_energy:
-                    write_sample(e, ulong(charger.lifetime_energy) * 1000, timestamp);
-                    break;
-                case SampleKind.serial_number:   write_sample(e, charger.serial_number[], timestamp); break;
-                case SampleKind.vin:
-                    if ((charger.flags & 0xF0) == 0xF0)
-                        write_sample(e, charger.vin[], timestamp);
-                    else if (e.element.has_value)
-                        write_sample(e, "", timestamp);
-                    break;
+                const(char)[] text = cast(const(char)[])record;
+                if (sample.groups == Push.vehicle && (charger.flags & 0xF0) != 0xF0)
+                {
+                    if (!e.has_value)
+                        continue;
+                    text = "";
+                }
+                e.write_sample(text, timestamp);
+                continue;
             }
+
+            // what the charger announced is as old as the announcement
+            SysTime sampled = sample.groups == Push.link_ready ? charger.link_ready_at : timestamp;
+            Subscriber who;
+            if (i == setpoint)
+            {
+                // only a starting point; from then on the setpoint belongs to whoever writes it
+                if (e.record_update() != SysTime())
+                    continue;
+                who = &on_control_change;
+            }
+            FormatId format = _formats[sample.format];
+            if (e.format == format)
+                e.write_record(record, sampled, who);
+            else
+                e.value(box_record(record.ptr, *format_info(format)), sampled, who);
         }
     }
 
@@ -209,53 +203,37 @@ protected:
         Device device = builder.device;
         _bound_device = device;
 
-        Component info = builder.component("info", "DeviceInfo");
-        builder.constant(info, "type", "evse");
-        builder.constant(info, "name", "Tesla Wall Charger Gen2");
-        add_sample(builder, info, "serial_number", SampleKind.serial_number, text_format());
-
-        Component status = builder.component("status", "DeviceStatus");
-        builder.constant(status, "address", slave_id);
-        add_sample(builder, status, "lifetime_energy", SampleKind.lifetime_energy, quantity_format(ValueType.u64, WattHour));
-        Element* vin = add_sample(builder, status, "vin", SampleKind.vin, text_format());
-
-        Component evse = builder.component("evse", "EVSE");
-        add_sample(builder, evse, "state", SampleKind.state, enum_format!(TeslaTWCMaster.ChargerState));
-        add_sample(builder, evse, "twc_state", SampleKind.twc_state, enum_format!TWCState());
-
-        Component grid = builder.component("grid", "Port");
-        builder.constant(grid, "role", "grid");
-        builder.constant(grid, "flow", "consume");
-
-        Component car = builder.component("car", "Port");
-        builder.constant(car, "role", "car");
-        builder.constant(car, "flow", "supply");
-        add_circuit_alias(builder, vin);
-
-        Component control = builder.component(grid, "control", "PowerControl");
-        builder.constant(control, "kind", "continuous");
-        builder.constant(control, "direction", "consume");
-        builder.constant(control, "unit", "A");
-        builder.constant(control, "step", CentiAmps(100));
-        builder.constant(control, "min", CentiAmps(500));
-        builder.constant(control, "can_disable", false);
-        _target_current = add_sample(builder, control, "setpoint", SampleKind.setpoint, centiamps_format());
-        _current_cap = bind_element(builder, control, "cap", current_limit_format(), Access.read);
-        add_sample(builder, control, "max", SampleKind.max, centiamps_format());
-        add_sample(builder, control, "allocated", SampleKind.allocated, centiamps_format());
-        add_sample(builder, control, "accepted", SampleKind.accepted, centiamps_format());
-
-        Component meter = builder.component(grid, "meter", "EnergyMeter");
-        builder.constant(meter, "type", "three-phase");
-        add_sample(builder, meter, "voltage1", SampleKind.voltage1, quantity_format(ValueType.u16, ScaledUnit(Volt)));
-        add_sample(builder, meter, "voltage2", SampleKind.voltage2, quantity_format(ValueType.u16, ScaledUnit(Volt)));
-        add_sample(builder, meter, "voltage3", SampleKind.voltage3, quantity_format(ValueType.u16, ScaledUnit(Volt)));
-        add_sample(builder, meter, "current", SampleKind.current, centiamps_format());
-        add_sample(builder, meter, "power1", SampleKind.power1, quantity_format(ValueType.u16, ScaledUnit(Watt)));
-        add_sample(builder, meter, "power2", SampleKind.power2, quantity_format(ValueType.u16, ScaledUnit(Watt)));
-        add_sample(builder, meter, "power3", SampleKind.power3, quantity_format(ValueType.u16, ScaledUnit(Watt)));
-        add_sample(builder, meter, "power", SampleKind.power, quantity_format(ValueType.u16, ScaledUnit(Watt)));
-        add_sample(builder, meter, "import", SampleKind.import_, quantity_format(ValueType.u64, WattHour));
+        static immutable components = make_table!([
+            "info", "DeviceInfo",
+            "status", "DeviceStatus",
+            "evse", "EVSE",
+            "grid", "Port",
+            "car", "Port",
+            "grid.control", "PowerControl",
+            "grid.meter", "EnergyMeter",
+        ]);
+        static immutable constants = make_table!([
+            "info.type", "evse",
+            "info.name", "Tesla Wall Charger Gen2",
+            "grid.role", "grid",
+            "grid.flow", "consume",
+            "car.role", "car",
+            "car.flow", "supply",
+            "grid.control.kind", "continuous",
+            "grid.control.direction", "consume",
+            "grid.control.unit", "A",
+            "grid.meter.type", "three-phase",
+        ]);
+        foreach (i; 0 .. components.length / 2)
+            builder.component(components[i * 2][], components[i * 2 + 1][]);
+        foreach (i; 0 .. constants.length / 2)
+            builder.constant(constants[i * 2][], constants[i * 2 + 1][]);
+        builder.constant("status.address", slave_id);
+        builder.constant("grid.control.step", CentiAmps(100));
+        builder.constant("grid.control.min", CentiAmps(500));
+        builder.constant("grid.control.can_disable", false);
+        add_samples(builder);
+        add_circuit_alias(builder, _elements[vin]);
 
         _built = true;
         refresh_access(_master && _master.has_agency);
@@ -264,61 +242,126 @@ protected:
         return CompletionStatus.complete;
     }
 
+    final void add_samples(ref DeviceBuilder builder)
+    {
+        register_formats();
+        foreach (i, ref sample; samples)
+            _elements[i] = bind_element(builder, builder.device, sample_paths[i][], _formats[sample.format], Access.read);
+    }
+
 private:
 
-    enum SampleKind : ubyte
+    alias Charger = TeslaTWCMaster.Charger;
+
+    enum Format : ubyte
     {
-        setpoint,
-        allocated,
-        accepted,
-        state,
+        amps,
+        limit,
+        volts,
+        watts,
+        energy,
+        charger_state,
         twc_state,
-        max,
-        current,
-        voltage1,
-        voltage2,
-        voltage3,
-        power,
-        power1,
-        power2,
-        power3,
-        import_,
-        lifetime_energy,
-        serial_number,
-        vin
+        text
     }
 
-    struct SampleElement
+    // an element and the charger field it publishes
+    struct Sample
     {
-        Element* element;
-        FormatId format;
-        SampleKind kind;
+        Format format;
+        Push groups;    // none for an element we only read
+        ubyte offset;
+        ubyte size;
     }
+
+    static Sample sample(string field, size_t index = 0)(Format format, Push groups)
+    {
+        alias T = typeof(__traits(getMember, Charger, field));
+        static if (is(T == ushort[3]))
+            enum size = ushort.sizeof;
+        else
+            enum size = T.sizeof;
+        enum offset = __traits(getMember, Charger, field).offsetof + index * size;
+        static assert(offset <= ubyte.max && size <= ubyte.max);
+        return Sample(format, groups, offset, size);
+    }
+
+    static immutable sample_paths = make_table!([
+        "info.serial_number",
+        "status.lifetime_energy",
+        "status.vin",
+        "evse.state",
+        "evse.twc_state",
+        "grid.control.setpoint",
+        "grid.control.cap",
+        "grid.control.max",
+        "grid.control.allocated",
+        "grid.control.accepted",
+        "grid.meter.voltage1",
+        "grid.meter.voltage2",
+        "grid.meter.voltage3",
+        "grid.meter.current",
+        "grid.meter.power1",
+        "grid.meter.power2",
+        "grid.meter.power3",
+        "grid.meter.power",
+        "grid.meter.import",
+    ]);
+
+    // in the order of sample_paths
+    static immutable Sample[sample_paths.length] samples = [
+        sample!"serial_number"(Format.text, Push.serial),
+        sample!"lifetime_energy"(Format.energy, Push.charge_info),
+        sample!"vin"(Format.text, Push.vehicle),
+        sample!"status"(Format.charger_state, Push.heartbeat),
+        sample!"state"(Format.twc_state, Push.heartbeat),
+        sample!"target_current"(Format.amps, Push.link_ready),
+        Sample(Format.limit, Push.none),
+        sample!"device_max_current"(Format.amps, Push.link_ready),
+        sample!"offered_current"(Format.amps, Push.offer),
+        sample!"charge_current_target"(Format.amps, Push.accepted),
+        sample!("voltage", 0)(Format.volts, Push.charge_info),
+        sample!("voltage", 1)(Format.volts, Push.charge_info),
+        sample!("voltage", 2)(Format.volts, Push.charge_info),
+        sample!"current"(Format.amps, Push.current),
+        sample!("power", 0)(Format.watts, Push.charge_info),
+        sample!("power", 1)(Format.watts, Push.charge_info),
+        sample!("power", 2)(Format.watts, Push.charge_info),
+        sample!"total_power"(Format.watts, Push.charge_info),
+        sample!"lifetime_energy"(Format.energy, Push.charge_info),
+    ];
+
+    enum size_t vin = sample_paths.find_first("status.vin");
+    enum size_t setpoint = sample_paths.find_first("grid.control.setpoint");
+    enum size_t cap = sample_paths.find_first("grid.control.cap");
+    static immutable ubyte[2] controls = [setpoint, cap];
+
+    __gshared FormatId[Format.max + 1] _formats;
 
     ushort _slave_id;
 
     ObjectRef!TeslaTWCMaster _master;
 
     bool _subscribed;
-    bool _elem_subscribed;
     bool _built;
 
-    Element* _target_current;
-    Element* _current_cap;
-    Array!SampleElement _elements;
+    Element*[samples.length] _elements;
 
-    // indexed by SampleKind
-    __gshared immutable Push[SampleKind.vin + 1] push_groups = [
-        Push.link_ready, Push.offer, Push.accepted, Push.heartbeat, Push.heartbeat, Push.link_ready,
-        Push.current, Push.charge_info, Push.charge_info, Push.charge_info, Push.charge_info, Push.charge_info,
-        Push.charge_info, Push.charge_info, Push.charge_info, Push.charge_info, Push.serial, Push.vehicle,
-    ];
-
-    Element* add_sample(ref DeviceBuilder b, Component parent, const(char)[] id, SampleKind kind, FormatId format, Access access = Access.read)
+    static void register_formats()
     {
-        Element* e = bind_element(b, parent, id, format, access);
-        _elements ~= SampleElement(e, format, kind);
-        return e;
+        DataFormat limit = DataFormat(ValueType.u16, SeriesKind.held, ScaledUnit(Ampere, -2));
+        Constraint constraint;
+        constraint.check_fn = &check_current_limit;
+        limit.constraint = register_constraint(constraint);
+
+        _formats[Format.amps] = register_value_format!CentiAmps();
+        _formats[Format.limit] = register_format(limit);
+        _formats[Format.volts] = register_format(DataFormat(ValueType.u16, SeriesKind.held, ScaledUnit(Volt)));
+        _formats[Format.watts] = register_format(DataFormat(ValueType.u16, SeriesKind.held, ScaledUnit(Watt)));
+        _formats[Format.energy] = register_format(DataFormat(ValueType.u64, SeriesKind.held, WattHour));
+        _formats[Format.charger_state] = register_value_format!(TeslaTWCMaster.ChargerState)();
+        _formats[Format.twc_state] = register_value_format!TWCState();
+        _formats[Format.text] = register_value_format!String();
     }
 
     static void add_circuit_alias(ref DeviceBuilder builder, Element* vin)
@@ -339,58 +382,17 @@ private:
         builder.device.computations ~= computation;
     }
 
-    FormatId quantity_format(ValueType type, ScaledUnit unit)
-        => register_format(DataFormat(type, SeriesKind.held, unit));
-
-    FormatId centiamps_format()
-        => quantity_format(ValueType.u16, ScaledUnit(Ampere, -2));
-
-    FormatId current_limit_format()
-    {
-        DataFormat format = DataFormat(ValueType.u16, SeriesKind.held, ScaledUnit(Ampere, -2));
-        Constraint constraint;
-        constraint.check_fn = &check_current_limit;
-        format.constraint = register_constraint(constraint);
-        return register_format(format);
-    }
-
     static const(char)[] check_current_limit(ref const Scalar value, ref const DataFormat format)
         => value.u != 0 && value.u < TeslaTWCMaster.Charger.min_current ? "TWC current limit must be zero (no cap) or at least 5A" : null;
-
-    FormatId enum_format(E)()
-        => register_format(DataFormat(ValueType.u8, SeriesKind.held, enum_info!E.make_void()));
-
-    FormatId text_format()
-    {
-        DataFormat format = DataFormat(ValueType.char_, SeriesKind.held);
-        format.count = 0;
-        return register_format(format);
-    }
-
-    void write_sample(T)(ref SampleElement sample, T value, SysTime timestamp, Subscriber who = null)
-    {
-        static if (is(T : const(char)[]))
-        {
-            if (sample.element.format == sample.format)
-                sample.element.write_sample(value, timestamp, who);
-            else
-                sample.element.value(value, timestamp, who);
-        }
-        else
-        {
-            const(void)[] record = (cast(const(void)*)&value)[0 .. T.sizeof];
-            if (sample.element.format == sample.format)
-                sample.element.write_record(record, timestamp, who);
-            else
-                sample.element.value(box_record(record.ptr, *format_info(sample.format)), timestamp, who);
-        }
-    }
 
     void detach()
     {
         if (_subscribed)
         {
             _master.unsubscribe(&master_state_change);
+            foreach (i; controls)
+                if (Element* e = _elements[i])
+                    e.unsubscribe(&on_control_change);
             _subscribed = false;
         }
         if (TeslaTWCMaster m = _master.get)
@@ -406,26 +408,21 @@ private:
         }
     }
 
-    void on_target_current_change(ref const SampleUpdate update)
+    void on_control_change(ref const SampleUpdate update)
     {
-        TeslaTWCMaster m = _master.get;
-        if (!m || !m.has_agency || update.element !is _target_current || !update.value_ready)
-            return;
-        ushort target = (cast(CentiAmps)update.value.asQuantity()).value;
-        m.set_target_current(_slave_id, target);
-        version (DebugTWCBinding)
-            log.trace("set target current: ", target);
+        if (_master && _master.has_agency && update.value_ready)
+            apply_control(update.element, update.value);
     }
 
-    void on_cap_change(ref const SampleUpdate update)
+    void apply_control(const(Element)* e, ref const Variant value)
     {
-        TeslaTWCMaster m = _master.get;
-        if (!m || !m.has_agency || update.element !is _current_cap || !update.value_ready)
-            return;
-        ushort limit = (cast(CentiAmps)update.value.asQuantity()).value;
-        m.set_cap(_slave_id, limit);
+        ushort current = (cast(CentiAmps)value.asQuantity()).value;
+        if (e is _elements[setpoint])
+            _master.set_target_current(_slave_id, current);
+        else
+            _master.set_cap(_slave_id, current);
         version (DebugTWCBinding)
-            log.trace("set max current: ", limit);
+            log.trace("set ", e.id[], ": ", current);
     }
 }
 
@@ -453,17 +450,19 @@ unittest
         {
             DeviceBuilder builder = fixtures.open(_device[]);
             _bound_device = builder.device;
-            _target_current = add_sample(builder, builder.device, "setpoint", SampleKind.setpoint, centiamps_format());
-            _current_cap = bind_element(builder, builder.device, "cap", current_limit_format());
-            add_sample(builder, builder.device, "max", SampleKind.max, centiamps_format());
-            add_sample(builder, builder.device, "accepted", SampleKind.accepted, centiamps_format());
+            add_samples(builder);
             _built = true;
             return CompletionStatus.complete;
         }
     }
     TestBinding binding = alloc!TestBinding(CID(1));
     scope(exit) free(binding);
-    const(DataFormat)* format = format_info(binding.current_limit_format());
+    alias Format = TeslaTWCBinding.Format;
+    TeslaTWCBinding.register_formats();
+    foreach (i, ref sample; TeslaTWCBinding.samples)
+        if (sample.groups && sample.format != Format.text)
+            assert(sample.size == format_info(TeslaTWCBinding._formats[sample.format]).stride, TeslaTWCBinding.sample_paths[i][]);
+    const(DataFormat)* format = format_info(TeslaTWCBinding._formats[Format.limit]);
     foreach (ushort current; [ushort(0), ushort(500), ushort(2500)])
     {
         Scalar value = Scalar.of(current);
@@ -473,13 +472,13 @@ unittest
     assert(format.constraint.check(below_floor, *format).length);
 
     alias Push = TeslaTWCBinding.Push;
-    alias SampleKind = TeslaTWCBinding.SampleKind;
     Element[6] elements;
-    foreach (i, kind; [SampleKind.setpoint, SampleKind.max, SampleKind.allocated,
-                       SampleKind.accepted, SampleKind.current, SampleKind.vin])
+    foreach (i, path; ["grid.control.setpoint", "grid.control.max", "grid.control.allocated",
+                       "grid.control.accepted", "grid.meter.current", "status.vin"])
     {
-        elements[i].format = kind == SampleKind.vin ? binding.text_format() : binding.centiamps_format();
-        binding._elements ~= TeslaTWCBinding.SampleElement(&elements[i], elements[i].format, kind);
+        size_t sample = TeslaTWCBinding.sample_paths.find_first(path);
+        elements[i].format = TeslaTWCBinding._formats[TeslaTWCBinding.samples[sample].format];
+        binding._elements[sample] = &elements[i];
     }
     TeslaTWCMaster.Charger charger;
     binding.push_samples(charger, cast(Push)(Push.heartbeat | Push.vehicle));
@@ -516,16 +515,16 @@ unittest
     scope(exit) free(device);
     binding.attach_device(device);
     binding._built = true;
-    binding._target_current = access_builder.element("setpoint", register_value_format!int());
-    binding._current_cap = access_builder.element("cap", register_value_format!int());
+    binding._elements[TeslaTWCBinding.setpoint] = access_builder.element("setpoint", register_value_format!int());
+    binding._elements[TeslaTWCBinding.cap] = access_builder.element("cap", register_value_format!int());
     access_builder.commit();
-    foreach (element; [binding._target_current, binding._current_cap])
+    foreach (element; [binding._elements[TeslaTWCBinding.setpoint], binding._elements[TeslaTWCBinding.cap]])
         device.attach_binding(binding, element, Access.read);
     foreach (active; [false, true, false, true])
     {
         binding.refresh_access(active);
-        assert(binding._target_current.access == (active ? Access.read_write : Access.read));
-        assert(binding._current_cap.access == binding._target_current.access);
+        assert(binding._elements[TeslaTWCBinding.setpoint].access == (active ? Access.read_write : Access.read));
+        assert(binding._elements[TeslaTWCBinding.cap].access == binding._elements[TeslaTWCBinding.setpoint].access);
     }
 
     static final class TestInterface : BaseInterface
@@ -586,14 +585,18 @@ unittest
     assert(!live.running && discovered && !discovered.binding);
 
     live.step();
-    assert(live.running && live._subscribed && live._elem_subscribed);
-    Element* maximum = lifecycle_device.find_element("max");
-    Element* accepted = lifecycle_device.find_element("accepted");
+    assert(live.running && live._subscribed);
+    Element* maximum = lifecycle_device.find_element("grid.control.max");
+    Element* accepted = lifecycle_device.find_element("grid.control.accepted");
     assert(maximum && maximum.has_value && (cast(CentiAmps)maximum.record_value().asQuantity()).value == 0);
     assert(maximum.record_update() == cast(SysTime)announced_at);
-    assert(live._target_current.has_value && live._target_current.record_update() == maximum.record_update());
-    assert((cast(CentiAmps)live._target_current.record_value().asQuantity()).value == 0);
+    assert(live._elements[TeslaTWCBinding.setpoint].has_value && live._elements[TeslaTWCBinding.setpoint].record_update() == maximum.record_update());
+    assert((cast(CentiAmps)live._elements[TeslaTWCBinding.setpoint].record_value().asQuantity()).value == 0);
     assert(accepted && !accepted.has_value);
+
+    // only a heartbeat tells the state
+    iface.receive(&packet.packet);
+    assert(!lifecycle_device.find_element("evse.state").has_value && !lifecycle_device.find_element("evse.twc_state").has_value);
 
     ushort master_address = cast(ushort)node_id();
     if (master_address == 0 || master_address == TWCFrame.broadcast)
@@ -609,30 +612,79 @@ unittest
     assert(accepted.has_value && (cast(CentiAmps)accepted.record_value().asQuantity()).value == 1200);
     assert(maximum.record_update() == cast(SysTime)announced_at);
 
-    assert(!live._current_cap.has_value);
-    live._current_cap.value(CentiAmps(0));
-    assert(live._current_cap.has_value);
+    assert(!live._elements[TeslaTWCBinding.cap].has_value);
+    live._elements[TeslaTWCBinding.cap].value(CentiAmps(0));
+    assert(live._elements[TeslaTWCBinding.cap].has_value);
     lifecycle_device.set_online(cast(void*)live, true);
     master.stop();
     iface.destroy();
     Collection!BaseInterface().update_all();
-    assert(!live.running && !live._subscribed && !live._elem_subscribed);
+    assert(!live.running && !live._subscribed);
     assert(lifecycle_device.online_status == OnlineStatus.offline);
     assert(Collection!TeslaTWCBinding().get("twc-binding-live") is live);
     foreach (provider; lifecycle_device.bindings)
         assert(provider !is live);
-    lifecycle_device.find_element("setpoint").invalidate();
-    lifecycle_device.find_element("cap").invalidate();
+    lifecycle_device.find_element("grid.control.setpoint").invalidate();
+    lifecycle_device.find_element("grid.control.cap").invalidate();
     master.set_target_current(123, 2800);
     master.set_cap(123, 2000);
+    TeslaTWCMaster.Charger* unbound = master.find_charger(123);
+    unbound.serial_number[] = "A12B3456780";
+    unbound.vin[] = "7SAYGDEE2PA000002";
+    unbound.flags |= 0xF4;
     master.start();
     live.step();
-    assert(live.running && live._subscribed && live._elem_subscribed);
+    assert(live.running && live._subscribed);
+    assert(lifecycle_device.find_element("info.serial_number").record_value().asString == "A12B3456780");
+    assert(lifecycle_device.find_element("status.vin").record_value().asString == "7SAYGDEE2PA000002");
     assert(master.find_charger(123).target_current == 2800);
     assert(master.find_charger(123).specified_max_current == 2000);
+
+    TeslaTWCMaster.Charger full;
+    full.link_ready_at = getSysTime();
+    full.lifetime_energy = 123_456_000;
+    full.offered_current = 2400;
+    full.device_max_current = 3200;
+    full.charge_current_target = 2300;
+    full.current = 2200;
+    full.total_power = 15_300;
+    full.voltage = [231, 232, 233];
+    full.power = [5082, 5104, 5126];
+    full.serial_number[] = "A12B3456789";
+    full.vin[] = "5YJ3E1EA7KF000001";
+    full.flags = 0xF0;
+    full.set_state(TWCState.Charging, 2300);
+    live.push_samples(full, cast(Push)0xFF);
+    static struct Expected
+    {
+        string path;
+        uint value;
+    }
+    foreach (expected; [
+        Expected("status.lifetime_energy", 123_456_000), Expected("grid.meter.import", 123_456_000),
+        Expected("grid.control.max", 3200), Expected("grid.control.allocated", 2400), Expected("grid.control.accepted", 2300),
+        Expected("grid.meter.current", 2200), Expected("grid.meter.power", 15_300),
+        Expected("grid.meter.voltage1", 231), Expected("grid.meter.voltage2", 232), Expected("grid.meter.voltage3", 233),
+        Expected("grid.meter.power1", 5082), Expected("grid.meter.power2", 5104), Expected("grid.meter.power3", 5126)])
+    {
+        Element* e = lifecycle_device.find_element(expected.path);
+        assert(e && cast(uint)e.record_value().asQuantity().value == expected.value, expected.path);
+    }
+    assert(lifecycle_device.find_element("evse.state").latest_record.u == TeslaTWCMaster.ChargerState.charging);
+    assert(lifecycle_device.find_element("evse.twc_state").latest_record.u == TWCState.Charging);
+    assert(lifecycle_device.find_element("info.serial_number").record_value().asString == "A12B3456789");
+    assert(lifecycle_device.find_element("status.vin").record_value().asString == "5YJ3E1EA7KF000001");
+    // the setpoint stays with whoever wrote it
+    Element* chosen = lifecycle_device.find_element("grid.control.setpoint");
+    chosen.value(CentiAmps(1600));
+    full.link_ready_at = getSysTime();
+    full.target_current = 900;
+    live.push_samples(full, Push.link_ready);
+    assert((cast(CentiAmps)chosen.record_value().asQuantity()).value == 1600);
+
     master.destroy();
     assert(Collection!TeslaTWCBinding().get("twc-binding-live") is null);
-    assert(!live._subscribed && !live._elem_subscribed);
+    assert(!live._subscribed);
     assert(table.find("twc-binding-device", 0) is lifecycle_device);
     foreach (provider; lifecycle_device.bindings)
         assert(provider !is live);
