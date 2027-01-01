@@ -43,6 +43,7 @@ version (USBSerialJTAG)
     {
         uint tx_buffer_size;
         uint rx_buffer_size;
+        int intr_priority;
     }
 
     extern(C) nothrow @nogc
