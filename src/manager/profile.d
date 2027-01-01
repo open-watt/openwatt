@@ -448,7 +448,7 @@ nothrow @nogc:
 
     version (zigbee)
     {
-        // Only explicit Zigbee frequencies allocate a schedule. Index zero stays passive.
+        // Index zero has no schedule.
         struct Schedule
         {
             Frequency rate;
@@ -660,19 +660,6 @@ nothrow @nogc:
             }
         }
         return -1;
-    }
-
-    const(T)[] section_entries(T)(uint kind) const pure
-    {
-        foreach (ref b; section_blocks)
-        {
-            if (b.kind == kind)
-            {
-                assert(T.sizeof == b.esize);
-                return (cast(const(T)*)b.data.ptr)[0 .. b.count];
-            }
-        }
-        return null;
     }
 
     ref const(T) get_section(T)(uint kind, size_t i) const pure
@@ -1412,8 +1399,9 @@ Profile* parse_profile(ConfItem conf, const(char)[] profile_name = null)
                     e._description = desc_cache.add_string(desc);
                 }
 
-                e.update_frequency = freq.empty ? Frequency.medium :
-                    frequency_for(e, freq, false, reg_item.name[] == "zb");
+                bool is_zigbee = reg_item.name[] == "zb";
+                e.update_frequency = freq.empty && !is_zigbee ? Frequency.medium :
+                    frequency_for(e, freq.empty ? "report" : freq, false, is_zigbee);
                 e._display_units = section_string_cache.add_string(display_units);
 
                 if (ProfileSectionReg* s = find_profile_section(reg_item.name))

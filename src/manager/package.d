@@ -1682,7 +1682,7 @@ private Variant device_display_value(const(Element)* e)
     return value;
 }
 
-static if (has!"automation" || has!"mqtt" || has!"sync") unittest
+static if (has!"automation" || has!"mqtt" || has!"sync" || has!"zigbee") unittest
 {
     // A second application startup fails on Windows, regardless of test order.
     auto app = create_application();
@@ -1705,6 +1705,11 @@ static if (has!"automation" || has!"mqtt" || has!"sync") unittest
             app.process_due();
             assert(counter.beats == before + 1);
         });
+    }
+    version (zigbee)
+    {
+        import protocol.zigbee.controller : test_zigbee_controller;
+        test_zigbee_controller(true);
     }
     version (automation) test_timer_release(app);
     version (mqtt)

@@ -11,7 +11,9 @@ nothrow @nogc:
 
 struct ReportSettings
 {
-    ushort minimum = 10;
+    enum ushort by_type = ushort.max;
+
+    ushort minimum = by_type; // none for a state, 10 seconds for a number
     ushort maximum = 900;
     uint change;
 }
@@ -78,7 +80,8 @@ size_t reporting_record(ubyte[] dst, ushort id, ZCLDataType type, ReportSettings
     dst[0] = 0;
     dst[1..3] = id.nativeToLittleEndian;
     dst[3] = type;
-    dst[4..6] = settings.minimum.nativeToLittleEndian;
+    ushort minimum = settings.minimum != ReportSettings.by_type ? settings.minimum : width ? 10 : 0;
+    dst[4..6] = minimum.nativeToLittleEndian;
     dst[6..8] = settings.maximum.nativeToLittleEndian;
     if (width && set_zcl_value(type, Variant(settings.change ? settings.change : 1u), dst[8..$]) != width)
         return 0;
@@ -137,6 +140,16 @@ unittest
     assert(parse_report("report(0s 1h)", settings));
     assert(reporting_record(record[], 0, ZCLDataType.boolean, settings) == 8);
     assert(!reporting_record(record[], 0, ZCLDataType.unknown, settings));
+
+    // every press of a switch is reported, while a number keeps its distance unless told otherwise
+    ushort minimum(ZCLDataType type, ReportSettings settings)
+    {
+        assert(reporting_record(record[], 0, type, settings));
+        return record[4..6].littleEndianToNative!ushort;
+    }
+    foreach (state; [ZCLDataType.boolean, ZCLDataType.enum8, ZCLDataType.bitmap16])
+        assert(minimum(state, ReportSettings.init) == 0 && minimum(state, ReportSettings(5, 900)) == 5);
+    assert(minimum(ZCLDataType.uint8, ReportSettings.init) == 10 && minimum(ZCLDataType.uint8, ReportSettings(0, 900)) == 0);
     assert(reporting_record(record[], 0, ZCLDataType.single_prec_float, settings) == 12);
     assert(record[8..12].littleEndianToNative!uint == 0x3f800000);
     assert(!reporting_record(record[], 0, ZCLDataType.uint8, ReportSettings(1, 30, 256)));

@@ -408,7 +408,7 @@ nothrow @nogc:
         if (response_handler && (hdr.control & ZCLControlFlags.response) == 0)
         {
             req = _zcl_request_pool.alloc();
-            *req = ZCLRequest(RequestState(MonoTime(), _interface, -1, dst, cluster, hdr.seq, dst_endpoint, ZigbeeResult.pending), response_handler, user_data, manufacturer);
+            *req = ZCLRequest(RequestState(MonoTime(), _interface, -1, dst, cluster, hdr.seq, dst_endpoint, ZigbeeResult.pending), response_handler, user_data, manufacturer, hdr.cluster_local);
             _zcl_requests.pushBack(req);
             progress = &req.state.progress_callback;
         }
@@ -556,7 +556,7 @@ nothrow @nogc:
     final bool on_pan(ushort pan) const pure
     {
         auto radio = zigbee_iface();
-        return radio && radio.network_up && radio.pan_id == pan;
+        return radio && radio._network_status == EmberStatus.NETWORK_UP && radio.pan_id == pan;
     }
 
     final void arm_extended_timeout(ref NodeMap node)
@@ -788,7 +788,8 @@ protected:
                             return; // malformed
 
                         ZCLRequest* req = _zcl_requests[i];
-                        if (req.manufacturer != zcl.manufacturer_code)
+                        // only a global command answers a global one, and both kinds share the same numbers
+                        if (req.manufacturer != zcl.manufacturer_code || (zcl.cluster_local && !req.cluster_local))
                             continue;
                         _zcl_requests.remove(i);
                         record_recent(req.dst, req.cluster, req.seq, req.endpoint);
@@ -912,6 +913,12 @@ protected:
         return tag > 0 ? ZDOReply.sent : ZDOReply.impossible;
     }
 
+package:
+    version (unittest)
+    void receive_for_test(const(Packet)* p)
+    {
+        incoming_packet(p, _interface, PacketDirection.incoming, null);
+    }
 
 private:
 
@@ -1098,6 +1105,7 @@ private:
         ZCLResponseHandler response_handler;
         void* user_data;
         ushort manufacturer;
+        bool cluster_local;
     }
 
     struct RecentRequest

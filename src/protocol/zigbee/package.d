@@ -3,7 +3,7 @@ module protocol.zigbee;
 version (zigbee):
 
 import urt.array;
-import urt.conv : parse_uint_with_base;
+import urt.conv : parse_uint, parse_uint_with_base;
 import urt.endian;
 import urt.lifetime;
 import urt.log;
@@ -14,6 +14,7 @@ import urt.meta.enuminfo : enum_key_from_value;
 import urt.meta.nullable;
 import urt.string;
 import urt.time;
+import urt.util : max;
 import urt.variant;
 
 import manager;
@@ -39,6 +40,7 @@ import protocol.zigbee.controller;
 import protocol.zigbee.coordinator;
 import protocol.zigbee.router;
 import protocol.zigbee.zcl;
+import protocol.zigbee.zdo : ZDOStatus;
 
 import router.iface;
 import protocol.zigbee.iface;
@@ -47,13 +49,6 @@ nothrow @nogc:
 
 
 package __gshared uint zb_section_kind;
-
-package enum trial_station = EUI64(0xA1, 0xDC, 0xB6, 0xFE, 0xFF, 0x75, 0x0A, 0xE4);
-
-package ulong trial_ms()
-{
-    return unix_time_ns(getSysTime()) / 1_000_000;
-}
 
 enum TuyaDataType : ubyte
 {
@@ -73,7 +68,6 @@ struct ElementDesc_Zigbee
     ushort desc = ushort.max;
     ubyte length;
     TuyaDataType tuya_type;
-    bool skip_max;
 }
 
 enum NodeType : ubyte
@@ -232,7 +226,7 @@ struct NodeMap
         bool dynamic; // true when the cluster was reported but not listed in the zdo...
         ubyte initialised;
         bool scan_in_progress;
-        Map!(uint, Attribute) attributes;
+        Map!(uint, Attribute) attributes; // keyed by manufacturer << 16 | attribute
 
     nothrow @nogc:
         ref Attribute get_attribute(ushort attribute_id, ushort manufacturer = 0)
@@ -240,7 +234,7 @@ struct NodeMap
             uint key = (uint(manufacturer) << 16) | attribute_id;
             Attribute* attr = key in attributes;
             if (!attr)
-                attr = attributes.insert(key, Attribute(attribute_id: attribute_id, data_type: ZCLDataType.no_data));
+                attr = attributes.insert(key, Attribute(attribute_id: attribute_id, manufacturer: manufacturer, data_type: ZCLDataType.no_data));
             return *attr;
         }
     }
@@ -248,6 +242,7 @@ struct NodeMap
     struct Attribute
     {
         ushort attribute_id;
+        ushort manufacturer; // 0 for a standard attribute
         ZCLDataType data_type;
         ZCLAccess access;
         Variant value;
@@ -258,6 +253,7 @@ struct NodeMap
         this(ref Attribute rh)
         {
             this.attribute_id = rh.attribute_id;
+            this.manufacturer = rh.manufacturer;
             this.data_type = rh.data_type;
             this.access = rh.access;
             this.value = rh.value;
@@ -267,6 +263,7 @@ struct NodeMap
         this(Attribute rh)
         {
             this.attribute_id = rh.attribute_id;
+            this.manufacturer = rh.manufacturer;
             this.data_type = rh.data_type;
             this.access = rh.access;
             this.value = rh.value.move;
@@ -289,9 +286,10 @@ struct NodeMap
     ushort parent_id = 0xFFFE;
     ubyte initialised;
     ubyte interview_failures;
-    ZigbeeResult interview_result;
-    const(char)[] interview_error; // a string literal
+    const(char)[] interview_failed; // why the last attempt stopped
     MonoTime retry_after;
+    ZigbeeResult interview_result;
+    ZDOStatus interview_status;
     uint attachment;
     MonoTime sampling_window;
     ulong sampling_cursor;
@@ -378,6 +376,15 @@ nothrow @nogc:
         if (initialised & 0x80)
             stages[length++] = 'B';
         return length ? stages[0 .. length] : "-";
+    }
+
+    const(char)[] interview_failure() const
+    {
+        if (interview_result != ZigbeeResult.success)
+            return tconcat(interview_failed, ": ", enum_key_from_value!ZigbeeResult(interview_result));
+        if (interview_status != ZDOStatus.success)
+            return tformat("{0}: status {1,02x}", interview_failed, ubyte(interview_status));
+        return interview_failed;
     }
 
     const(char)[] interview_state(MonoTime now) const
@@ -491,17 +498,6 @@ nothrow @nogc:
                 return false;
             }
             zb.manufacturer_code = cast(ushort)value;
-        }
-
-        if (following == "skip-max")
-        {
-            if (!type.startsWith("u") || zb.cluster_id == 0xEF00)
-            {
-                writeWarning("skip-max requires an unsigned ZCL attribute: ", b.element_id);
-                return false;
-            }
-            zb.skip_max = true;
-            following = null;
         }
 
         if (type.empty)
@@ -625,9 +621,9 @@ nothrow @nogc:
         if (!n)
             return;
         auto node = *n;
-        nodes_by_pan.remove(local_id);
         ++node.attachment;
         node.sampling_window = MonoTime();
+        nodes_by_pan.remove(local_id);
         node.address_revision = _revision;
         node.pan_id = 0xFFFF;
         node.id = 0xFFFE;
@@ -842,39 +838,43 @@ nothrow @nogc:
 
         SysTime now = getSysTime();
 
-        session.write_line("node ", n.eui, n.name ? " " : "", n.name[]);
+        // one signature for every line: each other set of argument types would instantiate the formatter again
+        void put(const(char)[] fmt, const(char)[] text, uint a = 0, uint b = 0, uint c = 0, uint d = 0)
+        {
+            pragma(inline, false);
+            session.writef(fmt, text, a, b, c, d);
+        }
+
+        put("node {0}", tconcat(n.eui));
+        put(" {0}\n", n.name[]);
         if (n.available)
-            session.writef("  address: {0,04x} on pan {1,04x}\n", n.id, n.pan_id);
-        session.write_line("  interview: ", n.interview_state(getTime()), ", stages ", n.interview_stages);
-        if (n.interview_error)
-            session.write_line("  last failure: ", n.interview_error, " (", enum_key_from_value!ZigbeeResult(n.interview_result), ")");
+            put("  address: 0x{1,04x} on pan {2,04x}\n", null, n.id, n.pan_id);
+        put("  interview: {0}", n.interview_state(getTime()));
+        put(", stages {0}\n", n.interview_stages);
+        if (n.interview_failed)
+            put("  last failure: {0}\n", n.interview_failure);
         if (n.last_seen != SysTime())
-            session.write_line("  last seen: ", (now - n.last_seen).as!"seconds", "s ago, lqi ", n.lqi, ", rssi ", n.rssi);
-        session.write_line("  device: ", n.device ? n.device.id[] : "-");
+            put("  last seen: {1}s ago, lqi {2}, rssi {0}\n", tconcat(n.rssi), cast(uint)max((now - n.last_seen).as!"seconds", 0L), n.lqi);
+        put("  device: {0}\n", n.device ? n.device.id[] : "-");
 
         if (n.initialised & 0x01)
         {
-            session.writef("  type: {0}, manufacturer {1,04x}, stack revision {2}, mac capabilities {3,02x}, server capabilities {4,02x}\n",
+            put("  type: {0}, manufacturer {1,04x}, stack revision {2}, mac capabilities {3,02x}, server capabilities {4,02x}\n",
                 enum_key_from_value!NodeType(n.desc.type), n.desc.manufacturer_code, n.desc.stack_compliance_revision, n.desc.mac_capabilities, n.desc.server_capabilities);
-            session.write_line("  max message: ", n.desc.max_nsdu, " bytes, fragmented ", n.desc.max_asdu_in, " in, ", n.desc.max_asdu_out, " out");
+            put("  max message: {1} bytes, fragmented {2} in, {3} out\n", null, n.desc.max_nsdu, n.desc.max_asdu_in, n.desc.max_asdu_out);
         }
         if (n.initialised & 0x02)
-            session.writef("  power: {0}, sources {1,02x}, using {2,02x}, level {3}%\n", enum_key_from_value!CurrentPowerMode(n.power.current_mode), n.power.available_sources, n.power.current_source, n.power.batt_level);
+            put("  power: mode {1}, sources {2,02x}, using {3,02x}, level {4}%\n", null, n.power.current_mode, n.power.available_sources, n.power.current_source, n.power.batt_level);
         if (n.initialised & 0x80)
-        {
-            ref const NodeMap.BasicInfo info = n.basic_info;
-            session.write_line("  fingerprint: ", n.get_fingerprint()[]);
-            session.write_line("  versions: zcl ", info.zcl_ver, ", app ", info.app_ver, ", stack ", info.stack_ver, ", hardware ", info.hw_ver);
-            session.write_line("  power source: ", enum_key_from_value!ZCLPowerSource(info.power_source));
-            if (info.product_code)
-                session.write_line("  product code: ", info.product_code[]);
-            if (info.product_url)
-                session.write_line("  product url: ", info.product_url[]);
-        }
+            put("  fingerprint: {0}\n", n.get_fingerprint()[]);
+
+        foreach (ref kvp; n.tuya_datapoints)
+            put("  tuya datapoint {1}: {0}\n", tconcat(kvp.value), kvp.key);
 
         Table t;
         t.add_column("ep", Table.TextAlign.right);
         t.add_column("cluster");
+        t.add_column("mfr");
         t.add_column("attribute");
         t.add_column("type");
         t.add_column("access");
@@ -890,9 +890,9 @@ nothrow @nogc:
 
         foreach (ref NodeMap.Endpoint ep; n.endpoints.values)
         {
-            session.writef("  endpoint {0}: profile {1}, device {2,04x} version {3}", ep.endpoint, ep.profile_id.profile_name, ep.device_id, ep.device_version);
+            put("  endpoint {1}: profile {0}, device {2,04x} version {3}", ep.profile_id.profile_name, ep.endpoint, ep.device_id, ep.device_version);
             foreach (i, id; ep.out_clusters[])
-                session.writef(i ? " {0,04x}" : ", client of {0,04x}", id);
+                put(i ? " {1,04x}" : ", client of {1,04x}", null, id);
             session.write_line();
 
             foreach (ref NodeMap.Cluster c; ep.clusters.values)
@@ -911,30 +911,21 @@ nothrow @nogc:
                             access[i] = flag;
 
                     add_row(ep.endpoint, c.cluster_id);
+                    t.cell(a.manufacturer ? tformat("{0,04x}", a.manufacturer) : "-");
                     t.cell(tformat("{0,04x}", a.attribute_id));
-                    t.cell(enum_key_from_value!ZCLDataType(a.data_type));
+                    t.cell(tformat("{0,02x}", ubyte(a.data_type)));
                     t.cell(a.access == ZCLAccess.unknown ? "?" : access[]);
-                    t.cell(a.value);
+                    if (a.data_type == ZCLDataType.security_key)
+                        t.cell("(hidden)");
+                    else
+                        t.cell(a.value);
                     t.cell(a.last_updated != SysTime() ? tconcat((now - a.last_updated).as!"seconds", "s") : "-");
                 }
             }
         }
 
-        Table dps;
-        if (n.tuya_datapoints.length != 0)
-        {
-            dps.add_column("tuya dp", Table.TextAlign.right);
-            dps.add_column("value");
-            foreach (ref kvp; n.tuya_datapoints)
-            {
-                dps.add_row();
-                dps.cell(tconcat(kvp.key));
-                dps.cell(kvp.value);
-            }
-        }
-
         session.write_line();
-        return t.num_rows ? print_table(session, t, dps) : dps.num_rows ? print_table(session, dps) : null;
+        return t.num_rows ? print_table(session, t) : null;
     }
 
     // /protocol/zigbee/read command
@@ -1073,6 +1064,13 @@ nothrow @nogc:
         ulong addr;
         size_t taken;
         const(char)[] node_str;
+        NodeMap* found;
+
+        NodeMap* ambiguous()
+        {
+            session.write_line("More than one node matches; use its EUI64");
+            return null;
+        }
 
         if (node_arg.isNumber)
         {
@@ -1093,15 +1091,22 @@ nothrow @nogc:
         node_str = node_arg.asString;
         foreach (ref kvp; nodes_by_eui)
         {
-            if (kvp.value.name[] == node_str[])
+            if (kvp.value.name[] != node_str[])
+                continue;
+            if (found)
+                return ambiguous();
+            found = &kvp.value();
+            if (online)
+                break;
+        }
+        if (found)
+        {
+            if (online && !found.available)
             {
-                if (online && !kvp.value.available)
-                {
-                    session.write_line("Node '", node_str, "' is not available (not joined)");
-                    return null;
-                }
-                return &kvp.value();
+                session.write_line("Node '", node_str, "' is not available (not joined)");
+                return null;
             }
+            return found;
         }
 
         if (eui.fromString(node_str) == EUI64.StringLen)
@@ -1122,6 +1127,8 @@ nothrow @nogc:
         }
 
         addr = parse_uint_with_base(node_str, &taken);
+        if (!online && taken != node_str.length && node_str.length == 4)
+            addr = parse_uint(node_str, &taken, 16);
         if (taken == node_str.length)
         {
         from_nwk:
@@ -1135,9 +1142,16 @@ nothrow @nogc:
             // TODO: a better lookup is possible!
             foreach (ref kvp; nodes_by_eui)
             {
-                if (kvp.value.id == nwk)
-                    return &kvp.value();
+                if (kvp.value.id != nwk)
+                    continue;
+                if (found)
+                    return ambiguous();
+                found = &kvp.value();
+                if (online)
+                    break;
             }
+            if (found)
+                return found;
             session.writef("No registered node with nwk address {0,04x}\n", nwk);
             return null;
         }
@@ -1687,11 +1701,11 @@ nothrow @nogc:
 
         // Cache the discovered type and value in the NodeMap
         ref NodeMap.Attribute attr = node.get_attribute(endpoint_id, cluster_id, attribute_id);
-        attr.data_type = data_type;
         Variant val;
         ptrdiff_t taken = get_zcl_value(data_type, message[4 .. $], val);
         if (taken >= 0)
         {
+            attr.data_type = data_type;
             attr.value = val;
             attr.last_updated = getSysTime();
         }
@@ -1779,23 +1793,57 @@ unittest
     EUI64 eui = EUI64(0x54, 0xef, 0x44, 0x10, 0x00, 0x12, 0x34, 0x56);
     NodeMap* node = zigbee.add_node(eui, null);
     node.initialised = 0x0D;
-    node.interview_error = "discover_attributes failed";
+    node.interview_failed = "discover_attributes failed";
     node.interview_result = ZigbeeResult.timeout;
     ref NodeMap.Attribute on_off = node.get_attribute(2, 0x0006, 0);
     on_off.data_type = ZCLDataType.boolean;
     on_off.access = ZCLAccess.read_report;
     on_off.value = Variant(true);
+    ubyte[16] secret = [ 0xD5, 0x3C, 0xA7, 0x19, 0xE4, 0x5B, 0x82, 0xF6, 0x3D, 0x91, 0xC8, 0x2E, 0x74, 0xB9, 0x16, 0xAF ];
+    ref NodeMap.Attribute key = node.get_attribute(2, 0x0006, 1);
+    key.data_type = ZCLDataType.security_key;
+    key.value = Variant(cast(const(void)[])secret[]);
+    node.get_cluster(2, 0xFC01).get_attribute(7, 0x1490).data_type = ZCLDataType.uint16;
     node.get_cluster(2, 0x0012);
     node.initialised = 0x0D;
 
+    console.register_command!(ZigbeeProtocolModule.describe)("/protocol/zigbee", &zigbee);
+    MutableString!0 run(const(char)[] command)
+    {
+        Variant result;
+        CommandState state = console.execute(session, command, result);
+        while (state && state.update() == CommandCompletionState.in_progress) {}
+        if (state)
+            free(state);
+        return session.takeOutput();
+    }
+
     // a node that is offline, part way through its interview
-    Variant id = Variant(eui);
-    CommandState state = zigbee.describe(session, id);
-    while (state.update() == CommandCompletionState.in_progress) {}
-    free(state);
-    const(char)[] text = session.getOutput();
-    assert(text.contains("interview: offline, stages nec"));
-    assert(text.contains("last failure: discover_attributes failed (timeout)"));
-    assert(text.contains("boolean  r-p     true"));
-    assert(text.contains("not scanned"));
+    MutableString!0 text = run("/protocol/zigbee/describe 54:ef:44:10:00:12:34:56");
+    assert(text[].contains("interview: offline, stages nec"));
+    assert(text[].contains("last failure: discover_attributes failed: timeout"));
+    assert(text[].contains("10    r-p     true"));
+    assert(text[].contains("1490  0007"));
+    assert(text[].contains("not scanned"));
+    const prefix = tconcat(key.value)[0 .. 8];
+    assert(text[].contains("(hidden)") && !text[].contains(prefix));
+    key.data_type = ZCLDataType.octet_string;
+    auto visible = run("/protocol/zigbee/describe 54:ef:44:10:00:12:34:56");
+    assert(visible[].contains(prefix));
+
+    // an address is unique only on its own network, and nothing makes a name unique
+    NodeMap* a = zigbee.attach_node(EUI64(2, 1, 2, 3, 4, 5, 6, 13), 0x1111, 0x1234);
+    NodeMap* b = zigbee.attach_node(EUI64(2, 1, 2, 3, 4, 5, 6, 14), 0x2222, 0x1234);
+    zigbee.attach_node(EUI64(2, 1, 2, 3, 4, 5, 6, 15), 0x2222, 0x2345);
+    a.name = StringLit!"hall";
+    assert(run("/protocol/zigbee/describe hall")[].contains("on pan 1111"));
+    b.name = StringLit!"hall";
+    assert(run("/protocol/zigbee/describe hall")[].contains("More than one node"));
+    assert(run("/protocol/zigbee/describe 0x1234")[].contains("More than one node"));
+    assert(run("/protocol/zigbee/describe 0x2345")[].contains("address: 0x2345 on pan 2222"));
+    zigbee.attach_node(EUI64(2, 1, 2, 3, 4, 5, 6, 16), 0x2222, 0x5C82);
+    assert(run("/protocol/zigbee/describe 5c82")[].contains("address: 0x5c82 on pan 2222"));
+    assert(run("/protocol/zigbee/describe 23682")[].contains("address: 0x5c82 on pan 2222"));
+    zigbee.find_node(EUI64(2, 1, 2, 3, 4, 5, 6, 13)).name = StringLit!"5c82";
+    assert(run("/protocol/zigbee/describe 5c82")[].contains("on pan 1111"));
 }
