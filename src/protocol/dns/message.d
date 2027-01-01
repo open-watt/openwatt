@@ -3,6 +3,7 @@ module protocol.dns.message;
 version (dns_message):
 
 import urt.endian : bigEndianToNative, nativeToBigEndian;
+import urt.inet : IPv6Addr;
 import urt.string;
 import urt.traits : is_trivial;
 
@@ -16,8 +17,19 @@ enum DNSFlags : ushort
     TC = 0x0200,        // Truncated
     RD = 0x0100,        // Recursion desired
     RA = 0x0080,        // Recursion available
-    Z = 0x0070,         // Reserved
+    AD = 0x0020,        // Authentic data
+    CD = 0x0010,        // Checking disabled
     RCODE = 0x000F      // Response code
+}
+
+enum DNSRCode : ubyte
+{
+    no_error,
+    format_error,
+    server_failure,
+    name_error,
+    not_implemented,
+    refused
 }
 
 enum DNSType : ushort
@@ -295,6 +307,7 @@ nothrow @nogc:
 
     ptrdiff_t validate()
     {
+        bool edns;
         if (!skip_questions())
             return -1;
         while (more())
@@ -307,6 +320,12 @@ nothrow @nogc:
                     return -1;
                 r = ByteReader(r.buf, at);
                 return skip_name(r) ? 0 : -1;
+            }
+            if (rec.type == DNSType.OPT)
+            {
+                if (edns || rec.section != DNSSection.additional || r.buf[rec.name] != 0)
+                    return -1;
+                edns = true;
             }
             ubyte[max_rdata] data = void;
             if (record_data(r.buf, rec, data).ptr is null)
@@ -342,6 +361,15 @@ nothrow @nogc:
         b[0 .. 2] = nativeToBigEndian(id);
         b[2 .. 4] = nativeToBigEndian(flags);
         b[4 .. 12] = 0;
+    }
+
+    // Continues a message that another writer made.
+    this(ubyte[] buffer, const(ubyte)[] message)
+    {
+        w = ByteWriter(buffer);
+        w.bytes(message);
+        foreach (i, ref c; count)
+            c = message[4 + i * 2 .. 6 + i * 2][0 .. 2].bigEndianToNative!ushort;
     }
 
     Mark mark() const pure
@@ -468,6 +496,14 @@ bool skip_name(ref ByteReader r)
     return read_name(r, wire[]) != 0;
 }
 
+IPv6Addr read_aaaa(const(ubyte)[] data) pure
+{
+    IPv6Addr a;
+    foreach (i, ref word; a.s)
+        word = data[i * 2 .. i * 2 + 2][0 .. 2].bigEndianToNative!ushort;
+    return a;
+}
+
 size_t name_at(const(ubyte)[] msg, size_t at, ubyte[] wire)
 {
     ByteReader r = ByteReader(msg, at);
@@ -491,6 +527,27 @@ bool wire_equal(const(ubyte)[] a, const(ubyte)[] b) pure
     return true;
 }
 
+bool is_dot_local(const(ubyte)[] name)
+{
+    static immutable ubyte[] local = cast(immutable(ubyte)[])"\x05local\x00";
+    return name.length > local.length && name[$ - local.length] == 5 && wire_equal(name[$ - local.length .. $], local);
+}
+
+// Both take a message whose only question is not compressed.
+size_t question_end(const(ubyte)[] msg)
+{
+    size_t at = 12;
+    while (msg[at] != 0)
+        at += 1 + msg[at];
+    return at + 5;
+}
+
+bool same_question(const(ubyte)[] msg, const(ubyte)[] question)
+{
+    size_t name = question.length - 4;
+    return msg.length >= 12 + question.length && wire_equal(msg[12 .. 12 + name], question[0 .. name]) && msg[12 + name .. 12 + question.length] == question[name .. $];
+}
+
 const(ubyte)[] record_data(const(ubyte)[] msg, ref const DNSRecord rec, ref ubyte[max_rdata] buf)
 {
     size_t fixed;
@@ -512,6 +569,56 @@ const(ubyte)[] record_data(const(ubyte)[] msg, ref const DNSRecord rec, ref ubyt
     if (!n || r.pos != rec.data + rec.length)
         return null;
     return buf[0 .. fixed + n];
+}
+
+// Copies a record's data into another message, where its compressed names would point at the wrong place.
+void copy_data(ref DNSWriter w, const(ubyte)[] msg, ref const DNSRecord rec)
+{
+    size_t fixed, names;
+    switch (rec.type)
+    {
+        case DNSType.NS, DNSType.MD, DNSType.MF, DNSType.CNAME, DNSType.MB, DNSType.MG, DNSType.MR, DNSType.PTR, DNSType.NXT, DNSType.DNAME:
+            names = 1;
+            break;
+        case DNSType.SOA, DNSType.MINFO, DNSType.RP:
+            names = 2;
+            break;
+        case DNSType.MX, DNSType.AFSDB, DNSType.RT:
+            fixed = 2;
+            names = 1;
+            break;
+        case DNSType.PX:
+            fixed = 2;
+            names = 2;
+            break;
+        case DNSType.SRV:
+            fixed = 6;
+            names = 1;
+            break;
+        case DNSType.SIG:
+            fixed = 18;
+            names = 1;
+            break;
+        case DNSType.NAPTR:
+            fixed = 4;
+            foreach (_; 0 .. 3)
+                if (fixed < rec.length)
+                    fixed += 1 + msg[rec.data + fixed];
+            names = 1;
+            break;
+        default:
+            break;
+    }
+    ByteReader r = ByteReader(msg[0 .. rec.data + rec.length], rec.data);
+    w.bytes(r.bytes(fixed));
+    foreach (_; 0 .. names)
+    {
+        ubyte[max_name] name = void;
+        w.put_name(name[0 .. read_name(r, name[])], rec.type <= DNSType.MX);
+    }
+    w.bytes(r.bytes(r.buf.length - r.pos));
+    if (r.fail)
+        w.overrun();
 }
 
 bool put_label(ref ByteWriter w, const(char)[] label)
