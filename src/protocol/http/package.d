@@ -225,7 +225,8 @@ nothrow @nogc:
     String password;
     HTTPFlags flags;
 
-    bool submitted;
+    HTTPMessage* request;   // in flight
+    bool submitting;
     bool fired;
 
     void on_state(ActiveObject, StateSignal sig)
@@ -233,18 +234,11 @@ nothrow @nogc:
         final switch (sig)
         {
             case StateSignal.online:
-                if (submitted)
-                    return;
-                submitted = true;
-                HTTPMessage* req = client.request(method, path[], &on_response, content[], null, headers[], username.move, password.move);
-                if (req !is null)
-                    req.flags = flags;
-                else
-                {
-                    fire_failure();
-                    HTTPClient c = client;
-                    c.destroy();
-                }
+                submitting = true;
+                request = client.request(method, path[], &on_response, content[], null, headers[], username.move, password.move, null, flags);
+                submitting = false;
+                if (request is null)
+                    free(this); // the refusal restarted the client, which being temporary was destroyed
                 break;
 
             case StateSignal.offline:
@@ -254,18 +248,22 @@ nothrow @nogc:
 
             case StateSignal.destroyed:
                 client.unsubscribe(&on_state);
+                if (request !is null)
+                    client.cancel(request);
                 fire_failure();
-                free(this);
+                if (!submitting)
+                    free(this);
                 break;
         }
     }
 
     int on_response(ref const HTTPMessage response)
     {
+        request = null;
         fire(response);
         if (response.status_code == 0)
         {
-            // failure path (timeout); the success path triggers teardown via
+            // failure path; the success path triggers teardown via
             // the Connection: close header + temporary flag
             HTTPClient c = client;
             c.destroy();
@@ -290,3 +288,67 @@ nothrow @nogc:
     }
 }
 
+// however a one-shot request ends, its handler hears once
+version (http_client) version (http_server)
+unittest
+{
+    import urt.time;
+    import router.stream : Stream;
+
+    static struct Outcome
+    {
+    nothrow @nogc:
+        uint calls;
+        ushort status;
+        int take(ref const HTTPMessage response)
+        {
+            ++calls;
+            status = response.status_code;
+            return 0;
+        }
+    }
+
+    foreach (cause; 0 .. 6)
+    {
+        Line line = Collection!Line().alloc("http-one-line");
+        Collection!Line().add(line);
+        line.activate();
+        HTTPClient client = Collection!HTTPClient().alloc("http-one-client", cast(ObjectFlags)(ObjectFlags.dynamic | ObjectFlags.temporary));
+        Collection!HTTPClient().add(client);
+        client.stream(line);
+
+        Outcome outcome;
+        HTTPOneShot one = alloc!HTTPOneShot();
+        one.user_handler = &outcome.take;
+        one.path = StringLit!"/";
+        one.flags = HTTPFlags.NoDefaults;
+        one.headers ~= HTTPParam(StringLit!"Connection", StringLit!"close");
+        one.client = client;
+        client.subscribe(&one.on_state);
+        if (cause == 5)
+            line.room = 0;
+        Collection!HTTPClient().update_all();
+        assert(outcome.calls == (cause == 5));
+        assert(cause == 5 || line.output[] == "GET / HTTP/1.1\r\nConnection: close\r\n\r\n");
+
+        final switch (cause)
+        {
+            case 0: line.rx_handler()(line, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", MonoTime()); break;
+            case 1: line.restart(); break;
+            case 2: client.destroy(); break;
+            case 3: client.disabled = true; break;
+            case 4: client.timeout = (-1).seconds; break;
+            case 5: break;
+        }
+        foreach (_; 0 .. 2)
+        {
+            Collection!Stream().update_all();
+            Collection!HTTPClient().update_all();
+        }
+        assert(outcome.calls == 1 && outcome.status == (cause == 0 ? 200 : 0));
+        assert(Collection!HTTPClient().item_count == 0);
+
+        line.destroy();
+        Collection!Stream().update_all();
+    }
+}
