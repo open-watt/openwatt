@@ -5,28 +5,38 @@ on:
 permissions:
   contents: read
 jobs:
-  cold:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 6
-    steps:
-      - uses: actions/checkout@v5
-      - uses: ./.github/actions/setup-cross
-        with: { toolchain: riscv64-unknown-elf }
-  warm:
-    needs: cold
-    runs-on: ubuntu-24.04
-    timeout-minutes: 8
+  esp-cold:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      IDF_CCACHE_ENABLE: 1
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_COMPILERCHECK: content
+      CCACHE_MAXSIZE: 384M
     steps:
       - uses: actions/checkout@v5
         with: { submodules: recursive, fetch-depth: 1 }
       - uses: dlang-community/setup-dlang@v2
-        with: { compiler: ldc-1.43.0 }
-      - uses: ./.github/actions/setup-cross
-        with: { toolchain: riscv64-unknown-elf }
-      - name: Build and measure firmware
+        with: { compiler: ldc }
+      - uses: ./.github/actions/setup-esp-idf
+        with: { targets: 'esp32c5,esp32c6,esp32p4', llc: false }
+      - uses: ./.github/actions/apt-install
+        with: { key: ccache-lld, packages: ccache lld }
+      - name: Two against three builds from an empty object cache
         env:
-          TARGETS: '[{"platform":"bl618"},{"platform":"bl808"},{"platform":"ch32v307","board":"ebyte-nb183"}]'
-          GCC: riscv64-unknown-elf-gcc
+          TARGETS: '[{"platform":"esp32-c5"},{"platform":"esp32-c6"},{"platform":"esp32-p4","board":"wt99p4c5-s1"}]'
         run: |
-          time python3 .github/build_firmware.py > "$RUNNER_TEMP/out"
-          grep -a flash/RAM "$RUNNER_TEMP/out"
+          sed 's/, 3 if "IDF_REF" in os.environ else 2)/, 2)/' .github/build_firmware.py > .github/two.py
+          ! cmp -s .github/two.py .github/build_firmware.py
+          temp=$RUNNER_TEMP
+          for script in two build_firmware; do
+            rm -rf obj bin; export RUNNER_TEMP=$(mktemp -d -p "$temp") CCACHE_DIR=$(mktemp -d -p "$temp")
+            (while sleep 1; do awk '/MemAvailable/{print $2}' /proc/meminfo; done > "$RUNNER_TEMP/mem") & watch=$!
+            a=$(date +%s%N); python3 .github/$script.py > "$RUNNER_TEMP/out"; echo "COLD $script $(( ($(date +%s%N)-a)/1000000 )) ms"
+            kill $watch; echo "lowest available MB $(( $(sort -n "$RUNNER_TEMP/mem" | head -1) / 1024 ))"
+            grep -a flash/RAM "$RUNNER_TEMP/out"; ccache --show-stats | head -3
+          done
+          rm -rf obj bin; export RUNNER_TEMP=$(mktemp -d -p "$temp")
+          a=$(date +%s%N); python3 .github/build_firmware.py > "$RUNNER_TEMP/out"; echo "WARM three $(( ($(date +%s%N)-a)/1000000 )) ms"
+          rm -rf obj bin; export RUNNER_TEMP=$(mktemp -d -p "$temp")
+          a=$(date +%s%N); python3 .github/two.py > "$RUNNER_TEMP/out"; echo "WARM two $(( ($(date +%s%N)-a)/1000000 )) ms"
