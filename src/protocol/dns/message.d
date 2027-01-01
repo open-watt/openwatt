@@ -3,6 +3,7 @@ module protocol.dns.message;
 version (dns_message):
 
 import urt.endian : bigEndianToNative, nativeToBigEndian;
+import urt.inet : IPv6Addr;
 import urt.string;
 import urt.traits : is_trivial;
 
@@ -16,8 +17,19 @@ enum DNSFlags : ushort
     TC = 0x0200,        // Truncated
     RD = 0x0100,        // Recursion desired
     RA = 0x0080,        // Recursion available
-    Z = 0x0070,         // Reserved
+    AD = 0x0020,        // Authentic data
+    CD = 0x0010,        // Checking disabled
     RCODE = 0x000F      // Response code
+}
+
+enum DNSRCode : ubyte
+{
+    no_error,
+    format_error,
+    server_failure,
+    name_error,
+    not_implemented,
+    refused
 }
 
 enum DNSType : ushort
@@ -295,6 +307,7 @@ nothrow @nogc:
 
     ptrdiff_t validate()
     {
+        bool edns;
         if (!skip_questions())
             return -1;
         while (more())
@@ -307,6 +320,12 @@ nothrow @nogc:
                     return -1;
                 r = ByteReader(r.buf, at);
                 return skip_name(r) ? 0 : -1;
+            }
+            if (rec.type == DNSType.OPT)
+            {
+                if (edns || rec.section != DNSSection.additional || r.buf[rec.name] != 0)
+                    return -1;
+                edns = true;
             }
             ubyte[max_rdata] data = void;
             if (record_data(r.buf, rec, data).ptr is null)
@@ -468,6 +487,14 @@ bool skip_name(ref ByteReader r)
     return read_name(r, wire[]) != 0;
 }
 
+IPv6Addr read_aaaa(const(ubyte)[] data) pure
+{
+    IPv6Addr a;
+    foreach (i, ref word; a.s)
+        word = data[i * 2 .. i * 2 + 2][0 .. 2].bigEndianToNative!ushort;
+    return a;
+}
+
 size_t name_at(const(ubyte)[] msg, size_t at, ubyte[] wire)
 {
     ByteReader r = ByteReader(msg, at);
@@ -489,6 +516,21 @@ bool wire_equal(const(ubyte)[] a, const(ubyte)[] b) pure
         if (a[i] != b[i] && ((a[i] | 0x20) != (b[i] | 0x20) || !is_alpha(a[i])))
             return false;
     return true;
+}
+
+// Both take a message whose only question is not compressed.
+size_t question_end(const(ubyte)[] msg)
+{
+    size_t at = 12;
+    while (msg[at] != 0)
+        at += 1 + msg[at];
+    return at + 5;
+}
+
+bool same_question(const(ubyte)[] msg, const(ubyte)[] question)
+{
+    size_t name = question.length - 4;
+    return msg.length >= 12 + question.length && wire_equal(msg[12 .. 12 + name], question[0 .. name]) && msg[12 + name .. 12 + question.length] == question[name .. $];
 }
 
 const(ubyte)[] record_data(const(ubyte)[] msg, ref const DNSRecord rec, ref ubyte[max_rdata] buf)
