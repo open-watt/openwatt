@@ -283,6 +283,11 @@ nothrow @nogc:
                     _sub_results[_pending_subs[_sub_index]] = _waiting_on.result.move;
                     free(_waiting_on);
                     _waiting_on = null;
+                    if (cs == CommandCompletionState.cancelled)
+                    {
+                        _state = State.done;
+                        return cs;
+                    }
                     ++_sub_index;
                     _state = State.resolving_subs;
                     break;
@@ -304,6 +309,11 @@ nothrow @nogc:
                     result = _waiting_on.result.move;
                     free(_waiting_on);
                     _waiting_on = null;
+                    if (cs == CommandCompletionState.cancelled)
+                    {
+                        _state = State.done;
+                        return cs;
+                    }
                     ++_stmt;
                     _state = State.next_stmt;
                     break;

@@ -1969,3 +1969,47 @@ unittest
     Collection!Stream().update_all();
 }
 
+unittest
+{
+    static final class Pending : CommandState
+    {
+    nothrow @nogc:
+        bool cancelled;
+        this(Session session) { super(session); }
+        ~this() {}
+        override CommandCompletionState update()
+            => cancelled ? CommandCompletionState.cancelled : CommandCompletionState.in_progress;
+        override void request_cancel() { cancelled = true; }
+    }
+    static struct Commands
+    {
+    nothrow @nogc:
+        uint marks;
+        Pending pend(Session session) => alloc!Pending(session);
+        void mark(Session) { ++marks; }
+    }
+
+    Commands commands;
+    Console* console = alloc!Console(null, StringLit!"test.interrupt");
+    scope(exit) free(console);
+    console.register_command!(Commands.pend, "pend")("/", &commands);
+    console.register_command!(Commands.mark, "mark")("/", &commands);
+    StringSession session = console.createSession!StringSession();
+    scope(exit)
+    {
+        console.destroy_session(session);
+        Collection!Session().update_all();
+    }
+
+    foreach (script; ["/pend; /mark\n", ":put [ /pend ]; /mark\n", ":while cond={ /pend } do={ /mark }; /mark\n",
+                      ":while cond={ :eval 1 } do={ /pend }; /mark\n"])
+    {
+        session.receive_input(script);
+        assert(!session.is_idle);
+        session.receive_input("\x03");
+        session.update();
+        assert(session.is_idle && !commands.marks, "nothing runs after an interrupted command");
+    }
+    session.receive_input("/mark\n");
+    assert(commands.marks == 1);
+}

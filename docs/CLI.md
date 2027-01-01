@@ -267,25 +267,30 @@ leaves the node running.
 
 ### `/ping`
 
-`/ping address=<IPv4|IPv6|MAC> [count=<count>] [iface=<interface>]` selects
-ICMP, ICMPv6 or 802.1ag loopback from the destination address. The default is
-four requests, one per second; `count=0` sends one request. Use address literals
-without ports. An IPv6 literal may carry a zone suffix naming an interface
+`/ping address=<peer>[,<peer>...] [count=<count>] [iface=<interface>]` probes
+IPv4, IPv6, MAC and [WPAN](#interfacewpan) addresses. A list probes every peer
+at once and reports each separately. The default is four requests, one per
+second; `count=0` sends one request, or pings a WPAN peer until Ctrl-C. The web
+console and API need a positive count for WPAN. Use address literals without
+ports. An IPv6 literal may carry a zone suffix naming an interface
 (`fe80::1%eth0`); a numeric zone is a host-stack interface index and is not an
-OpenWatt interface. IP ping requires the internal IP stack; MAC ping is also
-available in builds using host networking.
+OpenWatt interface. A WPAN peer is `wpan:0002` or
+`wpan:02:11:22:33:44:55:66:77`. IP ping requires the internal IP stack; the
+others are also available in builds using host networking.
 
-`iface` selects an Ethernet station for MAC ping. Without it, MAC requests go
-out through every running Ethernet station. MAC destinations must be unicast;
-use `/interface/ethernet/discover` for discovery.
+`iface` sends every request through one interface, and ping cancels if that
+interface goes offline or is removed. Without it, IP requests follow the routes
+and other requests go out through every running interface of the peer's kind.
 
-For IP ping, `iface` constrains the selected route and receiving interface.
-It is required for IPv6 link-local/multicast and IPv4 multicast/broadcast
-addresses; an IPv6 zone suffix selects the interface the same way, and the two
-must agree when both are given. The command cancels if the selected interface goes offline or is
-removed. Group requests accept up to 64 distinct unicast responders during
-one second; duplicates count once per request. Reply counts can exceed request
-counts when probing a group or sending MAC requests on several interfaces.
+MAC ping uses 802.1ag loopback. The destination must be unicast; use
+`/interface/ethernet/discover` for discovery.
+
+For IP ping, `iface` is required for IPv6 link-local/multicast and IPv4
+multicast/broadcast addresses; an IPv6 zone suffix selects the interface the
+same way, and the two must agree when both are given. Group requests accept up
+to 64 distinct unicast responders during one second; duplicates count once per
+request. Reply counts can exceed request counts when probing a group or sending
+through several interfaces.
 
 Correlated ICMP errors identify the reporting host/router and error code,
 with MTU or parameter pointer where applicable. Errors do not count as replies.
@@ -293,11 +298,12 @@ Group requests remain open after an error and report at most 64 distinct error
 sources per request.
 
 ```
-/ping address=192.0.2.1 count=3
+/ping address=192.0.2.1,192.0.2.2 count=3
 /ping address=2001:db8::1
 /ping address=fe80::1 iface=eth0
 /ping address=fe80::1%eth0
 /ping address=02:13:37:aa:bb:64 iface=eth0
+/ping iface=wpan1 address=wpan:0002,02:11:22:33:44:55:66:88 count=0
 ```
 
 ### `/log`
@@ -1092,8 +1098,24 @@ identity, so only broadcast frames and `promiscuous` capture reach the interface
 | `cca` | read/write | boolean | `true` | Clear-channel assessment before each transmission. |
 
 ```text
-/interface/wpan/add name=wpan1 channel=15 promiscuous=yes
+/interface/wpan/add name=wpan1 channel=15 pan-id=0x1234 short-address=0x0001
+/ping address=wpan:1234:0002
 ```
+
+A `/ping` peer may start with a four-digit PAN ID. A short address needs one
+unless `iface` names a radio with a PAN. An EUI-64 without one is sent to the
+broadcast PAN, and still reaches only that device. With a WPAN `iface`, an
+EUI-64 may leave out `wpan:`. Promiscuous and slaved radios neither send nor
+answer. Changing a radio's channel, PAN, address or promiscuous mode cancels its
+pings.
+
+OpenWatt WPAN ping uses unencrypted 2006 data frames with PAN compression,
+matching source and destination address widths and no ACK request
+(frame control `0x9841` or `0xdc41`). The nine payload bytes are
+`3f 4f 57 50`, operation (`01` request or `02` reply), and a little-endian
+32-bit token. The responder swaps the addresses and returns the same token.
+A MAC acknowledgement alone never counts. Use this for reachability checks
+on a test PAN. A reply does not authenticate the sender.
 
 ### `/interface/wlan`
 
