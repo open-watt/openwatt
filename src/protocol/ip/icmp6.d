@@ -248,6 +248,9 @@ void icmp6_input(ref IPStack stack, const(Packet)* packet, size_t offset, BaseIn
 }
 
 
+version (unittest)
+package size_t test_pending_count() => _pending_echoes.length;
+
 private:
 
 bool echo_sequence_pending(ushort sequence)
