@@ -4566,7 +4566,7 @@
      if (caps.length < 26)
 --- /dev/null
 +++ b/third_party/urt/src/urt/driver/wpa/port.d
-@@ -0,0 +1,2433 @@
+@@ -0,0 +1,2436 @@
 +/// Our own station and access points, for any radio that can send and receive frames.
 +module urt.driver.wpa.port;
 +
@@ -6908,7 +6908,10 @@
 +    nets[1].ssid = "second";
 +    nets[1].max_clients = 255;
 +    foreach (i, ref net; nets)
++    {
++        net.auth = WifiAuth.open;
 +        assert(ap.configure_ap(cast(int)i, net));
++    }
 +
 +    void serve(uint milliseconds, scope bool delegate() nothrow @nogc until)
 +    {
