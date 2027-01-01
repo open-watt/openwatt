@@ -10,6 +10,15 @@ import subprocess
 import sys
 
 
+def unpadded_rtl8720(image):
+    end = 0
+    for _ in range(3):  # flash, RAM and an empty segment, each after a 32-byte header with its length
+        end += 32 + int.from_bytes(image[end + 8:end + 12], "little")
+    if end > len(image) or image[end:].strip(b"\xff"):
+        raise ValueError("unexpected RTL8720 image layout")
+    return image[:end]
+
+
 def build(target, jobs, directory):
     platform = target["platform"]
     board = target.get("board")
@@ -21,7 +30,7 @@ def build(target, jobs, directory):
     log = directory / "build.log"
     env = dict(os.environ, TMPDIR=str(directory), GITHUB_OUTPUT=str(directory / "sizes"))
     args = ["make", f"-j{jobs}", "CONFIG=release", "BOARD=" + board if board else "PLATFORM=" + platform]
-    if platform == "rtl8720" and not board:
+    if platform == "rtl8720":
         args.extend(["FEATURES=switch-ip", "BOARD_KM4_BYTES=1912832"])
     if platform in ("bk7258", "bk7239n"):
         args.append("BOARD_APP_BYTES=1880064")
@@ -72,6 +81,10 @@ def build(target, jobs, directory):
         measure = ["rdmd", f"--compiler={ldc}/ldmd2", "-defaultlib=phobos2-ldc,druntime-ldc",
                    f"-L-L{ldc}/../lib", "tools/binstats.d", out / "openwatt"]
         if not status:
+            if platform == "rtl8720":
+                # The packer pads to whole flash sectors, which would hide small changes.
+                image = directory / image.name
+                image.write_bytes(unpadded_rtl8720((out / image.name).read_bytes()))
             measure.extend(["--image", image])
         stats = subprocess.check_output(measure, env=env)
         files = [target.get("upload", image.name)]
