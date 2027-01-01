@@ -1071,6 +1071,12 @@ still scans, captures in monitor mode and sends raw frames.
 | `netdev` | read-only | Linux netdev name | empty | Primary Linux virtual interface adopted or created for the radio. |
 | `adapter` | read/write | Windows adapter name | required on Windows | Physical Windows WiFi adapter to manage. |
 
+`/interface/wifi/scan <radio>` scans once and lists each network's BSSID, channel, signal, authentication
+and name. It needs the `shell` module and a built-in radio that can scan, so Tiny builds, the ESP32, AmebaD,
+Windows and Linux don't have it. Ctrl-C cancels it.
+On the BL808's own Wi-Fi library, the AUTH column shows `unknown` because the library does not report it.
+After cancelling a scan there, wait for it to finish before starting another.
+
 Radios differ in what they support. The NiceMCU 8720 V1 cannot scan, does not support `tx-power` or
 `country`, and runs an access point on 2.4GHz only; see
 [its README](../platforms/rtl8720/boards/nicemcu-8720-v1/README.md#radio).

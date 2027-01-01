@@ -28,6 +28,13 @@ nothrow @nogc:
 
 // TODO: integrate TX completion/backpressure accounting; see the uRT #258 follow-up in TODO.md.
 
+version (Tiny)
+    private enum scan_command = false;
+else version (shell)
+    private enum scan_command = wifi_supports_scan;
+else
+    private enum scan_command = false;
+
 static if (wifi_selects_width)
     enum ChannelWidth : ubyte
     {
@@ -126,26 +133,26 @@ nothrow @nogc:
 
     final ref Wifi wifi() pure { return _wifi; }
 
-    override bool scanning() const
-        => _scanning;
-
-    override void cancel_scan()
+    static if (scan_command)
     {
-        if (_wifi.is_open)
+        override bool scanning() const
+            => _scan_handler !is null;
+
+        override void cancel_scan()
+        {
+            if (!scanning)
+                return;
             wifi_scan_stop(_wifi);
-        _scan_handler = null;
-        _scanning = false;
-    }
+            finish_scan(null, false);
+        }
 
-    override bool start_scan(ref const WifiScanConfig cfg, ScanHandler done)
-    {
-        if (_scanning || !_wifi.is_open)
-            return false;
-        if (!wifi_scan_start(_wifi, cfg))
-            return false;
-        _scan_handler = done;
-        _scanning = true;
-        return true;
+        override bool start_scan(ref const WifiScanConfig cfg, ScanHandler done)
+        {
+            if (scanning || !running || !wifi_scan_start(_wifi, cfg))
+                return false;
+            _scan_handler = done;
+            return true;
+        }
     }
 
     final const(char)[] would_accept(const(WLANBaseInterface) candidate) const pure
@@ -330,6 +337,8 @@ protected:
 
     override CompletionStatus shutdown()
     {
+        static if (scan_command)
+            finish_scan(null, false);
         if (_wifi.is_open)
         {
             // wifi_service, which the pump keeps calling, may have to finish what the driver is doing
@@ -439,12 +448,21 @@ private:
     bool _mode_update_warned;
     bool _mode_retry_scheduled;
     bool _service_deadline_scheduled;
-    ScanHandler _scan_handler;
-    bool _scanning;
+    static if (scan_command)
+        ScanHandler _scan_handler;
 
     __gshared BuiltinWiFi[num_wifi] _active_radios;
     __gshared ubyte _pump_doorbell;
     shared uint _wifi_pump_pending;
+
+    static if (scan_command)
+        void finish_scan(scope const(WifiScanResult)[] results, bool ok)
+        {
+            auto done = _scan_handler;
+            _scan_handler = null;
+            if (done !is null)
+                done(results, ok);
+        }
 
     Result update_drv_mode()
     {
@@ -733,18 +751,14 @@ private:
                 break;
             case WifiEvent.scan_failed:
             case WifiEvent.scan_done:
-                if (_scanning)
+                static if (scan_command)
                 {
-                    _scanning = false;
-                    ScanHandler h = _scan_handler;
-                    _scan_handler = null;
-                    if (h !is null)
-                    {
-                        immutable ok = event == WifiEvent.scan_done;
-                        WifiScanResult[32] buf = void;
-                        size_t n = ok ? wifi_scan_get_results(_wifi, buf[]) : 0;
-                        h(buf[0 .. n], ok);
-                    }
+                    if (!scanning)
+                        break;
+                    immutable ok = event == WifiEvent.scan_done;
+                    WifiScanResult[32] buf = void;
+                    size_t n = ok ? wifi_scan_get_results(_wifi, buf[]) : 0;
+                    finish_scan(buf[0 .. n], ok);
                 }
                 break;
         }
@@ -753,16 +767,105 @@ private:
 }
 
 
+static if (scan_command)
+{
+    import manager.console.command : CommandCompletionState, CommandState;
+    import manager.console.table : Table;
+    import urt.mem;
+    import urt.mem.temp;
+    import urt.meta.enuminfo : enum_key_from_value;
+
+    final class ScanState : CommandState
+    {
+    nothrow @nogc:
+
+        ~this() {}
+
+        this(Session session, BuiltinWiFi radio)
+        {
+            super(session);
+            _radio = radio;
+        }
+
+        bool start()
+        {
+            WifiScanConfig cfg;
+            return _radio.start_scan(cfg, &show);
+        }
+
+        override CommandCompletionState update()
+        {
+            if (!_done && !_radio)
+                _done = true;
+            return _done ? CommandCompletionState.finished : CommandCompletionState.in_progress;
+        }
+
+        override void request_cancel()
+        {
+            if (_done)
+                return;
+            _done = true;
+            if (_radio)
+                _radio.cancel_scan();
+        }
+
+    private:
+        ObjectRef!BuiltinWiFi _radio;
+        bool _done;
+
+        void show(scope const(WifiScanResult)[] results, bool ok)
+        {
+            if (_done)
+                return;
+            _done = true;
+            if (!ok)
+                return session.write_line("scan failed");
+            Table table;
+            table.add_column("BSSID");
+            table.add_column("CH", Table.TextAlign.right);
+            table.add_column("SIGNAL", Table.TextAlign.right);
+            table.add_column("AUTH");
+            table.add_column("SSID");
+            foreach (ref result; results)
+            {
+                table.add_row();
+                table.cell(tconcat(MACAddress(result.bssid)));
+                table.cell(tconcat(result.channel));
+                table.cell(tconcat(result.rssi, " dBm"));
+                table.cell(enum_key_from_value!WifiAuth(result.auth));
+                table.cell(result.ssid);
+            }
+            table.render_viewport(session, 0, cast(uint)results.length);
+        }
+    }
+}
+
+
 struct BuiltinWifiModule
 {
     mixin DeclareStaticModule!"interface.wifi.builtin";
 nothrow @nogc:
+
+    static if (scan_command)
+    {
+        static CommandState scan(Session session, BuiltinWiFi radio)
+        {
+            auto state = alloc!ScanState(session, radio);
+            if (state.start())
+                return state;
+            session.write_line("radio is not ready to scan");
+            free(state);
+            return null;
+        }
+    }
 
     static void init()
     {
         static if (wifi_selects_width)
             g_app.register_enum!ChannelWidth();
         g_app.console.register_collection!BuiltinWiFi();
+        static if (scan_command)
+            g_app.console.register_command!(scan, "scan")("/interface/wifi", null);
         BuiltinWiFi._pump_doorbell = register_doorbell(&BuiltinWiFi.pump_radios, EventPriority.bulk);
     }
 }
