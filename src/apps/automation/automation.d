@@ -369,18 +369,15 @@ protected:
             _cleanup_scheduled = false;
         }
 
-        foreach (ref cmd; _running_commands)
-            cmd.command.request_cancel();
-
-        update_running_commands();
-
-        if (_running_commands.length > 0)
-        {
-            schedule_cleanup();
-            return CompletionStatus.continue_;
-        }
-
         return CompletionStatus.complete;
+    }
+
+    // before shutdown, which waits for the next pass when an action disables its own rule
+    override void offline()
+    {
+        foreach (ref run; _running_commands)
+            g_app.console.destroy_session(run.session, run.command);
+        _running_commands.clear();
     }
 
 private:
@@ -524,6 +521,9 @@ private:
 
     void commit_run(MonoTime when, ref const SignalEvent ev)
     {
+        if (!running)
+            return;
+
         _last_action = when;
         if (_rate.value > 0)
             _tokens -= 1;
@@ -672,31 +672,37 @@ private:
     {
         for (size_t i = 0; i < _running_commands.length; )
         {
-            RunningCommand* cmd = &_running_commands[i];
-            CommandCompletionState state = cmd.command.update();
-            if (state >= CommandCompletionState.finished)
-            {
-                g_app.console.destroy_session(cmd.session);
-                _running_commands.remove(i);
-            }
-            else
+            if (!update_run(_running_commands[i].command))
                 ++i;
         }
+    }
+
+    bool update_run(CommandState command)
+    {
+        // may fire or stop this rule, which changes the list
+        if (command.update() < CommandCompletionState.finished)
+            return false;
+        foreach (i, ref run; _running_commands)
+        {
+            if (run.command !is command)
+                continue;
+            g_app.console.destroy_session(run.session);
+            _running_commands.remove(i);
+            free(command);
+            return true;
+        }
+        return false;
     }
 
     void execute_action(ref const SignalEvent ev)
     {
         log.info("executing action: ", _script.source);
 
-        Variant result;
         Session session = g_app.console.createSession!Session();
         session.set_local("value", ev.value);   // $value = the datum that fired (element snapshot; null for time)
 
-        CommandState command = g_app.console.execute(session, _script, result);
-
-        if (command)
-            _running_commands ~= RunningCommand(session, command);
-        else
-            g_app.console.destroy_session(session);
+        CommandState command = g_app.console.create_command(session, _script);
+        _running_commands ~= RunningCommand(session, command);
+        update_run(command);
     }
 }

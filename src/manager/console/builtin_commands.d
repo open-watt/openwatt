@@ -469,7 +469,10 @@ final class WhileLoopState : CommandState
 {
 nothrow @nogc:
 
-    ~this() {}
+    ~this()
+    {
+        free(current_iter);
+    }
 
     this(Session session, Context parent, ref const Script cond_body, ref const Script do_body)
     {
@@ -492,16 +495,12 @@ nothrow @nogc:
             }
 
             if (current_iter is null)
-            {
-                if (_cancelled)
-                    return CommandCompletionState.cancelled;
                 current_iter = alloc!Context(
                     session, parent.root_scope, parent.script_scope,
                     evaluating_cond ? cond_body : do_body, parent.locals, Context.FrameKind.block);
-            }
 
             CommandCompletionState cs = current_iter.update();
-            if (cs < CommandCompletionState.finished)
+            if (cs != CommandCompletionState.finished)
                 return cs;
 
             Variant iter_result = current_iter.result.move;
@@ -523,7 +522,6 @@ nothrow @nogc:
 
     override void request_cancel()
     {
-        _cancelled = true;
         if (current_iter)
             current_iter.request_cancel();
     }
@@ -534,7 +532,6 @@ private:
     Script do_body;
     Context current_iter;
     bool evaluating_cond = true;
-    bool _cancelled = false;
 }
 
 

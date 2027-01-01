@@ -554,6 +554,8 @@ nothrow @nogc:
 
     final StringResult set(scope const(char)[] property, ref const Variant value)
     {
+        if (is_destroyed(this))
+            return StringResult("removed");
         size_t index;
         auto p = properties().find(property, index);
         if (!p)
@@ -596,6 +598,8 @@ nothrow @nogc:
 
     final void reset(scope const(char)[] property)
     {
+        if (is_destroyed(this))
+            return;
         size_t index;
         if (auto p = properties().find(property, index))
             reset_property(*p, index);
@@ -766,7 +770,7 @@ package(manager):
         size_t index = update.element - _prop_elements;
         ref const Property p = *_typeInfo.properties[index];
         // a proxy's elements carry the authority's echo; reacting locally would drive absent hardware
-        if (p.on_change && !_is_remote)
+        if (p.on_change && !_is_remote && !is_destroyed(this))
             p.on_change(this, update);
         mark_dirty(index);
     }
@@ -834,6 +838,14 @@ inout(T) dyn_cast(T)(inout(BaseObject) object) nothrow @nogc
     if (is(T : BaseObject) && !is(T == BaseObject))
     => is_kind_of(object, dyn_type_info!T()) ? cast(inout(T))cast(inout(void)*)object : null;
 
+// a removed object stays in its collection until its shutdown completes, but takes no more changes
+pragma(inline, false)
+bool is_destroyed(const BaseObject object) nothrow @nogc
+{
+    const ActiveObject active = dyn_cast!ActiveObject(object);
+    return active && active.destroyed;
+}
+
 class ActiveObject : BaseObject
 {
     alias Properties = AliasSeq!(Elem!("running", bool, ReadOnly, PropFlags!"h"),
@@ -867,6 +879,8 @@ nothrow @nogc:
         => _state & _disabled;
     final override void disabled(bool value)
     {
+        if (destroyed)
+            return;
         if (value)
         {
             bool was_running = _state == State.running;
@@ -886,6 +900,10 @@ nothrow @nogc:
 
     final bool running() const pure
         => _state == State.running;
+
+    // true from the call to destroy(), though shutdown may take a while yet
+    final bool destroyed() const pure
+        => (_state & _destroyed) != 0;
 
     final override ObjectFlags flags() const
     {
@@ -961,12 +979,9 @@ nothrow @nogc:
         assert(!(_state & _destroyed), "destroy() called twice - bookkeeping bug");
 
         bool was_running = _state == State.running;
-        bool was_valid = (_state & _valid) != 0;
+        bool stops = (_state & _valid) && !is_remote;   // a proxy runs no shutdown
 
-        _state |= _disabled | _destroyed;
-        _state &= ~(_start | _fail);
-        if (was_valid)
-            _state |= _stop;    // -> destroying; state machine will run shutdown then transition to destroyed
+        _state = stops ? State.destroying : State.destroyed;
         write_status();
 
         if (was_running)
@@ -977,7 +992,7 @@ nothrow @nogc:
         signal_state_change(StateSignal.destroyed);
         _subscribers.clear();
 
-        if (!was_valid)
+        if (!stops)
             super.destroy();    // no shutdown to run; detach and queue now
         else if (dispatch)
             do_update();        // start the teardown now; an async shutdown() continues on the state machine
@@ -2096,6 +2111,8 @@ unittest
 
     static final class LifecycleTestObject : ActiveObject
     {
+        alias Properties = AliasSeq!(Elem!("first", uint, OnChange!restart),
+                                     Elem!("second", uint, OnChange!restart));
         enum type_name = "lifecycle-test";
         enum collection_id = cast(CollectionType)0;
     nothrow @nogc:
@@ -2495,8 +2512,17 @@ unittest
     table.bind(a.id, a);
     a.do_update();
     a.holds = 1;
+    String kept = StringLit!"kept";
+    a.comment = kept;
     a.destroy();
     assert(a.shutdowns == 1 && a._state == ActiveObject.State.destroying);
+
+    // it takes no changes meanwhile
+    Variant no = Variant(false);
+    assert(!a.set("disabled", no));
+    a.reset("comment");
+    a.disabled = false;
+    assert(a.comment[] == "kept" && a._state == ActiveObject.State.destroying);
     a.do_update();
     assert(a.shutdowns == 2 && a._state == ActiveObject.State.destroyed);
 
@@ -2517,6 +2543,28 @@ unittest
     assert(td.shutdowns == 0 && td._state == ActiveObject.State.destroying);
     td.do_update();
     assert(td.shutdowns == 1 && td._state == ActiveObject.State.destroyed);
+
+    // a proxy has no shutdown to wait for, so it frees its name at once, online or not
+    LifecycleTestObject online_proxy = alloc!LifecycleTestObject(table.allocate("lifecycle-proxy", 0), ObjectFlags.remote);
+    table.bind(online_proxy.id, online_proxy);
+    online_proxy.set_remote_state(StateSignal.online);
+    Watcher wp;
+    online_proxy.subscribe(&wp.on_signal);
+    online_proxy.destroy();
+    assert(wp.count == 2 && wp.seen[0] == StateSignal.offline && wp.seen[1] == StateSignal.destroyed);
+    assert(!table.get(online_proxy.id) && online_proxy.shutdowns == 0);
+
+    // two changes delivered together end a temporary once
+    LifecycleTestObject tc = alloc!LifecycleTestObject(table.allocate("lifecycle-tc", 0), ObjectFlags.temporary);
+    table.bind(tc.id, tc);
+    tc.do_update();
+    {
+        import manager.element : open_commit;
+        auto commit = open_commit();
+        Variant value = Variant(5);
+        assert(tc.set("first", value) && tc.set("second", value) && tc.running);
+    }
+    assert(tc.shutdowns == 1 && tc._state == ActiveObject.State.destroyed);
 
     // a temporary that ends itself in online() is destroyed there, and never announced online
     LifecycleTestObject early = alloc!LifecycleTestObject(table.allocate("lifecycle-early", 0), ObjectFlags.temporary);

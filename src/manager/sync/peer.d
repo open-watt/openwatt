@@ -2212,6 +2212,19 @@ unittest
         session.destroy();
         Collection!Session().update_all();
         stream.detach_peer();
+
+        // a removed console session leaves nothing on the peer
+        SyncConsoleStream served = Collection!SyncConsoleStream().create("served-test", cast(ObjectFlags)(ObjectFlags.dynamic | ObjectFlags.temporary));
+        served.peer(peer);
+        served.sequence(2);
+        Collection!Stream().update_all();
+        peer._console_session = console.createSession!Session(served);
+        peer._console_seq = 2;
+        assert(peer._console_session.running);
+        peer._console_session.destroy();
+        assert(peer._console_session is null && peer._console_seq == 0);
+        Collection!Session().update_all();
+        Collection!Stream().update_all();
     }
 
     // over RDP: sends wait for the session, one lane keeps add before val, bulk stops at its floor until room returns
@@ -2346,6 +2359,7 @@ unittest
 {
     import manager.sync.binary_encoder : BinaryEncoder;
     import manager.sync.json_encoder : JsonEncoder;
+    import urt.variant : Variant;
 
     static final class Capture : BaseInterface
     {
@@ -2374,6 +2388,9 @@ unittest
             frames ~= bytes.move;
             return 0;
         }
+        override CompletionStatus shutdown()
+            => stuck ? CompletionStatus.continue_ : super.shutdown();
+        bool stuck;
         void delegate() nothrow @nogc refuse;
         Array!(Array!ubyte) frames;
     }
@@ -2457,6 +2474,24 @@ unittest
     assert(!sync.produce(authority) && !authority._introducing);
     assert(objects[0].frames.length >= 72);
     assert(member._introducing && objects[1].frames.empty);
+
+    // a peer cannot change or destroy an object that is still shutting down
+    Capture leaving = Collection!Capture().create("hello-order-leaving");
+    leaving.stuck = true;
+    leaving.destroy();
+    objects[0].frames.clear();
+    Variant enable = Variant(false);
+    sync.inbound_set(authority, leaving.id, "disabled", enable, 91);
+    sync.inbound_reset(authority, leaving.id, "disabled", 92);
+    sync.inbound_destroy(authority, leaving.id, 93);
+    assert(objects[0].frames.length == 3);
+    foreach (ref f; objects[0].frames[])
+        assert(f[0] == Verb.error);
+    assert(leaving.destroyed && leaving.disabled);
+    leaving.stuck = false;
+    Collection!BaseInterface().update_all();
+    assert(!get_item(leaving.id));
+    objects[0].frames.clear();
 
     Capture later = Collection!Capture().create("hello-order-later");
     objects ~= later;
