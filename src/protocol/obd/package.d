@@ -846,32 +846,10 @@ private:
                 continue;
 
             const(void)[] wire = data[e.offset .. e.offset + e.length];
-            SysTime t = cast(SysTime)now;
-
-            Element* el = e.element;
-            const(DataFormat)* fmt = e.desc.fmt;
-            if (fmt.is_scalar)
-            {
-                Scalar s;
-                s.u = 0;
-                if (!sample_record(wire, e.desc, s.raw[0 .. fmt.stride]))
-                    continue;
-                if (el.format == e.desc.format)
-                    el.write_record(s.raw[0 .. fmt.stride], t);
-                else
-                    el.value(box_record(s.raw.ptr, *fmt), t);
-            }
-            else if (fmt.type == ValueType.char_)
-            {
-                char[64] buf = void;
-                el.value(Variant(sample_text(wire, e.desc, buf)), t);
-            }
-            else
-            {
-                ubyte[64] rec = void;
-                if (fmt.stride <= rec.length && sample_record(wire, e.desc, rec[0 .. fmt.stride]))
-                    el.value(box_record(rec.ptr, *fmt), t);
-            }
+            // a scalar that fails to decode stays due; a record counts as sampled, or a constant
+            // one would be requested again after every reply and starve the rest
+            if (!store_sample(e.element, wire, e.desc, cast(SysTime)now) && e.desc.fmt.is_scalar)
+                continue;
 
             e.flags &= ~1;
             e.lastUpdate = now;
@@ -879,7 +857,7 @@ private:
                 e.flags |= 2;
 
             version (DebugOBDBinding)
-                log.debugf("sample - mode: {0,02x} pid: {1,04x} element: {2} = {3}", mode, pid, el.id, el.value);
+                log.debugf("sample - mode: {0,02x} pid: {1,04x} element: {2} = {3}", mode, pid, e.element.id, e.element.value);
         }
     }
 }
@@ -960,6 +938,33 @@ unittest
     zero_frame.init!OBDFrame(zero_speed[]).src_id = 0x7E8;
     sampled.packet_handler(&zero_frame.packet, null, PacketDirection.incoming, null);
     assert(speed.has_value && speed.record_value().asLong == 0);
+
+    // a constant record that cannot be decoded does not hold up the next reading
+    TestBinding starved = alloc!TestBinding();
+    scope(exit) free(starved);
+    Element vector, next;
+    DataFormat triple = DataFormat(ValueType.u8, SeriesKind.held);
+    triple.count = 3;
+    foreach (i, target; [&vector, &next])
+    {
+        auto item = &starved.elements.pushBack();
+        item.element = target;
+        item.mode = 0x22;
+        item.pid = cast(ushort)(0x0101 + i);
+        item.pid_bytes = 2;
+        item.ecu = 0x7E0;
+        item.length = 3;
+        item.sampleTimeMs = i ? 400 : 0;
+        item.desc.format = register_format(triple);
+    }
+    starved.issue_requests();
+    assert(starved.submits == 1 && starved.last_req[0 .. 3] == [0x22, 0x01, 0x01]);
+    static immutable ubyte[6] undecodable = [0x62, 0x01, 0x01, 1, 2, 3];
+    StackPacket record_frame;
+    record_frame.init!OBDFrame(undecodable[]).src_id = 0x7E8;
+    starved.packet_handler(&record_frame.packet, null, PacketDirection.incoming, null);
+    assert(!vector.has_value && (starved.elements[0].flags & 2));
+    assert(starved.submits == 2 && starved.last_req[0 .. 3] == [0x22, 0x01, 0x02]);
 
     TestBinding early = alloc!TestBinding();
     scope (exit) free(early);

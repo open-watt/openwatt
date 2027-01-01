@@ -16,6 +16,8 @@ import manager.component;
 import manager.device;
 import manager.element;
 import manager.profile;
+import manager.sample;
+import manager.series;
 
 nothrow @nogc:
 
@@ -292,6 +294,45 @@ protected:
         }
         return super.shutdown();
     }
+}
+
+// decodes wire bytes into an element's value; false when the descriptor cannot represent them
+bool store_sample(Element* e, const(void)[] wire, ref const SampleDesc desc, SysTime time, Subscriber who = null)
+{
+    align(8) ubyte[256] record = void;
+    const(DataFormat)* fmt = desc.fmt;
+    if (fmt.is_text)
+    {
+        e.value(Variant(sample_text(wire, desc, cast(char[])record[])), time, who);
+        return true;
+    }
+    if (fmt.stride > record.length || !sample_record(wire, desc, record[0 .. fmt.stride]))
+        return false;
+    if (fmt.is_scalar && e.format == desc.format)
+        e.write_record(record[0 .. fmt.stride], time, who);
+    else
+        e.value(box_record(record.ptr, *fmt), time, who);
+    return true;
+}
+
+// encodes an element's value as wire bytes; false when it has none or it does not fit
+bool emit_sample(Element* e, ref const SampleDesc desc, void[] wire)
+{
+    if (!e.has_value)
+        return false;
+    const(DataFormat)* fmt = desc.fmt;
+    Variant value = e.value();
+    if (fmt.is_text)
+        return value.isString && emit_text(value.asString, desc, wire);
+    if (fmt.is_scalar)
+    {
+        Scalar scalar;
+        return unbox_scalar(value, *fmt, scalar) && emit_record(scalar.raw[0 .. fmt.stride], desc, wire);
+    }
+    if (!value.isBuffer)
+        return false;
+    const(void)[] record = value.asBuffer;
+    return record.length == fmt.stride && emit_record(record, desc, wire);
 }
 
 unittest
