@@ -1,0 +1,46 @@
+name: Pi trial release
+on:
+  push:
+    branches: [zigbee/pi-eager]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: b62b60a4d16fb073852313cac697e4bf09acbbef
+          submodules: recursive
+          persist-credentials: false
+      - uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ldc
+      - uses: ./.github/actions/apt-install
+        with:
+          key: mbedtls
+          packages: libmbedtls-dev
+      - shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = b62b60a4d16fb073852313cac697e4bf09acbbef
+          test "$(git -C third_party/urt rev-parse HEAD)" = af5d056b674d31a319ea6dca26ea7aac219a67d5
+          test "$(git -C conf/profiles rev-parse HEAD)" = 8eabfc0e6c41b2328338624409455f24ca5d5094
+          test -z "$(git status --porcelain)"
+          id=pi-eager-b62b60a4
+          make -j4 ARCH=arm64 OS=linux COMPILER=ldc BUILD_ID="$id" release
+          mkdir output
+          cp bin/arm64_linux_release/openwatt output/
+          file output/openwatt | grep 'ARM aarch64'
+          grep -aFq "$id" output/openwatt
+          git rev-parse HEAD > output/source.txt
+          git submodule status --recursive >> output/source.txt
+          cd output
+          sha256sum openwatt source.txt > SHA256SUMS
+          cat source.txt SHA256SUMS
+      - uses: actions/upload-artifact@v6
+        with:
+          name: pi-eager
+          path: output/
+          retention-days: 2
