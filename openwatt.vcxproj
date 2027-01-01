@@ -342,6 +342,7 @@
     <DCompile Include="src\router\iface\rdp.d" />
     <DCompile Include="src\router\iface\sff8472.d" />
     <DCompile Include="src\router\iface\sfp.d" />
+    <DCompile Include="src\router\iface\sixlowpan.d" />
     <DCompile Include="src\router\iface\udp.d" />
     <DCompile Include="src\router\iface\vlan.d" />
     <DCompile Include="src\router\iface\wifi.d" />
