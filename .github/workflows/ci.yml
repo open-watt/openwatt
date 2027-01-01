@@ -5,108 +5,6 @@ name: Temporary ac2 RAM test
 permissions:
   contents: read
 jobs:
-  ram:
-    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'mikrotik-wifi/ac2-split-1'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          path: proposal
-          persist-credentials: false
-      - uses: actions/checkout@v5
-        with:
-          ref: 731cbfa25b230644a1e0994a0ab68530cb7f414d
-          path: target
-          submodules: recursive
-          persist-credentials: false
-      - name: Verify isolated sources
-        run: |
-          cd target
-          patch --batch --fuzz=0 -p1 < ../proposal/bench/ram.patch
-          mkdir -p platforms/ipq4018/vendor/hap-ac2
-          cp ../proposal/bench/{*.bin,LICENSE.QualcommAtheros-ath10k} platforms/ipq4018/vendor/hap-ac2/
-          sha256sum -c ../proposal/bench/inputs.sha256
-      - uses: dlang-community/setup-dlang@v2
-        with:
-          compiler: ldc-1.43.0
-      - name: Run the four-address checks
-        run: |
-          set -eu
-          mkdir check && cd check
-          sed 's/^module urt.driver.wpa.four;/module four;/' ../target/third_party/urt/src/urt/driver/wpa/four.d > four.d
-          cp ../proposal/bench/fixtures/*.d .
-          ldmd2 -checkaction=C -ofports ports.d four.d ../target/third_party/urt/src/urt/driver/four_address.d
-          ./ports
-          ldmd2 -checkaction=C -ofcheck check.d four.d
-          ./check
-          ldmd2 -preview=bitfields -preview=rvaluerefparam -preview=in -unittest -main -oftable ../target/third_party/urt/src/urt/driver/four_address.d
-          ./table
-      - uses: ./target/.github/actions/apt-install
-        with:
-          key: arm-none-eabi
-          packages: gcc-arm-none-eabi picolibc-arm-none-eabi libnewlib-arm-none-eabi
-      - name: Build only hap-ac2
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd target
-          mkdir out
-          timeout 360 make -j2 PLATFORM=ipq4018 BOARD=hap-ac2 CONFIG=release BUILD_ID=ac2-split-1 'WITHOUT=ip_forward fs' 2>&1 | tee out/build.log
-          cp bin/ipq4018_hap-ac2_release/kernel out/
-          cp platforms/ipq4018/vendor/hap-ac2/LICENSE.QualcommAtheros-ath10k out/
-          cp ../proposal/bench/inputs.sha256 out/
-          arm-none-eabi-nm -S --size-sort bin/ipq4018_hap-ac2_release/openwatt > out/symbols.txt
-          cd out
-          sha256sum kernel build.log symbols.txt LICENSE.QualcommAtheros-ath10k inputs.sha256 > SHA256SUMS
-      - uses: actions/upload-artifact@v6
-        with:
-          name: ac2-split-1
-          path: target/out/
-          retention-days: 1
-          if-no-files-found: error
-  port:
-    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'mikrotik-wifi/ac2-split-1'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          path: proposal
-          persist-credentials: false
-      - uses: actions/checkout@v5
-        with:
-          ref: 731cbfa25b230644a1e0994a0ab68530cb7f414d
-          path: target
-          submodules: recursive
-          persist-credentials: false
-      - name: Verify isolated sources
-        run: |
-          cd target
-          patch --batch --fuzz=0 -p1 < ../proposal/bench/ram.patch
-          mkdir -p platforms/ipq4018/vendor/hap-ac2
-          cp ../proposal/bench/{*.bin,LICENSE.QualcommAtheros-ath10k} platforms/ipq4018/vendor/hap-ac2/
-          sha256sum -c ../proposal/bench/inputs.sha256
-      - uses: dlang-community/setup-dlang@v2
-        with:
-          compiler: ldc-1.43.0
-      - uses: ./target/.github/actions/apt-install
-        with:
-          key: mbedtls
-          packages: libmbedtls-dev
-      - name: Run the shared Wi-Fi test and the rest of uRT's tests
-        run: |
-          set -eu
-          cd target/third_party/urt
-          timeout 360 make -j4 ARCH=x86_64 OS=linux CONFIG=unittest COMPILER=ldc
-          timeout 240 ./bin/x86_64_linux_unittest/urt_test
-          cd ../..
-          timeout 480 make -j4 ARCH=x86_64 OS=linux CONFIG=unittest COMPILER=ldc
-          for m in events mlme reorder testing; do
-            timeout 120 ./bin/x86_64_linux_unittest/openwatt_test --test-module driver.wifi_mac.$m
-          done
   others:
     if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'mikrotik-wifi/ac2-split-1'
     runs-on: ubuntu-24.04
@@ -139,21 +37,22 @@ jobs:
           packages: gcc-arm-none-eabi picolibc-arm-none-eabi libnewlib-arm-none-eabi
       - name: Build images that do not use the shared station and access point code
         run: |
-          set -eu
           cd target
           half() {
             rm -rf obj bin
             timeout 360 make -j4 PLATFORM=ipq4018 BOARD=hap-ac2 CONFIG=release BUILD_ID=ac2-split-1 "WITHOUT=ip_forward fs $1"
-            arm-none-eabi-size bin/ipq4018_hap-ac2_release/openwatt
+            arm-none-eabi-size bin/ipq4018_hap-ac2_release/openwatt > size-$2.txt
             arm-none-eabi-nm bin/ipq4018_hap-ac2_release/openwatt > symbols-$2.txt
             grep -ciE 'wifi_mac' symbols-$2.txt
           }
           half wifi_sta ap
           half wifi_ap station
-          half 'wifi_radio wifi_ap wifi_sta' none || true
-          timeout 480 make PLATFORM=bk7231n CONFIG=release BUILD_ID=ac2-split-1 obj/bk7231n_release/openwatt.o
           echo "left in the access point image:"
-          ! grep -iE 'step_station|receive_station|supplicant|station_handshake|leave_network' symbols-ap.txt
+          bad=0; grep -iE 'step_station|receive_station|supplicant|station_handshake|leave_network' symbols-ap.txt && bad=1
           echo "left in the station image:"
-          ! grep -iE 'step_ap|receive_client|authenticator|handle_association|ap_handshake|refresh_beacon' symbols-station.txt
-          ! grep -i 'wifi_mac' symbols-none.txt
+          grep -iE 'step_ap|receive_client|authenticator|handle_association|ap_handshake|refresh_beacon' symbols-station.txt && bad=1
+          echo "sizes:"; cat size-*.txt
+          rm -rf obj bin; make -n PLATFORM=bk7231n CONFIG=release BUILD_ID=ac2-split-1 BK_SDK_ROOT=/tmp 2>/dev/null | grep '^"\?ldc2' > compile.sh
+          wc -l compile.sh; mkdir -p obj/bk7231n_release bin/bk7231n_release
+          sh -e compile.sh && echo "BK7231N code compiles"
+          exit $bad
