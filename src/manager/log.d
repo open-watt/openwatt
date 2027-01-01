@@ -162,8 +162,6 @@ nothrow @nogc:
         g_app.console.register_command!(history_get, "get")("/log/history", &this);
         g_app.console.register_command!(history_set, "set")("/log/history", &this);
         g_app.console.register_command!(history_clear, "clear")("/log/history", &this);
-        g_app.register_enum!LogFormat();
-        g_app.register_enum!LogLineEnding();
         g_app.console.register_collection!LogSink();
 
         resize_history(_history_limit);

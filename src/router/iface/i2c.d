@@ -464,7 +464,6 @@ nothrow @nogc:
     {
         register_packet_codec!I2CFrame();
         g_app.register_enum!I2CFrameType();
-        g_app.register_enum!I2cError();
         g_app.console.register_collection!I2CInterface();
         I2CInterface._completion_doorbell = register_doorbell(&I2CInterface.complete_buses, EventPriority.control);
     }

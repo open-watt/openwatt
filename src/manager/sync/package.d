@@ -158,8 +158,6 @@ nothrow @nogc:
 
     void init()
     {
-        g_app.register_enum!SyncEncoderKind();
-
         g_json_encoder = alloc!JsonEncoder(&this);
         g_encoders[SyncEncoderKind.json] = g_json_encoder;
         g_binary_encoder = alloc!BinaryEncoder(&this);

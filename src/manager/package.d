@@ -21,7 +21,7 @@ import urt.time;
 import urt.traits : is_enum, Unqual;
 import urt.variant;
 
-import manager.base : CompletionStatus;
+import manager.base : CompletionStatus, PropertyEnum, PropertyStrip;
 import manager.binding;
 import manager.collection;
 import manager.component;
@@ -436,8 +436,6 @@ nothrow @nogc:
         subscribe_clock_change(&notify_wallclock_change);
 
         register_enum!Boolean();
-        register_bitfield!ObjectFlags();
-        register_enum!HashFunction();
 
         register_signal_provider(StringLit!"element", signal_provider(this));
 
@@ -670,6 +668,9 @@ nothrow @nogc:
     {
         assert(type_info.type !in types, "Type already registered!");
         types.insert(type_info.type, RegisteredType(type_info, path));
+        for (const(PropertyStrip)* strip = type_info.properties.strip; strip; strip = strip.parent)
+            for (const(PropertyEnum)* e = strip.enums; e && e.info; ++e)
+                register_enum(e.type, cast(const(VoidEnumInfo)*)e.info);
     }
 
     void register_heartbeat_handler(HeartbeatHandler handler)
@@ -683,15 +684,17 @@ nothrow @nogc:
         static assert(is(E == Unqual!E), "Enum type must not be qualified!");
 
         import urt.meta.enuminfo : enum_info;
-        import manager.sample : register_enum_info;
         import manager.value : type_for;
 
-        // Reuse the name bytes already stored in the property type label (enum_Foo or bf_Foo).
-        enum label = type_for!E;
-        enum prefix_length = label.length - E.stringof.length;
-        static assert(label[prefix_length .. $] == E.stringof);
-        enum name = StringLit!label.ptr + prefix_length;
-        register_enum_info(name[0 .. E.stringof.length], enum_info!E.make_void(), false);
+        register_enum(StringLit!(type_for!E), enum_info!E.make_void());
+    }
+
+    // `type` is a property's: enum_Foo or bf_Foo
+    void register_enum(String type, const(VoidEnumInfo)* info)
+    {
+        import manager.sample : register_enum_info;
+
+        register_enum_info(type[type[].findFirst('_') + 1 .. $], info, false);
     }
 
     void register_bitfield(E)()
@@ -1687,11 +1690,12 @@ private Variant device_display_value(const(Element)* e)
     return value;
 }
 
-static if (has!"automation" || has!"mqtt") unittest
+unittest
 {
     // A second application startup fails on Windows, regardless of test order.
     auto app = create_application();
     scope(exit) shutdown_application();
+    test_property_enums(app);
     version (automation) test_timer_release(app);
     version (mqtt)
     {
@@ -1702,6 +1706,32 @@ static if (has!"automation" || has!"mqtt") unittest
     {
         import protocol.ip : test_udp6_links;
         test_udp6_links();
+    }
+}
+
+// Clients look up a property's enum by the name in its type.
+version (unittest)
+private void test_property_enums(Application app)
+{
+    import manager.sample : find_enum_info;
+    import urt.string : startsWith;
+
+    foreach (ref type; app.types.values)
+    {
+        foreach (p; type.type_info.properties.range)
+        {
+            foreach (ref label; p.type)
+            {
+                const(char)[] name = label[];
+                if (name.startsWith("enum_"))
+                    name = name[5 .. $];
+                else if (name.startsWith("bf_"))
+                    name = name[3 .. $];
+                else
+                    continue;
+                assert(find_enum_info(name), name);
+            }
+        }
     }
 }
 

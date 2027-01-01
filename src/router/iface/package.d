@@ -1290,11 +1290,6 @@ nothrow @nogc:
 
     void pre_init()
     {
-        g_app.register_bitfield!InterfaceCaps();
-        g_app.register_enum!ConnectionStatus();
-        g_app.register_enum!LinkStatus();
-        g_app.register_enum!VlanTag();
-
         g_app.console.register_collection!BaseInterface();
     }
 

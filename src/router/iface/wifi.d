@@ -587,8 +587,6 @@ nothrow @nogc:
     static void init()
     {
         register_packet_codec!Wifi80211();
-
-        g_app.register_enum!WifiBand();
     }
 }
 

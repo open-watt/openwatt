@@ -38,8 +38,6 @@ nothrow @nogc:
     {
         register_packet_codec!CANFrame();
 
-        g_app.register_enum!CANInterfaceProtocol();
-
         can_section_kind = register_profile_section("can", &this);
 
         g_app.console.register_collection!CANInterface();

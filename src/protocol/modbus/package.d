@@ -70,8 +70,6 @@ nothrow @nogc:
         modbus_reg_section_kind = register_profile_section("reg", &this);
         modbus_mb_section_kind = register_profile_section("mb", &this);
 
-        g_app.register_enum!ModbusProtocol();
-
         g_app.console.register_collection!ModbusInterface();
         g_app.console.register_collection!ModbusNode();
         g_app.console.register_collection!ModbusBinding();

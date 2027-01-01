@@ -1569,8 +1569,6 @@ nothrow @nogc:
 
     static void init()
     {
-        g_app.register_enum!CPCEndpointId();
-
         g_app.console.register_collection!CPCInterface();
         g_app.console.register_collection!CPCEndpoint();
     }

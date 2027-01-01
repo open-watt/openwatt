@@ -392,7 +392,6 @@ nothrow @nogc:
 
     static void init()
     {
-        g_app.register_enum!PCF85063Error();
         g_app.console.register_collection!PCF85063();
     }
 

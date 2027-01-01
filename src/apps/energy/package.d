@@ -74,7 +74,6 @@ nothrow @nogc:
     {
         g_app.register_enum!BusType();
         g_app.register_enum!Coverage();
-        g_app.register_enum!PolicyTier();
 
         g_app.console.register_collection!Appliance();
         g_app.console.register_collection!EnergyLink();
