@@ -12,6 +12,8 @@ import driver.fs : FileBackend, StorageBackend;
 
 version (Espressif)
     import driver.watchdog : watchdog_feed;
+version (AmebaD)
+    import driver.watchdog : watchdog_feed;
 
 nothrow @nogc:
 
@@ -152,14 +154,25 @@ extern(C) bool ow_littlefs_flash_program(void* context, uint offset, const(ubyte
 {
     version (Espressif)
         watchdog_feed();
-    return (cast(FlashRegion*)context).program(offset, data[0 .. size]);
+    return progressed((cast(FlashRegion*)context).program(offset, data[0 .. size]));
 }
 
 extern(C) bool ow_littlefs_flash_erase(void* context, uint offset, uint size)
 {
     version (Espressif)
         watchdog_feed();
-    return (cast(FlashRegion*)context).erase(offset, size);
+    return progressed((cast(FlashRegion*)context).erase(offset, size));
+}
+
+// One request can outlast the watchdog in worst-case flash times. Only a completed command feeds it.
+bool progressed(bool completed)
+{
+    version (AmebaD)
+    {
+        if (completed)
+            watchdog_feed();
+    }
+    return completed;
 }
 
 extern(C) bool ow_littlefs_flash_sync(void* context)
