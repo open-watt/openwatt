@@ -772,8 +772,8 @@ clients have to join again.
 
 Two settings depend on the WiFi driver:
 
-- `client-isolation` only works on Linux built with `WIFI_AP_BACKEND=hostapd`. The default Linux backend and the
-  built-in radios of other boards ignore it.
+- `client-isolation` works on Linux built with `WIFI_AP_BACKEND=hostapd`, and on built-in radios that run OpenWatt's
+  own WiFi MAC. The default Linux backend and radios that run a vendor's WiFi library ignore it.
 - The default Linux backend ignores `auth`. It uses WPA2 when `secret` is set, and is open when it isn't.
 
 ### `/interface/ble`
