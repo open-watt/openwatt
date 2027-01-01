@@ -13,6 +13,7 @@ jobs:
           - { runner: ubuntu-24.04, toolchain: riscv64-unknown-elf }
           - { runner: ubuntu-latest, toolchain: arm-none-eabi }
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/setup-cross
@@ -30,6 +31,5 @@ jobs:
           }
           for i in 1 2; do
             trial
-            trial --force-unsafe-io
-            trial --force-unsafe-io --path-exclude="$lib/rv*" --path-include="$lib/rv32imafc/*"
+            trial --path-exclude="$lib/rv*" --path-include="$lib/rv32imafc/*"
           done
