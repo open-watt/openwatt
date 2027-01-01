@@ -1,0 +1,3106 @@
+--- a/features.mk
++++ b/features.mk
+@@ -81,7 +81,7 @@
+ # What urt lacks on this platform cannot be selected; a board.mk drops more from its default set with BOARD_WITHOUT.
+ override PLATFORM_WITHOUT += $(filter-out $(BOARD_MODULES),routerboot) $(if $(filter 1,$(USE_MBEDTLS))$(filter windows,$(OS)),,aes_gcm) \
+     $(if $(FS_BACKEND),,fs) $(filter-out $(FS_MODULES),fs_host fs_littlefs fs_spiffs fs_tuya_uf) \
+-    $(if $(filter windows linux ubuntu,$(OS))$(filter bk7231n bk7231t bl808 esp32 esp32-s2 esp32-s3 esp32-s31 esp32-c2 esp32-c3 esp32-c5 esp32-c6,$(PLATFORM))$(filter bl618:1,$(PLATFORM):$(BL618_WIFI_ADAPTER)),,wifi_radio) \
++    $(if $(filter windows linux ubuntu,$(OS))$(filter bk7231n bk7231t bl808 esp32 esp32-s2 esp32-s3 esp32-s31 esp32-c2 esp32-c3 esp32-c5 esp32-c6 ipq4018,$(PLATFORM))$(filter bl618:1,$(PLATFORM):$(BL618_WIFI_ADAPTER)),,wifi_radio) \
+     $(if $(filter windows,$(OS))$(filter bk7231t,$(PLATFORM)),wifi_ap)
+ 
+ include modules.mk
+--- a/Makefile
++++ b/Makefile
+@@ -337,6 +337,14 @@
+ ifdef CONF_DIR
+     DFLAGS := $(DFLAGS) -J $(CONF_DIR)
+     CONF_SOURCES := $(wildcard $(CONF_DIR)/system.conf $(CONF_DIR)/default.conf)
++    ifeq ($(BOARD),hap-ac2)
++        CONF_SOURCES += $(CONF_DIR)/radios.conf $(CONF_DIR)/wired.conf
++        ifneq ($(filter wifi_radio,$(MOD_SET)),)
++            AC2_RADIO_DIR := platforms/ipq4018/vendor/hap-ac2
++            DFLAGS += -J $(AC2_RADIO_DIR)
++            CONF_SOURCES += $(AC2_RADIO_DIR)/firmware-5.bin $(AC2_RADIO_DIR)/lzor-dictionary.bin
++        endif
++    endif
+ endif
+ 
+ # RouterOS marker adds the container tarball as a build artefact
+@@ -539,8 +547,17 @@
+     EXTRA_ARTEFACTS := $(TARGETDIR)/kernel
+ endif
+ 
++ifdef AC2_RADIO_DIR
++    EXTRA_ARTEFACTS += $(TARGETDIR)/LICENSE.QualcommAtheros-ath10k
++endif
++
+ .PHONY: build
+ build: $(TARGET) $(EXTRA_ARTEFACTS)
++
++ifdef AC2_RADIO_DIR
++$(TARGETDIR)/LICENSE.QualcommAtheros-ath10k: $(AC2_RADIO_DIR)/LICENSE.QualcommAtheros-ath10k | $(TARGET)
++	cp $< $@
++endif
+ 
+ ifeq ($(PLATFORM),rtl8720)
+ $(TARGETDIR)/km4_image2.bin: $(TARGET) $(URT_DIR)/tools/pack_amebad.py $(BOARD_MAKEFILES)
+--- a/platforms/ipq4018/boards/hap-ac2/default.conf
++++ b/platforms/ipq4018/boards/hap-ac2/default.conf
+@@ -1,2 +1,2 @@
+-/protocol/dhcp/client/add name=management interface=switch add-default-route=true
++/protocol/dhcp/client/add name=management interface=switch add-default-route=false
+ /protocol/telnet/server add name=console port=23
+--- /dev/null
++++ b/platforms/ipq4018/boards/hap-ac2/radios.conf
+@@ -0,0 +1 @@
++/interface/wifi add name=wifi-2g port=0 band=2_4ghz channel=6
+--- /dev/null
++++ b/platforms/ipq4018/boards/hap-ac2/wired.conf
+@@ -0,0 +1,2 @@
++/protocol/dhcp/client/add name=management interface=switch add-default-route=false
++/protocol/telnet/server add name=console port=23
+--- a/src/driver/baremetal/wifi.d
++++ b/src/driver/baremetal/wifi.d
+@@ -119,8 +119,8 @@
+     bool sta_started;
+     uint sta_connected_seq;
+     uint sta_disconnected_seq;
+-    uint ap_started_seq;
+-    uint ap_stopped_seq;
++    uint[wifi_max_aps] ap_started_seq;
++    uint[wifi_max_aps] ap_stopped_seq;
+ 
+     final ref Wifi wifi() pure { return _wifi; }
+ 
+@@ -174,13 +174,33 @@
+                 ++sta_count;
+         }
+ 
+-        if (ap_count > 1)
+-            return "only one AP per radio";
++        if (ap_count > wifi_max_aps)
++            return too_many_aps;
+         if (sta_count > 1)
+             return "only one STA per radio";
+         if (!supports_apsta && sta_count > 0 && ap_count > 0)
+             return "concurrent AP+STA is not supported by this WiFi firmware";
++        if (sta_count > 0 && ap_count > wifi_max_aps_beside_sta)
++            return too_many_beside_sta;
+         return null;
++    }
++
++    // Gives an access point the first free interface of the radio. False while that one is still stopping.
++    final bool claim_ap(WLANBaseInterface ap, out WifiVif vif)
++    {
++        size_t slot = wifi_max_aps;
++        foreach_reverse (i, a; _aps)
++        {
++            if (a is null || a is ap)
++                slot = i;
++            if (a is ap)
++                break;
++        }
++        if (slot == wifi_max_aps || _ap_stopping[slot])
++            return false;
++        _aps[slot] = ap;
++        vif = cast(WifiVif)(WifiVif.ap + slot);
++        return true;
+     }
+ 
+     override void bind_wlan(WLANBaseInterface wlan, bool remove)
+@@ -190,6 +210,8 @@
+         else
+             _num_client = cast(ubyte)(_num_client + (remove ? -1 : 1));
+         super.bind_wlan(wlan, remove);
++        if (remove && wlan.is_ap)
++            release_ap(wlan);
+     }
+ 
+     final bool has_sta_bound() const pure
+@@ -211,7 +233,7 @@
+         // The BL808 blob accepts one virtual interface at a time. It exposes
+         // two host-side VIF slots, but MM_ADD_IF_CFM returns CO_FAIL for the
+         // second VIF in both STA-first and AP-first order.
+-        if (_num_ap > 1 || _num_client > 1)
++        if (_num_ap > wifi_max_aps || _num_client > 1 || (_num_ap > wifi_max_aps_beside_sta && _num_client > 0))
+             return false;
+         if (!supports_apsta && _num_ap > 0 && _num_client > 0)
+             return false;
+@@ -224,12 +246,14 @@
+     {
+         if (!wifi_band_supported(_port, band))
+             return "band is not supported by this radio";
+-        if (_num_ap > 1)
+-            return "only one AP per radio";
++        if (_num_ap > wifi_max_aps)
++            return too_many_aps;
+         if (_num_client > 1)
+             return "only one STA per radio";
+         if (!supports_apsta && _num_ap > 0 && _num_client > 0)
+             return "concurrent AP+STA is not supported by this WiFi firmware";
++        if (_num_ap > wifi_max_aps_beside_sta && _num_client > 0)
++            return too_many_beside_sta;
+         return super.status_message();
+     }
+ 
+@@ -390,6 +414,11 @@
+         ubyte _port;
+     else
+         enum ubyte _port = 0;
++    enum too_many_aps = wifi_max_aps > 1 ? "too many APs for this radio" : "only one AP per radio";
++    enum too_many_beside_sta = "too many APs to run beside a STA";
++
++    WLANBaseInterface[wifi_max_aps] _aps;
++    bool[wifi_max_aps] _ap_stopping;
+     ubyte _num_ap;
+     ubyte _num_client;
+     bool _mode_update_warned;
+@@ -446,6 +475,24 @@
+         _mode_update_warned = false;
+     }
+ 
++    void release_ap(WLANBaseInterface ap)
++    {
++        foreach (i, ref a; _aps)
++        {
++            if (a !is ap)
++                continue;
++            a = null;
++            static if (wifi_max_aps > 1)
++            {
++                if (!running)
++                    continue;
++                _ap_stopping[i] = true;
++                if (wifi_ap_stop(_wifi, cast(WifiVif)(WifiVif.ap + i)).failed)
++                    restart();
++            }
++        }
++    }
++
+     void teardown_radio()
+     {
+         if (_service_deadline_scheduled)
+@@ -474,6 +521,7 @@
+         }
+         atomicStore!(MemoryOrder.release)(_wifi_pump_pending, 0u);
+         sta_started = false;
++        _ap_stopping[] = false;
+         _mode_update_warned = false;
+     }
+ 
+@@ -598,10 +646,13 @@
+     {
+         if (data.length < 14 || data.length > 1518)
+             return;
+-        WLANBaseInterface target = vif == WifiVif.ap ? bound_ap : bound_sta;
++        WLANBaseInterface target = vif == WifiVif.sta ? bound_sta : _aps[vif - WifiVif.ap];
+         if (target !is null && target.running)
+             target.on_radio_rx(data, getTime());
+     }
++
++    static size_t ap_slot(const(void)* data) pure
++        => data !is null ? *cast(const(WifiVif)*)data - WifiVif.ap : 0;
+ 
+     final void on_wifi_event(WifiEvent event, const(void)* data = null)
+     {
+@@ -615,8 +666,11 @@
+                 break;
+             case WifiEvent.sta_connected:       ++sta_connected_seq; break;
+             case WifiEvent.sta_disconnected:    ++sta_disconnected_seq; break;
+-            case WifiEvent.ap_started:          ++ap_started_seq; break;
+-            case WifiEvent.ap_stopped:          ++ap_stopped_seq; break;
++            case WifiEvent.ap_started:          ++ap_started_seq[ap_slot(data)]; break;
++            case WifiEvent.ap_stopped:
++                ++ap_stopped_seq[ap_slot(data)];
++                _ap_stopping[ap_slot(data)] = false;
++                break;
+             case WifiEvent.ap_sta_connected:
+                 if (data !is null)
+                     log.info("STA ", MACAddress((cast(ubyte*)data)[0 .. 6]), " joined AP");
+--- a/src/driver/baremetal/wifi_ap.d
++++ b/src/driver/baremetal/wifi_ap.d
+@@ -75,10 +75,10 @@
+         super.update();
+ 
+         auto radio = dyn_cast!BuiltinWiFi(this.radio);
+-        if (!radio || radio.ap_stopped_seq == _last_ap_stopped_seq)
++        if (!radio || radio.ap_stopped_seq[_vif - WifiVif.ap] == _last_ap_stopped_seq)
+             return;
+ 
+-        _last_ap_stopped_seq = radio.ap_stopped_seq;
++        _last_ap_stopped_seq = radio.ap_stopped_seq[_vif - WifiVif.ap];
+         _status_detail = "AP stopped";
+         log.warning("AP '", ssid, "' stopped");
+         restart();
+@@ -100,21 +100,27 @@
+             return CompletionStatus.continue_;
+         }
+ 
++        if (!_ap_config_sent && !radio.claim_ap(this, _vif))
++        {
++            _status_detail = "Waiting for an AP to stop";
++            return CompletionStatus.continue_;
++        }
++
+         CompletionStatus mac_state = sync_mac(radio);
+         if (mac_state != CompletionStatus.complete)
+             return mac_state;
+ 
+         if (_ap_config_sent)
+         {
+-            if (radio.ap_started_seq != _ap_started_seq_start)
+-            {
+-                _last_ap_stopped_seq = radio.ap_stopped_seq;
++            if (radio.ap_started_seq[_vif - WifiVif.ap] != _ap_started_seq_start)
++            {
++                _last_ap_stopped_seq = radio.ap_stopped_seq[_vif - WifiVif.ap];
+                 _status_detail = null;
+                 return CompletionStatus.complete;
+             }
+-            if (radio.ap_stopped_seq != _ap_stopped_seq_start)
+-            {
+-                _last_ap_stopped_seq = radio.ap_stopped_seq;
++            if (radio.ap_stopped_seq[_vif - WifiVif.ap] != _ap_stopped_seq_start)
++            {
++                _last_ap_stopped_seq = radio.ap_stopped_seq[_vif - WifiVif.ap];
+                 _status_detail = "AP failed to start";
+                 log.warning("AP '", ssid, "' failed to start");
+                 _ap_config_sent = false;
+@@ -169,11 +175,11 @@
+         ap_cfg.hidden = hidden;
+         ap_cfg.client_isolation = client_isolation;
+ 
+-        _ap_started_seq_start = radio.ap_started_seq;
+-        _ap_stopped_seq_start = radio.ap_stopped_seq;
+-        _last_ap_stopped_seq = radio.ap_stopped_seq;
+-
+-        if (!wifi_ap_configure(radio.wifi, ap_cfg))
++        _ap_started_seq_start = radio.ap_started_seq[_vif - WifiVif.ap];
++        _ap_stopped_seq_start = radio.ap_stopped_seq[_vif - WifiVif.ap];
++        _last_ap_stopped_seq = radio.ap_stopped_seq[_vif - WifiVif.ap];
++
++        if (!wifi_ap_configure(radio.wifi, ap_cfg, _vif))
+         {
+             _fail_reason = "AP config rejected by driver";
+             log.error("AP config rejected by driver");
+@@ -206,7 +212,7 @@
+         if (value == MACAddress.init || value.is_multicast)
+             return "not a valid unicast hardware address";
+         auto r = dyn_cast!BuiltinWiFi(radio);
+-        if (r && r.running && r.drv_set_mac(WifiVif.ap, value).failed)
++        if (r && r.running && r.drv_set_mac(_vif, value).failed)
+             return "hardware address rejected by driver";
+         _assigned_mac = value;
+         _mac_pushed = false;
+@@ -221,7 +227,7 @@
+             return CompletionStatus.complete;
+ 
+         ubyte[6] hw = void;
+-        if (radio.drv_get_mac(WifiVif.ap, hw).failed)
++        if (radio.drv_get_mac(_vif, hw).failed)
+         {
+             _status_detail = "Driver would not report its hardware address";
+             log.error(_status_detail);
+@@ -230,7 +236,7 @@
+ 
+         if (_assigned_mac != MACAddress.init && _assigned_mac != MACAddress(hw))
+         {
+-            if (_mac_pushed || radio.drv_set_mac(WifiVif.ap, _assigned_mac).failed)
++            if (_mac_pushed || radio.drv_set_mac(_vif, _assigned_mac).failed)
+             {
+                 _status_detail = "Hardware address rejected by driver";
+                 log.error(_status_detail);
+@@ -251,7 +257,7 @@
+         auto r = dyn_cast!BuiltinWiFi(radio);
+         if (!r || !r.running || frame.length == 0)
+             return -1;
+-        if (!r.drv_transmit(WifiVif.ap, frame))
++        if (!r.drv_transmit(_vif, frame))
+             return -1;
+         return 0;
+     }
+@@ -260,6 +266,7 @@
+ 
+     const(char)[] _status_detail;
+     MACAddress _assigned_mac;
++    WifiVif _vif = WifiVif.ap;
+     bool _ap_config_sent;
+     bool _mac_synced;
+     bool _mac_pushed;
+--- a/src/driver/baremetal/wifi_sta.d
++++ b/src/driver/baremetal/wifi_sta.d
+@@ -150,6 +150,8 @@
+             return CompletionStatus.continue_;
+ 
+         WifiStaConfig sta_cfg;
++        version (IPQ4018)
++            sta_cfg.four_address = four_address;
+         sta_cfg.ssid = ssid;
+         sta_cfg.password = get_password();
+         if (bssid_filter != MACAddress.init)
+--- a/src/driver/boards/hap_ac2.d
++++ b/src/driver/boards/hap_ac2.d
+@@ -15,6 +15,9 @@
+ 
+ nothrow @nogc:
+ 
++// The test image restarts when nobody has asked for the uptime lately.
++__gshared MonoTime test_started, test_contact;
++
+ struct HapAc2Module
+ {
+     mixin DeclareStaticModule!"board.hap_ac2";
+@@ -24,10 +27,51 @@
+         import core.volatile : volatileStore;
+         volatileStore(cast(uint*)0x0195_3000, 0u); // All five PHYs use PSGMII.
+         _switch.service(getTime());
++        version (wifi_radio)
++            load_radios();
+     }
+ }
+ 
+ private:
++
++version (wifi_radio)
++void load_radios()
++{
++    import driver.boards.routerboot : board_wlan_calibration, wlan_block_size, wlan_record_size;
++    import urt.driver.ipq4018.firmware : board_data_length;
++    import urt.driver.ipq4018.radio : num_radios, RadioImages;
++    import urt.driver.ipq4018.wifi : wifi_hw_set_images;
++    import urt.log : log_error;
++    import urt.mem.alloc : alloc_array, free;
++
++    static immutable firmware = cast(immutable(ubyte)[])import("firmware-5.bin");
++    static immutable dictionary = cast(immutable(ubyte)[])import("lzor-dictionary.bin");
++    static assert(dictionary.length == 1380 && wlan_block_size == board_data_length);
++    auto workspace = alloc_array!ubyte(0x4000);
++    if (!workspace.ptr)
++    {
++        log_error("wifi", "no memory for calibration");
++        return;
++    }
++    scope (exit) free(workspace);
++    foreach (ubyte port; 0 .. num_radios)
++    {
++        auto record = alloc_array!ubyte(wlan_record_size);
++        if (!record.ptr)
++        {
++            log_error("wifi", "no memory for radio ", port);
++            continue;
++        }
++        if (!board_wlan_calibration(port, dictionary, workspace, record[0 .. wlan_record_size]))
++        {
++            free(record);
++            log_error("wifi", "invalid calibration for radio ", port);
++            continue;
++        }
++        // The driver keeps both slices for subsequent radio restarts.
++        wifi_hw_set_images(port, RadioImages(firmware, record[0 .. wlan_block_size], record[wlan_block_size .. $]));
++    }
++}
+ 
+ struct SwitchService
+ {
+@@ -61,6 +105,12 @@
+     void service(MonoTime scheduled) nothrow @nogc
+     {
+         import urt.driver.ipq4018.datapath : switch_calibrated, set_calibrated_switch;
++        import driver.system : system_reboot;
++        const now = getTime();
++        if (test_started == MonoTime.init)
++            test_started = test_contact = now;
++        if (now - test_contact > seconds(600) || now - test_started > seconds(4500))
++            system_reboot();
+         if (!switch_calibrated())
+         {
+             ready = false;
+--- /dev/null
++++ b/src/driver/boards/routerboot/calibration.d
+@@ -0,0 +1,308 @@
++module driver.boards.routerboot.calibration;
++
++version (HapAx2) version = WlanCalibration;
++else version (HapAc2) version = WlanCalibration;
++else version (unittest) version = WlanCalibration;
++version (WlanCalibration):
++
++nothrow @nogc:
++
++size_t unpack_wlan(const(ubyte)[] src, ubyte[] dst)
++{
++    auto bits = WlanBits(src);
++    size_t used;
++    uint previous;
++    while (bits.left())
++    {
++        uint distance;
++        uint length = 1;
++        if (bits.take(1))
++        {
++            if (!bits.left())
++                return 0;
++            if (!bits.take(1))
++            {
++                if (!previous)
++                    return 0;
++                distance = previous;
++                length = bits.count(0, 1);
++            }
++            else
++            {
++                distance = bits.count(4, 0);
++                if (distance > used)
++                    return 0;
++                if (distance)
++                {
++                    previous = distance;
++                    length = bits.count(0, 2);
++                }
++                else
++                {
++                    // A zero second count ends the stream, regardless of any trailing bits.
++                    length = bits.count(4, 12);
++                    if (length == 12)
++                        return used;
++                }
++            }
++        }
++        if (length > dst.length - used || (!distance && length > bits.left() / 8))
++            return 0;
++        foreach (i; 0 .. length)
++        {
++            dst[used] = distance ? dst[used - distance] : cast(ubyte)bits.take(8);
++            ++used;
++        }
++    }
++    return 0;
++}
++
++// LZO1X, given as a dictionary stream that the record's own stream carries on from.
++size_t unpack_lzo(const(ubyte)[] dictionary, const(ubyte)[] record, ubyte[] dst)
++{
++    auto src = LzoSource(dictionary, record);
++    size_t used;
++
++    bool literals(size_t count)
++    {
++        if (count > dst.length - used)
++            return false;
++        foreach (ref b; dst[used .. used + count])
++            b = cast(ubyte)src.next();
++        used += count;
++        return !src.ended;
++    }
++
++    bool repeat(size_t distance, size_t count)
++    {
++        if (distance > used || count > dst.length - used)
++            return false;
++        foreach (i; used .. used + count)
++            dst[i] = dst[i - distance];
++        used += count;
++        return true;
++    }
++
++    // How many literals went before this instruction, where 4 stands for a long run.
++    uint before;
++    uint code = src.next();
++    if (code > 17)
++    {
++        const count = code - 17;
++        if (!literals(count))
++            return 0;
++        before = count < 4 ? count : 4;
++        code = src.next();
++    }
++    while (!src.ended)
++    {
++        size_t distance, count;
++        uint after = code & 3;
++        if (code >= 64)
++        {
++            count = (code >> 5) + 1;
++            distance = (src.next() << 3) + (code >> 2 & 7) + 1;
++        }
++        else if (code >= 16)
++        {
++            const near = code >= 32;
++            const mask = near ? 31 : 7;
++            count = (code & mask ? code & mask : src.extended(mask)) + 2;
++            const low = src.next(), pair = low | src.next() << 8;
++            after = pair & 3;
++            distance = pair >> 2;
++            if (near)
++                ++distance;
++            else
++            {
++                distance += (code & 8) << 11;
++                if (!distance)
++                    return src.ended || count != 3 ? 0 : used;
++                distance += 0x4000;
++            }
++        }
++        else if (!before)
++        {
++            if (!literals((code ? code : src.extended(15)) + 3))
++                return 0;
++            before = 4;
++            code = src.next();
++            continue;
++        }
++        else
++        {
++            count = before == 4 ? 3 : 2;
++            distance = (code >> 2) + (src.next() << 2) + (before == 4 ? 2049 : 1);
++        }
++        if (src.ended || !repeat(distance, count) || !literals(after))
++            return 0;
++        before = after;
++        code = src.next();
++    }
++    return 0;
++}
++
++size_t unpack_runs(const(ubyte)[] src, ubyte[] dst)
++{
++    size_t used;
++    // The ax2 record includes a trailing byte that does not form a run.
++    while (src.length >= 2)
++    {
++        immutable run = cast(int)cast(byte)src[0];
++        immutable count = cast(size_t)(run < 0 ? -run : run);
++        immutable consume = run < 0 ? count : 1;
++        if (consume > src.length - 1)
++            return 0;
++        if (count > dst.length - used)
++            return 0;
++        src = src[1 .. $];
++        if (run < 0)
++            dst[used .. used + count] = src[0 .. count];
++        else
++            dst[used .. used + count] = src[0];
++        used += count;
++        src = src[consume .. $];
++    }
++    return used;
++}
++
++private:
++
++struct LzoSource
++{
++nothrow @nogc:
++    const(ubyte)[] first, second;
++    bool ended;
++
++    uint next()
++    {
++        if (!first.length)
++        {
++            first = second;
++            second = null;
++        }
++        if (!first.length)
++        {
++            ended = true;
++            return 0;
++        }
++        const b = first[0];
++        first = first[1 .. $];
++        return b;
++    }
++
++    size_t extended(size_t base)
++    {
++        size_t count = base;
++        while (!ended)
++        {
++            const b = next();
++            if (b)
++                return count + b;
++            count += 255;
++        }
++        return 0;
++    }
++}
++
++// RouterBOOT packs bits low first, but puts the high bit of each literal first.
++struct WlanBits
++{
++nothrow @nogc:
++    const(ubyte)[] data;
++    size_t pos;
++
++    size_t left() const => data.length * 8 - pos;
++
++    uint take(uint width)
++    {
++        if (width > left())
++            return uint.max;
++        uint value;
++        foreach (i; 0 .. width)
++        {
++            value = (value << 1) | ((data[pos / 8] >> (pos % 8)) & 1);
++            ++pos;
++        }
++        return value;
++    }
++
++    uint count(uint width, uint base)
++    {
++        // A leading one skips the current range and doubles its size.
++        while (width <= 17 && left())
++        {
++            if (!take(1))
++            {
++                immutable tail = take(width);
++                return tail == uint.max ? uint.max : base + tail;
++            }
++            base += 1u << width;
++            ++width;
++        }
++        return uint.max;
++    }
++}
++
++unittest
++{
++    static immutable ubyte[] overlap = [4, 135, 201, 0, 0];
++    static immutable ubyte[] literals = [3, 8, 0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 51, 0];
++    static immutable ubyte[] truncated = [4, 7];
++    static immutable ubyte[] underflow = [67, 3, 0];
++    static immutable ubyte[] no_history = [25, 0];
++    static immutable ubyte[] overflow = [4, 135, 99, 0, 0];
++    static immutable ubyte[] short_run = [254, 1];
++    static immutable ubyte[] large_run = [13, 1];
++    static immutable ubyte[] mixed = [254, 1, 2, 3, 4];
++    static immutable ubyte[] tail = [3, 5, 0xff];
++    ubyte[13] buf;
++    assert(unpack_wlan(overlap, buf[]) == 5 && buf[0 .. 5] == [65, 65, 65, 65, 65]);
++    assert(unpack_wlan(literals, buf[]) == 13);
++    foreach (i, b; buf)
++        assert(b == i);
++    assert(!unpack_wlan(literals[0 .. 14], buf[]));
++    assert(!unpack_wlan(truncated, buf[]));
++    assert(!unpack_wlan(underflow, buf[]));
++    assert(!unpack_wlan(no_history, buf[]));
++    assert(!unpack_wlan(overflow, buf[0 .. 5]));
++    assert(!unpack_runs(short_run, buf[]));
++    assert(!unpack_runs(large_run, buf[0 .. 12]));
++    assert(unpack_runs(tail, buf[]) == 3);
++    assert(!unpack_runs(tail[2 .. $], buf[]));
++    assert(unpack_runs(mixed, buf[]) == 5 && buf[0 .. 5] == [1, 2, 4, 4, 4]);
++}
++
++unittest
++{
++    // Four or five single literals put the end marker on a byte boundary or one bit past it.
++    static immutable ubyte[] aligned = [0, 1, 1, 6, 50, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255];
++    static immutable ubyte[] unaligned = [0, 1, 1, 6, 2, 116, 0, 254, 255, 255, 255];
++    ubyte[20] buf;
++    assert(unpack_wlan(aligned[0 .. 6], buf[]) == 4);
++    assert(unpack_wlan(unaligned, buf[]) == 5);
++    assert(unpack_wlan(aligned[0 .. 10], buf[]) == 4);
++    assert(unpack_wlan(aligned, buf[]) == 4);
++    assert(!unpack_wlan(unaligned[0 .. 7], buf[]));
++    assert(!unpack_wlan(aligned[0 .. 5], buf[]));
++}
++
++unittest
++{
++    // Three literals, a five byte repeat of them and one literal, then the end mark.
++    static immutable ubyte[] lzo = [20, 1, 2, 3, 0x89, 0, 7, 17, 0, 0];
++    ubyte[16] room;
++    foreach (split; 0 .. lzo.length + 1)
++    {
++        assert(unpack_lzo(lzo[0 .. split], lzo[split .. $], room[]) == 9);
++        assert(room[0 .. 9] == [1, 2, 3, 1, 2, 3, 1, 2, 7]);
++        if (split < lzo.length)
++            assert(!unpack_lzo(null, lzo[0 .. split], room[]));
++    }
++    foreach (size; 0 .. 9)
++        assert(!unpack_lzo(null, lzo, room[0 .. size]));
++    static immutable ubyte[] too_far = [20, 1, 2, 3, 0x8c, 0, 17, 0, 0];
++    assert(!unpack_lzo(null, too_far, room[]));
++    static immutable ubyte[] bad_end = [20, 1, 2, 3, 18, 0, 0];
++    assert(!unpack_lzo(null, bad_end, room[]));
++}
+--- a/src/driver/boards/routerboot/package.d
++++ b/src/driver/boards/routerboot/package.d
+@@ -191,6 +191,28 @@
+         }
+     }
+ }
++
++version (HapAx2) version = WlanCalibration;
++else version (unittest) version = WlanCalibration;
++version (HapAc2) version = WlanRecords;
++else version (unittest) version = WlanRecords;
++
++version (WlanCalibration)
++    enum wlan_workspace_size = 2 * 65536;
++
++version (WlanRecords)
++{
++    enum wlan_block_size = 0x2f20;
++    // One radio's calibration, then its board data.
++    enum wlan_record_size = 2 * wlan_block_size;
++}
++
++version (HapAc2)
++    bool board_wlan_calibration(ubyte radio, const(ubyte)[] dictionary, ubyte[] workspace, ref ubyte[wlan_record_size] record)
++        => decode_record(hard_config(), radio, dictionary, workspace, record);
++
++version (HapAx2)
++    const(ubyte)[] board_wlan_calibration(ubyte[] workspace) => decode_calibration(hard_config(), workspace);
+ 
+ private:
+ 
+@@ -275,25 +297,93 @@
+ {
+     mac_address = 0x04,
+     serial      = 0x0B,
++    wlan        = 0x16,
+ }
+ 
+ enum uint hard_config_magic = 0x6472_6148;
+ 
+-const(ubyte)[] find_tag(const(ubyte)[] records, ushort tag)
+-{
++const(ubyte)[] find_tag(bool unique = false)(const(ubyte)[] records, ushort tag)
++{
++    const(ubyte)[] result;
+     while (records.length >= 4)
+     {
+         immutable node = littleEndianToNative!uint(records[0 .. 4]);
+         immutable length = node >> 16;
+         records = records[4 .. $];
+-        if (node == 0 || node == uint.max || length > records.length)
+-            break;
++        if (node == 0 || node == uint.max)
++            return result;
++        static if (unique)
++            if (!(node & 0xffff))
++                return null;
++        if (length > records.length)
++            return null;
+         if ((node & 0xffff) == tag)
+-            return records[0 .. length];
++        {
++            static if (unique)
++            {
++                if (result.length || !length)
++                    return null;
++                result = records[0 .. length];
++            }
++            else
++                return records[0 .. length];
++        }
+         immutable padded = (length + 3) & ~3u;
+         records = padded < records.length ? records[padded .. $] : null;
+     }
+     return null;
++}
++
++version (WlanCalibration)
++{
++    import driver.boards.routerboot.calibration : unpack_wlan, unpack_runs;
++
++    const(ubyte)[] decode_calibration(const(ubyte)[] records, ubyte[] workspace)
++    {
++        enum size = 64 * 1024;
++        if (workspace.length < wlan_workspace_size)
++            return null;
++        auto payload = find_tag!true(records, Tag.wlan);
++        if (payload.length < 4 || littleEndianToNative!uint(payload[0 .. 4]) != 0x4c5a3737)
++            return null;
++
++        auto scratch = workspace[size .. wlan_workspace_size];
++        immutable n = unpack_wlan(payload[4 .. $], scratch);
++        if (n < 4 || littleEndianToNative!uint(scratch[0 .. 4]) != 0x00455244)
++            return null;
++        auto runs = find_tag!true(scratch[4 .. n], 0x8001);
++        auto result = workspace[0 .. size];
++        return unpack_runs(runs, result) == size ? result : null;
++    }
++}
++
++version (WlanRecords)
++{
++    import driver.boards.routerboot.calibration : unpack_lzo, unpack_runs;
++
++    bool decode_record(const(ubyte)[] records, ubyte radio, const(ubyte)[] dictionary, ubyte[] workspace, ref ubyte[wlan_record_size] record)
++    {
++        auto payload = find_tag!true(records, Tag.wlan);
++        if (radio > 1 || payload.length < 4 || littleEndianToNative!uint(payload[0 .. 4]) != 0x524f_5a4c)
++            return false;
++        const(ubyte)[] unpacked = workspace[0 .. unpack_lzo(dictionary, payload[4 .. $], workspace)];
++        // The dictionary leaves its own bytes in front of the records.
++        while (unpacked.length >= 4 && littleEndianToNative!uint(unpacked[0 .. 4]) != 0x0045_5244)
++            unpacked = unpacked[4 .. $];
++        if (unpacked.length < 4)
++            return false;
++        auto runs = find_tag!true(unpacked[4 .. $], radio ? 0x8201 : 0x8001);
++        return unpack_runs(runs, record) == record.length && block_valid(record[0 .. wlan_block_size]) && block_valid(record[wlan_block_size .. $]);
++    }
++
++    // Each block starts with its length, and the XOR of its words is all ones.
++    bool block_valid(const(ubyte)[] block)
++    {
++        ushort sum;
++        for (size_t i = 0; i < block.length; i += 2)
++            sum ^= block[i] | block[i + 1] << 8;
++        return sum == 0xffff && (block[0] | block[1] << 8) == block.length;
++    }
+ }
+ 
+ version (routerboot)
+@@ -781,3 +871,91 @@
+     static immutable ubyte[6] last = [2, 1, 2, 0xff, 0xff, 0xff];
+     assert(!port_mac(last[], 0, 1, true, address));
+ }
++
++unittest
++{
++    import urt.mem.alloc : alloc_array, free;
++
++    // Synthetic LZ77 stream with one ERD record, 516 repeated runs and a final four-byte run.
++    static immutable ubyte[] factory = [
++        0x16, 0, 32, 0, 0x37, 0x37, 0x5a, 0x4c,
++        0x44, 0x28, 0x11, 0x05, 0x00, 0x50, 0x00, 0x68, 0x20, 0xfc, 0x09, 0x8e, 0xfe, 0x07,
++        0x28, 0x10, 0x42, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc0, 0x00, 0x00, 0x00, 0x00,
++        0, 0, 0, 0];
++    auto workspace = alloc_array!ubyte(wlan_workspace_size);
++    assert(workspace.ptr);
++    scope (exit) free(workspace);
++    auto data = decode_calibration(factory, workspace);
++    assert(data.length == 65536);
++    foreach (i, b; data)
++        assert(b == (i < 65532 ? 'A' : 'B'));
++    assert(!decode_calibration(factory, workspace[1 .. $]).length);
++    foreach (n; 0 .. factory.length)
++        assert(!decode_calibration(factory[0 .. n], workspace).length);
++    static immutable ubyte[] duplicate = [1, 128, 1, 0, 2, 0, 0, 0, 1, 128, 1, 0, 3, 0, 0, 0, 0, 0, 0, 0];
++    assert(!find_tag!true(duplicate, 0x8001).length);
++}
++
++unittest
++{
++    static ubyte[] store(ubyte[] dst, scope const(ubyte)[] src...)
++    {
++        dst[0 .. src.length] = src[];
++        return dst[src.length .. $];
++    }
++
++    // Two blocks for each radio, holding only their length, the word that balances it and a mark.
++    ubyte[1024] runs = void;
++    ubyte[] rest = store(runs[], 0x44, 0x52, 0x45, 0);
++    foreach (ubyte radio; 0 .. 2)
++    {
++        enum repeats = (wlan_block_size - 8) / 127, left = (wlan_block_size - 8) % 127;
++        enum ushort length = 2 * (9 + 2 * repeats + 2);
++        rest = store(rest, 0x01, radio ? 0x82 : 0x80, length & 0xff, length >> 8);
++        foreach (block; 0 .. 2)
++        {
++            rest = store(rest, 0xf8, 0x20, 0x2f, 0xdf, 0xd0, radio, 0, radio, 0);
++            foreach (i; 0 .. repeats)
++                rest = store(rest, 127, 0);
++            rest = store(rest, left, 0);
++        }
++        rest = store(rest, 0, 0);
++        static assert(length % 4 == 2);
++    }
++    rest = store(rest, 0, 0, 0, 0);
++    const size = runs.length - rest.length;
++
++    // One LZO literal run, split so that the first part comes from the dictionary.
++    ubyte[1100] packed = void;
++    size_t head = 1, extra = size - 18;
++    packed[0] = 0;
++    for (; extra > 255; extra -= 255)
++        packed[head++] = 0;
++    packed[head++] = cast(ubyte)extra;
++    packed[head .. head + size] = runs[0 .. size];
++    store(packed[head + size .. $], 17, 0, 0);
++    const total = head + size + 3;
++    const split = head + 4;
++    ubyte[1100] factory = void;
++    const length = total - split + 4;
++    rest = store(factory[], 0x16, 0, cast(ubyte)length, cast(ubyte)(length >> 8), 'L', 'Z', 'O', 'R');
++    rest = store(rest, packed[split .. total]);
++    const padding = (4 - length % 4) % 4;
++    rest[0 .. padding + 4] = 0;
++    const(ubyte)[] records = factory[0 .. factory.length - rest.length + padding + 4];
++
++    ubyte[1100] workspace = void;
++    ubyte[wlan_record_size] record = void;
++    foreach (ubyte radio; 0 .. 2)
++    {
++        assert(decode_record(records, radio, packed[0 .. split], workspace[], record));
++        assert(record[4] == radio && record[wlan_block_size + 6] == radio && !record[$ - 1]);
++    }
++    foreach (n; 0 .. records.length)
++        assert(!decode_record(records[0 .. n], 0, packed[0 .. split], workspace[], record));
++    assert(!decode_record(records, 2, packed[0 .. split], workspace[], record));
++    assert(!decode_record(records, 0, null, workspace[], record));
++    assert(!decode_record(records, 0, packed[0 .. split], workspace[0 .. 100], record));
++    record[100] ^= 1;
++    assert(!block_valid(record[0 .. wlan_block_size]));
++}
+--- a/src/main.d
++++ b/src/main.d
+@@ -312,7 +312,9 @@
+     }
+ 
+ private:
+-    version (ImportSystemConf)
++    version (HapAc2)
++        static immutable system_conf = import("system.conf") ~ (has!"wifi_radio" ? "\n" ~ import("radios.conf") : "");
++    else version (ImportSystemConf)
+         static immutable system_conf = import("system.conf");
+     else
+         enum system_conf = "";
+@@ -320,7 +322,13 @@
+     version (BK7231N) enum bringup_available = has!"wifi_ap" && has!"inet" && has!"dhcp_server";
+     else version (BL618) enum bringup_available = has!"wifi_ap" && has!"inet" && has!"dhcp_server";
+     else enum bringup_available = true;
+-    static if (bringup_available && __traits(compiles, import("default.conf")))
++    version (HapAc2)
++        enum wired_only = !has!"wifi_ap" || !has!"bridge";
++    else
++        enum wired_only = false;
++    static if (wired_only)
++        static immutable default_conf = import("wired.conf");
++    else static if (bringup_available && __traits(compiles, import("default.conf")))
+         static immutable default_conf = import("default.conf");
+     else
+         enum default_conf = "";
+--- a/src/manager/system.d
++++ b/src/manager/system.d
+@@ -120,6 +120,11 @@
+ 
+ void uptime(Session session)
+ {
++    version (HapAc2)
++    {
++        import driver.boards.hap_ac2 : test_contact;
++        test_contact = getTime();
++    }
+     session.write_line(getAppTime());
+ }
+ 
+--- a/src/router/iface/wifi_sta.d
++++ b/src/router/iface/wifi_sta.d
+@@ -13,7 +13,24 @@
+ 
+ abstract class WLANInterface : WLANBaseInterface
+ {
+-    alias Properties = AliasSeq!(Prop!("bssid-filter",   bssid_filter,   "configuration"),
++    version (IPQ4018)
++    {
++        alias StationOptions = AliasSeq!(Prop!("four-address", four_address, "configuration"));
++        private bool _four_address;
++        final bool four_address() const pure nothrow @nogc => _four_address;
++        final void four_address(bool value) nothrow @nogc
++        {
++            if (_four_address == value)
++                return;
++            _four_address = value;
++            mark_set!(typeof(this), "four-address")();
++            restart();
++        }
++    }
++    else
++        alias StationOptions = AliasSeq!();
++
++    alias Properties = AliasSeq!(StationOptions, Prop!("bssid-filter",   bssid_filter,   "configuration"),
+                                  Prop!("bssid",          bssid,          "configuration"),
+                                  Prop!("rssi",           rssi,           "configuration"),
+                                  Prop!("signal-quality", signal_quality, "configuration"));
+--- a/third_party/urt/src/urt/crypto/random.d
++++ b/third_party/urt/src/urt/crypto/random.d
+@@ -65,6 +65,11 @@
+         import urt.driver.stm32.trng : trng_read;
+         return trng_read(dst) ? Result.success : InternalResult.failed;
+     }
++    else version (Qualcomm)
++    {
++        import urt.driver.qualcomm.trng : trng_read;
++        return trng_read(dst) ? Result.success : InternalResult.failed;
++    }
+     else
+         return InternalResult.unsupported;
+ }
+--- /dev/null
++++ b/third_party/urt/src/urt/driver/four_address.d
+@@ -0,0 +1,233 @@
++module urt.driver.four_address;
++
++nothrow @nogc:
++
++/// Where an access point's frame goes.
++struct Route
++{
++    uint bridges;   // send a four-address copy to each of these clients
++    bool air;       // send as an ordinary frame
++    bool host;      // pass to the access point's own interface
++}
++
++/// A station sends this with four addresses to say that it bridges, and an access point that does too sends one back.
++/// It is an Ethernet frame of a type reserved for local experiments.
++ubyte[60] announcement(ref const ubyte[6] to, ref const ubyte[6] from) pure
++{
++    ubyte[60] frame = 0;
++    frame[0 .. 6] = to[];
++    frame[6 .. 12] = from[];
++    frame[12 .. 14] = announcement_type;
++    return frame;
++}
++
++bool is_announcement(const(ubyte)[] frame) pure
++    => frame[12 .. 14] == announcement_type;
++
++/// An ordinary Wi-Fi frame can only come from the client that sent it. A client that bridges other devices sends
++/// four-address frames, so its access point has to learn which client each device is behind.
++struct FourAddress(ubyte max_clients)
++{
++nothrow @nogc:
++    static assert(max_clients <= 32);
++
++    enum ubyte host = 0xff;
++
++    bool active() const pure
++        => _bridges != 0;
++
++    bool bridges(ubyte client) const pure
++        => client < max_clients && (_bridges & 1u << client) != 0;
++
++    const(ubyte)[6]* address(ubyte client) const pure return
++        => client < max_clients && _clients[client].joined ? &_clients[client].mac : null;
++
++    ubyte access_point(ubyte client) const pure
++        => address(client) ? _clients[client].ap : host;
++
++    void join(ubyte client, ubyte ap, ref const ubyte[6] mac)
++    {
++        leave(client);
++        if (client >= max_clients)
++            return;
++        if (auto d = find(ap, mac))
++            *d = Device.init;
++        _clients[client] = Client(mac, ap, true);
++    }
++
++    void bridging(ubyte client)
++    {
++        if (address(client))
++            _bridges |= 1u << client;
++    }
++
++    void leave(ubyte client)
++    {
++        if (client >= max_clients)
++            return;
++        _clients[client] = Client.init;
++        _bridges &= ~(1u << client);
++        foreach (ref d; _devices)
++            if (d.used && d.via == client)
++                d = Device.init;
++    }
++
++    void clear()
++    {
++        this = typeof(this).init;
++    }
++
++    /// Notes that a device was heard through a client, or from the host.
++    void learn(ubyte ap, ubyte via, ref const ubyte[6] mac)
++    {
++        if (!active || mac[0] & 1 || owner(ap, mac) != host)
++            return;
++        if (via != host && !bridges(via))
++            return;
++        if (auto d = find(ap, mac))
++        {
++            d.via = via;
++            return;
++        }
++        _devices[_next] = Device(mac, ap, via, true);
++        _next = cast(ubyte)((_next + 1) % _devices.length);
++    }
++
++    Route route(ubyte ap, ubyte from, ref const ubyte[6] to) const
++    {
++        immutable targets = clients(ap) & ~(from == host ? 0 : 1u << from);
++        immutable others = targets & _bridges;
++        if (to[0] & 1)
++            return Route(others, targets != others || (targets == 0 && from == host), from != host);
++
++        ubyte via = owner(ap, to);
++        if (via == host)
++        {
++            const d = find(ap, to);
++            if (!d || (d.via == host && from == host))
++                return Route(others, from == host && !others, from != host);
++            if (d.via == host)
++                return Route(0, false, true);
++            via = d.via;
++        }
++        if (via == from)
++            return Route.init;
++        return bridges(via) ? Route(1u << via) : Route(0, true);
++    }
++
++private:
++    struct Client
++    {
++        ubyte[6] mac;
++        ubyte ap;
++        bool joined;
++    }
++
++    struct Device
++    {
++        ubyte[6] mac;
++        ubyte ap;
++        ubyte via;
++        bool used;
++    }
++
++    Client[max_clients] _clients;
++    Device[32] _devices;
++    uint _bridges;
++    ubyte _next;
++
++    ubyte owner(ubyte ap, ref const ubyte[6] mac) const pure
++    {
++        foreach (i, ref c; _clients)
++            if (c.joined && c.ap == ap && c.mac == mac)
++                return cast(ubyte)i;
++        return host;
++    }
++
++    uint clients(ubyte ap) const pure
++    {
++        uint mask;
++        foreach (i, ref c; _clients)
++            if (c.joined && c.ap == ap)
++                mask |= 1u << i;
++        return mask;
++    }
++
++    inout(Device)* find(ubyte ap, ref const ubyte[6] mac) inout pure return
++    {
++        foreach (ref d; _devices)
++            if (d.used && d.ap == ap && d.mac == mac)
++                return &d;
++        return null;
++    }
++}
++
++private immutable ubyte[2] announcement_type = [0x88, 0xb5];
++
++unittest
++{
++    alias Table = FourAddress!3;
++    static ubyte[6] mac(ubyte n)
++        => [2, 0, 0, 0, 0, n];
++    immutable ubyte[6] everyone = 0xff, plain = mac(1), bridge = mac(2), other = mac(3), behind = mac(10), wired = mac(20);
++
++    Table t;
++    t.join(0, 0, plain);
++    t.join(1, 0, bridge);
++    assert(!t.active && t.route(0, Table.host, everyone) == Route(0, true, false));
++    assert(t.route(0, 0, bridge) == Route(0, true, false) && t.route(0, 0, wired) == Route(0, false, true));
++    assert(t.route(0, Table.host, wired) == Route(0, true, false));
++
++    t.bridging(1);
++    t.join(2, 1, other);
++    assert(t.route(1, 2, everyone) == Route(0, false, true));   // nobody else to hear it
++    t.bridging(2);
++    assert(t.bridges(1) && !t.bridges(0) && *t.address(1) == bridge && !t.address(3));
++
++    // Broadcasts reach both kinds of client, but never return to the sender.
++    assert(t.route(0, Table.host, everyone) == Route(2, true, false));
++    assert(t.route(0, 0, everyone) == Route(2, false, true));
++    assert(t.route(0, 1, everyone) == Route(0, true, true));
++
++    // An unknown device may be behind any bridge of the same access point.
++    assert(t.route(0, 0, behind) == Route(2, false, true) && t.route(0, Table.host, behind) == Route(2, false, false));
++    t.learn(0, 0, behind);
++    assert(t.route(0, 0, behind) == Route(2, false, true));
++    t.learn(0, 1, behind);
++    assert(t.route(0, 0, behind) == Route(2, false, false) && t.route(0, 1, behind) == Route.init);
++    assert(t.route(1, Table.host, behind) == Route(4, false, false));
++    assert(t.route(0, Table.host, bridge) == Route(2, false, false) && t.route(0, 1, plain) == Route(0, true, false));
++
++    t.learn(0, Table.host, wired);
++    assert(t.route(0, 0, wired) == Route(0, false, true) && t.route(0, 1, wired) == Route(0, false, true));
++    t.learn(0, Table.host, behind);
++    assert(t.route(0, 1, behind) == Route(0, false, true));
++
++    // A full table forgets the oldest device.
++    t.learn(0, 1, behind);
++    foreach (ubyte n; 100 .. 131)
++        t.learn(0, 1, mac(n));
++    assert(t.route(0, 0, mac(130)) == Route(2, false, false) && t.route(0, 0, behind) == Route(2, false, true));
++
++    // A device that joins by itself is no longer behind the bridge.
++    t.leave(0);
++    t.join(0, 0, mac(130));
++    assert(t.route(0, 1, mac(130)) == Route(0, true, false));
++    t.leave(0);
++    t.join(0, 0, plain);
++    assert(t.route(0, 0, mac(130)) == Route(2, false, true));
++
++    t.leave(1);
++    assert(!t.address(1) && t.route(0, 0, mac(130)) == Route(0, false, true));
++    t.clear();
++    assert(!t.active);
++}
++
++unittest
++{
++    static immutable ubyte[6] ap = [2, 0, 0, 0, 0, 1], station = [2, 0, 0, 0, 0, 2];
++    ubyte[60] frame = announcement(ap, station);
++    assert(is_announcement(frame) && frame[0 .. 6] == ap && frame[6 .. 12] == station);
++    frame[13] = 0;
++    assert(!is_announcement(frame));
++}
+--- /dev/null
++++ b/third_party/urt/src/urt/driver/ipq4018/four.d
+@@ -0,0 +1,53 @@
++module urt.driver.ipq4018.four;
++
++@nogc nothrow pure:
++
++private bool individual(scope const(ubyte)[] mac)
++{
++    static immutable ubyte[6] zero;
++    return mac.length == 6 && !(mac[0] & 1) && mac != zero[];
++}
++
++// For HTT native Wi-Fi (1). Firmware supplies QoS control from the TID.
++// Source and destination slices must not overlap the output buffer.
++size_t encode(scope ubyte[] dst, scope const(ubyte)[] frame,
++              scope const(ubyte)[] receiver, scope const(ubyte)[] transmitter,
++              bool secured)
++{
++    if (frame.length < 14 || dst.length < 38 || frame.length > dst.length - 24 ||
++        !individual(receiver) || !individual(transmitter) || receiver == transmitter ||
++        !individual(frame[6 .. 12]))
++        return 0;
++    const kind = frame[12] << 8 | frame[13];
++    if (kind < 1536 || kind == 0x888e)
++        return 0;
++    dst[0] = 8;
++    dst[1] = cast(ubyte)(secured ? 0x43 : 3);
++    dst[2 .. 4] = 0;
++    dst[4 .. 10] = receiver;
++    dst[10 .. 16] = transmitter;
++    dst[16 .. 22] = frame[0 .. 6];
++    dst[22 .. 24] = 0;
++    dst[24 .. 30] = frame[6 .. 12];
++    static immutable ubyte[6] snap = [0xaa, 0xaa, 3, 0, 0, 0];
++    dst[30 .. 36] = snap[];
++    if (kind == 0x80f3 || kind == 0x8137)
++        dst[35] = 0xf8;
++    dst[36 .. frame.length + 24] = frame[12 .. $];
++    return frame.length + 24;
++}
++
++// RX descriptor header status, after peer ownership, decryption and replay
++// checks. Compare the original addresses only for an unaggregated MSDU.
++bool matches(scope const(ubyte)[] hdr, scope const(ubyte)[] frame,
++             scope const(ubyte)[] local, scope const(ubyte)[] peer, bool secured)
++{
++    if (hdr.length < 30 || frame.length < 14 || !individual(local) ||
++        !individual(peer) || local == peer || !individual(frame[6 .. 12]) ||
++        (hdr[0] != 8 && hdr[0] != 0x88) || (hdr[1] & 0x47) != (secured ? 0x43 : 3) ||
++        (hdr[22] & 15) || (hdr[0] == 0x88 && (hdr.length < 32 || (hdr[30] & 128))))
++        return false;
++    return hdr[4 .. 10] == local && hdr[10 .. 16] == peer &&
++           hdr[16 .. 22] == frame[0 .. 6] && hdr[24 .. 30] == frame[6 .. 12] &&
++           frame[6 .. 12] != local && !(frame[12] == 0x88 && frame[13] == 0x8e);
++}
+--- a/third_party/urt/src/urt/driver/ipq4018/radio.d
++++ b/third_party/urt/src/urt/driver/ipq4018/radio.d
+@@ -6,6 +6,9 @@
+ import urt.driver.qualcomm.timer : GenericTimer;
+ 
+ nothrow @nogc:
++
++/// Interfaces the firmware runs on each radio.
++enum uint radio_links = 16;
+ 
+ enum uint num_radios = 2;
+ 
+@@ -25,7 +28,7 @@
+ // Frames without a traffic class count as one more class.
+ enum ubyte no_tid = 8;
+ 
+-enum Encapsulation : ubyte { raw = 0, ethernet = 2, management = 3 }
++enum Encapsulation : ubyte { raw = 0, native = 1, ethernet = 2, management = 3 }
+ 
+ // The link layer above one radio. Everything arrives from inside advance().
+ struct RadioSink
+@@ -167,6 +170,14 @@
+     }
+ 
+     // Only the last packet of a frame says whether the whole of it arrived intact.
++    // Snapshot before unpack recycles the first MPDU descriptor.
++    void header(uint item, ref ubyte[32] dst)
++    {
++        auto src = cast(ubyte*)item + 59 * 4;
++        foreach (i; 0 .. dst.length)
++            dst[i] = volatileLoad(src + i);
++    }
++
+     bool describe(uint item, ref Received info)
+     {
+         auto buffer = cast(uint*)item;
+@@ -236,7 +247,7 @@
+     void beacon(uint vdev, scope const(ubyte)[] frame, bool group_waiting)
+     {
+         // A late beacon is worth less than whatever is holding up the queue.
+-        if (_enqueued - _posted > 8 || frame.length > _memory.beacons[0].length)
++        if (_enqueued - _posted > radio_links + 8 || frame.length > _memory.beacons[0].length)
+             return;
+         auto buffer = _memory.beacons[_beacon_next++ % _memory.beacons.length].ptr;
+         buffer[0 .. frame.length] = frame[];
+@@ -814,7 +825,7 @@
+     // Peer and descriptor limits follow the Linux driver for firmware that caches peers in host memory.
+     bool send_init()
+     {
+-        enum uint interfaces = 16, active = 35 + interfaces, peers = 512 + interfaces;
++        enum uint interfaces = radio_links, active = 35 + interfaces, peers = 512 + interfaces;
+         static immutable uint[42] config = [interfaces, peers, active, 0, 0, 2, active * 2, 32, 3, 3, 100, 100, 100, 40, 2, 4, 3, 3, 8, 0, 0, 0, 1024, 32,
+             1, 0, 1, 0, 3, 2500, 2, 16, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0];
+         const requests = service[39];
+@@ -1117,7 +1128,7 @@
+ private:
+ 
+ enum uint ce_host_interrupts = 0x2c;
+-enum uint command_slots = 32, command_size = 1024;
++enum uint command_slots = 128, command_size = 1024;
+ enum uint pump_limit = 64;
+ enum uint transmit_slots = 512, transmit_size = 2048, transmit_offset = 96;
+ enum uint events_waiting = 32, messages_waiting = 256;
+@@ -1151,7 +1162,7 @@
+     align(8) Descriptor[transmit_slots * 2] data_out_ring;
+     align(8) Descriptor[messages_waiting] data_in_ring;
+     align(4) ubyte[256] data_setup;
+-    align(4) ubyte[512][4] beacons;
++    align(4) ubyte[512][4 * radio_links] beacons;
+     align(4) ubyte[512][messages_waiting - 1] data_in;
+ }
+ 
+--- a/third_party/urt/src/urt/driver/ipq4018/wifi.d
++++ b/third_party/urt/src/urt/driver/ipq4018/wifi.d
+@@ -2,7 +2,7 @@
+ 
+ version (IPQ4018):
+ 
+-import urt.driver.ipq4018.radio : Encapsulation, no_tid, num_radios, RadioBoot, RadioImages, RadioSink, Received;
++import urt.driver.ipq4018.radio : Encapsulation, no_tid, num_radios, radio_links, RadioBoot, RadioImages, RadioSink, Received;
+ import urt.driver.ipq4018.firmware : board_data_length;
+ import urt.driver.ipq4018.link;
+ import urt.driver.irq : irq_handler_set, irq_line_disable, irq_line_enable, irq_line_set_priority;
+@@ -20,7 +20,11 @@
+ 
+ enum uint num_wifi = num_radios;
+ enum ubyte wifi_default_ap_clients = 8;
++enum wifi_has_four_address = true;
+ enum ubyte wifi_max_ap_clients = 8;
++// The firmware has sixteen links for each radio, and the station and the monitor take one each.
++enum ubyte wifi_max_aps = radio_links - 2;
++enum ubyte wifi_max_aps_beside_sta = wifi_max_aps;
+ enum bool wifi_supports_apsta = true;
+ enum bool wifi_ap_follows_sta_channel = true;
+ enum bool wifi_selects_width = true;
+@@ -80,11 +84,22 @@
+     return true;
+ }
+ 
+-bool wifi_hw_ap_configure(ubyte port, ref const WifiApConfig cfg)
+-{
+-    const configured = _ports[port].configure_ap(cfg);
++bool wifi_hw_ap_configure(ubyte port, WifiVif vif, ref const WifiApConfig cfg)
++{
++    const configured = _ports[port].configure_ap(vif - WifiVif.ap, cfg);
+     wake();
+     return configured;
++}
++
++bool wifi_hw_ap_stop(ubyte port, WifiVif vif)
++{
++    const ap = vif - WifiVif.ap;
++    if (!_ports[port].opened || ap < 0 || ap >= wifi_max_aps)
++        return false;
++    _ports[port].aps[ap].wanted = false;
++    _ports[port].aps[ap].stopping = true;
++    wake();
++    return true;
+ }
+ 
+ bool wifi_hw_sta_configure(ubyte port, ref const WifiStaConfig cfg)
+@@ -121,9 +136,9 @@
+     if (_ports[port].images.calibration.length < 12)
+         return false;
+     mac = _ports[port].images.calibration[6 .. 12];
+-    // Locally administered, so the two interfaces of one radio differ.
+-    if (vif == WifiVif.ap)
+-        mac[0] |= 2;
++    // Locally administered, so the interfaces of one radio differ.
++    if (vif != WifiVif.sta)
++        mac[0] = cast(ubyte)((mac[0] | 2) ^ (vif - WifiVif.ap) << 2);
+     return true;
+ }
+ 
+@@ -158,6 +173,7 @@
+ void wifi_hw_set_raw_rx_callback(ubyte port, WifiRawRxCallback callback)
+ {
+     _ports[port].on_raw = callback;
++    wake();
+ }
+ 
+ bool wifi_hw_tx(ubyte port, WifiVif vif, const(ubyte)[] data)
+@@ -171,7 +187,8 @@
+ 
+ bool wifi_hw_ap_set_max_clients(ubyte port, ubyte max_clients)
+ {
+-    _ports[port].max_clients = max_clients < wifi_max_ap_clients ? max_clients : wifi_max_ap_clients;
++    foreach (ref ap; _ports[port].aps)
++        ap.max_clients = max_clients < wifi_max_ap_clients ? max_clients : wifi_max_ap_clients;
+     return true;
+ }
+ 
+@@ -230,7 +247,19 @@
+ 
+ private:
+ 
+-enum uint ap_link = 1, monitor_link = 2;
++// Links 0 and 1 are the station and the monitor, and the access points follow.
++enum uint monitor_link = 1, first_ap_link = 2;
++enum ubyte client_slots = 32;   // shared by the access points of a radio
++
++uint ap_link(size_t ap) pure
++    => cast(uint)(first_ap_link + ap);
++
++uint ap_of(uint link) pure
++    => link - first_ap_link;
++
++bool is_ap(uint link) pure
++    => link >= first_ap_link && link < radio_links;
++
+ enum byte noise_floor = -95;
+ enum ubyte streams = 2;
+ enum ubyte default_power = 10, highest_power = 17, antenna_gain = 3;
+@@ -267,7 +296,7 @@
+ // The newest frame of each traffic class, to tell repeats and replays.
+ struct Heard
+ {
+-    ushort[no_tid + 1] sequence = ushort.max;
++    ushort[no_tid + 1] sequence;     // one above the newest, or zero before the first
+     ulong[no_tid + 1] packet_number;
+ }
+ 
+@@ -275,7 +304,8 @@
+ {
+     ubyte[6] mac;
+     ClientState state;
+-    bool again, rejoin, evict, unmapped, short_preamble;
++    ubyte ap;
++    bool again, rejoin, evict, moved, unmapped, short_preamble;
+     ubyte peers, rate_count, unheard;
+     byte rssi;
+     ushort capability, response;
+@@ -283,6 +313,19 @@
+     Ability ability;
+     Heard heard;
+     MonoTime deadline;
++}
++
++struct AccessPoint
++{
++nothrow @nogc:
++    ubyte[32] name;
++    ubyte name_length, max_clients;
++    bool created, wanted, stopping, restart, reported, secured, hidden, isolated, group_installed, beacons_due;
++    ubyte[client_slots / 8 + 1] sleeping;
++    uint beacons;
++    WpaApAuthenticator authenticator;
++
++    const(char)[] ssid() const return => cast(const(char)[])name[0 .. name_length];
+ }
+ 
+ struct Port
+@@ -298,8 +341,8 @@
+     WifiMode mode;
+     ubyte index, channel, fixed_channel, power, failures;
+     bool opened, closing, started, ready, station_announced;
+-    Link[3] links;
+-    ubyte[6][2] macs;
++    Link[radio_links] links;
++    ubyte[6][radio_links] macs;
+     ubyte[528] owners;
+     Ability own;
+     WifiBandwidth ap_width, station_width, width_limit;
+@@ -307,24 +350,20 @@
+     WifiRegion region;
+     MonoTime next_refusal;
+     bool region_known;
+-    ReorderWindow[no_tid][wifi_max_ap_clients + 1] windows;
++    ReorderWindow[no_tid][client_slots + 1] windows;
+     ubyte passing;
+     bool passing_plain;
+     ushort sequence;
+ 
+-    // Access point
+-    ubyte[32] ap_name;
+-    ubyte ap_length, ap_channel, max_clients, ap_current;
+-    bool ap_wanted, ap_restart, ap_reported, ap_secured, ap_hidden, ap_isolated, group_installed, beacons_due;
+-    ubyte[8] sleeping;
+-    uint beacons;
+-    Client[wifi_max_ap_clients] clients;
+-    WpaApAuthenticator authenticator;
++    // Access points, which share the channel and the client table
++    AccessPoint[wifi_max_aps] aps;
++    Client[client_slots] clients;
++    ubyte ap_channel, ap_current, serving;
+ 
+     // Station
+     Station station;
+     ubyte[32] network;
+-    char[64] password;
++    char[64] password = 0;
+     ubyte network_length, password_length, attempts;
+     bool join_wanted, derived, report_loss, station_peer_gone;
+     ubyte station_peers;
+@@ -373,14 +412,18 @@
+         channel = cfg.channel;
+         failures = 0;
+         retry_at = MonoTime.init;
+-        max_clients = wifi_default_ap_clients;
+         set_power(cfg.tx_power);
+         wifi_hw_get_mac(port, WifiVif.sta, macs[station_link]);
+-        wifi_hw_get_mac(port, WifiVif.ap, macs[ap_link]);
+-        authenticator.hooks.send_eapol = &ap_send_key;
+-        authenticator.hooks.install_pairwise_key = &ap_install_pair;
+-        authenticator.hooks.install_group_key = &ap_install_group;
+-        authenticator.hooks.handshake_complete = &ap_handshake;
++        macs[monitor_link] = macs[station_link];
++        foreach (i, ref ap; aps)
++        {
++            wifi_hw_get_mac(port, cast(WifiVif)(WifiVif.ap + i), macs[ap_link(i)]);
++            ap.max_clients = wifi_default_ap_clients;
++            ap.authenticator.hooks.send_eapol = &ap_send_key;
++            ap.authenticator.hooks.install_pairwise_key = &ap_install_pair;
++            ap.authenticator.hooks.install_group_key = &ap_install_group;
++            ap.authenticator.hooks.handshake_complete = &ap_handshake;
++        }
+         supplicant.hooks.send_eapol = &station_send_key;
+         supplicant.hooks.install_pairwise_key = &station_install_pair;
+         supplicant.hooks.install_group_key = &station_install_group;
+@@ -396,14 +439,17 @@
+         assert(radio.settled);
+         deadline = MonoTime.init;
+         forget();
+-        ap_wanted = join_wanted = started = false;
++        foreach (ref ap; aps)
++            ap.wanted = false;
++        join_wanted = started = false;
+     }
+ 
+     void set_mode(WifiMode value)
+     {
+         mode = value;
+         if (!runs_ap)
+-            ap_wanted = false;
++            foreach (ref ap; aps)
++                ap.wanted = false;
+         if (!runs_station)
+             abandon();
+     }
+@@ -494,6 +540,8 @@
+         else if (was_ready)
+             irq_line_disable(interrupt_line + index);
+         deadline = now + msecs(delay ? delay : 1);
++        if (station == Station.connected && announcements && announce_at < deadline)
++            deadline = announce_at;
+         return station == Station.deriving || (running && radio.unfinished);
+     }
+ 
+@@ -510,31 +558,36 @@
+     // Drops everything that lived in the radio.
+     void forget()
+     {
+-        const lost_station = station > Station.deriving && report_loss, lost_ap = ap_wanted && ap_reported, lost_scan = scan != Scan.none && !scan_joining;
++        const lost_station = station > Station.deriving && report_loss, lost_scan = scan != Scan.none && !scan_joining;
+         ready = monitor_created = monitor_raised = false;
+         if (station == Station.deriving)
+             join_wanted = true;
+         links[] = Link.down;
+         owners[] = 0;
++        routes.clear();
++        end_four();
+         foreach (ref peer; windows)
+             peer[] = ReorderWindow.init;
+         foreach (ref client; clients)
+         {
+             const gone = client.state == ClientState.open;
+-            authenticator.station_leave(client.mac);
++            aps[client.ap].authenticator.station_leave(client.mac);
+             const mac = client.mac;
+             client = Client.init;
+             if (gone)
+                 report(WifiEvent.ap_sta_disconnected, mac.ptr);
+         }
+-        beacons_due = group_installed = ap_reported = false;
+         station = Station.idle;
+         station_peers = 0;
+         scan = Scan.none;
+-        if (lost_ap)
+-        {
+-            ap_wanted = false;
+-            report(WifiEvent.ap_stopped);
++        foreach (i, ref ap; aps)
++        {
++            const lost = ap.stopping || (ap.wanted && ap.reported);
++            ap.created = ap.beacons_due = ap.group_installed = ap.reported = ap.stopping = false;
++            if (!lost)
++                continue;
++            ap.wanted = false;
++            report_ap(WifiEvent.ap_stopped, i);
+         }
+         if (lost_station)
+             disconnected("Radio restarted", 1);
+@@ -595,15 +648,6 @@
+         radio.command(Command.scan_channels, list[0 .. 1 + i * 6]);
+ 
+         create_link(station_link, 2, macs[station_link]);
+-        create_link(ap_link, 1, macs[ap_link]);
+-        peer_command(Command.create_peer, ap_link, macs[ap_link], 0);
+-        static immutable uint[2][7] ap_settings = [[3, 100], [13, 1], [40, 60], [41, 90], [42, 120], [34, streams], [50, 2]];
+-        foreach (ref setting; ap_settings)
+-            link_parameter(ap_link, setting[0], setting[1]);
+-        // Nobody acknowledges a broadcast, so they go at the slowest rate: 1 Mbps, or 6 at 5 GHz.
+-        const uint slowest = index ? 0x03 : 0x43;
+-        link_parameter(ap_link, 35, slowest);
+-        link_parameter(ap_link, 36, slowest);
+         link_parameter(station_link, 34, streams);
+         link_parameter(station_link, 50, 2);
+         const uint[2] awake = [station_link, 0];
+@@ -624,7 +668,8 @@
+         }
+         step_scan(now);
+         step_station(now);
+-        step_ap(now);
++        foreach (i; 0 .. aps.length)
++            step_ap(i, now);
+         step_monitor();
+         step_windows(now);
+         if (failures && now - ready_since > seconds(60))
+@@ -639,10 +684,25 @@
+         radio.command(Command.create, words);
+     }
+ 
++    void create_ap(size_t ap)
++    {
++        const link = ap_link(ap);
++        create_link(link, 1, macs[link]);
++        peer_command(Command.create_peer, link, macs[link], 0);
++        static immutable uint[2][7] settings = [[3, 100], [13, 1], [40, 60], [41, 90], [42, 120], [34, streams], [50, 2]];
++        foreach (ref setting; settings)
++            link_parameter(link, setting[0], setting[1]);
++        // Nobody acknowledges a broadcast, so they go at the slowest rate: 1 Mbps, or 6 at 5 GHz.
++        const uint slowest = index ? 0x03 : 0x43;
++        link_parameter(link, 35, slowest);
++        link_parameter(link, 36, slowest);
++        aps[ap].created = true;
++    }
++
+     void start_link(uint link, ubyte number, WifiBandwidth width, bool modern, scope const(ubyte)[] name = null, bool hidden = false)
+     {
+-        const centre = link == station_link ? station_centre : link == ap_link ? ap_centre : number;
+-        const limit = link_limit(region, index, number, width, link == ap_link, centre);
++        const centre = link == station_link ? station_centre : is_ap(link) ? ap_centre : monitor_centre;
++        const limit = link_limit(region, index, number, width, is_ap(link), centre);
+         if (!limit)
+         {
+             links[link] = Link.refused;
+@@ -656,7 +716,7 @@
+         words[4] = most << 8 | most << 16;
+         words[5] = most << 8;
+         words[6] = link;
+-        if (link == ap_link)
++        if (is_ap(link))
+         {
+             words[8] = 100;
+             words[9] = 1;
+@@ -865,7 +925,7 @@
+         frame[12] = 0x88;
+         frame[13] = 0x8e;
+         frame[14 .. 14 + payload.length] = payload[];
+-        const client = link == ap_link ? find_client(to[]) : null;
++        const client = is_ap(link) ? find_client(to[], ap_of(link)) : null;
+         const wmm = link == station_link ? bss.ability.wmm : client && client.ability.wmm;
+         return radio.transmit(link, frame[0 .. 14 + payload.length], Encapsulation.ethernet, plain, wmm && !plain ? 7 : 16) >= 0;
+     }
+@@ -1019,6 +1079,7 @@
+         network_length = cast(ubyte)cfg.ssid.length;
+         password[0 .. cfg.password.length] = cfg.password;
+         password_length = cast(ubyte)cfg.password.length;
++        station_four = cfg.four_address;
+         wanted_bssid = cfg.bssid;
+         WifiStaConfig kept;
+         kept.ssid = cast(const(char)[])network[0 .. network_length];
+@@ -1084,9 +1145,10 @@
+ 
+         case Station.clearing:
+             const elsewhere = ap_current != bss.channel || ap_width != station_width || ap_centre != station_centre;
+-            if (links[ap_link] == Link.up && elsewhere)
+-                stop_ap();
+-            if (links_moving || (links[ap_link] == Link.up && elsewhere) || links[monitor_link] == Link.up)
++            foreach (i; 0 .. aps.length)
++                if (links[ap_link(i)] == Link.up && elsewhere)
++                    stop_ap(i);
++            if (links_moving || (ap_up && elsewhere) || links[monitor_link] == Link.up)
+                 return;
+             station = Station.starting;
+             station_deadline = now + seconds(3);
+@@ -1134,6 +1196,8 @@
+         case Station.connected:
+             if (now - last_heard > seconds(6))
+                 fail_station("Access point stopped transmitting");
++            else
++                step_four(now);
+             return;
+ 
+         case Station.leaving:
+@@ -1175,6 +1239,7 @@
+ 
+     void leave_network()
+     {
++        end_four();
+         if (!running)
+         {
+             station = Station.idle;
+@@ -1242,7 +1307,7 @@
+         heard = Heard.init;
+         group_number = 0;
+         group_changed = false;
+-        group_sequence = ushort.max;
++        group_sequence = 0;
+         last_heard = getTime();
+         station_deadline = last_heard + seconds(10);
+         if (!password_length)
+@@ -1257,15 +1322,45 @@
+         authorise(station_link, bss.bssid);
+         station = Station.connected;
+         last_heard = getTime();
++        begin_four(last_heard);
+         report(WifiEvent.sta_connected);
+     }
+ 
+-    // ---- access point ----
+-
+-    bool configure_ap(ref const WifiApConfig cfg)
+-    {
++    // ---- access points ----
++
++    bool ap_up() const
++    {
++        foreach (link; links[first_ap_link .. $])
++            if (link == Link.up)
++                return true;
++        return false;
++    }
++
++    // The shared WPA code calls back without saying which access point it serves.
++    ref WpaApAuthenticator login(size_t ap) return
++    {
++        serving = cast(ubyte)ap;
++        return aps[ap].authenticator;
++    }
++
++    void report_ap(WifiEvent event, size_t ap)
++    {
++        const vif = cast(WifiVif)(WifiVif.ap + ap);
++        report(event, &vif);
++    }
++
++    bool configure_ap(int which, ref const WifiApConfig cfg)
++    {
++        if (which < 0 || which >= aps.length || aps[which].stopping)
++            return false;
++        auto ap = &aps[which];
++        const link = ap_link(which);
++        bool other;
++        foreach (i, ref a; aps)
++            other |= i != which && a.wanted;
+         const secured = cfg.auth == WifiAuth.wpa2_psk;
+-        const ubyte number = cfg.channel ? cfg.channel : fixed_channel ? fixed_channel : index ? 36 : 1;
++        // All access points use one channel, and the first to be set up chooses it.
++        const ubyte number = other ? ap_channel : cfg.channel ? cfg.channel : fixed_channel ? fixed_channel : index ? 36 : 1;
+         if (!runs_ap || !cfg.ssid.length || cfg.ssid.length > 32 || (!secured && cfg.auth != WifiAuth.open))
+             return false;
+         if (secured && (cfg.password.length < 8 || cfg.password.length > 63))
+@@ -1275,50 +1370,65 @@
+             log_warning("wifi", "radio ", index, " may not start an access point on channel ", number, region_known ? " in this country" : " until its country is set");
+             return false;
+         }
+-        if (secured && !authenticator.configure(cfg.password, cfg.ssid, macs[ap_link], wpa2_psk_ccmp_rsn_ie[]).succeeded)
++        if (secured && !ap.authenticator.configure(cfg.password, cfg.ssid, macs[link], wpa2_psk_ccmp_rsn_ie[]).succeeded)
+             return false;
+-        ap_name[0 .. cfg.ssid.length] = cast(const(ubyte)[])cfg.ssid;
+-        ap_length = cast(ubyte)cfg.ssid.length;
++        ap.name[0 .. cfg.ssid.length] = cast(const(ubyte)[])cfg.ssid;
++        ap.name_length = cast(ubyte)cfg.ssid.length;
+         ap_channel = number;
+-        ap_secured = secured;
+-        ap_hidden = cfg.hidden;
+-        ap_isolated = cfg.client_isolation;
+-        max_clients = cfg.max_clients < wifi_max_ap_clients ? cfg.max_clients : wifi_max_ap_clients;
+-        ap_wanted = true;
+-        ap_restart = links[ap_link] != Link.down;
+-        ap_reported = false;
++        ap.secured = secured;
++        ap.hidden = cfg.hidden;
++        ap.isolated = cfg.client_isolation;
++        ap.max_clients = cfg.max_clients < wifi_max_ap_clients ? cfg.max_clients : wifi_max_ap_clients;
++        ap.wanted = true;
++        ap.restart = links[link] != Link.down;
++        ap.reported = false;
+         return true;
+     }
+ 
+-    void step_ap(MonoTime now)
+-    {
++    void step_ap(size_t which, MonoTime now)
++    {
++        auto ap = &aps[which];
++        const link = ap_link(which);
+         bool leaving;
+-        foreach (i, ref client; clients)
+-        {
++        foreach (ref client; clients)
++        {
++            if (client.ap != which)
++                continue;
+             step_client(client, now);
+             leaving |= client.state != ClientState.free;
+         }
+-        final switch (links[ap_link])
++        final switch (links[link])
+         {
+         case Link.down:
+-            ap_restart = false;
++            ap.restart = false;
++            if (ap.stopping && !leaving)
++            {
++                ap.stopping = false;
++                report_ap(WifiEvent.ap_stopped, which);
++                return;
++            }
+             const joining = station >= Station.clearing && station != Station.connected;
+-            if (!ap_wanted || leaving || joining || scan != Scan.none || links_moving || links[monitor_link] == Link.up)
+-                return;
+-            ap_current = station == Station.connected ? bss.channel : ap_channel;
+-            ap_width = station == Station.connected ? station_width : fit_width(ap_channel, width_limit);
+-            while (station != Station.connected && ap_width > WifiBandwidth.bw_20mhz && !link_limit(region, index, ap_current, ap_width, true))
+-                --ap_width;
+-            ap_centre = station == Station.connected ? station_centre : centre_channel(ap_current, ap_width);
+-            if (!link_limit(region, index, ap_current, ap_width, true, ap_centre) || (ap_secured && !authenticator.renew_group_key()))
+-            {
+-                ap_wanted = false;
+-                report(WifiEvent.ap_stopped);
+-                return;
+-            }
+-            group_installed = false;
+-            sleeping[] = 0;
+-            start_link(ap_link, ap_current, ap_width, true, ap_name[0 .. ap_length], ap_hidden);
++            if (!ap.wanted || leaving || joining || scan != Scan.none || links_moving || links[monitor_link] == Link.up)
++                return;
++            if (!ap_up)
++            {
++                ap_current = station == Station.connected ? bss.channel : ap_channel;
++                ap_width = station == Station.connected ? station_width : fit_width(ap_channel, width_limit);
++                while (station != Station.connected && ap_width > WifiBandwidth.bw_20mhz && !link_limit(region, index, ap_current, ap_width, true))
++                    --ap_width;
++                ap_centre = station == Station.connected ? station_centre : centre_channel(ap_current, ap_width);
++            }
++            if (!link_limit(region, index, ap_current, ap_width, true, ap_centre) || (ap.secured && !ap.authenticator.renew_group_key()))
++            {
++                ap.wanted = false;
++                report_ap(WifiEvent.ap_stopped, which);
++                return;
++            }
++            ap.group_installed = false;
++            ap.sleeping[] = 0;
++            if (!ap.created)
++                create_ap(which);
++            start_link(link, ap_current, ap_width, true, ap.name[0 .. ap.name_length], ap.hidden);
+             return;
+ 
+         case Link.starting:
+@@ -1326,49 +1436,53 @@
+             return;
+ 
+         case Link.refused:
+-            links[ap_link] = Link.down;
+-            ap_wanted = false;
+-            report(WifiEvent.ap_stopped);
++            links[link] = Link.down;
++            if (!ap.wanted)
++                return;
++            ap.wanted = false;
++            report_ap(WifiEvent.ap_stopped, which);
+             return;
+ 
+         case Link.up:
+-            if (!ap_wanted || ap_restart)
+-                return stop_ap();
+-            if (!beacons_due)
+-            {
+-                beacons_due = true;
++            if (!ap.wanted || ap.restart)
++                return stop_ap(which);
++            if (!ap.beacons_due)
++            {
++                ap.beacons_due = true;
+                 channel = ap_current;
+-                link_parameter(ap_link, 7, index ? 2 : 1);
+-                raise_link(ap_link, 0, macs[ap_link]);
+-            }
+-            if (!ap_reported)
+-            {
+-                ap_reported = true;
+-                report(WifiEvent.ap_started);
+-            }
+-            if (ap_secured)
+-                authenticator.tick((now - MonoTime.init).as!"usecs");
+-            return;
+-        }
+-    }
+-
+-    void stop_ap()
+-    {
+-        beacons_due = false;
++                link_parameter(link, 7, index ? 2 : 1);
++                raise_link(link, 0, macs[link]);
++            }
++            if (!ap.reported)
++            {
++                ap.reported = true;
++                report_ap(WifiEvent.ap_started, which);
++            }
++            if (ap.secured)
++                login(which).tick((now - MonoTime.init).as!"usecs");
++            return;
++        }
++    }
++
++    void stop_ap(size_t which)
++    {
++        aps[which].beacons_due = false;
+         foreach (ref client; clients)
+         {
++            if (client.ap != which)
++                continue;
+             client.rejoin = false;
+             dismiss(client);
+         }
+-        lower_link(ap_link);
+-        stop_link(ap_link);
+-    }
+-
+-    Client* find_client(scope const(ubyte)[] mac)
++        lower_link(ap_link(which));
++        stop_link(ap_link(which));
++    }
++
++    Client* find_client(scope const(ubyte)[] mac, size_t ap)
+     {
+         foreach (ref client; clients)
+         {
+-            if (client.state != ClientState.free && client.mac[] == mac)
++            if (client.state != ClientState.free && client.ap == ap && client.mac[] == mac)
+                 return &client;
+         }
+         return null;
+@@ -1394,7 +1508,7 @@
+             // The firmware confirms with an unmap, so an address it never mapped just waits a moment.
+             if (!client.unmapped && now + msecs(2900) < client.deadline)
+                 return;
+-            const again = client.rejoin && links[ap_link] == Link.up;
++            const again = client.rejoin && links[ap_link(client.ap)] == Link.up;
+             if (again)
+                 admit(client);
+             else
+@@ -1407,27 +1521,29 @@
+ 
+     void admit(ref Client client)
+     {
++        routes.leave(slot(client));
+         client.state = ClientState.mapping;
+-        client.rejoin = client.evict = false;
++        client.rejoin = client.evict = client.moved = false;
+         client.heard = Heard.init;
+         client.response = 0;
+         client.unheard = 0;
+         client.deadline = getTime() + seconds(2);
+-        peer_command(Command.create_peer, ap_link, client.mac, 0);
++        peer_command(Command.create_peer, ap_link(client.ap), client.mac, 0);
+     }
+ 
+     void dismiss(ref Client client)
+     {
+         if (client.state == ClientState.free || client.state == ClientState.leaving)
+             return;
++        routes.leave(slot(client));
+         const was_open = client.state == ClientState.open;
+         client.response = 0;
+         client.unheard = 0;
+-        if (client.state >= ClientState.answering && !client.rejoin)
+-            client.response = cast(ushort)(send_away(client.mac, 1) + 1);
++        if (client.state >= ClientState.answering && !client.rejoin && !client.moved)
++            client.response = cast(ushort)(send_away(client.ap, client.mac, 1) + 1);
+         drop_windows(number_of(client));
+-        authenticator.station_leave(client.mac);
+-        remove_peer(ap_link, client.mac);
++        aps[client.ap].authenticator.station_leave(client.mac);
++        remove_peer(ap_link(client.ap), client.mac);
+         client.state = ClientState.leaving;
+         client.evict = client.unmapped = false;
+         client.deadline = getTime() + seconds(3);
+@@ -1435,26 +1551,34 @@
+             report(WifiEvent.ap_sta_disconnected, client.mac.ptr);
+     }
+ 
+-    int send_away(ref const ubyte[6] mac, ushort reason)
++    int send_away(size_t ap, ref const ubyte[6] mac, ushort reason)
+     {
+         ubyte[32] frame = void;
+-        return send_management(ap_link, frame[0 .. build_leave(frame[], Subtype.deauth, mac, macs[ap_link], macs[ap_link], reason)]);
++        const link = ap_link(ap);
++        return send_management(link, frame[0 .. build_leave(frame[], Subtype.deauth, mac, macs[link], macs[link], reason)]);
+     }
+ 
+     // A client that missed being dismissed would otherwise go on sending into nothing.
+-    void turn_away(const(ubyte)[] frame)
++    void turn_away()
+     {
+         const now = getTime();
+-        if (frame.length < 14 || frame[6] & 1 || now < next_refusal || find_client(frame[6 .. 12]))
+-            return;
+-        next_refusal = now + msecs(100);
+-        const ubyte[6] mac = frame[6 .. 12];
+-        send_away(mac, 7);
++        if (now < next_refusal || (original[0] & 0x0c) != 8 || original[10] & 1)
++            return;
++        foreach (i; 0 .. aps.length)
++        {
++            const link = ap_link(i);
++            if (links[link] != Link.up || original[4 .. 10] != macs[link] || find_client(original[10 .. 16], i))
++                continue;
++            next_refusal = now + msecs(100);
++            const ubyte[6] mac = original[10 .. 16];
++            send_away(i, mac, 7);
++            return;
++        }
+     }
+ 
+     void answer(ref Client client)
+     {
+-        associate(ap_link, client.mac, number_of(client), client.capability, client.rates[0 .. client.rate_count], client.ability, ap_width, ap_secured);
++        associate(ap_link(client.ap), client.mac, number_of(client), client.capability, client.rates[0 .. client.rate_count], client.ability, ap_width, aps[client.ap].secured);
+         client.state = ClientState.answering;
+         client.deadline = getTime() + seconds(2);
+         accept(client);
+@@ -1462,32 +1586,37 @@
+ 
+     void accept(ref Client client)
+     {
+-        const slot = respond(client.mac, client.again, 0, cast(ushort)number_of(client), client.ability);
++        const slot = respond(client.ap, client.mac, client.again, 0, cast(ushort)number_of(client), client.ability);
+         client.response = cast(ushort)(slot + 1);
+     }
+ 
+-    int respond(ref const ubyte[6] to, bool again, ushort status, ushort id, Ability peer = Ability.init)
++    int respond(size_t ap, ref const ubyte[6] to, bool again, ushort status, ushort id, Ability peer = Ability.init)
+     {
+         ubyte[256] frame = void;
+-        size_t size = build_assoc_response(frame[], again, to, macs[ap_link], ap_secured, index != 0, status, id);
++        size_t size = build_assoc_response(frame[], again, to, macs[ap_link(ap)], aps[ap].secured, index != 0, status, id);
+         if (peer.ht || peer.wmm)
+             size = put_abilities(frame[], size, true, peer);
+-        return send_management(ap_link, frame[0 .. size]);
+-    }
+-
+-    void handle_association(scope const(ubyte)[] frame)
++        return send_management(ap_link(ap), frame[0 .. size]);
++    }
++
++    void handle_association(size_t ap, scope const(ubyte)[] frame)
+     {
+         AssocRequest request;
+         const ubyte[6] from = frame[10 .. 16];
+         const again = frame[0] == Subtype.reassoc_request;
+-        if (!parse_assoc_request(frame, request) || request.ssid != ap_name[0 .. ap_length])
+-            return;
+-        if (ap_secured && !request.wpa2_psk)
+-        {
+-            respond(from, again, 43, 0);
+-            return;
+-        }
+-        auto client = find_client(from[]);
++        if (!parse_assoc_request(frame, request) || request.ssid != aps[ap].name[0 .. aps[ap].name_length])
++            return;
++        if (aps[ap].secured && !request.wpa2_psk)
++        {
++            respond(ap, from, again, 43, 0);
++            return;
++        }
++        // A client that changes from one access point to the other has already left the first.
++        foreach (i; 0 .. aps.length)
++            if (i != ap)
++                if (auto before = find_client(from[], i))
++                    before.moved = before.evict = true;
++        auto client = find_client(from[], ap);
+         if (client && (client.state == ClientState.mapping || client.state == ClientState.answering))
+             return;
+         // A client that tired of waiting asked twice, and the answer to its first request has reached it since.
+@@ -1499,16 +1628,17 @@
+             foreach (ref candidate; clients)
+             {
+                 if (candidate.state != ClientState.free)
+-                    ++used;
++                    used += candidate.ap == ap;
+                 else if (!client)
+                     client = &candidate;
+             }
+-            if (!client || used >= max_clients)
+-            {
+-                respond(from, again, 17, 0);
++            if (!client || used >= aps[ap].max_clients)
++            {
++                respond(ap, from, again, 17, 0);
+                 return;
+             }
+             client.mac = from;
++            client.ap = cast(ubyte)ap;
+         }
+         client.again = again;
+         client.rates = request.rates;
+@@ -1522,24 +1652,25 @@
+         client.rejoin = true;
+     }
+ 
+-    void handle_ap_management(scope const(ubyte)[] frame)
+-    {
++    void handle_ap_management(size_t ap, scope const(ubyte)[] frame)
++    {
++        const link = ap_link(ap);
+         const ubyte[6] from = frame[10 .. 16];
+         ubyte[256] reply = void;
+         if (frame[0] == Subtype.probe_request)
+         {
+-            const name = cast(const(char)[])ap_name[0 .. ap_length];
+-            if (!matches_ap_probe(frame, name, ap_hidden) || radio.transmit_pending > 32)
+-                return;
+-            size_t size = build_beacon_head(reply[], macs[ap_link], name, ap_current, ap_secured);
+-            size += build_beacon_tail(reply[size .. $], ap_secured, index != 0);
++            const name = aps[ap].ssid;
++            if (!matches_ap_probe(frame, name, aps[ap].hidden) || radio.transmit_pending > 32)
++                return;
++            size_t size = build_beacon_head(reply[], macs[link], name, ap_current, aps[ap].secured);
++            size += build_beacon_tail(reply[size .. $], aps[ap].secured, index != 0);
+             size = put_abilities(reply[], size, true, own);
+             reply[0] = Subtype.probe_response;
+             reply[4 .. 10] = from;
+-            send_management(ap_link, reply[0 .. size]);
+-            return;
+-        }
+-        if (frame[4 .. 10] != macs[ap_link] || frame[16 .. 22] != macs[ap_link] || from[0] & 1)
++            send_management(link, reply[0 .. size]);
++            return;
++        }
++        if (frame[4 .. 10] != macs[link] || frame[16 .. 22] != macs[link] || from[0] & 1)
+             return;
+         switch (frame[0])
+         {
+@@ -1547,18 +1678,18 @@
+             if (frame.length < 30 || frame[26] != 1 || frame[27])
+                 return;
+             const open_system = !frame[24] && !frame[25];
+-            const size = build_auth(reply[], from, macs[ap_link], macs[ap_link], 2, open_system ? 0 : 13);
++            const size = build_auth(reply[], from, macs[link], macs[link], 2, open_system ? 0 : 13);
+             reply[24] = frame[24];
+             reply[25] = frame[25];
+-            send_management(ap_link, reply[0 .. size]);
++            send_management(link, reply[0 .. size]);
+             break;
+         case Subtype.assoc_request:
+         case Subtype.reassoc_request:
+-            handle_association(frame);
++            handle_association(ap, frame);
+             break;
+         case Subtype.deauth:
+         case Subtype.disassoc:
+-            if (auto client = find_client(from[]))
++            if (auto client = find_client(from[], ap))
+             {
+                 client.rejoin = false;
+                 client.evict = true;
+@@ -1605,43 +1736,59 @@
+         }
+     }
+ 
+-    void send_beacon(scope const(uint)[] words)
+-    {
+-        if (words.length >= 22 && words[20])
+-        {
+-            foreach (i, ref b; sleeping)
+-                b = cast(ubyte)(words[3 + i / 4] >> i % 4 * 8);
+-        }
+-        const group = words.length > 2 && words[2];
++    // The words say which clients of this access point sleep while the radio holds frames for them.
++    void send_beacon(size_t which, scope const(uint)[] words)
++    {
++        auto ap = &aps[which];
++        const link = ap_link(which);
++        if (words.length >= 21 && words[19])
++        {
++            foreach (i, ref b; ap.sleeping)
++                b = cast(ubyte)(words[2 + i / 4] >> i % 4 * 8);
++        }
++        const group = words.length > 1 && words[1];
+         ubyte[512] frame = void;
+-        size_t size = build_beacon_head(frame[], macs[ap_link], cast(const(char)[])ap_name[0 .. ap_hidden ? 0 : ap_length], ap_current, ap_secured);
+-        const number = beacons++ << 4;
++        size_t size = build_beacon_head(frame[], macs[link], ap.hidden ? null : ap.ssid, ap_current, ap.secured);
++        const number = ap.beacons++ << 4;
+         frame[22] = cast(ubyte)number;
+         frame[23] = cast(ubyte)(number >> 8);
+-        const ubyte[7] traffic = [5, 5, 0, 1, group ? 1 : 0, sleeping[0], sleeping[1]];
+-        frame[size .. size + traffic.length] = traffic;
+-        size += traffic.length;
+-        size += build_beacon_tail(frame[size .. $], ap_secured, index != 0);
++        size_t last = ap.sleeping.length;
++        while (last > 1 && !ap.sleeping[last - 1])
++            --last;
++        const ubyte[5] traffic = [5, cast(ubyte)(3 + last), 0, 1, group ? 1 : 0];
++        frame[size .. size + 5] = traffic;
++        frame[size + 5 .. size + 5 + last] = ap.sleeping[0 .. last];
++        size += 5 + last;
++        size += build_beacon_tail(frame[size .. $], ap.secured, index != 0);
+         size = put_abilities(frame[], size, true, own);
+-        radio.beacon(ap_link, frame[0 .. size], group);
++        radio.beacon(link, frame[0 .. size], group);
+     }
+ 
+     // ---- monitor ----
+ 
++    // Capture follows the channel of a running link, and steps aside while another link starts or moves.
+     void step_monitor()
+     {
+-        const wanted = opened && mode == WifiMode.monitor;
+-        const ubyte number = fixed_channel ? fixed_channel : index ? 36 : 1;
++        const ap = ap_up, joined = links[station_link] == Link.up;
++        bool moving = station > Station.finding && station != Station.connected;
++        foreach (i, ref a; aps)
++            moving |= a.wanted && (links[ap_link(i)] != Link.up || a.restart);
++        const wanted = opened && !moving && (mode == WifiMode.monitor || (on_raw && mode != WifiMode.none));
++        const ubyte number = ap ? ap_current : joined ? bss.channel : fixed_channel ? fixed_channel : index ? 36 : 1;
++        const width = ap ? ap_width : joined ? station_width : WifiBandwidth.bw_20mhz;
++        const ubyte centre = ap ? ap_centre : joined ? station_centre : number;
+         final switch (links[monitor_link])
+         {
+         case Link.down:
+-            if (!wanted || links_moving || links[ap_link] == Link.up || links[station_link] == Link.up || station > Station.deriving || scan != Scan.none)
++            if (!wanted || links_moving || station == Station.finding || scan != Scan.none)
+                 return;
+             if (!monitor_created)
+                 create_link(monitor_link, 4, macs[station_link]);
+             monitor_created = true;
+             monitor_channel = number;
+-            start_link(monitor_link, number, WifiBandwidth.bw_20mhz, false);
++            monitor_width = width;
++            monitor_centre = centre;
++            start_link(monitor_link, number, width, ap || (joined && bss.ability.ht));
+             return;
+         case Link.up:
+             if (!monitor_raised)
+@@ -1650,7 +1797,7 @@
+                 channel = number;
+                 raise_link(monitor_link, 0, macs[station_link]);
+             }
+-            if (!wanted || monitor_channel != number)
++            if (!wanted || monitor_channel != number || monitor_width != width || monitor_centre != centre)
+             {
+                 monitor_raised = false;
+                 lower_link(monitor_link);
+@@ -1659,7 +1806,8 @@
+             return;
+         case Link.refused:
+             links[monitor_link] = Link.down;
+-            fixed_channel = 0;
++            if (!ap && !joined)
++                fixed_channel = 0;
+             return;
+         case Link.starting:
+         case Link.stopping:
+@@ -1668,7 +1816,8 @@
+     }
+ 
+     bool monitor_created, monitor_raised;
+-    ubyte monitor_channel;
++    ubyte monitor_channel, monitor_centre;
++    WifiBandwidth monitor_width;
+ 
+     // ---- from the radio ----
+ 
+@@ -1692,14 +1841,28 @@
+             if (words.length < 2)
+                 break;
+             const mac = (cast(const(ubyte)*)words.ptr)[0 .. 6];
+-            if (auto client = find_client(mac))
+-                client.evict = true;
+-            else if (station == Station.connected && bss.bssid == mac)
++            bool known;
++            foreach (i; 0 .. aps.length)
++            {
++                if (auto client = find_client(mac, i))
++                    known = client.evict = true;
++            }
++            if (!known && station == Station.connected && bss.bssid == mac)
+                 fail_station("Access point stopped answering");
+             break;
+         case 0x9009:
+-            if (beacons_due && words.length && words[0] & 1u << ap_link)
+-                send_beacon(words);
++            // One block for each link that is due, in link order.
++            enum size_t block = 26;
++            size_t at = 1;
++            foreach (uint link; 0 .. words.length ? 32 : 0)
++            {
++                if (!(words[0] & 1u << link))
++                    continue;
++                const end = at + block < words.length ? at + block : words.length;
++                if (is_ap(link) && aps[ap_of(link)].beacons_due)
++                    send_beacon(ap_of(link), at < end ? words[at .. end] : null);
++                at += block;
++            }
+             break;
+         case 0x900b:
+             if (words.length > 7)
+@@ -1746,8 +1909,9 @@
+             }
+             return;
+         }
+-        if (beacons_due)
+-            handle_ap_management(frame);
++        foreach (i, ref ap; aps)
++            if (ap.beacons_due)
++                handle_ap_management(i, frame);
+         if (station >= Station.authenticating && station <= Station.connected && frame[10 .. 16] == bss.bssid && frame[16 .. 22] == bss.bssid)
+             handle_station_management(frame);
+     }
+@@ -1756,9 +1920,9 @@
+     {
+         if (peer >= owners.length)
+             return;
+-        if (link == ap_link)
+-        {
+-            auto client = find_client(mac);
++        if (is_ap(link))
++        {
++            auto client = find_client(mac, ap_of(link));
+             if (!client)
+                 return;
+             const owner = cast(ubyte)number_of(*client);
+@@ -1801,7 +1965,7 @@
+             if (client.state == ClientState.leaving)
+             {
+                 if (status && !client.rejoin && ++client.unheard < 4)
+-                    client.response = cast(ushort)(send_away(client.mac, 1) + 1);
++                    client.response = cast(ushort)(send_away(client.ap, client.mac, 1) + 1);
+                 return;
+             }
+             if (client.state != ClientState.answering)
+@@ -1816,10 +1980,10 @@
+                 return;
+             }
+             client.deadline = getTime() + seconds(10);
+-            if (!ap_secured)
++            if (!aps[client.ap].secured)
+                 return welcome(client);
+             client.state = ClientState.keying;
+-            if (!authenticator.station_join(client.mac))
++            if (!login(client.ap).station_join(client.mac))
+                 client.evict = true;
+             return;
+         }
+@@ -1828,7 +1992,8 @@
+     void welcome(ref Client client)
+     {
+         client.state = ClientState.open;
+-        authorise(ap_link, client.mac);
++        routes.join(slot(client), client.ap, client.mac);
++        authorise(ap_link(client.ap), client.mac);
+         report(WifiEvent.ap_sta_connected, client.mac.ptr);
+     }
+ 
+@@ -1843,8 +2008,11 @@
+         const owner = !info.stranger && info.peer < owners.length ? owners[info.peer] : 0;
+         if (!owner)
+         {
+-            if (!info.group && links[ap_link] == Link.up && links[monitor_link] == Link.down)
+-                return radio.unpack(item, &turn_away);
++            if (!info.group && ap_up)
++            {
++                radio.header(item, original);
++                turn_away();
++            }
+             return radio.recycle(item);
+         }
+         passing = owner == station_owner ? 0 : owner;
+@@ -1919,7 +2087,7 @@
+     // Repeats and replays are judged once for the whole frame, in the order it takes its place.
+     void pass(ref const Received info, uint item)
+     {
+-        const secured = passing ? ap_secured : password_length != 0;
++        const secured = passing ? aps[clients[passing - 1].ap].secured : password_length != 0;
+         auto last = passing ? &clients[passing - 1].heard : &heard;
+         const group = !passing && info.group;
+         if (repeated(info, group ? group_sequence : last.sequence[info.tid]))
+@@ -1938,6 +2106,7 @@
+                 return radio.recycle(item);
+             *number = info.packet_number;
+         }
++        radio.header(item, original);
+         radio.unpack(item, &take);
+     }
+ 
+@@ -1965,53 +2134,174 @@
+ 
+     static bool repeated(ref const Received info, ref ushort last)
+     {
+-        if (info.retry && info.sequence == last)
++        const next = cast(ushort)(info.sequence + 1);
++        if (info.retry && next == last)
+             return true;
+-        last = info.sequence;
++        last = next;
+         return false;
+     }
+ 
++    bool station_four;
++    ubyte[32] original;
++
++    // Only the current MPDU may supply a four-address path. The receive
++    // descriptor survives until radio.unpack returns.
++    bool four_frame() const => (original[1] & 3) == 3;
++
++    bool send_four(uint link, scope const(ubyte)[] receiver, scope const(ubyte)[] frame, bool wmm)
++    {
++        import urt.driver.ipq4018.four : encode;
++        ubyte[1952] packet = void;
++        const size = encode(packet[], frame, receiver, macs[link][],
++                            is_ap(link) ? aps[ap_of(link)].secured : password_length != 0);
++        return size && radio.transmit(link, packet[0 .. size], Encapsulation.native, false,
++            wmm ? traffic_class(frame) : 16) >= 0;
++    }
++
++    import urt.driver.four_address : FourAddress, Route, announcement, is_announcement;
++    alias Table = FourAddress!client_slots;
++    Table routes;
++    bool confirmed;
++    ubyte announcements;
++    MonoTime announce_at;
++
++    ubyte slot(ref Client client) => cast(ubyte)(number_of(client) - 1);
++
++    void end_four()
++    {
++        confirmed = false;
++        announcements = 0;
++    }
++
++    void begin_four(MonoTime now)
++    {
++        end_four();
++        if (station_four)
++        {
++            announcements = 4;
++            announce_at = now;
++            step_four(now);
++        }
++    }
++
++    void step_four(MonoTime now)
++    {
++        if (!announcements || now < announce_at)
++            return;
++        --announcements;
++        announce_at = now + msecs(300);
++        auto frame = announcement(bss.bssid, macs[station_link]);
++        send_four(station_link, bss.bssid[], frame[], bss.ability.wmm);
++    }
++
++    bool forward_air(size_t ap, scope const(ubyte)[] frame, Route path, ubyte from)
++    {
++        const link = ap_link(ap);
++        bool sent = true;
++        foreach (i, ref client; clients)
++            if (path.bridges & (1u << i))
++                sent &= send_four(link, client.mac[], frame, client.ability.wmm);
++        if (!path.air)
++            return sent;
++        if (frame[0] & 1)
++        {
++            foreach (i, ref client; clients)
++                if (i != from && client.ap == ap && client.state == ClientState.open && !routes.bridges(cast(ubyte)i))
++                    return radio.transmit(link, frame, Encapsulation.ethernet) >= 0 && sent;
++            return sent;
++        }
++        // Do not queue an Ethernet unicast without an associated destination.
++        auto direct = find_client(frame[0 .. 6], ap);
++        if (!direct || direct.state != ClientState.open)
++            return sent;
++        return radio.transmit(link, frame, Encapsulation.ethernet, false,
++                              direct.ability.wmm ? traffic_class(frame) : 16) >= 0 && sent;
++    }
++
+     void receive_client(const(ubyte)[] frame, ref Client client)
+     {
+-        if (frame[6 .. 12] != client.mac || client.state < ClientState.keying || client.state > ClientState.open)
+-            return;
+-        if (ap_secured && is_key_frame(frame))
+-        {
+-            if (frame[0 .. 6] == macs[ap_link])
+-                authenticator.handle_eapol(client.mac, frame[14 .. $]);
+-            return;
+-        }
+-        if (client.state != ClientState.open)
+-            return;
+-        // Frames between two clients pass through here, because the firmware leaves them to the host.
+-        if (frame[0] & 1)
+-        {
+-            if (!ap_isolated)
+-                radio.transmit(ap_link, frame, Encapsulation.ethernet);
+-        }
+-        else if (auto other = find_client(frame[0 .. 6]))
+-        {
+-            if (!ap_isolated)
+-                send(WifiVif.ap, frame);
+-            return;
++        import urt.driver.ipq4018.four : matches;
++        if (client.state < ClientState.keying || client.state > ClientState.open)
++            return;
++        const from = slot(client), ap = client.ap;
++        const link = ap_link(ap);
++        ubyte[6] dest = frame[0 .. 6];
++        if (four_frame())
++        {
++            if (client.state != ClientState.open ||
++                !matches(original[], frame, macs[link][], client.mac[], aps[ap].secured))
++                return;
++            ubyte[6] source = frame[6 .. 12];
++            if (source != client.mac && (find_client(source[], ap) || source == macs[station_link]))
++                return;
++            routes.bridging(from);
++            if (is_announcement(frame))
++            {
++                if (dest == macs[link] && source == client.mac)
++                {
++                    auto reply = announcement(client.mac, macs[link]);
++                    send_four(link, client.mac[], reply[], client.ability.wmm);
++                }
++                return;
++            }
++            routes.learn(ap, from, source);
++        }
++        else
++        {
++            // A peer can still be waiting for our reply.
++            if (frame[6 .. 12] != client.mac)
++                return;
++            if (aps[ap].secured && is_key_frame(frame))
++            {
++                if (dest == macs[link])
++                    login(ap).handle_eapol(client.mac, frame[14 .. $]);
++                return;
++            }
++            if (client.state != ClientState.open)
++                return;
++        }
++        if (dest != macs[link])
++        {
++            const path = routes.route(ap, from, dest);
++            if (!aps[ap].isolated)
++                forward_air(ap, frame, path, from);
++            if (!path.host)
++                return;
+         }
+         if (on_receive)
+-            on_receive(Wifi(index), WifiVif.ap, frame);
++            on_receive(Wifi(index), cast(WifiVif)(WifiVif.ap + ap), frame);
+     }
+ 
+     void receive_station(const(ubyte)[] frame)
+     {
++        import urt.driver.ipq4018.four : matches;
+         if (station != Station.keying && station != Station.connected)
+             return;
+         const group = (frame[0] & 1) != 0, secured = password_length != 0;
+-        if (frame[6 .. 12] == macs[station_link] || (!group && frame[0 .. 6] != macs[station_link]))
+-            return;
+-        last_heard = getTime();
+-        if (secured && is_key_frame(frame))
+-        {
+-            if (!group)
+-                supplicant.receive_eapol(frame[14 .. $]);
+-            return;
++        if (four_frame())
++        {
++            if (!station_four || station != Station.connected ||
++                !matches(original[], frame, macs[station_link][], bss.bssid[], secured))
++                return;
++            confirmed = true;
++            announcements = 0;
++            last_heard = getTime();
++            if (is_announcement(frame))
++                return;
++        }
++        else
++        {
++            if (frame[6 .. 12] == macs[station_link] || (!group && frame[0 .. 6] != macs[station_link]))
++                return;
++            last_heard = getTime();
++            if (secured && is_key_frame(frame))
++            {
++                if (!group)
++                    supplicant.receive_eapol(frame[14 .. $]);
++                return;
++            }
++            if (group && confirmed)
++                return;
+         }
+         if (station == Station.connected && on_receive)
+             on_receive(Wifi(index), WifiVif.sta, frame);
+@@ -2022,28 +2312,27 @@
+         if (!running || frame.length < 14)
+             return false;
+         if (vif == WifiVif.sta)
+-            return station == Station.connected && radio.transmit(station_link, frame, Encapsulation.ethernet, false, bss.ability.wmm ? traffic_class(frame) : 16) >= 0;
+-        if (!beacons_due)
++        {
++            if (station != Station.connected)
++                return false;
++            if (station_four && !is_key_frame(frame) && (confirmed || frame[6 .. 12] != macs[station_link]))
++                return send_four(station_link, bss.bssid[], frame, bss.ability.wmm);
++            return radio.transmit(station_link, frame, Encapsulation.ethernet, false,
++                                  bss.ability.wmm ? traffic_class(frame) : 16) >= 0;
++        }
++        const ap = cast(ubyte)(vif - WifiVif.ap);
++        if (ap >= aps.length || !aps[ap].beacons_due)
+             return false;
+-        if (frame[0] & 1)
+-        {
+-            foreach (ref client; clients)
+-            {
+-                if (client.state == ClientState.open)
+-                    return radio.transmit(ap_link, frame, Encapsulation.ethernet) >= 0;
+-            }
+-            return true;
+-        }
+-        const client = find_client(frame[0 .. 6]);
+-        // A bridge floods frames for stations that are not here; those are not losses.
+-        if (!client)
+-            return true;
+-        return client.state == ClientState.open && radio.transmit(ap_link, frame, Encapsulation.ethernet, false, client.ability.wmm ? traffic_class(frame) : 16) >= 0;
++        if (is_key_frame(frame))
++            return forward_air(ap, frame, Route(0, true), Table.host);
++        ubyte[6] source = frame[6 .. 12], dest = frame[0 .. 6];
++        routes.learn(ap, Table.host, source);
++        return forward_air(ap, frame, routes.route(ap, Table.host, dest), Table.host);
+     }
+ 
+     void radio_fault(string message)
+     {
+-        log_error("wifi", "radio ", index, ": ", message, " links=", links[0], ",", links[1], ",", links[2], " peers=", station_peers);
++        log_error("wifi", "radio ", index, ": ", message, " station=", links[0], " monitor=", links[1], " peers=", station_peers);
+         irq_line_disable(interrupt_line + index);
+         radio.stop();
+     }
+@@ -2070,6 +2359,7 @@
+     wake();
+ }
+ 
++static assert(__traits(isZeroInit, Port), "the radio state would be stored in the image");
+ __gshared Port[num_wifi] _ports;
+ __gshared Port* _current;
+ __gshared WifiReadyCallback _ready;
+@@ -2080,26 +2370,28 @@
+         _ready();
+ }
+ 
+-// The shared WPA code calls these without saying which radio it serves.
++// The shared WPA code calls these without saying which radio or access point it serves.
+ bool ap_send_key(const(ubyte)[6] sta, const(ubyte)[] payload)
+ {
+-    return _current.send_key_frame(ap_link, sta, payload, true);
++    return _current.send_key_frame(ap_link(_current.serving), sta, payload, true);
+ }
+ 
+ bool ap_install_pair(const(ubyte)[6] sta, const(ubyte)[] key)
+-    => _current.install_key(ap_link, sta, 0, false, key);
++    => _current.install_key(ap_link(_current.serving), sta, 0, false, key);
+ 
+ // Installing a group key again would restart its packet numbers, so each one goes in once.
+ bool ap_install_group(const(ubyte)[6] sta, ubyte key_index, const(ubyte)[] key, const(ubyte)[] start)
+ {
+-    if (!_current.group_installed)
+-        _current.group_installed = _current.install_key(ap_link, _current.macs[ap_link], key_index, true, key);
+-    return _current.group_installed;
++    auto ap = &_current.aps[_current.serving];
++    const link = ap_link(_current.serving);
++    if (!ap.group_installed)
++        ap.group_installed = _current.install_key(link, _current.macs[link], key_index, true, key);
++    return ap.group_installed;
+ }
+ 
+ void ap_handshake(const(ubyte)[6] sta, bool success, ushort reason)
+ {
+-    auto client = _current.find_client(sta[]);
++    auto client = _current.find_client(sta[], _current.serving);
+     if (!client)
+         return;
+     if (success)
+--- /dev/null
++++ b/third_party/urt/src/urt/driver/qualcomm/gcc.d
+@@ -0,0 +1,25 @@
++// The global clock controller. Offsets are from Linux's gcc-ipq4019.c and gcc-ipq6018.c.
++module urt.driver.qualcomm.gcc;
++
++import core.volatile : volatileLoad, volatileStore;
++
++nothrow @nogc:
++
++version (IPQ4018)
++    enum uint branch_ena_vote = 0x06000;
++else
++    enum uint branch_ena_vote = 0x0b004;
++
++enum uint clock_off = 1u << 31;
++
++uint gcc(uint offset) => volatileLoad(cast(uint*)(gcc_base + offset));
++
++void gcc(uint offset, uint value)
++{
++    volatileStore(cast(uint*)(gcc_base + offset), value);
++}
++
++
++private:
++
++enum size_t gcc_base = 0x0180_0000;
+--- a/third_party/urt/src/urt/driver/qualcomm/qup.d
++++ b/third_party/urt/src/urt/driver/qualcomm/qup.d
+@@ -1,6 +1,7 @@
+ // The BLSP1 QUP core, shared by its SPI and I2C modes: clocks, the state machine and the FIFOs. See Linux's IPQ clock drivers and spi-qup.c.
+ module urt.driver.qualcomm.qup;
+ 
++import urt.driver.qualcomm.gcc;
+ import urt.time : get_time, usecs;
+ 
+ import core.volatile : volatileLoad, volatileStore;
+@@ -108,30 +109,16 @@
+ private:
+ 
+ version (IPQ4018)
+-{
+     enum uint xo_hz = 48_000_000;
+-    enum uint branch_ena_vote = 0x06000;
+-}
+ else
+-{
+     enum uint xo_hz = 24_000_000;
+-    enum uint branch_ena_vote = 0x0b004;
+-}
+ enum uint gpll0_hz = 800_000_000;
+ enum uint rcg_src_xo = 0, rcg_src_gpll0 = 1;
+ // CFG is `source << 8 | divider`, with the divider in half steps less one.
+ enum uint rcg_divider_max = 31;
+ 
+-enum size_t gcc_base = 0x0180_0000;
+ enum uint blsp1_ahb_halt = 0x01008;
+ enum uint rcg_cfg = 4;
+ enum uint rcg_update = 1 << 0;
+-enum uint clock_enable = 1 << 0, clock_off = 1u << 31, blsp1_ahb_vote = 1 << 10;
++enum uint clock_enable = 1 << 0, blsp1_ahb_vote = 1 << 10;
+ enum uint state_valid = 1 << 2, state_mask = 3, state_clear = 2;
+-
+-uint gcc(uint offset) => volatileLoad(cast(uint*)(gcc_base + offset));
+-
+-void gcc(uint offset, uint value)
+-{
+-    volatileStore(cast(uint*)(gcc_base + offset), value);
+-}
+--- /dev/null
++++ b/third_party/urt/src/urt/driver/qualcomm/trng.d
+@@ -0,0 +1,102 @@
++// The PRNG block, per Linux's qcom-rng.c.
++module urt.driver.qualcomm.trng;
++
++import urt.driver.qualcomm.gcc;
++import urt.time : get_time, msecs, usecs;
++
++import core.volatile : volatileLoad, volatileStore;
++
++nothrow @nogc:
++
++bool trng_read(ubyte[] dst)
++{
++    if (!_enabled && !enable())
++        return false;
++
++    while (dst.length)
++    {
++        uint word;
++        if (!next(word))
++            return false;
++        const n = dst.length < 4 ? dst.length : 4;
++        foreach (i; 0 .. n)
++            dst[i] = cast(ubyte)(word >> (8 * i));
++        dst = dst[n .. $];
++    }
++    return true;
++}
++
++
++private:
++
++version (IPQ4018)
++    enum size_t prng_base = 0x0002_2000;
++else
++    enum size_t prng_base = 0x000e_3000;
++
++enum uint prng_data_out = 0x0000;
++enum uint prng_status = 0x0004;
++enum uint prng_lfsr_cfg = 0x0100;
++enum uint prng_config = 0x0104;
++
++enum uint status_data_avail = 1 << 0;
++enum uint lfsr_cfg_mask = 0xffff, lfsr_cfg_clocks = 0xdddd;
++enum uint config_hw_enable = 1 << 1;
++
++enum uint prng_ahb_halt = 0x13004;
++enum uint prng_ahb_vote = 1 << 8;
++
++__gshared bool _enabled;
++__gshared uint _last;
++
++uint prng(uint offset) => volatileLoad(cast(uint*)(prng_base + offset));
++
++void prng(uint offset, uint value)
++{
++    volatileStore(cast(uint*)(prng_base + offset), value);
++}
++
++bool enable()
++{
++    gcc(branch_ena_vote, gcc(branch_ena_vote) | prng_ahb_vote);
++    immutable deadline = get_time() + 200.usecs;
++    while (gcc(prng_ahb_halt) & clock_off)
++    {
++        if (get_time() >= deadline)
++            return false;
++    }
++
++    // The secure firmware owns this setup on the IPQ6010.
++    version (IPQ4018)
++    {
++        if (!(prng(prng_config) & config_hw_enable))
++        {
++            prng(prng_lfsr_cfg, (prng(prng_lfsr_cfg) & ~lfsr_cfg_mask) | lfsr_cfg_clocks);
++            prng(prng_config, prng(prng_config) | config_hw_enable);
++        }
++    }
++
++    // The first word is never handed out; it primes the repetition check.
++    _enabled = raw(_last);
++    return _enabled;
++}
++
++bool raw(out uint word)
++{
++    immutable deadline = get_time() + 10.msecs;
++    while (!(prng(prng_status) & status_data_avail))
++    {
++        if (get_time() >= deadline)
++            return false;
++    }
++    word = prng(prng_data_out);
++    return word != 0;
++}
++
++bool next(out uint word)
++{
++    if (!raw(word) || word == _last)
++        return false;
++    _last = word;
++    return true;
++}
+--- a/third_party/urt/src/urt/driver/wifi.d
++++ b/third_party/urt/src/urt/driver/wifi.d
+@@ -23,6 +23,8 @@
+     enum ubyte wifi_min_ap_clients = 0;
+ static if (!__traits(compiles, wifi_default_ap_clients))
+     enum ubyte wifi_default_ap_clients = 0;
++static if (!__traits(compiles, wifi_has_four_address))
++    enum wifi_has_four_address = false;
+ static if (!__traits(compiles, wifi_max_ap_clients))
+     enum ubyte wifi_max_ap_clients = ubyte.max;
+ static assert(wifi_min_ap_clients <= wifi_default_ap_clients && wifi_default_ap_clients <= wifi_max_ap_clients);
+@@ -32,6 +34,11 @@
+     version (Espressif) enum bool wifi_supports_apsta = true;
+     else enum bool wifi_supports_apsta = false;
+ }
++// Access points one radio can run at the same time, without a station and beside one.
++static if (!__traits(compiles, wifi_max_aps))
++    enum ubyte wifi_max_aps = 1;
++static if (!__traits(compiles, wifi_max_aps_beside_sta))
++    enum ubyte wifi_max_aps_beside_sta = wifi_supports_apsta ? 1 : 0;
+ static if (!__traits(compiles, wifi_ap_follows_sta_channel))
+     enum bool wifi_ap_follows_sta_channel = false;
+ version (IPQ4018) enum bool wifi_supports_scan = true;
+@@ -80,6 +87,7 @@
+ {
+     sta,
+     ap,
++    ap2,    // a second access point, where wifi_max_aps allows it, and any others count on from here
+ }
+ 
+ enum WifiMode : ubyte
+@@ -174,6 +182,7 @@
+     ubyte[6] bssid;       // filter by BSSID (all zeros = any)
+     WifiBand band;
+     bool pmf_required;    // protected management frames
++    bool four_address;
+ }
+ 
+ struct WifiApConfig
+@@ -253,7 +262,8 @@
+ // Called when a wifi event occurs. Replaces per-event callbacks
+ // to match the single-callback pattern used by the router layer.
+ // data points to WifiStaDisconnectInfo for sta_disconnected, six MAC bytes
+-// for AP station join/leave events, and is null for other events. Its lifetime
++// for AP station join/leave events, the WifiVif for ap_started and ap_stopped
++// where wifi_max_aps is above one, and is null for other events. Its lifetime
+ // ends when the callback returns.
+ alias WifiEventCallback = void function(Wifi wifi, WifiEvent event, const(void)* data) nothrow @nogc;
+ 
+@@ -405,7 +415,7 @@
+         assert(false, "no WiFi on this platform");
+     else
+     {
+-        if (!wifi_hw_sta_configure(wifi.port, cfg))
++        if ((cfg.four_address && !wifi_has_four_address) || !wifi_hw_sta_configure(wifi.port, cfg))
+             return InternalResult.failed;
+         return Result.success;
+     }
+@@ -447,17 +457,25 @@
+ 
+ // Access point operations
+ 
+-Result wifi_ap_configure(ref Wifi wifi, ref const WifiApConfig cfg)
+-{
+-    static if (num_wifi == 0)
+-        assert(false, "no WiFi on this platform");
+-    else
+-    {
+-        if (!wifi_hw_ap_configure(wifi.port, cfg))
+-            return InternalResult.failed;
+-        return Result.success;
+-    }
+-}
++Result wifi_ap_configure(ref Wifi wifi, ref const WifiApConfig cfg, WifiVif vif = WifiVif.ap)
++{
++    static if (num_wifi == 0)
++        assert(false, "no WiFi on this platform");
++    else
++    {
++        static if (__traits(compiles, wifi_hw_ap_configure(wifi.port, vif, cfg)))
++            immutable configured = wifi_hw_ap_configure(wifi.port, vif, cfg);
++        else
++            immutable configured = vif == WifiVif.ap && wifi_hw_ap_configure(wifi.port, cfg);
++        return configured ? Result.success : InternalResult.failed;
++    }
++}
++
++// Stops one access point and leaves the other running. WifiEvent.ap_stopped
++// follows, after which it can be configured again.
++static if (wifi_max_aps > 1)
++Result wifi_ap_stop(ref Wifi wifi, WifiVif vif)
++    => wifi_hw_ap_stop(wifi.port, vif) ? Result.success : InternalResult.failed;
+ 
+ Result wifi_ap_set_max_clients(ref Wifi wifi, ubyte max_clients)
+ {
+@@ -523,7 +541,7 @@
+         assert(false, "no WiFi on this platform");
+     else
+     {
+-        if (!wifi_hw_tx(wifi.port, vif, data))
++        if (!has_vif(vif) || !wifi_hw_tx(wifi.port, vif, data))
+             return InternalResult.failed;
+         return Result.success;
+     }
+@@ -599,7 +617,7 @@
+         assert(false, "no WiFi on this platform");
+     else
+     {
+-        if (!wifi_hw_get_mac(wifi.port, vif, mac))
++        if (!has_vif(vif) || !wifi_hw_get_mac(wifi.port, vif, mac))
+             return InternalResult.failed;
+         return Result.success;
+     }
+@@ -612,7 +630,7 @@
+         assert(false, "no WiFi on this platform");
+     else static if (__traits(compiles, wifi_hw_set_mac(wifi.port, vif, mac)))
+     {
+-        if (!wifi_hw_set_mac(wifi.port, vif, mac))
++        if (!has_vif(vif) || !wifi_hw_set_mac(wifi.port, vif, mac))
+             return InternalResult.failed;
+         return Result.success;
+     }
+@@ -780,4 +798,7 @@
+ 
+ private:
+ 
++bool has_vif(WifiVif vif) pure
++    => vif < WifiVif.ap + wifi_max_aps;
++
+ __gshared ubyte _init_refcount;
+--- a/third_party/urt/src/urt/driver/wpa/ht.d
++++ b/third_party/urt/src/urt/driver/wpa/ht.d
+@@ -27,7 +27,7 @@
+     ubyte ampdu;
+     ubyte[2] ht_rates;
+     uint vht_caps;
+-    ushort vht_receive = 0xffff, vht_send = 0xffff, vht_receive_rate, vht_send_rate;
++    ushort vht_receive, vht_send, vht_receive_rate, vht_send_rate;
+     // What the network runs at now, or for a client the widest it takes.
+     WifiBandwidth width;
+     ubyte primary, centre40, centre80;
+@@ -36,6 +36,7 @@
+ Ability parse_ability(scope const(ubyte)[] elements) pure
+ {
+     Ability found;
++    found.vht_receive = found.vht_send = 0xffff;
+     const wmm = find_wmm(elements), caps = find_element(elements, 45);
+     found.wmm = wmm.length != 0;
+     if (caps.length < 26)
