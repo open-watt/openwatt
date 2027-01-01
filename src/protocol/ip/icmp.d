@@ -12,6 +12,7 @@ import urt.time;
 
 import router.iface.packet;
 import router.iface : BaseInterface;
+import router.iface.ping;
 import manager.collection : CID, Collection;
 import protocol.ip.address : IPAddress;
 
@@ -54,10 +55,7 @@ struct IcmpHeader
 }
 static assert(IcmpHeader.sizeof == 4);
 
-alias EchoHandler = void delegate(IPAddr from, Duration rtt) nothrow @nogc;
-alias EchoErrorHandler = void delegate(IPAddr from, ubyte type, ubyte code, uint data) nothrow @nogc;
-
-ushort icmp_echo_send(ref IPStack stack, IPAddr destination, BaseInterface iface, EchoHandler handler, EchoErrorHandler error_handler = null)
+bool icmp_echo_send(ref IPStack stack, IPAddr destination, BaseInterface iface, ushort sequence)
 {
     RouteResult route = stack.route_lookup_v4_dst(destination);
     IPAddr source = stack.select_source_v4(destination);
@@ -66,7 +64,7 @@ ushort icmp_echo_send(ref IPStack stack, IPAddr destination, BaseInterface iface
         if (destination.is_multicast || destination == IPAddr.broadcast)
             route = RouteResult(RouteResult.Kind.forward, iface, destination);
         if (route.out_iface !is iface)
-            return 0;
+            return false;
         source = IPAddr.any;
         foreach (a; Collection!IPAddress().values)
             if (a.iface is iface)
@@ -75,17 +73,12 @@ ushort icmp_echo_send(ref IPStack stack, IPAddr destination, BaseInterface iface
                 break;
             }
     }
-    if (source == IPAddr.any || _pending_echoes.length >= ushort.max)
-        return 0;
-
-    ushort sequence;
-    do
-        sequence = _next_echo_sequence++;
-    while (sequence == 0 || echo_sequence_pending(sequence));
+    if (source == IPAddr.any)
+        return false;
 
     Packet* packet = alloc_datagram(60);
     if (!packet)
-        return 0;
+        return false;
     ubyte[] buffer = cast(ubyte[])packet.payload;
     buffer[] = 0;
     auto ip = cast(IPv4Header*)buffer.ptr;
@@ -104,22 +97,11 @@ ushort icmp_echo_send(ref IPStack stack, IPAddr destination, BaseInterface iface
     foreach (i; 8 .. message.length)
         message[i] = cast(ubyte)(i - 8);
     message[2 .. 4] = nativeToBigEndian(internet_checksum(message));
-    _pending_echoes ~= PendingEcho(source, destination, getTime(), handler, error_handler, sequence, iface ? iface.id : CID());
     if (iface && route.kind != RouteResult.Kind.local)
         stack.output_v4_routed(packet, iface, route.next_hop);
     else
         stack.output_v4(packet);
-    return sequence;
-}
-
-void icmp_echo_cancel(ushort sequence)
-{
-    foreach (i, ref pending; _pending_echoes[])
-        if (pending.sequence == sequence)
-        {
-            _pending_echoes.removeSwapLast(i);
-            return;
-        }
+    return true;
 }
 
 
@@ -345,14 +327,6 @@ nothrow @nogc:
 
 private:
 
-bool echo_sequence_pending(ushort sequence)
-{
-    foreach (ref pending; _pending_echoes[])
-        if (pending.sequence == sequence)
-            return true;
-    return false;
-}
-
 void handle_echo_response(ref const IPv4Header ip, const(ubyte)[] message, BaseInterface iface, bool error = false)
 {
     if (message.length < 8)
@@ -377,56 +351,20 @@ void handle_echo_response(ref const IPv4Header ip, const(ubyte)[] message, BaseI
     if (echo[1] != 0 || echo[4 .. 6].bigEndianToNative!ushort != echo_identifier)
         return;
     ushort sequence = echo[6 .. 8].bigEndianToNative!ushort;
-    foreach (i, ref pending; _pending_echoes[])
+    IPAddr from = IPAddr(ip.src);
+    if (from == IPAddr.any || from.is_multicast || from == IPAddr.broadcast)
+        return;
+    if (!error)
     {
-        bool group = pending.destination.is_multicast || pending.destination == IPAddr.broadcast;
-        if (pending.sequence != sequence || pending.source != source || ((!group || error) && pending.destination != destination) || (pending.scope_iface && (!iface || pending.scope_iface != iface.id)))
-            continue;
-        IPAddr from = IPAddr(ip.src);
-        if (from == IPAddr.any || from.is_multicast || from == IPAddr.broadcast)
-            return;
-        if (group)
-        {
-            Array!IPAddr* responders = error ? &pending.error_sources : &pending.responders;
-            foreach (responder; (*responders)[])
-                if (responder == from)
-                    return;
-            if (responders.length == 64)
-                return;
-            *responders ~= from;
-        }
-        EchoHandler handler = pending.handler;
-        EchoErrorHandler error_handler = pending.error_handler;
-        MonoTime sent = pending.sent;
-        if (!group)
-            _pending_echoes.removeSwapLast(i);
-        if (error)
-        {
-            if (error_handler)
-                error_handler(from, message[0], message[1], message[4 .. 8].bigEndianToNative!uint);
-        }
-        else if (handler)
-            handler(from, getTime() - sent);
+        ping_reply(sequence, InetAddress(from, 0), iface);
         return;
     }
-}
-
-struct PendingEcho
-{
-    IPAddr source;
-    IPAddr destination;
-    MonoTime sent;
-    EchoHandler handler;
-    EchoErrorHandler error_handler;
-    ushort sequence;
-    CID scope_iface;
-    Array!IPAddr responders;
-    Array!IPAddr error_sources;
+    bool mtu = message[0] == IcmpType.dest_unreachable && message[1] == IcmpDestUnreachableCode.frag_needed;
+    const(char)[] what = mtu ? "fragmentation needed" : message[0] == IcmpType.dest_unreachable ? "destination unreachable" : message[0] == IcmpType.time_exceeded ? "time exceeded" : "parameter problem";
+    ping_error(sequence, InetAddress(destination, 0), InetAddress(from, 0), iface, what, mtu ? "mtu=" : "code=", mtu ? message[6 .. 8].bigEndianToNative!ushort : message[1]);
 }
 
 enum ushort echo_identifier = 0x4f57;
-__gshared ushort _next_echo_sequence = 1;
-__gshared Array!PendingEcho _pending_echoes;
 
 void handle_echo_request(ref IPStack stack, const(Packet)* pkt, size_t ip_hdr_len)
 {
@@ -539,20 +477,9 @@ unittest
     IPStack stack;
     ubyte[6] mac = [2, 0, 0, 0, 0, 1];
     stack.neighbour_v4_cache.learn(remote, link, mac[]);
-    struct Results
-    {
-        uint replies, errors;
-        void reply(IPAddr, Duration) nothrow @nogc { ++replies; }
-        void error(IPAddr, ubyte type, ubyte code, uint data) nothrow @nogc
-        {
-            assert(type == IcmpType.time_exceeded && code == 0);
-            ++errors;
-        }
-    }
-    Results results;
-    ushort sequence = icmp_echo_send(stack, remote, link, &results.reply, &results.error);
-    assert(sequence && link.captured.length == 60);
-    scope(exit) icmp_echo_cancel(sequence);
+    PingProbe probe = PingProbe(link);
+    probe.expect(InetAddress(remote, 0), 42);
+    assert(icmp_echo_send(stack, remote, link, 42) && link.captured.length == 60);
     assert(internet_checksum(link.captured[0 .. 20]) == 0);
     assert(internet_checksum(link.captured[20 .. $]) == 0);
     align(uint.sizeof) ubyte[60] reply;
@@ -572,21 +499,18 @@ unittest
     ip.src = IPAddr(192, 0, 2, 3).b;
     input();
     ip.src = remote.b;
-    ip.dst = remote.b;
-    input();
-    ip.dst = local.b;
     reply[27] ^= 1;
     input();
     reply[27] ^= 1;
     reply[21] = 1;
     input();
     reply[21] = 0;
-    assert(results.replies == 0);
+    assert(probe.replies == 0);
     input();
     input();
-    assert(results.replies == 1);
+    assert(probe.replies == 1);
 
-    sequence = icmp_echo_send(stack, remote, link, &results.reply, &results.error);
+    probe.expect(InetAddress(remote, 0), 42);
     align(uint.sizeof) ubyte[56] error;
     auto error_ip = cast(IPv4Header*)error.ptr;
     error_ip.ver_ihl = 0x45;
@@ -600,24 +524,17 @@ unittest
     StackPacket packet;
     packet.init!RawFrame(error[]);
     icmp_input(stack, &packet.packet, null);
-    assert(results.errors == 0);
+    assert(!probe.printed("exceeded"));
     error[22] ^= 1;
     icmp_input(stack, &packet.packet, link);
-    assert(results.errors == 0);
+    assert(!probe.printed("exceeded"));
     error[22] ^= 1;
     icmp_input(stack, &packet.packet, link);
-    icmp_input(stack, &packet.packet, link);
-    assert(results.errors == 1);
+    assert(probe.printed("time exceeded from 192.0.2.3: code=0") && !probe.replies && !probe.command.targets[0].id);
 
-    sequence = icmp_echo_send(stack, remote, link, &results.reply);
-    reply[26 .. 28] = nativeToBigEndian(sequence);
-    icmp_echo_cancel(sequence);
-    input();
-    assert(results.replies == 1);
-    sequence = icmp_echo_send(stack, IPAddr.loopback, null, &results.reply);
-    assert(sequence && results.replies == 2);
-    assert(!echo_sequence_pending(sequence));
-    sequence = icmp_echo_send(stack, local, link, &results.reply);
-    assert(sequence && results.replies == 3);
-    assert(!echo_sequence_pending(sequence));
+    probe.expect(InetAddress(local, 0), 43);
+    assert(icmp_echo_send(stack, local, link, 43) && probe.replies == 1);
+    probe.command.bound = false;
+    probe.expect(InetAddress(IPAddr.loopback, 0), 44);
+    assert(icmp_echo_send(stack, IPAddr.loopback, null, 44) && probe.replies == 1);
 }

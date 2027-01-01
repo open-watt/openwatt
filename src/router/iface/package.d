@@ -29,6 +29,7 @@ import manager.plugin;
 import router.iface.endpoint;
 import router.iface.ethernet;
 import router.iface.group;
+import router.iface.ping;
 import router.iface.udp;
 import router.iface.vlan;
 import router.stream : free_tx_chain, Stream;
@@ -1321,7 +1322,7 @@ nothrow @nogc:
     void post_init()
     {
         // post_init: the platform ethernet collections own the scope by now, so these extend it
-        g_app.console.register_command!(ping, "ping")("/", &this);
+        g_app.console.register_command!(ping, "ping")("/", cast(void*)null);
         g_app.console.register_command!(mac_discover, "discover")("/interface/ethernet", &this);
         g_app.console.register_command!locate("/interface", &this);
     }
@@ -1340,7 +1341,7 @@ nothrow @nogc:
     {
         Collection!BaseInterface().update_all();
         update_udp_endpoints();
-        expire_mac_probes();
+        expire_mac_sweeps();
     }
 
     version (pcap_cli)
@@ -1505,263 +1506,6 @@ nothrow @nogc:
                 iface.bind_led();
                 iface.show_link(iface.link_up);
             }
-        }
-    }
-
-    CommandState ping(Session session, const(char)[] address, Nullable!uint count, Nullable!BaseInterface iface)
-    {
-        import urt.inet : InetAddress, AddressFamily;
-        InetAddress destination;
-        if (!parse_ping_address(address, destination) || destination.addr_any)
-        {
-            session.write_line("ping requires an IPv4, IPv6 or MAC destination address");
-            return null;
-        }
-        if (destination.family == AddressFamily.ether)
-        {
-            MACAddress mac;
-            mac.b = destination._a.ether.addr;
-            return mac_ping(session, mac, count, iface ? iface.value : null);
-        }
-        BaseInterface selected = iface ? iface.value : null;
-        if (destination.family == AddressFamily.ipv6 && destination._a.ipv6.scope_id)
-        {
-            BaseInterface zone = interface_for_scope(destination._a.ipv6.scope_id);
-            if (!zone || (selected && selected !is zone))
-            {
-                session.write_line(zone ? "zone and iface name different interfaces" : "zone is not an OpenWatt interface");
-                return null;
-            }
-            selected = zone;
-        }
-        static if (has!"ip_stack")
-        version (UseInternalIPStack)
-        {
-            import protocol.ip : IPModule;
-            return get_module!IPModule.ping(session, destination, count, selected);
-        }
-        session.write_line("IP ping is unavailable in this build");
-        return null;
-    }
-
-    private static bool parse_ping_address(const(char)[] text, out InetAddress address)
-    {
-        import urt.inet : InetAddress, IPAddr, IPv6Addr;
-        if (!text.length)
-            return false;
-        IPAddr v4;
-        if (v4.fromString(text) == text.length)
-        {
-            address = InetAddress(v4, 0);
-            return true;
-        }
-        IPv6Addr v6;
-        ptrdiff_t taken = v6.fromString(text);
-        if (taken == text.length)
-        {
-            address = InetAddress(v6, 0);
-            return true;
-        }
-        if (taken > 0 && text[taken] == '%')
-        {
-            import urt.inet : inet_scope_parse;
-            uint scope_id;
-            ptrdiff_t zone = inet_scope_parse(text[taken + 1 .. $], scope_id);
-            if (zone > 0 && taken + 1 + zone == text.length)
-            {
-                address = InetAddress(v6, 0, 0, scope_id);
-                return true;
-            }
-        }
-        MACAddress mac;
-        if (mac.fromString(text) == text.length)
-        {
-            address = InetAddress(mac.b, 0);
-            return true;
-        }
-        return false;
-    }
-
-    unittest
-    {
-        import urt.inet : AddressFamily;
-        import urt.variant : Variant;
-        InetAddress address;
-        assert(parse_ping_address("192.0.2.1", address) && address.family == AddressFamily.ipv4);
-        assert(parse_ping_address("2001:db8::1", address) && address.family == AddressFamily.ipv6);
-        assert(parse_ping_address("fe80::1", address) && address.family == AddressFamily.ipv6);
-        assert(parse_ping_address("::1", address) && address.family == AddressFamily.ipv6);
-        assert(parse_ping_address("02:13:37:aa:bb:64", address) && address.family == AddressFamily.ether);
-        assert(parse_ping_address("021337aabb64", address) && address.family == AddressFamily.ether);
-        assert(parse_ping_address("0213:37aa:bb64", address) && address.family == AddressFamily.ether);
-        assert(parse_ping_address("fe80::1%3", address) && address._a.ipv6.scope_id == 3);
-        foreach (text; ["", "host.example", "192.0.2.1:80", "[::1]:80", "fe80::1%eth0", "fe80::1%", "fe80::1%3:80", "2001:db8::1junk", "02:13:37:aa:bb:64junk"])
-            assert(!parse_ping_address(text, address));
-
-        InterfaceModule* module_ = alloc!InterfaceModule();
-        scope(exit) free(module_);
-        Console* console = alloc!Console(null, StringLit!"test.ping-dispatch");
-        console.register_command!(ping, "ping")("/", module_);
-        StringSession session = console.createSession!StringSession();
-        scope(exit)
-        {
-            console.destroy_session(session);
-            Collection!Session().update_all();
-        }
-        Variant result;
-        console.execute(session, "/ping address=ff:ff:ff:ff:ff:ff", result);
-        assert(session.getOutput().contains("use discover"));
-        session.clearOutput();
-        console.execute(session, "/ping address=garbage", result);
-        assert(session.getOutput().contains("requires an IPv4, IPv6 or MAC destination address"));
-    }
-
-    private MacPingState mac_ping(Session session, MACAddress address, Nullable!uint count, BaseInterface iface)
-    {
-        if (!address)
-        {
-            session.write_line("ping requires a destination mac address");
-            return null;
-        }
-        if (address.is_multicast)
-        {
-            session.write_line("ping is unicast; use discover to enumerate the segment");
-            return null;
-        }
-        EthernetStation station = dyn_cast!EthernetStation(iface);
-        if (iface && !station)
-        {
-            session.write_line("MAC ping requires an Ethernet station");
-            return null;
-        }
-        return alloc!MacPingState(session, address, count ? count.value : 4, station);
-    }
-
-    static final class MacPingState : CommandState
-    {
-    nothrow @nogc:
-
-        CommandCompletionState state = CommandCompletionState.in_progress;
-
-        MACAddress dst;
-        uint count;
-        uint sent;
-        uint replies;
-        MonoTime last_send;
-        Array!uint txids;
-        ObjectRef!EthernetStation iface;
-        bool subscribed;
-
-        this(Session session, MACAddress dst, uint count, EthernetStation iface)
-        {
-            super(session, null);
-            this.dst = dst;
-            this.count = count ? count : 1;
-            this.iface = iface;
-            if (iface)
-            {
-                if (!iface.running)
-                {
-                    request_cancel();
-                    return;
-                }
-                iface.subscribe(&iface_state_change);
-                subscribed = true;
-            }
-            send_round();
-        }
-
-        ~this()
-        {
-            cancel_round();
-            release_interface();
-        }
-
-        override CommandCompletionState update()
-        {
-            if (state == CommandCompletionState.cancel_requested)
-            {
-                cancel_round();
-                state = CommandCompletionState.cancelled;
-                return state;
-            }
-            if (state != CommandCompletionState.in_progress)
-                return state;
-            if (getTime() - last_send >= 1.seconds)
-            {
-                cancel_round();
-                if (sent >= count)
-                {
-                    session.write_line(replies, " replies for ", sent, " requests");
-                    state = CommandCompletionState.finished;
-                }
-                else
-                    send_round();
-            }
-            return state;
-        }
-
-        override void request_cancel()
-        {
-            if (state == CommandCompletionState.in_progress)
-            {
-                cancel_round();
-                release_interface();
-                state = CommandCompletionState.cancel_requested;
-            }
-        }
-
-    private:
-        void release_interface()
-        {
-            if (subscribed)
-            {
-                if (auto i = iface.get)
-                    i.unsubscribe(&iface_state_change);
-                subscribed = false;
-            }
-        }
-
-        void iface_state_change(ActiveObject, StateSignal signal)
-        {
-            if (signal == StateSignal.offline || signal == StateSignal.destroyed)
-                request_cancel();
-        }
-
-        void send_round()
-        {
-            if (subscribed && iface is null)
-            {
-                request_cancel();
-                return;
-            }
-            ++sent;
-            last_send = getTime();
-            if (auto i = iface.get)
-            {
-                txids ~= i.ping(dst, &on_reply);
-                return;
-            }
-            foreach_ether_station((EthernetStation s) {
-                if (s.running)
-                    txids ~= s.ping(dst, &on_reply);
-            });
-        }
-
-        void cancel_round()
-        {
-            foreach (t; txids[])
-                mac_ping_cancel(t);
-            txids.clear();
-        }
-
-        void on_reply(MACAddress from, Duration rtt, scope const(char)[] identity)
-        {
-            ++replies;
-            if (identity.length)
-                session.write_line("reply from ", from, ": time=", rtt, " \"", identity, "\"");
-            else
-                session.write_line("reply from ", from, ": time=", rtt);
         }
     }
 

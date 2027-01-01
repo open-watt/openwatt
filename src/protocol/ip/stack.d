@@ -1158,20 +1158,14 @@ unittest
         }
         assert(ingress.captured[40] == Icmp6Type.echo_reply);
 
-        struct Replies
-        {
-            uint count;
-            void reply(IPv6Addr, Duration) nothrow @nogc { ++count; }
-        }
-        Replies replies;
-        ushort sequence = icmp6_echo_send(stack, local, ingress, &replies.reply);
-        icmp6_echo_cancel(sequence);
-        assert(sequence && replies.count == 1);
+        import router.iface.ping : PingProbe;
+        PingProbe probe = PingProbe(ingress);
+        probe.expect(InetAddress(local, 0), 42);
+        assert(icmp6_echo_send(stack, local, ingress, 42) && probe.replies == 1);
         IPv6Addr link_local = IPv6Addr(0xfe80, 0, 0, 0, 0, 0, 0, 1);
         address.address = IPv6NetworkAddress(link_local, 64);
-        sequence = icmp6_echo_send(stack, link_local, ingress, &replies.reply);
-        icmp6_echo_cancel(sequence);
-        assert(sequence && replies.count == 2);
+        probe.expect(InetAddress(link_local, 0), 43);
+        assert(icmp6_echo_send(stack, link_local, ingress, 43) && probe.replies == 1);
     }
 }
 
