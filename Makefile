@@ -464,19 +464,11 @@ endif
 ifeq ($(PLATFORM),bl618)
   BL618_RF_BIN := $(OBJDIR)/rf_profile.bin
   BAREMETAL_OBJS += $(OBJDIR)/rf_profile.o
-  ifneq ($(BL618_RADIO_PROBE_LIBS),)
-    DFLAGS += $(VERSION_FLAG)BL618RadioProbe $(BL618_RADIO_PROBE_FLAGS)
-    DFLAGS += -L--start-group $(addprefix -L,$(BL618_RADIO_PROBE_LIBS)) -L--end-group
-  endif
-  ifeq ($(BL618_WIFI_ADAPTER),1)
-    ifeq ($(and $(BL618_RADIO_PROBE_LIBS),$(BL618_RADIO_FRAME_OBJ)),)
-      $(error BL618_WIFI_ADAPTER requires the probe archives and frame I/O object)
-    endif
-    DFLAGS += $(VERSION_FLAG)BL618WifiAdapter -L--wrap=tcpip_input
-    BAREMETAL_OBJS += $(BL618_RADIO_FRAME_OBJ)
-    ifeq ($(BL618_WIFI_TRACE),1)
-      DFLAGS += $(VERSION_FLAG)BL618WifiTrace
-    endif
+  include platforms/bl618/radio.mk
+  BAREMETAL_OBJS += $(BL618_RADIO_FRAME_OBJ)
+  DFLAGS += $(BL618_RADIO_FLAGS) -L--start-group $(addprefix -L,$(BL618_RADIO_LIBS)) -L--end-group
+  ifeq ($(BL618_WIFI_TRACE),1)
+    DFLAGS += $(VERSION_FLAG)BL618WifiTrace
   endif
 endif
 

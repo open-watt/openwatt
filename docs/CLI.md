@@ -1062,8 +1062,8 @@ still scans, captures in monitor mode and sends raw frames.
 | `channel` | read/write | `0` to `233` | `0` | Requested channel; `0` selects automatically. |
 | `active-channel` | read-only | `0` to `233` | `0` | Current channel; `0` means unavailable. |
 | `tx-power` | read/write | dBm | `0` | Requested transmit power; `0` selects the platform default. |
-| `country` | read/write | ISO 3166-1 alpha-2 | empty | Regulatory country; empty selects the platform default. |
-| `monitor` | read/write | boolean | `false` | Enables monitor capture alongside configured WLAN/AP roles. |
+| `country` | read/write | ISO 3166-1 alpha-2 | empty | Regulatory country; empty selects the platform default. Changing it restarts a BL618 radio. |
+| `monitor` | read/write | boolean | `false` | Enables monitor capture alongside configured WLAN/AP roles; on BL618, only while no role is in use. |
 | `phy-capability` | read-only | PHY label | empty | Radio ceiling, for example `HE160 2SS`; a concrete `band` reports that band and `any` reports the best supported band. |
 | `wiphy` | read/write | Linux phy or netdev name | required on Linux | Physical Linux radio to manage. |
 | `netdev` | read-only | Linux netdev name | empty | Primary Linux virtual interface adopted or created for the radio. |
@@ -1073,9 +1073,12 @@ Radios differ in what they support. The NiceMCU 8720 V1 cannot scan, does not su
 `country`, and runs an access point on 2.4GHz only; see
 [its README](../platforms/rtl8720/boards/nicemcu-8720-v1/README.md#radio).
 
+On BL618, `monitor` captures only while no station or access point is in use, and without a station
+the radio can run two access points. They share its four clients and must use the same channel.
+
 ### `/interface/wpan`
 
-The raw IEEE 802.15.4 radio, present on the ESP32-C5, C6, H2 and S31. On its own it delivers the beacon,
+The raw IEEE 802.15.4 radio, present on the BL618, ESP32-C5, C6, H2 and S31. On its own it delivers the beacon,
 data, acknowledgement and command frames it hears as `wpan` packets and transmits frames handed to
 it; Zigbee and Thread will layer on top. Multipurpose, fragment and extended frames are not parsed
 and count as `rx-dropped`. With the default `pan-id` and `short-address` the radio has no network
@@ -1106,6 +1109,7 @@ A WLAN interface is one station association bound to a WiFi radio. Built with th
 | `secret` | read/write | Secret name | empty | Credentials authorized for the `wifi` service. |
 | `phy-mode` | read-only | PHY label | empty | Negotiated PHY, for example `VHT80 2SS`; unavailable parts are omitted. |
 | `bssid-filter` | read/write | MAC address | none | Restricts association to one AP. |
+| `four-address` | read/write | boolean | `no` | Carries other devices' frames, so the station can join a bridge, if the AP supports it too. |
 | `bssid` | read-only | MAC address | empty | Currently associated AP. |
 | `rssi` | read-only | dBm | `0` | Received signal strength; `0` means unavailable. |
 | `signal-quality` | read-only | `0` to `100` | `0` | Normalized signal quality. |
@@ -1113,6 +1117,16 @@ A WLAN interface is one station association bound to a WiFi radio. Built with th
 A `secret` that does not exist, has no usable password or is not enabled for the `wifi` service keeps
 the interface from starting, rather than joining as if the network were open. `status` says which it is.
 The NiceMCU 8720 V1 does not support `bssid-filter`, and a station that sets it does not connect.
+
+An AP normally accepts only frames that come from the station itself. To bridge a network over WiFi, set
+`four-address` before adding the station to a bridge. An AP on a BL618 accepts it without any
+setting. On an AP that doesn't support it, the station still works by itself but can't bridge. Radios that can't
+do this refuse the property.
+
+```text
+/interface/wlan/set wlan1 four-address=yes
+/interface/bridge/port/add bridge=br0 interface=wlan1
+```
 
 ### `/interface/xram`
 

@@ -75,10 +75,10 @@ protected:
         super.update();
 
         auto radio = dyn_cast!BuiltinWiFi(this.radio);
-        if (!radio || radio.ap_stopped_seq == _last_ap_stopped_seq)
+        if (!radio || radio.ap_stopped_seq[_vif - WifiVif.ap] == _last_ap_stopped_seq)
             return;
 
-        _last_ap_stopped_seq = radio.ap_stopped_seq;
+        _last_ap_stopped_seq = radio.ap_stopped_seq[_vif - WifiVif.ap];
         _status_detail = "AP stopped";
         log.warning("AP '", ssid, "' stopped");
         restart();
@@ -100,21 +100,27 @@ protected:
             return CompletionStatus.continue_;
         }
 
+        if (!_ap_config_sent && !radio.claim_ap(this, _vif))
+        {
+            _status_detail = "Waiting for an AP to stop";
+            return CompletionStatus.continue_;
+        }
+
         CompletionStatus mac_state = sync_mac(radio);
         if (mac_state != CompletionStatus.complete)
             return mac_state;
 
         if (_ap_config_sent)
         {
-            if (radio.ap_started_seq != _ap_started_seq_start)
+            if (radio.ap_started_seq[_vif - WifiVif.ap] != _ap_started_seq_start)
             {
-                _last_ap_stopped_seq = radio.ap_stopped_seq;
+                _last_ap_stopped_seq = radio.ap_stopped_seq[_vif - WifiVif.ap];
                 _status_detail = null;
                 return CompletionStatus.complete;
             }
-            if (radio.ap_stopped_seq != _ap_stopped_seq_start)
+            if (radio.ap_stopped_seq[_vif - WifiVif.ap] != _ap_stopped_seq_start)
             {
-                _last_ap_stopped_seq = radio.ap_stopped_seq;
+                _last_ap_stopped_seq = radio.ap_stopped_seq[_vif - WifiVif.ap];
                 _status_detail = "AP failed to start";
                 log.warning("AP '", ssid, "' failed to start");
                 _ap_config_sent = false;
@@ -162,11 +168,11 @@ protected:
         ap_cfg.max_clients = max_clients;
         ap_cfg.hidden = hidden;
 
-        _ap_started_seq_start = radio.ap_started_seq;
-        _ap_stopped_seq_start = radio.ap_stopped_seq;
-        _last_ap_stopped_seq = radio.ap_stopped_seq;
+        _ap_started_seq_start = radio.ap_started_seq[_vif - WifiVif.ap];
+        _ap_stopped_seq_start = radio.ap_stopped_seq[_vif - WifiVif.ap];
+        _last_ap_stopped_seq = radio.ap_stopped_seq[_vif - WifiVif.ap];
 
-        if (!wifi_ap_configure(radio.wifi, ap_cfg))
+        if (!wifi_ap_configure(radio.wifi, ap_cfg, _vif))
         {
             _status_detail = "AP config rejected by driver";
             log.error("AP config rejected by driver");
@@ -200,7 +206,7 @@ protected:
         if (value == MACAddress.init || value.is_multicast)
             return "not a valid unicast hardware address";
         auto r = dyn_cast!BuiltinWiFi(radio);
-        if (r && r.running && r.drv_set_mac(WifiVif.ap, value).failed)
+        if (r && r.running && r.holds(this, _vif) && r.drv_set_mac(_vif, value).failed)
             return "hardware address rejected by driver";
         _assigned_mac = value;
         _mac_pushed = false;
@@ -215,7 +221,7 @@ protected:
             return CompletionStatus.complete;
 
         ubyte[6] hw = void;
-        if (radio.drv_get_mac(WifiVif.ap, hw).failed)
+        if (radio.drv_get_mac(_vif, hw).failed)
         {
             _status_detail = "Driver would not report its hardware address";
             log.error(_status_detail);
@@ -224,7 +230,7 @@ protected:
 
         if (_assigned_mac != MACAddress.init && _assigned_mac != MACAddress(hw))
         {
-            if (_mac_pushed || radio.drv_set_mac(WifiVif.ap, _assigned_mac).failed)
+            if (_mac_pushed || radio.drv_set_mac(_vif, _assigned_mac).failed)
             {
                 _status_detail = "Hardware address rejected by driver";
                 log.error(_status_detail);
@@ -245,7 +251,7 @@ protected:
         auto r = dyn_cast!BuiltinWiFi(radio);
         if (!r || !r.running || frame.length == 0)
             return -1;
-        if (!r.drv_transmit(WifiVif.ap, frame))
+        if (!r.drv_transmit(_vif, frame))
             return -1;
         return 0;
     }
@@ -254,6 +260,7 @@ private:
 
     const(char)[] _status_detail;
     MACAddress _assigned_mac;
+    WifiVif _vif = WifiVif.ap;
     bool _ap_config_sent;
     bool _mac_synced;
     bool _mac_pushed;

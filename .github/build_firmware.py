@@ -28,6 +28,8 @@ def build(target, jobs, directory):
     if platform == "bk7231n":
         args.extend(["BK_SDK_ROOT=.beken-sdk", "BK_TUYA_UF_LIB=.beken-sdk/libtuya_iot.a",
                      "CC=arm-none-eabi-gcc --specs=picolibc.specs"])
+    if platform == "bl618":
+        args.extend(["BL618_SDK=.bouffalo-sdk", "WITH=dhcp_server ble wpan"])
     if platform in ("bk7231n", "bk7238"):
         env["BK_PACK_PYTHON"] = ".beken-sdk/pack-venv/bin/python"
 
@@ -37,7 +39,7 @@ def build(target, jobs, directory):
         if env.get("ESP_IDF_LLC"):
             args.append("ESPRESSIF_LLC=" + env["ESP_IDF_LLC"])
     else:
-        args = ["timeout", "180", *args, "build", "BINSTATS=true"]
+        args = ["timeout", "360" if platform == "bl618" else "180", *args, "build", "BINSTATS=true"]
 
     with log.open("wb") as output:
         if board == "nicemcu-8720-v1":
