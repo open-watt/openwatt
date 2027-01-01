@@ -2,7 +2,7 @@ module driver.baremetal.wifi;
 
 version (wifi_radio):
 
-import urt.driver.wifi;
+import driver.wifi_mac;
 
 static if (num_wifi > 0) {
 
@@ -34,6 +34,7 @@ nothrow @nogc:
     ~this() {}
 
     enum bool supports_apsta = wifi_supports_apsta;
+    enum bool fewer_aps_beside_sta = supports_apsta && wifi_max_aps > wifi_max_aps_beside_sta;
 
     enum type_name = "wifi";
     enum path = "/interface/wifi";
@@ -153,8 +154,8 @@ nothrow @nogc:
             return "only one STA per radio";
         if (!supports_apsta && sta_count > 0 && ap_count > 0)
             return "concurrent AP+STA is not supported by this WiFi firmware";
-        if (wifi_max_aps > 1 && sta_count > 0 && ap_count > 1)
-            return ap_pair_with_sta;
+        if (fewer_aps_beside_sta && sta_count > 0 && ap_count > wifi_max_aps_beside_sta)
+            return too_many_beside_sta;
         return null;
     }
 
@@ -209,7 +210,7 @@ nothrow @nogc:
 protected:
     override bool validate() const
     {
-        if (_num_ap > wifi_max_aps || _num_client > 1 || (wifi_max_aps > 1 && _num_ap > 1 && _num_client > 0))
+        if (_num_ap > wifi_max_aps || _num_client > 1 || (fewer_aps_beside_sta && _num_ap > wifi_max_aps_beside_sta && _num_client > 0))
             return false;
         if (!supports_apsta && _num_ap > 0 && _num_client > 0)
             return false;
@@ -228,8 +229,8 @@ protected:
             return "only one STA per radio";
         if (!supports_apsta && _num_ap > 0 && _num_client > 0)
             return "concurrent AP+STA is not supported by this WiFi firmware";
-        if (wifi_max_aps > 1 && _num_ap > 1 && _num_client > 0)
-            return ap_pair_with_sta;
+        if (fewer_aps_beside_sta && _num_ap > wifi_max_aps_beside_sta && _num_client > 0)
+            return too_many_beside_sta;
         return super.status_message();
     }
 
@@ -361,8 +362,8 @@ protected:
     }
 
 private:
-    enum too_many_aps = wifi_max_aps > 1 ? "only two APs per radio" : "only one AP per radio";
-    enum ap_pair_with_sta = "two APs cannot run beside a STA";
+    enum too_many_aps = wifi_max_aps > 1 ? "too many APs for this radio" : "only one AP per radio";
+    enum too_many_beside_sta = "too many APs to run beside a STA";
 
     Wifi _wifi;
     static if (wifi_max_aps > 1)
@@ -384,10 +385,10 @@ private:
 
     Result update_drv_mode()
     {
-        // A station needs the second access point's interface. One that runs there moves to the first as it restarts.
-        static if (wifi_max_aps > 1)
+        // A station may need an access point's interface. One that runs there moves to a lower one as it restarts.
+        static if (fewer_aps_beside_sta)
             if (_num_client > 0)
-                foreach (ap; _aps[1 .. $])
+                foreach (ap; _aps[wifi_max_aps_beside_sta .. $])
                     if (ap)
                     {
                         ap.restart();

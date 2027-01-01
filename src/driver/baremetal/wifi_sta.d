@@ -2,7 +2,7 @@ module driver.baremetal.wifi_sta;
 
 version (wifi_sta):
 
-import urt.driver.wifi;
+import driver.wifi_mac;
 
 static if (num_wifi > 0) {
 
