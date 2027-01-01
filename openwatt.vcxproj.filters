@@ -835,6 +835,9 @@
     <DCompile Include="src\protocol\dhcp\server.d">
       <Filter>src\protocol\dhcp</Filter>
     </DCompile>
+    <DCompile Include="src\protocol\dns\client.d">
+      <Filter>src\protocol\dns</Filter>
+    </DCompile>
     <DCompile Include="src\protocol\dns\message.d">
       <Filter>src\protocol\dns</Filter>
     </DCompile>
@@ -845,6 +848,9 @@
       <Filter>src\protocol\dns</Filter>
     </DCompile>
     <DCompile Include="src\protocol\dns\server.d">
+      <Filter>src\protocol\dns</Filter>
+    </DCompile>
+    <DCompile Include="src\protocol\dns\server_names.d">
       <Filter>src\protocol\dns</Filter>
     </DCompile>
     <DCompile Include="src\protocol\esphome\binding.d">

@@ -1,0 +1,735 @@
+module protocol.dns.client;
+
+version (dns_client):
+
+import urt.array;
+import urt.crypto.random : crypto_random_bytes;
+import urt.endian : bigEndianToNative, nativeToBigEndian;
+import urt.inet;
+import urt.lifetime : move;
+import urt.mem;
+import urt.rand : rand;
+import urt.result;
+import urt.time;
+
+import manager;
+import manager.collection;
+import manager.features : has;
+
+import protocol.dns.message;
+version (tcp)
+{
+    import urt.mem.pagepool : Page, page_alloc;
+    import protocol.ip : IPEvent, tcp_connect, TCPConnection;
+}
+
+import router.iface.endpoint;
+
+nothrow @nogc:
+
+
+enum size_t max_dns_servers = 4;
+enum size_t max_query = 12 + max_name + 4 + 11; // one question and an OPT record
+
+alias DNSHandler = void delegate(const(InetAddress)[] addresses) nothrow @nogc;
+alias DNSReplyHandler = void delegate(const(ubyte)[] reply) nothrow @nogc;
+
+// `handler` never runs inside this call, and the request is already freed when it does.
+DNSRequest* dns_resolve(const(char)[] name, AddressFamily family, DNSHandler handler)
+{
+    InetAddress[max_dns_servers] servers = void;
+    if (!name.length || !dns_servers(servers))
+        return null;
+    if (name[$ - 1] == '.')
+        name = name[0 .. $ - 1];
+
+    ubyte[max_name] wire = void;
+    ByteWriter w = ByteWriter(wire[]);
+    if (!put_labels(w, name) || w.length == max_name)
+        return null;
+    w.put(0);
+    ubyte[max_query] buffer = void;
+    DNSWriter query = DNSWriter(buffer[], 0, DNSFlags.RD);
+    query.question(w.data, family == AddressFamily.ipv6 ? DNSType.AAAA : DNSType.A, DNSClass.IN);
+    DNSRequest* request = start(query.message());
+    request._on_addresses = handler;
+    return request;
+}
+
+// Sends a message of one uncompressed question. The rules for `handler` are those of dns_resolve; its reply is well
+// formed and repeats the question, or is a server failure when no server answered.
+DNSRequest* dns_forward(const(ubyte)[] query, DNSReplyHandler handler)
+{
+    DNSRequest* request = start(query);
+    request._on_reply = handler;
+    return request;
+}
+
+void dns_cancel(DNSRequest* request)
+{
+    g_app.cancel(&request.next_attempt);
+    request.release();
+}
+
+bool set_dns_servers(const(InetAddress)[] servers)
+{
+    if (servers.length > max_dns_servers)
+        return false;
+    _servers[0 .. servers.length] = servers[];
+    _num_servers = cast(ubyte)servers.length;
+    foreach (ref s; _servers[0 .. _num_servers])
+        if (s.port == 0)
+            s.port = dns_port;
+    return true;
+}
+
+struct DNSRequest
+{
+nothrow @nogc:
+private:
+
+    DNSHandler _on_addresses;
+    DNSReplyHandler _on_reply;
+    UDPEndpoint* _endpoint;
+    ushort _length;
+    ubyte _attempt;
+    ubyte[max_query] _query;
+    version (tcp)
+    {
+        TCPConnection* _connection;
+        Array!ubyte _received;
+    }
+
+    void next_attempt(MonoTime)
+    {
+        close();
+
+        InetAddress[max_dns_servers] servers = void;
+        size_t count = dns_servers(servers);
+        if (_attempt >= count * max_rounds)
+            return fail();
+        InetAddress server = servers[_attempt % count];
+        g_app.schedule(getTime() + (first_timeout << (_attempt / count)).seconds, &next_attempt);
+        ++_attempt;
+
+        foreach (_; 0 .. max_port_draws)
+        {
+            uint random;
+            Result entropy = crypto_random_bytes((cast(ubyte*)&random)[0 .. 4]);
+            if (entropy == InternalResult.unsupported)
+                random = rand(); // TODO: skip the attempt here too once every target has a secure source
+            else if (entropy.failed)
+                return;
+            _query[0 .. 2] = nativeToBigEndian(cast(ushort)random);
+            ushort port = cast(ushort)(0xC000 | (random >> 16));
+            InetAddress local = server.family == AddressFamily.ipv6 ? InetAddress(IPv6Addr.any, port) : InetAddress(IPAddr.any, port);
+            _endpoint = udp_open(&local, &server, &receive);
+            if (_endpoint)
+                return cast(void)_endpoint.send(_query[0 .. _length]);
+        }
+    }
+
+    void receive(UDPEndpoint*, const(void)[] data, ref UDPReceiveInfo)
+    {
+        const(ubyte)[] reply = cast(const(ubyte)[])data;
+        ptrdiff_t n = check_reply(reply);
+        if (n == unrelated)
+            return;
+        g_app.cancel(&next_attempt);
+        if (n == server_failed)
+            return next_attempt(getTime());
+        if (reply[2] & (DNSFlags.TC >> 8))
+        {
+            version (tcp)
+            {
+                InetAddress server = _endpoint.remote;
+                close();
+                _connection = tcp_connect(server, &tcp_receive, &tcp_event);
+                if (_connection)
+                    return g_app.schedule(getTime() + tcp_timeout, &next_attempt);
+            }
+            return next_attempt(getTime());
+        }
+        complete(reply);
+    }
+
+    version (tcp)
+    {
+        void tcp_event(TCPConnection* connection, IPEvent event)
+        {
+            if (event != IPEvent.connected)
+            {
+                g_app.cancel(&next_attempt);
+                return g_app.schedule(getTime(), &next_attempt); // the connection is still in use here
+            }
+            Page* page = page_alloc(2 + _length);
+            if (!page)
+                return;
+            ubyte[] data = cast(ubyte[])page.data;
+            data[0 .. 2] = nativeToBigEndian(_length);
+            data[2 .. $] = _query[0 .. _length];
+            connection.send_page(page);
+        }
+
+        void tcp_receive(TCPConnection*, const(void)[] data, MonoTime)
+        {
+            _received ~= cast(const(ubyte)[])data;
+            if (_received.length < 2)
+                return;
+            size_t length = _received[][0 .. 2].bigEndianToNative!ushort;
+            if (_received.length - 2 < length)
+                return;
+            Array!ubyte received = _received.move;
+            const(ubyte)[] reply = received[][2 .. 2 + length];
+            g_app.cancel(&next_attempt);
+            if (check_reply(reply) != 0)
+                return next_attempt(getTime());
+            complete(reply);
+        }
+    }
+
+    void complete(const(ubyte)[] reply)
+    {
+        InetAddress[max_addresses] addresses = void;
+        ptrdiff_t n;
+        if (_on_addresses && (reply[3] & DNSFlags.RCODE) == DNSRCode.no_error)
+            n = read_addresses(reply, addresses);
+        if (n == server_failed)
+            return next_attempt(getTime());
+        DNSHandler on_addresses = _on_addresses;
+        DNSReplyHandler on_reply = _on_reply;
+        release();
+        if (on_addresses)
+            on_addresses(addresses[0 .. n]);
+        else
+            on_reply(reply);
+    }
+
+    ptrdiff_t check_reply(const(ubyte)[] message) const
+    {
+        DNSReader rd;
+        size_t end = question_end(_query[0 .. _length]);
+        if (!rd.open(message) || message[0 .. 2] != _query[0 .. 2] || (rd.flags & (DNSFlags.QR | DNSFlags.OPCODE)) != DNSFlags.QR)
+            return unrelated;
+        if (rd.count[DNSSection.question] != 1 || !same_question(message, _query[12 .. end]))
+            return unrelated;
+        ushort rcode = rd.flags & DNSFlags.RCODE;
+        return rd.validate() == message.length && (rcode == DNSRCode.no_error || rcode == DNSRCode.name_error) ? 0 : server_failed;
+    }
+
+    ptrdiff_t read_addresses(const(ubyte)[] message, ref InetAddress[max_addresses] addresses) const
+    {
+        DNSReader rd;
+        DNSQuestion q;
+        rd.open(message);
+        rd.question(q);
+        ubyte[max_name] owner = void;
+        size_t length = name_at(message, q.name, owner[]);
+        foreach (_; 0 .. max_aliases + 1)
+        {
+            size_t n;
+            uint canonical;
+            bool address;
+            rd.open(message);
+            rd.skip_questions();
+            foreach (i; 0 .. rd.count[DNSSection.answer])
+            {
+                DNSRecord rec;
+                rd.record(rec);
+                if (rec.class_ != DNSClass.IN || !name_equal(message, rec.name, owner[0 .. length]))
+                    continue;
+                if (rec.type == DNSType.CNAME)
+                {
+                    if (canonical)
+                        return server_failed;
+                    canonical = rec.data;
+                }
+                address |= rec.type == DNSType.A || rec.type == DNSType.AAAA;
+                if (rec.type != q.type || n == max_addresses)
+                    continue;
+                if (q.type == DNSType.AAAA)
+                    addresses[n++] = InetAddress(read_aaaa(message[rec.data .. $]), 0);
+                else if (rec.length == 4)
+                    addresses[n++] = InetAddress(IPAddr(message[rec.data .. rec.data + 4][0 .. 4]), 0);
+            }
+            if (!canonical)
+                return n;
+            if (address)
+                return server_failed;
+            length = name_at(message, canonical, owner[]);
+        }
+        return server_failed;
+    }
+
+    void fail()
+    {
+        DNSHandler on_addresses = _on_addresses;
+        DNSReplyHandler on_reply = _on_reply;
+        ubyte[max_query] query = _query;
+        size_t length = _length;
+        release();
+        if (on_addresses)
+            return on_addresses(null);
+        query[2] |= DNSFlags.QR >> 8;
+        query[3] |= DNSRCode.server_failure;
+        on_reply(query[0 .. length]);
+    }
+
+    void release()
+    {
+        close();
+        free(&this);
+    }
+
+    void close()
+    {
+        if (_endpoint)
+            _endpoint.close();
+        _endpoint = null;
+        version (tcp)
+        {
+            if (_connection)
+                _connection.close();
+            _connection = null;
+            _received.clear();
+        }
+    }
+}
+
+
+private:
+
+enum ushort dns_port = 53;
+enum uint max_rounds = 2;
+enum uint first_timeout = 2; // seconds; doubles each time round the servers
+enum Duration tcp_timeout = 5.seconds;
+enum uint max_port_draws = 8; // the host may use or reserve a port
+enum size_t max_addresses = 4;
+enum size_t max_aliases = 8;
+enum ptrdiff_t server_failed = -1;
+enum ptrdiff_t unrelated = -2;
+
+__gshared InetAddress[max_dns_servers] _servers;
+__gshared ubyte _num_servers;
+
+DNSRequest* start(const(ubyte)[] query)
+{
+    DNSRequest* request = alloc!DNSRequest();
+    request._query[0 .. query.length] = query[];
+    request._length = cast(ushort)query.length;
+    g_app.schedule(getTime(), &request.next_attempt); // a server on this device replies from inside send
+    return request;
+}
+
+size_t dns_servers(ref InetAddress[max_dns_servers] servers)
+{
+    if (_num_servers)
+    {
+        servers = _servers;
+        return _num_servers;
+    }
+    size_t n;
+    static if (has!"dhcp_client")
+    {
+        import protocol.dhcp.client : DHCPClient;
+
+        foreach (client; Collection!DHCPClient().values)
+            foreach (address; client.dns_servers)
+                if (n < max_dns_servers)
+                    servers[n++] = InetAddress(address, dns_port);
+    }
+    return n;
+}
+
+unittest
+{
+    static immutable ubyte[] query = cast(immutable(ubyte)[])"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x04host\x04test\x00\x00\x01\x00\x01";
+    static immutable ubyte[] question = cast(immutable(ubyte)[])"\x04HOST\x04test\x00\x00\x01\x00\x01";
+    static immutable ubyte[] cname = cast(immutable(ubyte)[])"\xC0\x0C\x00\x05\x00\x01\x00\x00\x00\x3C\x00\x08\x05alias\xC0\x11";
+    static immutable ubyte[] a = cast(immutable(ubyte)[])"\xC0\x27\x00\x01\x00\x01\x00\x00\x00\x3C\x00\x04\xC0\x00\x02\x01";
+    static immutable ubyte[] own = cast(immutable(ubyte)[])"\xC0\x0C\x00\x01\x00\x01\x00\x00\x00\x3C\x00\x04\xC0\x00\x02\x01";
+
+    DNSRequest r;
+    r._query[0 .. query.length] = query[];
+    r._length = query.length;
+    InetAddress[max_addresses] found;
+    ubyte[256] buffer;
+
+    const(ubyte)[] reply(ubyte flags, ubyte rcode, ubyte answers, scope const(ubyte)[][] parts...) nothrow @nogc
+    {
+        ubyte[12] header = [ 0x12, 0x34, flags, rcode, 0, 1, 0, answers, 0, 0, 0, 0 ];
+        buffer[0 .. 12] = header[];
+        size_t n = 12;
+        foreach (p; parts)
+        {
+            buffer[n .. n + p.length] = p[];
+            n += p.length;
+        }
+        return buffer[0 .. n];
+    }
+
+    ptrdiff_t read_reply(const(ubyte)[] message, ref InetAddress[max_addresses] found) nothrow @nogc
+    {
+        ptrdiff_t n = r.check_reply(message);
+        return n ? n : r.read_addresses(message, found);
+    }
+
+    const(ubyte)[] good = reply(0x81, 0x80, 2, question, cname, a);
+    assert(read_reply(good, found) == 1 && found[0] == InetAddress(IPAddr(192, 0, 2, 1), 0));
+    foreach (end; 0 .. good.length)
+        assert(read_reply(good[0 .. end], found) == (end < 12 + question.length ? unrelated : server_failed));
+
+    assert(read_reply(reply(0x81, 0x80, 5, question, own, own, own, own, own), found) == max_addresses);
+    assert(read_reply(reply(0x81, 0x80, 1, question, cname), found) == 0);
+    assert(read_reply(reply(0x81, 0x83, 0, question), found) == 0);
+    assert(read_reply(reply(0x81, 0x82, 0, question), found) == server_failed);
+    assert(read_reply(reply(0x81, 0x80, 2, question, own, cast(const(ubyte)[])"\xC0\x0C\x00"), found) == server_failed);
+    assert(read_reply(reply(0x81, 0x80, 1, question, own, own), found) == server_failed);
+
+    static immutable ubyte[] other = cast(immutable(ubyte)[])"\x05other\x00\x00\x01\x00\x01\x00\x00\x00\x3C\x00\x04\xC0\x00\x02\x63";
+    static immutable ubyte[] target = cast(immutable(ubyte)[])"\x05alias\xC0\x11\x00\x01\x00\x01\x00\x00\x00\x3C\x00\x04\xC0\x00\x02\x07";
+    static immutable ubyte[] self = cast(immutable(ubyte)[])"\xC0\x0C\x00\x05\x00\x01\x00\x00\x00\x3C\x00\x02\xC0\x0C";
+    assert(read_reply(reply(0x81, 0x80, 1, question, other), found) == 0);
+    assert(read_reply(reply(0x81, 0x80, 3, question, cname, other, a), found) == 1 && found[0] == InetAddress(IPAddr(192, 0, 2, 1), 0));
+    assert(read_reply(reply(0x81, 0x80, 2, question, target, cname), found) == 1 && found[0] == InetAddress(IPAddr(192, 0, 2, 7), 0));
+    assert(read_reply(reply(0x81, 0x80, 1, question, self), found) == server_failed);
+    assert(read_reply(reply(0x81, 0x80, 3, question, cname, a, self), found) == server_failed, "two aliases");
+    assert(read_reply(reply(0x81, 0x80, 3, question, cname, a, own), found) == server_failed, "an alias with its own address");
+    assert(read_reply(reply(0x81, 0x80, 3, question, own, target, cname), found) == server_failed);
+    static immutable ubyte[] own6 = cast(immutable(ubyte)[])"\xC0\x0C\x00\x1C\x00\x01\x00\x00\x00\x3C\x00\x10\x20\x01\x0D\xB8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01";
+    assert(read_reply(reply(0x81, 0x80, 2, question, own, own6), found) == 1);
+    assert(read_reply(reply(0x81, 0x80, 3, question, cname, a, own6), found) == server_failed);
+    static immutable ubyte[] question6 = cast(immutable(ubyte)[])"\x04host\x04test\x00\x00\x1C\x00\x01";
+    r._query[query.length - 3] = DNSType.AAAA;
+    assert(read_reply(reply(0x81, 0x80, 2, question6, cname, own), found) == server_failed);
+    static immutable ubyte[] alias6 = cast(immutable(ubyte)[])"\xC0\x0C\x00\x05\x00\x01\x00\x00\x00\x3C\x00\x09\x06alias6\xC0\x11";
+    static immutable ubyte[] target6 = cast(immutable(ubyte)[])"\xC0\x27\x00\x1C\x00\x01\x00\x00\x00\x3C\x00\x10\x20\x01\x0D\xB8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01";
+    foreach (parts; 0 .. 2)
+    {
+        const(ubyte)[] m = parts ? reply(0x81, 0x80, 2, question6, alias6, target6) : reply(0x81, 0x80, 1, question6, own6);
+        assert(read_reply(m, found) == 1 && found[0] == InetAddress(IPv6Addr(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1), 0), "at an odd offset and an even one");
+    }
+    r._query[query.length - 3] = DNSType.A;
+    assert(read_reply(reply(0x89, 0x80, 1, question, own), found) == unrelated, "not a standard query");
+
+    assert(read_reply(reply(0x01, 0x00, 0, question), found) == unrelated, "a query is not a reply");
+    assert(read_reply(reply(0x81, 0x80, 1, query[12 .. 22], cast(const(ubyte)[])"\x00\x1C\x00\x01", own), found) == unrelated);
+    assert(read_reply(reply(0x81, 0x80, 1, cast(const(ubyte)[])"\x05other\xC0\x0C\x00\x01\x00\x01", own), found) == unrelated);
+    r._query[1] = 0x35;
+    assert(read_reply(reply(0x81, 0x80, 1, question, own), found) == unrelated);
+}
+
+version (unittest) version (UseInternalIPStack)
+{
+    import urt.hash : internet_checksum;
+    import manager.base : CID, ObjectFlags;
+    import manager.collection : collection_type_info;
+    import protocol.ip : IPProtocol;
+    import router.iface : LinkStatus;
+    import router.iface.ethernet : EthernetStation;
+    import router.iface.mac : MACAddress;
+    import router.iface.packet;
+}
+
+version (unittest) version (UseInternalIPStack)
+package(protocol.dns) final class DNSTestLink : EthernetStation
+{
+    enum type_name = "dns-test-link";
+    enum MACAddress peer = MACAddress(2, 0, 0, 0, 0, 0x53);
+nothrow @nogc:
+
+    Array!ubyte arp_request;
+    Array!ubyte frame;
+
+    ~this() {}
+    this(CID id, ObjectFlags flags = ObjectFlags.none)
+    {
+        super(collection_type_info!DNSTestLink, id, flags);
+        _state = State.running;
+        _status.link_status = LinkStatus.up;
+    }
+    override void medium_tx(Packet* packet)
+    {
+        const(ubyte)[] data = cast(const(ubyte)[])packet.data;
+        if (packet.eth.ether_type == EtherType.arp)
+            arp_request = data;
+        else if (packet.eth.ether_type == EtherType.ip4 && data[9] != IPProtocol.icmp)
+            frame = data;
+        packet_free(packet);
+    }
+
+    void receive(ubyte[] data, EtherType type)
+    {
+        StackPacket packet;
+        ref eth = packet.init!Ethernet(data);
+        eth.dst = mac;
+        eth.src = peer;
+        eth.ether_type = type;
+        packet.packet.set_checksum_verified();
+        incoming_packet(&packet.packet);
+    }
+
+    // Answers whatever address resolution stands between the stack and its next IP datagram.
+    const(ubyte)[] datagram()
+    {
+        if (arp_request.length)
+        {
+            ubyte[28] arp = arp_request[0 .. 28];
+            arp[7] = 2;
+            arp[18 .. 28] = arp_request[8 .. 18];
+            arp[8 .. 14] = peer.b[];
+            arp[14 .. 18] = arp_request[24 .. 28];
+            arp_request.clear();
+            receive(arp[], EtherType.arp);
+        }
+        return frame[];
+    }
+
+    IPAddr server()
+        => IPAddr(datagram()[16 .. 20][0 .. 4]);
+
+    void reply(ubyte rcode, scope const(ubyte)[] answer, IPAddr from)
+    {
+        const(ubyte)[] datagram = datagram();
+        const(ubyte)[] query = datagram[28 .. $];
+        size_t end = question_end(query);
+        ubyte[256] b = void;
+        b[0 .. end] = query[0 .. end];
+        b[end .. end + answer.length] = answer[];
+        b[2] = 0x81;
+        b[3] = 0x80 | rcode;
+        b[6 .. 12] = 0;
+        b[7] = answer.length != 0;
+        send_udp(b[0 .. end + answer.length], InetAddress(from, dns_port), InetAddress(IPAddr(datagram[12 .. 16][0 .. 4]), datagram[20 .. 22][0 .. 2].bigEndianToNative!ushort));
+    }
+
+    void send_udp(scope const(ubyte)[] data, InetAddress from, InetAddress to)
+    {
+        ubyte[512] b = 0;
+        size_t n = 8 + data.length;
+        b[0 .. 2] = nativeToBigEndian(from.port);
+        b[2 .. 4] = nativeToBigEndian(to.port);
+        b[4 .. 6] = nativeToBigEndian(cast(ushort)n);
+        b[6] = 0xFF;
+        b[8 .. n] = data[];
+        send_ip(IPProtocol.udp, b[0 .. n], from, to);
+    }
+
+    void send_ip(IPProtocol protocol, scope const(ubyte)[] payload, InetAddress from, InetAddress to)
+    {
+        ubyte[576] b = 0;
+        bool ipv6 = from.family == AddressFamily.ipv6;
+        size_t header = ipv6 ? 40 : 20;
+        size_t n = header + payload.length;
+        b[header .. n] = payload[];
+        if (ipv6)
+        {
+            b[0] = 0x60;
+            b[4 .. 6] = nativeToBigEndian(cast(ushort)payload.length);
+            b[6] = protocol;
+            b[7] = 255;
+            foreach (i; 0 .. 8)
+            {
+                b[8 + i * 2 .. 10 + i * 2] = nativeToBigEndian(from._a.ipv6.addr.s[i]);
+                b[24 + i * 2 .. 26 + i * 2] = nativeToBigEndian(to._a.ipv6.addr.s[i]);
+            }
+            return receive(b[0 .. n], EtherType.ip6);
+        }
+        b[0] = 0x45;
+        b[2 .. 4] = nativeToBigEndian(cast(ushort)n);
+        b[8] = 64;
+        b[9] = protocol;
+        b[12 .. 16] = from._a.ipv4.addr.b[];
+        b[16 .. 20] = to._a.ipv4.addr.b[];
+        b[10 .. 12] = nativeToBigEndian(internet_checksum(b[0 .. 20]));
+        receive(b[0 .. n], EtherType.ip4);
+    }
+}
+
+version (unittest) version (UseInternalIPStack)
+public void test_dns_client()
+{
+    import urt.string : contains;
+    import urt.system : sleep;
+    import urt.variant : Variant;
+    import manager.console.command : CommandCompletionState, CommandState;
+    import manager.console.session : Session, StringSession;
+    import manager.expression : NamedArgument;
+    import protocol.ip.address : IPAddress;
+    import protocol.ip.tcp_stream : TCPStream;
+    import router.iface : BaseInterface;
+
+    static struct Sink
+    {
+    nothrow @nogc:
+        uint calls;
+        size_t found;
+        DNSRequest* next;
+        bool again;
+
+        void receive(UDPEndpoint*, const(void)[], ref UDPReceiveInfo) {}
+
+        void resolved(const(InetAddress)[] addresses)
+        {
+            ++calls;
+            found = addresses.length;
+            if (again)
+                next = dns_resolve("next.test", AddressFamily.ipv4, &resolved);
+            again = false;
+        }
+    }
+
+    static struct OwnServer
+    {
+    nothrow @nogc:
+        void receive(UDPEndpoint* endpoint, const(void)[] data, ref UDPReceiveInfo info)
+        {
+            ubyte[64] reply = void;
+            reply[0 .. data.length] = cast(const(ubyte)[])data;
+            reply[2] |= 0x80;
+            reply[3] = DNSRCode.name_error;
+            endpoint.sendto(reply[0 .. data.length], info.source);
+        }
+    }
+
+    // the port of the last query can only be bound again once its request is closed
+    static bool closed(DNSTestLink link, ref Sink sink)
+    {
+        InetAddress local = InetAddress(IPAddr.any, link.datagram()[20 .. 22][0 .. 2].bigEndianToNative!ushort);
+        foreach (_; 0 .. 20)
+        {
+            if (UDPEndpoint* probe = udp_open(&local, null, &sink.receive))
+            {
+                probe.close();
+                return true;
+            }
+            sleep(10.msecs);
+            g_app.process_due();
+        }
+        return false;
+    }
+
+    static void expire(DNSRequest* request)
+    {
+        assert(g_app.cancel(&request.next_attempt) == 1);
+        request.next_attempt(MonoTime());
+        g_app.process_due(); // a late wake must still leave time for a reply
+    }
+
+    static immutable ubyte[] answer = cast(immutable(ubyte)[])"\xC0\x0C\x00\x01\x00\x01\x00\x00\x00\x3C\x00\x04\xC0\x00\x02\x50";
+    enum IPAddr first = IPAddrLit!"192.0.2.53";
+    enum IPAddr second = IPAddrLit!"192.0.2.54";
+    Sink sink;
+
+    assert(!dns_resolve("host.test", AddressFamily.ipv4, &sink.resolved), "no server is known");
+    auto session = g_app.console.createSession!StringSession();
+    Variant result;
+    g_app.console.execute(session, "/protocol/dns/lookup host.test", result);
+    assert(session.takeOutput()[].contains("no DNS server is known"));
+    g_app.console.execute(session, "/protocol/dns/set servers=192.0.2.1,192.0.2.2,192.0.2.3,192.0.2.4,192.0.2.5", result);
+    assert(session.takeOutput()[].contains("At most 4"));
+    g_app.console.execute(session, "/protocol/dns/set servers=192.0.2.53,192.0.2.54", result);
+    assert(!dns_resolve("", AddressFamily.ipv4, &sink.resolved) && !dns_resolve("a..b", AddressFamily.ipv4, &sink.resolved));
+
+    DNSTestLink link = Collection!DNSTestLink().create("dns-client-test");
+    IPAddress address = Collection!IPAddress().create("dns-client-test", ObjectFlags.none, NamedArgument("address", IPNetworkAddress(IPAddrLit!"192.0.2.2", 24)), NamedArgument("interface", cast(BaseInterface)link));
+    assert(link && address);
+
+    // a forged source and a failing server both lead on to a good answer
+    DNSRequest* request = dns_resolve("host.test", AddressFamily.ipv4, &sink.resolved);
+    assert(request);
+    expire(request);
+    assert(link.server == first);
+    link.reply(0, answer, second);
+    assert(sink.calls == 0);
+    link.reply(2, null, first);
+    assert(sink.calls == 0 && link.server == second);
+    sink.again = true;
+    link.reply(0, answer, second);
+    assert(sink.calls == 1 && sink.found == 1);
+
+    // the handler started another; silence moves it round the servers until it fails
+    request = sink.next;
+    assert(request);
+    foreach (server; [ first, second, first, second ])
+    {
+        expire(request);
+        assert(link.server == server && sink.calls == 1);
+    }
+    expire(request);
+    assert(sink.calls == 2 && sink.found == 0);
+
+    request = dns_resolve("host.test", AddressFamily.ipv4, &sink.resolved);
+    expire(request);
+    assert(!closed(link, sink));
+    dns_cancel(request);
+    assert(closed(link, sink));
+    link.reply(0, answer, first);
+    assert(sink.calls == 2);
+
+    CommandState lookup()
+    {
+        CommandState state = g_app.console.execute(session, "/protocol/dns/lookup host.test", result);
+        assert(state && state.update() == CommandCompletionState.in_progress);
+        g_app.process_due();
+        assert(link.server == first);
+        return state;
+    }
+    CommandState state = lookup();
+    link.reply(0, answer, first);
+    assert(state.update() == CommandCompletionState.finished && session.takeOutput()[] == "192.0.2.80\n");
+    free(state);
+    state = lookup();
+    link.reply(3, null, first);
+    assert(state.update() == CommandCompletionState.finished && session.takeOutput()[].contains("No address"));
+    free(state);
+    state = lookup();
+    state.request_cancel();
+    link.reply(0, answer, first);
+    assert(state.update() == CommandCompletionState.finished && !session.takeOutput().length);
+    free(state);
+
+    session.feed_input("/protocol/dns/lookup host.test\n");
+    g_app.process_due();
+    assert(link.server == first);
+    g_app.console.destroy_session(session);
+    Collection!Session().update_all();
+    assert(closed(link, sink));
+
+    TCPStream abandoned = Collection!TCPStream().create("dns-client-test-2", ObjectFlags.none, NamedArgument("remote", "host.test"), NamedArgument("port", ushort(80)));
+    g_app.process_due();
+    assert(abandoned && link.server == first);
+    abandoned.destroy();
+    assert(closed(link, sink));
+
+    TCPStream stream = Collection!TCPStream().create("dns-client-test", ObjectFlags.none, NamedArgument("remote", "host.test"), NamedArgument("port", ushort(80)));
+    assert(stream);
+    g_app.process_due();
+    assert(link.server == first);
+    link.reply(0, answer, first);
+    assert(stream.remote_address == InetAddress(IPAddr(192, 0, 2, 80), 80));
+    foreach (_; 0 .. 100)
+    {
+        if (link.datagram()[9] == IPProtocol.tcp)
+            break;
+        sleep(10.msecs);
+        g_app.process_due();
+    }
+    const(ubyte)[] syn = link.datagram();
+    assert(syn[9] == IPProtocol.tcp && syn[16 .. 20] == [ 192, 0, 2, 80 ] && syn[22 .. 24] == [ 0, 80 ]);
+
+    OwnServer own;
+    InetAddress[1] here = [ InetAddress(IPAddrLit!"192.0.2.2", dns_port) ];
+    UDPEndpoint* listener = udp_open(&here[0], null, &own.receive);
+    assert(listener && set_dns_servers(here[]));
+    request = dns_resolve("host.test", AddressFamily.ipv4, &sink.resolved);
+    assert(request && sink.calls == 2);
+    expire(request);
+    assert(sink.calls == 3 && sink.found == 0);
+
+    listener.close();
+    stream.destroy();
+    address.destroy();
+    link.destroy();
+    set_dns_servers(null);
+}
