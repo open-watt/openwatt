@@ -2,7 +2,7 @@ module router.iface.wifi_ap;
 
 version (wifi_ap):
 
-import urt.driver.wifi : wifi_default_ap_clients, wifi_min_ap_clients, wifi_max_ap_clients;
+import urt.driver.wifi : WifiClientCount, wifi_default_ap_clients, wifi_min_ap_clients, wifi_max_ap_clients;
 
 import manager;
 import manager.base;
@@ -36,7 +36,7 @@ abstract class APInterface : WLANBaseInterface
 {
     alias Properties = AliasSeq!(Prop!("auth",             auth,             "configuration"),
                                  Prop!("client-isolation", client_isolation, "configuration"),
-                                 Elem!("max-clients", ubyte, Default!wifi_default_ap_clients, Min!wifi_min_ap_clients, Max!wifi_max_ap_clients, OnChange!max_clients_changed, Category!"configuration"),
+                                 Elem!("max-clients", WifiClientCount, Default!wifi_default_ap_clients, Min!wifi_min_ap_clients, Max!wifi_max_ap_clients, OnChange!max_clients_changed, Category!"configuration"),
                                  Prop!("hidden",           hidden,           "configuration"),
                                  Prop!("installation",     installation,     "configuration"));
 nothrow @nogc:
@@ -66,9 +66,9 @@ nothrow @nogc:
         mark_set!(typeof(this), "client-isolation")();
     }
 
-    final ubyte max_clients() const
+    final WifiClientCount max_clients() const
         => prop_read!(APInterface, "max-clients");
-    final void max_clients(ubyte value)
+    final void max_clients(WifiClientCount value)
         => prop_write!(APInterface, "max-clients")(value);
     final void max_clients_changed()
         => on_max_clients_changed(max_clients);
@@ -90,7 +90,7 @@ nothrow @nogc:
     }
 
 protected:
-    void on_max_clients_changed(ubyte value) {}
+    void on_max_clients_changed(WifiClientCount value) {}
 
 private:
     WifiAuth _auth;
