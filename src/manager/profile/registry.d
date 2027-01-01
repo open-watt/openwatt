@@ -485,6 +485,17 @@ unittest
     assert(acquire() is first);
     assert(!profiles.override_profile_path("catalogue/b"));
 
+    // a file the parser gives up on never becomes a profile, whatever came before the bad line
+    enum string indent = "                                 ";
+    save("catalogue/a/deep.conf", "parameters: first\na:\n" ~ indent ~ "b:\n");
+    Profile* deep;
+    CompletionStatus failed;
+    fs.process_file_completions(() => (failed = profiles.acquire_profile("deep", deep)) != CompletionStatus.continue_);
+    assert(failed == CompletionStatus.error && !deep);
+    fs.delete_file(request, "catalogue/a/deep.conf");
+    fs.process_file_completions(() => !request.pending);
+    assert(request.result);
+
     // a profile outlives the shutdown that forgets it, for whatever still borrows it
     shut_down();
     assert(first.get_parameters.front == "first");

@@ -887,16 +887,20 @@ unittest
         ref const TRoot root = *cast(const(TRoot)*)root_data.ptr;
         assert(prof.get_section_string(root.first) == "alpha");
         assert(prof.get_section_string(root.second) == "beta");
+
+        enum string nested = "elements:\n\ttsec: 1, u16\tdesc: first\na:\n b:\n  c:\n   d:\n    e:\n     f:\n      g:\n       h:\n        i:\n         j:\n          k:\n           l:\n            m:\n             n:\n              o:\n               p:\n";
+        assert(parse_profile(nested, "tdeep"));
+        assert(!parse_profile(nested ~ "                q:\n", "tdeeper"));
     }
 }
 
 Profile* parse_profile(const(char)[] conf, const(char)[] profile_name = null)
 {
-    ConfItem root = parse_config(conf);
-    return parse_profile(root, profile_name);
+    ConfItem root;
+    return parse_config(conf, root) ? parse_profile(root, profile_name) : null;
 }
 
-Profile* parse_profile(ConfItem conf, const(char)[] profile_name = null)
+Profile* parse_profile(ref ConfItem conf, const(char)[] profile_name = null)
 {
     Profile* profile = alloc!Profile();
 
@@ -1645,7 +1649,7 @@ Profile* parse_profile(ConfItem conf, const(char)[] profile_name = null)
     return profile;
 }
 
-VoidEnumInfo* parse_enum(ConfItem conf, bool is_bitfield = false)
+VoidEnumInfo* parse_enum(ref ConfItem conf, bool is_bitfield = false)
 {
     const(char)[] enum_name = conf.value.unQuote;
     size_t count = conf.sub_items.length;
