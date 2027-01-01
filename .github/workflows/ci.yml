@@ -21,6 +21,7 @@ env:
 jobs:
   build-and-test:
     runs-on: ${{ startsWith(matrix.arch, 'arm') && 'ubuntu-24.04-arm' || format('{0}-latest', matrix.os == 'linux' && 'ubuntu' || matrix.os) }}  # GitHub-hosted runners
+    timeout-minutes: 15
     outputs:
       windows-x64: ${{ steps.measure.outputs.windows-x64 }}
       linux-x64: ${{ steps.measure.outputs.linux-x64 }}
@@ -156,6 +157,7 @@ jobs:
   # Hosts drive the kernel stack, so this is the only job that runs the in-tree IP stack's tests.
   internal-ip-stack:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       matrix:
         compiler: [dmd, ldc]
@@ -193,6 +195,7 @@ jobs:
       UPLOAD_FIRMWARE: ${{ github.event_name == 'push' }}
     name: baremetal (${{ join(matrix.targets.*.platform, ', ') }})
     runs-on: ${{ matrix.runner || 'ubuntu-latest' }}
+    timeout-minutes: 15
     outputs:
       rb760igs: ${{ steps.measure.outputs.rb760igs }}
       hap-ac2: ${{ steps.measure.outputs.hap-ac2 }}
