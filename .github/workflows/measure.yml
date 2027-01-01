@@ -5,81 +5,31 @@ on:
 permissions:
   contents: read
 jobs:
-  riscv:
-    runs-on: ubuntu-24.04
+  install:
     strategy:
       fail-fast: false
       matrix:
-        workers: [2, 3]
+        include:
+          - { runner: ubuntu-24.04, toolchain: riscv64-unknown-elf }
+          - { runner: ubuntu-latest, toolchain: arm-none-eabi }
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v5
-        with: { submodules: recursive, fetch-depth: 1 }
-      - uses: dlang-community/setup-dlang@v2
-        with: { compiler: ldc-1.43.0 }
       - uses: ./.github/actions/setup-cross
-        with: { toolchain: riscv64-unknown-elf }
-      - name: Build
-        env:
-          WORKERS: ${{ matrix.workers }}
-          TARGETS: '[{"platform":"bl618"},{"platform":"bl808"},{"platform":"ch32v307","board":"ebyte-nb183"}]'
-          GCC: riscv64-unknown-elf-gcc
-        run: |
-          python3 .github/sample.py > "$RUNNER_TEMP/samples" & sampler=$!
-          python3 .github/build_firmware.py > "$RUNNER_TEMP/out" || tail -50 "$RUNNER_TEMP/out"
-          kill $sampler; wait $sampler || true
-          grep -a -E 'MARK|flash/RAM' "$RUNNER_TEMP/out"; cat "$RUNNER_TEMP/samples"
+        with: { toolchain: "${{ matrix.toolchain }}" }
       - name: Install variants
-        if: matrix.workers == 3
+        timeout-minutes: 4
         run: |
-          debs=("$HOME"/.apt-debs/riscv64-unknown-elf/*.deb); pk="picolibc-riscv64-unknown-elf gcc-riscv64-unknown-elf binutils-riscv64-unknown-elf"
-          lib=/usr/lib/picolibc/riscv64-unknown-elf
+          set +e
+          debs=("$HOME"/.apt-debs/${{ matrix.toolchain }}/*.deb); ls -l "${debs[@]}"
+          pk=$(for d in "${debs[@]}"; do dpkg-deb -f "$d" Package; done)
+          lib=/usr/lib/picolibc/riscv64-unknown-elf/lib
           trial() {
-            sudo dpkg -P $pk >/dev/null; sync; echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null
-            a=$(date +%s.%N); sudo dpkg "$@" -i "${debs[@]}" >/dev/null; echo "TRIAL $(echo "$(date +%s.%N)-$a" | bc) $*"
+            sudo dpkg -P $pk >/dev/null 2>&1; sync; echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null
+            a=$(date +%s%N); sudo dpkg "$@" -i "${debs[@]}" >/dev/null; r=$?; echo "TRIAL $(( ($(date +%s%N)-a)/1000000 )) ms rc=$r $*"
           }
-          ls -l "${debs[@]}"; for d in "${debs[@]}"; do ar t $d | tr '\n' ' '; done; du -sh $lib /usr/lib/gcc/riscv64-unknown-elf; find $lib/lib -maxdepth 2 | wc -l
-          find $lib -type f | wc -l; find / -xdev -path '*picolibc*' -type d -prune 2>/dev/null
           for i in 1 2; do
             trial
             trial --force-unsafe-io
-            trial --force-unsafe-io --path-exclude="$lib/lib/rv*" --path-include="$lib/lib/rv32imafc/*"
+            trial --force-unsafe-io --path-exclude="$lib/rv*" --path-include="$lib/rv32imafc/*"
           done
-          ls $lib/lib | head -40
-  esp:
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        workers: [2, 3]
-    env:
-      IDF_CCACHE_ENABLE: 1
-      CCACHE_BASEDIR: ${{ github.workspace }}
-      CCACHE_COMPILERCHECK: content
-      CCACHE_MAXSIZE: 384M
-    steps:
-      - uses: actions/checkout@v5
-        with: { submodules: recursive, fetch-depth: 1 }
-      - uses: dlang-community/setup-dlang@v2
-        with: { compiler: ldc }
-      - uses: ./.github/actions/setup-esp-idf
-        with: { targets: 'esp32c5,esp32c6,esp32p4', llc: false }
-      - uses: ./.github/actions/apt-install
-        with: { key: ccache-lld, packages: ccache lld }
-      - run: |
-          echo "CCACHE_DIR=$RUNNER_TEMP/esp-idf-ccache" >> "$GITHUB_ENV"
-          echo "IDF_OBJECT_CACHE=esp-idf-objects-v2-$ImageOS-riscv-$IDF_REF-" >> "$GITHUB_ENV"
-      - uses: actions/cache/restore@v5
-        with:
-          path: ${{ env.CCACHE_DIR }}
-          key: ${{ env.IDF_OBJECT_CACHE }}${{ hashFiles('platforms/**/sdkconfig*', 'platforms/**/CMakeLists.txt', 'platforms/esp32-common/*.cmake', 'Makefile', 'features.mk') }}
-          restore-keys: ${{ env.IDF_OBJECT_CACHE }}
-      - name: Build
-        env:
-          WORKERS: ${{ matrix.workers }}
-          TARGETS: '[{"platform":"esp32-c5"},{"platform":"esp32-c6"},{"platform":"esp32-p4","board":"wt99p4c5-s1"}]'
-        run: |
-          ccache --zero-stats
-          python3 .github/sample.py > "$RUNNER_TEMP/samples" & sampler=$!
-          python3 .github/build_firmware.py > "$RUNNER_TEMP/out" || tail -50 "$RUNNER_TEMP/out"
-          kill $sampler; wait $sampler || true
-          grep -a -E 'MARK|flash/RAM' "$RUNNER_TEMP/out"; cat "$RUNNER_TEMP/samples"; ccache --show-stats
