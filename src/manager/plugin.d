@@ -111,6 +111,11 @@ ModuleRegistration[] collect_modules()
     result ~= collect_module!(manager.object_signal)();
     result ~= collect_module!(manager.panel)();
     result ~= collect_module!(manager.record)();
+    static if (has!"profile")
+    {
+        import manager.profile.registry;
+        result ~= collect_module!(manager.profile.registry)();
+    }
     static if (has!"sync")
     {
         import manager.sync, manager.sync.discovery, manager.sync.peering;

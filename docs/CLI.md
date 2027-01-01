@@ -226,6 +226,8 @@ no stack limit, Linux prints the peak alone.
 `/system/profile-path <path>` sets the root searched recursively for device profiles. It
 must be set before profiles load and cannot be empty; a command-line override wins and the
 command says so.
+The command, like `/device/add`, is only in builds with a protocol that uses device
+profiles.
 
 `/system/sleep <duration>` pauses the session for the given duration. It is latent, so
 Ctrl-C cancels it, which makes it useful for pacing a startup script.

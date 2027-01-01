@@ -415,7 +415,7 @@ case strings stored twice (once as data, once hex-encoded in the mangling).
 
 The replacement already exists in-tree: `make_table` plus `find_first` from
 [string.d:542](../../third_party/urt/src/urt/string/string.d#L542). Densest sites:
-[profile.d](../../src/manager/profile.d) 32 cases, [ha_discovery.d](../../src/protocol/mqtt/ha_discovery.d)
+[profile.d](../../src/manager/profile/package.d) 32 cases, [ha_discovery.d](../../src/protocol/mqtt/ha_discovery.d)
 30, [staticfiles.d](../../src/protocol/http/fileserver.d) 26,
 [json_encoder.d](../../src/manager/sync/json_encoder.d) 22.
 

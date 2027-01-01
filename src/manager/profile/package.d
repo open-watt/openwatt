@@ -1,5 +1,7 @@
 module manager.profile;
 
+version (profile):
+
 import urt.algorithm : binary_search, qsort;
 import urt.array;
 import urt.conv;
@@ -21,6 +23,9 @@ import manager.element;
 import manager.sample : find_enum_info, register_desc, register_enum_info, SampleDesc;
 import manager.series : DataFormat, ValueType;
 import manager.sample.spec : compile_spec, LayoutContext;
+
+public import manager.profile.binding;
+public import manager.profile.device;
 
 nothrow @nogc:
 
@@ -45,15 +50,6 @@ enum Frequency : ubyte
     on_demand,
     report,
     configuration
-}
-
-enum SumType : ubyte
-{
-    sum,                // strict sum
-    right,              // Riemann sum - right (when samples are already averages for the period)
-    trapezoid,          // Riemann sum - trapezoid (for instantaneous samples)
-    positive_trapezoid, // Riemann sum - trapezoid excluding negative signal
-    negative_trapezoid, // Riemann sum - trapezoid excluding positive signal
 }
 
 SamplingMode freq_to_element_mode(Frequency frequency)

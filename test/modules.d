@@ -45,6 +45,8 @@ int main(string[] args)
         expect("preset capture", ["FEATURES=" ~ preset], ["pcap_binary", "pcap_cli"]);
         expect("preset CLI only", ["FEATURES=" ~ preset, "WITHOUT=pcap_binary"], ["pcap_cli"], ["pcap_binary"]);
         expect("preset binary only", ["FEATURES=" ~ preset, "WITHOUT=pcap_cli"], ["pcap_binary"], ["pcap_cli"]);
+        expect("preset no profile", ["FEATURES=" ~ preset, "MODBUS=0", "HTTP_CLIENT=0"], ["sync"], ["profile"]);
+        expect("preset profile user", ["FEATURES=" ~ preset, "WITH=can"], ["can", "profile"]);
         expect("preset no capture", ["FEATURES=" ~ preset, "WITHOUT=pcap"], ["sync"], ["pcap", "pcap_binary", "pcap_cli"]);
     }
     expect("with", ["WITH=sfp", "WITHOUT=rdp"], ["sfp"], ["rdp"]);
