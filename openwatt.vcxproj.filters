@@ -131,6 +131,9 @@
     <Filter Include="src\protocol\ppp">
       <UniqueIdentifier>{508dd041-891d-4aa4-9154-de16fc507aa5}</UniqueIdentifier>
     </Filter>
+    <Filter Include="src\protocol\rf433">
+      <UniqueIdentifier>{2a1e132f-a8db-41bd-8c81-e77dd988d305}</UniqueIdentifier>
+    </Filter>
     <Filter Include="src\protocol\ip">
       <UniqueIdentifier>{7a6b8c28-6a40-46e8-9b2e-2e28576d413a}</UniqueIdentifier>
     </Filter>
@@ -1032,6 +1035,9 @@
     </DCompile>
     <DCompile Include="src\protocol\ppp\server.d">
       <Filter>src\protocol\ppp</Filter>
+    </DCompile>
+    <DCompile Include="src\protocol\rf433\package.d">
+      <Filter>src\protocol\rf433</Filter>
     </DCompile>
     <DCompile Include="src\protocol\snmp\agent.d">
       <Filter>src\protocol\snmp</Filter>
