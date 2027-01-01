@@ -2317,6 +2317,7 @@ unittest
         assert(near.transmit_frame(add[]) == 0);
         assert(near.transmit_frame(val[], false, TxQueue.val) == 0);
         assert(near.transmit_frame(line[], false, TxQueue.log) == 0);
+        wire.a.test_next_pass();
         wire.pump();
         assert(far._pre_start.length == 3 && far._pre_start[0][] == add[] && far._pre_start[1][] == val[]);
         far._pre_start.clear();
