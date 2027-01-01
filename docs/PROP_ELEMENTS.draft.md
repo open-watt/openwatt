@@ -273,11 +273,10 @@ dirty). The dirty half dissolves into the element sweep. The configured half bec
 element ("written by a configurer" vs "holding its declared default") -- config export lists
 exactly the configured set, as today.
 
-Declared `Default!` replaces the synthesised `init_val` (which derives from the getter's return
-TYPE's `.init` and is fragile by its own admission -- `assert_reset_matches_init` exists because
-divergence "would silently desync mirrors"). Reset writes the declared default through the normal
-write path: constraint-checked, dedup'd, change-hooked, and the sync `res` carries the applied
-value, per the sync draft's authority-side reset semantics. The whole "receiver infers post-reset
+`Default!` declares a value that is not the TYPE's `.init`, on `Prop!` as on `Elem!`, and
+`NoDefault` marks one that is derived or set by the board. Reset writes the declared default
+through the normal write path: constraint-checked, dedup'd, change-hooked, and the sync `res`
+carries the applied value, per the sync draft's authority-side reset semantics. The whole "receiver infers post-reset
 value" fragility is deleted rather than fixed.
 
 ### Console and paths

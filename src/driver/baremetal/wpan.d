@@ -28,7 +28,7 @@ nothrow @nogc:
 
 final class BuiltinWpan : WpanInterface
 {
-    alias Properties = AliasSeq!(Prop!("cca", cca, "radio"));
+    alias Properties = AliasSeq!(Prop!("cca", cca, "radio", null, Default!true));
 nothrow @nogc:
 
     ~this() {}

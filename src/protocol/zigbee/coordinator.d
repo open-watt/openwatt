@@ -31,7 +31,7 @@ nothrow @nogc:
 
 final class ZigbeeCoordinator : ZigbeeRouter
 {
-    alias Properties = AliasSeq!(Prop!("channel", channel));
+    alias Properties = AliasSeq!(Prop!("channel", channel, Default!0xFF));
 nothrow @nogc:
 
     ~this() {}
@@ -84,7 +84,7 @@ nothrow @nogc:
             return StringResult("868 MHz not supported");
         if (value <= 10)
             return StringResult("915 MHz channels not supported");
-        if (value > 26)
+        if (value > 26 && value != 0xFF)
             return StringResult("invalid channel");
         _channel = cast(ubyte)value;
         mark_set!(typeof(this), "channel")();

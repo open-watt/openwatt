@@ -45,9 +45,9 @@ alias SFPChangeHandler = void delegate(SFPInterface sfp, uint changes) nothrow @
 class SFPInterface : EthernetInterface
 {
     alias Properties = AliasSeq!(Prop!("i2c", i2c),
-                                 Prop!("mod-def0-gpio", mod_def0_gpio),
-                                 Prop!("los-gpio", los_gpio),
-                                 Prop!("tx-disable-gpio", tx_disable_gpio),
+                                 Prop!("mod-def0-gpio", mod_def0_gpio, Default!(-1)),
+                                 Prop!("los-gpio", los_gpio, Default!(-1)),
+                                 Prop!("tx-disable-gpio", tx_disable_gpio, Default!(-1)),
                                  Elem!("present", bool, ReadOnly),
                                  Elem!("los", bool, ReadOnly),
                                  Elem!("tx-enabled", bool, ReadOnly));

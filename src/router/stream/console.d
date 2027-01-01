@@ -47,7 +47,7 @@ enum ConsoleOutput : ubyte
 
 final class ConsoleStream : Stream
 {
-    alias Properties = AliasSeq!(Prop!("input", input),
+    alias Properties = AliasSeq!(Prop!("input", input, Default!(ConsoleInput.stdin)),
                                  Prop!("output", output));
 nothrow @nogc:
 

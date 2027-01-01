@@ -127,12 +127,20 @@ package template DynTypeOf(T)
 }
 
 
-template Prop(string name, alias member, string category = null, string flags = null)
+template Prop(string name, alias member, string category = null, string flags = null, options...)
 {
     enum n = name;
     alias p = member;
     enum c = category;
     enum f = flags;
+    alias opts = options;
+}
+
+// a new item's value, where that is not the init value of the property's type
+template Prop(string name, alias member, alias option)
+    if (is(typeof(option.kind)))
+{
+    alias Prop = .Prop!(name, member, null, null, option);
 }
 
 template Elem(string name, PropType, options...)
@@ -145,6 +153,7 @@ template Elem(string name, PropType, options...)
 
 // no Step: Constraint.check honours min/max and check_fn only, so a declared step would not validate
 template Default(alias v)   { enum kind = "default";   alias value = v; }
+struct NoDefault            { enum kind = "no_default"; }   // derived, or set by the board
 template Min(alias v)       { enum kind = "min";       alias value = v; }
 template Max(alias v)       { enum kind = "max";       alias value = v; }
 template Check(alias f)     { enum kind = "check";     alias fn = f; }
@@ -198,7 +207,7 @@ struct Property
         return default_literal;
     }
 
-    static Property create(string name, alias member, string category = null, string flags = null)()
+    static Property create(string name, alias member, string category = null, string flags = null, opts...)()
     {
         alias Type = __traits(parent, member);
         static assert(is(Type : BaseObject), "Type must be a subclass of BaseObject");
@@ -225,11 +234,16 @@ struct Property
                     prop.type[0] = StringLit!type;
             }}
 
-            // default value reflects what get() returns on a freshly-constructed
-            // object, derived from the getter's return type's init value.
             alias U = Unqual!(ReturnType!(Getters[0]));
-            static if (is_some_int!U)
-                prop.default_literal = &legacy_integer_default;
+            alias Def = FindElemOpt!("default", opts);
+            static if (FindElemOpt!("no_default", opts).length)
+                prop.default_literal = null;
+            else static if (Def.length)
+                set_default!(U, Def[0].value)(prop);
+            else static if (is_some_int!U)
+                prop.default_literal = &integer_default;
+            else static if (is(U : const(void)[]) && !is(U : const(char)[]))
+                prop.default_literal = &empty_array_default;
             else static if (is(U == Variant) || is(U == String) || is(U : BaseObject) || !__traits(compiles, { U v = U.init; return to_variant(v); }))
                 prop.default_literal = &null_default;
             else
@@ -297,7 +311,9 @@ struct Property
         else
             prop.set = &elem_set!T;
         alias Def = FindElemOpt!("default", Decl.opts);
-        static if (Def.length)
+        static if (FindElemOpt!("no_default", Decl.opts).length)
+            prop.default_literal = null;
+        else static if (Def.length)
             set_default!(T, Def[0].value)(prop);
         else static if (is(T : BaseObject) || is(T == String) || !__traits(compiles, { T v = T.init; return to_variant(v); }))
             prop.default_literal = &null_default;
@@ -453,10 +469,10 @@ nothrow @nogc:
 
     // below the accessors: naming them earlier lays virtuals out ahead of ~this(), which corrupts the MSVC vtbl before dlang/dmd#23946
     alias Properties = AliasSeq!(Prop!("name", name, null, "*"),
-                                 Prop!("type", type, null, "*"),
+                                 Prop!("type", type, null, "*", NoDefault),
                                  Prop!("disabled", disabled, null, "h"),
                                  Prop!("comment", comment, null, "h"),
-                                 Prop!("flags", flags, null, "*"));
+                                 Prop!("flags", flags, null, "*", NoDefault));
 
     // Object API...
 
@@ -554,6 +570,8 @@ nothrow @nogc:
 
     final StringResult set(scope const(char)[] property, ref const Variant value)
     {
+        if (is_destroyed(this))
+            return StringResult("removed");
         size_t index;
         auto p = properties().find(property, index);
         if (!p)
@@ -594,21 +612,30 @@ nothrow @nogc:
         return r;
     }
 
-    final void reset(scope const(char)[] property)
+    // null, or why the value could not be reset
+    final const(char)[] reset(scope const(char)[] property)
     {
-        size_t index;
-        if (auto p = properties().find(property, index))
-            reset_property(*p, index);
-    }
-
-    final package StringResult sync_reset(scope const(char)[] property)
-    {
+        if (is_destroyed(this))
+            return "it was removed";
         size_t index;
         auto p = properties().find(property, index);
         if (!p)
-            return StringResult(tconcat("No property '", property, "' for ", name[]));
-        reset_property(*p, index);
-        return StringResult.success;
+            return "no such property";
+        if (!p.set || p.read_only)
+            return "it is read-only";
+        ulong mask = ulong(1) << index;
+        if (!(_props_set & mask))
+            return null;
+        Variant scratch;
+        auto def = p.default_value(scratch);
+        if (!def)
+            return "it has no fixed default";
+        StringResult r = p.set(*def, this, *p);
+        if (!r)
+            return r.message;
+        _props_set &= ~mask;
+        mark_dirty(index);
+        return null;
     }
 
     final Variant gather(scope const(char)[][] patterns...)
@@ -766,7 +793,7 @@ package(manager):
         size_t index = update.element - _prop_elements;
         ref const Property p = *_typeInfo.properties[index];
         // a proxy's elements carry the authority's echo; reacting locally would drive absent hardware
-        if (p.on_change && !_is_remote)
+        if (p.on_change && !_is_remote && !is_destroyed(this))
             p.on_change(this, update);
         mark_dirty(index);
     }
@@ -775,20 +802,6 @@ private:
     package CID _id;
     String _comment;
     Element* _prop_elements;
-
-    void reset_property(ref const Property p, size_t index)
-    {
-        if (p.read_only)
-            return;
-        if (p.set)
-        {
-            Variant scratch;
-            if (auto def = p.default_value(scratch))
-                p.set(*def, this, p);
-        }
-        _props_set &= ~(ulong(1) << index);
-        mark_dirty(index);
-    }
 
     void build_prop_elements()
     {
@@ -834,10 +847,18 @@ inout(T) dyn_cast(T)(inout(BaseObject) object) nothrow @nogc
     if (is(T : BaseObject) && !is(T == BaseObject))
     => is_kind_of(object, dyn_type_info!T()) ? cast(inout(T))cast(inout(void)*)object : null;
 
+// a removed object stays in its collection until its shutdown completes, but takes no more changes
+pragma(inline, false)
+bool is_destroyed(const BaseObject object) nothrow @nogc
+{
+    const ActiveObject active = dyn_cast!ActiveObject(object);
+    return active && active.destroyed;
+}
+
 class ActiveObject : BaseObject
 {
     alias Properties = AliasSeq!(Elem!("running", bool, ReadOnly, PropFlags!"h"),
-                                 Elem!("status", String, ReadOnly, PropFlags!"d"));
+                                 Elem!("status", String, ReadOnly, NoDefault, PropFlags!"d"));
 nothrow @nogc:
 
     this(const CollectionTypeInfo* type_info, CID id, ObjectFlags flags = ObjectFlags.none)
@@ -867,6 +888,8 @@ nothrow @nogc:
         => _state & _disabled;
     final override void disabled(bool value)
     {
+        if (destroyed)
+            return;
         if (value)
         {
             bool was_running = _state == State.running;
@@ -886,6 +909,10 @@ nothrow @nogc:
 
     final bool running() const pure
         => _state == State.running;
+
+    // true from the call to destroy(), though shutdown may take a while yet
+    final bool destroyed() const pure
+        => (_state & _destroyed) != 0;
 
     final override ObjectFlags flags() const
     {
@@ -961,12 +988,9 @@ nothrow @nogc:
         assert(!(_state & _destroyed), "destroy() called twice - bookkeeping bug");
 
         bool was_running = _state == State.running;
-        bool was_valid = (_state & _valid) != 0;
+        bool stops = (_state & _valid) && !is_remote;   // a proxy runs no shutdown
 
-        _state |= _disabled | _destroyed;
-        _state &= ~(_start | _fail);
-        if (was_valid)
-            _state |= _stop;    // -> destroying; state machine will run shutdown then transition to destroyed
+        _state = stops ? State.destroying : State.destroyed;
         write_status();
 
         if (was_running)
@@ -977,7 +1001,7 @@ nothrow @nogc:
         signal_state_change(StateSignal.destroyed);
         _subscribers.clear();
 
-        if (!was_valid)
+        if (!stops)
             super.destroy();    // no shutdown to run; detach and queue now
         else if (dispatch)
             do_update();        // start the teardown now; an async shutdown() continues on the state machine
@@ -1581,7 +1605,7 @@ template MaterialProperties(Type)
             static if (is(typeof(Type.Properties[i].is_elem)))
                 r[i] = Property.create_elem!(Type.Properties[i], prop_index!(Type, Type.Properties[i].n))();
             else
-                r[i] = Property.create!(Type.Properties[i].n, Type.Properties[i].p, Type.Properties[i].c, Type.Properties[i].f)();
+                r[i] = Property.create!(Type.Properties[i].n, Type.Properties[i].p, Type.Properties[i].c, Type.Properties[i].f, Type.Properties[i].opts)();
         }
         return r;
     }
@@ -1799,7 +1823,7 @@ const(char)[] CheckShim(alias fn, T)(BaseObject item, void* value) nothrow @nogc
 
 alias null_default = Variant.string_literal!"";
 immutable Variant empty_array_default = Variant((Variant[]).init);
-immutable Variant legacy_integer_default = Variant(0);
+immutable Variant integer_default = () { int zero; return Variant(zero); }(); // a literal 0 would be boxed as a bool
 
 void set_default(T, alias value, bool type_init = false)(ref Property prop) nothrow @nogc
 {
@@ -2096,6 +2120,8 @@ unittest
 
     static final class LifecycleTestObject : ActiveObject
     {
+        alias Properties = AliasSeq!(Elem!("first", uint, OnChange!restart),
+                                     Elem!("second", uint, OnChange!restart));
         enum type_name = "lifecycle-test";
         enum collection_id = cast(CollectionType)0;
     nothrow @nogc:
@@ -2495,8 +2521,17 @@ unittest
     table.bind(a.id, a);
     a.do_update();
     a.holds = 1;
+    String kept = StringLit!"kept";
+    a.comment = kept;
     a.destroy();
     assert(a.shutdowns == 1 && a._state == ActiveObject.State.destroying);
+
+    // it takes no changes meanwhile
+    Variant no = Variant(false);
+    assert(!a.set("disabled", no));
+    a.reset("comment");
+    a.disabled = false;
+    assert(a.comment[] == "kept" && a._state == ActiveObject.State.destroying);
     a.do_update();
     assert(a.shutdowns == 2 && a._state == ActiveObject.State.destroyed);
 
@@ -2517,6 +2552,28 @@ unittest
     assert(td.shutdowns == 0 && td._state == ActiveObject.State.destroying);
     td.do_update();
     assert(td.shutdowns == 1 && td._state == ActiveObject.State.destroyed);
+
+    // a proxy has no shutdown to wait for, so it frees its name at once, online or not
+    LifecycleTestObject online_proxy = alloc!LifecycleTestObject(table.allocate("lifecycle-proxy", 0), ObjectFlags.remote);
+    table.bind(online_proxy.id, online_proxy);
+    online_proxy.set_remote_state(StateSignal.online);
+    Watcher wp;
+    online_proxy.subscribe(&wp.on_signal);
+    online_proxy.destroy();
+    assert(wp.count == 2 && wp.seen[0] == StateSignal.offline && wp.seen[1] == StateSignal.destroyed);
+    assert(!table.get(online_proxy.id) && online_proxy.shutdowns == 0);
+
+    // two changes delivered together end a temporary once
+    LifecycleTestObject tc = alloc!LifecycleTestObject(table.allocate("lifecycle-tc", 0), ObjectFlags.temporary);
+    table.bind(tc.id, tc);
+    tc.do_update();
+    {
+        import manager.element : open_commit;
+        auto commit = open_commit();
+        Variant value = Variant(5);
+        assert(tc.set("first", value) && tc.set("second", value) && tc.running);
+    }
+    assert(tc.shutdowns == 1 && tc._state == ActiveObject.State.destroyed);
 
     // a temporary that ends itself in online() is destroyed there, and never announced online
     LifecycleTestObject early = alloc!LifecycleTestObject(table.allocate("lifecycle-early", 0), ObjectFlags.temporary);

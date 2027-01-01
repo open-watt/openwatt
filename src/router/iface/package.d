@@ -270,16 +270,16 @@ class BaseInterface : ActiveObject
     else
         alias PcapProperties = AliasSeq!();
 
-    alias Properties = AliasSeq!(Prop!("caps", caps),
-                                 Prop!("actual-mtu", actual_mtu, null, "d"),
-                                 Prop!("mtu", mtu, null, "d"),
-                                 Prop!("l2mtu", l2mtu, null, "d"),
-                                 Prop!("max-l2mtu", max_l2mtu, null, "d"),
+    alias Properties = AliasSeq!(Prop!("caps", caps, NoDefault),
+                                 Prop!("actual-mtu", actual_mtu, null, "d", NoDefault),
+                                 Prop!("mtu", mtu, null, "d", NoDefault),
+                                 Prop!("l2mtu", l2mtu, null, "d", NoDefault),
+                                 Prop!("max-l2mtu", max_l2mtu, null, "d", NoDefault),
                                  PcapProperties,
                                  Prop!("led", led),
                                  Prop!("last-status-change-time", last_status_change_time, "status"),
                                  Prop!("connected", connected, "status", "d"),
-                                 Prop!("link-status", link_status, "status", "d"),
+                                 Prop!("link-status", link_status, "status", "d", Default!(LinkStatus.down)),
                                  Prop!("link-downs", link_downs, "status"),
                                  Prop!("tx-link-speed", tx_link_speed, "status"),
                                  Prop!("rx-link-speed", rx_link_speed, "status"),

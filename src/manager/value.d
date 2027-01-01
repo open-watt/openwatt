@@ -630,11 +630,9 @@ bool parse_integer_token(const(char)[] s, out long value)
 pragma(inline, false)
 const(char)[] read_integer_enum(ref const Variant v, const(VoidEnumInfo)* info, void* result)
 {
-    if (!v.isString)
-        return "Invalid value";
-    const(char)[] text = v.asString;
-    if (!text)
-        return "No value";
+    const(char)[] text;
+    if (const(char)[] error = enum_text(v, info, text))
+        return error;
 
     size_t index = enum_index_icase(info, text);
     if (index == info.count)
@@ -643,13 +641,28 @@ const(char)[] read_integer_enum(ref const Variant v, const(VoidEnumInfo)* info, 
     return null;
 }
 
+// the key to look up: given as text, or by a value of the same enum
+const(char)[] enum_text(ref const Variant v, const(VoidEnumInfo)* info, out const(char)[] text)
+{
+    if (v.isNumber && v.is_enum && v.get_enum_info() is info)
+        text = v.tstring;
+    else if (v.isString)
+        text = v.asString;
+    else
+        return "Invalid value";
+    return text ? null : "No value";
+}
+
 const(char)[] read_enum_value(ref const Variant v, const(VoidEnumInfo)* info, ref Variant parsed, long* flags)
 {
-    if (!v.isString)
-        return "Invalid value";
-    const(char)[] text = v.asString;
-    if (!text)
-        return "No value";
+    if (flags && v.isNumber && v.is_enum && v.get_enum_info() is info)
+    {
+        *flags = v.asLong;
+        return null;
+    }
+    const(char)[] text;
+    if (const(char)[] error = enum_text(v, info, text))
+        return error;
 
     parsed = enum_value_icase(info, text);
     if (!parsed.isNull)
@@ -703,6 +716,8 @@ unittest
     assert(!from_variant(Variant("UP"), choice) && choice == Choice.up);
     assert(from_variant(Variant(1), choice) == "Invalid value");
     assert(from_variant(Variant(""), choice) == "Invalid value");
+    assert(!from_variant(Variant(Choice.negative), choice) && choice == Choice.negative);
+    assert(from_variant(Variant(WideChoice.high_bit), choice) == "Invalid value");
 
     WideChoice wide;
     assert(!from_variant(Variant("HIGH_BIT"), wide) && wide == WideChoice.high_bit);
@@ -711,4 +726,7 @@ unittest
     assert(!from_variant(Variant("READ"), permissions) && permissions == Permissions.read);
     assert(!from_variant(Variant("read|write"), permissions) && cast(ubyte)permissions == 3);
     assert(from_variant(Variant("read|unknown"), permissions) == "Invalid value");
+    assert(!from_variant(Variant(cast(Permissions)3), permissions) && cast(ubyte)permissions == 3);
+    permissions = cast(Permissions)0;
+    assert(!from_variant(to_variant(permissions), permissions) && cast(ubyte)permissions == 0);
 }

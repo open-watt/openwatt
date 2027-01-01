@@ -2212,6 +2212,19 @@ unittest
         session.destroy();
         Collection!Session().update_all();
         stream.detach_peer();
+
+        // a removed console session leaves nothing on the peer
+        SyncConsoleStream served = Collection!SyncConsoleStream().create("served-test", cast(ObjectFlags)(ObjectFlags.dynamic | ObjectFlags.temporary));
+        served.peer(peer);
+        served.sequence(2);
+        Collection!Stream().update_all();
+        peer._console_session = console.createSession!Session(served);
+        peer._console_seq = 2;
+        assert(peer._console_session.running);
+        peer._console_session.destroy();
+        assert(peer._console_session is null && peer._console_seq == 0);
+        Collection!Session().update_all();
+        Collection!Stream().update_all();
     }
 
     // over RDP: sends wait for the session, one lane keeps add before val, bulk stops at its floor until room returns
@@ -2346,6 +2359,7 @@ unittest
 {
     import manager.sync.binary_encoder : BinaryEncoder;
     import manager.sync.json_encoder : JsonEncoder;
+    import urt.variant : Variant;
 
     static final class Capture : BaseInterface
     {
@@ -2374,6 +2388,13 @@ unittest
             frames ~= bytes.move;
             return 0;
         }
+        override CompletionStatus shutdown()
+            => stuck ? CompletionStatus.continue_ : super.shutdown();
+        void learn_mtu(ushort value, ushort max)
+        {
+            set_l2mtu(value, max);
+        }
+        bool stuck;
         void delegate() nothrow @nogc refuse;
         Array!(Array!ubyte) frames;
     }
@@ -2458,6 +2479,24 @@ unittest
     assert(objects[0].frames.length >= 72);
     assert(member._introducing && objects[1].frames.empty);
 
+    // a peer cannot change or destroy an object that is still shutting down
+    Capture leaving = Collection!Capture().create("hello-order-leaving");
+    leaving.stuck = true;
+    leaving.destroy();
+    objects[0].frames.clear();
+    Variant enable = Variant(false);
+    sync.inbound_set(authority, leaving.id, "disabled", enable, 91);
+    sync.inbound_reset(authority, leaving.id, "disabled", 92);
+    sync.inbound_destroy(authority, leaving.id, 93);
+    assert(objects[0].frames.length == 3);
+    foreach (ref f; objects[0].frames[])
+        assert(f[0] == Verb.error);
+    assert(leaving.destroyed && leaving.disabled);
+    leaving.stuck = false;
+    Collection!BaseInterface().update_all();
+    assert(!get_item(leaving.id));
+    objects[0].frames.clear();
+
     Capture later = Collection!Capture().create("hello-order-later");
     objects ~= later;
     size_t before = objects[0].frames.length;
@@ -2537,6 +2576,54 @@ unittest
     before = objects[0].frames.length;
     sync.inbound_bind(authority, primary.id, Capture.type_name, 0);
     assert(objects[0].frames.length == before && authority.handle_of(primary) == SyncPeer.invalid_handle);
+
+    // a reset is answered with what the property now holds
+    Capture owner = objects[2];
+    SyncHandle wire = member.handle_of(owner);
+    while (authority._adopted.length <= wire >> 1)
+        authority._adopted ~= EID.invalid;
+    authority._adopted[][cast(size_t)(wire >> 1)] = EID(primary.id);
+    void relay()
+    {
+        member.flush_bundle();
+        foreach (ref f; objects[1].frames[])
+            binary.decode_and_dispatch(authority, f[]);
+        objects[1].frames.clear();
+    }
+    member.flush_bundle();
+    objects[1].frames.clear();
+    Verb answer(const(char)[] prop, uint seq)
+    {
+        sync.inbound_reset(member, owner.id, prop, seq);
+        member.flush_bundle();
+        Verb verb = objects[1].frames.empty ? Verb.max : cast(Verb)objects[1].frames[$ - 1][0];
+        relay();
+        return verb;
+    }
+    // a client can't work out a derived value, so binding tells it, even if the property can also be set
+    owner.learn_mtu(1200, 1400);
+    json.encode_bind(member, owner, 0);
+    const(char)[] bind = cast(const(char)[])objects[1].frames[$ - 1][];
+    assert(contains(bind, "\"l2mtu\":1200") && contains(bind, tconcat("\"mtu\":", owner.mtu)));
+    assert(!contains(bind, "comment"));
+    objects[1].frames.clear();
+    Variant note = Variant("note");
+    sync.inbound_set(member, owner.id, "comment", note, 94);
+    relay();
+    assert(primary.comment[] == "note");
+    assert(answer("comment", 95) == Verb.reset && owner.comment.empty && primary.comment.empty);
+    assert(answer("comment", 96) == Verb.reset, "already at its default");
+    assert(answer("mtu", 97) == Verb.set, "unset, but derived from the link");
+    assert(answer("l2mtu", 98) == Verb.error && answer("none", 99) == Verb.error);
+    owner.mtu(1100);
+    assert(answer("mtu", 100) == Verb.error && owner.mtu == 1100);
+
+    // a forwarded reset that is answered with a value still reaches whoever asked
+    sync.pending_forwards[124u] = PendingForward(member, 101, PendingKind.reset, authority);
+    Variant derived = Variant(1400);
+    sync.inbound_set(authority, primary.id, "mtu", derived, 124);
+    assert((124u in sync.pending_forwards) is null);
+    objects[1].frames.clear();
 
     foreach (i; 0 .. 3)
     {

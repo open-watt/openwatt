@@ -30,10 +30,10 @@ alias TrapHandler = void delegate(ref const SNMPMessage msg, ref const InetAddre
 
 final class SNMPAgent : ActiveObject
 {
-    alias Properties = AliasSeq!(Prop!("port", port),
-                                 Prop!("trap-port", trap_port),
+    alias Properties = AliasSeq!(Prop!("port", port, Default!(WellKnownPort.SNMP)),
+                                 Prop!("trap-port", trap_port, Default!162),
                                  Prop!("bind-address", bind_address),
-                                 Prop!("community", community));
+                                 Prop!("community", community, Default!"public"));
 nothrow @nogc:
 
     ~this() {}

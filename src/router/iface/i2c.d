@@ -115,9 +115,9 @@ private:
 final class I2CInterface : BaseInterface
 {
     alias Properties = AliasSeq!(Prop!("device", device),
-                                 Prop!("frequency", frequency),
-                                 Prop!("sda-gpio", sda_gpio),
-                                 Prop!("scl-gpio", scl_gpio),
+                                 Prop!("frequency", frequency, Default!100_000),
+                                 Prop!("sda-gpio", sda_gpio, Default!(ubyte.max)),
+                                 Prop!("scl-gpio", scl_gpio, Default!(ubyte.max)),
                                  Prop!("internal-pullups", internal_pullups),
                                  Prop!("last-error", last_error, "status", "d"));
 nothrow @nogc:

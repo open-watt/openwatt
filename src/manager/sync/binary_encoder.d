@@ -112,17 +112,14 @@ nothrow @nogc:
         _buf.put_str(obj.type[]);
         _buf.put_varint(seq);
 
-        // props as (name, value) pairs, empty-name terminated; all SET props
-        // including read-only ones - proxies can't recompute derived state
+        // props as (name, value) pairs, empty-name terminated
         auto props = obj.properties();
-        ulong set_bits = obj.props_set;
         foreach (i; 0 .. props.length)
         {
-            auto p = props[i];
-            if (!(set_bits & (ulong(1) << i)) || !p.get || p.name[] == "type")
+            if (!is_bound(obj, i))
                 continue;
-            _buf.put_str(p.name[]);
-            Variant v = p.get(obj, *p);
+            _buf.put_str(props[i].name[]);
+            Variant v = props[i].get(obj, *props[i]);
             _buf.put_variant(v);
         }
         _buf.put_str(null);
@@ -1064,7 +1061,6 @@ nothrow @nogc:
             if (!dirty)
                 continue;
 
-            ulong set_bits = dirty & obj.props_set;
 
             ulong sent_bits = 0;
             auto props = obj.properties();
@@ -1074,14 +1070,10 @@ nothrow @nogc:
                 if (!(dirty & mask))
                     continue;
 
-                if (set_bits & mask)
-                    encode_set(peer, obj, i, 0);
+                if (is_reset(obj, i))
+                    encode_reset(peer, obj.id, props[i].name[], 0);
                 else
-                {
-                    auto p = props[i];
-                    debug assert_reset_matches_init(obj, *p);
-                    encode_reset(peer, obj.id, p.name[], 0);
-                }
+                    encode_set(peer, obj, i, 0);
 
                 if (!peer.send_ok(gen))
                 {

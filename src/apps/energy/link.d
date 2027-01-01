@@ -27,7 +27,7 @@ final class EnergyLink : ActiveObject
                                  Prop!("circuit", circuit),
                                  Prop!("role", role),
                                  Prop!("capacity", capacity),
-                                 Prop!("closed", closed),
+                                 Prop!("closed", closed, Default!true),
                                  Prop!("meter-phase", meter_phase),
                                  Prop!("meter-sign", meter_sign),
                                  Prop!("meter", meter));

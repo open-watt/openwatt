@@ -338,10 +338,10 @@ enum StreamOptions : ubyte
 abstract class Stream : ActiveObject
 {
     alias Properties = AliasSeq!(Prop!("last-status-change-time", last_status_change_time, "status"),
-                                 Prop!("link-status", link_status, "status", "d"),
+                                 Prop!("link-status", link_status, "status", "d", Default!(LinkStatus.down)),
                                  Prop!("link-downs", link_downs, "status"),
-                                 Prop!("tx-link-speed", tx_link_speed, "status"),
-                                 Prop!("rx-link-speed", rx_link_speed, "status"),
+                                 Prop!("tx-link-speed", tx_link_speed, "status", null, NoDefault),
+                                 Prop!("rx-link-speed", rx_link_speed, "status", null, NoDefault),
                                  Prop!("tx-bytes", tx_bytes, "traffic", "d"),
                                  Prop!("rx-bytes", rx_bytes, "traffic", "d"),
                                  Prop!("tx-rate", tx_rate, "traffic", "d"),

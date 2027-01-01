@@ -19,8 +19,8 @@ nothrow @nogc:
 final class NTPClient : ActiveObject
 {
     alias Properties = AliasSeq!(Prop!("server",   server),
-                                 Prop!("port",     port),
-                                 Prop!("interval", interval),
+                                 Prop!("port",     port, Default!123),
+                                 Prop!("interval", interval, Default!(seconds(17 * 60))),
                                  Prop!("offset",   offset));
 nothrow @nogc:
 

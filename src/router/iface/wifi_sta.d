@@ -16,7 +16,7 @@ abstract class WLANInterface : WLANBaseInterface
     alias Properties = AliasSeq!(Prop!("bssid-filter",   bssid_filter,   "configuration"),
                                  Prop!("bssid",          bssid,          "configuration"),
                                  Prop!("rssi",           rssi,           "configuration"),
-                                 Prop!("signal-quality", signal_quality, "configuration"));
+                                 Prop!("signal-quality", signal_quality, "configuration", null, NoDefault));
 nothrow @nogc:
 
     ~this() {}

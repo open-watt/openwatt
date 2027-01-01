@@ -34,7 +34,7 @@ nothrow @nogc:
 final class DHCPClient : ActiveObject
 {
     alias Properties = AliasSeq!(Prop!("interface", iface),
-                                 Prop!("add-default-route", add_default_route));
+                                 Prop!("add-default-route", add_default_route, Default!true));
 nothrow @nogc:
 
     ~this() {}

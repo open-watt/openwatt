@@ -177,12 +177,9 @@ CommandState collection_remove_exec(ref Command, Session session, Scope* _scope,
         return null;
     }
 
-    BaseObject item = _scope.collection.get(args[0].asString());
+    BaseObject item = find_item(session, _scope.collection, args[0].asString());
     if (!item)
-    {
-        session.write_line("No such item: ", args[0].asString());
         return null;
-    }
 
     item.destroy();
     g_app.config_dirty = true;
@@ -262,12 +259,9 @@ CommandState collection_set_exec(ref Command, Session session, Scope* _scope, co
         return null;
     }
 
-    BaseObject item = collection.get(args[0].asString());
+    BaseObject item = find_item(session, collection, args[0].asString());
     if (!item)
-    {
-        session.write_line("No item '", args[0].asString(), '\'');
         return null;
-    }
 
     {
         // one frame for the whole command: element-backed properties coalesce their
@@ -325,28 +319,49 @@ CommandState collection_reset_exec(ref Command, Session session, Scope* _scope, 
         }
     }
 
-    static void reset_item(BaseObject item, const Variant[] args)
+    static void reset_item(Session session, BaseObject item, const Variant[] args)
     {
-        if (args.length == 0)
+        foreach (i; 0 .. args.length ? args.length : item.properties().length)
         {
-            foreach (prop; item.properties().range())
-                item.reset(prop.name[]);
-        }
-        else
-        {
-            foreach (ref arg; args)
-                item.reset(arg.asString());
+            size_t index;
+            auto p = args.length ? item.properties().find(args[i].asString(), index) : item.properties()[i];
+            if (!p || (!args.length && (!p.set || p.read_only)))
+                continue;
+            if (const(char)[] error = item.reset(p.name[]))
+                session.write_line("Reset '", p.name, "' failed: ", error);
         }
     }
 
-    // TODO: first arg may not be an item name; it may be a property name applied to all items...
-    BaseObject item = args.length > 0 ? collection.get(args[0].asString()) : null;
+    BaseObject item;
+    if (args.length > 0 && collection.get(args[0].asString()))
+    {
+        item = find_item(session, collection, args[0].asString());
+        if (!item)
+            return null;
+    }
+
+    const Variant[] names = args[item ? 1 : 0 .. $];
+    foreach (ref arg; names)
+    {
+        size_t index;
+        const(char)[] name = arg.asString();
+        bool known = (item ? item.properties() : collection.type_info.properties).find(name, index) !is null;
+        // an item may be of a type with more properties than the collection's
+        if (!known && !item) foreach (i; collection.values)
+            known |= i.properties().find(name, index) !is null;
+        if (!known)
+        {
+            session.write_line("No such item or property: ", name);
+            return null;
+        }
+    }
+
     if (item)
-        reset_item(item, args[1 .. $]);
+        reset_item(session, item, names);
     else
     {
         foreach (i; collection.values)
-            reset_item(i, args[0 .. $]);
+            reset_item(session, i, names);
     }
     g_app.config_dirty = true;
     return null;
@@ -524,6 +539,15 @@ private:
 }
 
 private:
+
+BaseObject find_item(Session session, BaseCollection collection, const(char)[] name)
+{
+    BaseObject item = collection.get(name);
+    if (item && !is_destroyed(item))
+        return item;
+    session.write_line("No such item: ", name);
+    return null;
+}
 
 void populate_collection_table(ref Table table, BaseCollection collection)
 {

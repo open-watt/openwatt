@@ -143,8 +143,15 @@ element's live value at run time.
 
 Setting an element commands a device only when the target is writable and its binding subscribed
 it for write-back; setting a read-only sensor element just updates the local value. Actions are
-async `CommandState`s tracked per rule, and `shutdown()` requests cancellation of every in-flight
-run before the object goes down.
+async `CommandState`s tracked per rule. When the rule stops, each run in flight is cancelled and
+starts no further command.
+
+That includes the run that stopped it. An action that disables or removes its own rule, or changes
+its triggers or `if=`, ends at that command: what ran before it stays done and nothing after it
+runs. Put such a command last: a rule named `door` that should fire once ends its action with
+`/automation/set door disabled=yes`.
+Changing `do=`, shaping, `edge=` or `for=` does not stop the rule, and the run goes on with the
+script it started with.
 
 ## Observability
 

@@ -459,7 +459,7 @@ unittest
 
 final class Recorder : ActiveObject
 {
-    alias Properties = AliasSeq!(Prop!("dir", dir),
+    alias Properties = AliasSeq!(Prop!("dir", dir, Default!"records"),
                                  Prop!("filter", filter));
 nothrow @nogc:
 

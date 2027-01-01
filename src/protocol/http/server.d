@@ -170,11 +170,11 @@ nothrow @nogc:
                                      Prop!("tls-port", tls_port),
                                      Prop!("certificates", certificates),
                                      Prop!("https-redirect", https_redirect),
-                                     Prop!("max-request-body", max_request_body),
+                                     Prop!("max-request-body", max_request_body, Default!0x10000),
                                      Prop!("allowed-origin", allowed_origin));
     else
         alias Properties = AliasSeq!(Prop!("port", port),
-                                     Prop!("max-request-body", max_request_body),
+                                     Prop!("max-request-body", max_request_body, Default!0x10000),
                                      Prop!("allowed-origin", allowed_origin));
 
     void set_default_request_handler(RequestHandler default_request_handler)

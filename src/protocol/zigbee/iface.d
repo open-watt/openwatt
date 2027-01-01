@@ -62,7 +62,7 @@ enum ieee802154_phy_bitrate = 250_000;
 final class ZigbeeInterface : BaseInterface
 {
     alias Properties = AliasSeq!(Prop!("ezsp-client", ezsp_client),
-                                 Prop!("max-in-flight", max_in_flight),
+                                 Prop!("max-in-flight", max_in_flight, Default!3),
                                  Prop!("pan-id", pan_id));
 nothrow @nogc:
 

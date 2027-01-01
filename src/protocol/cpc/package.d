@@ -116,8 +116,8 @@ enum CPCEndpointId : ubyte
 final class CPCInterface : BaseInterface
 {
     alias Properties = AliasSeq!(Prop!("stream", stream),
-                                 Prop!("retransmits", retransmits),
-                                 Prop!("ack-timeout", ack_timeout),
+                                 Prop!("retransmits", retransmits, Default!10),
+                                 Prop!("ack-timeout", ack_timeout, Default!500),
                                  Prop!("trace-frames", trace_frames),
                                  Prop!("protocol-version", protocol_version, "status"),
                                  Prop!("secondary-version", secondary_version, "status"),

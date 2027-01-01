@@ -28,7 +28,7 @@ nothrow @nogc:
 
 final class PCAPServer : ActiveObject
 {
-    alias Properties = AliasSeq!(Prop!("port", port),
+    alias Properties = AliasSeq!(Prop!("port", port, Default!2002),
                                  Prop!("allow-anonymous", allow_anonymous));
 nothrow @nogc:
 

@@ -34,7 +34,7 @@ final class HTTPClient : ActiveObject
 {
     alias Properties = AliasSeq!(Prop!("remote", remote),
                                  Prop!("stream", stream),
-                                 Prop!("timeout", timeout));
+                                 Prop!("timeout", timeout, Default!(5.seconds)));
 nothrow @nogc:
 
     ~this() {}

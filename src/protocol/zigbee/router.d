@@ -26,8 +26,8 @@ nothrow @nogc:
 
 class ZigbeeRouter : ZigbeeNode
 {
-    alias Properties = AliasSeq!(Prop!("pan-eui", pan_eui),
-                                 Prop!("pan-id", pan_id));
+    alias Properties = AliasSeq!(Prop!("pan-eui", pan_eui, Default!(EUI64.broadcast)),
+                                 Prop!("pan-id", pan_id, Default!0xFFFF));
 nothrow @nogc:
 
     ~this() {}
