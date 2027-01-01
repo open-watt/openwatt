@@ -15,6 +15,7 @@ import protocol.dhcp.client6;
 import protocol.dhcp.lease;
 import protocol.dhcp.option;
 import protocol.dhcp.server;
+import protocol.dhcp.server_ipv4;
 
 nothrow @nogc:
 
@@ -39,6 +40,7 @@ nothrow @nogc:
             g_app.console.register_collection!DHCPOption();
             g_app.console.register_collection!DHCPLease();
             g_app.console.register_collection!DHCPServer();
+            register_front_end(ipv4_front_end);
         }
     }
 

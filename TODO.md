@@ -1453,13 +1453,10 @@ that made it, so no server reaps. What follows is still open.
   broadcasting at L2. Audit subscription-capacity failure handling as part of
   bring-up.
 - **Diagnostics and verification**: packet-level DHCP logs require a compile-time
-  flag. Add a deterministic client/server packet harness covering acquisition, loss,
-  duplicates, NAK recovery, renewal changes, multiple scopes, DECLINE followed by
-  DISCOVER and by quarantine expiry, and a clock jump followed by a duplicate DISCOVER;
-  only the option
-  builder's fit boundaries and the client's T1/T2 derivation are unit-tested today,
-  because NAK recovery, ACK reconciliation and pool ownership all run through the
-  collection and scheduler and need that harness.
+  flag. The server is tested packet by packet for discover, request, renew, decline and
+  release, and lease expiry on the scheduler. Still untested: a clock jump followed by a
+  duplicate DISCOVER, and the client beyond its T1/T2 derivation (loss, duplicates, NAK
+  recovery, renewal changes, multiple scopes).
 
 ## DHCPv6 features
 

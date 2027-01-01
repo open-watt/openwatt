@@ -1687,7 +1687,7 @@ private Variant device_display_value(const(Element)* e)
     return value;
 }
 
-static if (has!"automation" || has!"mqtt") unittest
+static if (has!"automation" || has!"mqtt" || has!"dhcp_server") unittest
 {
     // A second application startup fails on Windows, regardless of test order.
     auto app = create_application();
@@ -1697,6 +1697,12 @@ static if (has!"automation" || has!"mqtt") unittest
     {
         import protocol.mqtt.ha_discovery : test_ha_discovery;
         test_ha_discovery(app);
+    }
+    version (dhcp_server)
+    {
+        import protocol.dhcp.server : test_pool_console;
+        test_pool_console(app);
+        test_lease_expiry(app);
     }
     version (UseInternalIPStack) version (inet6)
     {
@@ -1753,6 +1759,67 @@ private void test_timer_release(Application app)
     assert(daily.run_count == 1 && !rules.get("daily"));
     assert(!app._timers.front && app._wallclock_handlers.length == listeners);
     rules.update_all();
+}
+
+version (unittest) version (dhcp_server)
+private void test_lease_expiry(Application app)
+{
+    import manager.base : ObjectFlags;
+    import manager.expression : NamedArgument;
+    import protocol.dhcp.lease : DHCPLease;
+    import protocol.ip.pool : IPPool;
+    import router.iface.mac : MACAddress;
+    import urt.inet : IPAddr;
+
+    // Advance only the lease deadlines, leaving the application tick and heartbeat alone.
+    auto pending = app._timers;
+    app._timers = typeof(app._timers).init;
+    scope(exit) app._timers = pending;
+
+    enum a = IPAddr(10, 9, 5, 10), b = IPAddr(10, 9, 5, 20);
+    auto leases = Collection!DHCPLease();
+    auto first = Collection!IPPool().create("dhcp-expiry-first", ObjectFlags.none, NamedArgument("start", a), NamedArgument("end", a));
+    auto second = Collection!IPPool().create("dhcp-expiry-second", ObjectFlags.none, NamedArgument("start", b), NamedArgument("end", b));
+
+    DHCPLease issue(const(char)[] name, IPPool pool) nothrow @nogc
+    {
+        IPAddr address = pool.allocate();
+        assert(address != IPAddr.any && pool.allocate() == IPAddr.any);
+        DHCPLease lease = leases.create(name, ObjectFlags.dynamic, NamedArgument("address", address),
+            NamedArgument("mac", MACAddress(2, 0, 0, 0, 5, 1)), NamedArgument("pool", pool));
+        assert(lease);
+        lease.expire_in(60.seconds);
+        return lease;
+    }
+
+    // a renewal replaces the pending deadline
+    DHCPLease renewed = issue("dhcp-expiry-renewed", first);
+    MonoTime replaced = renewed.deadline;
+    renewed.expire_in(120.seconds);
+    assert(app._timers.front && !app._timers.front.next);
+    app.process_due(replaced.ticks);
+    assert(leases.get("dhcp-expiry-renewed") is renewed && first.used == 1);
+
+    // each lease returns its address to its own pool at its own deadline, a declined one after its quarantine
+    DHCPLease declined = issue("dhcp-expiry-declined", second);
+    declined.declined = true;
+    declined.expire_in(600.seconds);
+    MonoTime quarantine_end = declined.deadline;
+    app.process_due(renewed.deadline.ticks);
+    assert(!leases.get("dhcp-expiry-renewed") && first.used == 0);
+    assert(leases.get("dhcp-expiry-declined") is declined && second.used == 1);
+    app.process_due(quarantine_end.ticks);
+    assert(!leases.get("dhcp-expiry-declined") && second.used == 0 && !app._timers.front);
+
+    // both addresses can be leased again, and a release cancels the deadline
+    DHCPLease again = issue("dhcp-expiry-again", first), released = issue("dhcp-expiry-released", second);
+    released.destroy();
+    assert(second.used == 0 && app._timers.front && !app._timers.front.next);
+    again.destroy();
+    assert(first.used == 0 && !app._timers.front);
+
+    second.destroy();
+    first.destroy();
 }
 
 unittest
