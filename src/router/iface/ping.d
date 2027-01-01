@@ -8,15 +8,18 @@ import urt.string.format : tconcat;
 import urt.time;
 
 import manager.base : dyn_cast, ObjectRef;
+import manager.collection : Collection;
 import manager.console;
 import manager.console.command;
 import manager.features;
 import manager.plugin;
 
 import router.iface;
+import router.iface.address;
 import router.iface.endpoint : foreach_ether_station;
 import router.iface.ethernet;
 import router.iface.mac;
+import router.iface.wpan;
 
 nothrow @nogc:
 
@@ -24,6 +27,9 @@ nothrow @nogc:
 // Each protocol sends a request carrying the id it is given, and returns what it receives through these.
 
 void ping_reply(uint id, InetAddress from, BaseInterface iface, const(char)[] identity = null)
+    => ping_reply(id, NetAddress(from), iface, identity);
+
+void ping_reply(uint id, NetAddress from, BaseInterface iface, const(char)[] identity = null)
 {
     Ping command;
     Ping.Target* target = claim(id, from, from, iface, false, command);
@@ -40,8 +46,9 @@ void ping_reply(uint id, InetAddress from, BaseInterface iface, const(char)[] id
 void ping_error(uint id, InetAddress to, InetAddress from, BaseInterface iface, const(char)[] error, const(char)[] label, uint value)
 {
     Ping command;
-    if (claim(id, to, from, iface, true, command))
-        command.session.write_line(error, " from ", host(from), ": ", label, value);
+    const NetAddress source = NetAddress(from), destination = NetAddress(to);
+    if (claim(id, destination, source, iface, true, command))
+        command.session.write_line(error, " from ", host(source), ": ", label, value);
 }
 
 version (Tiny)
@@ -60,15 +67,15 @@ CommandState ping(Session session, PingAddresses address, Nullable!uint count, N
     const(char)[] error = addresses.length ? null : bad_address;
     foreach (i, text; addresses)
     {
-        InetAddress to;
+        NetAddress to;
         if (!parse_ping_address(text, to))
         {
             error = bad_address;
             break;
         }
-        if (to.as_ipv6 && to._a.ipv6.scope_id)
+        if (to.inet.as_ipv6 && to.inet._a.ipv6.scope_id)
         {
-            BaseInterface zone = interface_for_scope(to._a.ipv6.scope_id);
+            BaseInterface zone = interface_for_scope(to.inet._a.ipv6.scope_id);
             if (!zone || (selected && selected !is zone))
             {
                 error = zone ? "zone and iface name different interfaces" : "zone is not an OpenWatt interface";
@@ -98,11 +105,11 @@ nothrow @nogc:
 
     struct Target
     {
-        InetAddress address;
+        NetAddress address;
         MonoTime sent;
         uint id;        // zero once answered
         uint replies;
-        Array!InetAddress responders;
+        Array!NetAddress responders;
     }
 
     version (Tiny)
@@ -220,7 +227,7 @@ version (unittest)
         void expect(InetAddress from, uint id)
         {
             session.clearOutput();
-            command.targets[0].address = from;
+            command.targets[0].address = NetAddress(from);
             command.targets[0].id = id;
             command.targets[0].replies = 0;
             command.targets[0].responders.clear();
@@ -237,14 +244,24 @@ version (unittest)
 
 private:
 
-enum bad_address = "ping requires an IPv4, IPv6 or MAC destination address";
+enum bad_address = has_wpan ? "ping requires an IPv4, IPv6, MAC or WPAN destination address" : "ping requires an IPv4, IPv6 or MAC destination address";
 
 __gshared Array!Ping _active;
 __gshared uint _last_id;
 
-const(char)[] send_request(ref const InetAddress to, BaseInterface iface, uint id)
+const(char)[] send_request(ref const NetAddress to, BaseInterface iface, uint id)
 {
-    if (auto peer = to.as_ether)
+    static if (has_wpan)
+    if (auto peer = to.as_wpan)
+    {
+        const(char)[] error = iface ? "WPAN ping requires a WPAN interface" : "no WPAN interface is running";
+        foreach (i; Collection!BaseInterface().values)
+            if (iface ? i is iface : i.running)
+                if (auto radio = dyn_cast!WpanInterface(i))
+                    error = radio.ping(*peer, id);
+        return error;
+    }
+    if (auto peer = to.inet.as_ether)
     {
         MACAddress mac;
         mac.b = peer.addr;
@@ -267,7 +284,7 @@ const(char)[] send_request(ref const InetAddress to, BaseInterface iface, uint i
         version (UseInternalIPStack)
         {
             import protocol.ip : IPModule;
-            return get_module!IPModule.ping(to, iface, cast(ushort)id);
+            return get_module!IPModule.ping(to.inet, iface, cast(ushort)id);
         }
         else
             return "IP ping is unavailable in this build";
@@ -277,7 +294,7 @@ const(char)[] send_request(ref const InetAddress to, BaseInterface iface, uint i
 }
 
 // The target a response belongs to. A single host answers once; a group keeps collecting until its next request.
-Ping.Target* claim(uint id, ref const InetAddress to, ref const InetAddress from, BaseInterface iface, bool error, out Ping command)
+Ping.Target* claim(uint id, ref const NetAddress to, ref const NetAddress from, BaseInterface iface, bool error, out Ping command)
 {
     if (!id)
         return null;
@@ -310,28 +327,31 @@ Ping.Target* claim(uint id, ref const InetAddress to, ref const InetAddress from
     return null;
 }
 
-bool is_group(ref const InetAddress a)
+bool is_group(ref const NetAddress a)
 {
     static if (has!"ip_stack")
     {
-        if (auto v4 = a.as_ipv4)
+        if (auto v4 = a.inet.as_ipv4)
             return v4.addr.is_multicast || v4.addr == IPAddr.broadcast;
-        if (auto v6 = a.as_ipv6)
+        if (auto v6 = a.inet.as_ipv6)
             return v6.addr.is_multicast;
     }
     return false;
 }
 
-const(char)[] host(ref const InetAddress a)
+const(char)[] host(ref const NetAddress a)
 {
-    if (auto v4 = a.as_ipv4)
+    static if (has_wpan)
+        if (auto wpan = a.as_wpan)
+            return tconcat(*wpan);
+    if (auto v4 = a.inet.as_ipv4)
         return tconcat(v4.addr);
-    if (auto v6 = a.as_ipv6)
+    if (auto v6 = a.inet.as_ipv6)
         return tconcat(v6.addr);
-    return tconcat(MACAddress(a._a.ether.addr));
+    return tconcat(MACAddress(a.inet._a.ether.addr));
 }
 
-bool parse_ping_address(const(char)[] text, out InetAddress address)
+bool parse_ping_address(const(char)[] text, out NetAddress address)
 {
     if (!text.length)
         return false;
@@ -341,9 +361,12 @@ bool parse_ping_address(const(char)[] text, out InetAddress address)
         MACAddress mac;
         if (mac.fromString(text) != text.length)
             return false;
-        address = InetAddress(mac.b, 0);
+        address = NetAddress(InetAddress(mac.b, 0));
     }
-    return !address.addr_any && !address.port;
+    static if (has_wpan)
+        if (address.as_wpan)
+            return true;
+    return !address.inet.addr_any && !address.inet.port;
 }
 
 
@@ -355,14 +378,14 @@ unittest
     import manager.collection;
     import manager.console.session : StringSession;
 
-    InetAddress a;
-    assert(parse_ping_address("192.0.2.1", a) && a.family == AddressFamily.ipv4);
-    assert(parse_ping_address("2001:db8::1", a) && a.family == AddressFamily.ipv6);
-    assert(parse_ping_address("::1", a) && a.family == AddressFamily.ipv6);
-    assert(parse_ping_address("fe80::1%3", a) && a._a.ipv6.scope_id == 3);
-    assert(parse_ping_address("02:13:37:aa:bb:64", a) && a.family == AddressFamily.ether);
-    assert(parse_ping_address("021337aabb64", a) && a.family == AddressFamily.ether);
-    assert(parse_ping_address("0213:37aa:bb64", a) && a.family == AddressFamily.ether);
+    NetAddress a;
+    assert(parse_ping_address("192.0.2.1", a) && a.family == NetFamily.ipv4);
+    assert(parse_ping_address("2001:db8::1", a) && a.family == NetFamily.ipv6);
+    assert(parse_ping_address("::1", a) && a.family == NetFamily.ipv6);
+    assert(parse_ping_address("fe80::1%3", a) && a.inet._a.ipv6.scope_id == 3);
+    assert(parse_ping_address("02:13:37:aa:bb:64", a) && a.family == NetFamily.ether);
+    assert(parse_ping_address("021337aabb64", a) && a.family == NetFamily.ether);
+    assert(parse_ping_address("0213:37aa:bb64", a) && a.family == NetFamily.ether);
     foreach (text; ["", "host.example", "::", "192.0.2.1:80", "[::1]:80", "fe80::1%eth0", "fe80::1%", "fe80::1%3:80", "2001:db8::1junk", "02:13:37:aa:bb:64junk"])
         assert(!parse_ping_address(text, a));
 
@@ -407,7 +430,7 @@ unittest
     session.clearOutput();
     assert(!_active.length);
 
-    InetAddress peer = InetAddress(MACAddress(2, 0, 0, 0, 0, 3).b, 0), stranger = InetAddress(MACAddress(2, 0, 0, 0, 0, 4).b, 0);
+    NetAddress peer = NetAddress(InetAddress(MACAddress(2, 0, 0, 0, 0, 3).b, 0)), stranger = NetAddress(InetAddress(MACAddress(2, 0, 0, 0, 0, 4).b, 0));
     {
         CommandState run = console.execute(session, "/ping address=02:00:00:00:00:03 count=2 iface=ping-test-link", result);
         Ping command = _active[0];
