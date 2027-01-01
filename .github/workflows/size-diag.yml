@@ -1,0 +1,94 @@
+name: BLE binding size (do not merge)
+
+on:
+  push:
+    branches: [bench/ble-binding-size]
+
+permissions:
+  contents: read
+
+env:
+  BASE: c4dfcb134b1c
+  SERIES: 11c9d0d28 f175edf8d 0e05100d8 979d6c0c5
+
+jobs:
+  measure:
+    name: ${{ matrix.key }}
+    runs-on: ${{ matrix.runner || 'ubuntu-latest' }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { key: esp32-c6, triple: riscv64-unknown-elf, esp: true }
+          - { key: bl808, triple: riscv64-unknown-elf, runner: ubuntu-24.04, compiler: ldc-1.43.0 }
+          - { key: rp2350, triple: arm-none-eabi }
+    env:
+      IDF_CCACHE_ENABLE: 1
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_COMPILERCHECK: content
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          fetch-depth: 20
+      - uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ${{ matrix.compiler || 'ldc' }}
+      - uses: ./.github/actions/setup-cross
+        with:
+          toolchain: ${{ matrix.triple }}
+      - if: matrix.esp
+        uses: ./.github/actions/setup-esp-idf
+        with:
+          targets: esp32c5,esp32c6,esp32p4
+      - if: matrix.esp
+        uses: ./.github/actions/apt-install
+        with:
+          key: ccache-lld
+          packages: ccache lld
+      - if: matrix.esp
+        run: |
+          echo "CCACHE_DIR=$RUNNER_TEMP/esp-idf-ccache" >> "$GITHUB_ENV"
+          echo "IDF_OBJECT_CACHE=esp-idf-objects-v2-$ImageOS-riscv-$IDF_REF-" >> "$GITHUB_ENV"
+      - if: matrix.esp
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ env.IDF_OBJECT_CACHE }}none
+          restore-keys: ${{ env.IDF_OBJECT_CACHE }}
+      - name: Build each commit
+        env:
+          KEY: ${{ matrix.key }}
+          TRIPLE: ${{ matrix.triple }}
+          ESP: ${{ matrix.esp }}
+        run: |
+          set -euo pipefail
+          diag="$RUNNER_TEMP/diag"; mkdir -p "$diag"
+          build() {
+            git restore --source="$1" --staged --worktree -- src
+            rm -rf bin obj
+            goal=build; [ "$ESP" != true ] || goal="esp-idf-build COREDUMP=0"
+            timeout 900 make -j"$(nproc)" CONFIG=release PLATFORM="$KEY" $goal > "$diag/$1.log" 2>&1 || { tail -80 "$diag/$1.log"; exit 1; }
+            elf="bin/${KEY}_release/openwatt"
+            [ -f "$elf" ] || elf=$(find obj -name openwatt.elf | head -1)
+            "$TRIPLE-objdump" -h "$elf" > "$diag/$1.sections"
+            "$TRIPLE-nm" -S --size-sort "$elf" > "$diag/$1.symbols"
+            ls -l "bin/${KEY}_release" > "$diag/$1.files"
+          }
+          echo "$KEY, base $BASE, $(ldc2 --version | head -1)" > "$diag/revisions.txt"
+          build "$BASE"
+          prev=$BASE
+          for c in $SERIES; do
+            build "$c"
+            python3 .github/size_diag.py "$diag" "$prev" "$c" > "$diag/step-$c.txt"
+            prev=$c
+          done
+          python3 .github/size_diag.py "$diag" "$BASE" "$prev" > "$diag/total.txt"
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: size-${{ matrix.key }}
+          path: |
+            ${{ runner.temp }}/diag/*.txt
+            ${{ runner.temp }}/diag/*.symbols
