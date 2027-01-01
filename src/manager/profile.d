@@ -632,13 +632,17 @@ nothrow @nogc:
     }
 
     ref const(T) get_section(T)(uint kind, size_t i) const pure
+        => *cast(const(T)*)section_item(kind, i, T.sizeof);
+
+    pragma(inline, false)
+    private const(void)* section_item(uint kind, size_t i, size_t size) const pure
     {
         foreach (ref b; section_blocks)
         {
             if (b.kind == kind)
             {
-                assert(T.sizeof <= b.esize && i < b.count);
-                return *cast(const(T)*)(b.data.ptr + i*b.esize);
+                assert(size <= b.esize && i < b.count);
+                return b.data.ptr + i*b.esize;
             }
         }
         assert(false, "no such profile section");
