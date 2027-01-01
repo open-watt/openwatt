@@ -888,6 +888,11 @@ unittest
         assert(prof.get_section_string(root.first) == "alpha");
         assert(prof.get_section_string(root.second) == "beta");
 
+        Profile* split = parse_profile("elements:\n\ttsec: 1, u16\tdesc: first\nregisters:\n\ttsec: 2, u16\tdesc: second\n\ttsec: 3, u16\tdesc: third\n", "tsplit");
+        assert(split.find_element("first") == 0);
+        assert(split.find_element("second") == 1);
+        assert(split.find_element("third") == 2);
+
         enum string nested = "elements:\n\ttsec: 1, u16\tdesc: first\na:\n b:\n  c:\n   d:\n    e:\n     f:\n      g:\n       h:\n        i:\n         j:\n          k:\n           l:\n            m:\n             n:\n              o:\n               p:\n";
         assert(parse_profile(nested, "tdeep"));
         assert(!parse_profile(nested ~ "                q:\n", "tdeeper"));
@@ -1287,11 +1292,11 @@ Profile* parse_profile(ref ConfItem conf, const(char)[] profile_name = null)
             break;
 
         case "elements", "registers":
-            foreach (i, ref reg_item; root_item.sub_items)
+            foreach (ref reg_item; root_item.sub_items)
             {
                 ref ElementDesc e = profile.elements[item_count];
-                ref Profile.Lookup l = profile.lookup_table[item_count++];
-                l.index = cast(ushort)i;
+                ref Profile.Lookup l = profile.lookup_table[item_count];
+                l.index = cast(ushort)item_count++;
 
                 const(char)[] id, display_units, freq;
 
