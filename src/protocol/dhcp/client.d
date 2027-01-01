@@ -83,6 +83,9 @@ nothrow @nogc:
         restart();
     }
 
+    final const(IPAddr)[] dns_servers() const pure
+        => _dns_servers[0 .. _num_dns_servers];
+
     // HACK: poll the hostname; manager.system has no change signal yet. A change while bound renews early so the server sees the new option 12.
     void heartbeat(MonoTime now)
     {
@@ -173,6 +176,8 @@ private:
     IPAddr _server_id;
     IPAddr _subnet_mask;
     IPAddr _gateway;            // 0.0.0.0 if none
+    IPAddr[2] _dns_servers;
+    ubyte _num_dns_servers;
 
     MonoTime _t1_deadline;
     MonoTime _t2_deadline;
@@ -542,6 +547,7 @@ private:
         _server_id = server;
         _subnet_mask = mask;
         _gateway = gw;
+        _num_dns_servers = p.dns_servers(_dns_servers);
         _t1_deadline = now + t1;
         _t2_deadline = now + t2;
         _lease_deadline = now + lease;
@@ -618,6 +624,7 @@ private:
         if (auto r = _default_route.get())
             r.destroy();
         _default_route = null;
+        _num_dns_servers = 0;
     }
 }
 

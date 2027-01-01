@@ -11,7 +11,7 @@ import urt.log;
 import urt.mem;
 import urt.time;
 
-import manager.base : ActiveObject, StateSignal, dyn_cast;
+import manager.base : ActiveObject, ObjectRef, StateSignal, dyn_cast;
 
 import router.iface;
 import router.iface.endpoint;
@@ -181,6 +181,8 @@ struct TcpPcb
     IPAddr   route_next_hop;
     uint     route_gen;
     bool     local_delivery;    // dst is one of our IPs; bypass egress, deliver up
+
+    ObjectRef!BaseInterface ingress; // where the peer's SYN arrived
 
     // Send/recv buffers (linear; recv_buf[0] is at sequence rcv_irs+1 + read_offset
     // — we slide both via Array.remove on consume)
@@ -571,7 +573,7 @@ private void tcp_app_deliver(TcpPcb* pcb, const(ubyte)[] bytes, MonoTime rx_time
 // -------------------------------------------------------------------------
 // Ingress
 
-void tcp_input(ref IPStack stack, const(Packet)* pkt)
+void tcp_input(ref IPStack stack, const(Packet)* pkt, BaseInterface iface)
 {
     if (pkt.data.length < IPv4Header.sizeof + TcpHeader.sizeof)
         return;
@@ -587,11 +589,11 @@ void tcp_input(ref IPStack stack, const(Packet)* pkt)
         return;
 
     const(ubyte)[] tcp_seg = (cast(const(ubyte)*)pkt.data.ptr)[ip_hdr_len .. ip_total];
-    tcp_segment_input(stack, InetAddress(IPAddr(ip.src), 0), InetAddress(IPAddr(ip.dst), 0), tcp_seg, pkt.creation_time, pkt.checksum_pending || pkt.checksum_verified);
+    tcp_segment_input(stack, InetAddress(IPAddr(ip.src), 0), InetAddress(IPAddr(ip.dst), 0), tcp_seg, pkt.creation_time, pkt.checksum_pending || pkt.checksum_verified, iface);
 }
 
 // src/dst ports arrive zero here; they are filled in from the TCP header
-void tcp_segment_input(ref IPStack stack, InetAddress src, InetAddress dst, const(ubyte)[] tcp_seg, MonoTime rx_time, bool checksum_trusted = false)
+void tcp_segment_input(ref IPStack stack, InetAddress src, InetAddress dst, const(ubyte)[] tcp_seg, MonoTime rx_time, bool checksum_trusted = false, BaseInterface iface = null)
 {
     if (tcp_seg.length < TcpHeader.sizeof)
         return;
@@ -627,7 +629,7 @@ void tcp_segment_input(ref IPStack stack, InetAddress src, InetAddress dst, cons
     if (!pcb.is_listener && pcb.local.addr_any)
         pcb.local = dst;
 
-    process_segment(stack, pcb, src, dst, t, seq, ack, wnd, flags, payload, rx_time);
+    process_segment(stack, pcb, src, dst, t, seq, ack, wnd, flags, payload, rx_time, iface);
 }
 
 
@@ -814,7 +816,7 @@ void tcp_handle_unreachable(ref IPStack stack, ubyte code, uint code_data,
 private:
 
 void process_segment(ref IPStack stack, TcpPcb* pcb, ref const InetAddress src, ref const InetAddress dst, const TcpHeader* t,
-                     uint seq, uint ack, uint wnd, ubyte flags, const(ubyte)[] payload, MonoTime rx_time)
+                     uint seq, uint ack, uint wnd, ubyte flags, const(ubyte)[] payload, MonoTime rx_time, BaseInterface iface)
 {
     version (DebugTCPProto)
         log.trace("c", pcb.id, " << ", flags_str(flags), " seq=", seq, " ack=", ack, " len=", payload.length, " wnd=", wnd, " state=", pcb.state);
@@ -832,7 +834,7 @@ void process_segment(ref IPStack stack, TcpPcb* pcb, ref const InetAddress src, 
             return;
         }
         if (flags & TcpFlag.syn)
-            spawn_child_from_listen(stack, pcb, src, dst, t, seq, wnd);
+            spawn_child_from_listen(stack, pcb, src, dst, t, seq, wnd, iface);
         return;
     }
 
@@ -1191,7 +1193,7 @@ void process_segment(ref IPStack stack, TcpPcb* pcb, ref const InetAddress src, 
 }
 
 
-void spawn_child_from_listen(ref IPStack stack, TcpPcb* listener, ref const InetAddress src, ref const InetAddress dst, const TcpHeader* t, uint seq, uint wnd)
+void spawn_child_from_listen(ref IPStack stack, TcpPcb* listener, ref const InetAddress src, ref const InetAddress dst, const TcpHeader* t, uint seq, uint wnd, BaseInterface iface)
 {
     if (listener.child_list.length >= TcpAcceptQueueMax * 2)
         return;     // refuse, drop SYN
@@ -1203,6 +1205,7 @@ void spawn_child_from_listen(ref IPStack stack, TcpPcb* listener, ref const Inet
     child.local  = dst;
     child.remote = src;
     child.parent = listener;
+    child.ingress = iface;
     child.snd_iss     = generate_iss();
     child.snd_una     = child.snd_iss;
     child.snd_nxt     = child.snd_iss + 1;          // SYN consumes one
