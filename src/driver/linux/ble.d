@@ -20,6 +20,8 @@ import urt.log;
 import urt.map;
 import urt.mem.temp;
 import urt.string;
+import urt.time;
+import urt.util : min;
 
 import manager;
 import manager.collection;
@@ -71,6 +73,19 @@ nothrow @nogc:
         if (_conflict)
             return "BLE adapter is managed by another host (bluetoothd)";
         return super.status_message();
+    }
+
+    override void heartbeat(MonoTime now)
+    {
+        // the kernel never gives up on an absent peer
+        if (_connect_fd >= 0 && now - _connect_time > pending_connect_timeout)
+        {
+            log.warning("connection to ", _connect_peer, " timed out");
+            _connect_after = now + scan_window;
+            fail_pending_connect(MessageState.timeout);
+        }
+        start_waiting_connects(now);
+        super.heartbeat(now);
     }
 
 protected:
@@ -136,6 +151,7 @@ protected:
             _connect_fd = -1;
             _connect_tag = -1;
         }
+        _waiting_connects.clear();
 
         LinuxBLEModule* m = get_module!LinuxBLEModule;
         if (m.mgmt_available)
@@ -222,6 +238,20 @@ protected:
             close(session_fd(session));
             session.transport = uint.max;
             fd_watch_changed();
+        }
+    }
+
+    override void abort_frame(ubyte tag)
+    {
+        if (_connect_fd >= 0 && _connect_tag == tag)
+            close_pending_connect();
+        foreach (i, waiting; _waiting_connects[])
+        {
+            if (waiting == tag)
+            {
+                remove_waiting_connect(i);
+                break;
+            }
         }
     }
 
@@ -334,6 +364,21 @@ package:
 
 private:
 
+    enum Duration pending_connect_timeout = 10.seconds;
+    enum Duration scan_window = 10.seconds; // the radio can't scan while connecting; hear advertisers between timeouts
+    enum max_waiting_connects = 32;
+    MonoTime _connect_time;
+    MonoTime _connect_after;
+    Array!ubyte _waiting_connects; // tags, in the order they start
+
+    version (unittest)
+    {
+        int function(ref const sockaddr_l2 addr) nothrow @nogc _test_connect; // stands in for the kernel; returns errno
+
+        ref PriorityPacketQueue test_queue()
+            => _queue;
+    }
+
     int session_fd(const BLESession* session) const pure
         => cast(int)session.transport;
 
@@ -392,19 +437,60 @@ private:
             get_module!LinuxBLEModule.cmd_start_discovery(_index);
     }
 
+    bool can_connect(MonoTime now) const pure
+        => _connect_fd < 0 && now >= _connect_after;
+
     bool submit_connect(QueuedFrame* frame, ref BLEFrame f)
     {
-        if (_connect_fd >= 0)
+        if (_waiting_connects.empty && can_connect(getTime()))
+            return start_connect(frame, f);
+        if (_waiting_connects.length >= max_waiting_connects || max_in_flight + _waiting_connects.length >= PriorityPacketQueue.max_slots)
         {
-            log.warning("connection already in progress");
+            log.warning("too many connections waiting");
             return false;
+        }
+        _waiting_connects ~= frame.tag;
+        update_capacity();
+        return true;
+    }
+
+    void start_waiting_connects(MonoTime now)
+    {
+        while (!_waiting_connects.empty && can_connect(now))
+        {
+            QueuedFrame* frame = _queue.find_in_flight(_waiting_connects[0]);
+            remove_waiting_connect(0);
+            if (!start_connect(frame, frame.packet.hdr!BLEFrame))
+                _queue.complete(frame.tag, MessageState.failed);
+        }
+    }
+
+    void remove_waiting_connect(size_t i)
+    {
+        _waiting_connects.remove(i);
+        update_capacity();
+    }
+
+    // a waiting connect isn't on the air, so it doesn't use a slot
+    void update_capacity()
+    {
+        _queue.set_capacity(cast(ubyte)min(max_in_flight + _waiting_connects.length, ubyte.max));
+    }
+
+    int open_l2cap()
+    {
+        version (unittest)
+        {
+            enum af_unix = 1;
+            if (_test_connect)
+                return socket(af_unix, sock_seqpacket | sock_nonblock, 0);
         }
 
         int fd = socket(af_bluetooth, sock_seqpacket | sock_nonblock, btproto_l2cap);
         if (fd < 0)
         {
             log.error("L2CAP socket failed: errno=", last_errno());
-            return false;
+            return -1;
         }
 
         // bind to this adapter so multi-adapter hosts route correctly
@@ -417,13 +503,31 @@ private:
         {
             log.error("L2CAP bind failed: errno=", last_errno());
             close(fd);
-            return false;
+            return -1;
         }
 
         // raise the L2CAP rx MTU before connect or the kernel clamps inbound
         // PDUs to the 23-byte default
         ushort rx_mtu = 517;
         setsockopt(fd, sol_bluetooth, bt_rcvmtu, &rx_mtu, rx_mtu.sizeof);
+        return fd;
+    }
+
+    int connect_l2cap(int fd, ref const sockaddr_l2 addr)
+    {
+        version (unittest)
+        {
+            if (_test_connect)
+                return _test_connect(addr);
+        }
+        return connect(fd, &addr, sockaddr_l2.sizeof) < 0 ? last_errno() : 0;
+    }
+
+    bool start_connect(QueuedFrame* frame, ref BLEFrame f)
+    {
+        int fd = open_l2cap();
+        if (fd < 0)
+            return false;
 
         ubyte* peer_type = f.dst in _addr_types;
 
@@ -433,10 +537,10 @@ private:
         dst.l2_bdaddr = mac_to_bdaddr(f.dst);
         dst.l2_bdaddr_type = peer_type ? *peer_type : bdaddr_le_public;
 
-        int r = connect(fd, &dst, sockaddr_l2.sizeof);
-        if (r < 0 && last_errno() != EINPROGRESS_)
+        int e = connect_l2cap(fd, dst);
+        if (e != 0 && e != EINPROGRESS_)
         {
-            log.error("L2CAP connect failed: errno=", last_errno());
+            log.error("L2CAP connect failed: errno=", e);
             close(fd);
             return false;
         }
@@ -445,6 +549,7 @@ private:
 
         _connect_fd = fd;
         _connect_tag = frame.tag;
+        _connect_time = getTime();
         _connect_addr = dst;
         _connect_client = f.src;
         _connect_peer = f.dst;
@@ -460,10 +565,8 @@ private:
 
         // re-issuing connect() reports async completion without poll():
         // EISCONN/0 = established, EALREADY/EINPROGRESS = still going
-        int r = connect(_connect_fd, &_connect_addr, sockaddr_l2.sizeof);
-        int e = r < 0 ? last_errno() : 0;
-
-        if (r == 0 || e == EISCONN_)
+        int e = connect_l2cap(_connect_fd, _connect_addr);
+        if (e == 0 || e == EISCONN_)
         {
             auto session = add_session(_connect_client, _connect_peer, cast(uint)_connect_fd);
             log.info("connected to ", session.peer);
@@ -479,8 +582,19 @@ private:
             return;
 
         log.error("connection to ", _connect_peer, " failed: errno=", e);
+        fail_pending_connect(MessageState.failed);
+    }
+
+    void fail_pending_connect(MessageState state)
+    {
+        ubyte tag = cast(ubyte)_connect_tag;
+        close_pending_connect();
+        _queue.complete(tag, state);
+    }
+
+    void close_pending_connect()
+    {
         close(_connect_fd);
-        _queue.complete(cast(ubyte)_connect_tag, MessageState.failed);
         clear_pending_connect();
         resume_scanning();
         fd_watch_changed();
@@ -1064,3 +1178,137 @@ extern(C) nothrow @nogc
 }
 
 int last_errno() => *__errno_location();
+
+unittest
+{
+    import urt.mem;
+
+    static struct Results
+    {
+    nothrow @nogc:
+        MessageState[256] state;
+
+        void done(int tag, MessageState s)
+        {
+            state[tag] = s;
+        }
+    }
+
+    static MACAddress station(ubyte n)
+        => MACAddress(0x02, 0, 0, 0, 0, n);
+
+    __gshared int reply;
+    static int kernel(ref const sockaddr_l2) nothrow @nogc
+        => reply;
+
+    LinuxBLEInterface ble = alloc!LinuxBLEInterface(CID(2));
+    scope (exit) free(ble);
+    ble._test_connect = &kernel;
+    ble.test_queue.init(ble.max_in_flight);
+    Results results;
+
+    bool enqueue(ubyte peer, BLEFrameKind kind)
+    {
+        StackPacket p;
+        ref f = p.init!BLEFrame(null);
+        f.src = station(254);
+        f.dst = station(peer);
+        f.kind = kind;
+        if (kind == BLEFrameKind.advert)
+            f.code = BLEAdvPDU.connect_ind;
+        int tag = ble.test_queue.enqueue(&p.packet, &results.done);
+        if (tag < 0)
+            return false;
+        results.state[tag] = MessageState.in_flight;
+        return true;
+    }
+
+    QueuedFrame* dequeue(ubyte peer, BLEFrameKind kind)
+    {
+        assert(enqueue(peer, kind));
+        return ble.test_queue.dequeue();
+    }
+
+    ubyte connect(ubyte peer)
+    {
+        QueuedFrame* frame = dequeue(peer, BLEFrameKind.advert);
+        assert(frame && ble.submit_frame(frame));
+        return frame.tag;
+    }
+
+    bool connecting(ubyte peer)
+        => ble._connect_fd >= 0 && ble._connect_peer == station(peer) && ble._scan_paused;
+
+    bool scanning()
+        => ble._connect_fd < 0 && !ble._scan_paused;
+
+    // a healthy peer (3) waits behind two absent ones
+    reply = EINPROGRESS_;
+    ubyte absent1 = connect(1), absent2 = connect(2), healthy = connect(3), cancelled = connect(4);
+    ubyte[4] queued = [absent2, healthy, cancelled, 0];
+    assert(connecting(1) && ble._waiting_connects[] == queued[0 .. 3]);
+    ble.abort(cancelled);
+    assert(results.state[cancelled] == MessageState.aborted && ble._waiting_connects[] == queued[0 .. 2]);
+
+    ble.heartbeat(ble._connect_time + ble.pending_connect_timeout);
+    assert(connecting(1));
+    MonoTime failed = ble._connect_time + ble.pending_connect_timeout + 1.msecs;
+    ble.heartbeat(failed);
+    assert(scanning() && results.state[absent1] == MessageState.timeout);
+
+    // a request during the scan window goes last, and doesn't extend it
+    ubyte late = connect(5);
+    queued[2] = late;
+    ble.heartbeat(failed + ble.scan_window - 1.msecs);
+    assert(scanning() && ble._waiting_connects[] == queued[0 .. 3]);
+    ble.heartbeat(failed + ble.scan_window);
+    assert(connecting(2));
+
+    failed = ble._connect_time + ble.pending_connect_timeout + 1.msecs;
+    ble.heartbeat(failed);
+    assert(scanning() && results.state[absent2] == MessageState.timeout);
+    ble.heartbeat(failed + ble.scan_window);
+    assert(connecting(3) && results.state[healthy] == MessageState.in_flight);
+
+    reply = 0;
+    ble.pump_pending_connect();
+    BLESession* session = ble.find_session_by_peer(station(3));
+    assert(scanning() && session && results.state[healthy] == MessageState.complete);
+    session.active = false;
+    ble.service_sockets();
+
+    // only a timeout holds up the next connect, and one that can't start fails
+    enum ECONNREFUSED_ = 111;
+    reply = ECONNREFUSED_;
+    ble.heartbeat(failed + ble.scan_window);
+    assert(scanning() && results.state[late] == MessageState.failed);
+    assert(ble._waiting_connects.empty && ble.test_queue.in_flight_count == 0);
+
+    // waiting connects leave sessions their slots, and tags for a full queue
+    reply = EINPROGRESS_;
+    static immutable ubyte[2][5] limits = [[4, 32], [190, 32], [192, 31], [222, 1], [223, 0]];
+    foreach (ref limit; limits)
+    {
+        ble.max_in_flight(limit[0]);
+        ble.test_queue.init(limit[0]);
+        ble._connect_after = MonoTime();
+        connect(0);
+        foreach (ubyte i; 0 .. limit[1])
+            connect(cast(ubyte)(i + 1));
+        assert(connecting(0) && ble._waiting_connects.length == limit[1]);
+
+        QueuedFrame* refused = dequeue(100, BLEFrameKind.advert);
+        assert(refused && !ble.submit_frame(refused));
+        ble.test_queue.complete(refused.tag, MessageState.failed);
+
+        foreach (i; 1 .. limit[0])
+            assert(dequeue(200, BLEFrameKind.att));
+        assert(!ble.test_queue.has_capacity());
+        foreach (i; 0 .. 32)
+            assert(enqueue(200, BLEFrameKind.att));
+
+        ble._waiting_connects.clear();
+        ble.close_pending_connect();
+        ble.test_queue.abort_all();
+    }
+}
