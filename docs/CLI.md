@@ -267,25 +267,30 @@ leaves the node running.
 
 ### `/ping`
 
-`/ping address=<IPv4|IPv6|MAC> [count=<count>] [iface=<interface>]` selects
-ICMP, ICMPv6 or 802.1ag loopback from the destination address. The default is
-four requests, one per second; `count=0` sends one request. Use address literals
-without ports. An IPv6 literal may carry a zone suffix naming an interface
-(`fe80::1%eth0`); a numeric zone is a host-stack interface index and is not an
-OpenWatt interface. IP ping requires the internal IP stack; MAC ping is also
-available in builds using host networking.
+`/ping address=<peer>[,<peer>...] [count=<count>] [iface=<interface>]` probes
+IPv4, IPv6, MAC and [WPAN](#interfacewpan) addresses. A list probes every peer
+at once and reports each separately. Tiny builds take one address. The default
+is four requests, one per second; `count=0` sends one request, or pings a WPAN
+peer until Ctrl-C. The web console and API need a positive count for WPAN. Use
+address literals without ports. An IPv6 literal may carry a zone suffix naming
+an interface (`fe80::1%eth0`); a numeric zone is a host-stack interface index
+and is not an OpenWatt interface. A WPAN peer is `wpan:0002` or
+`wpan:02:11:22:33:44:55:66:77`. IP ping requires the internal IP stack; the
+others are also available in builds using host networking.
 
-`iface` selects an Ethernet station for MAC ping. Without it, MAC requests go
-out through every running Ethernet station. MAC destinations must be unicast;
-use `/interface/ethernet/discover` for discovery.
+`iface` sends every request through one interface, and ping cancels if that
+interface goes offline or is removed. Without it, IP requests follow the routes
+and other requests go out through every running interface of the peer's kind.
 
-For IP ping, `iface` constrains the selected route and receiving interface.
-It is required for IPv6 link-local/multicast and IPv4 multicast/broadcast
-addresses; an IPv6 zone suffix selects the interface the same way, and the two
-must agree when both are given. The command cancels if the selected interface goes offline or is
-removed. Group requests accept up to 64 distinct unicast responders during
-one second; duplicates count once per request. Reply counts can exceed request
-counts when probing a group or sending MAC requests on several interfaces.
+MAC ping uses 802.1ag loopback. The destination must be unicast; use
+`/interface/ethernet/discover` for discovery.
+
+For IP ping, `iface` is required for IPv6 link-local/multicast and IPv4
+multicast/broadcast addresses; an IPv6 zone suffix selects the interface the
+same way, and the two must agree when both are given. Group requests accept up
+to 64 distinct unicast responders during one second; duplicates count once per
+request. Reply counts can exceed request counts when probing a group or sending
+through several interfaces.
 
 Correlated ICMP errors identify the reporting host/router and error code,
 with MTU or parameter pointer where applicable. Errors do not count as replies.
@@ -293,11 +298,12 @@ Group requests remain open after an error and report at most 64 distinct error
 sources per request.
 
 ```
-/ping address=192.0.2.1 count=3
+/ping address=192.0.2.1,192.0.2.2 count=3
 /ping address=2001:db8::1
 /ping address=fe80::1 iface=eth0
 /ping address=fe80::1%eth0
 /ping address=02:13:37:aa:bb:64 iface=eth0
+/ping iface=wpan1 address=wpan:0002,02:11:22:33:44:55:66:88 count=0
 ```
 
 ### `/log`
@@ -799,8 +805,8 @@ broadcast.
 Without `iface`, MAC ping requests go out every running Ethernet station.
 Each reply prints as `reply from <mac>: time=<rtt>`, with the
 responder's name appended when its LBR carried a Sender ID TLV. A summary of
-`<replies> replies for <sent> requests` closes the command, and Ctrl+C cancels
-it early.
+`<mac>: <replies> replies for <sent> requests` closes the command, and Ctrl+C
+cancels it early.
 
 `discover` broadcasts an OW address query from every running station and
 collects the reports, printing each responder's mac address and name followed
@@ -1092,8 +1098,19 @@ identity, so only broadcast frames and `promiscuous` capture reach the interface
 | `cca` | read/write | boolean | `true` | Clear-channel assessment before each transmission. |
 
 ```text
-/interface/wpan/add name=wpan1 channel=15 promiscuous=yes
+/interface/wpan/add name=wpan1 channel=15 pan-id=0x1234 short-address=0x0001
+/ping address=wpan:1234:0002
 ```
+
+A `/ping` peer may start with a four-digit PAN ID. A short address needs one
+unless `iface` names a radio with a PAN. An EUI-64 without one is sent to the
+broadcast PAN, and still reaches only that device. With a WPAN `iface`, an
+EUI-64 may leave out `wpan:`. Promiscuous and slaved radios neither send nor
+answer. Changing a radio's channel, PAN, address or promiscuous mode cancels its
+pings.
+
+WPAN ping is for reachability checks on a test PAN. It is unencrypted, and a
+reply does not authenticate the sender.
 
 ### `/interface/wlan`
 
@@ -1407,6 +1424,16 @@ service 0000FFF0-0000-1000-8000-00805F9B34FB  handles 0x0008-0xFFFF
   0x000A  0x0009  0x000B  --CWN---  0000FFF1-0000-1000-8000-00805F9B34FB
   0x000D  0x000C  -       --CW----  0000FFF2-0000-1000-8000-00805F9B34FB
 ```
+
+### `/protocol/zigbee`
+
+| Command | Syntax | Description |
+| --- | --- | --- |
+| `nodes` | `/protocol/zigbee/nodes` | List known nodes. |
+| `describe` | `/protocol/zigbee/describe <node>` | Show everything known about a node, by EUI-64, name or address (`0x1205`). |
+
+`ACCESS`: `r` read, `w` write, `p` reported, `?` unknown.
+Interview stages: `n` node, `p` power, `e` endpoints, `c` clusters, `a` attributes, `b`/`B` basic info requested/received.
 
 ### `/protocol/ip/*`
 
@@ -1821,6 +1848,11 @@ lifecycle work in `TODO.md`.
 On supported platforms, `reboot-delay` sets the delay between a successful upload and
 the reboot. It defaults to `500ms`. Use `0s` for an immediate reboot. Negative delays
 are rejected when setting or restoring the configuration.
+
+If an upload is cut off, send it again from the start. The device refuses a second
+upload with `503` while one is in progress. If the first client vanished without
+closing its connection, a new upload is accepted once ten seconds have passed without
+data from the old one.
 
 ### `/automation`
 

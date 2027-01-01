@@ -93,7 +93,8 @@ def build(target, jobs, directory):
 
 def main():
     targets = json.loads(os.environ["TARGETS"])
-    workers = min(len(targets), 2)
+    # Most of an ESP build is one single-threaded D compile that needs over 4 GB, so a 16 GB runner fits three.
+    workers = min(len(targets), 3 if "IDF_REF" in os.environ else 2)
     jobs = max(1, len(os.sched_getaffinity(0)) // workers)
     version = subprocess.check_output(["ldc2", "--version"], text=True).splitlines()[0]
     ldc = re.search(r"\(([^)]+)\):", version).group(1)

@@ -21,6 +21,7 @@ env:
 jobs:
   build-and-test:
     runs-on: ${{ startsWith(matrix.arch, 'arm') && 'ubuntu-24.04-arm' || format('{0}-latest', matrix.os == 'linux' && 'ubuntu' || matrix.os) }}  # GitHub-hosted runners
+    timeout-minutes: 15
     outputs:
       windows-x64: ${{ steps.measure.outputs.windows-x64 }}
       linux-x64: ${{ steps.measure.outputs.linux-x64 }}
@@ -156,6 +157,7 @@ jobs:
   # Hosts drive the kernel stack, so this is the only job that runs the in-tree IP stack's tests.
   internal-ip-stack:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       matrix:
         compiler: [dmd, ldc]
@@ -193,6 +195,7 @@ jobs:
       UPLOAD_FIRMWARE: ${{ github.event_name == 'push' }}
     name: baremetal (${{ join(matrix.targets.*.platform, ', ') }})
     runs-on: ${{ matrix.runner || 'ubuntu-latest' }}
+    timeout-minutes: 15
     outputs:
       rb760igs: ${{ steps.measure.outputs.rb760igs }}
       hap-ac2: ${{ steps.measure.outputs.hap-ac2 }}
@@ -226,7 +229,6 @@ jobs:
             runner: ubuntu-24.04
             compiler: ldc-1.43.0
             toolchain: mipsel-linux-gnu
-            apt_key: mipsel
             packages: gcc-mipsel-linux-gnu meson ninja-build
             targets:
               - { platform: mt7621, board: rb760igs, artifact: rb760igs, image: kernel }
@@ -259,7 +261,6 @@ jobs:
           - group: bk7231
             runner: ubuntu-24.04
             toolchain: arm-none-eabi
-            packages: gcc-arm-none-eabi picolibc-arm-none-eabi python3.12-venv
             sdk_ref: 244bdfe86a1dd4324038814f3ebb8ebb24117dfb
             uf_ref: 0eff617610cc97e0d134bb8136cebb518a2a403b
             uf_sha256: de97f124582080a59e2640cf59831fe18562af3779c40325dbd23bd85be5173e
@@ -284,7 +285,6 @@ jobs:
         uses: ./.github/actions/setup-cross
         with:
           toolchain: ${{ matrix.toolchain }}
-          apt-key: ${{ matrix.apt_key }}
           packages: ${{ matrix.packages }}
 
       - name: Setup BK7231N SDK

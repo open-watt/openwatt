@@ -4,11 +4,8 @@ inputs:
   toolchain:
     description: Target triple
     required: true
-  apt-key:
-    description: Package cache name
-    default: ''
   packages:
-    description: Override the default GCC and picolibc packages
+    description: Packages for a toolchain without a version list, instead of GCC and picolibc
     default: ''
 
 runs:
@@ -16,12 +13,39 @@ runs:
   steps:
     # arm links newlib's libc.a through the gcc-arm-none-eabi-lib alternative, so newlib
     # is explicit here; its libstdc++-arm-none-eabi-newlib recommend (463MB) is not linked.
-    - name: Install cross toolchain
+    - name: Select packages
+      id: select
       if: inputs.toolchain != 'aarch64-none-elf'
+      shell: bash
+      env:
+        PACKAGES: ${{ inputs.packages || format('gcc-{0} picolibc-{0}', inputs.toolchain) }}${{ inputs.toolchain == 'arm-none-eabi' && ' libnewlib-arm-none-eabi' || '' }}
+        TOOLCHAIN: ${{ inputs.toolchain }}
+      run: |
+        list="$GITHUB_ACTION_PATH/packages/$ImageOS-$TOOLCHAIN"
+        if [ -f "$list" ]; then
+            PACKAGES=$(paste -sd' ' "$list")
+            echo "listed=true" >> "$GITHUB_OUTPUT"
+        fi
+        echo "packages=$PACKAGES" >> "$GITHUB_OUTPUT"
+
+    - name: Install listed cross toolchain
+      if: steps.select.outputs.listed == 'true'
       uses: ./.github/actions/apt-install
       with:
-        key: ${{ inputs.apt-key || inputs.toolchain }}
-        packages: ${{ inputs.packages || format('gcc-{0} picolibc-{0}', inputs.toolchain) }}${{ inputs.toolchain == 'arm-none-eabi' && ' libnewlib-arm-none-eabi' || '' }}
+        key: ${{ inputs.toolchain }}
+        packages: ${{ steps.select.outputs.packages }}
+        pinned: true
+
+    # Only list versions from the Ubuntu release itself. Updates replace each other in the
+    # archive, so a listed one would stop downloading; those toolchains are installed fresh.
+    - name: Install current cross toolchain
+      if: inputs.toolchain != 'aarch64-none-elf' && steps.select.outputs.listed != 'true'
+      shell: bash
+      env:
+        PACKAGES: ${{ steps.select.outputs.packages }}
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends -o Acquire::Retries=5 $PACKAGES
 
     - name: Install ARM64 cross-toolchain
       if: inputs.toolchain == 'aarch64-none-elf'

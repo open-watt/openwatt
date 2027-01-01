@@ -162,16 +162,14 @@ protected:
             _registered = false;
         }
         if (_handle != 0)
-        {
-            ota_abort(_handle);
-            _handle = 0;
-            end_indication(_upgrading);
-        }
+            abandon_upload();
         return CompletionStatus.complete;
     }
 
 
 private:
+
+    enum stalled_after = 10.seconds;
 
     ObjectRef!HTTPServer _http_server;
     String _uri;
@@ -182,14 +180,13 @@ private:
     uint _max_fail;
     bool _registered;
     bool _subscribed;
+    Stream _uploader;
+    MonoTime _last_chunk;
     Indication _upgrading;
     uint _handle;
     size_t _total;
     size_t _received;
     size_t _next_progress_log;
-    size_t _chunks_since_progress;
-    size_t _min_chunk_size;
-    size_t _max_chunk_size;
 
     void server_state_change(ActiveObject, StateSignal signal)
     {
@@ -197,16 +194,41 @@ private:
             restart();
     }
 
+    void uploader_state_change(ActiveObject, StateSignal signal)
+    {
+        if (signal != StateSignal.offline)
+            return;
+        log.warning("upload cut off at ", _received, " of ", _total, " bytes");
+        abandon_upload();
+    }
+
+    void release_uploader()
+    {
+        _uploader.unsubscribe(&uploader_state_change);
+        _uploader = null;
+    }
+
+    void abandon_upload()
+    {
+        release_uploader();
+        ota_abort(_handle);
+        _handle = 0;
+        end_indication(_upgrading);
+    }
+
     StreamingChunkHandler begin_request(ref const HTTPMessage req, ref Stream stream)
     {
-        if (_handle != 0)
-            return reject(stream, req, 503, "OTA already in progress");
-
         size_t partition = ota_partition_size();
         if (req.contentLength == 0)
             return reject(stream, req, 411, "Content-Length required");
         if (req.contentLength > partition)
             return reject(stream, req, 413, "firmware too large for partition");
+
+        // a client that vanishes never closes its connection
+        if (_handle != 0 && getTime() - _last_chunk >= stalled_after)
+            _uploader.destroy();
+        if (_handle != 0)
+            return reject(stream, req, 503, "OTA already in progress");
 
         int err = ota_begin(req.contentLength, _handle);
         if (err != 0)
@@ -215,13 +237,13 @@ private:
             return reject(stream, req, 500, "ota_begin failed");
         }
 
+        _uploader = stream;
+        _uploader.subscribe(&uploader_state_change);
+        _last_chunk = getTime();
         _upgrading = indicate(Gesture.upgrading);
         _total = req.contentLength;
         _received = 0;
         _next_progress_log = _total / 10;
-        _chunks_since_progress = 0;
-        _min_chunk_size = size_t.max;
-        _max_chunk_size = 0;
 
         log.notice("receiving ", req.contentLength, " bytes");
         return &on_chunk;
@@ -229,36 +251,31 @@ private:
 
     int on_chunk(ref const HTTPMessage req, const(ubyte)[] chunk, bool final_chunk, ref Stream stream)
     {
+        if (stream !is _uploader)
+            return -1;
         if (chunk.length > 0)
         {
+            _last_chunk = getTime();
             int err = ota_write(_handle, chunk);
             if (err != 0)
             {
                 log.error("ota_write failed: ", err);
-                ota_abort(_handle);
-                _handle = 0;
-                end_indication(_upgrading);
+                abandon_upload();
                 send_response(stream, req, 500, "ota_write failed");
                 return -1;
             }
             _received += chunk.length;
-            ++_chunks_since_progress;
-            if (chunk.length < _min_chunk_size) _min_chunk_size = chunk.length;
-            if (chunk.length > _max_chunk_size) _max_chunk_size = chunk.length;
             while (_total > 0 && _received >= _next_progress_log && _next_progress_log < _total)
             {
                 uint pct = cast(uint)((_received * 100) / _total);
-                log.info("progress ", pct, "% (", _received, "/", _total, " bytes, ",
-                         _chunks_since_progress, " chunks min=", _min_chunk_size, " max=", _max_chunk_size, ")");
+                log.info("progress ", pct, "% (", _received, "/", _total, " bytes)");
                 _next_progress_log += _total / 10;
-                _chunks_since_progress = 0;
-                _min_chunk_size = size_t.max;
-                _max_chunk_size = 0;
             }
         }
 
         if (final_chunk)
         {
+            release_uploader();
             int err = ota_end(_handle);
             _handle = 0;
             if (err != 0)
