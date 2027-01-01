@@ -8,13 +8,6 @@ import re
 import shutil
 import subprocess
 import sys
-import time
-
-START = time.time()
-
-
-def mark(*text):
-    print(f"MARK {time.time() - START:6.1f}", *text, flush=True)
 
 
 def build(target, jobs, directory):
@@ -46,13 +39,11 @@ def build(target, jobs, directory):
     else:
         args = ["timeout", "180", *args, "build", "BINSTATS=true"]
 
-    mark(key, "start")
     with log.open("wb") as output:
         if board == "nicemcu-8720-v1":
             subprocess.run(["sh", "third_party/urt/tools/fetch_ameba_sdk.sh", "third_party/urt/.ameba-sdk"],
                            stdout=output, stderr=subprocess.STDOUT, check=True)
         status = subprocess.call(args, env=env, stdout=output, stderr=subprocess.STDOUT)
-    mark(key, "made")
     # Only the BK7231N packer can report a measurable overflow. The ledger
     # rejects any other failure, including a different make error with status 2.
     if status and (platform != "bk7231n" or status != 2):
@@ -84,7 +75,6 @@ def build(target, jobs, directory):
         if (out / "fw.uf2").exists():
             files.append("fw.uf2")
 
-    mark(key, "checked")
     subprocess.run(["python3", "tools/size_ledger.py", "measure", key, "true" if status else "false", log],
                    input=stats, env=env, check=True)
     if status:
@@ -100,7 +90,8 @@ def build(target, jobs, directory):
 
 def main():
     targets = json.loads(os.environ["TARGETS"])
-    workers = min(len(targets), int(os.environ["WORKERS"]))
+    # A full D compile runs on one thread and needs over 4 GB, so a 16 GB runner fits three. BL808 compiles two cores.
+    workers = min(len(targets), 2 if any(target["platform"] == "bl808" for target in targets) else 3)
     jobs = max(1, len(os.sched_getaffinity(0)) // workers)
     version = subprocess.check_output(["ldc2", "--version"], text=True).splitlines()[0]
     ldc = re.search(r"\(([^)]+)\):", version).group(1)
