@@ -28,6 +28,7 @@ import protocol.ip.address;
 import protocol.ip.icmp6 : Icmp6Type;
 import protocol.ip.mld;
 import protocol.ip.neighbour;
+import protocol.ip.pool : no_expiry;
 import protocol.ip.route;
 import protocol.ip.stack;
 
@@ -46,6 +47,7 @@ enum NDOption : ubyte
     prefix_info      = 3,
     redirected_hdr   = 4,
     mtu              = 5,
+    rdnss            = 25,
 }
 
 
@@ -205,7 +207,7 @@ void on_router_solicit(ref IPStack stack, ref const IPv6Header ip, const(ubyte)[
 void on_router_advert(ref IPStack stack, ref const IPv6Header ip, const(ubyte)[] message, BaseInterface iface)
 {
     EthernetStation station = dyn_cast!EthernetStation(iface);
-    if (!station || message.length < 16 || message[1] != 0 || ip.hop_limit != 255 || !ip.src_addr.is_link_local)
+    if (!station || !station.link_up || message.length < 16 || message[1] != 0 || ip.hop_limit != 255 || !ip.src_addr.is_link_local)
         return;
     const(ubyte)[] options = message[16 .. $];
     if (!valid_options(options))
@@ -234,11 +236,28 @@ void on_router_advert(ref IPStack stack, ref const IPv6Header ip, const(ubyte)[]
                 if (length == 32)
                     ra_prefix(stack, station, options[0 .. 32], now);
                 break;
+            version (dns_client)
+            {
+            case NDOption.rdnss:
+                ra_dns(station, options[0 .. length], now);
+                break;
+            }
             default:
                 break;
         }
         options = options[length .. $];
     }
+}
+
+version (dns_client)
+size_t ra_dns_servers(InetAddress[] servers)
+{
+    MonoTime now = getTime();
+    size_t n;
+    foreach (ref s; _ra_dns)
+        if (n < servers.length && s.live(now))
+            servers[n++] = InetAddress(s.address, 53, 0, s.address.is_link_local ? s.iface.scope_id : 0);
+    return n;
 }
 
 void slaac_update(ref IPStack stack, MonoTime now)
@@ -263,6 +282,8 @@ void slaac_update(ref IPStack stack, MonoTime now)
             state.rs_sent = 0;
             state.ra_seen = false;
         }
+        if (!station.link_up)
+            return;
         IPv6Addr source = link_local_of(station);
         if (source == IPv6Addr.any || state.ra_seen || state.rs_sent >= max_rtr_solicitations)
             return;
@@ -358,6 +379,28 @@ struct SlaacIface
     bool online;
 }
 
+struct SlaacLinks
+{
+nothrow @nogc:
+    void changed(ActiveObject link, StateSignal signal)
+    {
+        if (signal != StateSignal.link_down && signal != StateSignal.destroyed)
+            return;
+        version (dns_client)
+            drop_ra_dns(link);
+        foreach (i, ref state; _slaac_ifaces[])
+        {
+            if (state.iface.get !is link)
+                continue;
+            state.rs_sent = 0;
+            state.ra_seen = false;
+            if (signal == StateSignal.destroyed)
+                _slaac_ifaces.removeSwapLast(i);
+            break;
+        }
+    }
+}
+
 struct SlaacPrefix
 {
     IPv6Addr formed;
@@ -380,6 +423,22 @@ struct SlaacRoute
     ObjectRef!IPv6Route route;
 }
 
+version (dns_client)
+{
+    struct RADNSServer
+    {
+    nothrow @nogc:
+        IPv6Addr address;
+        MonoTime expires;
+        ObjectRef!BaseInterface iface;
+
+        bool live(MonoTime now) const
+            => expires > now && iface;
+    }
+
+    __gshared RADNSServer[4] _ra_dns;
+}
+__gshared SlaacLinks        _slaac_links;
 __gshared Array!SlaacIface  _slaac_ifaces;
 __gshared Array!SlaacPrefix _slaac_prefixes;
 __gshared Array!SlaacRoute  _slaac_routes;
@@ -391,6 +450,7 @@ SlaacIface* slaac_iface_state(EthernetStation iface)
             return &state;
     SlaacIface state;
     state.iface = iface;
+    iface.subscribe(&_slaac_links.changed);
     _slaac_ifaces ~= state;
     return &_slaac_ifaces[$ - 1];
 }
@@ -423,6 +483,35 @@ void send_router_solicit(EthernetStation iface, IPv6Addr source)
         write_log(Severity.debug_, "nd", null, "solicit routers on ", iface.name);
 
     iface.send(ipv6_multicast_mac(IPv6Addr.linkLocal_routers), buffer[], EtherType.ip6);
+}
+
+version (dns_client)
+void ra_dns(EthernetStation iface, const(ubyte)[] option, MonoTime now)
+{
+    if (option.length < 24 || option.length % 16 != 8)
+        return;
+    uint lifetime = bigEndianToNative!uint(option[4 .. 8]);
+    MonoTime expires = lifetime == uint.max ? no_expiry : now + lifetime.seconds;
+    for (option = option[8 .. $]; option.length; option = option[16 .. $])
+    {
+        IPv6Addr address = load_ipv6_address(option.ptr);
+        RADNSServer* slot;
+        foreach (ref s; _ra_dns)
+        {
+            if (s.address == address && s.iface.get is iface)
+            {
+                slot = &s;
+                break;
+            }
+            if (!slot && !s.live(now))
+                slot = &s;
+        }
+        if (!slot || address.is_multicast || address == IPv6Addr.any)
+            continue;
+        slot.address = address;
+        slot.expires = expires;
+        slot.iface = iface;
+    }
 }
 
 void ra_route(EthernetStation iface, IPv6NetworkAddress destination, IPv6Addr gateway, uint lifetime, MonoTime now)
@@ -603,6 +692,16 @@ void retire_slaac(ref IPStack stack, EthernetStation iface)
     for (size_t i = _slaac_routes.length; i > 0; --i)
         if (_slaac_routes[i - 1].iface.get is iface)
             remove_slaac_route(i - 1);
+    version (dns_client)
+        drop_ra_dns(iface);
+}
+
+version (dns_client)
+void drop_ra_dns(const ActiveObject iface)
+{
+    foreach (ref s; _ra_dns)
+        if (s.iface.get is iface)
+            s.expires = MonoTime();
 }
 
 enum LinkLocalPhase : ubyte
@@ -887,4 +986,94 @@ unittest
     options[16] = NDOption.source_link_addr;
     assert(!valid_options(options[]));
     assert(find_option(options[], NDOption.target_link_addr) == mac.b[]);
+}
+
+version (dns_client)
+unittest
+{
+    static class Link : EthernetStation
+    {
+        enum type_name = "nd-test-link";
+    nothrow @nogc:
+
+        ~this() {}
+        this(CID id, ObjectFlags flags = ObjectFlags.none)
+        {
+            super(collection_type_info!Link, id, flags);
+            _state = State.running;
+            _status.link_status = LinkStatus.up;
+        }
+        override void medium_tx(Packet* packet) { packet_free(packet); }
+        void plugged(bool up)
+        {
+            set_link(up);
+            _status.link_status_change_time = SysTime();
+        }
+    }
+
+    Link link = Collection!Link().create("nd-test");
+    scope(exit) link.destroy();
+    IPStack stack;
+    IPv6Header ip;
+    ip.src_addr = IPv6Addr(0xfe80, 0, 0, 0, 0, 0, 0, 1);
+    ip.hop_limit = 255;
+    ubyte[16 + 8 + 5 * 16] message = 0;
+    message[16] = NDOption.rdnss;
+    message[17] = 1 + 2 * 5;
+    message[23] = 60;
+    foreach (ubyte i; 0 .. 5)
+    {
+        message[24 + i * 16] = 0xfe;
+        message[25 + i * 16] = 0x80;
+        message[39 + i * 16] = i;
+    }
+    message[24] = 0x20;
+
+    InetAddress[8] servers;
+    on_router_advert(stack, ip, message[], link);
+    on_router_advert(stack, ip, message[], link);
+    size_t all = ra_dns_servers(servers[]);
+    assert(all >= 1 && all <= _ra_dns.length);
+    size_t at;
+    while (servers[at]._a.ipv6.addr != load_ipv6_address(message.ptr + 24))
+        ++at;
+    assert(servers[at]._a.ipv6.port == 53 && servers[at]._a.ipv6.scope_id == 0);
+    assert(at + 1 == all || servers[at + 1]._a.ipv6.scope_id == link.scope_id);
+
+    size_t held()
+    {
+        size_t n;
+        foreach (ref s; _ra_dns)
+            n += s.iface.get is link && s.live(getTime());
+        return n;
+    }
+    size_t kept = held();
+    assert(kept);
+    slaac_update(stack, getTime());
+    slaac_iface_state(link).ra_seen = true;
+    link.plugged(false);
+    assert(ra_dns_servers(servers[]) == all - kept);
+    on_router_advert(stack, ip, message[], link);
+    assert(!held(), "one that arrives late, after the link went down, doesn't count");
+    link.plugged(true);
+    assert(!held(), "only a new advertisement brings them back");
+    slaac_update(stack, getTime());
+    assert(!slaac_iface_state(link).ra_seen, "so ask for one");
+
+    message[20 .. 24] = 0xFF;
+    on_router_advert(stack, ip, message[], link);
+    foreach (ref s; _ra_dns)
+        assert(s.iface.get !is link || s.expires == no_expiry);
+    assert(held() == kept);
+    message[20 .. 24] = 0;
+    on_router_advert(stack, ip, message[], link);
+    assert(!held());
+
+    message[23] = 60;
+    foreach (ubyte units; 1 .. 12)
+    {
+        ra_dns(link, message[16 .. 16 + units * 8], getTime());
+        assert((held() != 0) == (units >= 3 && units % 2));
+        drop_ra_dns(link);
+    }
 }
