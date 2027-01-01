@@ -804,11 +804,11 @@ public:
         return _history.read(format, from_index, max_records);
     }
 
-    // a held series' record holding at t (its first if t precedes them all), an event series' first at or after t; ulong.max = nothing retained
+    // a held series' record holding at t (its first if t precedes them all), an event series' first at or after t; the head = nothing retained
     ulong index_for_time(SysTime t)
     {
         if (!_history || !_history.buckets.length)
-            return ulong.max;
+            return record_count;
         size_t lo = 0, hi = _history.buckets.length;
         while (lo < hi)
         {
