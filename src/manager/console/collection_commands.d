@@ -177,12 +177,9 @@ CommandState collection_remove_exec(ref Command, Session session, Scope* _scope,
         return null;
     }
 
-    BaseObject item = _scope.collection.get(args[0].asString());
+    BaseObject item = find_item(session, _scope.collection, args[0].asString());
     if (!item)
-    {
-        session.write_line("No such item: ", args[0].asString());
         return null;
-    }
 
     item.destroy();
     g_app.config_dirty = true;
@@ -262,12 +259,9 @@ CommandState collection_set_exec(ref Command, Session session, Scope* _scope, co
         return null;
     }
 
-    BaseObject item = collection.get(args[0].asString());
+    BaseObject item = find_item(session, collection, args[0].asString());
     if (!item)
-    {
-        session.write_line("No item '", args[0].asString(), '\'');
         return null;
-    }
 
     {
         // one frame for the whole command: element-backed properties coalesce their
@@ -340,9 +334,13 @@ CommandState collection_reset_exec(ref Command, Session session, Scope* _scope, 
     }
 
     // TODO: first arg may not be an item name; it may be a property name applied to all items...
-    BaseObject item = args.length > 0 ? collection.get(args[0].asString()) : null;
-    if (item)
+    if (args.length > 0 && collection.get(args[0].asString()))
+    {
+        BaseObject item = find_item(session, collection, args[0].asString());
+        if (!item)
+            return null;
         reset_item(item, args[1 .. $]);
+    }
     else
     {
         foreach (i; collection.values)
@@ -524,6 +522,15 @@ private:
 }
 
 private:
+
+BaseObject find_item(Session session, BaseCollection collection, const(char)[] name)
+{
+    BaseObject item = collection.get(name);
+    if (item && !is_destroyed(item))
+        return item;
+    session.write_line("No such item: ", name);
+    return null;
+}
 
 void populate_collection_table(ref Table table, BaseCollection collection)
 {

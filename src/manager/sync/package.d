@@ -1028,7 +1028,7 @@ nothrow @nogc:
     void inbound_destroy(SyncPeer from, CID target, uint seq)
     {
         BaseObject obj = get_item(target);
-        if (!obj)
+        if (!obj || is_destroyed(obj))
         {
             if (seq)
                 encoder_for(from._encoder).encode_error(from, seq, "unknown target");
@@ -1163,7 +1163,7 @@ nothrow @nogc:
     void inbound_reset(SyncPeer from, CID target, const(char)[] prop, uint seq)
     {
         BaseObject obj = get_item(target);
-        if (!obj)
+        if (!obj || is_destroyed(obj))
         {
             warn_unknown_cid(from, "reset from '", target);
             if (seq)
