@@ -43,7 +43,7 @@ from the [README](../README.md); outstanding work is in [TODO.md](../TODO.md).
 | Feature | Status | Notes |
 | --- | --- | --- |
 | Ethernet | Working | Linux raw sockets, Windows (npcap), ESP32; OpenWatt ethertype encapsulation for exotic packets over ethernet. |
-| WiFi | Working | Station and access point on Linux (nl80211), Windows (station), ESP32 (station and AP). Link speed and PHY mode reported. Beken BK7231 station is WIP. |
+| WiFi | Working | Station and access point on Linux (nl80211), Windows (station), ESP32 (station and AP). Link speed and PHY mode reported. Station and AP on Beken BK7231N and BK7238; BK7231T station is WIP. |
 | Bridge, VLAN, interface groups | Working | L2 bridging with an address table, 802.1Q VLANs with priority flow, interface groups. |
 | 802.1ag CFM | Working | Unicast loopback ping against third-party gear and a broadcast discovery sweep of OpenWatt stations. |
 | UDP packet interface | Working | Unicast and multi-drop, over IP or a bare MAC (`[mac]:port`), so IP-less builds carry sync and discovery. |
@@ -97,7 +97,8 @@ from the [README](../README.md); outstanding work is in [TODO.md](../TODO.md).
 | Waveshare ESP32-S3-RS485-CAN | Working | The reference industrial gateway board: RS485, CAN, RTC, USB console, AP+STA WiFi. `BOARD=waveshare-esp32-s3-rs485-can`; see [BOARDS.md](BOARDS.md). |
 | SmartEVSE v3.0 | Beta | In-place replacement firmware for the SmartEVSE: EVSE driver, front panel, RS485, setup AP, stock-firmware return path over OTA. `BOARD=smartevse-v30`; see [BOARDS.md](BOARDS.md). |
 | Bouffalo BL808 and BL618 | WIP | Bare-metal D runtime, dual-core IPC, WiFi on the M0 coprocessor. |
-| Beken BK7231N/T | WIP | Switch tier; station associates. |
+| Beken BK7231N, BK7238 | WIP | Switch tier; Wi-Fi station and AP, alone or together. Bluetooth LE on BK7238; scanning only on BK7231N. |
+| Beken BK7231T | WIP | Switch tier; station associates. |
 | Beken BK7258 | WIP | Bare metal on one of the three cores: console, GPIO, PWM, watchdog, a flash filesystem, a Wi-Fi station, access point and monitor on 2.4 GHz, and Bluetooth LE. `BOARD=nicemcu-wb5e`. |
 | Beken BK7239N | WIP | Bare metal: console, GPIO, PWM, watchdog, a flash filesystem, a Wi-Fi station, access point and monitor on 2.4 and 5 GHz, Bluetooth LE and 802.15.4. `BOARD=nicemcu-bw05s`. |
 | STM32 F4, F7, H7 | Alpha | The H7 runs on the DevEBox board (`BOARD=devebox-h7xx-m`): console, a TLSF pool per memory bank with an uncached DMA pool, and ROM DFU recovery from a button or the console. F4 and F7 build but have not run. |

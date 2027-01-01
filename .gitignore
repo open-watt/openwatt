@@ -46,6 +46,7 @@ user.conf
 bin
 obj
 Win32
+.beken-sdk/
 
 db
 charge_car
