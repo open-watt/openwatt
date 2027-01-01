@@ -206,12 +206,11 @@ def report(path, metrics, sha):
     base = rows.get(sha, {})
     print(f"## Firmware sizes against `{sha}`")
     print()
-    if not base:
-        print("This master revision has no ledger row yet. Rerun after the master build publishes it.")
-        print()
     print("| Target | Base flash/RAM | Built flash/RAM | Delta flash/RAM (bytes) |")
     print("| --- | ---: | ---: | ---: |")
-    regressions = []
+    problems = []
+    if not base:
+        problems.append(("warning", "This master revision has no ledger row yet. Rerun after the master build publishes it."))
     for key in TARGETS:
         if key in HOST_TARGETS and key not in metrics:
             continue
@@ -229,12 +228,14 @@ def report(path, metrics, sha):
                 delta += " (toolchain changed)"
         print(table_row([key, size_cell(before, base_limit), size_cell(after, limit), delta]))
         if after != "-" and limit and flash_bytes(after) > limit:
-            if before != "-" and base_limit and flash_bytes(before) <= base_limit:
-                regressions.append(f"{key} exceeds its {limit:,}-byte flash limit. The base image fit.")
-    for regression in regressions:
-        print(f"\n{regression}")
-        print(f"::error::{regression}", file=sys.stderr)
-    return int(bool(regressions))
+            if before == "-":
+                problems.append(("warning", f"{key} exceeds its {limit:,}-byte flash limit. Without a base size, this may be new."))
+            elif base_limit and flash_bytes(before) <= base_limit:
+                problems.append(("error", f"{key} exceeds its {limit:,}-byte flash limit. The base image fit."))
+    for level, problem in problems:
+        print(f"\n{problem}")
+        print(f"::{level}::{problem}", file=sys.stderr)
+    return int(any(level == "error" for level, _ in problems))
 
 
 def measure(key, build_failed, build_log):
