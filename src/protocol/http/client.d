@@ -135,6 +135,26 @@ nothrow @nogc:
         return running ? request : null;
     }
 
+    // Forgets a request, whose handler is not called. False if it was already sent, and so may take effect.
+    bool cancel(HTTPMessage* request)
+    {
+        foreach (i, r; requests[])
+        {
+            if (r !is request)
+                continue;
+            if (i == 0 && _sent)
+            {
+                r.response_handler = null; // its response must still be read
+                _cancelled = true;
+                return false;
+            }
+            requests.remove(i);
+            free(r);
+            return true;
+        }
+        return false;
+    }
+
 
 protected:
 
@@ -154,10 +174,15 @@ protected:
         if (!_stream)
             return CompletionStatus.error;
         if (!_stream.running)
+        {
+            _switched = false;
             return CompletionStatus.continue_;
+        }
         _stream.rx_handler(&stream_rx);
         _stream.subscribe(&stream_state);
         _subscribed = true;
+        if (_switched)
+            warn_switched();
         return CompletionStatus.complete;
     }
 
@@ -167,6 +192,9 @@ protected:
         foreach (request; requests)
             free(request);
         requests.clear();
+        _sent = false;
+        _cancelled = false;
+        _unanswered = false;
         if (_conn.has_remote())
         {
             _conn.stop();
@@ -183,11 +211,27 @@ protected:
         bool sendNext = false;
         // check for request timeouts...
         MonoTime now = getTime();
-        for (size_t i = 0; i < requests.length; )
+        // a handler may add a request, which waits for the next update
+        for (size_t i = 0, count = requests.length; count > 0 && i < requests.length; --count)
         {
             HTTPMessage* r = requests[i];
-            if (now - r.timestamp > _timeout)
+            if (_unanswered || _switched || now - r.timestamp > _timeout)
             {
+                if (i == 0 && _cancelled && !_switched)
+                {
+                    // A late response could be taken for the next request's. A new connection rules that out,
+                    // but restarting a stream we were given may not, so there it must arrive first.
+                    if (_conn.has_remote())
+                    {
+                        restart();
+                        return;
+                    }
+                    if (!_unanswered)
+                        log.warning("a cancelled request is unanswered, and others fail until its response arrives; restart stream '", _stream.name, "' if it does not");
+                    _unanswered = true;
+                    ++i;
+                    continue;
+                }
                 sendNext |= i == 0;
                 HTTPMessage empty;
                 complete_request(i, empty);
@@ -208,6 +252,10 @@ private:
     Duration _timeout = 5.seconds;
     bool _tls;
     bool _dispatching;
+    bool _sent;     // the first of the requests was
+    bool _cancelled; // and then it was cancelled
+    bool _unanswered; // and has timed out
+    bool _switched; // the server left HTTP, on a stream we were given
     bool _subscribed;
 
     HTTPVersion server_version = HTTPVersion.V1_1;
@@ -219,6 +267,7 @@ private:
     {
         detach_stream();
         _stream = null;
+        _switched = false;
     }
 
     void detach_stream()
@@ -236,12 +285,20 @@ private:
     void stream_state(ActiveObject, StateSignal signal)
     {
         if (signal == StateSignal.offline)
+        {
+            _switched = false;
             restart_deferred();
+        }
     }
 
     void stream_rx(Stream stream, const(void)[] data, MonoTime)
     {
-        if (parser.feed(cast(const(ubyte)[])data, stream) != 0 && running)
+        if (_switched || parser.feed(cast(const(ubyte)[])data, stream) == 0 || !running || _switched)
+            return;
+        // what cannot be read does not show that a cancelled request's response is over
+        if (_cancelled && !_conn.has_remote())
+            parser = HTTPParser(&dispatch_message);
+        else
             restart();
     }
 
@@ -249,6 +306,12 @@ private:
     {
         HTTPMessage* request = requests[index];
         requests.remove(index);
+        if (index == 0)
+        {
+            _sent = false;
+            _cancelled = false;
+            _unanswered = false;
+        }
         scope (exit) free(request);
         _dispatching = true;
         scope (exit) _dispatching = false;
@@ -256,8 +319,15 @@ private:
             request.response_handler(response);
     }
 
+    void warn_switched()
+    {
+        log.warning("the server switched to another protocol, and requests fail until stream '", _stream.name, "' is restarted");
+    }
+
     void send_request(ref HTTPMessage request)
     {
+        if (_switched)
+            return; // update() fails it
         Array!char head = format_message_head(request, _conn.host[], body_included(request), request.content.length);
         if (head.empty)
             return;
@@ -267,6 +337,7 @@ private:
             restart();
             return;
         }
+        _sent = true;
 
         version (DebugHTTPMessageFlow)
         {
@@ -280,8 +351,22 @@ private:
         version (DebugHTTPMessageFlow)
             writeDebug("HTTP: response from ", _conn.host, " - ", response.status_code, " (", response.content.length, " bytes)");
 
+        // the server left HTTP, which was not asked for
+        if (response.status_code == 101)
+        {
+            if (!_conn.has_remote())
+            {
+                _switched = true;
+                warn_switched();
+            }
+            return -1;
+        }
+
         if (requests.empty)
             return -1;
+
+        if (response.status_code < 200)
+            return 0; // the response is still to come
 
         bool should_close = requests[0].http_version == HTTPVersion.V1_0 || requests[0].header("Connection") == "close";
 
@@ -336,6 +421,12 @@ unittest
                 client.destroy();
             else
                 client.restart();
+            return 0;
+        }
+        int count(ref const HTTPMessage response)
+        {
+            ++calls;
+            timeout = response.status_code == 0;
             return 0;
         }
         int enqueue(ref const HTTPMessage response)
@@ -421,6 +512,155 @@ unittest
         assert(!client.running && client.requests.empty);
         client.destroy();
         wire.destroy();
+        Collection!HTTPClient().update_all();
+        Collection!Stream().update_all();
+    }
+
+    // on a stream it was given, nothing follows a cancelled request until its response has come, however late
+    static void count_warnings(void* context, scope ref const LogMessage message)
+    {
+        *cast(uint*)context += message.message.findFirst("a cancelled request is unanswered") < message.message.length;
+    }
+
+    foreach (cancel; [true, false])
+    {
+        uint warnings;
+        LogSinkHandle sink = register_log_sink(&count_warnings, &warnings, LogFilter(Severity.warning));
+        scope(exit) unregister_log_sink(sink);
+
+        TestStream wire = Collection!TestStream().alloc("http-cancel-wire");
+        Collection!TestStream().add(wire);
+        wire.activate();
+        HTTPClient client = Collection!HTTPClient().alloc("http-cancel-client");
+        Collection!HTTPClient().add(client);
+        client.stream(wire);
+        Collection!HTTPClient().update_all();
+
+        enum reply = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+        Handler first = Handler(client), second = Handler(client), third = Handler(client), fourth = Handler(client);
+        auto request = client.request(HTTPMethod.GET, "/first", cancel ? &first.count : null);
+        client.request(HTTPMethod.GET, "/second", &second.count);
+        if (cancel)
+            assert(!client.cancel(request));
+        request.timestamp = getSysTime() - 10.seconds;
+        client.update();
+        assert(client.running && wire.running);
+        assert(wire.writes == (cancel ? 1 : 2), "a request without a handler was not cancelled");
+        assert(second.calls == cancel && second.timeout == cancel && warnings == cancel);
+        if (cancel)
+        {
+            client.request(HTTPMethod.GET, "/third", &third.count);
+            client.update();
+            assert(third.calls == 1 && third.timeout && wire.writes == 1 && warnings == 1);
+
+            // neither of these is the response
+            foreach (early; ["HTTP/1.1 103 Early Hints\r\n\r\n", "not HTTP\r\n"])
+            {
+                wire.push(early);
+                client.request(HTTPMethod.GET, "/early", &third.count);
+                assert(client.running && wire.writes == 1);
+                client.update();
+                assert(third.timeout && wire.writes == 1 && warnings == 1);
+            }
+            assert(third.calls == 3);
+
+            wire.push(reply);
+            client.request(HTTPMethod.GET, "/fourth", &fourth.count);
+            assert(client.running && wire.writes == 2 && fourth.calls == 0);
+            wire.push("HTTP/1.1 100 Continue\r\n\r\n");
+            assert(fourth.calls == 0);
+            wire.push(reply);
+            assert(fourth.calls == 1 && !fourth.timeout && first.calls == 0);
+        }
+
+        client.destroy();
+        wire.destroy();
+        Collection!HTTPClient().update_all();
+        Collection!Stream().update_all();
+    }
+
+    // nor does anything follow a switch to another protocol, until the stream restarts
+    foreach (cancel; [true, false])
+    {
+        TestStream wire = Collection!TestStream().alloc("http-switch-wire");
+        Collection!TestStream().add(wire);
+        wire.activate();
+        HTTPClient client = Collection!HTTPClient().alloc("http-switch-client");
+        Collection!HTTPClient().add(client);
+        client.stream(wire);
+        Collection!HTTPClient().update_all();
+
+        enum reply = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+        Handler first = Handler(client), later = Handler(client);
+        auto request = client.request(HTTPMethod.GET, "/first", &first.count);
+        client.request(HTTPMethod.GET, "/second", &later.count);
+        if (cancel)
+            assert(!client.cancel(request));
+        wire.push("HTTP/1.1 101 Switching Protocols\r\n\r\n" ~ reply);
+        wire.push(reply);
+        client.update();
+        assert(first.calls == !cancel && first.timeout == !cancel && later.calls == 1 && later.timeout);
+
+        client.restart();
+        Collection!HTTPClient().update_all();
+        client.request(HTTPMethod.GET, "/third", &later.count);
+        wire.push(reply);
+        assert(client.running && wire.running && wire.writes == 1 && later.calls == 1);
+        client.update();
+        assert(later.calls == 2 && later.timeout);
+
+        wire.restart();
+        foreach (i; 0 .. 2)
+        {
+            Collection!Stream().update_all();
+            Collection!HTTPClient().update_all();
+        }
+        client.request(HTTPMethod.GET, "/fourth", &later.count);
+        wire.push(reply);
+        assert(wire.writes == 2 && later.calls == 3 && !later.timeout);
+
+        // even with nothing outstanding
+        wire.push("HTTP/1.1 101 Switching Protocols\r\n\r\n");
+        client.request(HTTPMethod.GET, "/fifth", &later.count);
+        client.update();
+        assert(client.running && wire.writes == 2 && later.calls == 4 && later.timeout);
+
+        client.destroy();
+        wire.destroy();
+        Collection!HTTPClient().update_all();
+        Collection!Stream().update_all();
+    }
+
+    // a client with its own connection makes a new one
+    {
+        TestStream[2] wires;
+        HTTPClient client = Collection!HTTPClient().alloc("http-reconnect-client");
+        Collection!HTTPClient().add(client);
+        client.remote(StringLit!"http://device");
+        Handler first = Handler(client), second = Handler(client), third = Handler(client);
+        foreach (i, ref wire; wires)
+        {
+            wire = Collection!TestStream().alloc(i ? "http-reconnect-new" : "http-reconnect-old");
+            Collection!TestStream().add(wire);
+            wire.activate();
+            client._conn.attach(client, wire);
+            Collection!HTTPClient().update_all();
+            assert(client.running);
+            if (i == 0)
+            {
+                auto request = client.request(HTTPMethod.GET, "/first", &first.count);
+                client.request(HTTPMethod.GET, "/second", &second.count);
+                assert(!client.cancel(request));
+                request.timestamp = getSysTime() - 10.seconds;
+                client.update();
+                assert(!client.running && client.requests.empty && wire.writes == 1);
+            }
+        }
+        client.request(HTTPMethod.GET, "/third", &third.count);
+        wires[1].push("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        assert(third.calls == 1 && !third.timeout && first.calls == 0 && second.calls == 0);
+
+        client.destroy();
         Collection!HTTPClient().update_all();
         Collection!Stream().update_all();
     }
