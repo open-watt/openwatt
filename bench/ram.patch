@@ -1712,7 +1712,7 @@
 +}
 --- /dev/null
 +++ b/src/driver/wifi_mac/package.d
-@@ -0,0 +1,256 @@
+@@ -0,0 +1,262 @@
 +/// The Wi-Fi functions that the interfaces call. They are urt.driver.wifi's own where the chip runs stations and
 +/// access points itself. For a chip with a bare radio, our MAC stands behind functions of the same names here.
 +module driver.wifi_mac;
@@ -1960,9 +1960,15 @@
 +
 +private:
 +
++version (wifi_sta) enum with_station = true;
++else enum with_station = false;
++version (wifi_ap) enum with_aps = true;
++else enum with_aps = false;
++alias Port = WifiPort!(WifiRadio, with_station, with_aps || !with_station);
++
 +static assert(WifiRadio.access_points == wifi_max_aps && WifiRadio.clients == wifi_max_ap_clients);
-+static assert(__traits(isZeroInit, WifiPort!WifiRadio), "the Wi-Fi state would be stored in the image");
-+__gshared WifiPort!WifiRadio[num_wifi] _ports;
++static assert(__traits(isZeroInit, Port), "the Wi-Fi state would be stored in the image");
++__gshared Port[num_wifi] _ports;
 +
 +bool is_ap_vif(WifiVif vif) pure
 +    => vif >= WifiVif.ap && vif < WifiVif.ap + wifi_max_aps;
@@ -1971,7 +1977,7 @@
 +    => ok ? Result.success : InternalResult.failed;
 --- /dev/null
 +++ b/src/driver/wifi_mac/port.d
-@@ -0,0 +1,1992 @@
+@@ -0,0 +1,2007 @@
 +/// Our own station and access points, for any radio that can send and receive frames.
 +module driver.wifi_mac.port;
 +
@@ -2048,13 +2054,15 @@
 +LinkKind kind_of(uint link) pure
 +    => is_ap(link) ? LinkKind.access_point : link == monitor_link ? LinkKind.monitor : LinkKind.station;
 +
-+/// The state of one radio. What the radio reports waits in a queue until service() runs, so nothing here takes a lock.
-+struct WifiPort(Radio)
++/// The state of one radio. An image without a station or access points leaves that half out. What the radio reports waits in a queue until service() runs, so nothing here takes a lock.
++struct WifiPort(Radio, bool with_station = true, bool with_aps = true)
 +{
 +nothrow @nogc:
 +
 +    static assert(check_radio!Radio);
-+    enum uint all_links = Radio.access_points + 2;
++    static assert(with_station || with_aps);
++    enum uint ap_count = with_aps ? Radio.access_points : 0, max_clients = with_aps ? Radio.clients : 0;
++    enum uint all_links = ap_count + 2;
 +
 +    Radio* radio;
 +    Events events;
@@ -2076,15 +2084,15 @@
 +    WifiRegion region;
 +    MonoTime next_refusal;
 +    bool region_known;
-+    ReorderWindow[no_tid][Radio.clients + 1] windows;
++    ReorderWindow[no_tid][max_clients + 1] windows;
 +    ubyte passing;
 +    bool passing_plain;
 +    ushort sequence;
 +
 +    // Access points, which share the channel and the client table
-+    AccessPoint[Radio.access_points] aps;
-+    Client[Radio.clients] clients;
-+    WpaApStation[Radio.clients] logins;
++    AccessPoint[ap_count] aps;
++    Client[max_clients] clients;
++    WpaApStation[max_clients] logins;
 +    ubyte client_count;     // one above the last client in use
 +    MonoTime next_tick;
 +    ubyte ap_channel, ap_current, serving;
@@ -2118,11 +2126,11 @@
 +    byte[32] found_rssi;
 +    ubyte found_count;
 +
-+    alias Events = EventQueue!(Radio.receive_items, Radio.transmit_slots, Radio.clients);
++    alias Events = EventQueue!(Radio.receive_items, Radio.transmit_slots, max_clients ? max_clients : 1);
 +
 +    bool running() const => ready && radio.running;
-+    bool runs_station() const => opened && (mode == WifiMode.sta || mode == WifiMode.apsta);
-+    bool runs_ap() const => opened && (mode == WifiMode.ap || mode == WifiMode.apsta);
++    bool runs_station() const => with_station && opened && (mode == WifiMode.sta || mode == WifiMode.apsta);
++    bool runs_ap() const => with_aps && opened && (mode == WifiMode.ap || mode == WifiMode.apsta);
 +
 +    bool open(ref Radio hardware, ubyte port, ref const WifiConfig cfg)
 +    {
@@ -2151,6 +2159,7 @@
 +        opened = true;
 +        foreach (uint link, ref mac; macs)
 +            mac = radio.address(link, kind_of(link));
++        static if (with_aps)
 +        foreach (ref ap; aps)
 +        {
 +            ap.max_clients = Radio.default_clients;
@@ -2160,10 +2169,13 @@
 +            ap.authenticator.hooks.install_group_key = &ap_install_group;
 +            ap.authenticator.hooks.handshake_complete = &ap_handshake;
 +        }
-+        supplicant.hooks.send_eapol = &station_send_key;
-+        supplicant.hooks.install_pairwise_key = &station_install_pair;
-+        supplicant.hooks.install_group_key = &station_install_group;
-+        supplicant.hooks.auth_done = &station_handshake;
++        static if (with_station)
++        {
++            supplicant.hooks.send_eapol = &station_send_key;
++            supplicant.hooks.install_pairwise_key = &station_install_pair;
++            supplicant.hooks.install_group_key = &station_install_group;
++            supplicant.hooks.auth_done = &station_handshake;
++        }
 +        return true;
 +    }
 +
@@ -2187,7 +2199,7 @@
 +        if (!runs_ap)
 +            foreach (ref ap; aps)
 +                ap.wanted = false;
-+        if (!runs_station)
++        if (with_station && !runs_station)
 +            abandon();
 +    }
 +
@@ -2326,7 +2338,7 @@
 +            ap.wanted = false;
 +            report_ap(WifiEvent.ap_stopped, i);
 +        }
-+        if (lost_station)
++        if (with_station && lost_station)
 +            disconnected("Radio restarted", 1);
 +        if (station_announced)
 +        {
@@ -2366,9 +2378,20 @@
 +            report(WifiEvent.sta_stopped);
 +        }
 +        step_scan(now);
-+        step_station(now);
++        static if (with_station)
++            step_station(now);
++        static if (with_aps)
++            step_aps(now);
++        step_monitor();
++        step_windows(now);
++        if (failures && now - ready_since > seconds(60))
++            failures = 0;
++    }
++
++    void step_aps(MonoTime now)
++    {
 +        step_keys();
-+        ubyte[Radio.access_points] occupied;
++        ubyte[ap_count] occupied;
 +        foreach (ref client; present)
 +        {
 +            step_client(client, now);
@@ -2391,10 +2414,6 @@
 +                if (ap.beacons_due)
 +                    refresh_beacon(i);
 +        }
-+        step_monitor();
-+        step_windows(now);
-+        if (failures && now - ready_since > seconds(60))
-+            failures = 0;
 +    }
 +
 +    // ---- links ----
@@ -2566,7 +2585,7 @@
 +        // Many beacons can keep a scan from finishing, but what it heard is still enough to join.
 +        if (!ok && !scan_joining)
 +            found_count = 0;
-+        if (scan_joining)
++        if (with_station && scan_joining)
 +            choose();
 +        else if (!cancelled)
 +            report(ok ? WifiEvent.scan_done : WifiEvent.scan_failed);
@@ -3066,7 +3085,7 @@
 +
 +    // Radios with room for many clients mostly have few, so nothing looks beyond the last one.
 +    inout(Client)[] present() inout
-+        => clients[0 .. client_count];
++        => clients[0 .. with_aps ? client_count : 0];
 +
 +    void release(ref Client client)
 +    {
@@ -3405,13 +3424,13 @@
 +            if (auto client = find_client(mac, i))
 +                known = client.evict = true;
 +        }
-+        if (!known && station == Station.connected && bss.bssid == mac)
++        if (with_station && !known && station == Station.connected && bss.bssid == mac)
 +            fail_station("Access point stopped answering");
 +    }
 +
 +    void beacons_lost(uint link)
 +    {
-+        if (link == station_link && station == Station.connected)
++        if (with_station && link == station_link && station == Station.connected)
 +            fail_station("Access point stopped transmitting");
 +    }
 +
@@ -3436,10 +3455,11 @@
 +            }
 +            return;
 +        }
++        static if (with_aps)
 +        foreach (i, ref ap; aps)
 +            if (ap.beacons_due)
 +                handle_ap_management(i, frame);
-+        if (station >= Station.authenticating && station <= Station.connected && frame[10 .. 16] == bss.bssid && frame[16 .. 22] == bss.bssid)
++        if (with_station && station >= Station.authenticating && station <= Station.connected && frame[10 .. 16] == bss.bssid && frame[16 .. 22] == bss.bssid)
 +            handle_station_management(frame);
 +    }
 +
@@ -3449,7 +3469,7 @@
 +            return peer_refused(link, mac);
 +        if (peer >= owners.length)
 +            return;
-+        if (is_ap(link))
++        if (with_aps && is_ap(link))
 +        {
 +            auto client = find_client(mac, ap_of(link));
 +            if (!client)
@@ -3472,9 +3492,9 @@
 +    // The radio has no place left.
 +    void peer_refused(uint link, scope const(ubyte)[] mac)
 +    {
-+        if (link == station_link && station == Station.mapping)
++        if (with_station && link == station_link && station == Station.mapping)
 +            return fail_station("Radio did not accept the access point");
-+        auto client = is_ap(link) ? find_client(mac, ap_of(link)) : null;
++        auto client = with_aps && is_ap(link) ? find_client(mac, ap_of(link)) : null;
 +        if (!client || client.state != ClientState.mapping)
 +            return;
 +        respond(client.ap, client.mac, client.again, 17, 0);
@@ -3498,6 +3518,7 @@
 +
 +    void sent(uint slot, bool acknowledged)
 +    {
++        static if (with_aps)
 +        foreach (ref client; present)
 +        {
 +            if (client.response != slot + 1)
@@ -3555,7 +3576,7 @@
 +        const owner = !info.stranger && info.peer < owners.length ? owners[info.peer] : 0;
 +        if (!owner)
 +        {
-+            if (!info.group && ap_up)
++            if (with_aps && !info.group && ap_up)
 +            {
 +                radio.header(item, original);
 +                turn_away();
@@ -3662,9 +3683,9 @@
 +        // Only the key exchange may arrive unencrypted.
 +        if (frame.length < 14 || (passing_plain && !is_key_frame(frame)))
 +            return;
-+        if (passing)
++        if (with_aps && passing)
 +            receive_client(frame, clients[passing - 1]);
-+        else
++        else if (with_station && !passing)
 +            receive_station(frame);
 +    }
 +
@@ -3706,7 +3727,7 @@
 +    }
 +
 +    import urt.driver.four_address : FourAddress, Route, announcement, is_announcement;
-+    alias Table = FourAddress!(Radio.clients);
++    alias Table = FourAddress!(max_clients ? max_clients : 1);
 +    Table routes;
 +    bool confirmed;
 +    ubyte announcements;
@@ -3860,7 +3881,7 @@
 +            return false;
 +        if (vif == WifiVif.sta)
 +        {
-+            if (station != Station.connected)
++            if (!with_station || station != Station.connected)
 +                return false;
 +            if (station_four && !is_key_frame(frame) && (confirmed || frame[6 .. 12] != macs[station_link]))
 +                return send_four(station_link, bss.bssid[], frame, bss.ability.wmm);
@@ -3868,7 +3889,7 @@
 +                                  bss.ability.wmm ? traffic_class(frame) : 16) >= 0;
 +        }
 +        const ap = cast(ubyte)(vif - WifiVif.ap);
-+        if (ap >= aps.length || !aps[ap].beacons_due)
++        if (!with_aps || ap >= aps.length || !aps[ap].beacons_due)
 +            return false;
 +        if (is_key_frame(frame))
 +            return forward_air(ap, frame, Route(air: true), Table.host);
@@ -4130,7 +4151,7 @@
 +}
 --- /dev/null
 +++ b/src/driver/wifi_mac/testing.d
-@@ -0,0 +1,498 @@
+@@ -0,0 +1,522 @@
 +/// A simulated radio, which is also the smallest complete one, and the tests that run the Wi-Fi MAC on two of them.
 +module driver.wifi_mac.testing;
 +
@@ -4375,31 +4396,43 @@
 +    }
 +
 +    __gshared TestRadio!()[2] test_radios;
-+    __gshared WifiPort!(TestRadio!())[2] test_ports;
++    alias FullPort = WifiPort!(TestRadio!());
++    alias StationPort = WifiPort!(TestRadio!(), true, false);
++    alias ApPort = WifiPort!(TestRadio!(), false, true);
++    template test_port(Port, uint i)
++    {
++        __gshared Port test_port;
++    }
 +    __gshared TestRadio!128[2] crowded_radios;
 +    __gshared WifiPort!(TestRadio!128) crowded_port;
 +    __gshared uint[WifiEvent.max + 1][2] test_events;
 +    __gshared uint[WifiVif.max + 1][2] test_frames;
 +
++}
++
++// An access point and a station, each from a whole port or from one with only its own half.
++version (unittest)
++void exchange(Ap, Sta)() nothrow @nogc
++{
++    alias E = WifiEvent;
++    auto ap = &test_port!(Ap, 0), sta = &test_port!(Sta, 1);
++
 +    void run(uint milliseconds, scope bool delegate() nothrow @nogc until)
 +    {
 +        const end = getTime() + msecs(milliseconds);
 +        while (!until() && getTime() < end)
-+            foreach (ref p; test_ports)
-+                p.service();
++        {
++            ap.service();
++            sta.service();
++        }
 +    }
-+}
 +
-+unittest
-+{
-+    alias E = WifiEvent;
 +    // Without 802.11n and WMM on one side, neither side may use them.
 +    foreach (old; 0 .. 3)
 +    {
-+        auto ap = &test_ports[0], sta = &test_ports[1];
-+        foreach (ubyte i, ref p; test_ports)
++        void prepare(Port)(ref Port p, ubyte i)
 +        {
-+            p = WifiPort!(TestRadio!()).init;
++            p = Port.init;
 +            test_events[i][] = 0;
 +            test_frames[i][] = 0;
 +            auto radio = &test_radios[i];
@@ -4409,8 +4442,10 @@
 +            radio.other = &test_radios[1 - i];
 +            WifiConfig cfg;
 +            cfg.channel = 6;
-+            p.open(*radio, 0, cfg);
++            assert(p.open(*radio, 0, cfg));
 +        }
++        prepare(*ap, 0);
++        prepare(*sta, 1);
 +        ap.on_event = (Wifi, E event, const(void)*) { ++test_events[0][event]; };
 +        sta.on_event = (Wifi, E event, const(void)*) { ++test_events[1][event]; };
 +        ap.on_receive = (Wifi, WifiVif vif, const(ubyte)[]) { ++test_frames[0][vif]; };
@@ -4497,12 +4532,22 @@
 +        run(4000, () => test_events[0][E.ap_stopped] && test_events[1][E.sta_disconnected] >= 3);
 +        assert(test_events[0][E.ap_stopped] == 1 && !ap.aps[0].beacons_due && ap.aps[1].beacons_due);
 +
-+        foreach (ref p; test_ports)
-+        {
-+            p.radio.stop();
-+            p.close();
-+        }
++        ap.radio.stop();
++        ap.close();
++        sta.radio.stop();
++        sta.close();
 +    }
++}
++
++unittest
++{
++    exchange!(FullPort, FullPort)();
++}
++
++unittest
++{
++    exchange!(ApPort, StationPort)();
++    static assert(StationPort.sizeof < FullPort.sizeof);
 +}
 +
 +// Two access points share every place for a client.
