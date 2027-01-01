@@ -1,0 +1,105 @@
+name: Device format test
+on:
+  push:
+    branches: [measure/format-device]
+permissions:
+  contents: read
+env:
+  OLD: 72fccb54 5fce043e
+  NEW: 2c8c507b37ba63cb2bc129cc2d5071df72ae0fa7 997f99d8e3f86464bc2ddfc0cd4f8f16d99fff3a
+jobs:
+  build:
+    name: ${{ matrix.key }} ${{ matrix.version }}
+    runs-on: ${{ matrix.key == 'arm64' && 'ubuntu-24.04-arm' || matrix.key == 'smart-v30' && 'ubuntu-latest' || 'ubuntu-24.04' }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        key: [arm64, bk7231n, smart-v30]
+        version: [OLD, NEW]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          fetch-depth: 10
+          persist-credentials: false
+      - uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ${{ matrix.key == 'smart-v30' && 'ldc-1.42.0' || 'ldc' }}
+      - name: Select the version
+        env:
+          PAIR: ${{ env[matrix.version] }}
+        run: |
+          read -r source urt <<< "$PAIR"
+          git checkout -q "$source" -- src/manager/console/session.d
+          git -C third_party/urt remote add public https://github.com/open-watt/urt.git
+          git -C third_party/urt fetch -q --depth 200 public 997f99d8e3f86464bc2ddfc0cd4f8f16d99fff3a
+          git -C third_party/urt checkout -q --force "$urt"
+          git diff --stat HEAD
+      - if: matrix.key == 'arm64'
+        uses: ./.github/actions/apt-install
+        with:
+          key: mbedtls
+          packages: libmbedtls-dev
+      - if: matrix.key == 'arm64'
+        run: |
+          make -j4 ARCH=arm64 OS=linux COMPILER=ldc CONFIG=release MODULES="fs fs_host shell" | tee build.log
+          grep -oE 'KernelMirror|version=ip_stack' build.log | sort -u
+          mkdir out; cp bin/arm64_linux_release/openwatt out/; file out/openwatt; ldd out/openwatt; sha256sum out/openwatt
+      - if: matrix.key == 'bk7231n'
+        uses: ./.github/actions/setup-cross
+        with:
+          toolchain: arm-none-eabi
+          packages: gcc-arm-none-eabi picolibc-arm-none-eabi python3.12-venv
+      - if: matrix.key == 'bk7231n'
+        uses: ./.github/actions/setup-beken-sdk
+        with:
+          runner-image: ubuntu-24.04
+          sdk-ref: 244bdfe86a1dd4324038814f3ebb8ebb24117dfb
+          uf-ref: 0eff617610cc97e0d134bb8136cebb518a2a403b
+          uf-sha256: de97f124582080a59e2640cf59831fe18562af3779c40325dbd23bd85be5173e
+          packer-version: '4.14.4'
+      - if: matrix.key == 'bk7231n'
+        env:
+          TARGETS: '[{"platform":"bk7231n","upload":"openwatt.bin","ota":"openwatt.rbl"}]'
+          GCC: arm-none-eabi-gcc
+        run: |
+          python3 .github/build_firmware.py
+          mkdir out; cp bin/bk7231n_release/openwatt.{bin,rbl} out/; cp bin/bk7231n_release/openwatt out/openwatt.elf; arm-none-eabi-objdump -d --no-show-raw-insn out/openwatt.elf | xz -T0 -3 > out/asm.xz; arm-none-eabi-nm -S -n out/openwatt.elf > out/nm; ls -l out; sha256sum out/*
+      - if: matrix.key == 'smart-v30'
+        id: esp-idf
+        uses: ./.github/actions/setup-esp-idf
+        with:
+          targets: esp32,esp32s3
+          llc: true
+      - if: matrix.key == 'smart-v30'
+        uses: ./.github/actions/apt-install
+        with:
+          key: ccache-lld
+          packages: ccache lld
+      - if: matrix.key == 'smart-v30'
+        run: echo "CCACHE_DIR=$RUNNER_TEMP/esp-idf-ccache" >> "$GITHUB_ENV"
+      - if: matrix.key == 'smart-v30'
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: esp-idf-objects-v2-none
+          restore-keys: esp-idf-objects-v2-ubuntu24-xtensa-
+      - if: matrix.key == 'smart-v30'
+        env:
+          TARGETS: '[{"platform":"esp32","board":"smartevse-v30","key":"smart-v30"}]'
+          ESP_IDF_LLC: ${{ steps.esp-idf.outputs.llc }}
+          IDF_CCACHE_ENABLE: 1
+          CCACHE_BASEDIR: ${{ github.workspace }}
+          CCACHE_COMPILERCHECK: content
+        run: |
+          [ -n "$ESP_IDF_LLC" ] || unset ESP_IDF_LLC
+          python3 .github/build_firmware.py
+          elf=$(find obj bin -name openwatt.elf -size +100k | head -1)
+          tool() { command -v "xtensa-esp-elf-$1" || find ~/.espressif -name "xtensa-esp-elf-$1" -type f | head -1; }
+          mkdir out; "$(tool objdump)" -d --no-show-raw-insn "$elf" | xz -T0 -3 > out/asm.xz; "$(tool nm)" -S -n "$elf" > out/nm
+      - uses: actions/upload-artifact@v6
+        with:
+          name: device-${{ matrix.key }}-${{ matrix.version }}
+          path: out
+          if-no-files-found: error
