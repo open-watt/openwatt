@@ -22,6 +22,7 @@ import router.iface.packet;
 import router.stream;
 
 //version = DebugTWCMaster;
+version = SerialCheck; // chargers have sent junk serial numbers: believe one only when it repeats, and log what they send
 
 nothrow @nogc:
 
@@ -55,10 +56,9 @@ nothrow @nogc:
     struct Charger
     {
     nothrow @nogc:
-        String name;
         ObjectRef!TeslaTWCBinding binding;
         SysTime link_ready_at;
-        uint lifetime_energy;
+        ulong lifetime_energy; // Wh
 
         ushort id;
         ushort allocation;
@@ -69,28 +69,31 @@ nothrow @nogc:
         ushort target_current;
         ushort charge_current_target;
         ushort current;
-        ushort voltage1;
-        ushort voltage2;
-        ushort voltage3;
         ushort total_power;
-        ushort power1;
-        ushort power2;
-        ushort power3;
+        ushort[3] voltage;
+        ushort[3] power;
 
         ubyte req_seq;
-        ubyte heartbeat_sent;
-        ubyte heartbeat_received;
+        bool unanswered; // the last heartbeat we sent
         TWCState state;
+        ChargerState status;
         ubyte flags; // 1 = state, 2 = charge info, 4 = sn, 10 = connected, 20/40/80 = vin parts
         ubyte vin_attempts;
-        ubyte verify_zero_count;
-        bool verify_presence;
+        ubyte verify_polls; // empty VIN1 replies still needed to believe the car has gone
 
         char[11] serial_number;
+        version (SerialCheck)
+        {
+            char[11] last_serial;
+            bool serial_seen;
+        }
         char[17] vin;
 
         enum ushort min_current = 500;
         enum ubyte measured_current_flag = 8;
+
+        const(char)[] name() const
+            => tformat("twc_{0,04x}", id);
 
         ushort demand() const pure
         {
@@ -108,32 +111,25 @@ nothrow @nogc:
                 reserved_current = max(reserved_current, max(accepted, measured));
         }
 
-        ChargerState charger_state() const pure
+        void set_state(TWCState value, ushort accepted) pure
         {
-            switch (state)
-            {
-                case TWCState.Ready:
-                    // it seems that if the charger is reporting a current, a car is connected
-                    if (charge_current_target > 0)
-                        return ChargerState.stopped;
-                    return ChargerState.idle; // not sure if it's possible that the car is plugged in?
-                case TWCState.Charging:
-                case TWCState.RaisingCurrent:
-                case TWCState.LoweringCurrent:
-                case TWCState.LimitCurrent:
-                case TWCState._A:
-                    return ChargerState.charging;
-                case TWCState.PluggedIn_DoNotCharge:
-                case TWCState.StartingToCharge:
-                case TWCState.Busy: // ???? what is this?
-                    return ChargerState.stopped;
-                case TWCState.PluggedIn_ChargeScheduled:
-                    return ChargerState.scheduled;
-                case TWCState.Error:
-                    return ChargerState.error;
-                default:
-                    return ChargerState.unknown;
-            }
+            static immutable ChargerState[TWCState.max + 1] states = () {
+                ChargerState[TWCState.max + 1] r;
+                with (TWCState)
+                {
+                    r[Ready] = ChargerState.idle; // not sure if it's possible that the car is plugged in?
+                    r[Charging] = r[RaisingCurrent] = r[LoweringCurrent] = r[LimitCurrent] = r[_A] = ChargerState.charging;
+                    r[PluggedIn_DoNotCharge] = r[StartingToCharge] = ChargerState.stopped;
+                    r[Busy] = ChargerState.stopped; // ???? what is this?
+                    r[PluggedIn_ChargeScheduled] = ChargerState.scheduled;
+                    r[Error] = ChargerState.error;
+                }
+                return r;
+            }();
+
+            state = value;
+            // it seems that if the charger is reporting a current, a car is connected
+            status = value == TWCState.Ready && accepted ? ChargerState.stopped : states[value];
         }
     }
 
@@ -287,18 +283,7 @@ protected:
     override CompletionStatus shutdown()
     {
         g_app.cancel(&tick);
-        if (_subscribed)
-        {
-            _iface.unsubscribe(&incoming_packet);
-            _iface.unsubscribe(&iface_state_change);
-            _subscribed = false;
-        }
-        if (_stream)
-        {
-            if (BaseInterface i = _iface.get)
-                i.destroy();
-            _iface = null;
-        }
+        close_iface();
         return CompletionStatus.complete;
     }
 
@@ -390,10 +375,8 @@ private:
         => 5.seconds + takeover_timeout - takeover_silence;
 
     // only the stream-mode interface is ours to destroy; a user's is merely released
-    void release_iface()
+    void close_iface()
     {
-        release_bindings();
-        _chargers.clear();
         if (_subscribed)
         {
             _iface.unsubscribe(&incoming_packet);
@@ -404,7 +387,15 @@ private:
         {
             if (BaseInterface i = _iface.get)
                 i.destroy();
+            _iface = null;
         }
+    }
+
+    void release_iface()
+    {
+        release_bindings();
+        _chargers.clear();
+        close_iface();
         _iface = null;
         _stream = null;
         _other_master = 0;
@@ -430,7 +421,6 @@ private:
     {
         Charger* c = &_chargers.pushBack();
         c.id = slave_id;
-        c.name = tformat("twc_{0,04x}", slave_id).make_string();
         c.target_current = ushort.max;
         return c;
     }
@@ -438,7 +428,7 @@ private:
     Charger* discover(ushort slave_id)
     {
         Charger* c = add_charger(slave_id);
-        log.info("discovered charger '", c.name[], "' on bus");
+        log.info("discovered charger '", c.name, "' on bus");
         if (running)
             spawn_binding(*c);
         return c;
@@ -452,17 +442,17 @@ private:
                 return;
         }
 
-        c.name = Collection!TeslaTWCBinding().generate_name(c.name[]).make_string();
-        TeslaTWCBinding b = Collection!TeslaTWCBinding().alloc(c.name[], ObjectFlags.dynamic);
+        String name = Collection!TeslaTWCBinding().generate_name(c.name).make_string();
+        TeslaTWCBinding b = Collection!TeslaTWCBinding().alloc(name[], ObjectFlags.dynamic);
         if (b)
         {
             b.master = this;
             b.slave_id = c.id;
-            b.device = c.name;
+            b.device = name.move;
             Collection!TeslaTWCBinding().add(b);
         }
         else
-            log.error("could not spawn binding for charger '", c.name[], "'");
+            log.error("could not spawn binding for charger '", name[], "'");
     }
 
     void set_role(BusRole role)
@@ -554,14 +544,15 @@ private:
             write_status();
         }
 
+        take_turn();
+    }
+
+    // one message goes out every tick
+    void take_turn()
+    {
         if (_round_robin_index < 0)
         {
-            ubyte[15] message = 0;
-            message[0..2] = ushort(++_round_robin_index <= -5 ? 0xFCE1 : 0xFBE2).nativeToBigEndian;
-            message[2..4] = _id_on_bus.nativeToBigEndian;
-            message[4] = _sig;
-            send_twc_message(TWCFrame.broadcast, message[]);
-
+            send_twc_message(TWCFrame.broadcast, ++_round_robin_index <= -5 ? TWCMessageType.MasterLinkReady1 : TWCMessageType.MasterLinkReady2, cast(ushort)(_sig << 8));
             return;
         }
 
@@ -572,92 +563,83 @@ private:
         if (_round_robin_index >= _chargers.length)
             _round_robin_index = 0;
 
-        if (c.heartbeat_received != c.heartbeat_sent)
-            c.req_seq = 0; // send heartbeats until the device responds
+        // send heartbeats until the device responds
+        if (c.unanswered)
+            c.req_seq = 0;
 
-        ubyte[15] message = 0;
-        message[2..4] = _id_on_bus.nativeToBigEndian;
-        message[4..6] = c.id.nativeToBigEndian;
-
-        if ((c.req_seq & 1) == 0)
+        if (c.req_seq & 1)
         {
-            if (c.heartbeat_sent - c.heartbeat_received >= 20)
-            {
-                debug writeDebug("Charger ", c.name, " not responding");
-                c.heartbeat_sent = 0;
-                c.heartbeat_received = 0;
-                c.req_seq = 0;
-            }
-
-            version (DebugTWCMaster)
-                writeDebugf("Charger {0}({1,04x}) - SN: {2}\n   {3}/{4}/{5}V  {6}A({7}A)  {8}W - {9}\n   VIN {10}", c.name, c.id, c.serial_number[], c.voltage1, c.voltage2, c.voltage3, cast(float)c.current/100, cast(float)c.offered_current / 100, c.total_power, c.charger_state(), c.vin[]);
-
-            message[0..2] = ushort(0xFBE0).nativeToBigEndian;
-
-            ushort offer = next_offer(*c);
-            if (offer >= Charger.min_current && (offer != c.offered_current || offer != c.charge_current_target || c.state == TWCState.StartingToCharge))
-            {
-                message[6] = c.state == TWCState.StartingToCharge ? TWCState.StartingToCharge :
-                    c.charger_state == ChargerState.charging ? TWCState.LimitCurrent : TWCState.Busy;
-                message[7..9] = offer.nativeToBigEndian;
-            }
-
-            ++c.heartbeat_sent;
-            ++c.req_seq;
-        }
-        else
-        {
-            __gshared static ushort[5] reqs = [0xFBEB, 0xFBED, 0xFBEE, 0xFBEF, 0xFBF1];
-
-            byte item = c.req_seq >> 1;
-
-            if (item == 1)
-            {
-                if (c.flags & 4)
-                    ++item;
-            }
-            if (item >= 2 && c.verify_presence)
-                item = 2; // re-poll VIN1 to confirm the car is still plugged in
-            else if (item >= 2 && ((c.flags & 0x10) == 0 || (c.flags & 0xF0) == 0xF0 || c.vin_attempts >= 10))
-                item = 0;
-            else
-            {
-                if (item == 2 && (c.flags & 0xF0) > 0x10)
-                    ++item;
-                if (item == 3 && (c.flags & 0xF0) > 0x30)
-                    ++item;
-            }
-
-
-            message[0..2] = reqs[item].nativeToBigEndian;
-            if (++item >= 5)
-                item = 0;
-
-            c.req_seq = cast(ubyte)(item << 1);
+            send_twc_message(c.id, next_request(*c), c.id);
+            return;
         }
 
-        ushort previous_offer = c.offered_current;
-        ushort previous_reservation = c.reserved_current;
-        bool offered = message[6] && (c.req_seq & 1);
-        if (offered)
+        version (DebugTWCMaster)
+            writeDebugf("Charger {0} - SN: {1}\n   {2}/{3}/{4}V  {5}A({6}A)  {7}W - {8}\n   VIN {9}", c.name, c.serial_number[], c.voltage[0], c.voltage[1], c.voltage[2], cast(float)c.current/100, cast(float)c.offered_current / 100, c.total_power, c.status, c.vin[]);
+
+        c.unanswered = true;
+        ++c.req_seq;
+
+        ushort offer = next_offer(*c);
+        if (offer < Charger.min_current || (offer == c.offered_current && offer == c.charge_current_target && c.state != TWCState.StartingToCharge))
         {
-            c.offered_current = message[7..9].bigEndianToNative!ushort;
-            c.reserved_current = max(c.reserved_current, c.offered_current);
+            send_twc_message(c.id, TWCMessageType.MasterHeartbeat, c.id);
+            return;
         }
-        if (send_twc_message(c.id, message[]) < 0)
-        {
-            c.offered_current = previous_offer;
-            c.reserved_current = previous_reservation;
-        }
-        else if (offered)
-        {
-            if (TeslaTWCBinding binding = c.binding.get)
-                binding.push_samples(*c, TeslaTWCBinding.Push.offer);
-        }
+
+        TWCState command = c.state == TWCState.StartingToCharge ? TWCState.StartingToCharge :
+            c.status == ChargerState.charging ? TWCState.LimitCurrent : TWCState.Busy;
+        if (send_twc_message(c.id, TWCMessageType.MasterHeartbeat, c.id, command, offer) >= 0)
+            record_offer(*c, offer);
     }
 
-    int send_twc_message(ushort dst, const(void)[] message)
+    // requests take turns with heartbeats; req_seq holds the step of the cycle in its upper bits
+    TWCMessageType next_request(ref Charger c)
     {
+        static immutable TWCMessageType[5] requests = [
+            TWCMessageType.ReqChargeInfo, TWCMessageType.ReqTWCSerialNumber,
+            TWCMessageType.ReqVIN1, TWCMessageType.ReqVIN2, TWCMessageType.ReqVIN3
+        ];
+
+        uint step = c.req_seq >> 1;
+        if (step == 1 && (c.flags & 4))
+            step = 2;
+        uint request = step;
+        if (step >= 2)
+        {
+            if (c.verify_polls)
+                request = step = 2; // re-poll VIN1 to confirm the car is still plugged in
+            else if ((c.flags & 0x10) == 0 || (c.flags & 0xE0) == 0xE0 || c.vin_attempts >= 10)
+                request = step = 0;
+            else
+            {
+                // the first part still missing, so a lost reply is asked for again
+                request = 2;
+                while (c.flags & (0x08 << request))
+                    ++request;
+            }
+        }
+        c.req_seq = step == 4 ? 0 : cast(ubyte)(step + 1 << 1);
+        return requests[request];
+    }
+
+    void record_offer(ref Charger c, ushort offer)
+    {
+        c.offered_current = offer;
+        c.reserved_current = max(c.reserved_current, offer);
+        if (TeslaTWCBinding binding = c.binding.get)
+            binding.push_samples(c, TeslaTWCBinding.Push.offer);
+    }
+
+    // link ready carries our signature where the others carry the receiver
+    int send_twc_message(ushort dst, TWCMessageType type, ushort receiver, TWCState command = TWCState.Ready, ushort current = 0)
+    {
+        ubyte[15] message = 0;
+        message[0..2] = (cast(ushort)type).nativeToBigEndian;
+        message[2..4] = _id_on_bus.nativeToBigEndian;
+        message[4..6] = receiver.nativeToBigEndian;
+        message[6] = command;
+        message[7..9] = current.nativeToBigEndian;
+
         _last_tx = getTime();
         StackPacket p;
         ref TWCFrame twc = p.init!TWCFrame(message[]);
@@ -676,11 +658,11 @@ private:
     {
         ref const twc = p.hdr!TWCFrame;
 
-        TWCMessage msg;
-        if (!parse_twc_message(cast(ubyte[])p.data, msg))
+        TWCMessage msg = TWCMessage(cast(const(ubyte)[])p.data);
+        if (!msg.valid)
             return;
 
-        if (is_master_message(msg.type))
+        if (msg.from_master)
         {
             if (msg.sender == _id_on_bus)
             {
@@ -706,14 +688,9 @@ private:
                 set_role(BusRole.standby);
                 write_status();
             }
-            if (_role != BusRole.active && msg.type == TWCMessageType.MasterHeartbeat && msg.heartbeat.current >= Charger.min_current)
+            if (_role != BusRole.active && msg.type == TWCMessageType.MasterHeartbeat && msg.offered_current >= Charger.min_current)
                 if (Charger* c = find_charger(msg.receiver))
-                {
-                    c.offered_current = msg.heartbeat.current;
-                    c.reserved_current = max(c.reserved_current, c.offered_current);
-                    if (TeslaTWCBinding binding = c.binding.get)
-                        binding.push_samples(*c, TeslaTWCBinding.Push.offer);
-                }
+                    record_offer(*c, msg.offered_current);
             return;
         }
 
@@ -739,95 +716,51 @@ private:
                     // always refresh: with optimistic adoption this may arrive while we're
                     // already heartbeating (slave rebooted, or first contact after our boot)
                     slave.link_ready_at = cast(SysTime)p.creation_time;
-                    slave.device_max_current = msg.link_ready.amps;
+                    slave.device_max_current = msg.max_current;
                     if (slave.target_current == ushort.max)
                         slave.target_current = slave.device_max_current;
                     changed |= TeslaTWCBinding.Push.link_ready;
                     break;
                 case TWCMessageType.ChargeInfo:
-                    slave.lifetime_energy = msg.charge_info.lifetime_energy;
-                    slave.voltage1 = msg.charge_info.voltage1;
-                    slave.voltage2 = msg.charge_info.voltage2;
-                    slave.voltage3 = msg.charge_info.voltage3;
+                    slave.lifetime_energy = msg.lifetime_energy * 1000UL;
                     // ChargeInfo supplies a 500mA-resolution reading even before a heartbeat measures current.
-                    ushort current = slave.current;
                     if (!(slave.flags & Charger.measured_current_flag))
                     {
-                        current = cast(ushort)(msg.charge_info.current * 50);
-                        slave.current = current;
+                        slave.current = msg.coarse_current;
                         changed |= TeslaTWCBinding.Push.current;
                     }
-                    slave.power1 = cast(ushort)(slave.voltage1 * current / 100);
-                    slave.power2 = cast(ushort)(slave.voltage2 * current / 100);
-                    slave.power3 = cast(ushort)(slave.voltage3 * current / 100);
-                    slave.total_power = cast(ushort)(slave.power1 + slave.power2 + slave.power3);
+                    slave.total_power = 0;
+                    foreach (i; 0 .. 3)
+                    {
+                        slave.voltage[i] = msg.voltage(i);
+                        slave.power[i] = cast(ushort)(slave.voltage[i] * slave.current / 100);
+                        slave.total_power += slave.power[i];
+                    }
                     slave.flags |= 0x2;
                     changed |= TeslaTWCBinding.Push.charge_info;
                     break;
-                case TWCMessageType._FDEC:
-                    break;
                 case TWCMessageType.TWCSerialNumber:
-                    slave.serial_number[0..11] = msg.sn[0..11];
+                    version (SerialCheck)
+                    {
+                        if (!slave.serial_seen || slave.last_serial[] != msg.serial_number)
+                        {
+                            slave.serial_seen = true;
+                            slave.last_serial[] = msg.serial_number;
+                            log.info("charger '", slave.name, "' sent a new serial number: [ ", cast(const(void)[])msg.data, " ]");
+                            break;
+                        }
+                    }
+                    // a blank or garbled one is asked for again, and never replaces a good one
+                    if (!msg.has_serial_number)
+                        break;
+                    slave.serial_number[] = msg.serial_number;
                     slave.flags |= 0x4;
                     changed |= TeslaTWCBinding.Push.serial;
                     break;
                 case TWCMessageType.VIN1:
-                    if (slave.verify_presence)
-                    {
-                        if (*cast(uint*)msg.vin.ptr == 0)
-                        {
-                            if (++slave.verify_zero_count >= 3)
-                            {
-                                debug writeDebug("Car disconnected from ", slave.name);
-                                slave.flags &= 0xF;
-                                slave.vin[] = 0;
-                                slave.vin_attempts = 0;
-                                slave.verify_presence = false;
-                                slave.verify_zero_count = 0;
-                            }
-                        }
-                        else
-                        {
-                            if (slave.vin[0..7] != msg.vin[])
-                            {
-                                // a different car since we last looked; recollect the rest
-                                slave.vin[0..7] = msg.vin[];
-                                slave.flags = cast(ubyte)((slave.flags | 0x20) & ~0xC0);
-                                slave.vin_attempts = 0;
-                            }
-                            slave.verify_presence = false;
-                            slave.verify_zero_count = 0;
-                        }
-                        break;
-                    }
-                    slave.vin[0..7] = msg.vin[];
-                    if (*cast(uint*)msg.vin.ptr == 0)
-                    {
-                        ++slave.vin_attempts;
-                        slave.req_seq = 0;
-                    }
-                    else
-                        slave.flags |= 0x20;
-                    break;
                 case TWCMessageType.VIN2:
-                    slave.vin[7..14] = msg.vin[];
-                    if (*cast(uint*)msg.vin.ptr == 0)
-                    {
-                        ++slave.vin_attempts;
-                        slave.req_seq = 0;
-                    }
-                    else
-                        slave.flags |= 0x40;
-                    break;
                 case TWCMessageType.VIN3:
-                    slave.vin[14..17] = msg.vin[0..3];
-                    if (*cast(uint*)msg.vin.ptr == 0)
-                    {
-                        ++slave.vin_attempts;
-                        slave.req_seq = 0;
-                    }
-                    else
-                        slave.flags |= 0x80;
+                    receive_vin(*slave, msg);
                     break;
                 default:
                     break;
@@ -836,13 +769,14 @@ private:
         // in standby, snooping the slaves' replies to the active master keeps the model fresh
         else if (msg.type == TWCMessageType.SlaveHeartbeat && (twc.dst == _id_on_bus || (_role != BusRole.active && twc.dst == _other_master)))
         {
-            slave.state = msg.heartbeat.state;
+            ushort accepted = msg.accepted_current;
+            slave.set_state(msg.state, accepted);
             if (_role != BusRole.active && !slave.offered_current)
-                slave.offered_current = msg.heartbeat.current;
-            slave.acknowledge(msg.heartbeat.current, msg.heartbeat.current_in_use);
-            if (msg.heartbeat.has_current)
+                slave.offered_current = accepted;
+            slave.acknowledge(accepted, msg.measured_current);
+            if (msg.has_accepted_current)
                 changed |= TeslaTWCBinding.Push.accepted;
-            if (msg.heartbeat.has_current_in_use)
+            if (msg.has_measured_current)
             {
                 slave.flags |= Charger.measured_current_flag;
                 changed |= TeslaTWCBinding.Push.current;
@@ -853,22 +787,15 @@ private:
             slave.flags |= 0x1;
 
             // Ready+0A also describes a sleeping car; confirm unplugging with VIN re-polls.
-            if (msg.heartbeat.state == TWCState.Ready && msg.heartbeat.current == 0)
+            if (msg.state == TWCState.Ready && accepted == 0)
             {
                 if (slave.flags & 0xE0)
                 {
-                    if (!slave.verify_presence)
-                    {
-                        slave.verify_presence = true;
-                        slave.verify_zero_count = 0;
-                    }
+                    if (!slave.verify_polls)
+                        slave.verify_polls = 3;
                 }
                 else if (slave.flags & 0x10)
-                {
-                    debug writeDebug("Car disconnected from ", slave.name);
-                    slave.flags &= 0xF;
-                    slave.vin_attempts = 0;
-                }
+                    car_disconnected(*slave);
             }
             else
             {
@@ -876,19 +803,10 @@ private:
                     writeDebug("Car connected to ", slave.name);
 
                 slave.flags |= 0x10;
-                if (slave.verify_presence)
-                {
-                    slave.verify_presence = false;
-                    slave.verify_zero_count = 0;
-                }
+                slave.verify_polls = 0;
             }
 
-            slave.heartbeat_received = slave.heartbeat_sent;
-            if (slave.heartbeat_received >= 128)
-            {
-                slave.heartbeat_sent -= slave.heartbeat_received;
-                slave.heartbeat_received = 0;
-            }
+            slave.unanswered = false;
             changed |= TeslaTWCBinding.Push.heartbeat;
         }
 
@@ -900,6 +818,47 @@ private:
         if (changed)
             if (TeslaTWCBinding binding = slave.binding.get)
                 binding.push_samples(*slave, changed);
+    }
+
+    static void receive_vin(ref Charger c, ref const TWCMessage msg)
+    {
+        uint part = msg.type == TWCMessageType.VIN3 ? 2 : msg.type - TWCMessageType.VIN1;
+        bool present = msg.has_vin;
+        const(char)[] text = msg.vin;
+        char[] stored = c.vin[part * 7 .. part * 7 + text.length];
+
+        if (part == 0 && c.verify_polls)
+        {
+            if (!present)
+            {
+                if (--c.verify_polls == 0)
+                    car_disconnected(c);
+                return;
+            }
+            c.verify_polls = 0;
+            if (stored[] == text[])
+                return;
+            // a different car since we last looked; recollect the rest
+            c.flags &= 0x1F;
+            c.vin_attempts = 0;
+        }
+
+        stored[] = text[];
+        if (present)
+            c.flags |= 0x20 << part;
+        else
+        {
+            ++c.vin_attempts;
+            c.req_seq = 0;
+        }
+    }
+
+    static void car_disconnected(ref Charger c)
+    {
+        debug writeDebug("Car disconnected from ", c.name);
+        c.flags &= 0xF;
+        c.vin[] = 0;
+        c.vin_attempts = 0;
     }
 }
 
@@ -1059,7 +1018,7 @@ unittest
     Collection!TeslaTWCMaster().add(other);
     other.discover(125);
     other.start();
-    assert(other.find_charger(125).name == "twc_007d1");
+    assert(Collection!TeslaTWCBinding().get("twc_007d1").slave_id == 125);
     assert(Collection!TeslaTWCBinding().get("twc_007d1").device == "twc_007d1");
     other.stop();
     binding.master = other;
@@ -1139,4 +1098,320 @@ unittest
         }
         assert(total <= budget);
     }
+}
+
+unittest
+{
+    import urt.mem : alloc;
+
+    static final class TestInterface : BaseInterface
+    {
+        enum type_name = "twc-wire-test-interface";
+    nothrow @nogc:
+
+        ~this() {}
+        ubyte[32] sent;
+        size_t sent_length;
+        ushort sent_to;
+        bool refuse;
+
+        this(CID id, ObjectFlags flags = ObjectFlags.none) { super(collection_type_info!TestInterface, id, flags); }
+        void start() { set_state(State.running); }
+        override CompletionStatus startup() => CompletionStatus.complete;
+        override int transmit(Packet* packet, MessageCallback callback = null, const(QueuePolicy)* queue_policy = null)
+        {
+            sent_length = packet.length;
+            sent[0 .. packet.length] = cast(const(ubyte)[])packet.data;
+            sent_to = packet.hdr!TWCFrame.dst;
+            packet_free(packet);
+            return refuse ? -1 : 0;
+        }
+    }
+
+    static final class TestMaster : TeslaTWCMaster
+    {
+    nothrow @nogc:
+
+        ~this() {}
+        TestInterface bus;
+
+        this(CID id) { super(id); }
+        void start() { set_state(State.running); }
+        override CompletionStatus shutdown() => CompletionStatus.complete;
+
+        bool sends(scope const(ubyte)[] expected, ushort to)
+        {
+            bus.sent_length = 0;
+            take_turn();
+            return bus.sent[0 .. bus.sent_length] == expected && bus.sent_to == to;
+        }
+
+        void receive(TWCMessageType type, scope const(ubyte)[] payload, ushort to = TWCFrame.broadcast)
+        {
+            ubyte[19] message = 0;
+            message[0 .. 2] = (cast(ushort)type).nativeToBigEndian;
+            message[2 .. 4] = ushort(0x1234).nativeToBigEndian;
+            message[4 .. 4 + payload.length] = payload[];
+            StackPacket packet;
+            ref TWCFrame frame = packet.init!TWCFrame(message[]);
+            frame.src = 0x1234;
+            frame.dst = to;
+            incoming_packet(&packet.packet, bus, PacketDirection.incoming, null);
+        }
+
+        void reply(TWCState state, ushort accepted = 0, ushort measured = 0)
+        {
+            ubyte[7] payload;
+            payload[0 .. 2] = _id_on_bus.nativeToBigEndian;
+            payload[2] = state;
+            payload[3 .. 5] = accepted.nativeToBigEndian;
+            payload[5 .. 7] = measured.nativeToBigEndian;
+            receive(TWCMessageType.SlaveHeartbeat, payload[], _id_on_bus);
+        }
+
+        // a heartbeat, its reply, and the request which follows
+        bool requests(TWCMessageType type, TWCState state, ushort accepted = 0, ushort measured = 0)
+        {
+            take_turn();
+            if (bus.sent[0] != 0xFB || bus.sent[1] != 0xE0)
+                return false;
+            reply(state, accepted, measured);
+            ubyte[15] expected = 0;
+            expected[0 .. 2] = (cast(ushort)type).nativeToBigEndian;
+            expected[2 .. 4] = _id_on_bus.nativeToBigEndian;
+            expected[4 .. 6] = ushort(0x1234).nativeToBigEndian;
+            return sends(expected[], 0x1234);
+        }
+
+        void receive_vin(TWCMessageType type, string text)
+            => receive(type, cast(const(ubyte)[])text);
+
+        void receive_serial(string text)
+        {
+            version (SerialCheck)
+                receive(TWCMessageType.TWCSerialNumber, cast(const(ubyte)[])text);
+            receive(TWCMessageType.TWCSerialNumber, cast(const(ubyte)[])text);
+        }
+    }
+
+    TestInterface bus = Collection!TestInterface().alloc("twc-wire-test-interface");
+    Collection!TestInterface().add(bus);
+    bus.start();
+    TestMaster master = alloc!TestMaster(Collection!TeslaTWCMaster().allocate_id("twc-wire-test-master"));
+    Collection!TeslaTWCMaster().add(master);
+    master.iface = bus;
+    master.bus = bus;
+    master.start();
+    master._id_on_bus = 0x7701;
+    master._sig = 0x5A;
+    master._role = TeslaTWCMaster.BusRole.active;
+    master._round_robin_index = -10;
+
+    foreach (i; 0 .. 10)
+    {
+        ubyte[15] link_ready = [0xFC, 0xE1, 0x77, 0x01, 0x5A, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        if (i >= 5)
+            link_ready[0 .. 2] = ushort(0xFBE2).nativeToBigEndian;
+        assert(master.sends(link_ready[], TWCFrame.broadcast));
+    }
+    assert(master.sends(null, TWCFrame.broadcast));
+
+    with (TWCMessageType) with (TWCState)
+    {
+        master.add_charger(0x1234);
+        TeslaTWCMaster.Charger* c = master.find_charger(0x1234);
+        static immutable ubyte[3] announcement = [0x33, 0x0C, 0x80];
+        master.receive(SlaveLinkReady, announcement[]);
+        assert(c.device_max_current == 3200 && c.target_current == 3200);
+
+        // heartbeats repeat until the charger answers
+        ubyte[15] heartbeat = [0xFB, 0xE0, 0x77, 0x01, 0x12, 0x34, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        foreach (_; 0 .. 25)
+            assert(master.sends(heartbeat[], 0x1234));
+        master.reply(Ready);
+        assert(!c.unanswered && c.status == TeslaTWCMaster.ChargerState.idle);
+        ubyte[15] request = heartbeat;
+        request[1] = 0xEB;
+        assert(master.sends(request[], 0x1234));
+
+        // an offer counts only once it is sent, and is repeated until the charger accepts it
+        heartbeat[6] = 0x05;
+        heartbeat[7 .. 9] = ushort(3200).nativeToBigEndian;
+        bus.refuse = true;
+        assert(master.sends(heartbeat[], 0x1234));
+        assert(c.offered_current == 0 && c.reserved_current == 0);
+        bus.refuse = false;
+        assert(master.sends(heartbeat[], 0x1234));
+        assert(c.offered_current == 3200 && c.reserved_current == 3200);
+        master.reply(StartingToCharge);
+        assert(c.status == TeslaTWCMaster.ChargerState.stopped);
+        master.take_turn();
+        heartbeat[6] = 0x08;
+        assert(master.sends(heartbeat[], 0x1234));
+        master.reply(Charging, 1600, 1500);
+        assert(c.status == TeslaTWCMaster.ChargerState.charging && c.current == 1500);
+        c.req_seq = 0;
+        heartbeat[6] = 0x09;
+        assert(master.sends(heartbeat[], 0x1234));
+        master.reply(Charging, 3200, 3100);
+        master.take_turn();
+        heartbeat[6 .. 9] = 0;
+        assert(master.sends(heartbeat[], 0x1234));
+        master.reply(Charging, 3200, 3100);
+
+        // 31A was measured, so the coarse 15.5A is not used
+        static immutable ubyte[11] charge_info = [0, 1, 0xE2, 0x40, 0, 240, 0, 241, 0, 242, 31];
+        master.receive(ChargeInfo, charge_info[]);
+        assert(c.lifetime_energy == 123_456_000 && c.voltage == [240, 241, 242]);
+        assert(c.current == 3100 && c.power == [7440, 7471, 7502] && c.total_power == 22_413);
+
+        // a lost reply is asked for again without holding up the charge info
+        c.req_seq = 0;
+        assert(master.requests(ReqChargeInfo, Charging, 3200, 3100));
+        assert(master.requests(ReqTWCSerialNumber, Charging, 3200, 3100));
+        master.receive_serial("A12B3456789");
+        assert(c.serial_number == "A12B3456789");
+        assert(master.requests(ReqVIN1, Charging, 3200, 3100));
+        assert(master.requests(ReqVIN1, Charging, 3200, 3100));
+        master.receive_vin(VIN1, "5YJ3E1E");
+        assert(master.requests(ReqVIN2, Charging, 3200, 3100));
+        master.receive_vin(VIN2, "A7KF000");
+        assert(master.requests(ReqChargeInfo, Charging, 3200, 3100));
+        assert(master.requests(ReqVIN3, Charging, 3200, 3100));
+        master.receive_vin(VIN3, "001");
+        assert(c.vin == "5YJ3E1EA7KF000001" && (c.flags & 0xF0) == 0xF0);
+        assert(master.requests(ReqChargeInfo, Charging, 3200, 3100));
+        assert(master.requests(ReqChargeInfo, Charging, 3200, 3100));
+
+        // a sleeping car looks unplugged, but still answers with its VIN
+        foreach (_; 0 .. 2)
+        {
+            assert(master.requests(ReqVIN1, Ready));
+            master.receive_vin(VIN1, null);
+        }
+        assert(master.requests(ReqVIN1, Ready));
+        master.receive_vin(VIN1, "5YJ3E1E");
+        assert(!c.verify_polls && c.vin == "5YJ3E1EA7KF000001" && (c.flags & 0xF0) == 0xF0);
+
+        // another car has taken its place
+        assert(master.requests(ReqVIN1, Ready));
+        master.receive_vin(VIN1, "7SAYGDE");
+        assert((c.flags & 0xF0) == 0x30 && c.vin[0 .. 7] == "7SAYGDE");
+
+        // three empty replies in a row, and it has gone
+        foreach (i; 0 .. 3)
+        {
+            assert((c.flags & 0xF0) == 0x30);
+            assert(master.requests(ReqVIN1, Ready));
+            master.receive_vin(VIN1, null);
+        }
+        assert((c.flags & 0xF0) == 0 && c.vin[0] == 0);
+        assert(master.requests(ReqChargeInfo, Ready));
+
+        // a car which never gives its VIN is asked ten times
+        c.req_seq = 0;
+        foreach (_; 0 .. 10)
+        {
+            assert(master.requests(ReqChargeInfo, PluggedIn_DoNotCharge));
+            assert(master.requests(ReqVIN1, PluggedIn_DoNotCharge));
+            master.receive_vin(VIN1, null);
+        }
+        foreach (_; 0 .. 4)
+            assert(master.requests(ReqChargeInfo, PluggedIn_DoNotCharge));
+
+        // with every reply received, each request goes out once
+        c.flags &= ~4;
+        c.vin_attempts = 0;
+        c.req_seq = 0;
+        assert(master.requests(ReqChargeInfo, PluggedIn_DoNotCharge));
+        assert(master.requests(ReqTWCSerialNumber, PluggedIn_DoNotCharge));
+        master.receive_serial("A12B3456789");
+        assert(master.requests(ReqVIN1, PluggedIn_DoNotCharge));
+        master.receive_vin(VIN1, "5YJ3E1E");
+        assert(master.requests(ReqVIN2, PluggedIn_DoNotCharge));
+        master.receive_vin(VIN2, "A7KF000");
+        assert(master.requests(ReqVIN3, PluggedIn_DoNotCharge));
+        master.receive_vin(VIN3, "001");
+        assert(c.vin == "5YJ3E1EA7KF000001");
+        foreach (_; 0 .. 4)
+            assert(master.requests(ReqChargeInfo, PluggedIn_DoNotCharge));
+
+        // a bad serial number is asked for again, and a good one is kept
+        static immutable ubyte[11] blank = 0;
+        static immutable ubyte[11] garbled = ['A', '1', '2', 0xFF, 0x03, '4', '5', '6', '7', '8', '9'];
+        c.flags &= ~4;
+        c.serial_number[] = 0;
+        c.req_seq = 0;
+        assert(master.requests(ReqChargeInfo, PluggedIn_DoNotCharge));
+        assert(master.requests(ReqTWCSerialNumber, PluggedIn_DoNotCharge));
+        master.receive(TWCSerialNumber, blank[]);
+        assert(!(c.flags & 4));
+        assert(master.requests(ReqChargeInfo, PluggedIn_DoNotCharge));
+        assert(master.requests(ReqTWCSerialNumber, PluggedIn_DoNotCharge));
+        master.receive(TWCSerialNumber, garbled[]);
+        assert(!(c.flags & 4) && c.serial_number[0] == 0);
+        assert(master.requests(ReqChargeInfo, PluggedIn_DoNotCharge));
+        assert(master.requests(ReqTWCSerialNumber, PluggedIn_DoNotCharge));
+        master.receive_serial("A12B3456789");
+        foreach (_; 0 .. 2)
+            master.receive(TWCSerialNumber, blank[]);
+        assert((c.flags & 4) && c.serial_number == "A12B3456789");
+        foreach (_; 0 .. 2)
+            assert(master.requests(ReqChargeInfo, PluggedIn_DoNotCharge));
+
+        version (SerialCheck)
+        {
+            // one that looks right still has to come twice in a row
+            static immutable string[4] replies = ["A12B3456780", "A12C3456780", "A12B3456780", "A12B3456780"];
+            c.flags &= ~4;
+            c.req_seq = 0;
+            foreach (reply; replies)
+            {
+                assert(!(c.flags & 4) && c.serial_number == "A12B3456789");
+                assert(master.requests(ReqChargeInfo, PluggedIn_DoNotCharge));
+                assert(master.requests(ReqTWCSerialNumber, PluggedIn_DoNotCharge));
+                master.receive(TWCSerialNumber, cast(const(ubyte)[])reply);
+            }
+            assert((c.flags & 4) && c.serial_number == "A12B3456780");
+
+            // a new charger's first reply is logged whatever its bytes
+            static void count_serials(void* context, scope ref const LogMessage message)
+            {
+                if (message.message.contains("sent a new serial number"))
+                    ++*cast(uint*)context;
+            }
+            static immutable string[3] junk = ["???????????", "\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF", "\0\0\0\0\0\0\0\0\0\0\0"];
+            uint logged;
+            LogSinkHandle sink = register_log_sink(&count_serials, &logged);
+            foreach (text; junk)
+            {
+                master._chargers.clear();
+                c = master.add_charger(0x1234);
+                logged = 0;
+                foreach (_; 0 .. 2)
+                    master.receive(TWCSerialNumber, cast(const(ubyte)[])text);
+                assert(logged == 1 && !(c.flags & 4));
+            }
+            unregister_log_sink(sink);
+
+            // the second query waits for the VIN to be collected
+            static immutable TWCMessageType[7] sweep = [ReqChargeInfo, ReqTWCSerialNumber, ReqVIN1, ReqVIN2, ReqVIN3, ReqChargeInfo, ReqTWCSerialNumber];
+            static immutable string[7] answers = [null, "A12B3456789", "5YJ3E1E", "A7KF000", "001", null, "A12B3456789"];
+            static immutable TWCMessageType[7] kinds = [ChargeInfo, TWCSerialNumber, VIN1, VIN2, VIN3, ChargeInfo, TWCSerialNumber];
+            foreach (i, request_type; sweep)
+            {
+                assert(!(c.flags & 4));
+                assert(master.requests(request_type, PluggedIn_DoNotCharge));
+                master.receive(kinds[i], cast(const(ubyte)[])answers[i]);
+            }
+            assert((c.flags & 4) && c.serial_number == "A12B3456789" && c.vin == "5YJ3E1EA7KF000001");
+            foreach (_; 0 .. 4)
+                assert(master.requests(ReqChargeInfo, PluggedIn_DoNotCharge));
+        }
+    }
+
+    master.destroy();
+    Collection!TeslaTWCMaster().update_all();
+    bus.destroy();
+    Collection!BaseInterface().update_all();
 }
