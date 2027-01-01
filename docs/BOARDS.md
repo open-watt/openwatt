@@ -104,6 +104,8 @@ network access and services for first boot.
 | [Ebyte NB183](#ebyte-nb183) | `ebyte-nb183` | `ch32v307` | 480 KB | none |
 | Waveshare ESP32-S3-RS485-CAN | `waveshare-esp32-s3-rs485-can` | `esp32-s3` | 16 MB | 8 MB |
 | JZ-F407VET6 | `jz-f407vet6` | `stm32f4` | 512 KB | none |
+| **Display panels** | | | | |
+| Guition ESP32-S3-4848S040 | `guition-4848s040` | `esp32-s3` | 16 MB | 8 MB |
 | **Development boards** | | | | |
 | [RP2-02](../platforms/rp2040/README.md) | `rp2-02` | `rp2040` | 4 MB | none |
 | [NiceMCU WB5E](../platforms/bk7258/boards/nicemcu-wb5e/README.md#flash-layout-and-recovery) | `nicemcu-wb5e` | `bk7258` | 8 MB | none |
@@ -117,8 +119,9 @@ CI builds generic `rtl8720`, `bk7258` and `bk7239n` images. For installation on
 a NiceMCU board, build with its `BOARD` selector to enforce the application
 slot limit and reserve the correct filesystem region.
 
-- **SmartEVSE v3.0**: Follow the [installation and stock firmware recovery guide](../platforms/esp32/boards/smartevse-v30/MIGRATION.md).
+- **SmartEVSE v3.0**: Follow the [installation and stock firmware recovery guide](../platforms/esp32/boards/smartevse-v30/MIGRATION.md). Build with `WITHOUT=display_st7565` to leave out the front panel LCD. This removes the `display` component and the `/driver/boards/smartevse/display` command, and keeps the buttons.
 - **Waveshare ESP32-S3-RS485-CAN**: Connect to the `OpenWatt-Waveshare` setup network with password `openwatt-setup` for console access over Telnet.
+- **Guition ESP32-S3-4848S040**: Use the serial console on the CH340 USB port. The screen shows a colour card that marks each touch. For the detachable three-relay backing, apply [three-relay.conf](../platforms/esp32s3/boards/guition-4848s040/three-relay.conf), and confirm polarity and terminal order without a load first. Build with `WITH=ui` to show [your own screens](UI.md) instead.
 - **Wireless-Tag WT99P4C5-S1**: Use Ethernet with DHCP or the serial console on `USB_UART`. Wireless networking is unavailable.
 - **DevEBox STM32H7XX_M**: Hold K1 through reset or run `/system/reboot bootloader=1`, then flash over USB with `make BOARD=devebox-h7xx-m CONFIG=release stm32-flash`. Use the USART1 console on PA9/PA10.
 - **JZ-F407VET6**: The current image exceeds the available flash.

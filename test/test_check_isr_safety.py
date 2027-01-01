@@ -10,12 +10,12 @@ import check_isr_safety as checker
 
 
 class InterruptCalls(unittest.TestCase):
-    def check(self, assembly, expected):
+    def check(self, assembly, expected, *redecoded):
         sections = """0 .iram0.text 00001000 40080000 0
 1 .flash.text 00001000 40100000 0
 2 .dram0.bss 00001000 3ffb0000 0"""
         with patch.object(sys, "argv", ["check_isr_safety.py", "app.elf", "--objdump", "objdump"]), \
-             patch.object(checker, "run", side_effect=[sections, assembly]), redirect_stdout(io.StringIO()) as log:
+             patch.object(checker, "run", side_effect=[sections, assembly, *redecoded]), redirect_stdout(io.StringIO()) as log:
             self.assertEqual(checker.main(), expected, log.getvalue())
         return log.getvalue()
 
@@ -44,6 +44,43 @@ class InterruptCalls(unittest.TestCase):
         log = self.check("""40080000 <_D8protocol4gpio4edgeFZv>:
 40080000: 000006 j 40100000 <ring_from_isr>""", 1)
         self.assertIn("-> ring_from_isr", log)
+
+    def test_leading_jump_over_code(self):
+        self.check("""40080000 <_D7manager4wakeFZv>:
+40080000: a019 j 40080006 <_D7manager4wakeFZv+0x6>
+40080002: 000005 jal 40100000 <logger>
+40080006: 8082 ret""", 1)
+
+    def test_literal_hides_function_entry(self):
+        listing = """400806cc <_D3urt6driver5rearmFZv>:
+400806cc: 000106 j 400806d4 <_D3urt6driver5rearmFZv+0x8>
+400806cf: 65e000 lsi f0, a0, 404
+400806d2: 364037 bnone a0, a3, 4008070c <next>
+400806d5: dd0041 l32r a4, 40080ad8 <literal>
+400806d8: 04cd05 call0 400808ac <sdk_boot+0x104>
+400806db: 02ad mov.n a10, a2
+400806dd: fffc81 l32r a8, 400806d0 <_D3urt6driver5rearmFZv+0x4> (40080700 <next>)
+400806e0: 0008e0 callx8 a8
+40080700 <next>:
+40080700: f01d retw.n
+400807a8 <sdk_boot>:
+400807a8: 000005 call8 40100000 <logger>"""
+        entry = """400806d4 <_D3urt6driver5rearmFZv+0x8>:
+400806d4: 004136 entry a1, 32
+400806d7: 05dd mov.n a13, a5
+400806d9: 04cd mov.n a12, a4
+400806db: 02ad mov.n a10, a2
+400806dd: fffc81 l32r a8, 400806d0 <_D3urt6driver5rearmFZv+0x4> (40080700 <next>)
+400806e0: 0008e0 callx8 a8"""
+        self.check(listing, 0, entry)
+        self.assertIn("-> logger", self.check(listing, 1, entry.replace("40080700 <next>", "40100000 <logger>")))
+
+    def test_reports_call_path(self):
+        log = self.check("""40080000 <_D7manager4wakeFZv>:
+40080000: 000005 call8 40080100 <sdk_notify>
+40080100 <sdk_notify>:
+40080100: 000005 call8 40100000 <logger>""", 1)
+        self.assertIn("reached from _D7manager4wakeFZv\n      40080000: 000005 call8 40080100 <sdk_notify>", log)
 
     def test_sdk_register_helpers(self):
         for opcode, helper in (("jalr", "save"), ("jr", "restore")):

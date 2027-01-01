@@ -1,0 +1,9 @@
+background #10202c
+surface #21394a
+foreground #eef6f4
+accent #65d9bb
+button-align center
+scale 2
+margin 24
+gap 12
+radius 10

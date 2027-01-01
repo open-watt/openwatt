@@ -3,6 +3,8 @@
 // tables already hold. No panel state here, so this builds and tests on the host.
 module driver.font.render;
 
+version (display):
+
 import urt.string.uni : next_dchar;
 
 import driver.font.small;
@@ -21,6 +23,8 @@ uint text_width(const(char)[] text)
         if (len == 0)
             break;
         text = text[len .. $];
+        if (c > wchar.max)
+            continue;
         uint w = font_small_width_of(cast(wchar)c);
         if (w == 0)
             continue;

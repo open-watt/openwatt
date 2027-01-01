@@ -417,6 +417,7 @@ jobs:
     outputs:
       smart-v30: ${{ steps.measure.outputs.smart-v30 }}
       waveshare-s3-din: ${{ steps.measure.outputs.waveshare-s3-din }}
+      guition-4848s040: ${{ steps.measure.outputs.guition-4848s040 }}
       esp32-c5: ${{ steps.measure.outputs.esp32-c5 }}
       esp32-c6: ${{ steps.measure.outputs.esp32-c6 }}
       wt99p4c5-s1: ${{ steps.measure.outputs.wt99p4c5-s1 }}
@@ -427,6 +428,7 @@ jobs:
             targets:
               - { platform: esp32, board: smartevse-v30, key: smart-v30 }
               - { platform: esp32-s3, board: waveshare-esp32-s3-rs485-can, key: waveshare-s3-din, coredump: true }
+              - { platform: esp32-s3, board: guition-4848s040 }
           - arch: riscv
             targets:
               - { platform: esp32-c5 }
