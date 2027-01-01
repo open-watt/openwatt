@@ -83,6 +83,25 @@ align(1):
 static assert(DhcpHeader.sizeof == 240);
 
 
+version (dhcp_client)
+const(ubyte)[] reply_for(const(ubyte)[] datagram, EthernetStation station, bool verified)
+{
+    const(IPv4Header)* ip;
+    ushort src_port, dst_port;
+    const(ubyte)[] payload;
+    if (!parse_udp4(datagram, ip, src_port, dst_port, payload, verified)
+        || src_port != DhcpServerPort || dst_port != DhcpClientPort || payload.length < DhcpHeader.sizeof)
+        return null;
+
+    const dh = cast(const DhcpHeader*)payload.ptr;
+    if (dh.op != BootpReply || dh.htype != HType_Ethernet || dh.hlen != 6 || dh.chaddr[0 .. 6] != station.mac.b[])
+        return null;
+    if (dh.magic.bigEndianToNative!uint != DhcpMagicCookie)
+        return null;
+    return payload;
+}
+
+
 // Build buffer big enough for the BOOTP minimum (300 byte payload) plus IP+UDP.
 enum size_t DhcpBuildBufSize = 590;
 
