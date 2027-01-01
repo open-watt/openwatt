@@ -907,9 +907,21 @@ const(char)[] format_log_text(scope ref const LogMessage msg)
 
 const(char)[] format_log_for_session(scope ref const LogMessage msg, ClientFeatures features)
 {
-    if (features & ClientFeatures.fullcolour)
-        return format_log_line(msg);
-    return format_log_text(msg);
+    static const(char)[] format(scope ref const LogMessage msg, ClientFeatures features)
+        => features & ClientFeatures.fullcolour ? format_log_line(msg) : format_log_text(msg);
+
+    // a line past half the temp arena may not format at all, so a longer one is cut and says by how much
+    if (msg.message.length <= 2000)
+    {
+        if (const(char)[] line = format(msg, features))
+            return line;
+    }
+    size_t keep = msg.message.length < 1024 ? msg.message.length : 1024;
+    while (keep && keep < msg.message.length && (msg.message[keep] & 0xC0) == 0x80)
+        --keep;
+    LogMessage part = msg;
+    part.message = tconcat(msg.message[0 .. keep], " [+", msg.message.length - keep, " bytes]");
+    return format(part, features);
 }
 
 
@@ -948,6 +960,274 @@ Array!String log_print_suggest(bool is_value, const(char)[] name, const(char)[])
     if (!is_value && "--stream".startsWith(name))
         result ~= StringLit!"--stream";
     return result;
+}
+
+version (unittest) void test_log_view_redraw(Application app)
+{
+    import urt.mem.pagepool : Page, page_free;
+    import urt.string.ansi : ANSI_ARROW_UP;
+
+    LogModule* logs = get_module!LogModule;
+    uint limit = logs._history_limit;
+    logs.resize_history(64);
+    logs.clear_history();
+    scope (exit) logs.resize_history(limit);
+
+    static void log_line(LogModule* logs, uint n)
+    {
+        LogMessage msg = LogMessage(Severity.info, "redraw", null, tconcat("line-", n, ';'), null, getSysTime());
+        logs.enqueue(msg);
+    }
+
+    static size_t count(const(char)[] text, const(char)[] what)
+    {
+        size_t n;
+        foreach (i; 0 .. text.length)
+            n += text[i .. $].startsWith(what);
+        return n;
+    }
+
+    // an idle view writes nothing; a line, a loss, a key and a resize each draw one frame
+    {
+        static size_t frames(StringSession session)
+        {
+            session.clearOutput();
+            foreach (_; 0 .. 5)
+                session.update();
+            size_t n = count(session.getOutput(), "\x1b[?2026h");
+            assert(n || session.getOutput().length == 0);
+            return n;
+        }
+
+        StringSession session = app.console.createSession!StringSession();
+        scope (exit) app.console.destroy_session(session);
+        ClientFeatures vt100 = terminal_features(TerminalProfile.vt100);
+        session.set_features(vt100, 80, 10);
+        session.feed_input("/log/print tag=redraw\n");
+        session.update();
+        assert(!session.is_idle && count(session.getOutput(), "\x1b[?2026h") == 1);
+        assert(frames(session) == 0, "an idle view writes nothing");
+        log_line(logs, 1);
+        assert(frames(session) == 1 && session.getOutput().contains("line-1;"));
+        foreach (i, ref consumer; logs._consumers)
+            if (consumer.active && consumer.filter.tag_prefix == "redraw")
+                logs.record_lost(LogConsumerHandle(cast(int)i));
+        assert(frames(session) == 1);
+        session.feed_input(ANSI_ARROW_UP);
+        assert(frames(session) == 1);
+        session.set_features(vt100, 60, 12);
+        assert(frames(session) == 1);
+        assert(frames(session) == 0);
+
+        // an inline frame that shrinks leaves the cursor where the next one expects it
+        session.set_features(vt100, 20, 12);
+        assert(frames(session) == 1);
+        size_t rows = count(session.getOutput(), "\r\n");
+        session.set_features(vt100, 80, 12);
+        assert(frames(session) == 1 && session.getOutput().contains(tconcat("\x1b[", rows, 'A')));
+        assert(rows > 1 && count(session.getOutput(), "\n") == 1 && count(session.getOutput(), "\x1b[J") == 1);
+        session.feed_input("q");
+        session.update();
+        assert(session.is_idle);
+    }
+
+    static void drain(ProducerSession session, ref Array!char output)
+    {
+        TxStatus status;
+        while (Page* page = session.produce(TxRequest(max_tx_page), status))
+        {
+            output ~= cast(const(char)[])page.data;
+            page_free(page);
+        }
+    }
+
+    // a frame waits while the line holds the last one, then shows what arrived meanwhile
+    {
+        ProducerSession session = app.console.createSession!ProducerSession();
+        scope (exit) app.console.destroy_session(session);
+        session.set_features(terminal_features(TerminalProfile.vt100), 80, 10);
+        session.feed_input("/log/print tag=redraw\n");
+        Array!char output;
+        drain(session, output);
+        session.update();
+        log_line(logs, 2);
+        session.update();
+        drain(session, output);
+        assert(count(output[], "line-1;") == 1 && count(output[], "line-2;") == 0);
+        output.clear();
+        session.update();
+        drain(session, output);
+        assert(count(output[], "line-2;") == 1);
+        session.close_session();
+    }
+
+    // a frame longer than the session holds goes out whole, over as many updates as the line needs
+    {
+        logs.clear_history();
+        foreach (i; 0 .. 60)
+        {
+            char[300] text = '.';
+            const(char)[] id = tconcat("line-", i, ';');
+            text[0 .. id.length] = id[];
+            text[$ - 4 .. $] = "end;";
+            LogMessage msg = LogMessage(Severity.info, "redraw", null, text[], null, getSysTime());
+            logs.enqueue(msg);
+        }
+        ProducerSession session = app.console.createSession!ProducerSession();
+        scope (exit) app.console.destroy_session(session);
+        session.set_features(terminal_features(TerminalProfile.vt100), 100, 250);
+        session.feed_input("/log/print tag=redraw\n");
+        Array!char output;
+        drain(session, output);
+        foreach (i; 0 .. 40)
+        {
+            session.update();
+            if (i == 2)
+                log_line(logs, 60);
+            if (i < 5)
+                continue;
+            drain(session, output);
+            if (count(output[], "\x1b[?2026l"))
+                break;
+        }
+        assert(count(output[], "\x1b[?2026h") == 1 && count(output[], "\x1b[?2026l") == 1, "the frame closes");
+        assert(count(output[], "line-") == 60 && count(output[], "end;") == 60 && count(output[], "lost]") == 0, "every row is drawn");
+        assert(output.length > 16 * 1024 && count(output[], "\r\x1b[K") == 60 * 4);
+        output.clear();
+        foreach (_; 0 .. 40)
+        {
+            session.update();
+            drain(session, output);
+        }
+        assert(count(output[], "\x1b[?2026l") == 1 && count(output[], "line-60;") == 1, "what arrived meanwhile is the next frame");
+
+        // a resize part way starts the frame again, and quitting part way closes it
+        log_line(logs, 61);
+        session.update();
+        session.set_features(terminal_features(TerminalProfile.vt100), 90, 250);
+        output.clear();
+        drain(session, output);
+        foreach (_; 0 .. 2)
+        {
+            session.update();
+            drain(session, output);
+        }
+        assert(count(output[], "\x1b[?2026h") == 2 && count(output[], "\x1b[?2026l") == 1);
+        output.clear();
+        session.close_session();
+        drain(session, output);
+        assert(count(output[], "\x1b[?2026l") == 1);
+    }
+
+    // a tall screen the content does not fill, then one too small to draw on
+    {
+        ProducerSession session = app.console.createSession!ProducerSession();
+        scope (exit) app.console.destroy_session(session);
+        ClientFeatures vt100 = terminal_features(TerminalProfile.vt100);
+        session.set_features(vt100, 100, 100);
+        session.feed_input("/log/print tag=redraw\n");
+        Array!char output;
+
+        static void run(ProducerSession session, ref Array!char output)
+        {
+            output.clear();
+            foreach (_; 0 .. 40)
+            {
+                session.update();
+                drain(session, output);
+            }
+        }
+
+        run(session, output);
+        assert(output[].contains("\x1b[?1049h"), "the view is fullscreen");
+        session.set_features(vt100, 250, 3000);
+        run(session, output);
+        assert(count(output[], "\x1b[?2026h") == 1 && count(output[], "\x1b[?2026l") == 1, "a mostly empty frame goes once");
+        assert(count(output[], "q=quit") == 1 && count(output[], "lost]") == 0);
+        run(session, output);
+        assert(output.length == 0, "then the view is idle");
+
+        log_line(logs, 62);
+        session.update();
+        session.set_features(vt100, 100, 2);
+        run(session, output);
+        assert(count(output[], "\x1b[?2026h") == 1 && count(output[], "\x1b[?2026l") == 1, "a frame that is dropped is closed");
+        session.feed_input("q");
+        run(session, output);
+        assert(session.is_idle && output[].contains("\x1b[?1049l"));
+        assert(count(output[], "\x1b[?2026h") == 0 && count(output[], "\x1b[?2026l") == 0);
+        session.close_session();
+    }
+
+    // a line too long to send whole is cut, says so, and does not hold up the next
+    {
+        static void log_long(LogModule* logs)
+        {
+            char[9000] text = '\n';
+            LogMessage msg = LogMessage(Severity.info, "redraw", null, text[], null, getSysTime());
+            logs.enqueue(msg);
+        }
+
+        logs.clear_history();
+        log_long(logs);
+        log_line(logs, 1);
+        ProducerSession session = app.console.createSession!ProducerSession();
+        scope (exit) app.console.destroy_session(session);
+        session.set_features(terminal_features(TerminalProfile.dumb));
+        session.feed_input("/log/print tag=redraw\n");
+        Array!char output;
+        foreach (i; 1 .. 3)
+        {
+            foreach (_; 0 .. 4)
+            {
+                session.update();
+                drain(session, output);
+            }
+            size_t cut = output[].findFirst(" [+7976 bytes]\r\n");
+            assert(cut < output.length, "the cut shows");
+            assert(output[][cut .. $].contains(tconcat("line-", i, ';')), "the next line follows");
+            output.clear();
+            log_long(logs);
+            log_line(logs, i + 1);
+        }
+        session.close_session();
+    }
+
+    // a terminal without cursor control is sent each line once, however long its output was blocked
+    {
+        logs.clear_history();
+        foreach (i; 0 .. 60)
+            log_line(logs, i);
+        ProducerSession session = app.console.createSession!ProducerSession();
+        scope (exit) app.console.destroy_session(session);
+        session.set_features(terminal_features(TerminalProfile.dumb));
+        session.feed_input("/log/print tag=redraw\n");
+        foreach (i; 60 .. 160)
+        {
+            log_line(logs, i);
+            session.update();
+        }
+        Array!char output;
+        foreach (_; 0 .. 20)
+        {
+            drain(session, output);
+            session.update();
+        }
+        assert(count(output[], "line-") == 160);
+        size_t at;
+        foreach (uint i; 0 .. 160)
+        {
+            size_t next = output[][at .. $].findFirst(tconcat("line-", i, ';'));
+            assert(next < output.length - at, "each line goes once, in order");
+            at += next + 1;
+        }
+        log_line(logs, 160);
+        session.update();
+        output.clear();
+        drain(session, output);
+        assert(count(output[], "line-") == 1 && count(output[], "line-160;") == 1);
+        session.close_session();
+    }
 }
 
 
@@ -1004,7 +1284,7 @@ nothrow @nogc:
         filter.tag_prefix = _tag[];
         _filter = filter;
         _limit = limit;
-        _stream = stream;
+        _stream = stream || !(session.features & ClientFeatures.cursor);
         _follow = true;
 
         if (_log_module.history_enabled)
@@ -1018,18 +1298,6 @@ nothrow @nogc:
                 if (matches(msg))
                     push(msg);
             }
-        }
-        if (_stream)
-        {
-            foreach (i; 0 .. _count)
-            {
-                LogMessage msg;
-                if (get_message(i, msg))
-                    write_stream_message(msg);
-            }
-            _messages.clear();
-            _count = 0;
-            _stream_ready = true;
         }
         _consumer = _log_module.register_consumer(filter);
     }
@@ -1092,90 +1360,39 @@ nothrow @nogc:
             LogMessage msg;
             if (!get_message(i, msg))
                 continue;
-            const(char)[] line = format_log_for_session(msg, session.features);
-            uint visible = cast(uint)visible_width(line);
-            total += visible == 0 ? 1 : (visible + w - 1) / w;
+            total += wrapped_rows(format_log_for_session(msg, session.features), w);
         }
+        _walk = _walk_row = 0;
         return total;
     }
 
     override void render_content(uint offset, uint count, uint width)
     {
-        if (width == 0) width = 80;
+        import urt.string.ansi : visible_slice;
 
-        // Find which logical entry corresponds to physical row 'offset'
-        uint phys = 0;
-        uint src = 0;
-        uint sub_offset = 0;
-        while (src < _count && phys < offset)
+        if (width == 0)
+            width = 80;
+        foreach (row; offset .. offset + count)
         {
+            char[512] slice = void;
+            const(char)[] text;
             LogMessage msg;
-            if (!get_message(src, msg))
+            // the rows of a frame come in order, so the walk resumes where the last row left it
+            for (; get_message(_walk, msg); ++_walk)
             {
-                ++src;
-                continue;
+                const(char)[] line = format_log_for_session(msg, session.features);
+                uint rows = wrapped_rows(line, width);
+                if (row < _walk_row + rows)
+                {
+                    uint start = (row - _walk_row) * width;
+                    text = rows == 1 ? line : line.visible_slice(slice, start, start + width);
+                    break;
+                }
+                _walk_row += rows;
             }
-            const(char)[] line = format_log_for_session(msg, session.features);
-            uint visible = cast(uint)visible_width(line);
-            uint rows = visible == 0 ? 1 : (visible + width - 1) / width;
-            if (phys + rows > offset)
-            {
-                sub_offset = offset - phys;
-                phys = offset;
-                break;
-            }
-            phys += rows;
-            ++src;
-        }
-
-        uint drawn = 0;
-        while (drawn < count && src < _count)
-        {
-            LogMessage msg;
-            if (!get_message(src, msg))
-            {
-                ++src;
-                continue;
-            }
-            const(char)[] line = format_log_for_session(msg, session.features);
-
-            uint visible = cast(uint)visible_width(line);
-            uint rows = visible == 0 ? 1 : (visible + width - 1) / width;
-
-            // For wrapped lines, we need to emit full line and let terminal wrap,
-            // but count physical rows used
-            if (sub_offset == 0 && drawn + rows <= count)
-            {
-                session.write_output("\r", false);
-                session.write_output(line, false);
-                session.write_output("\x1b[K\r\n", false);
-                drawn += rows;
-            }
-            else
-            {
-                // Partial line (scrolled into middle of a wrapped entry)
-                // Emit the visible portion starting from sub_offset
-                uint start_col = sub_offset * width;
-                uint remaining_rows = rows - sub_offset;
-                if (remaining_rows > count - drawn)
-                    remaining_rows = count - drawn;
-
-                session.write_output("\r", false);
-                import urt.string.ansi : visible_slice;
-                char[512] slice_buf = void;
-                const(char)[] segment = line.visible_slice(slice_buf, start_col, start_col + width);
-                session.write_output(segment, false);
-                session.write_output("\x1b[K\r\n", false);
-                drawn += remaining_rows;
-                sub_offset = 0;
-            }
-            ++src;
-        }
-
-        while (drawn < count)
-        {
-            session.write_output("\x1b[K\r\n", false);
-            ++drawn;
+            session.write_output("\r\x1b[K", false);
+            session.write_output(text, false);
+            session.write_output("\r\n", false);
         }
     }
 
@@ -1187,15 +1404,34 @@ nothrow @nogc:
     }
 
 protected:
+    override bool continuous_redraw()
+        => false;
+
     override void poll()
     {
+        LogMessage msg;
+        if (_stream && !_stream_ready)
+        {
+            for (; get_message(0, msg); --_count)
+            {
+                if (!write_stream_message(msg))
+                    return;
+                _head = (_head + 1) % _limit;
+            }
+            _messages.clear();
+            _stream_ready = true;
+        }
         if (uint lost = _log_module.lost(_consumer))
         {
-            if (_stream_ready && !session.offer_output(tconcat("[log: ", lost, " lines lost]"), true))
+            if (!_stream)
+            {
+                _dropped += lost;
+                request_redraw();
+            }
+            else if (!session.offer_output(tconcat("[log: ", lost, " lines lost]"), true))
                 return;
             _log_module.clear_lost(_consumer);
         }
-        LogMessage msg;
         while (_log_module.next_message(_consumer, msg))
         {
             if (matches(msg) && !push(msg))
@@ -1215,9 +1451,17 @@ private:
     uint _count;
     uint _dropped;
     uint _limit;
+    uint _walk;         // the message a frame has drawn to, and the row it starts at
+    uint _walk_row;
     bool _stream;
     bool _stream_ready;
     bool _stream_cancelled;
+
+    static uint wrapped_rows(const(char)[] line, uint width)
+    {
+        uint visible = cast(uint)visible_width(line);
+        return visible == 0 ? 1 : (visible + width - 1) / width;
+    }
 
     bool matches(scope ref const LogMessage msg)
     {

@@ -3,6 +3,7 @@ module manager.console.live_view;
 import urt.array;
 import urt.string;
 import urt.string.ansi;
+import urt.string.format : tconcat, tformat;
 import urt.time;
 import urt.util : min;
 
@@ -72,11 +73,8 @@ protected:
 
     override CommandCompletionState update()
     {
-        if (_cancelled)
-        {
-            leave();
-            return CommandCompletionState.cancelled;
-        }
+        if (_cancelled || _quit)
+            return leave();
 
         if (_deferred_auto)
         {
@@ -92,28 +90,35 @@ protected:
                 session.write_output("\x1b[?1049h\x1b[2J\x1b[?25l", false);
         }
 
-        if (!process_input())
+        // input and content hold still while a frame is on its way out, so it shows one state
+        if (!_drawing)
         {
-            leave();
-            return CommandCompletionState.finished;
+            _quit = !process_input();
+            if (_quit)
+                return leave();
+            poll();
         }
 
-        poll();
+        if ((session.width() != _width || session.height() != _height) && (!_drawing || session.offer_output(end_update, false)))
+        {
+            _width = session.width();
+            _height = session.height();
+            if (_drawing)
+                _prev_inline_height = _row;
+            _drawing = false;
+            request_redraw();
+        }
 
-        if (!continuous_redraw() && !_redraw_requested)
+        if (!_drawing && !continuous_redraw() && (!_redraw_requested || session.output_busy()))
             return CommandCompletionState.in_progress;
 
         if (_has_cursor)
-        {
-            if (_mode == LiveViewMode.fullscreen)
-                draw_fullscreen();
-            else
-                draw_inline();
-        }
+            draw();
         else
+        {
             draw_dumb();
-
-        _redraw_requested = false;
+            _redraw_requested = false;
+        }
         return CommandCompletionState.in_progress;
     }
 
@@ -127,11 +132,20 @@ protected:
     bool _follow = true;
 
 private:
+    enum end_update = "\x1b[0m\x1b[?25h\x1b[?2026l";
+
     LiveViewMode _mode;
     bool _has_cursor;
     bool _cancelled;
+    bool _quit;
     bool _deferred_auto;
     bool _redraw_requested = true;
+    bool _drawing;              // the terminal holds an open update, _row of the frame's _rows drawn so far
+    ushort _width;
+    ushort _height;
+    uint _row;
+    uint _rows;
+    uint _content_rows;
     uint _prev_inline_height;
     MonoTime _last_dumb_print;
 
@@ -238,71 +252,60 @@ private:
             _scroll_offset = 0;
     }
 
-    void draw_fullscreen()
+    // a view that repaints only on a change draws row by row as the client makes room, over several updates if need be
+    void draw()
     {
-        import urt.string.format : tformat;
-
-        auto h = session.height();
-        auto w = session.width();
-        if (h < 3 || w < 10)
+        if (!_drawing && !begin_frame())
             return;
 
-        uint vh = visible_height();
-        uint hdr = header_rows();
-        uint dh = data_height();
-        uint ch = content_height();
-        clamp_scroll();
+        bool whole = continuous_redraw();
+        if (whole)
+            render_content(_scroll_offset, _rows, _width);
+        else for (; ; ++_row)
+        {
+            if (!session.output_ready())
+                return;
+            if (_row == _rows)
+                break;
+            render_content(_scroll_offset + _row, 1, _width);
+        }
 
-        session.write_output("\x1b[?2026h\x1b[?25l\x1b[1;1H", false);
-        uint count = ch > dh ? dh : ch;
-        render_content(_scroll_offset, count, w);
-
-        // clear gap between content and status bar
-        for (uint i = count + hdr; i < vh; ++i)
-            session.write_output("\x1b[K\n", false);
-
-        // status bar at last row
-        session.write_output(tformat("\x1b[{0};1H\x1b[7m\x1b[K", h), false);
-        const(char)[] extra = status_text();
-        if (extra)
-            session.write_output(tformat(" {0} | rows {1}-{2} of {3} | q=quit up/down=scroll",
-                extra, _scroll_offset + 1, _scroll_offset + count, ch), false);
-        else
-            session.write_output(tformat(" rows {0}-{1} of {2} | q=quit up/down=scroll",
-                _scroll_offset + 1, _scroll_offset + count, ch), false);
-        session.write_output("\x1b[0m\x1b[?25h\x1b[?2026l", false);
+        session.write_output("\x1b[J", false);
+        if (_mode == LiveViewMode.fullscreen)
+            draw_status();
+        _prev_inline_height = _rows + header_rows();
+        _drawing = !session.write_output(end_update, false) && !whole;
+        if (session.take_output_lost())
+            request_redraw();
     }
 
-    void draw_inline()
+    bool begin_frame()
     {
-        import urt.string.format : tformat;
+        _redraw_requested = false;
+        bool fullscreen = _mode == LiveViewMode.fullscreen;
+        if (fullscreen && (_height < 3 || _width < 10))
+            return false;
 
-        auto w = session.width();
-        uint hdr = header_rows();
-        uint dh = data_height();
-        uint ch = content_height();
         clamp_scroll();
+        _content_rows = content_height();
+        _rows = min(_content_rows, data_height());
+        _row = 0;
+        _drawing = true;
+        session.take_output_lost();
 
         session.write_output("\x1b[?2026h", false);
+        if (fullscreen)
+            session.write_output("\x1b[?25l\x1b[1;1H", false);
+        else if (_prev_inline_height > 0)
+            session.write_output(tformat("\x1b[{0}A\r", _prev_inline_height), false);
+        return true;
+    }
 
-        if (_prev_inline_height > 0)
-        {
-            session.write_output(tformat("\x1b[{0}A", _prev_inline_height), false);
-            session.write_output("\r", false);
-        }
-
-        uint count = ch > dh ? dh : ch;
-        render_content(_scroll_offset, count, w);
-
-        uint drawn = count + hdr;
-        if (drawn < _prev_inline_height)
-        {
-            for (uint i = drawn; i < _prev_inline_height; ++i)
-                session.write_output("\x1b[2K\n", false);
-        }
-
-        _prev_inline_height = drawn;
-        session.write_output("\x1b[?2026l", false);
+    void draw_status()
+    {
+        const(char)[] extra = status_text();
+        session.write_output(tformat("\x1b[{0};1H\x1b[7m\x1b[K {1}{2}rows {3}-{4} of {5} | q=quit up/down=scroll",
+            _height, extra, extra ? " | " : "", _scroll_offset + 1, _scroll_offset + _rows, _content_rows), false);
     }
 
     void draw_dumb()
@@ -317,21 +320,27 @@ private:
         render_content(0, ch, session.width());
     }
 
-    void leave()
+    // the view stays until the terminal's restore is accepted, unless the session itself is going
+    CommandCompletionState leave()
     {
-        if (_mode == LiveViewMode.fullscreen && _has_cursor)
+        if (_has_cursor)
         {
-            import urt.string.format : tformat;
-
-            uint h = session.height();
-            if (h == 0)
-                h = 24;
-            session.write_output(tformat("\x1b[?1049l\x1b[{0};1H\x1b[K\r\n\x1b[?25h", h), false);
+            // a view that repaints anyway does not notice when the end of its last update was refused
+            const(char)[] close = _drawing || continuous_redraw() ? end_update : null;
+            const(char)[] screen;
+            if (_mode == LiveViewMode.fullscreen)
+                screen = tformat("\x1b[?1049l\x1b[{0};1H\x1b[K\r\n", session.height() ? session.height() : 24);
+            else if (_mode == LiveViewMode.inline_)
+                screen = "\r";
+            const(char)[] restore = tconcat(close, screen, "\x1b[?25h");
+            if (!session.offer_output(restore, false))
+            {
+                if (!session.closing())
+                    return _cancelled ? CommandCompletionState.cancel_pending : CommandCompletionState.in_progress;
+                session.write_output(restore, false);
+            }
         }
-        else if (_mode == LiveViewMode.inline_ && _has_cursor)
-            session.write_output("\r\x1b[?25h", false);
-        else if (_has_cursor)
-            session.write_output("\x1b[?25h", false);
+        return _cancelled ? CommandCompletionState.cancelled : CommandCompletionState.finished;
     }
 }
 
@@ -378,7 +387,6 @@ nothrow @nogc:
 
     override const(char)[] status_text()
     {
-        import urt.mem.temp : tconcat;
         uint total = cast(uint)_lines.length;
         if (_word_wrap)
             return tconcat(total, " lines (wrapped)");
@@ -484,4 +492,120 @@ private:
                 session.write_output("", true);
         }
     }
+}
+
+
+version (unittest):
+
+import urt.mem : alloc, free;
+
+private __gshared bool g_repaints;
+
+private CommandState view(Session session)
+{
+    static final class RowsState : LiveViewState
+    {
+    nothrow @nogc:
+        ~this() {}
+        this(Session session) { super(session, null); }
+
+        override uint content_height()
+            => 40;
+
+        override void render_content(uint, uint count, uint)
+        {
+            char[78] row = '.';
+            foreach (_; 0 .. count)
+                session.write_output(row[], true);
+        }
+
+    protected:
+        override bool continuous_redraw()
+            => g_repaints;
+    }
+
+    return alloc!RowsState(session);
+}
+
+unittest
+{
+    import urt.mem.pagepool : Page, page_free;
+    import manager.collection : Collection;
+    import manager.console : Console;
+    import router.stream : max_tx_page, TxRequest, TxStatus;
+
+    Console* console = alloc!Console(null, StringLit!"test.view");
+    console.register_command!view("/", cast(void*)null);
+
+    static void drain(ProducerSession session, ref Array!char output)
+    {
+        TxStatus status;
+        while (Page* page = session.produce(TxRequest(max_tx_page), status))
+        {
+            output ~= cast(const(char)[])page.data;
+            page_free(page);
+        }
+    }
+
+    // a view quitting with an update open while the session takes no more output
+    static ProducerSession blocked(Console* console, const(char)[] key)
+    {
+        ProducerSession session = console.createSession!ProducerSession();
+        session.set_features(terminal_features(TerminalProfile.vt100), 80, 30);
+        session.show_prompt(true);
+        session.feed_input("/view\n");
+        Array!char output;
+        drain(session, output);
+        foreach (_; 0 .. 8)
+            session.update();
+        while (session.write_output(".", false)) {}
+        session.feed_input(key);
+        foreach (_; 0 .. 4)
+            session.update();
+        assert(!session.is_idle, "the view waits for room to restore the terminal");
+        return session;
+    }
+
+    static size_t last(const(char)[] text, const(char)[] what)
+    {
+        size_t at = text.length;
+        while (at-- > 0)
+            if (text[at .. $].startsWith(what))
+                return at;
+        return text.length;
+    }
+
+    static immutable string[2] keys = ["q", "\x03"];
+    foreach (repaints; 0 .. 2)
+    {
+        g_repaints = repaints != 0;
+        foreach (key; keys)
+        {
+            ProducerSession session = blocked(console, key);
+            Array!char output;
+            foreach (_; 0 .. 20)
+            {
+                drain(session, output);
+                session.update();
+            }
+            assert(session.is_idle);
+            size_t opened = last(output[], "\x1b[?2026h");
+            size_t closed = last(output[], "\x1b[?2026l");
+            size_t left = last(output[], "\x1b[?1049l");
+            assert(opened < closed && closed < left && left < output.length, "the update closes, then the screen is restored");
+            assert(output[][left .. $].ends_with("\x1b[?25h[/]"), "the prompt comes last");
+            console.destroy_session(session);
+
+            // a session that is going does not wait for its client
+            session = blocked(console, key);
+            session.close_session();
+            assert(session.is_idle && !session.attached);
+
+            session = blocked(console, key);
+            session.destroy();
+            assert(session.is_idle);
+            Collection!Session().update_all();
+        }
+    }
+    free(console);
 }

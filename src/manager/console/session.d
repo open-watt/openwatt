@@ -363,6 +363,10 @@ nothrow @nogc:
         }
     }
 
+    // the session is going and does not wait for its client to take more output
+    final bool closing() const pure
+        => _closing || !running;
+
     final bool is_idle() const pure
         => _current_command is null;
 
@@ -370,18 +374,13 @@ nothrow @nogc:
     {
         if (_current_command)
         {
+            _closing = true;
             _current_command.request_cancel();
-
-            if (_current_command.update() >= CommandCompletionState.finished)
-            {
-                free(_current_command);
-                _current_command = null;
-            }
-            else
-            {
-                _closing = true;
+            if (_current_command.update() < CommandCompletionState.finished)
                 return;
-            }
+            free(_current_command);
+            _current_command = null;
+            _closing = false;
         }
 
         finish_close();
@@ -415,11 +414,19 @@ nothrow @nogc:
     // a write the caller keeps and retries until the stream has taken what is held, so a refusal is not a loss
     final bool offer_output(const(char)[] text, bool newline)
     {
-        if (chain_bytes(_text) >= max_tx_page || !enqueue(text, newline, false))
+        if (!output_ready() || !enqueue(text, newline, false))
             return false;
         arm_output();
         return true;
     }
+
+    // less than a page waits for the stream, so there is room for a few more lines
+    final bool output_ready() const
+        => chain_bytes(_text) < max_tx_page;
+
+    // a write was dropped since this was last asked
+    final bool take_output_lost()
+        => _output_lost.swap(false);
 
     bool write_output(const(char)[] text, bool newline)
     {
@@ -918,6 +925,7 @@ private:
     bool _stream_subscribed = false;
     bool _features_override = false;
     bool _profile_set = false;
+    bool _output_lost;
     bool _output_continuing;    // a stream-less pull resumes on the next loop pass
 
     const(char)[] _prompt_suffix;
@@ -940,6 +948,7 @@ private:
         if (!enqueue(text, newline, raw))
         {
             ++_lost_lines;
+            _output_lost = true;
             return false;
         }
         arm_output();
