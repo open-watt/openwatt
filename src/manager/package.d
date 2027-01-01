@@ -1692,6 +1692,11 @@ static if (has!"automation" || has!"mqtt") unittest
     // A second application startup fails on Windows, regardless of test order.
     auto app = create_application();
     scope(exit) shutdown_application();
+    version (firewall)
+    {
+        import router.firewall : test_firewall_console;
+        test_firewall_console();
+    }
     version (automation) test_timer_release(app);
     version (mqtt)
     {

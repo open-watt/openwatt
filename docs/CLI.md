@@ -1125,6 +1125,65 @@ one channel, reported as its `l2mtu`.
 /interface/xram/add name=d0 channel=0
 ```
 
+### `/firewall/rule`
+
+A forwarding rule: a set of match fields and the action taken on a frame that meets all of them.
+Built with `firewall`. A field that is left out matches every frame.
+
+| Property | Values | Default | Description |
+| --- | --- | --- | --- |
+| `bridge` | interface name | none | Bridge the rule belongs to; may name a bridge that is currently absent. With none the rule belongs to the node. |
+| `chain` | `prerouting`, `input`, `forward`, `output`, `postrouting` | `forward` | Point in the forwarding path where the rule is evaluated. |
+| `order` | `0` to `65535` | `100` | Lower numbers run first. |
+| `fallback` | boolean | `false` | Set the default action for this bridge or node and chain. Only `accept` or `drop` with no match fields is valid. |
+| `action` | `accept`, `drop`, `count` | `accept` | What a matching frame meets. |
+| `in-port` | interface name | any | Interface the frame arrived on. Refused on the `output` chain. |
+| `out-port` | interface name | any | Interface the frame leaves on. Refused on the `input` chain. |
+| `vlan` | `1` to `4094` | any | VLAN id of the frame; `0` clears it. |
+| `frame-type` | `ethernet`, `modbus`, `can`, ... | `unknown` | Frame type; `unknown` matches every type. |
+| `src`, `dst` | MAC address | any | Ethernet source and destination address; `00:00:00:00:00:00` clears it. |
+| `src-list`, `dst-list` | `/firewall/list` name | none | The source or destination address is in the named list. |
+| `ether-type` | `1` to `65535` | any | Ethernet protocol number, for example `0x0800`; `0` clears it. |
+| `modbus-function` | `1` to `127` | any | Modbus function code; `0` clears it. Needs `modbus` in the build. |
+| `packets`, `bytes` | counter | read only | Frames and payload bytes that matched the rule. |
+| `disabled` | boolean | `false` | Skip the rule while retaining its configuration. |
+
+The rules of one bridge and chain, or of the node and chain, are evaluated in ascending `order`,
+and rules with the same `order` by name. The first matching `accept` or `drop` rule decides the
+frame. A matching `count` rule only updates its counters and evaluation continues with the next
+rule. If no rule decides the frame, the first enabled fallback in the same order supplies the
+verdict. Without a fallback the frame is accepted. Fallbacks do not increment counters.
+A rule with `bridge` applies to frames that
+bridge switches and to no other bridge; a rule without it applies to the node.
+
+`src`, `dst` and `ether-type` describe Ethernet frames and `modbus-function` describes Modbus
+frames. A rule that sets one of them matches only that frame type, and a rule may not combine
+fields of two frame types or a field with another `frame-type`. A rule that names an interface or a
+list that does not exist matches nothing until it exists.
+
+In this version the rules are stored and evaluated by the rule engine, but are not yet applied to traffic.
+
+```
+/firewall/rule/add name=lan-arp bridge=lan chain=forward order=10 ether-type=0x0806 action=accept
+/firewall/rule/add name=lan-guest bridge=lan chain=forward order=20 in-port=ether3 dst-list=servers action=drop
+/firewall/rule/add name=lan-seen bridge=lan chain=input order=1 action=count
+/firewall/rule/set lan-guest disabled=true
+/firewall/rule/add name=lan-default bridge=lan chain=forward fallback=true action=drop
+```
+
+### `/firewall/list`
+
+A named set of addresses a rule refers to with `src-list` or `dst-list`. Built with `firewall`.
+Changing a list changes every rule that names it.
+
+| Property | Values | Default | Description |
+| --- | --- | --- | --- |
+| `addresses` | MAC addresses and `mb:0` to `mb:247` | empty | Ethernet and Modbus addresses may share a list. A rule naming an empty list matches nothing. |
+
+```
+/firewall/list/add name=servers addresses=00:11:22:33:44:55,mb:42
+```
+
 ### `/binding` common properties
 
 Every binding tracks whether its device is reachable and mirrors the verdict

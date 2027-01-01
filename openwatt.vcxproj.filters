@@ -140,6 +140,9 @@
     <Filter Include="src\router">
       <UniqueIdentifier>{246d3667-a7d7-4f96-bd0a-7d418f4c1d4d}</UniqueIdentifier>
     </Filter>
+    <Filter Include="src\router\firewall">
+      <UniqueIdentifier>{88da4424-2fb7-4f8e-95aa-6f0adb642617}</UniqueIdentifier>
+    </Filter>
     <Filter Include="src\router\iface">
       <UniqueIdentifier>{0e965bb7-e2d4-44f9-a982-88df797db1fb}</UniqueIdentifier>
     </Filter>
@@ -1134,6 +1137,9 @@
     </DCompile>
     <DCompile Include="src\protocol\zigbee\zdo.d">
       <Filter>src\protocol\zigbee</Filter>
+    </DCompile>
+    <DCompile Include="src\router\firewall\package.d">
+      <Filter>src\router\firewall</Filter>
     </DCompile>
     <DCompile Include="src\router\iface\address_table.d">
       <Filter>src\router\iface</Filter>

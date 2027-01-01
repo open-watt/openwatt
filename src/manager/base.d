@@ -127,12 +127,13 @@ package template DynTypeOf(T)
 }
 
 
-template Prop(string name, alias member, string category = null, string flags = null)
+template Prop(string name, alias member, string category = null, string flags = null, options...)
 {
     enum n = name;
     alias p = member;
     enum c = category;
     enum f = flags;
+    alias opts = options;
 }
 
 template Elem(string name, PropType, options...)
@@ -198,7 +199,7 @@ struct Property
         return default_literal;
     }
 
-    static Property create(string name, alias member, string category = null, string flags = null)()
+    static Property create(string name, alias member, string category = null, string flags = null, options...)()
     {
         alias Type = __traits(parent, member);
         static assert(is(Type : BaseObject), "Type must be a subclass of BaseObject");
@@ -225,10 +226,20 @@ struct Property
                     prop.type[0] = StringLit!type;
             }}
 
-            // default value reflects what get() returns on a freshly-constructed
-            // object, derived from the getter's return type's init value.
+            // Explicit defaults use the same representation as a write through the setter.
             alias U = Unqual!(ReturnType!(Getters[0]));
-            static if (is_some_int!U)
+            alias Def = FindElemOpt!("default", options);
+            static if (Def.length)
+            {
+                static if (is(U == enum))
+                {
+                    static assert(__traits(hasMember, U, Def[0].value));
+                    set_default!(String, Def[0].value)(prop);
+                }
+                else
+                    set_default!(U, Def[0].value)(prop);
+            }
+            else static if (is_some_int!U)
                 prop.default_literal = &legacy_integer_default;
             else static if (is(U == Variant) || is(U == String) || is(U : BaseObject) || !__traits(compiles, { U v = U.init; return to_variant(v); }))
                 prop.default_literal = &null_default;
@@ -1581,7 +1592,7 @@ template MaterialProperties(Type)
             static if (is(typeof(Type.Properties[i].is_elem)))
                 r[i] = Property.create_elem!(Type.Properties[i], prop_index!(Type, Type.Properties[i].n))();
             else
-                r[i] = Property.create!(Type.Properties[i].n, Type.Properties[i].p, Type.Properties[i].c, Type.Properties[i].f)();
+                r[i] = Property.create!(Type.Properties[i].n, Type.Properties[i].p, Type.Properties[i].c, Type.Properties[i].f, Type.Properties[i].opts)();
         }
         return r;
     }
