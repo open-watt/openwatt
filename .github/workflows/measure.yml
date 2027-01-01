@@ -17,7 +17,7 @@ jobs:
             toolchain: arm-none-eabi
             preinstall: binutils-arm-none-eabi libnewlib-dev
             pattern: '*-none-eabi libnewlib-dev'
-            targets: '[{"platform":"bk7231n"},{"platform":"bk7238","board":"nicemcu-wb3s-v1"}]'
+            targets: '[{"platform":"bk7231n","upload":"openwatt.bin","ota":"openwatt.rbl"},{"platform":"bk7238","board":"nicemcu-wb3s-v1","key":"bk7238","artifact":"bk7238","upload":"openwatt.bin","ota":"openwatt.rbl"}]'
     outputs:
       bk7231: ${{ steps.manifest.outputs.bk7231 }}
     steps:
