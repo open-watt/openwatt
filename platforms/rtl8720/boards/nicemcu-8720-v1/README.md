@@ -3,8 +3,7 @@
 Run `make BOARD=nicemcu-8720-v1 CONFIG=release` from the repository root with
 the pinned uRT submodule, LDC, arm-none-eabi GCC and picolibc installed.
 Wi-Fi and Bluetooth link Realtek's driver, which is not part of this repository.
-Fetch it once with `sh third_party/urt/tools/fetch_ameba_sdk.sh third_party/urt/.ameba-sdk`,
-or add `AMEBA_WLAN=0` to build without a radio.
+Fetch it once with `sh third_party/urt/tools/fetch_ameba_sdk.sh third_party/urt/.ameba-sdk`.
 The build produces `bin/rtl8720_nicemcu-8720-v1_release/km4_image2.bin`.
 This is the KM4 application component. It requires compatible AmebaD bootloaders
 and a running KM0 with the factory flash IPC handler.

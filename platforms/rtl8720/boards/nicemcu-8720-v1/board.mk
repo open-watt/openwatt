@@ -8,6 +8,4 @@ BOARD_FS_END := 0x400000
 FS_BACKEND := littlefs
 BOARD_PSRAM_SIZE := 0MB
 FEATURES ?= switch-ip
-# Wi-Fi and Bluetooth need Realtek's driver, from third_party/urt/tools/fetch_ameba_sdk.sh.
-AMEBA_WLAN ?= 1
-BOARD_MODULES := gpio $(if $(filter 1,$(AMEBA_WLAN)),ble)
+BOARD_MODULES := gpio

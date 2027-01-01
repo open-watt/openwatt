@@ -22,7 +22,7 @@ def build(target, jobs, directory):
     env = dict(os.environ, TMPDIR=str(directory), GITHUB_OUTPUT=str(directory / "sizes"))
     args = ["make", f"-j{jobs}", "CONFIG=release", "BOARD=" + board if board else "PLATFORM=" + platform]
     if platform == "rtl8720" and not board:
-        args.extend(["FEATURES=switch-ip", "BOARD_KM4_BYTES=962560"])
+        args.extend(["FEATURES=switch-ip", "BOARD_KM4_BYTES=1912832"])
     if platform in ("bk7258", "bk7239n"):
         args.append("BOARD_APP_BYTES=1880064")
     if platform == "bk7231n":
@@ -40,8 +40,11 @@ def build(target, jobs, directory):
         args = ["timeout", "180", *args, "build", "BINSTATS=true"]
 
     with log.open("wb") as output:
-        if board == "nicemcu-8720-v1":
+        if platform == "rtl8720":
             subprocess.run(["sh", "third_party/urt/tools/fetch_ameba_sdk.sh", "third_party/urt/.ameba-sdk"],
+                           stdout=output, stderr=subprocess.STDOUT, check=True)
+        elif platform in ("bk7258", "bk7239n"):
+            subprocess.run(["sh", "third_party/urt/tools/fetch_beken_idk.sh", "third_party/urt/.bk-idk/" + platform, platform],
                            stdout=output, stderr=subprocess.STDOUT, check=True)
         status = subprocess.call(args, env=env, stdout=output, stderr=subprocess.STDOUT)
     # Only the BK7231N packer can report a measurable overflow. The ledger
@@ -59,7 +62,7 @@ def build(target, jobs, directory):
             files.append("ota_data_initial.bin")
         name = (board or platform + "_devkit") + suffix
     else:
-        if board == "nicemcu-8720-v1":
+        if platform == "rtl8720":
             subprocess.run(["python3", "third_party/urt/tools/tests/rtl8720_wlan_symbols.py", out / "openwatt"], check=True)
         if platform == "rp2040":
             subprocess.run(["python3", "third_party/urt/platforms/rp2/boot2_crc.py", "--check", image], check=True)
