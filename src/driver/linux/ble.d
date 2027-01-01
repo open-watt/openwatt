@@ -33,6 +33,7 @@ import driver.linux.fdwatch;
 import router.iface;
 import router.iface.priority_queue;
 
+import protocol.ble.att : answer_att_request;
 import protocol.ble.iface;
 
 import urt.internal.sys.posix;
@@ -235,6 +236,7 @@ protected:
     {
         if (session.transport != uint.max)
         {
+            _unsent_answers.remove(session.transport);
             close(session_fd(session));
             session.transport = uint.max;
             fd_watch_changed();
@@ -295,7 +297,7 @@ package:
         foreach (session; _sessions[])
         {
             if (session.active && session.transport != uint.max)
-                fds ~= pollfd(session_fd(session), POLLIN);
+                fds ~= pollfd(session_fd(session), session.transport in _unsent_answers ? POLLOUT : POLLIN);
         }
     }
 
@@ -370,6 +372,13 @@ private:
     MonoTime _connect_time;
     MonoTime _connect_after;
     Array!ubyte _waiting_connects; // tags, in the order they start
+
+    struct Answer
+    {
+        ubyte[5] pdu;
+        ubyte length;
+    }
+    Map!(uint, Answer) _unsent_answers; // by transport; nothing more is read from it until the answer goes
 
     version (unittest)
     {
@@ -608,6 +617,23 @@ private:
         _connect_peer = MACAddress.init;
     }
 
+    // false when the socket has no room
+    bool send_answer(BLESession* session, const(ubyte)[] pdu)
+    {
+        while (.send(session_fd(session), pdu.ptr, pdu.length, 0) != pdu.length)
+        {
+            int e = last_errno();
+            if (e == EAGAIN_)
+                return false;
+            if (e != EINTR_)
+            {
+                log.warning("ATT answer failed: errno=", e);
+                break;
+            }
+        }
+        return true;
+    }
+
     void pump_sessions()
     {
         foreach (session; _sessions[])
@@ -615,12 +641,30 @@ private:
             if (!session.active || session.transport == uint.max)
                 continue;
 
+            if (Answer* unsent = session.transport in _unsent_answers)
+            {
+                if (!send_answer(session, unsent.pdu[0 .. unsent.length]))
+                    continue;
+                _unsent_answers.remove(session.transport);
+            }
+
             while (true)
             {
                 ubyte[517] buf = void;
                 ptrdiff_t n = recv(session_fd(session), buf.ptr, buf.length, 0);
                 if (n > 0)
                 {
+                    // the peer may be an ATT client too, and drops the link if its requests go unanswered
+                    Answer answer;
+                    answer.length = cast(ubyte)answer_att_request(buf[0 .. cast(size_t)n], mtu, answer.pdu).length;
+                    if (answer.length)
+                    {
+                        if (send_answer(session, answer.pdu[0 .. answer.length]))
+                            continue;
+                        _unsent_answers[session.transport] = answer;
+                        break;
+                    }
+
                     StackPacket p;
                     ref f = p.init!BLEFrame(buf[0 .. cast(size_t)n]);
                     f.src = session.peer;
@@ -1168,6 +1212,7 @@ extern(C) nothrow @nogc
     int socket(int domain, int type, int protocol);
     int bind(int fd, const(void)* addr, uint addrlen);
     int connect(int fd, const(void)* addr, uint addrlen);
+    int socketpair(int domain, int type, int protocol, int* fds);
     int setsockopt(int fd, int level, int optname, const(void)* optval, uint optlen);
     ptrdiff_t recv(int fd, void* buf, size_t len, int flags);
     ptrdiff_t send(int fd, const(void)* buf, size_t len, int flags);
@@ -1182,6 +1227,7 @@ int last_errno() => *__errno_location();
 unittest
 {
     import urt.mem;
+    import protocol.ble.att : ATTError;
 
     static struct Results
     {
@@ -1274,8 +1320,56 @@ unittest
     ble.pump_pending_connect();
     BLESession* session = ble.find_session_by_peer(station(3));
     assert(scanning() && session && results.state[healthy] == MessageState.complete);
-    session.active = false;
+
+    // the peer's own requests are answered on its link
+    enum af_unix = 1;
+    int[2] fds;
+    assert(socketpair(af_unix, sock_seqpacket | sock_nonblock, 0, fds.ptr) == 0);
+    close(ble.session_fd(session));
+    session.transport = fds[0];
+    ble.mtu = 247;
+    static immutable ubyte[3] mtu_req = [ATTOpcode.exchange_mtu_req, 185, 0];
+    static immutable ubyte[3] mtu_rsp = [ATTOpcode.exchange_mtu_rsp, 247, 0];
+    static immutable ubyte[4] notification = [ATTOpcode.notification, 0x03, 0x00, 0x01];
+    static immutable ubyte[7] search = [ATTOpcode.read_by_group_type_req, 0x01, 0x00, 0xFF, 0xFF, 0x00, 0x28];
+    static immutable ubyte[5] search_rsp = [ATTOpcode.error_rsp, ATTOpcode.read_by_group_type_req, 0x01, 0x00, ATTError.attribute_not_found];
+    assert(send(fds[1], mtu_req.ptr, mtu_req.length, 0) == mtu_req.length);
+    assert(send(fds[1], notification.ptr, notification.length, 0) == notification.length);
+    assert(send(fds[1], search.ptr, search.length, 0) == search.length);
     ble.service_sockets();
+    ubyte[32] buf = void;
+    assert(recv(fds[1], buf.ptr, buf.length, 0) == mtu_rsp.length && buf[0 .. mtu_rsp.length] == mtu_rsp[]);
+    assert(recv(fds[1], buf.ptr, buf.length, 0) == search_rsp.length && buf[0 .. search_rsp.length] == search_rsp[]);
+    assert(recv(fds[1], buf.ptr, buf.length, 0) < 0);
+
+    // an answer the socket has no room for waits, and goes once
+    bool waiting(short events)
+    {
+        Array!pollfd watched;
+        ble.append_watch(watched);
+        return watched.length == 1 && watched[0].events == events;
+    }
+    void block()
+    {
+        while (send(fds[0], notification.ptr, notification.length, 0) == notification.length) {}
+        assert(send(fds[1], mtu_req.ptr, mtu_req.length, 0) == mtu_req.length);
+        ble.service_sockets();
+        ble.service_sockets();
+        assert(waiting(POLLOUT));
+    }
+    block();
+    while (recv(fds[1], buf.ptr, buf.length, 0) > 0)
+        assert(buf[0] == ATTOpcode.notification);
+    ble.service_sockets();
+    assert(waiting(POLLIN));
+    assert(recv(fds[1], buf.ptr, buf.length, 0) == mtu_rsp.length && buf[0 .. mtu_rsp.length] == mtu_rsp[]);
+    assert(recv(fds[1], buf.ptr, buf.length, 0) < 0);
+
+    // a peer that leaves while its answer waits is torn down, and the answer with it
+    block();
+    close(fds[1]);
+    ble.service_sockets();
+    assert(!ble.find_session_by_peer(station(3)) && ble._unsent_answers.length == 0);
 
     // only a timeout holds up the next connect, and one that can't start fails
     enum ECONNREFUSED_ = 111;
