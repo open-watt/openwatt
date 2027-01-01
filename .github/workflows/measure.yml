@@ -10,6 +10,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     strategy:
+      fail-fast: false
       matrix: &cells
         include:
           - group: bk7231
@@ -47,6 +48,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
+      fail-fast: false
       matrix: *cells
     steps:
       - uses: actions/checkout@v5
@@ -64,15 +66,23 @@ jobs:
       - name: Compare with the saving runner
         run: |
           [ "${{ steps.manifest.outputs[matrix.group] }}" = "${{ needs.seed.outputs[matrix.group] }}" ] && echo "MANIFEST cold and restored match"
-      - name: Set up the Beken SDK without its cache
+      - name: Set up the Beken SDK
         if: matrix.group == 'bk7231'
         uses: ./.github/actions/setup-beken-sdk
         with:
-          runner-image: measure-miss
+          runner-image: ubuntu-24.04
           sdk-ref: 244bdfe86a1dd4324038814f3ebb8ebb24117dfb
           uf-ref: 0eff617610cc97e0d134bb8136cebb518a2a403b
           uf-sha256: de97f124582080a59e2640cf59831fe18562af3779c40325dbd23bd85be5173e
           packer-version: 4.14.4
+      - name: Recreate the image packer as an uncached SDK setup does
+        if: matrix.group == 'bk7231'
+        run: |
+          if dpkg-query -W python3.12-venv; then exit 1; fi
+          rm -rf .beken-sdk/pack-venv
+          sed -n '/sudo apt-get update/,$p' .github/actions/setup-beken-sdk/action.yml | tr -d '\r' > "$RUNNER_TEMP/venv.sh"
+          cat "$RUNNER_TEMP/venv.sh"
+          PACKER_VERSION=4.14.4 bash -e "$RUNNER_TEMP/venv.sh"
       - name: Build and measure firmware
         env:
           TARGETS: ${{ matrix.targets }}
