@@ -439,7 +439,11 @@ private:
         if (group_destination)
             r = RouteResult(RouteResult.Kind.local, iface, IPAddr(ip.dst));
         else
+        {
             r = route_lookup_v4(pkt);
+            if (r.kind != RouteResult.Kind.local && is_link_group(*pkt))
+                return packet_free(pkt);
+        }
         dispatch(pkt, r, firewall_v4, true);
     }
 
@@ -491,9 +495,16 @@ private:
         if (dst.is_link_local || src.is_link_local)
             return packet_free(pkt);
 
+        if (is_link_group(*pkt))
+            return packet_free(pkt);
+
         RouteResult6 r = route_lookup_v6_dst(dst);
         dispatch_v6(pkt, r, iface);
     }
+
+    // Every station on the link received this packet; routing it would duplicate it (RFC 1812 5.3.4 for IPv4).
+    static bool is_link_group(ref const Packet pkt)
+        => pkt.type == PacketType.ethernet && pkt.hdr!Ethernet().dst.is_multicast();
 
     void dispatch(Packet* pkt, ref RouteResult r, ref FirewallChains fw, bool transit = false)
     {
@@ -1161,5 +1172,142 @@ unittest
         sequence = icmp6_echo_send(stack, link_local, ingress, &replies.reply);
         icmp6_echo_cancel(sequence);
         assert(sequence && replies.count == 2);
+    }
+}
+
+unittest
+{
+    import manager.base : ObjectFlags;
+    import manager.expression : NamedArgument;
+
+    static class Link : EthernetStation
+    {
+        enum type_name = "link-broadcast-test-link";
+    nothrow @nogc:
+
+        uint transmissions;
+
+        ~this() {}
+
+        this(CID id, ObjectFlags flags = ObjectFlags.none)
+        {
+            super(collection_type_info!Link, id, flags);
+        }
+
+        override void medium_tx(Packet* packet)
+        {
+            ++transmissions;
+            packet_free(packet);
+        }
+    }
+
+    Link link = Collection!Link().create("link-broadcast-test");
+    assert(link && link.link_up);
+    scope(exit) link.destroy();
+
+    IPAddr local = IPAddr(192, 0, 2, 1);
+    IPAddr source = IPAddr(192, 0, 2, 2);
+    IPAddr other = IPAddr(192, 0, 2, 3);
+    IPAddr unreachable = IPAddr(203, 0, 113, 1);
+    IPAddress address = Collection!IPAddress().create("link-broadcast-test", ObjectFlags.none,
+        NamedArgument("address", IPNetworkAddress(local, 24)),
+        NamedArgument("interface", cast(BaseInterface)link));
+    assert(address);
+    scope(exit) address.destroy();
+
+    IPStack stack;
+    ubyte[6] mac = [2, 0, 0, 0, 0, 1];
+    stack.neighbour_v4.learn(source, link, mac[]);
+    stack.neighbour_v4.learn(other, link, mac[]);
+
+    align(uint.sizeof) ubyte[28] data;
+    StackPacket packet;
+
+    uint sent(IPAddr destination, MACAddress link_destination)
+    {
+        data[] = 0;
+        auto ip = cast(IPv4Header*)data.ptr;
+        data[0] = 0x45;
+        ip.total_length = nativeToBigEndian(ushort(data.length));
+        ip.ttl = 64;
+        ip.protocol = IPProtocol.icmp;
+        ip.src = source.b;
+        ip.dst = destination.b;
+        ip.checksum = nativeToBigEndian(internet_checksum(data[0 .. 20]));
+        data[20] = 8;
+        storeBigEndian(cast(ushort*)&data[22], internet_checksum(data[20 .. $]));
+        ref Ethernet eth = packet.init!Ethernet(data[]);
+        eth.src = MACAddress(mac);
+        eth.dst = link_destination;
+        uint before = link.transmissions;
+        stack.ingress_v4(&packet.packet, link);
+        return link.transmissions - before;
+    }
+
+    static if (has!"ip_forward")
+        assert(sent(other, link.mac) == 1);
+    assert(sent(other, MACAddress.broadcast) == 0);
+    assert(sent(unreachable, link.mac) == 1);
+    assert(sent(unreachable, MACAddress.broadcast) == 0);
+    assert(sent(local, MACAddress.broadcast) == 1);
+
+    static if (has!"inet6")
+    {
+        import urt.mem : free;
+        import protocol.ip : pseudo_header_checksum_v6;
+
+        IPv6Addr local6 = IPv6Addr(0x2001, 0xdb8, 1, 0, 0, 0, 0, 1);
+        IPv6Addr source6 = IPv6Addr(0x2001, 0xdb8, 1, 0, 0, 0, 0, 2);
+        IPv6Addr other6 = IPv6Addr(0x2001, 0xdb8, 1, 0, 0, 0, 0, 3);
+        IPv6Addr unreachable6 = IPv6Addr(0x2001, 0xdb8, 2, 0, 0, 0, 0, 1);
+        IPv6Addr group = IPv6Addr(0xff02, 0, 0, 0, 0, 0, 0, 0x1234);
+        IPv6Address address6 = Collection!IPv6Address().create("link-broadcast-test");
+        assert(address6);
+        scope(exit)
+        {
+            Collection!IPv6Address().remove(address6);
+            free(address6);
+        }
+        address6.address = IPv6NetworkAddress(local6, 64);
+        address6.iface = link;
+        stack.neighbour_v6.learn(source6, link, mac[]);
+        stack.neighbour_v6.learn(other6, link, mac[]);
+
+        align(uint.sizeof) ubyte[IPv6Header.sizeof + 8] data6;
+
+        uint sent6(IPv6Addr destination, MACAddress link_destination)
+        {
+            data6[] = 0;
+            auto ip = cast(IPv6Header*)data6.ptr;
+            ip.ver_tc_flow[0] = 0x60;
+            storeBigEndian(cast(ushort*)ip.payload_length.ptr, ushort(8));
+            ip.next_header = IPProtocol.icmp6;
+            ip.hop_limit = 64;
+            ip.src_addr = source6;
+            ip.dst_addr = destination;
+            data6[40] = Icmp6Type.echo_request;
+            ushort pseudo = pseudo_header_checksum_v6(ip.src, ip.dst, 8, IPProtocol.icmp6);
+            storeBigEndian(cast(ushort*)&data6[42], internet_checksum(data6[40 .. $], pseudo));
+            ref Ethernet eth = packet.init!Ethernet(data6[]);
+            eth.src = MACAddress(mac);
+            eth.dst = link_destination;
+            uint before = link.transmissions;
+            stack.ingress_v6(&packet.packet, link);
+            return link.transmissions - before;
+        }
+
+        static if (has!"ip_forward")
+        {
+            assert(sent6(other6, link.mac) == 1);
+            assert(sent6(unreachable6, link.mac) == 1);
+        }
+        assert(sent6(other6, MACAddress.broadcast) == 0);
+        assert(sent6(unreachable6, MACAddress.broadcast) == 0);
+        assert(sent6(local6, MACAddress.broadcast) == 1);
+
+        assert(sent6(group, ipv6_multicast_mac(group)) == 0);
+        mld_join(stack, group, link);
+        assert(sent6(group, ipv6_multicast_mac(group)) == 1);
+        mld_leave(stack, group, link);
     }
 }
