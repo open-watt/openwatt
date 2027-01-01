@@ -331,17 +331,18 @@ nothrow @nogc:
 
     override CompletionStatus startup()
     {
-        if (_kind == GpioKind.light && _drive == LightDrive.ws2812)
+        if (_kind != GpioKind.capture && !claim_lines())
+            return CompletionStatus.error;
+        if (is_pixel)
         {
             if (!ws2812_open(_ws, GpioLine(_chip, _gpio[0])))
             {
+                _lines = 0;
                 _fail_reason = "Cannot drive a WS2812 chain on this line";
                 return CompletionStatus.error;
             }
             _pixel = _index;
         }
-        else if (_kind != GpioKind.capture && !claim_lines())
-            return CompletionStatus.error;
         CompletionStatus materialised = materialise();
         if (materialised != CompletionStatus.complete)
             return materialised;
@@ -386,6 +387,7 @@ nothrow @nogc:
         {
             ws2812_set(_ws, _pixel, 0);
             ws2812_close(_ws);
+            _lines = 0;     // the chain lets go of its line with its last pixel
         }
         foreach (i, line; _claimed[0 .. _lines])
         {
@@ -504,6 +506,9 @@ private:
     bool _unsettled;
     bool _phase;
 
+    bool is_pixel() const pure
+        => _kind == GpioKind.light && _drive == LightDrive.ws2812;
+
     // this binding's earlier lines count too, so a line can't be listed twice
     bool claim_lines()
     {
@@ -513,7 +518,7 @@ private:
             {
                 foreach (used; other._claimed[0 .. other._lines])
                 {
-                    if (used == line)
+                    if (used == line && !(is_pixel && other._ws.is_open))
                     {
                         _fail_reason = "GPIO line is already in use";
                         return false;
@@ -694,8 +699,11 @@ private:
                     _colour.value(Colour(255, 255, 255));
             }
             watch_outputs(true);
-            foreach (line; _claimed[0 .. _lines])
-                gpio_output_init(line, _active == ActiveLevel.low);
+            if (!_ws.is_open)
+            {
+                foreach (line; _claimed[0 .. _lines])
+                    gpio_output_init(line, _active == ActiveLevel.low);
+            }
             render();
             set_device_online(true);
             return CompletionStatus.complete;

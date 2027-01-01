@@ -11,6 +11,8 @@ import urt.endian;
 import urt.time;
 import urt.uuid;
 
+import protocol.ble.iface : ATTOpcode;
+
 nothrow @nogc:
 
 
@@ -83,6 +85,38 @@ alias ATTResponseDelegate = void delegate(const(ubyte)[] value, ATTError error) 
 
 enum Duration att_transaction_timeout = 30.seconds;
 
+// answer a peer's request on behalf of a device with no attributes; empty for a PDU that expects no answer
+ubyte[] answer_att_request(const(ubyte)[] pdu, ushort rx_mtu, ref ubyte[5] rsp)
+{
+    if (pdu.length == 0)
+        return null;
+
+    // requests have even opcodes; 0x40 marks a command
+    ubyte op = pdu[0];
+    if ((op & 0x41) || op == ATTOpcode.confirmation)
+        return null;
+
+    bool truncated = pdu.length < 3;
+    if (op == ATTOpcode.exchange_mtu_req && !truncated)
+    {
+        rsp[0] = ATTOpcode.exchange_mtu_rsp;
+        rsp[1 .. 3] = rx_mtu.nativeToLittleEndian;
+        return rsp[0 .. 3];
+    }
+
+    bool search = op == ATTOpcode.find_information_req || op == ATTOpcode.find_by_type_value_req ||
+                  op == ATTOpcode.read_by_type_req || op == ATTOpcode.read_by_group_type_req;
+    rsp[0] = ATTOpcode.error_rsp;
+    rsp[1] = op;
+    rsp[2] = truncated ? 0 : pdu[1];
+    rsp[3] = truncated ? 0 : pdu[2];
+    if (op == ATTOpcode.execute_write_req) // carries flags, not a handle
+        rsp[4] = ATTError.request_not_supported;
+    else
+        rsp[4] = truncated ? ATTError.invalid_pdu : search ? ATTError.attribute_not_found : ATTError.invalid_handle;
+    return rsp[];
+}
+
 
 // --- UUID helpers ---
 
@@ -127,4 +161,51 @@ void guid_to_att_uuid(ref const GUID g, ref ubyte[16] le)
     be[8 .. 16] = g.data4;
     foreach (i; 0 .. 16)
         le[i] = be[15 - i];
+}
+
+
+unittest
+{
+    static void check(const(ubyte)[] pdu, const(ubyte)[] expect)
+    {
+        ubyte[5] rsp = void;
+        assert(answer_att_request(pdu, 247, rsp) == expect);
+    }
+
+    static immutable ubyte[3] mtu_req = [ATTOpcode.exchange_mtu_req, 185, 0];
+    static immutable ubyte[3] mtu_rsp = [ATTOpcode.exchange_mtu_rsp, 247, 0];
+    check(mtu_req[], mtu_rsp[]);
+
+    static immutable ubyte[4] searches = [ATTOpcode.find_information_req, ATTOpcode.find_by_type_value_req, ATTOpcode.read_by_type_req, ATTOpcode.read_by_group_type_req];
+    foreach (op; searches)
+    {
+        ubyte[7] req = [op, 0x01, 0x02, 0xFF, 0xFF, 0x00, 0x28];
+        ubyte[5] rsp = [ATTOpcode.error_rsp, op, 0x01, 0x02, ATTError.attribute_not_found];
+        check(req[0 .. op == ATTOpcode.find_information_req ? 5 : 7], rsp[]);
+    }
+
+    static immutable ubyte[3] read = [ATTOpcode.read_req, 0x03, 0x02];
+    static immutable ubyte[5] read_rsp = [ATTOpcode.error_rsp, ATTOpcode.read_req, 0x03, 0x02, ATTError.invalid_handle];
+    check(read[], read_rsp[]);
+
+    static immutable ubyte[3] truncated = [ATTOpcode.exchange_mtu_req, ATTOpcode.read_by_type_req, ATTOpcode.read_req];
+    foreach (op; truncated)
+    {
+        ubyte[2] req = [op, 0x03];
+        ubyte[5] rsp = [ATTOpcode.error_rsp, op, 0, 0, ATTError.invalid_pdu];
+        check(req[], rsp[]);
+        check(req[0 .. 1], rsp[]);
+    }
+    check(null, null);
+
+    static immutable ubyte[2] execute = [ATTOpcode.execute_write_req, 0x01];
+    static immutable ubyte[5] execute_rsp = [ATTOpcode.error_rsp, ATTOpcode.execute_write_req, 0, 0, ATTError.request_not_supported];
+    check(execute[], execute_rsp[]);
+
+    static immutable ubyte[6] unanswered = [ATTOpcode.write_cmd, ATTOpcode.signed_write_cmd, ATTOpcode.confirmation, ATTOpcode.read_rsp, ATTOpcode.notification, ATTOpcode.indication];
+    foreach (op; unanswered)
+    {
+        ubyte[4] pdu = [op, 0x03, 0x00, 0x01];
+        check(pdu[], null);
+    }
 }

@@ -1420,6 +1420,16 @@ service 0000FFF0-0000-1000-8000-00805F9B34FB  handles 0x0008-0xFFFF
   0x000D  0x000C  -       --CW----  0000FFF2-0000-1000-8000-00805F9B34FB
 ```
 
+### `/protocol/zigbee`
+
+| Command | Syntax | Description |
+| --- | --- | --- |
+| `nodes` | `/protocol/zigbee/nodes` | List known nodes. |
+| `describe` | `/protocol/zigbee/describe <node>` | Show everything known about a node, by EUI-64, name or address (`0x1205`). |
+
+`ACCESS`: `r` read, `w` write, `p` reported, `?` unknown.
+Interview stages: `n` node, `p` power, `e` endpoints, `c` clusters, `a` attributes, `b`/`B` basic info requested/received.
+
 ### `/protocol/ip/*`
 
 IP configuration for the in-tree network stack. On desktop hosts the kernel's
@@ -1833,6 +1843,11 @@ lifecycle work in `TODO.md`.
 On supported platforms, `reboot-delay` sets the delay between a successful upload and
 the reboot. It defaults to `500ms`. Use `0s` for an immediate reboot. Negative delays
 are rejected when setting or restoring the configuration.
+
+If an upload is cut off, send it again from the start. The device refuses a second
+upload with `503` while one is in progress. If the first client vanished without
+closing its connection, a new upload is accepted once ten seconds have passed without
+data from the old one.
 
 ### `/automation`
 

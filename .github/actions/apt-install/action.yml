@@ -12,6 +12,10 @@ inputs:
     description: dpkg architecture to enable first (e.g. i386, armhf).
     required: false
     default: ''
+  pinned:
+    description: The packages are name=version and include every dependency outside the base system, so all runner images share one cache.
+    required: false
+    default: 'false'
 
 runs:
   using: composite
@@ -23,9 +27,15 @@ runs:
         PACKAGES: ${{ inputs.packages }}
         SET: ${{ inputs.key }}
         FOREIGN_ARCH: ${{ inputs.foreign-arch }}
+        PINNED: ${{ inputs.pinned }}
       run: |
         image="${ImageOS:-$( . /etc/os-release && echo "$ID$VERSION_ID" )}"
-        hash=$({ printf '%s|%s\n' "$PACKAGES" "$FOREIGN_ARCH"; dpkg-query -W -f='${binary:Package}=${Version}\n'; } | sha256sum | cut -c1-12)
+        hash=$({
+            printf '%s|%s\n' "$PACKAGES" "$FOREIGN_ARCH"
+            # Ubuntu publishes amd64v3 builds under the same version; the image chooses which apt fetches.
+            apt-config dump APT::Architecture-Variants
+            [ "$PINNED" = 'true' ] || dpkg-query -W -f='${binary:Package}=${Version}\n'
+        } | sha256sum | cut -c1-12)
         # The cache restore untars as the runner user, so the parent must not be root-owned.
         mkdir -p "$HOME/.apt-debs"
         echo "dir=$HOME/.apt-debs/$SET" >> "$GITHUB_OUTPUT"
@@ -36,7 +46,7 @@ runs:
 
     - name: Cache apt packages
       id: cache
-      uses: actions/cache@v5
+      uses: actions/cache/restore@v5
       with:
         path: ${{ steps.prep.outputs.dir }}
         key: ${{ steps.prep.outputs.key }}
@@ -47,26 +57,51 @@ runs:
       env:
         PACKAGES: ${{ inputs.packages }}
         DIR: ${{ steps.prep.outputs.dir }}
+        PINNED: ${{ inputs.pinned }}
       run: |
         sudo rm -rf "$DIR"
         mkdir -p "$DIR/partial"
         sudo apt-get update
-        sudo apt-get install -y --no-install-recommends --download-only \
-            -o Dir::Cache::archives="$DIR" -o APT::Sandbox::User=root -o Acquire::Retries=5 $PACKAGES
+        if [ "$PINNED" = 'true' ]; then
+            # Unlike install, download also fetches packages this image already has.
+            ( cd "$DIR" && sudo apt-get download -o APT::Sandbox::User=root -o Acquire::Retries=5 $PACKAGES )
+        else
+            sudo apt-get install -y --no-install-recommends --download-only \
+                -o Dir::Cache::archives="$DIR" -o APT::Sandbox::User=root -o Acquire::Retries=5 $PACKAGES
+        fi
         sudo chown -R "$(id -u):$(id -g)" "$DIR"
         rm -rf "$DIR/partial" "$DIR/lock"
         du -sh "$DIR"
 
+    # actions/cache would save from a post step, which loses its inputs when this action is nested.
+    - name: Save apt packages
+      if: steps.cache.outputs.cache-hit != 'true' && github.event_name != 'pull_request'
+      uses: actions/cache/save@v5
+      with:
+        path: ${{ steps.prep.outputs.dir }}
+        key: ${{ steps.prep.outputs.key }}
+
     - name: Install packages
       shell: bash
       env:
+        PACKAGES: ${{ inputs.packages }}
         DIR: ${{ steps.prep.outputs.dir }}
       run: |
         shopt -s nullglob
         debs=("$DIR"/*.deb)
-        [ ${#debs[@]} -gt 0 ] || exit 0
         # A stale cache can miss a dep the current image no longer preinstalls; fall back to the archive.
-        sudo dpkg -i "${debs[@]}" || {
+        [ ${#debs[@]} -eq 0 ] || sudo dpkg -i "${debs[@]}" || {
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends -f
         }
+        for package in $PACKAGES; do
+            installed=$(dpkg-query -W -f='${db:Status-Abbrev}${Version}' "${package%%=*}" || true)
+            case "$package" in
+                *=*) expected="ii ${package#*=}" ;;
+                *) expected="ii ${installed#ii }" ;;
+            esac
+            if [ "$installed" != "$expected" ]; then
+                echo "::error::$package is not installed (found '$installed')"
+                exit 1
+            fi
+        done
