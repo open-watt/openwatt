@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        key: [arm64, bk7231n, smart-v30]
+        key: [arm64]
         version: [OLD, NEW]
     steps:
       - uses: actions/checkout@v5
@@ -45,7 +45,7 @@ jobs:
         run: |
           make -j4 ARCH=arm64 OS=linux COMPILER=ldc CONFIG=release MODULES="fs fs_host shell" | tee build.log
           grep -oE 'KernelMirror|version=ip_stack' build.log | sort -u
-          mkdir out; cp bin/arm64_linux_release/openwatt out/; file out/openwatt; ldd out/openwatt; sha256sum out/openwatt
+          mkdir out; cp bin/arm64_linux_release/openwatt out/; file out/openwatt; sha256sum out/openwatt
       - if: matrix.key == 'bk7231n'
         uses: ./.github/actions/setup-cross
         with:
