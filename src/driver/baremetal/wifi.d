@@ -181,9 +181,6 @@ nothrow @nogc:
 protected:
     override bool validate() const
     {
-        // The BL808 blob accepts one virtual interface at a time. It exposes
-        // two host-side VIF slots, but MM_ADD_IF_CFM returns CO_FAIL for the
-        // second VIF in both STA-first and AP-first order.
         if (_num_ap > 1 || _num_client > 1)
             return false;
         if (!supports_apsta && _num_ap > 0 && _num_client > 0)
@@ -242,11 +239,7 @@ protected:
         }
 
         if (monitor)
-        {
             wifi_set_raw_rx_callback(_wifi, &wifi_raw_rx_dispatch);
-            if (super.channel != 0 && _num_client == 0 && _num_ap == 0)
-                apply_channel(super.channel);
-        }
 
         WifiCapability caps;
         if (drv_get_capability(band, caps))
@@ -297,9 +290,7 @@ protected:
             return;
         wifi_set_raw_rx_callback(_wifi, enabled ? &wifi_raw_rx_dispatch : null);
         if (_num_client == 0 && _num_ap == 0)
-            update_drv_mode();
-        if (enabled && super.channel != 0 && _num_client == 0 && _num_ap == 0)
-            apply_channel(super.channel);
+            schedule_mode_update(getTime());
     }
 
     override void on_band_changed(WifiBand)
@@ -364,7 +355,10 @@ private:
             m = WifiMode.ap;
         else if (monitor)
             m = WifiMode.monitor;
-        return wifi_set_mode(_wifi, m);
+        Result r = wifi_set_mode(_wifi, m);
+        if (r && m == WifiMode.monitor && super.channel != 0)
+            r = wifi_set_channel(_wifi, super.channel);
+        return r;
     }
 
     void schedule_mode_update(MonoTime when)
