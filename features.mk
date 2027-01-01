@@ -86,11 +86,12 @@ override PLATFORM_WITHOUT += $(filter-out $(BOARD_MODULES),routerboot) $(if $(fi
     $(if $(FS_BACKEND),,fs) $(filter-out $(FS_MODULES),fs_host fs_littlefs fs_spiffs fs_tuya_uf) \
     $(if $(filter windows linux ubuntu,$(OS))$(filter bk7231n bk7231t bk7238 bl808 rtl8720 bk7258 bk7239n esp32 esp32-s2 esp32-s3 esp32-s31 esp32-c2 esp32-c3 esp32-c5 esp32-c6 ipq4018,$(PLATFORM))$(filter bl618:1,$(PLATFORM):$(BL618_WIFI_ADAPTER)),,wifi_radio) \
     $(if $(filter windows,$(OS))$(filter bk7231t,$(PLATFORM)),wifi_ap) \
-    $(if $(filter windows linux ubuntu,$(OS))$(filter mt7621 ipq4018 ipq6010,$(PLATFORM)),,eth_switch)
+    $(if $(filter windows linux ubuntu,$(OS))$(filter mt7621 ipq4018 ipq6010,$(PLATFORM)),,eth_switch) \
+    $(if $(filter windows,$(OS))$(filter rtl8720 esp32%,$(PLATFORM)),wifi_scan)
 
 include modules.mk
 
-LEGACY_MODS_switch := aes_gcm ecdsa fs fs_host fs_littlefs fs_spiffs fs_tuya_uf i2c wifi_radio wifi_sta wifi_ap shell sync profile bridge vlan udp rdp pcap_binary pcap_cli serial wpan ethernet eth_switch spi sfp
+LEGACY_MODS_switch := aes_gcm ecdsa fs fs_host fs_littlefs fs_spiffs fs_tuya_uf i2c wifi_radio wifi_sta wifi_ap wifi_scan shell sync profile bridge vlan udp rdp pcap_binary pcap_cli serial wpan ethernet eth_switch spi sfp
 LEGACY_MODS_switch-ip := $(LEGACY_MODS_switch) ip_stack inet inet6 tcp ip_forward ipv6_ra dhcp_client dhcp_server
 LEGACY_MODS_switch-http := $(LEGACY_MODS_switch-ip) http_server http_client http_binding websocket http_files api ota automation
 LEGACY_MODS_switch-https := $(LEGACY_MODS_switch-http) tls
@@ -98,7 +99,7 @@ LEGACY_MODS_switch-https := $(LEGACY_MODS_switch-http) tls
 LEGACY_BARRED = $(if $(filter 0,$(MODBUS)),modbus) $(if $(filter 0,$(HTTP_CLIENT)),http_client) \
     $(if $(filter 0,$(HTTP_FILESERVER)),http_files) $(if $(filter 0,$(IPV6)),inet6) \
     $(if $(filter 0,$(GATEWAY)),ip_forward ipv6_ra dhcp_server) $(if $(filter 0,$(RDP)),rdp) \
-    $(if $(filter 0,$(SFP)),sfp) $(if $(filter 1,$(HEADLESS)),shell)
+    $(if $(filter 0,$(SFP)),sfp) $(if $(filter 1,$(HEADLESS)),shell) $(if $(filter 1,$(TINY)),wifi_scan)
 
 mod_comma := ,
 MOD_SELECTORS := MODULES WITH WITHOUT BOARD BOARD_MODULES BOARD_WITHOUT PLATFORM_WITHOUT TINY FEATURES HEADLESS MODBUS HTTP_CLIENT HTTP_FILESERVER IPV6 GATEWAY RDP SFP

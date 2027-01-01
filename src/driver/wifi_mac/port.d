@@ -88,13 +88,14 @@ nothrow @nogc:
         => cast(const(char)[])name[0 .. name_length];
 }
 
-/// The state of one radio. An image without a station or access points leaves that half out. Everything happens inside service() or a call from the same task, so nothing here takes a lock.
-struct WifiPort(Radio, bool with_station = true, bool with_aps = true)
+/// The state of one radio. An image without a station or access points leaves that half out, and one without a station or the scan command never looks for networks. Everything happens inside service() or a call from the same task, so nothing here takes a lock.
+struct WifiPort(Radio, bool with_station = true, bool with_aps = true, bool with_scan = true)
 {
 nothrow @nogc:
 
     static assert(check_radio!Radio);
     static assert(with_station || with_aps);
+    enum finds_networks = with_scan || with_station;     // joining a network scans for it first
     enum uint ap_count = with_aps ? Radio.access_points : 0, max_clients = with_aps ? Radio.clients : 0;
     enum uint all_links = ap_count + 2;
 
@@ -161,13 +162,16 @@ nothrow @nogc:
     }
 
     // Scan
-    Scan scan;
+    static if (finds_networks)
+        Scan scan;
+    else
+        enum scan = Scan.none;
     bool scan_joining;
     WifiScanConfig scan_config;
     ubyte[32] scan_name;
     MonoTime scan_deadline;
     Found[] found;      // empty unless a scan runs
-    ubyte found_count;
+    ushort found_count;
 
     bool running() const
         => ready && radio.running;
@@ -377,7 +381,8 @@ nothrow @nogc:
         client_count = 0;
         station = Station.idle;
         station_peers = 0;
-        scan = Scan.none;
+        static if (finds_networks)
+            scan = Scan.none;
         foreach (i, ref ap; aps[])
         {
             const lost = ap.stopping || (ap.wanted && ap.reported);
@@ -395,7 +400,8 @@ nothrow @nogc:
             station_announced = false;
             report(WifiEvent.sta_stopped);
         }
-        drop_found();
+        static if (finds_networks)
+            drop_found();
         if (lost_scan)
             report(WifiEvent.scan_failed);
     }
@@ -424,7 +430,8 @@ nothrow @nogc:
             station_announced = false;
             report(WifiEvent.sta_stopped);
         }
-        step_scan(now);
+        static if (finds_networks)
+            step_scan(now);
         static if (with_station)
             step_station(now);
         static if (with_aps)
@@ -435,7 +442,10 @@ nothrow @nogc:
             failures = 0;
     }
 
-    mixin ScanPart;
+    static if (finds_networks)
+        mixin ScanPart;
+    else
+        void scan_done(bool) {}
     static if (with_station)
         mixin StationPart;
     mixin AccessPointPart;
@@ -574,12 +584,15 @@ nothrow @nogc:
             return;
         if (frame[0] == Subtype.beacon || frame[0] == Subtype.probe_response)
         {
-            Bss heard;
-            if (scan >= Scan.running && parse_bss(frame, heard))
+            static if (finds_networks)
             {
-                if (!heard.channel)
-                    heard.channel = number;
-                record(heard, rssi);
+                Bss heard;
+                if (scan >= Scan.running && parse_bss(frame, heard))
+                {
+                    if (!heard.channel)
+                        heard.channel = number;
+                    record(heard, rssi);
+                }
             }
             if (station >= Station.keying && station <= Station.connected && frame[16 .. 22] == bss.bssid)
             {
