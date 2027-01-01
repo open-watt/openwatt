@@ -76,7 +76,7 @@ aa55: 6, 26, u8, %,        desc: data_soc, , high, "State of Charge"
 
 **Element Syntax**:
 ```
-zb: cluster, attribute, type[/access], [units,] desc: id, display_units, sample_frequency, "description"
+zb: cluster, attribute[(manufacturer)], type[/access], [units,] desc: id, display_units, sample_frequency, "description"
 ```
 
 **Examples**:
@@ -86,11 +86,49 @@ zb: 6, 0x0000, u8/R,        desc: onoff, , report, "On/Off"
 zb: 1, 0x0021, u8/R, 0.5%,  desc: batt_percentage_remaining, %, low, "Battery Remaining"
 ```
 
-**Note**: Zigbee elements in device templates use endpoint prefix:
+The frequency in `desc:` applies only to attributes mapped by the selected device
+template. A frequency in the map's nested `desc:` overrides it. An omitted
+frequency means `report`. `const`, `config` and `ondemand` add no periodic reads
+or reporting setup. Tuya datapoints and derived IAS Zone status fields retain
+their own event handling.
+
+- `realtime` and `high` request a read every second, `medium` every 10 seconds,
+  and `low` every 60 seconds. Due reads share a request for the same endpoint,
+  cluster and manufacturer. Sleeping devices wait for natural activity and
+  missed intervals collapse into one read.
+- `report` requests binding and Configure Reporting, with a 15 minute maximum.
+  Boolean, bitmap and enum values are reported on every change, with no minimum
+  interval. Integers and single or double precision values are reported when they
+  change by one raw unit, at most every 10 seconds.
+- `report(10s 15m 5)` overrides the intervals and raw integer change. For a
+  temperature in hundredths of a degree, 5 means 0.05 degrees. Separate
+  arguments with spaces. Use whole
+  seconds, minutes or hours (`s`, `m`, `h`), at most 65534 seconds. The maximum
+  must be positive and at least the minimum. An explicit change must be
+  positive, at most 4294967295 and fit the wire type. Malformed settings do not schedule work.
+
+The controller requests an initial value before setting up reports unless the device
+says the attribute cannot be read. A failed initial read still allows reporting
+setup when the type is known and the device has not ruled out reporting.
+Periodic polls resume at the next scheduled interval after a timeout. A definite
+unsupported response stops polling that attribute until reattachment.
+When no report arrives within the maximum interval plus 10 seconds, the
+controller reads the value and sets up reporting again. After three attempts, or
+one when reporting access is unknown, it only reads the value, once every maximum
+interval. An attribute that refuses reporting is read at the same rate. A report
+or reattachment starts the attempts again. A sleepy device gets one scheduled
+request group per wake. These intervals are requests to the device
+and delivery depends on device support and availability.
+
+Zigbee elements in device templates use an endpoint prefix:
 ```
-element-map: switch, @1:onoff      # Endpoint 1, attribute onoff
-element-map: manufacturer, @1:mfg_name
+element-map: switch, @1$onoff      # Endpoint 1, attribute onoff
+element-map: manufacturer, @1$mfg_name
 ```
+
+ZCL reserves one value of each integer type to mean "no reading": all ones when
+unsigned, the lowest value when signed. These never update an element or its
+timestamp, and need nothing in the profile.
 
 ## Data Types
 
@@ -135,7 +173,7 @@ Units specify how raw values should be interpreted:
 
 ## Sample Frequencies
 
-Indicates how often elements should be sampled:
+Bindings interpret these frequency classes. See the Zigbee section for its intervals.
 
 - **`realtime`** - Sub-second to seconds (high-speed measurements)
 - **`high`** - Seconds to minutes (frequently changing values)
@@ -226,9 +264,9 @@ element-map: temp, @data_c_inverter_temp
 
 **3. Zigbee Endpoint Mapping**:
 ```
-element-map: switch, @1:onoff           # Endpoint 1
-element-map: manufacturer, @1:mfg_name
-element-map: switch2, @2:onoff          # Endpoint 2
+element-map: switch, @1$onoff           # Endpoint 1
+element-map: manufacturer, @1$mfg_name
+element-map: switch2, @2$onoff          # Endpoint 2
 ```
 
 **4. Sampler Mapping** (REST/JSON):

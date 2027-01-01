@@ -385,10 +385,11 @@ nothrow @nogc:
         return send_zcl_message(n.id, dst_endpoint, src_endpoint, profile, cluster, command, flags, payload, pcp, response_handler, user_data);
     }
 
-    final int send_zcl_message(ushort dst, ubyte dst_endpoint, ubyte src_endpoint, ushort profile, ushort cluster, ZCLCommand command, ubyte flags, const(void)[] payload, PCP pcp = PCP.be, ZCLResponseHandler response_handler = null, void* user_data = null)
+    final int send_zcl_message(ushort dst, ubyte dst_endpoint, ubyte src_endpoint, ushort profile, ushort cluster, ZCLCommand command, ubyte flags, const(void)[] payload, PCP pcp = PCP.be, ZCLResponseHandler response_handler = null, void* user_data = null, ushort manufacturer = 0)
     {
         ZCLHeader hdr;
         hdr.control = flags;
+        hdr.manufacturer_code = manufacturer;
         if (command >= 0x8000)
             return -1;
         else
@@ -412,7 +413,7 @@ nothrow @nogc:
         if (response_handler && (hdr.control & ZCLControlFlags.response) == 0)
         {
             req = _zcl_request_pool.alloc();
-            *req = ZCLRequest(RequestState(MonoTime(), _interface, -1, dst, cluster, hdr.seq, dst_endpoint, ZigbeeResult.pending), response_handler, user_data);
+            *req = ZCLRequest(RequestState(MonoTime(), _interface, -1, dst, cluster, hdr.seq, dst_endpoint, ZigbeeResult.pending), response_handler, user_data, manufacturer, hdr.cluster_local);
             _zcl_requests.pushBack(req);
             progress = &req.state.progress_callback;
         }
@@ -460,7 +461,7 @@ nothrow @nogc:
         }
     }
 
-    final ZigbeeResult zcl_request(ushort dst, ubyte dst_endpoint, ubyte src_endpoint, ushort profile, ushort cluster, ZCLCommand command, ubyte flags, const(void)[] payload, out ZCLResponse response, PCP pcp = PCP.be)
+    final ZigbeeResult zcl_request(ushort dst, ubyte dst_endpoint, ubyte src_endpoint, ushort profile, ushort cluster, ZCLCommand command, ubyte flags, const(void)[] payload, out ZCLResponse response, PCP pcp = PCP.be, ushort manufacturer = 0)
     {
         debug assert(is_in_fibre(), "send_message_async() must be called from a fibre context");
 
@@ -489,7 +490,7 @@ nothrow @nogc:
 
         ev.timeout = Timer(10.seconds);
 
-        int handle = send_zcl_message(dst, dst_endpoint, src_endpoint, profile, cluster, command, flags, payload, pcp, &data.response, null);
+        int handle = send_zcl_message(dst, dst_endpoint, src_endpoint, profile, cluster, command, flags, payload, pcp, &data.response, null, manufacturer);
         if (handle < 0)
             return ZigbeeResult.failed;
 
@@ -556,6 +557,12 @@ nothrow @nogc:
 
     final bool is_network_up() const pure
         => zigbee_iface()._network_status == EmberStatus.NETWORK_UP;
+
+    final bool on_pan(ushort pan) const pure
+    {
+        auto radio = zigbee_iface();
+        return radio && radio._network_status == EmberStatus.NETWORK_UP && radio.pan_id == pan;
+    }
 
     final void arm_extended_timeout(ref NodeMap node)
     {
@@ -750,6 +757,9 @@ protected:
                             return; // malformed
 
                         ZCLRequest* req = _zcl_requests[i];
+                        // only a global command answers a global one, and both kinds share the same numbers
+                        if (req.manufacturer != zcl.manufacturer_code || (zcl.cluster_local && !req.cluster_local))
+                            continue;
                         _zcl_requests.remove(i);
                         record_recent(req.dst, req.cluster, req.seq, req.endpoint);
                         ZCLResponseHandler handler = req.response_handler;
@@ -872,6 +882,12 @@ protected:
         return tag > 0 ? ZDOReply.sent : ZDOReply.impossible;
     }
 
+package:
+    version (unittest)
+    void receive_for_test(const(Packet)* p)
+    {
+        incoming_packet(p, _interface, PacketDirection.incoming, null);
+    }
 
 private:
 
@@ -1044,6 +1060,8 @@ private:
 
         ZCLResponseHandler response_handler;
         void* user_data;
+        ushort manufacturer;
+        bool cluster_local;
     }
 
     struct RecentRequest
@@ -1274,8 +1292,8 @@ nothrow @nogc:
     void abort_zcl_request(int handle)
         => _node.abort_zcl_request(handle);
 
-    ZigbeeResult zcl_request(ushort dst, ubyte endpoint, ushort profile, ushort cluster, ZCLCommand command, ubyte flags, const(void)[] payload, out ZCLResponse response, PCP pcp = PCP.be)
-        => _node.zcl_request(dst, endpoint, _endpoint, profile, cluster, command, flags, payload, response, pcp);
+    ZigbeeResult zcl_request(ushort dst, ubyte endpoint, ushort profile, ushort cluster, ZCLCommand command, ubyte flags, const(void)[] payload, out ZCLResponse response, PCP pcp = PCP.be, ushort manufacturer = 0)
+        => _node.zcl_request(dst, endpoint, _endpoint, profile, cluster, command, flags, payload, response, pcp, manufacturer);
 
 protected:
 
