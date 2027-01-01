@@ -118,6 +118,20 @@ void get_hostname(Session session)
     session.write_line(hostname);
 }
 
+void p256_time(Session session)
+{
+    import urt.crypto.p256 : P256Point, p256_ecdh, p256_public_key;
+
+    ubyte[32] key = 0x5A, secret = void;
+    P256Point point = void;
+    const start = getTime();
+    const made = p256_public_key(key, point);
+    const middle = getTime();
+    const agreed = p256_ecdh(key, point, secret);
+    const end = getTime();
+    session.write_line("public key ", made, " ", (middle - start).as!"usecs", " us, shared secret ", agreed, " ", (end - middle).as!"usecs", " us, check ", secret[0]);
+}
+
 void uptime(Session session)
 {
     session.write_line(getAppTime());
