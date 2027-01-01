@@ -76,7 +76,7 @@ aa55: 6, 26, u8, %,        desc: data_soc, , high, "State of Charge"
 
 **Element Syntax**:
 ```
-zb: cluster, attribute, type[/access], [units,] desc: id, display_units, sample_frequency, "description"
+zb: cluster, attribute[(manufacturer)], type[/access], [units,] desc: id, display_units, sample_frequency, "description"
 ```
 
 **Examples**:
@@ -91,6 +91,10 @@ zb: 1, 0x0021, u8/R, 0.5%,  desc: batt_percentage_remaining, %, low, "Battery Re
 element-map: switch, @1:onoff      # Endpoint 1, attribute onoff
 element-map: manufacturer, @1:mfg_name
 ```
+
+ZCL reserves one value of each integer type to mean "no reading": all ones when
+unsigned, the lowest value when signed. These never update an element or its
+timestamp, and need nothing in the profile.
 
 ## Data Types
 
