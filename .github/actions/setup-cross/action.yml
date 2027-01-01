@@ -16,13 +16,31 @@ runs:
   steps:
     # arm links newlib's libc.a through the gcc-arm-none-eabi-lib alternative, so newlib
     # is explicit here; its libstdc++-arm-none-eabi-newlib recommend (463MB) is not linked.
+    - name: Select packages
+      id: select
+      if: inputs.toolchain != 'aarch64-none-elf'
+      shell: bash
+      env:
+        PACKAGES: ${{ inputs.packages || format('gcc-{0} picolibc-{0}', inputs.toolchain) }}${{ inputs.toolchain == 'arm-none-eabi' && ' libnewlib-arm-none-eabi' || '' }}
+        PINNED: ${{ inputs.packages == '' }}
+        TOOLCHAIN: ${{ inputs.toolchain }}
+      run: |
+        pins="$GITHUB_ACTION_PATH/packages/$ImageOS-$TOOLCHAIN"
+        if [ "$PINNED" = 'true' ] && [ -f "$pins" ]; then
+            PACKAGES=$(paste -sd' ' "$pins")
+        else
+            PINNED=false
+        fi
+        echo "packages=$PACKAGES" >> "$GITHUB_OUTPUT"
+        echo "pinned=$PINNED" >> "$GITHUB_OUTPUT"
+
     - name: Install cross toolchain
       if: inputs.toolchain != 'aarch64-none-elf'
       uses: ./.github/actions/apt-install
       with:
         key: ${{ inputs.apt-key || inputs.toolchain }}
-        packages: ${{ inputs.packages || format('gcc-{0} picolibc-{0}', inputs.toolchain) }}${{ inputs.toolchain == 'arm-none-eabi' && ' libnewlib-arm-none-eabi' || '' }}
-        self-contained: ${{ inputs.packages == '' }}
+        packages: ${{ steps.select.outputs.packages }}
+        pinned: ${{ steps.select.outputs.pinned }}
 
     - name: Install ARM64 cross-toolchain
       if: inputs.toolchain == 'aarch64-none-elf'

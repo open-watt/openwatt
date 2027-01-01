@@ -5,38 +5,61 @@ on:
 permissions:
   contents: read
 jobs:
-  esp-cold:
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    env:
-      IDF_CCACHE_ENABLE: 1
-      CCACHE_BASEDIR: ${{ github.workspace }}
-      CCACHE_COMPILERCHECK: content
-      CCACHE_MAXSIZE: 384M
+  seed:
+    name: seed (${{ matrix.toolchain }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    strategy:
+      matrix: &cells
+        include:
+          - toolchain: riscv64-unknown-elf
+            runner: ubuntu-24.04
+            preinstall: binutils-riscv64-unknown-elf
+            targets: '[{"platform":"bl618"},{"platform":"bl808"},{"platform":"ch32v307","board":"ebyte-nb183"}]'
+          - toolchain: arm-none-eabi
+            runner: ubuntu-latest
+            preinstall: binutils-arm-none-eabi libnewlib-dev
+            targets: '[{"platform":"rtl8720","board":"nicemcu-8720-v1","image":"km4_image2.bin"}]'
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install part of the requested set first
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ${{ matrix.preinstall }}
+          dpkg-query -W ${{ matrix.preinstall }}
+      - uses: ./.github/actions/setup-cross
+        with: { toolchain: "${{ matrix.toolchain }}" }
+      - name: Show the saved archive
+        run: |
+          ls "$HOME/.apt-debs/${{ matrix.toolchain }}"
+          sort .github/actions/setup-cross/packages/$ImageOS-${{ matrix.toolchain }} > want
+          dpkg-query -W -f='${Package}=${Version}\n' $(cut -d= -f1 want) | sort | diff want - && echo "MANIFEST seed matches"
+  restore:
+    name: restore (${{ matrix.toolchain }})
+    needs: seed
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      matrix: *cells
     steps:
       - uses: actions/checkout@v5
         with: { submodules: recursive, fetch-depth: 1 }
       - uses: dlang-community/setup-dlang@v2
-        with: { compiler: ldc }
-      - uses: ./.github/actions/setup-esp-idf
-        with: { targets: 'esp32c5,esp32c6,esp32p4', llc: false }
-      - uses: ./.github/actions/apt-install
-        with: { key: ccache-lld, packages: ccache lld }
-      - name: Two against three builds from an empty object cache
-        env:
-          TARGETS: '[{"platform":"esp32-c5"},{"platform":"esp32-c6"},{"platform":"esp32-p4","board":"wt99p4c5-s1"}]'
+        with: { compiler: ldc-1.43.0 }
+      - name: Require a runner without the preinstalled packages
         run: |
-          sed 's/, 3 if "IDF_REF" in os.environ else 2)/, 2)/' .github/build_firmware.py > .github/two.py
-          ! cmp -s .github/two.py .github/build_firmware.py
-          temp=$RUNNER_TEMP
-          for script in two build_firmware; do
-            rm -rf obj bin; export RUNNER_TEMP=$(mktemp -d -p "$temp") CCACHE_DIR=$(mktemp -d -p "$temp")
-            (while sleep 1; do awk '/MemAvailable/{print $2}' /proc/meminfo; done > "$RUNNER_TEMP/mem") & watch=$!
-            a=$(date +%s%N); python3 .github/$script.py > "$RUNNER_TEMP/out"; echo "COLD $script $(( ($(date +%s%N)-a)/1000000 )) ms"
-            kill $watch; echo "lowest available MB $(( $(sort -n "$RUNNER_TEMP/mem" | head -1) / 1024 ))"
-            grep -a flash/RAM "$RUNNER_TEMP/out"; ccache --show-stats | head -3
-          done
-          rm -rf obj bin; export RUNNER_TEMP=$(mktemp -d -p "$temp")
-          a=$(date +%s%N); python3 .github/build_firmware.py > "$RUNNER_TEMP/out"; echo "WARM three $(( ($(date +%s%N)-a)/1000000 )) ms"
-          rm -rf obj bin; export RUNNER_TEMP=$(mktemp -d -p "$temp")
-          a=$(date +%s%N); python3 .github/two.py > "$RUNNER_TEMP/out"; echo "WARM two $(( ($(date +%s%N)-a)/1000000 )) ms"
+          for p in ${{ matrix.preinstall }}; do if dpkg-query -W $p; then exit 1; fi; done
+      - uses: ./.github/actions/setup-cross
+        with: { toolchain: "${{ matrix.toolchain }}" }
+      - name: Check the installed manifest
+        run: |
+          sort .github/actions/setup-cross/packages/$ImageOS-${{ matrix.toolchain }} > want
+          dpkg-query -W -f='${Package}=${Version}\n' $(cut -d= -f1 want) | sort | tee have
+          diff want have && echo "MANIFEST restore matches"
+      - name: Build and measure firmware
+        env:
+          TARGETS: ${{ matrix.targets }}
+          GCC: ${{ matrix.toolchain }}-gcc
+        run: |
+          python3 .github/build_firmware.py > "$RUNNER_TEMP/out"
+          grep -a flash/RAM "$RUNNER_TEMP/out"
