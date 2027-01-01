@@ -43,7 +43,7 @@ runs:
         git -C "$sdk" fetch --depth=1 --filter=blob:none origin "$SDK_REF"
         git -C "$sdk" checkout --detach FETCH_HEAD
         curl -fsSL --retry 3 -o .beken-sdk/libtuya_iot.a \
-          "https://raw.githubusercontent.com/tuya/tuya-iotos-embeded-sdk-wifi-ble-bk7231n/$UF_REF/sdk/lib/libtuya_iot.a"
+          "https://raw.githubusercontent.com/openshwprojects/OpenBK7231N/$UF_REF/sdk/lib/libtuya_iot.a"
         printf '%s  .beken-sdk/libtuya_iot.a\n' "$UF_SHA256" | sha256sum --check
         /usr/bin/python3.12 -m venv .beken-sdk/pack-venv
         .beken-sdk/pack-venv/bin/python -m pip install "ltchiptool==$PACKER_VERSION"
