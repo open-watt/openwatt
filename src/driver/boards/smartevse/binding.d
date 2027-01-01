@@ -21,7 +21,7 @@ import manager.series : DataFormat, SeriesKind, ValueType, register_format, regi
 import driver.boards.smartevse : DeciAmps, SmartEVSE, SmartEVSEADCCalibration,
                                 SmartEVSEButton, SmartEVSEChange, SmartEVSEContactor2Mode,
                                 SmartEVSEPilot, SmartEVSEState;
-import driver.boards.smartevse.display : display_height, display_width;
+version (display_st7565) import driver.boards.smartevse.st7565 : display_height, display_width;
 
 nothrow @nogc:
 
@@ -168,11 +168,14 @@ protected:
         _button_middle = add_button(builder, buttons, "middle");
         _button_right = add_button(builder, buttons, "right");
 
-        Component display = builder.component("display", "Display");
-        builder.constant(display, "width", display_width);
-        builder.constant(display, "height", display_height);
-        _backlight = add_element!bool(builder, display, "backlight", Access.read_write);
-        _frame = add_blob(builder, display, "frame", Access.read_write);
+        version (display_st7565)
+        {
+            Component display = builder.component("display", "Display");
+            builder.constant(display, "width", display_width);
+            builder.constant(display, "height", display_height);
+            _backlight = add_element!bool(builder, display, "backlight", Access.read_write);
+            _frame = add_blob(builder, display, "frame", Access.read_write);
+        }
 
         g_app.request_rebind();
         builder.commit();
@@ -215,8 +218,11 @@ private:
     Element* _button_left;
     Element* _button_middle;
     Element* _button_right;
-    Element* _backlight;
-    Element* _frame;
+    version (display_st7565)
+    {
+        Element* _backlight;
+        Element* _frame;
+    }
 
     Element* add_element(T)(ref DeviceBuilder b, Component parent, const(char)[] id, Access access = Access.read, SamplingMode mode = SamplingMode.report)
     {
@@ -249,8 +255,11 @@ private:
         _max_current.subscribe(&element_changed);
         _max_temperature.subscribe(&element_changed);
         _contactor2_mode.subscribe(&element_changed);
-        _backlight.subscribe(&element_changed);
-        _frame.subscribe(&element_changed);
+        version (display_st7565)
+        {
+            _backlight.subscribe(&element_changed);
+            _frame.subscribe(&element_changed);
+        }
     }
 
     void unsubscribe()
@@ -270,8 +279,12 @@ private:
         _max_current.unsubscribe(&element_changed);
         _max_temperature.unsubscribe(&element_changed);
         _contactor2_mode.unsubscribe(&element_changed);
-        _backlight.unsubscribe(&element_changed);
-        _frame.unsubscribe(&element_changed);
+        version (display_st7565)
+        {
+            _backlight.unsubscribe(&element_changed);
+            _frame.unsubscribe(&element_changed);
+        }
+
         _subscribed = false;
     }
 
@@ -357,10 +370,14 @@ private:
             _button_middle.value((pressed & SmartEVSEButton.middle) != 0, timestamp, &element_changed);
             _button_right.value((pressed & SmartEVSEButton.right) != 0, timestamp, &element_changed);
         }
-        if (changes & SmartEVSEChange.backlight)
-            _backlight.value(hardware.backlight, timestamp, &element_changed);
-        if (changes & SmartEVSEChange.frame)
-            _frame.value(hardware.frame, timestamp, &element_changed);
+        version (display_st7565)
+        {
+            if (changes & SmartEVSEChange.backlight)
+                _backlight.value(hardware.backlight, timestamp, &element_changed);
+            if (changes & SmartEVSEChange.frame)
+                _frame.value(hardware.frame, timestamp, &element_changed);
+        }
+
         if (snapshot)
             _adc_calibration.value(hardware.adc_calibration, timestamp, &element_changed);
     }
@@ -426,21 +443,25 @@ private:
             hardware.max_temperature((cast(DegreesC)update.value.asQuantity()).value);
             restore = SmartEVSEChange.max_temperature;
         }
-        else if (update.element is _backlight)
-        {
-            hardware.backlight(update.value.asBool);
-            restore = SmartEVSEChange.backlight;
-        }
-        else if (update.element is _frame)
-        {
-            if (!hardware.frame(update.value.asBuffer))
-                error = "frame must be the full panel image";
-            restore = SmartEVSEChange.frame;
-        }
         else if (update.element is _contactor2_mode)
         {
             error = hardware.contactor2_mode(cast(SmartEVSEContactor2Mode)update.value.asLong);
             restore = SmartEVSEChange.contactor2_mode;
+        }
+
+        version (display_st7565)
+        {
+            if (update.element is _backlight)
+            {
+                hardware.backlight(update.value.asBool);
+                restore = SmartEVSEChange.backlight;
+            }
+            else if (update.element is _frame)
+            {
+                if (!hardware.frame(update.value.asBuffer))
+                    error = "frame must be the full panel image";
+                restore = SmartEVSEChange.frame;
+            }
         }
 
         if (error)
