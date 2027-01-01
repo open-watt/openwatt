@@ -556,7 +556,7 @@ nothrow @nogc:
     final bool on_pan(ushort pan) const pure
     {
         auto radio = zigbee_iface();
-        return radio && radio._network_status == EmberStatus.NETWORK_UP && radio.pan_id == pan;
+        return radio && radio.network_up && radio.pan_id == pan;
     }
 
     final void arm_extended_timeout(ref NodeMap node)

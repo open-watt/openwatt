@@ -2438,7 +2438,7 @@ void test_zigbee_controller(bool sampling)
         ElementDesc_Zigbee mapping = ElementDesc_Zigbee(cluster_id: vendor, attribute_id: 7, manufacturer_code: code);
         controller.add_sample_element(&sample, sensor.eui, desc, mapping, 1);
         auto item = controller.find_sample_element(sensor.eui, 1, vendor, 7, code);
-        radio._network_status = typeof(radio._network_status).NETWORK_UP;
+        radio.set_network_up(true);
         controller.set_test_running(true);
         scope(exit)
         {
