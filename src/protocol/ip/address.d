@@ -34,7 +34,7 @@ nothrow @nogc:
 
     ~this()
     {
-        bump_route_generation();
+        address_changed();
     }
 
     IPNetworkAddress address() const pure
@@ -46,7 +46,7 @@ nothrow @nogc:
         bool subnet_changed = !_address.addr || !value.addr || _address.prefix_len != value.prefix_len || _address.get_network != value.get_network;
         _address = value;
         mark_set!(typeof(this), "address")();
-        bump_route_generation();
+        address_changed();
         if (subnet_changed)
             restart();
         return null;
@@ -66,7 +66,7 @@ nothrow @nogc:
         _iface = value;
         mark_set!(typeof(this), "interface")();
         mark_set!(typeof(this), [ "flags" ])();
-        bump_route_generation();
+        address_changed();
         restart();
         return null;
     }
@@ -118,7 +118,7 @@ protected:
             if (other._connected_route.get is route)
                 return;
         route.destroy();
-        bump_route_generation();
+        address_changed();
     }
 
     override CompletionStatus shutdown()
@@ -170,6 +170,21 @@ bool interface_has_address(BaseInterface iface, IPAddr address)
     return false;
 }
 
+IPAddr source_on_interface(BaseInterface iface, IPAddr remote)
+{
+    IPAddr source;
+    foreach (configured; Collection!IPAddress().values)
+    {
+        if (configured.iface !is iface)
+            continue;
+        if (configured.address.contains(remote))
+            return configured.address.addr;
+        if (!source)
+            source = configured.address.addr;
+    }
+    return source;
+}
+
 bool is_broadcast_for_interface(BaseInterface iface, IPAddr address)
 {
     if (!iface)
@@ -216,7 +231,7 @@ nothrow @nogc:
 
     ~this()
     {
-        bump_route_generation();
+        address_changed();
     }
 
     // Properties
@@ -228,7 +243,7 @@ nothrow @nogc:
     {
         _address = value;
         mark_set!(typeof(this), "address")();
-        bump_route_generation();
+        address_changed();
         return null;
     }
 
@@ -245,7 +260,7 @@ nothrow @nogc:
         _iface = value;
         mark_set!(typeof(this), "interface")();
         mark_set!(typeof(this), [ "flags" ])();
-        bump_route_generation();
+        address_changed();
         return null;
     }
 
@@ -257,6 +272,7 @@ nothrow @nogc:
             return;
         _deprecated = value;
         mark_set!(typeof(this), "deprecated")();
+        ++_address_generation;
     }
 
 protected:
@@ -271,13 +287,21 @@ private:
 }
 
 
+// Differs after any address is added, changed or removed.
+uint address_generation()
+    => _address_generation;
+
+
 private:
+
+__gshared uint _address_generation;
 
 bool is_broadcast_for_subnet(IPNetworkAddress subnet, IPAddr address) pure
     => subnet.prefix_len < 31 && (subnet.get_network() | ~subnet.net_mask()) == address;
 
-void bump_route_generation()
+void address_changed()
 {
+    ++_address_generation;
     version (UseInternalIPStack)
     {
         import protocol.ip.stack : bump = bump_route_generation;
