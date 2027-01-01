@@ -235,7 +235,10 @@ nothrow @nogc:
     }
 
     final bool attached() const pure
-        => _started && !_close_requested && !_destroy_requested;
+        => _started && !close_requested;
+
+    final bool close_requested() const pure
+        => _close_requested || _destroy_requested;
 
     final bool is_attached() const pure
         => attached();
@@ -777,23 +780,7 @@ protected:
 
     final void receive_input(const(char)[] input)
     {
-        if (_current_command)
-        {
-            import urt.string : findFirst;
-            size_t ctrl_c = input.findFirst('\x03');
-            if (ctrl_c < input.length)
-            {
-                _current_command.request_cancel();
-                _buffer.clear();
-                _position = 0;
-                _buffer ~= input[ctrl_c + 1 .. $];
-            }
-            else
-                _buffer ~= input;
-            return;
-        }
-
-        MutableString!0 input_backup;
+        MutableString!0 rest;
         while (!_current_command && !input.empty)
         {
             ptrdiff_t taken = append_input(input);
@@ -809,23 +796,39 @@ protected:
                 MutableString!0 cmdInput = take_input();
                 const(char)[] command = cmdInput[];
                 skip_whitespace_and_newlines(command);
-                _buffer = input[taken + 1 .. $];
+                MutableString!0 following = input[taken + 1 .. $];
 
-                Variant result;
-                if (command.empty || execute(command, result))
-                {
-                    // possible the command terminated the session
-                    if (!is_attached())
-                        return;
+                if (!command.empty)
+                    execute(command);
 
-                    // command was instantaneous; take leftover input and continue
-                    input_backup = take_input();
-                    input = input_backup[];
-                }
+                // possible the command terminated the session
+                if (!is_attached())
+                    return;
+
+                rest = following.move;
+                input = rest[];
             }
             else
-                break;
+                return;
         }
+
+        if (input.empty)
+            return;
+        // a terminal passthrough forwards Ctrl-C and has its own escape key
+        if (_current_command.consumes_input())
+        {
+            _current_command.receive_input(input);
+            return;
+        }
+        size_t ctrl_c = input.findLast('\x03');
+        if (ctrl_c < input.length)
+        {
+            _current_command.request_cancel();
+            _buffer.clear();
+            _position = 0;
+            input = input[ctrl_c + 1 .. $];
+        }
+        _buffer ~= input;
     }
 
     public final void load_history(const char[] filename)
@@ -857,19 +860,20 @@ protected:
     {
     }
 
-    final bool execute(const(char)[] command, out Variant result)
+    final void execute(const(char)[] command)
     {
         add_to_history(command);
         _history_head.clear();
 
         enter_command(command);
 
+        Variant result;
         _current_command = _console.execute(this, command, result);
 
         if (!is_attached())
         {
             assert(_current_command is null);
-            return true;
+            return;
         }
 
         if (!_current_command)
@@ -877,7 +881,6 @@ protected:
             echo_result(result);
             command_finished(null, CommandCompletionState.finished);
         }
-        return _current_command is null;
     }
 
     final void echo_result(ref const Variant result)
@@ -1047,11 +1050,7 @@ private:
 
     void stream_rx(Stream, const(void)[] data, MonoTime)
     {
-        const(char)[] text = cast(const(char)[])data;
-        if (_current_command && _current_command.consumes_input())
-            _current_command.receive_input(text);
-        else
-            receive_input(text);
+        receive_input(cast(const(char)[])data);
     }
 
     // held text first, then the producer; starved while held text waits for a page
@@ -1118,11 +1117,7 @@ private:
         if (term.pending_events & TerminalEvents.interrupt)
         {
             term.pending_events &= ~TerminalEvents.interrupt;
-            char[1] ctrl_c = ['\x03'];
-            if (_current_command && _current_command.consumes_input())
-                _current_command.receive_input(ctrl_c[]);
-            else
-                receive_input(ctrl_c[]);
+            receive_input("\x03");
         }
     }
 
@@ -1726,16 +1721,125 @@ nothrow @nogc:
         return data.length;
     }
 
+    override TerminalChannel* terminal_channel()
+        => &channel;
+
     override size_t tx_request() const
         => _output.length < limit ? limit - _output.length : 0;
 
     const(ubyte)[] output() const pure
         => _output[];
 
+    void receive(const(char)[] data)
+    {
+        incoming(data, getTime());
+    }
+
+    TerminalChannel channel;
     size_t limit = size_t.max;
 
 private:
     Array!ubyte _output;
+}
+
+private __gshared Array!(MutableString!0) g_view_lines;
+private __gshared Array!char g_forwarded;
+
+private CommandState view(Session session)
+{
+    import manager.console.live_view : TextViewState;
+    return alloc!TextViewState(session, null, &g_view_lines);
+}
+
+private CommandState passthrough(Session session)
+{
+    static final class PassthroughState : CommandState
+    {
+    nothrow @nogc:
+        ~this() {}
+        this(Session session) { super(session); }
+
+        override bool consumes_input() const pure
+            => true;
+
+        override void receive_input(const(char)[] data)
+        {
+            g_forwarded ~= data;
+        }
+
+        override CommandCompletionState update()
+            => !g_forwarded.empty && g_forwarded[$ - 1] == '\x1d' ? CommandCompletionState.finished : CommandCompletionState.in_progress;
+
+        override void request_cancel() {}
+    }
+
+    return alloc!PassthroughState(session);
+}
+
+unittest
+{
+    Console* console = alloc!Console(null, StringLit!"test.input");
+    console.register_command!view("/", cast(void*)null);
+    console.register_command!passthrough("/", cast(void*)null);
+
+    SessionTestStream stream = Collection!SessionTestStream().create("session-input-stream");
+    auto sessions = Collection!Session();
+    Session session = alloc!Session(sessions.allocate_id("session-input-test"), ObjectFlags.none, *console);
+    session.stream(stream);
+    session.profile(TerminalProfile.dumb);
+    sessions.add(session);
+    session.do_update();
+    assert(session.running);
+
+    bool printed(const(char)[] expect)
+    {
+        foreach (_; 0 .. 4)
+            session.update();
+        const(char)[] text = cast(const(char)[])stream.output;
+        bool same = session.is_idle && session.running && text.length >= expect.length && text[$ - expect.length .. $] == expect;
+        import urt.string : contains;
+        same = same && text.contains("no") == expect.contains("no");
+        stream._output.clear();
+        return same;
+    }
+
+    // Ctrl-C ends the script a view runs in, whether it comes alone, behind other keys or with the line itself
+    stream.receive("/view; :put no\n");
+    session.update();
+    stream.receive("\x03");
+    assert(printed(""));
+
+    stream.receive("/view; :put no\n");
+    stream.receive("q\x03:put no\n\x03:put yes\n");
+    assert(printed("yes\r\n"));
+
+    stream.receive("/view; :put no\n\x03:put yes\n");
+    assert(printed("yes\r\n"));
+
+    stream.receive("/view; :put no\n");
+    stream.channel.pending_events |= TerminalEvents.interrupt;
+    assert(printed(""));
+
+    // a view closed with q lets it go on
+    stream.receive("/view; :put no\n");
+    stream.receive("q");
+    assert(printed("no\r\n"));
+
+    // a passthrough gets every key, an interrupt included, from the line that started it on
+    stream.receive("/passthrough; :put no\na\x03");
+    stream.receive("b\x03");
+    stream.channel.pending_events |= TerminalEvents.interrupt;
+    session.update();
+    assert(!session.is_idle && g_forwarded[] == "a\x03b\x03\x03");
+    stream.receive("\x1d");
+    assert(printed("no\r\n"));
+
+    g_forwarded.clear();
+    session.destroy();
+    foreach (_; 0 .. 4)
+        sessions.update_all();
+    stream.destroy();
+    Collection!Stream().update_all();
 }
 
 
