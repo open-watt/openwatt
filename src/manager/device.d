@@ -75,13 +75,17 @@ nothrow @nogc:
     // the identity is claimed here (bindings need the CID while building); commit announces the device
     DeviceBuilder create(const(char)[] id, ulong peer_id = 0, bool private_ = false)
     {
+        DeviceBuilder builder = create_mirror(id, peer_id, private_);
+        builder.declare_online();
+        return builder;
+    }
+
+    // a mirror has no status.online until a peer or a local source supplies one
+    DeviceBuilder create_mirror(const(char)[] id, ulong peer_id, bool private_ = false)
+    {
         Device d = alloc!Device(id.make_string(), peer_id, private_);
         insert(d);
-        DeviceBuilder builder = DeviceBuilder(d, true);
-        Element* online = builder.element("status.online", register_value_format!bool());
-        online.access = manager.element.Access.read;
-        online.sampling_mode = SamplingMode.report;
-        return builder;
+        return DeviceBuilder(d, true);
     }
 
     // A bare name is the global device, else this node's own peer-local one. Sync keeps to find().
@@ -221,6 +225,13 @@ nothrow @nogc:
         e.value(value);
         e.sampling_mode = SamplingMode.constant;
         return e;
+    }
+
+    void declare_online()
+    {
+        Element* online = element("status.online", register_value_format!bool());
+        online.access = manager.element.Access.read;
+        online.sampling_mode = SamplingMode.report;
     }
 
     void commit()
@@ -728,6 +739,11 @@ private:
         _online = s;
         if (s == OnlineStatus.unknown)
             return;
+        if (!find_element("status.online"))
+        {
+            DeviceBuilder builder = edit();
+            builder.declare_online();
+        }
         write_element("status.online", s == OnlineStatus.online);
         notify(s == OnlineStatus.online ? ComponentEvent.online : ComponentEvent.offline);
     }
@@ -1234,4 +1250,9 @@ unittest
     assert(ld.online_status == OnlineStatus.offline);
     ld.remove_online_source(&src_b);
     assert(ld.online_status == OnlineStatus.offline && !online.value.asBool());
+
+    Device mirror = devices.create_mirror("liveness-mirror", 0).device;
+    assert(!mirror.find_element("status.online"));
+    mirror.set_online(&src_a, true);
+    assert(mirror.find_element("status.online").value.asBool(), "a local source supplies it");
 }

@@ -1846,7 +1846,6 @@ nothrow @nogc:
                 e.retention(3600.seconds);
             }
         }
-        builder.commit();
         Access remote_access = Access.read;
         if (access.length)
         {
@@ -1855,6 +1854,7 @@ nothrow @nogc:
         }
         EID eid = e.ensure_eid();
         from.attach_model_element(dev, e, remote_access);
+        builder.commit();
         update_pin(e, eid);
 
         if (remote_access & Access.write)
@@ -2863,7 +2863,7 @@ nothrow @nogc:
     {
         if (Device device = g_app.devices.find(id, peer_id))
             return device;
-        DeviceBuilder builder = g_app.devices.create(id, peer_id);
+        DeviceBuilder builder = g_app.devices.create_mirror(id, peer_id);
         return builder.device;
     }
 
