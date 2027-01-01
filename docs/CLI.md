@@ -772,14 +772,19 @@ configuration starts `OpenWatt-BK9231N` at `192.168.4.1` with DHCP. Build with
 
 ### `/interface/ble`
 
-A BLE interface is one Bluetooth LE radio. It scans continuously while running,
-feeding discovered advertisements to `/protocol/ble/device/print`, and carries
-connections opened by `/protocol/ble/client` entries.
+A BLE interface is one Bluetooth LE radio. It scans for advertisements, which feed
+`/protocol/ble/device/print`, and carries connections opened by
+`/protocol/ble/client` entries.
 
 | Property | Access | Values | Default | Description |
 | --- | --- | --- | --- | --- |
 | `port` | read/write | `0` to radio count | `0` | Platform radio index. |
 | `max-in-flight` | read/write | `1` to `255` | `4` | Concurrent unacknowledged frames; must be non-zero. |
+
+An enabled radio stays idle until a command or configured service needs to scan.
+A Tesla vehicle scanner listens while it runs. A client connecting to a peer
+the radio has not heard recently scans for up to 10 seconds to learn its address
+type. Scanning can slow Wi-Fi or Thread on boards that share a radio.
 
 ### `/interface/ethernet`
 
@@ -1330,14 +1335,18 @@ For boolean elements, use `value=true` or `value=false`; numeric `0` and `1` are
 
 | Command | Syntax | Description |
 | --- | --- | --- |
-| `print` | `/protocol/ble/device/print` | A table of devices heard advertising: `address`, `rssi`, `name` and `info`, which lists `conn` for a connectable device, `mfr:<id>` and each advertised `svc:<uuid16>`. |
+| `print` | `/protocol/ble/device/print` | Show cached devices, then scan on all BLE radios until Ctrl+C. Each new address prints once with `address`, `rssi`, `name` and `info`, which lists `conn` for a connectable device, `mfr:<id>` and each advertised `svc:<uuid16>`. |
 
-Entries expire twenty seconds after the last advertisement. A connected device
-stops advertising, so it leaves this list while a client holds it.
+A device expires after 20 seconds without an advertisement. Hearing it again
+prints a new row. Stopping the command releases its scan request. Other sessions
+and configured listeners can keep scanning.
+
+A connected device usually stops advertising and may disappear from the list.
 
 ### `/protocol/ble/client`
 
-A BLE client is one GATT connection to a peer device. It connects on startup and
+A BLE client is one GATT connection to a peer device. It connects on startup, after
+listening up to 10 seconds for a peer that the radio has not heard yet, and
 completes service and characteristic discovery before reporting `Running`, so a
 running client always has a populated attribute table.
 

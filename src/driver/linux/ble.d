@@ -20,6 +20,7 @@ import urt.log;
 import urt.map;
 import urt.mem.temp;
 import urt.string;
+import urt.time : MonoTime;
 
 import manager;
 import manager.collection;
@@ -73,6 +74,12 @@ nothrow @nogc:
         return super.status_message();
     }
 
+    override void heartbeat(MonoTime now)
+    {
+        _discovery.sync(&send_discovery);
+        super.heartbeat(now);
+    }
+
 protected:
 
     override bool validate() const
@@ -118,11 +125,7 @@ protected:
             return CompletionStatus.continue_;
         }
 
-        if (!_discovering)
-        {
-            _discovering = true;
-            m.cmd_start_discovery(_index);
-        }
+        allow_scan();
 
         log.info("BLE started on interface '", name, "' (hci", _index, ")");
         return CompletionStatus.complete;
@@ -140,17 +143,14 @@ protected:
         LinuxBLEModule* m = get_module!LinuxBLEModule;
         if (m.mgmt_available)
         {
-            if (_discovering)
-                m.cmd_stop_discovery(_index);
+            stop_scan();
             if (_adv_instances.length > 0)
                 m.cmd_remove_advertising(_index, 0); // 0 = all instances
         }
 
         _info_requested = false;
         _power_requested = false;
-        _discovering = false;
-        _scan_paused = false;
-        _addr_types.clear();
+        _discovery.paused = false;
         _adv_instances.clear();
         _next_adv_instance = 1;
 
@@ -215,6 +215,21 @@ protected:
         }
     }
 
+    override bool start_scan()
+    {
+        _discovery.wanted = true;
+        if (_discovery.sync(&send_discovery))
+            return true;
+        _discovery.wanted = false;
+        return false;
+    }
+
+    override void stop_scan()
+    {
+        _discovery.wanted = false;
+        _discovery.sync(&send_discovery);
+    }
+
     override void transport_close(BLESession* session)
     {
         if (session.transport != uint.max)
@@ -234,8 +249,7 @@ package:
     bool _info_requested;
     bool _powered;
     bool _power_requested;
-    bool _discovering;
-    bool _scan_paused;
+    Discovery _discovery;
 
     // pending outbound connection (one at a time, like the builtin backend)
     int _connect_fd = -1;
@@ -243,8 +257,6 @@ package:
     sockaddr_l2 _connect_addr;
     MACAddress _connect_client;
     MACAddress _connect_peer;
-
-    Map!(MACAddress, ubyte) _addr_types; // LE address type by device, learnt from adverts
 
     enum max_adv_instances = 4; // conservative; kernel exposes the real limit via Read Adv Features
     Map!(MACAddress, ubyte) _adv_instances;
@@ -292,12 +304,20 @@ package:
         _powered = powered;
     }
 
+    void on_discovery_reply(ushort opcode, ubyte status)
+    {
+        if (_discovery.complete(opcode, status))
+            _discovery.sync(&send_discovery);
+    }
+
     void on_discovering(bool discovering)
     {
-        // kernel discovery sessions time out; re-arm to scan continuously
-        // (unless paused while a connection attempt is in flight)
-        if (!discovering && running && _discovering && !_scan_paused)
-            get_module!LinuxBLEModule.cmd_start_discovery(_index);
+        // Kernel discovery expires even if the listener is still open.
+        if (!discovering)
+        {
+            _discovery.active = false;
+            _discovery.sync(&send_discovery);
+        }
     }
 
     void on_device_found(ref const MgmtDeviceFound ev, const(ubyte)[] eir)
@@ -313,13 +333,8 @@ package:
                            ev.addr[2], ev.addr[1], ev.addr[0]);
         f.dst = MACAddress.broadcast;
 
-        // remember the LE address type for connectable devices; connecting needs it
         if (!(ev.flags & mgmt_dev_found_not_connectable))
-        {
-            if (_addr_types.length >= 256)
-                _addr_types.clear(); // crude bound; re-learnt from live adverts
-            _addr_types[f.src] = ev.addr_type;
-        }
+            remember_peer(f.src, ev.addr_type);
         f.kind = BLEFrameKind.advert;
         if (ev.flags & mgmt_dev_found_scan_rsp)
             f.code = BLEAdvPDU.scan_rsp;
@@ -376,20 +391,20 @@ private:
     // scan while a connection attempt is in flight.
     void pause_scanning()
     {
-        if (_scan_paused)
-            return;
-        _scan_paused = true;
-        if (_discovering)
-            get_module!LinuxBLEModule.cmd_stop_discovery(_index);
+        _discovery.paused = true;
+        _discovery.sync(&send_discovery);
     }
 
     void resume_scanning()
     {
-        if (!_scan_paused)
-            return;
-        _scan_paused = false;
-        if (running && _discovering)
-            get_module!LinuxBLEModule.cmd_start_discovery(_index);
+        _discovery.paused = false;
+        _discovery.sync(&send_discovery);
+    }
+
+    bool send_discovery(ushort opcode)
+    {
+        ubyte[1] param = [ addr_type_le ];
+        return get_module!LinuxBLEModule.mgmt_send(opcode, _index, param[]);
     }
 
     bool submit_connect(QueuedFrame* frame, ref BLEFrame f)
@@ -425,13 +440,11 @@ private:
         ushort rx_mtu = 517;
         setsockopt(fd, sol_bluetooth, bt_rcvmtu, &rx_mtu, rx_mtu.sizeof);
 
-        ubyte* peer_type = f.dst in _addr_types;
-
         sockaddr_l2 dst;
         dst.l2_family = af_bluetooth;
         dst.l2_cid = att_cid;
         dst.l2_bdaddr = mac_to_bdaddr(f.dst);
-        dst.l2_bdaddr_type = peer_type ? *peer_type : bdaddr_le_public;
+        dst.l2_bdaddr_type = peer_type(f.dst, bdaddr_le_public);
 
         int r = connect(fd, &dst, sockaddr_l2.sizeof);
         if (r < 0 && last_errno() != EINPROGRESS_)
@@ -628,18 +641,6 @@ package:
         mgmt_send(MgmtCommand.set_powered, index, param[]);
     }
 
-    void cmd_start_discovery(ushort index)
-    {
-        ubyte[1] param = [ addr_type_le ];
-        mgmt_send(MgmtCommand.start_discovery, index, param[]);
-    }
-
-    void cmd_stop_discovery(ushort index)
-    {
-        ubyte[1] param = [ addr_type_le ];
-        mgmt_send(MgmtCommand.stop_discovery, index, param[]);
-    }
-
     void cmd_add_advertising(ushort index, ubyte instance, bool connectable, const(ubyte)[] adv_data)
     {
         debug assert(adv_data.length <= 31);
@@ -795,7 +796,9 @@ private:
                 if (params.length < 3)
                     return;
                 ushort opcode = params.ptr[0 .. 2].littleEndianToNative!ushort;
-                if (params[2] != 0)
+                if (params[2] && (opcode == MgmtCommand.start_discovery || opcode == MgmtCommand.stop_discovery))
+                    handle_command_complete(hdr.index, opcode, params[2], null);
+                else if (params[2] != 0)
                     log_warning(ModuleName, "MGMT command ", opcode, " failed: status=", params[2]);
                 break;
             }
@@ -816,7 +819,7 @@ private:
                 break;
 
             case MgmtEvent.discovering:
-                if (params.length < 2)
+                if (params.length < 2 || !(params[0] & addr_type_le))
                     return;
                 if (auto iface = find_by_index(hdr.index))
                     iface.on_discovering(params[1] != 0);
@@ -879,8 +882,11 @@ private:
                 break;
 
             case MgmtCommand.start_discovery:
+            case MgmtCommand.stop_discovery:
                 if (status != 0)
-                    log_warning(ModuleName, "Start Discovery failed on hci", index, ": status=", status);
+                    log_warning(ModuleName, "Discovery command ", opcode, " failed on hci", index, ": status=", status);
+                if (auto iface = find_by_index(index))
+                    iface.on_discovery_reply(opcode, status);
                 break;
 
             case MgmtCommand.add_advertising:
@@ -938,6 +944,40 @@ package bool bluetoothd_running()
 // === MGMT protocol ===
 
 private:
+
+// A listener can leave or a connection can pause discovery before the kernel replies.
+struct Discovery
+{
+nothrow @nogc:
+    bool wanted;
+    bool paused;
+    bool active;
+    ushort pending;
+
+    bool sync(scope bool delegate(ushort) nothrow @nogc issue)
+    {
+        const bool start = wanted && !paused;
+        if (pending || start == active)
+            return true;
+        const ushort opcode = start ? MgmtCommand.start_discovery : MgmtCommand.stop_discovery;
+        if (!issue(opcode))
+            return false;
+        pending = opcode;
+        return true;
+    }
+
+    // Follow a changed request immediately on success. Retry failures on the next heartbeat.
+    bool complete(ushort opcode, ubyte status)
+    {
+        if (opcode != pending)
+            return false;
+        pending = 0;
+        if (status)
+            return false;
+        active = opcode == MgmtCommand.start_discovery;
+        return true;
+    }
+}
 
 enum af_bluetooth        = 31;
 enum sock_raw            = 3;
@@ -1064,3 +1104,41 @@ extern(C) nothrow @nogc
 }
 
 int last_errno() => *__errno_location();
+
+
+unittest
+{
+    enum start = MgmtCommand.start_discovery;
+    enum stop = MgmtCommand.stop_discovery;
+    Discovery d;
+    ushort sent;
+    bool available;
+    bool issue(ushort opcode) nothrow @nogc
+    {
+        sent = opcode;
+        return available;
+    }
+
+    d.wanted = true;
+    assert(!d.sync(&issue) && !d.pending);
+    available = true;
+    assert(d.sync(&issue) && sent == start && !d.active);
+    assert(!d.complete(start, 0x0A) && !d.pending && !d.active);
+    assert(d.sync(&issue) && d.pending == start);
+
+    d.wanted = false;
+    sent = 0;
+    assert(d.sync(&issue) && !sent);
+    assert(d.complete(start, 0) && d.active);
+    assert(d.sync(&issue) && sent == stop);
+    assert(!d.complete(stop, 0x03) && d.active);
+    assert(d.sync(&issue) && d.pending == stop);
+    assert(d.complete(stop, 0) && !d.active);
+
+    d.paused = true;
+    d.wanted = true;
+    assert(d.sync(&issue) && !d.pending);
+    d.paused = false;
+    assert(d.sync(&issue) && d.pending == start);
+    assert(d.complete(start, 0) && d.active);
+}

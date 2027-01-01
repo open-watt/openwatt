@@ -2,6 +2,7 @@ module protocol.ble;
 
 version (ble):
 
+import urt.array : Array;
 import urt.conv;
 import urt.log;
 import urt.map;
@@ -121,7 +122,7 @@ nothrow @nogc:
     void update()
     {
         Collection!BLEClient().update_all();
-        expire_devices();
+        expire_devices(getTime());
     }
 
     void request_service()
@@ -191,6 +192,8 @@ nothrow @nogc:
 
         if (is_new)
         {
+            foreach (printer; _printers[])
+                printer.pending ~= addr;
             if (!dev.name.empty)
                 log.debug_("discovered ", addr, " '", dev.name[], "'");
             else if (dev.has_company)
@@ -257,37 +260,81 @@ nothrow @nogc:
 
     CommandState print_devices(Session session)
     {
-        import urt.mem.temp : tconcat, tformat;
-        import manager.console.table : print_table, Table;
-
-        if (devices.length == 0)
-        {
-            session.write_line("No BLE devices discovered");
-            return null;
-        }
-
-        Table table;
-        table.add_column("address");
-        table.add_column("rssi", Table.TextAlign.right);
-        table.add_column("name");
-        table.add_column("info");
-        foreach (dev; devices.values)
-        {
-            table.add_row();
-            table.cell(tconcat(dev.addr));
-            table.cell(tconcat(dev.rssi));
-            table.cell(dev.name[]);
-            const(char)[] info = dev.connectable ? "conn" : "";
-            if (dev.has_company)
-                info = tformat("{0}{1}mfr:{2,04x}", info, info.length ? " " : "", dev.company_id);
-            foreach (svc; dev.service_uuids_16[])
-                info = tformat("{0}{1}svc:{2,04x}", info, info.length ? " " : "", svc);
-            table.cell(info);
-        }
-        return print_table(session, table);
+        return alloc!DevicePrint(session, &this);
     }
 
 private:
+    Array!DevicePrint _printers;
+
+    static final class DevicePrint : CommandState
+    {
+    nothrow @nogc:
+        BLEModule* owner;
+        Array!MACAddress pending;
+        BLEScan scan;
+
+        this(Session session, BLEModule* owner)
+        {
+            super(session);
+            this.owner = owner;
+            foreach (addr; owner.devices.keys)
+                pending ~= addr;
+            owner._printers ~= this;
+            scan.start();
+            session.write_line("ADDRESS            RSSI  NAME  INFO");
+        }
+
+        ~this()
+        {
+            request_cancel();
+        }
+
+        override void request_cancel()
+        {
+            if (!owner)
+                return;
+            scan.stop();
+            owner._printers.remove_first(this);
+            owner = null;
+        }
+
+        override CommandCompletionState update()
+        {
+            if (!owner)
+                return CommandCompletionState.cancelled;
+            size_t count;
+            foreach (ref addr; pending[])
+            {
+                if (session.output_busy)
+                    break;
+                if (auto dev = addr in owner.devices)
+                    print_device(*dev);
+                ++count;
+            }
+            if (count)
+                pending.remove(0, count);
+            return CommandCompletionState.in_progress;
+        }
+
+    private:
+        void print_device(BLEAdvEntry* dev)
+        {
+            import urt.string.format : Format;
+
+            MutableString!0 line;
+            line.append(dev.addr, "  ", Format(dev.rssi, "4"), "  ");
+            foreach (c; dev.name[])
+                line ~= c < ' ' || c == 127 ? '?' : c;
+            line ~= ' ';
+            if (dev.connectable)
+                line ~= " conn";
+            if (dev.has_company)
+                line.append(" mfr:", Format(dev.company_id, "04x"));
+            foreach (ref svc; dev.service_uuids_16[])
+                line.append(" svc:", Format(svc, "04x"));
+            session.write_line(line[]);
+        }
+    }
 
     static void service_radios(MonoTime)
     {
@@ -295,16 +342,15 @@ private:
             radio.service();
     }
 
-    void expire_devices()
+    void expire_devices(MonoTime now)
     {
-        MonoTime now = getTime();
         // can't remove during iteration, collect keys first
         MACAddress[32] expired = void;
         uint num_expired;
 
         foreach (dev; devices.values)
         {
-            if (now - dev.last_seen > ble_advert_ttl.seconds)
+            if (now - dev.last_seen >= ble_advert_ttl.seconds)
             {
                 if (num_expired < expired.length)
                     expired[num_expired++] = dev.addr;
@@ -320,6 +366,17 @@ private:
                     log.debug_("lost ", expired[i], " '", dev.name[], "'");
                 else
                     log.debug_("lost ", expired[i]);
+                foreach (printer; _printers[])
+                {
+                    foreach (j, ref addr; printer.pending[])
+                    {
+                        if (addr == dev.addr)
+                        {
+                            printer.pending.remove(j);
+                            break;
+                        }
+                    }
+                }
                 free(dev);
             }
             devices.remove(expired[i]);
@@ -371,4 +428,39 @@ unittest
     assert(parse_ble_uuid("180F", guid) && guid.data1 == 0x180F);
     assert(parse_ble_uuid("0x2A19", guid) && guid.data1 == 0x2A19);
     assert(!parse_ble_uuid("180G", guid));
+}
+
+unittest
+{
+    import manager.base : CID, ObjectFlags;
+
+    BLEModule ble;
+    auto console = alloc!Console(null, StringLit!"test.ble");
+    scope (exit) free(console);
+    auto session = alloc!StringSession(CID(1), ObjectFlags.disabled, *console);
+    scope (exit) free(session);
+    MACAddress a = MACAddress(1, 2, 3, 4, 5, 6);
+    MACAddress b = MACAddress(2, 2, 3, 4, 5, 6);
+    const ubyte[8] fields = [3, 0xFF, 0xAB, 0x00, 3, 0x03, 0x0F, 0x18];
+    ble.on_advert(a, -41, true, false, fields);
+    auto command = ble.print_devices(session);
+    assert(command.update() == CommandCompletionState.in_progress);
+    assert(session.getOutput().contains(" -41    conn mfr:00ab svc:180f"));
+    session.clearOutput();
+    ble.on_advert(a, -42, true, false, null);
+    ble.on_advert(b, -51, true, false, null);
+    command.update();
+    assert(!session.getOutput().contains("-42") && session.getOutput().contains("-51"));
+    session.clearOutput();
+    ble.expire_devices(getTime() + ble_advert_ttl.seconds);
+    assert(!ble.devices.length);
+    ble.on_advert(a, -43, true, false, null);
+    command.update();
+    assert(session.getOutput().contains("-43"));
+    command.request_cancel();
+    assert(command.update() == CommandCompletionState.cancelled && !ble._printers.length);
+    free(command);
+    free(ble.print_devices(session));
+    assert(!ble._printers.length);
+    ble.expire_devices(getTime() + ble_advert_ttl.seconds);
 }
