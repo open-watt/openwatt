@@ -709,6 +709,9 @@
     <DCompile Include="src\manager\profile\device.d">
       <Filter>src\manager\profile</Filter>
     </DCompile>
+    <DCompile Include="src\manager\profile\known_elements.d">
+      <Filter>src\manager\profile</Filter>
+    </DCompile>
     <DCompile Include="src\manager\profile\package.d">
       <Filter>src\manager\profile</Filter>
     </DCompile>

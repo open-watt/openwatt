@@ -22,7 +22,7 @@ import manager.component;
 import manager.device;
 import manager.element;
 import manager.plugin;
-import manager.profile : Frequency, freq_to_element_mode, find_known_element, KnownElementTemplate;
+import manager.profile : Frequency, freq_to_element_mode, fill_known_element;
 import manager.sample;
 import manager.series;
 import manager.sample.spec : compile_spec, modbus_context;
@@ -1185,7 +1185,7 @@ private:
     }
 
     void set_const_element(ref DeviceBuilder b, Component c, string template_, string id, Variant value)
-        => populate_element_metadata(b.constant(c, id, value), template_, id);
+        => fill_known_element(b.constant(c, id, value), template_);
 
     void configure_standard_component(ref DeviceBuilder b, Component c, ref const ComponentDef cd)
     {
@@ -1307,7 +1307,7 @@ private:
         }
 
         Element* e = bind_element(b, target, fd.id, FormatId.init, fd.access);
-        populate_element_metadata(e, target.template_[], fd.id);
+        fill_known_element(e, target.template_[]);
         if (fd.freq != Frequency.constant && fd.freq != Frequency.configuration && element_already_sampled(e, out_fields))
         {
             version (DebugSunspec)
@@ -1454,22 +1454,7 @@ private:
     }
 
     void set_type_element(ref DeviceBuilder b, Component c, string template_, string type_value)
-        => populate_element_metadata(b.constant(c, "type", type_value), template_, "type");
-
-    void populate_element_metadata(Element* e, const(char)[] template_, const(char)[] id)
-    {
-        if (!e.name.empty && !e.desc.empty && !e.display_unit.empty)
-            return;
-        const KnownElementTemplate* et = find_known_element(template_, id);
-        if (!et)
-            return;
-        if (e.display_unit.empty && et.units.length)
-            e.display_unit = et.units.make_string();
-        if (e.name.empty && et.name.length)
-            e.name = et.name.make_string();
-        if (e.desc.empty && et.desc.length)
-            e.desc = et.desc.make_string();
-    }
+        => fill_known_element(b.constant(c, "type", type_value), template_);
 
     Component component_of(ref DeviceBuilder b, Component root, ref const ComponentDef cd)
     {

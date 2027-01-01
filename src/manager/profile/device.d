@@ -116,18 +116,7 @@ Device create_device_from_profile(ref Profile profile, const(char)[] model, cons
                     e.display_unit = el.get_display_units(profile).make_string();
             }
             e.sampling_mode = el.update_frequency.freq_to_element_mode;
-            if (!e.name || !e.desc || !e.display_unit)
-            {
-                if (const KnownElementTemplate* et = find_known_element(c.template_[], e.id[]))
-                {
-                    if (!e.display_unit)
-                        e.display_unit = et.units.make_string();
-                    if (!e.name)
-                        e.name = et.name.make_string();
-                    if (!e.desc)
-                        e.desc = et.desc.make_string();
-                }
-            }
+            fill_known_element(e, c.template_[]);
 
             final switch (el.type) with (ElementTemplate.Type)
             {
