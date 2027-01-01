@@ -780,11 +780,8 @@ one primitive (most belong in urt) and its copies deleted:
 - **[P3, IPv6 UDP] TCPv6 on the internal stack**: `c_create` refuses IPv6 stream sockets
   (`// TODO: TCPv6` in protocol/ip/socket.d); the v6 input path drops TCP segments. Windows IOCP
   TCP is IPv4-only too.
-- **[P3, IPv6 SLAAC] Source selection is first-fit, not RFC 6724**: `preferred_source_v6` honours
-  only rule 3 (skip deprecated addresses); no longest-matching-prefix, scope or ULA-versus-global
-  ordering, and `source_for_target` in nd.d ignores deprecation. Renumbering (a `preferred=0` RA
-  deprecating the old prefix under the two-hour valid floor) has only been reasoned through, not
-  exercised against a real router.
+- **[P3, IPv6 SLAAC] Renumbering is untested against a real router**: a `preferred=0` RA should
+  deprecate the old prefix, which then stays valid for two hours.
 - **[P3, IPv6 RA] Router-side gaps**: the SLAAC host still solicits routers on a link this node
   advertises (RFC 4861 6.3.7 says a router does not); no RA consistency checking against other
   routers on the link (6.2.7); no per-service DHCPv6 tie-in behind `managed`/`other-config`. The

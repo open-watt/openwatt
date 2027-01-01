@@ -77,7 +77,7 @@ void icmp6_send_error(ref IPStack stack, ubyte type, ubyte code, const(Packet)* 
     if (!original_destination.is_multicast && stack.owns_address_v6(original_destination))
         source = original_destination;
     else
-        source = stack.select_source_v6_on_iface(original_source, ingress);
+        source = stack.select_source_v6(original_source, ingress);
     if (source == IPv6Addr.any)
         return;
 
@@ -294,7 +294,7 @@ void handle_echo_request(ref IPStack stack, const(Packet)* packet, size_t offset
     const ip = cast(const IPv6Header*)packet.data.ptr;
     IPv6Addr source = ip.dst_addr;
     if (source.is_multicast)
-        source = stack.select_source_v6_on_iface(ip.src_addr, iface);
+        source = stack.select_source_v6(ip.src_addr, iface);
     if (source == IPv6Addr.any)
         return;
 
