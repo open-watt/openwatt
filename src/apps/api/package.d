@@ -38,10 +38,8 @@ nothrow @nogc:
 alias APIHandler = int delegate(const(char)[] uri, ref const HTTPMessage request, ref Stream stream) nothrow @nogc;
 
 
-final class APIManager : ActiveObject
+final class APIManager : HTTPEndpoint
 {
-    alias Properties = AliasSeq!(Prop!("http-server", http_server),
-                                 Prop!("uri", uri));
 nothrow @nogc:
 
     ~this() {}
@@ -52,52 +50,20 @@ nothrow @nogc:
 
     this(CID id, ObjectFlags flags = ObjectFlags.none)
     {
-        super(collection_type_info!APIManager, id, flags);
-    }
-
-    HTTPServer http_server() const
-        => _server_id.get_item!HTTPServer;
-    void http_server(HTTPServer value)
-    {
-        _server_id = value.id;
-        mark_set!(typeof(this), "http-server")();
-    }
-
-    const(char)[] uri() const pure
-        => _uri[];
-    void uri(const(char)[] value)
-    {
-        _uri = value.make_string();
-        mark_set!(typeof(this), "uri")();
+        super(collection_type_info!APIManager, id, flags, HTTPMethodSet.GET | HTTPMethodSet.POST | HTTPMethodSet.OPTIONS);
     }
 
 protected:
 
-    override bool validate() const pure
-        => _server_id.get_item!HTTPServer !is null;
-
-    override CompletionStatus startup()
-    {
-        HTTPServer _server = _server_id.get_item!HTTPServer;
-        if (_uri)
-        {
-            _server.add_uri_handler(HTTPMethodSet.GET | HTTPMethodSet.POST | HTTPMethodSet.OPTIONS, _uri[], &handle_request);
-        }
-        else
-            _default_handler = _server.hook_global_handler(&handle_request);
-
-        return CompletionStatus.complete;
-    }
-
     override CompletionStatus shutdown()
     {
+        super.shutdown();
         foreach (cli; _cli)
             cli.command.request_cancel();
         update_commands();
         if (!_cli.empty)
             return CompletionStatus.continue_;
 
-        // TODO: need to unlink these things...
         return CompletionStatus.complete;
     }
 
@@ -106,15 +72,9 @@ protected:
         update_commands();
     }
 
-private:
-    CID _server_id;
-    String _uri;
-    HTTPServer.RequestHandler _default_handler;
-    Array!(CliTx*) _cli;
-
-    int handle_request(ref const HTTPMessage request, ref Stream stream, const(ubyte)[] leftover)
+    override int handle_request(ref const HTTPMessage request, ref Stream stream, const(ubyte)[] leftover)
     {
-        const(char)[] tail = request.request_target[_uri.length .. $];
+        const(char)[] tail = request.request_target[uri.length .. $];
 
         if (request.method == HTTPMethod.OPTIONS)
             return handle_options(request, stream);
@@ -143,9 +103,9 @@ private:
                 return handler.value()(tail[handler.key.length .. $], request, stream);
         }
 
-        if (_default_handler)
-            _default_handler(request, stream, leftover);
-        else if (_uri)
+        if (_next_global)
+            _next_global.handle_request(request, stream, leftover);
+        else if (uri.length)
         {
             HTTPMessage response = create_response(request.http_version, 404, StringLit!"application/json", "{\"error\":\"Not Found\"}");
             add_cors(response, request);
@@ -155,12 +115,15 @@ private:
         return 0;
     }
 
+private:
+    Array!(CliTx*) _cli;
+
     bool add_cors(ref HTTPMessage response, ref const HTTPMessage request)
         => add_cors(response, request.header("Origin")[]);
 
     bool add_cors(ref HTTPMessage response, const(char)[] origin)
     {
-        HTTPServer server = _server_id.get_item!HTTPServer;
+        HTTPServer server = http_server;
         return server ? server.add_cors(response, origin) : false;
     }
 

@@ -96,6 +96,14 @@ protected:
 
     override CompletionStatus startup()
     {
+        if (_ws_server)
+        {
+            if (_ws_server.running)
+                return CompletionStatus.complete;
+            write_status();
+            return CompletionStatus.continue_;
+        }
+
         _ws_server = Collection!WebSocketServer().create(tconcat(name[], "-ws"), ObjectFlags.dynamic);
         if (!_ws_server)
             return CompletionStatus.error;
@@ -103,9 +111,13 @@ protected:
         _ws_server.http_server(_http_server);
         _ws_server.uri(_uri[]);
         _ws_server.set_connection_callback(&on_ws_connect);
+        _ws_server.subscribe(&on_ws_server_state);
 
-        return CompletionStatus.complete;
+        return CompletionStatus.continue_;
     }
+
+    override const(char)[] status_detail() const pure
+        => _state == State.starting && _ws_server ? _ws_server.status_message() : null;
 
     override CompletionStatus shutdown()
     {
@@ -113,6 +125,7 @@ protected:
 
         if (_ws_server)
         {
+            _ws_server.unsubscribe(&on_ws_server_state);
             _ws_server.destroy();
             _ws_server = null;
         }
@@ -132,6 +145,15 @@ private:
     WebSocketServer      _ws_server;
     Array!SyncPeer       _peers;
     uint                 _next_conn_id;
+
+    void on_ws_server_state(ActiveObject, StateSignal signal)
+    {
+        if (signal == StateSignal.online)
+            return;
+        if (signal == StateSignal.destroyed)
+            _ws_server = null;
+        restart_deferred();
+    }
 
     void on_ws_connect(WebSocket ws, void*)
     {
