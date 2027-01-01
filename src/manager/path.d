@@ -12,11 +12,12 @@ module manager.path;
 // '*' matches one segment, '**' matches zero or more. The object-mirror sub grammar
 // "[=]<type>:<name>" is this grammar with zero segments.
 
+import urt.array : Array;
 import urt.string;
 
 import manager.base;
 import manager.collection;
-import manager.component;
+import manager.device : Device;
 import manager.element : Element;
 
 nothrow @nogc:
@@ -105,49 +106,33 @@ bool pattern_matches(const(char)[] pattern, BaseObject obj)
     => matches_object(Address.parse(pattern), obj);
 
 alias ElementVisitor = void delegate(Element* e, const(char)[] path) nothrow @nogc;
-alias ElementProbe = bool delegate(Element* e, const(char)[] path) nothrow @nogc;
 
-void walk_elements(Component root, const(char)[] pattern, scope ElementVisitor visit, bool star_descends = false)
+// The element at an index of the device's table, if the pattern matches it. An index stays with its element
+// and new elements go on the end, so a walk can stop at one and resume. buf grows to the longest path.
+Element* match_element(Device device, uint index, const(char)[] pattern, ref Array!char buf, out const(char)[] path, bool star_descends = false)
 {
-    walk_elements_until(root, pattern, (Element* e, const(char)[] path)
+    Element* e = device.element_ids.get(cast(ushort)index);
+    if (!e || e.eid.index != index)
+        return null;
+    size_t len = e.full_path(buf[]);
+    if (len > buf.length)
     {
-        visit(e, path);
-        return true;
-    }, star_descends);
+        buf.resize(len);
+        e.full_path(buf[]);
+    }
+    path = buf[][0 .. len];
+    return match_path(pattern, path, star_descends) ? e : null;
 }
 
-bool walk_elements_until(Component root, const(char)[] pattern, scope ElementProbe probe, bool star_descends = false)
+void walk_elements(Device device, const(char)[] pattern, scope ElementVisitor visit, bool star_descends = false)
 {
-    MutableString!0 path;
-    bool complete = true;
-    void walk(Component c)
+    Array!char buf;
+    const(char)[] path;
+    for (uint i = 1; i <= device.element_ids.index_count; ++i)
     {
-        if (!complete)
-            return;
-        size_t reset = path.length;
-        if (reset)
-            path ~= '.';
-        path ~= c.id[];
-        size_t base = path.length;
-        foreach (Element* e; c.elements)
-        {
-            path.append('.', e.id[]);
-            if (match_path(pattern, path[], star_descends) && !probe(e, path[]))
-                complete = false;
-            path.erase(base, path.length - base);
-            if (!complete)
-                break;
-        }
-        foreach (Component child; c.components)
-        {
-            if (!complete)
-                break;
-            walk(child);
-        }
-        path.erase(reset, path.length - reset);
+        if (Element* e = match_element(device, i, pattern, buf, path, star_descends))
+            visit(e, path);
     }
-    walk(root);
-    return complete;
 }
 
 
@@ -182,15 +167,14 @@ unittest
     assert(!match_path("a.*", "a.b.c"));
     assert(match_path("*.voltage", "a.b.voltage", true));
 
-    // element walk over a small tree
-    import urt.mem;
-    Component root = alloc!Component(StringLit!"dev");
-    Component child = root.find_or_create_component("battery");
-    Element e1, e2;
-    e1.id = StringLit!"voltage";
-    e2.id = StringLit!"current";
-    child.attach_element(&e1);
-    root.attach_element(&e2);
+    // element walk over a small device, which starts with its status.online
+    import manager.device : DeviceTable;
+    import manager.series : register_value_format;
+    DeviceTable table;
+    auto builder = table.create("dev");
+    Device root = builder.device;
+    Element* voltage = builder.element("battery.voltage", register_value_format!float());
+    builder.element("current", register_value_format!float());
 
     static struct Hits
     {
@@ -209,11 +193,20 @@ unittest
     assert(h.count == 1 && h.last[0 .. h.last_len] == "dev.battery.voltage");
     h = Hits.init;
     walk_elements(root, "dev.**", &h.visit);
-    assert(h.count == 2);
+    assert(h.count == 3);
     h = Hits.init;
     walk_elements(root, "*.voltage", &h.visit, true);
     assert(h.count == 1);
 
-    free(child);
-    free(root);
+    Array!char buf;
+    const(char)[] path;
+    assert(match_element(root, 2, "dev.**", buf, path) is voltage && path == "dev.battery.voltage");
+    assert(!match_element(root, 2, "dev.current", buf, path));
+    assert(!match_element(root, 4, "dev.**", buf, path));
+    builder.element("added", register_value_format!float());
+    assert(match_element(root, 4, "dev.**", buf, path) && path == "dev.added");
+    char[300] id = 'x';
+    builder.element(id[], register_value_format!float());
+    assert(match_element(root, 5, "dev.*", buf, path) && path.length == 304 && path[4 .. $] == id[]);
+    assert(match_element(root, 4, "dev.**", buf, path) && path == "dev.added");
 }
