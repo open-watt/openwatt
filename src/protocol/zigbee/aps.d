@@ -82,7 +82,7 @@ struct APSFrame
     static ulong extract_src(const(Packet)* p) pure nothrow @nogc
     {
         ref aps = p.hdr!APSFrame();
-        ulong addr = (aps.pan_id << 16) | aps.src;
+        ulong addr = (ulong(aps.pan_id) << 16) | aps.src;
         addr |= ulong(p.vlan & 0xFFF) << 48;
         addr |= ulong(PacketType.zigbee_aps) << 60;
         return addr;
@@ -91,7 +91,7 @@ struct APSFrame
     static ulong extract_dst(const(Packet)* p) pure nothrow @nogc
     {
         ref aps = p.hdr!APSFrame();
-        ulong addr = (aps.pan_id << 16) | aps.dst;
+        ulong addr = (ulong(aps.pan_id) << 16) | aps.dst;
         addr |= ulong(p.vlan & 0xFFF) << 48;
         addr |= ulong(PacketType.zigbee_aps) << 60;
         return addr;
@@ -374,4 +374,23 @@ unittest
 
     static immutable ubyte[10] reserved_fragmentation = [0x80, 0x01, 0x06, 0x00, 0x04, 0x01, 0x02, 0x2C, 0x03, 0x00];
     assert(parse_aps_frame(reserved_fragmentation[], f) == -1);
+}
+
+unittest
+{
+    StackPacket packet;
+    ref frame = packet.init!APSFrame(null);
+    packet.packet.vlan = 0xB123;
+    frame.src = 0x4567;
+    frame.dst = 0xFFFD;
+
+    static immutable ushort[3] pans = [ 0x7FFF, 0x8000, 0xFFFE ];
+    static immutable ulong[3] prefixes = [ 0x612300007FFF0000UL, 0x6123000080000000UL, 0x61230000FFFE0000UL ];
+    foreach (i, pan; pans)
+    {
+        frame.pan_id = pan;
+        const prefix = prefixes[i];
+        assert(APSFrame.extract_src(&packet.packet) == (prefix | 0x4567));
+        assert(APSFrame.extract_dst(&packet.packet) == (prefix | 0xFFFD));
+    }
 }
