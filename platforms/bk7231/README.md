@@ -12,3 +12,8 @@ Run `python tools/fetch_beken_radio.py` once before building.
 - The access point accepts a station with `four-address` set, without a setting of its own.
 - The default configuration starts an open `OpenWatt-BK9231N` network at `192.168.4.1` with DHCP.
 - `WITH=ble` adds Bluetooth LE. It only scans.
+
+## BK7231N updates
+
+An update can be up to 664 KiB. A board running a release that stopped at 632 KiB refuses a larger one and keeps its
+firmware. Flash it over serial, or first install a build of this or a later release that fits in 632 KiB.
