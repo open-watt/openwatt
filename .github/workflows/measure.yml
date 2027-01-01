@@ -5,26 +5,28 @@ on:
 permissions:
   contents: read
 jobs:
-  paired:
-    runs-on: ubuntu-latest
+  cold:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup-cross
+        with: { toolchain: riscv64-unknown-elf }
+  warm:
+    needs: cold
+    runs-on: ubuntu-24.04
     timeout-minutes: 8
     steps:
       - uses: actions/checkout@v5
         with: { submodules: recursive, fetch-depth: 1 }
       - uses: dlang-community/setup-dlang@v2
-        with: { compiler: ldc }
+        with: { compiler: ldc-1.43.0 }
       - uses: ./.github/actions/setup-cross
-        with: { toolchain: arm-none-eabi }
-      - name: Two against three builds
+        with: { toolchain: riscv64-unknown-elf }
+      - name: Build and measure firmware
         env:
-          TARGETS: '[{"platform":"ipq4018","board":"hap-ac2","image":"kernel"},{"platform":"rtl8720","image":"km4_image2.bin"},{"platform":"stm32h7","board":"devebox-h7xx-m"}]'
-          GCC: arm-none-eabi-gcc
+          TARGETS: '[{"platform":"bl618"},{"platform":"bl808"},{"platform":"ch32v307","board":"ebyte-nb183"}]'
+          GCC: riscv64-unknown-elf-gcc
         run: |
-          sed 's/else 3)/else 2)/' .github/build_firmware.py > .github/two.py
-          ! cmp -s .github/two.py .github/build_firmware.py
-          temp=$RUNNER_TEMP
-          for script in build_firmware two two build_firmware; do
-            rm -rf obj bin; export RUNNER_TEMP=$(mktemp -d -p "$temp")
-            a=$(date +%s%N); python3 .github/$script.py > "$RUNNER_TEMP/out"; echo "$script $(( ($(date +%s%N)-a)/1000000 )) ms"
-            grep -a flash/RAM "$RUNNER_TEMP/out"
-          done
+          time python3 .github/build_firmware.py > "$RUNNER_TEMP/out"
+          grep -a flash/RAM "$RUNNER_TEMP/out"

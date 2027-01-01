@@ -12,6 +12,10 @@ inputs:
     description: dpkg architecture to enable first (e.g. i386, armhf).
     required: false
     default: ''
+  self-contained:
+    description: Share one cache between runner images because the packages need only its base libraries.
+    required: false
+    default: 'false'
 
 runs:
   using: composite
@@ -23,9 +27,13 @@ runs:
         PACKAGES: ${{ inputs.packages }}
         SET: ${{ inputs.key }}
         FOREIGN_ARCH: ${{ inputs.foreign-arch }}
+        SELF_CONTAINED: ${{ inputs.self-contained }}
       run: |
         image="${ImageOS:-$( . /etc/os-release && echo "$ID$VERSION_ID" )}"
-        hash=$({ printf '%s|%s\n' "$PACKAGES" "$FOREIGN_ARCH"; dpkg-query -W -f='${binary:Package}=${Version}\n'; } | sha256sum | cut -c1-12)
+        hash=$({
+            printf '%s|%s\n' "$PACKAGES" "$FOREIGN_ARCH"
+            [ "$SELF_CONTAINED" = 'true' ] || dpkg-query -W -f='${binary:Package}=${Version}\n'
+        } | sha256sum | cut -c1-12)
         # The cache restore untars as the runner user, so the parent must not be root-owned.
         mkdir -p "$HOME/.apt-debs"
         echo "dir=$HOME/.apt-debs/$SET" >> "$GITHUB_OUTPUT"
