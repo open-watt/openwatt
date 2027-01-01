@@ -35,7 +35,7 @@ enum DHCPOptionType : ubyte
 final class DHCPOption : BaseObject
 {
     alias Properties = AliasSeq!(Prop!("code", code),
-                                 Prop!("type", type),
+                                 Prop!("value-type", value_type),
                                  Prop!("value", value));
 nothrow @nogc:
 
@@ -62,12 +62,12 @@ nothrow @nogc:
         return null;
     }
 
-    DHCPOptionType type() const pure
+    DHCPOptionType value_type() const pure
         => _type;
-    void type(DHCPOptionType value)
+    void value_type(DHCPOptionType value)
     {
         _type = value;
-        mark_set!(typeof(this), "type")();
+        mark_set!(typeof(this), "value-type")();
     }
 
     ref const(String) value() const pure
@@ -78,7 +78,7 @@ nothrow @nogc:
         mark_set!(typeof(this), "value")();
     }
 
-    // Resolve `type` (auto -> well-known infer -> bytes fallback).
+    // Resolve `value-type` (auto -> well-known infer -> bytes fallback).
     DHCPOptionType resolved_type() const pure
         => _type == DHCPOptionType.auto_ ? infer_type(_code) : _type;
 

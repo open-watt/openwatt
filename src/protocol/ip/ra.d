@@ -19,6 +19,8 @@ import manager;
 import manager.base;
 import manager.collection;
 
+version (dns_server)
+    import protocol.dns.server : local_dns_server;
 import protocol.ip : IPModule, IPv6Header, IPProtocol, ipv6_multicast_mac, pseudo_header_checksum_v6, store_ipv6_address;
 import protocol.ip.icmp6;
 import protocol.ip.mld;
@@ -256,12 +258,17 @@ protected:
         if (_prefix.prefix_len)
         {
             MonoTime now = getTime();
-            if (s && s.link_up)
+            if (s && s.link_up && link_local_of(s) != IPv6Addr.any)
             {
-                if (now < _last_ra + min_delay_between_ras)
+                if (now < _last_ra + min_delay_between_ras || (_refused && now < _next_ra))
                     return CompletionStatus.continue_;
-                send_ra(s, now, 0, true);
+                if (!send_ra(s, now, 0, true) && ++_refused < max_farewells)
+                {
+                    _next_ra = now + farewell_retry;
+                    return CompletionStatus.continue_;
+                }
             }
+            _refused = 0;
             if (s)
                 slaac_withdraw(get_module!IPModule.stack, s, _prefix, now);
             if (IPv6Pool p = _lease.get)
@@ -279,6 +286,7 @@ protected:
             _joined = false;
         }
         _station = null;
+        _dns_sent.clear();
         _preferred_until = no_expiry;
         _valid_until = no_expiry;
         return CompletionStatus.complete;
@@ -292,7 +300,10 @@ private:
     enum Duration max_ra_delay           = 500.msecs;
     enum Duration min_delay_between_ras  = 3.seconds;
     enum Duration max_initial_interval   = 16.seconds;
+    enum Duration farewell_retry         = 1.seconds;
+    enum ubyte max_farewells             = 5;
     enum ubyte max_initial_rtr_adverts   = 3;
+    enum size_t max_dns                  = 8;
 
     ObjectRef!BaseInterface _iface;
     ObjectRef!IPv6Pool _pool;
@@ -309,7 +320,9 @@ private:
     MonoTime _last_ra;
     MonoTime _next_ra;
     Array!IPv6Addr _dns;
+    Array!IPv6Addr _dns_sent;
     ubyte _initial_left;
+    ubyte _refused;     // farewells that the link would not take
     bool _managed;
     bool _other_config;
     bool _subscribed;
@@ -376,29 +389,30 @@ private:
     }
 
     // withdrawal zeroes the prefix lifetimes too: a zero router lifetime alone leaves the prefix on-link and preferred
-    void send_ra(EthernetStation s, MonoTime now, ushort lifetime, bool withdraw)
+    bool send_ra(EthernetStation s, MonoTime now, ushort lifetime, bool withdraw)
     {
         IPv6Addr source = link_local_of(s);
         if (source == IPv6Addr.any)
-            return;
+            return false;
         uint valid = withdraw ? 0 : capped(_valid_lifetime, _valid_until, now);
         uint preferred = withdraw ? 0 : capped(_preferred_lifetime, _preferred_until, now);
 
-        align(size_t.sizeof) ubyte[IPv6Header.sizeof + 16 + 8 + 32 + 8 + 16 * 8] buffer = void;
-        size_t dns_count = _dns.length > 8 ? 8 : _dns.length;
-        size_t message_length = 16 + 8 + 32 + (dns_count ? 8 + 16 * dns_count : 0);
+        align(size_t.sizeof) ubyte[IPv6Header.sizeof + 16 + 8 + 32 + 2 * (8 + 16 * max_dns)] buffer = 0;
+        const(IPv6Addr)[] dns = withdraw ? null : _dns[];
+        version (dns_server)
+            if (!withdraw && !dns.length && local_dns_server(s, true))
+                dns = (&source)[0 .. 1];
+        if (dns.length > max_dns)
+            dns = dns[0 .. max_dns];
 
         auto header = cast(IPv6Header*)buffer.ptr;
-        header.ver_tc_flow[] = 0;
         header.ver_tc_flow[0] = 0x60;
-        storeBigEndian(cast(ushort*)header.payload_length.ptr, cast(ushort)message_length);
         header.next_header = IPProtocol.icmp6;
         header.hop_limit = 255;
         header.src_addr = source;
         header.dst_addr = IPv6Addr.linkLocal_allNodes;
 
         ubyte* message = buffer.ptr + IPv6Header.sizeof;
-        message[0 .. message_length] = 0;
         message[0] = Icmp6Type.router_advert;
         message[4] = 64;
         message[5] = cast(ubyte)((_managed ? 0x80 : 0) | (_other_config ? 0x40 : 0));
@@ -419,28 +433,44 @@ private:
         store_ipv6_address(option + 16, _prefix.addr);
         option += 32;
 
-        if (dns_count)
-        {
-            enum ubyte rdnss = 25;
-            option[0] = rdnss;
-            option[1] = cast(ubyte)(1 + 2 * dns_count);
-            storeBigEndian(cast(uint*)(option + 4), cast(uint)(_interval.as!"seconds" * 2));
-            option += 8;
-            foreach (n; 0 .. dns_count)
-            {
-                store_ipv6_address(option, _dns[n]);
-                option += 16;
-            }
-        }
+        option = put_dns(option, dns, null, cast(uint)(_interval.as!"seconds" * 2));
+        option = put_dns(option, _dns_sent[], dns, 0);
 
+        size_t message_length = option - message;
+        storeBigEndian(cast(ushort*)header.payload_length.ptr, cast(ushort)message_length);
         ushort pseudo = pseudo_header_checksum_v6(header.src, header.dst, cast(uint)message_length, IPProtocol.icmp6);
         storeBigEndian(cast(ushort*)(message + 2), internet_checksum(message[0 .. message_length], pseudo));
 
         version (DebugND)
             log.debug_("tx router-advert ", _prefix, " lifetime=", lifetime, "s on ", s.name);
 
+        if (s.send(ipv6_multicast_mac(IPv6Addr.linkLocal_allNodes), buffer[0 .. IPv6Header.sizeof + message_length], EtherType.ip6) < 0)
+            return false;
         _last_ra = now;
-        s.send(ipv6_multicast_mac(IPv6Addr.linkLocal_allNodes), buffer[0 .. IPv6Header.sizeof + message_length], EtherType.ip6);
+        _dns_sent = dns;
+        return true;
+    }
+
+    static ubyte* put_dns(ubyte* option, const(IPv6Addr)[] servers, const(IPv6Addr)[] except, uint lifetime)
+    {
+        enum ubyte rdnss = 25;
+        ubyte* end = option + 8;
+        foreach (ref server; servers)
+        {
+            bool skip;
+            foreach (ref e; except)
+                skip |= e == server;
+            if (skip)
+                continue;
+            store_ipv6_address(end, server);
+            end += 16;
+        }
+        if (end is option + 8)
+            return option;
+        option[0] = rdnss;
+        option[1] = cast(ubyte)((end - option) / 8);
+        storeBigEndian(cast(uint*)(option + 4), lifetime);
+        return end;
     }
 }
 

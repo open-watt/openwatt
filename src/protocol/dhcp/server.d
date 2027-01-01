@@ -18,6 +18,8 @@ import manager.expression : NamedArgument;
 import protocol.dhcp.lease;
 import protocol.dhcp.message;
 import protocol.dhcp.option;
+version (dns_server)
+    import protocol.dns.server : DNSServer, local_dns_server;
 import protocol.ip.address;
 import protocol.ip.pool;
 import protocol.ip : IPv4Header, parse_udp4;
@@ -524,6 +526,16 @@ private:
                 continue;
             if (!opt.to_wire(b))
                 log.warning("option '", opt.name[], "' (code=", opt.code, ") failed to encode");
+        }
+
+        // These come last, so they never push out a configured option.
+        version (dns_server)
+        {
+            DNSServer dns = user_option_set(DhcpOption.dns) ? null : local_dns_server(_iface.get);
+            if (dns && b.fits(4))
+                b.add_addr_option(DhcpOption.dns, _server_ip);
+            if (dns && dns.domain.length && !user_option_set(DhcpOption.domain) && b.fits(dns.domain.length))
+                b.add_string_option(DhcpOption.domain, dns.domain[]);
         }
 
         if (!b.finish())
