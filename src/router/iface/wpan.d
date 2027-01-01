@@ -419,7 +419,12 @@ private:
 
     static if (has_ping):
 
+    enum ping_gap = 20.msecs;
+
     Array!WpanPing _pings;
+    MonoTime _request_retired;
+    uint _request_token;
+    int _request_tag;
     ubyte _sequence;
 
     bool can_ping() const
@@ -471,6 +476,38 @@ private:
         QueuePolicy policy;
         policy.set_deadline(1.seconds, PCP.be);
         return forward(packet, callback, &policy);
+    }
+
+    // The radio cannot receive a reply while it sends the next request.
+    bool can_request() const
+        => !_request_tag && getTime() - _request_retired >= ping_gap;
+
+    int request(bool extended, ushort pan, EUI64 peer, uint token)
+    {
+        _request_token = token;
+        // forward can retire a tag synchronously, before returning it.
+        _request_tag = -1;
+        int tag = echo(extended, pan, peer, token, false, &request_retired);
+        if (tag <= 0)
+            request_retired(tag, MessageState.complete);
+        else if (_request_tag < 0)
+            _request_tag = tag;
+        return tag;
+    }
+
+    void request_retired(int, MessageState state)
+    {
+        if (state < MessageState.complete)
+            return;
+        _request_tag = 0;
+        _request_retired = getTime();
+    }
+
+    // A request on the air still holds the radio, so it is left to finish.
+    void abort_request(uint token)
+    {
+        if (token == _request_token && _request_tag > 0 && msg_state(_request_tag) == MessageState.queued)
+            abort(_request_tag);
     }
 
     void receive_echo(const(ubyte)[] data)
@@ -528,8 +565,8 @@ private:
             cancelled = true;
             foreach (ref target; targets[])
             {
-                target.abort_request();
                 auto radio = target.radio;
+                radio.abort_request(target.token);
                 radio.unsubscribe(&changed);
                 foreach (i, ping; radio._pings[])
                     if (ping is this)
@@ -544,11 +581,6 @@ private:
         {
             if (cancelled)
                 return CommandCompletionState.cancelled;
-            // The radio cannot receive a reply while it sends the next request.
-            foreach (ref target; targets[])
-                foreach (ping; target.radio._pings[])
-                    if (ping.started && getTime() - ping.sent < spacing)
-                        return CommandCompletionState.in_progress;
             if (started)
             {
                 if (getTime() - sent < 1.seconds)
@@ -556,11 +588,12 @@ private:
                 foreach (ref target; targets[])
                     if (target.pending)
                     {
+                        target.pending = false;
                         label(target);
                         session.write_line(": timeout");
                     }
                 foreach (ref target; targets[])
-                    target.abort_request();
+                    target.radio.abort_request(target.token);
                 if (rounds == count && count)
                 {
                     request_cancel();
@@ -572,6 +605,9 @@ private:
                     return CommandCompletionState.finished;
                 }
             }
+            foreach (ref target; targets[])
+                if (!target.radio.can_request)
+                    return CommandCompletionState.in_progress;
             started = true;
             ++rounds;
             sent = getTime();
@@ -583,14 +619,10 @@ private:
                     return CommandCompletionState.cancelled;
                 target.token = ++next_token;
                 target.pending = true;
-                // forward can retire a tag synchronously, before returning it.
-                target.handle = -1;
-                int tag = target.radio.echo(peer.extended, target.wire_pan, peer.addr, target.token, false, &target.retired);
-                if (target.handle < 0)
-                    target.handle = tag > 0 ? tag : 0;
+                int tag = target.radio.request(peer.extended, target.wire_pan, peer.addr, target.token);
                 if (cancelled)
                 {
-                    target.abort_request();
+                    target.radio.abort_request(target.token);
                     return CommandCompletionState.cancelled;
                 }
                 if (tag < 0)
@@ -610,26 +642,8 @@ private:
             ushort wire_pan;
             uint token, replies;
             bool pending;
-            int handle;
-
-            void retired(int tag, MessageState state) nothrow @nogc
-            {
-                if (state >= MessageState.complete && (handle < 0 || tag == handle))
-                    handle = 0;
-            }
-
-            void abort_request() nothrow @nogc
-            {
-                if (handle > 0)
-                {
-                    int tag = handle;
-                    handle = 0;
-                    radio.abort(tag);
-                }
-            }
         }
 
-        enum spacing = 20.msecs;
         static __gshared uint next_token;
         Array!Target targets;
         WpanAddress peer;
@@ -851,7 +865,7 @@ unittest
         size_t sent;
         Packet* queued;
         MessageCallback done;
-        bool defer_send;
+        bool defer_send, on_air;
         override void on_channel_changed(ubyte) { assert(!queued); }
         override void on_pan_id_changed(ushort) { assert(!queued); }
         override void on_short_address_changed(ushort) { assert(!queued); }
@@ -865,6 +879,9 @@ unittest
             done = null;
             notify(handle, reason);
         }
+        override MessageState msg_state(int handle) const
+            => handle != 11 || !queued ? MessageState.complete : on_air ? MessageState.in_flight : MessageState.queued;
+        void rest() { _request_retired = getTime() - ping_gap; }
         override int transmit(Packet* packet, MessageCallback callback, const(QueuePolicy)*)
         {
             if (defer_send)
@@ -933,7 +950,8 @@ unittest
     assert(context && a.sent == 1 && radio._pings.length == 2);
     auto cmd = radio._pings[0];
     auto ext = radio._pings[1];
-    cmd.sent = getTime() - WpanInterface.WpanPing.spacing;
+    assert(context.update() == CommandCompletionState.in_progress && a.sent == 1);
+    a.rest();
     assert(context.update() == CommandCompletionState.in_progress && a.sent == 2);
     assert(a.frames[1][3] == 0xff && a.frames[1][4] == 0xff);
     static immutable ubyte[14] prefix = [0x41, 0x98, 0, 0x34, 0x12, 2, 0, 1, 0, 0x3f, 0x4f, 0x57, 0x50, 1];
@@ -973,6 +991,7 @@ unittest
     foreach (i; 0 .. 4)
     {
         session.clearOutput();
+        a.rest();
         auto pending = console.execute(session, "/ping iface=test-wpan-a address=wpan:0002 count=1", result);
         scope(exit) free(pending);
         assert(pending && a.queued);
@@ -993,29 +1012,50 @@ unittest
         a.promiscuous = false;
     }
     a.defer_send = false;
+    a.rest();
     auto loop = cast(WpanInterface.WpanPing)WpanInterface.ping(session, single, 0, a);
     scope(exit) free(loop);
     assert(loop.update() == CommandCompletionState.in_progress);
     loop.sent = getTime() - 1.seconds;
+    a.rest();
     assert(loop.update() == CommandCompletionState.in_progress && a.sent == 4);
     a.receive_echo(b.frames[1][0 .. 18]);
     assert(!loop.targets[0].replies);
     auto other = cast(WpanInterface.WpanPing)WpanInterface.ping(session, single, 1, a);
     scope(exit) free(other);
-    loop.sent = getTime() - WpanInterface.WpanPing.spacing;
+    a.rest();
     assert(other.update() == CommandCompletionState.in_progress);
     b.receive_echo(a.frames[4][0 .. 18]);
     a.receive_echo(b.frames[2][0 .. 18]);
     assert(other.targets[0].replies == 1 && !loop.targets[0].replies);
     other.request_cancel();
     assert(other.update() == CommandCompletionState.cancelled);
-    loop.sent = getTime() - WpanInterface.WpanPing.spacing;
+    a.rest();
     auto flood = cast(WpanInterface.WpanPing)WpanInterface.ping(session, WpanAddress(wpan_broadcast_pan, EUI64(2,1,2,3,4,5,6,7)), 1, null);
     scope(exit) free(flood);
     assert(flood && flood.targets.length == 2);
     assert(flood.update() == CommandCompletionState.in_progress && a.sent == 6 && b.sent == 4);
-    flood.sent = getTime() - WpanInterface.WpanPing.spacing;
+    a.rest();
     a.defer_send = true;
+    // The next request waits for the one on the air to finish, even when that one is cancelled.
+    auto held = cast(WpanInterface.WpanPing)WpanInterface.ping(session, single, 1, a);
+    scope(exit) free(held);
+    assert(held.update() == CommandCompletionState.in_progress && a.queued);
+    a.on_air = true;
+    a.rest();
+    auto next = cast(WpanInterface.WpanPing)WpanInterface.ping(session, single, 1, a);
+    scope(exit) free(next);
+    assert(next.update() == CommandCompletionState.in_progress && !next.started);
+    held.request_cancel();
+    assert(a.queued && next.update() == CommandCompletionState.in_progress && !next.started);
+    a.on_air = false;
+    a.abort(11, MessageState.complete);
+    assert(next.update() == CommandCompletionState.in_progress && !next.started);
+    a.rest();
+    assert(next.update() == CommandCompletionState.in_progress && next.started && a.queued);
+    next.request_cancel();
+    assert(!a.queued);
+    a.rest();
     auto queued = console.execute(session, "/ping iface=test-wpan-a address=wpan:0002", result);
     scope(exit) free(queued);
     assert(queued && a.queued && a.done);
