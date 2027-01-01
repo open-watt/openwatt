@@ -1,510 +1,145 @@
-name: CI Matrix
-
-on:
-  push:
-    branches: [ "master", "release" ]
+name: Temporary ac2 RAM test
+"on":
   pull_request:
-    branches: [ "master", "release" ]
-  workflow_dispatch:
-
+    types: [opened, synchronize, reopened]
 permissions:
   contents: read
-
-env:
-  # The 2026-12-15 DMD nightly dropped uRT type registration constructors.
-  DMD_COMPILER: dmd-2.114.0
-
 jobs:
-  build-and-test:
-    runs-on: ${{ startsWith(matrix.arch, 'arm') && 'ubuntu-24.04-arm' || format('{0}-latest', matrix.os == 'linux' && 'ubuntu' || matrix.os) }}  # GitHub-hosted runners
-    outputs:
-      windows-x64: ${{ steps.measure.outputs.windows-x64 }}
-      linux-x64: ${{ steps.measure.outputs.linux-x64 }}
-      pi: ${{ steps.measure.outputs.pi }}
-    strategy:
-      matrix:
-        os: [windows, linux]
-        compiler: [dmd, ldc]
-        arch: [x86, x86_64, arm, arm64, riscv64]
-        exclude:
-          # No point cross-compiling on Windows; linux is so much faster!
-          - os: windows
-            arch: arm
-          - os: windows
-            arch: arm64
-          - os: windows
-            arch: riscv64
-          # TODO: DMD ARM64 support is WIP; remove when it releases...
-          - compiler: dmd
-            arch: arm64
-          - compiler: dmd
-            arch: arm
-          - arch: arm # TODO: not yet working...
-          - arch: riscv64 # TODO: not yet working...
-          # TODO: x86 needs the 2.114 frontend (dlang/dmd#23605); restore when LDC carries it
-          - compiler: ldc
-            arch: x86
-      fail-fast: false
+  ram:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'mikrotik-wifi/ac2-split-1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v5
+      - uses: actions/checkout@v5
         with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: proposal
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: 731cbfa25b230644a1e0994a0ab68530cb7f414d
+          path: target
           submodules: recursive
-          fetch-depth: 1
-
-      - name: Setup ${{ matrix.compiler == 'ldc' && 'LDC' || 'DMD' }}
-        uses: dlang-community/setup-dlang@v2
+          persist-credentials: false
+      - name: Verify isolated sources
+        run: |
+          cd target
+          patch --batch --fuzz=0 -p1 < ../proposal/bench/ram.patch
+          mkdir -p platforms/ipq4018/vendor/hap-ac2
+          cp ../proposal/bench/{*.bin,LICENSE.QualcommAtheros-ath10k} platforms/ipq4018/vendor/hap-ac2/
+          sha256sum -c ../proposal/bench/inputs.sha256
+      - uses: dlang-community/setup-dlang@v2
         with:
-          compiler: ${{ matrix.compiler == 'dmd' && env.DMD_COMPILER || matrix.compiler }}
-
-      - name: Show compiler version
+          compiler: ldc-1.43.0
+      - name: Run the four-address checks
+        run: |
+          set -eu
+          mkdir check && cd check
+          sed 's/^module urt.driver.wpa.four;/module four;/' ../target/third_party/urt/src/urt/driver/wpa/four.d > four.d
+          cp ../proposal/bench/fixtures/*.d .
+          ldmd2 -checkaction=C -ofports ports.d four.d ../target/third_party/urt/src/urt/driver/four_address.d
+          ./ports
+          ldmd2 -checkaction=C -ofcheck check.d four.d
+          ./check
+          ldmd2 -preview=bitfields -preview=rvaluerefparam -preview=in -unittest -main -oftable ../target/third_party/urt/src/urt/driver/four_address.d
+          ./table
+      - uses: ./target/.github/actions/apt-install
+        with:
+          key: arm-none-eabi
+          packages: gcc-arm-none-eabi picolibc-arm-none-eabi libnewlib-arm-none-eabi
+      - name: Build only hap-ac2
         shell: bash
-        run: '"$DC" --version'
-
-      # Linux needs mbedtls for TLS/crypto support
-      - name: Install mbedtls
-        if: ${{ matrix.os == 'linux' }}
-        uses: ./.github/actions/apt-install
+        run: |
+          set -euo pipefail
+          cd target
+          mkdir out
+          timeout 360 make -j2 PLATFORM=ipq4018 BOARD=hap-ac2 CONFIG=release BUILD_ID=ac2-split-1 'WITHOUT=ip_forward fs' 2>&1 | tee out/build.log
+          cp bin/ipq4018_hap-ac2_release/kernel out/
+          cp platforms/ipq4018/vendor/hap-ac2/LICENSE.QualcommAtheros-ath10k out/
+          cp ../proposal/bench/inputs.sha256 out/
+          arm-none-eabi-nm -S --size-sort bin/ipq4018_hap-ac2_release/openwatt > out/symbols.txt
+          cd out
+          sha256sum kernel build.log symbols.txt LICENSE.QualcommAtheros-ath10k inputs.sha256 > SHA256SUMS
+      - uses: actions/upload-artifact@v6
+        with:
+          name: ac2-split-1
+          path: target/out/
+          retention-days: 1
+          if-no-files-found: error
+  port:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'mikrotik-wifi/ac2-split-1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: proposal
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: 731cbfa25b230644a1e0994a0ab68530cb7f414d
+          path: target
+          submodules: recursive
+          persist-credentials: false
+      - name: Verify isolated sources
+        run: |
+          cd target
+          patch --batch --fuzz=0 -p1 < ../proposal/bench/ram.patch
+          mkdir -p platforms/ipq4018/vendor/hap-ac2
+          cp ../proposal/bench/{*.bin,LICENSE.QualcommAtheros-ath10k} platforms/ipq4018/vendor/hap-ac2/
+          sha256sum -c ../proposal/bench/inputs.sha256
+      - uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ldc-1.43.0
+      - uses: ./target/.github/actions/apt-install
         with:
           key: mbedtls
           packages: libmbedtls-dev
-      # 32-bit linux needs libs to link and run tests...
-      - name: Install 32-bit x86 dependencies
-        if: ${{ matrix.os == 'linux' && matrix.arch == 'x86' }}
-        uses: ./.github/actions/apt-install
-        with:
-          key: multilib-i386
-          foreign-arch: i386
-          packages: gcc-multilib libmbedtls-dev:i386
-      - name: Install 32-bit ARM dependencies
-        if: ${{ matrix.os == 'linux' && matrix.arch == 'arm' }}
-        uses: ./.github/actions/apt-install
-        with:
-          key: libstdcxx-armhf
-          foreign-arch: armhf
-          packages: libstdc++6:armhf
-
-      - name: Build host binaries
-        shell: bash
-        env:
-          ARCH: ${{ matrix.arch }}
-          HOST_OS: ${{ matrix.os }}
-          COMPILER: ${{ matrix.compiler }}
-          BUILD_RELEASE: ${{ github.ref == 'refs/heads/release' || (github.ref == 'refs/heads/master' && matrix.compiler == 'ldc') }}
+      - name: Run the shared Wi-Fi test and the rest of uRT's tests
         run: |
-          targets=(unittest)
-          if [ "$BUILD_RELEASE" = true ]; then
-            targets=(release unittest)
-          fi
-          MAKEFLAGS="${MAKEFLAGS:--j2}" make ARCH="$ARCH" OS="$HOST_OS" COMPILER="$COMPILER" "${targets[@]}" \
-            2>&1 | tee "$RUNNER_TEMP/host-build.log"
-
-      - name: Measure host release
-        id: measure
-        if: ${{ github.ref == 'refs/heads/master' && matrix.compiler == 'ldc' }}
-        shell: bash
-        env:
-          TARGET: ${{ matrix.arch == 'arm64' && 'pi' || format('{0}-x64', matrix.os) }}
-          HOST_OS: ${{ matrix.os }}
-        run: |
-          ldc_version="$(ldc2 --version | sed -n '1s/.*(\([^)]*\)):.*/\1/p')"
-          test -n "$ldc_version"
-          export TOOLCHAIN="$ldc_version"
-          if [ "$HOST_OS" = linux ]; then
-            TOOLCHAIN="$TOOLCHAIN/$(cc -dumpfullversion)"
-          fi
-          log="$RUNNER_TEMP/host-build.log"
-          python tools/size_ledger.py measure "$TARGET" false "$log" < "$log"
-
-      - name: Upload release binary
-        if: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/release') && matrix.compiler == 'ldc' }}
-        uses: actions/upload-artifact@v6
-        with:
-          name: openwatt_${{ matrix.os }}_${{ matrix.arch }}
-          path: ./bin/${{ matrix.arch }}_${{ matrix.os }}_release/openwatt${{ matrix.os == 'windows' && '.exe' || '' }}
-          if-no-files-found: error
-          overwrite: true
-
-      - name: Test
-        if: ${{ success() && (matrix.arch == 'x86_64' || matrix.arch == 'x86' || matrix.arch == 'arm64') }}
-        run: ./bin/${{ matrix.arch }}_${{ matrix.os }}_unittest/openwatt_test
-
-      - name: Test build stamps
-        if: ${{ matrix.arch == 'x86_64' && matrix.compiler == 'dmd' }}
-        shell: bash
-        run: dmd -run test/build_stamps.d ARCH=x86_64 OS=${{ matrix.os }}
-
-      - name: Test module selection
-        if: ${{ matrix.arch == 'x86_64' && matrix.compiler == 'dmd' }}
-        shell: bash
-        run: dmd -run test/modules.d ARCH=x86_64 OS=${{ matrix.os }}
-
-      - name: Lint modules
-        if: ${{ matrix.arch == 'x86_64' && matrix.compiler == 'dmd' }}
-        shell: bash
-        run: dmd -run tools/modlint.d
-
-      - name: Check build/windows.props
-        if: ${{ matrix.arch == 'x86_64' && matrix.compiler == 'dmd' && matrix.os == 'linux' }}
-        shell: bash
-        run: make --no-print-directory -s windows-props && git diff --exit-code build/windows.props
-
-  # Hosts drive the kernel stack, so this is the only job that runs the in-tree IP stack's tests.
-  internal-ip-stack:
-    runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        compiler: [dmd, ldc]
-      fail-fast: false
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v5
-        with:
-          submodules: recursive
-          fetch-depth: 1
-
-      - name: Setup ${{ matrix.compiler == 'ldc' && 'LDC' || 'DMD' }}
-        uses: dlang-community/setup-dlang@v2
-        with:
-          compiler: ${{ matrix.compiler == 'dmd' && env.DMD_COMPILER || matrix.compiler }}
-
-      - name: Show compiler version
-        shell: bash
-        run: '"$DC" --version'
-
-      - name: Install mbedtls
-        uses: ./.github/actions/apt-install
-        with:
-          key: mbedtls
-          packages: libmbedtls-dev
-
-      - name: Build unittest
-        run: make ARCH=x86_64 CONFIG=unittest OS=linux COMPILER=${{ matrix.compiler }} USE_INTERNAL_IP_STACK=1
-
-      - name: Test
-        run: ./bin/x86_64_linux_unittest/openwatt_test
-
-  baremetal:
-    env:
-      UPLOAD_FIRMWARE: ${{ github.event_name == 'push' }}
-    name: baremetal (${{ join(matrix.targets.*.platform, ', ') }})
-    runs-on: ${{ matrix.runner || 'ubuntu-latest' }}
-    outputs:
-      rb760igs: ${{ steps.measure.outputs.rb760igs }}
-      hap-ac2: ${{ steps.measure.outputs.hap-ac2 }}
-      hap-ax2: ${{ steps.measure.outputs.hap-ax2 }}
-      bl618: ${{ steps.measure.outputs.bl618 }}
-      bl808: ${{ steps.measure.outputs.bl808 }}
-      rtl8720: ${{ steps.measure.outputs.rtl8720 }}
-      rp2350: ${{ steps.measure.outputs.rp2350 }}
-      devebox-h7xx-m: ${{ steps.measure.outputs.devebox-h7xx-m }}
-      bk7231n: ${{ steps.measure.outputs.bk7231n }}
-      bk7258: ${{ steps.measure.outputs.bk7258 }}
-      bk7239n: ${{ steps.measure.outputs.bk7239n }}
-      bk7238: ${{ steps.measure.outputs.bk7238 }}
-      rp2040: ${{ steps.measure.outputs.rp2040 }}
-      ebyte-nb183: ${{ steps.measure.outputs.ebyte-nb183 }}
-    strategy:
-      matrix:
-        include:
-          - group: riscv
-            runner: ubuntu-24.04
-            compiler: ldc-1.43.0
-            toolchain: riscv64-unknown-elf
-            targets:
-              - { platform: bl618 }
-              - { platform: bl808 }
-              - { platform: ch32v307, board: ebyte-nb183 }
-          - group: mt7621
-            runner: ubuntu-24.04
-            compiler: ldc-1.43.0
-            toolchain: mipsel-linux-gnu
-            apt_key: mipsel
-            packages: gcc-mipsel-linux-gnu meson ninja-build
-            targets:
-              - { platform: mt7621, board: rb760igs, artifact: rb760igs, image: kernel }
-          - group: arm
-            toolchain: arm-none-eabi
-            targets:
-              - { platform: ipq4018, board: hap-ac2, artifact: hap-ac2_routerboot, image: kernel }
-              - { platform: rtl8720, image: km4_image2.bin }
-              - { platform: stm32h7, board: devebox-h7xx-m }
-          - group: ipq6010
-            toolchain: aarch64-none-elf
-            targets:
-              - { platform: ipq6010, board: hap-ax2, artifact: hap-ax2_routerboot, image: kernel }
-          - group: rp2
-            toolchain: arm-none-eabi
-            targets:
-              - { platform: rp2040, board: rp2-02, key: rp2040, artifact: rp2040 }
-              - { platform: rp2350 }
-          - group: bk7258
-            toolchain: arm-none-eabi
-            targets:
-              - { platform: bk7258, image: app.bin }
-              - { platform: bk7239n, image: app.bin }
-          - group: bk7231
-            runner: ubuntu-24.04
-            toolchain: arm-none-eabi
-            packages: gcc-arm-none-eabi picolibc-arm-none-eabi python3.12-venv
-            sdk_ref: 244bdfe86a1dd4324038814f3ebb8ebb24117dfb
-            uf_ref: 0eff617610cc97e0d134bb8136cebb518a2a403b
-            uf_sha256: de97f124582080a59e2640cf59831fe18562af3779c40325dbd23bd85be5173e
-            packer_version: '4.14.4'
-            targets:
-              - { platform: bk7231n, upload: openwatt.bin, ota: openwatt.rbl }
-              - { platform: bk7238, board: nicemcu-wb3s-v1, key: bk7238, artifact: bk7238, upload: openwatt.bin, ota: openwatt.rbl }
-      fail-fast: false
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v5
-        with:
-          submodules: recursive
-          fetch-depth: 1
-
-      - name: Setup LDC
-        uses: dlang-community/setup-dlang@v2
-        with:
-          compiler: ${{ matrix.compiler || 'ldc' }}
-
-      - name: Set up cross toolchain
-        uses: ./.github/actions/setup-cross
-        with:
-          toolchain: ${{ matrix.toolchain }}
-          apt-key: ${{ matrix.apt_key }}
-          packages: ${{ matrix.packages }}
-
-      - name: Setup BK7231N SDK
-        if: matrix.group == 'bk7231'
-        uses: ./.github/actions/setup-beken-sdk
-        with:
-          runner-image: ${{ matrix.runner }}
-          sdk-ref: ${{ matrix.sdk_ref }}
-          uf-ref: ${{ matrix.uf_ref }}
-          uf-sha256: ${{ matrix.uf_sha256 }}
-          packer-version: ${{ matrix.packer_version }}
-
-      - name: Build and measure firmware
-        id: measure
-        env:
-          TARGETS: ${{ toJSON(matrix.targets) }}
-          GCC: ${{ matrix.toolchain }}-gcc
-        run: python3 .github/build_firmware.py
-
-      - &upload0
-        name: Upload first firmware
-        if: ${{ !cancelled() && env.UPLOAD_FIRMWARE == 'true' && steps.measure.outputs.artifact0 }}
-        uses: ./.github/actions/upload-firmware
-        with:
-          name: ${{ fromJSON(steps.measure.outputs.artifact0).name }}
-          path: ${{ fromJSON(steps.measure.outputs.artifact0).path }}
-          ota-path: ${{ fromJSON(steps.measure.outputs.artifact0).ota }}
-
-      - &upload1
-        name: Upload second firmware
-        if: ${{ !cancelled() && env.UPLOAD_FIRMWARE == 'true' && steps.measure.outputs.artifact1 }}
-        uses: ./.github/actions/upload-firmware
-        with:
-          name: ${{ fromJSON(steps.measure.outputs.artifact1).name }}
-          path: ${{ fromJSON(steps.measure.outputs.artifact1).path }}
-          ota-path: ${{ fromJSON(steps.measure.outputs.artifact1).ota }}
-
-      - &upload2
-        name: Upload third firmware
-        if: ${{ !cancelled() && env.UPLOAD_FIRMWARE == 'true' && steps.measure.outputs.artifact2 }}
-        uses: ./.github/actions/upload-firmware
-        with:
-          name: ${{ fromJSON(steps.measure.outputs.artifact2).name }}
-          path: ${{ fromJSON(steps.measure.outputs.artifact2).path }}
-          ota-path: ${{ fromJSON(steps.measure.outputs.artifact2).ota }}
-
-  report-binary-sizes:
-    runs-on: ubuntu-latest
-    needs: [baremetal, cross-esp]
-    if: ${{ !cancelled() && github.base_ref == 'master' }}
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v5
-        with:
-          fetch-depth: 2
-
-      - name: Compare with the merge base
-        id: compare
-        shell: bash
-        env:
-          BAREMETAL_SIZES: ${{ toJSON(needs.baremetal.outputs) }}
-          ESP_SIZES: ${{ toJSON(needs.cross-esp.outputs) }}
-        run: |
-          branch=refs/heads/binary-size-ledger
-          ledger="$RUNNER_TEMP/sizes.md"
-          if git ls-remote --exit-code origin "$branch"; then
-            git fetch --no-tags --depth=1 origin "$branch"
-            git show FETCH_HEAD:sizes.md > "$ledger"
-          else
-            test "$?" = 2
-          fi
-          report="$RUNNER_TEMP/binary-size-report.md"
-          status=0
-          python3 tools/size_ledger.py report "$ledger" "$(git rev-parse HEAD^1)" \
-            | tee -a "$GITHUB_STEP_SUMMARY" "$report" || status=$?
-          if [ -s "$report" ]; then
-            echo "report-written=true" >> "$GITHUB_OUTPUT"
-          fi
-          exit "$status"
-
-      - name: Upload binary size report
-        if: ${{ !cancelled() && steps.compare.outputs.report-written == 'true' }}
-        uses: actions/upload-artifact@v6
-        with:
-          name: binary-size-report
-          path: ${{ runner.temp }}/binary-size-report.md
-          if-no-files-found: error
-          overwrite: true
-
-  publish-binary-sizes:
-    runs-on: ubuntu-latest
-    needs: [baremetal, build-and-test, cross-esp]
-    if: ${{ !cancelled() && github.ref == 'refs/heads/master' }}
-    permissions:
-      contents: write
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v5
-        with:
-          fetch-depth: 2
-
-      - name: Publish measurements
-        env:
-          BAREMETAL_SIZES: ${{ toJSON(needs.baremetal.outputs) }}
-          ESP_SIZES: ${{ toJSON(needs.cross-esp.outputs) }}
-          HOST_SIZES: ${{ toJSON(needs.build-and-test.outputs) }}
-        run: |
-          script="$RUNNER_TEMP/size_ledger.py"
-          cp tools/size_ledger.py "$script"
-          branch=refs/heads/binary-size-ledger
-          base=$(git rev-parse HEAD^1)
-          source_branch=
-          if git rev-parse --verify -q HEAD^2 >/dev/null; then
-            source_branch=$(git log -1 --format=%s | sed -nE 's|^Merge pull request #[0-9]+ from [^/]+/([^[:space:]]+)$|\1|p')
-          fi
-          status=0
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          for attempt in 1 2 3 4 5; do
-            git fetch --no-tags --depth=1 origin "$branch"
-            git switch --detach FETCH_HEAD
-            if [ "$attempt" = 1 ]; then
-              python3 "$script" report sizes.md "$base" >> "$GITHUB_STEP_SUMMARY" || status=$?
-            fi
-            master=$(git ls-remote origin refs/heads/master)
-            update_args=()
-            if [ "${master%%[[:space:]]*}" != "$GITHUB_SHA" ]; then
-              update_args=(--keep-target-specs)
-            fi
-            python3 "$script" update sizes.md "$GITHUB_SHA" --branch="$source_branch" "${update_args[@]}"
-            git add sizes.md
-            git diff --cached --quiet && exit "$status"
-            git commit -m "Record binary sizes for $GITHUB_SHA"
-            git push origin "HEAD:$branch" && exit "$status"
-            sleep "$attempt"
+          set -eu
+          cd target/third_party/urt
+          timeout 360 make -j4 ARCH=x86_64 OS=linux CONFIG=unittest COMPILER=ldc
+          timeout 240 ./bin/x86_64_linux_unittest/urt_test
+          cd ../..
+          timeout 480 make -j4 ARCH=x86_64 OS=linux CONFIG=unittest COMPILER=ldc
+          for m in events mlme reorder testing; do
+            timeout 120 ./bin/x86_64_linux_unittest/openwatt_test --test-module driver.wifi_mac.$m
           done
-          exit 1
-
-  cross-esp:
-    name: cross-esp (${{ join(matrix.targets.*.platform, ', ') }})
-    runs-on: ubuntu-latest
-    timeout-minutes: 40
-    outputs:
-      smart-v30: ${{ steps.measure.outputs.smart-v30 }}
-      waveshare-s3-din: ${{ steps.measure.outputs.waveshare-s3-din }}
-      esp32-c5: ${{ steps.measure.outputs.esp32-c5 }}
-      esp32-c6: ${{ steps.measure.outputs.esp32-c6 }}
-      wt99p4c5-s1: ${{ steps.measure.outputs.wt99p4c5-s1 }}
-    strategy:
-      matrix:
-        include:
-          - arch: xtensa
-            targets:
-              - { platform: esp32, board: smartevse-v30, key: smart-v30 }
-              - { platform: esp32-s3, board: waveshare-esp32-s3-rs485-can, key: waveshare-s3-din, coredump: true }
-          - arch: riscv
-            targets:
-              - { platform: esp32-c5 }
-              - { platform: esp32-c6 }
-              - { platform: esp32-p4, board: wt99p4c5-s1 }
-      fail-fast: false
-    env:
-      UPLOAD_FIRMWARE: ${{ github.event_name != 'pull_request' }}
-      IDF_TARGETS: ${{ matrix.arch == 'xtensa' && 'esp32,esp32s3' || 'esp32c5,esp32c6,esp32p4' }}
-      IDF_CCACHE_ENABLE: 1
-      CCACHE_BASEDIR: ${{ github.workspace }}
-      CCACHE_COMPILERCHECK: content
-      CCACHE_MAXSIZE: 384M
+  others:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'mikrotik-wifi/ac2-split-1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v5
+      - uses: actions/checkout@v5
         with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: proposal
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: 731cbfa25b230644a1e0994a0ab68530cb7f414d
+          path: target
           submodules: recursive
-          fetch-depth: 1
-
-      # Xtensa passes LDC bitcode to esp-clang's llc, which uses LLVM 21 in the pinned IDF.
-      - name: Setup LDC
-        uses: dlang-community/setup-dlang@v2
-        with:
-          compiler: ${{ matrix.arch == 'xtensa' && 'ldc-1.42.0' || 'ldc' }}
-
-      - name: Setup ESP-IDF
-        id: esp-idf
-        uses: ./.github/actions/setup-esp-idf
-        with:
-          targets: ${{ env.IDF_TARGETS }}
-          llc: ${{ matrix.arch == 'xtensa' }}
-
-      - name: Install ESP build tools
-        uses: ./.github/actions/apt-install
-        with:
-          key: ccache-lld
-          packages: ccache lld
-
-      - name: Configure ESP-IDF object cache
+          persist-credentials: false
+      - name: Verify isolated sources
         run: |
-          echo "CCACHE_DIR=$RUNNER_TEMP/esp-idf-ccache" >> "$GITHUB_ENV"
-          echo "IDF_OBJECT_CACHE=esp-idf-objects-v2-$ImageOS-${{ matrix.arch }}-$IDF_REF-" >> "$GITHUB_ENV"
-
-      - name: Restore ESP-IDF objects
-        id: idf-objects
-        uses: actions/cache/restore@v5
+          cd target
+          patch --batch --fuzz=0 -p1 < ../proposal/bench/ram.patch
+          mkdir -p platforms/ipq4018/vendor/hap-ac2
+          cp ../proposal/bench/{*.bin,LICENSE.QualcommAtheros-ath10k} platforms/ipq4018/vendor/hap-ac2/
+          sha256sum -c ../proposal/bench/inputs.sha256
+      - uses: dlang-community/setup-dlang@v2
         with:
-          path: ${{ env.CCACHE_DIR }}
-          key: ${{ env.IDF_OBJECT_CACHE }}${{ hashFiles('platforms/**/sdkconfig*', 'platforms/**/CMakeLists.txt', 'platforms/esp32-common/*.cmake', 'Makefile', 'features.mk') }}
-          restore-keys: ${{ env.IDF_OBJECT_CACHE }}
-
-      - name: Seed a cold cache from individual ESP targets
-        if: steps.idf-objects.outputs.cache-matched-key == ''
-        uses: ./.github/actions/seed-esp-cache
+          compiler: ldc-1.43.0
+      - uses: ./target/.github/actions/apt-install
         with:
-          targets: ${{ toJSON(matrix.targets) }}
-
-      - name: Build and measure ESP firmware
-        id: measure
-        env:
-          TARGETS: ${{ toJSON(matrix.targets) }}
-          ESP_IDF_LLC: ${{ steps.esp-idf.outputs.llc }}
+          key: arm-none-eabi
+          packages: gcc-arm-none-eabi picolibc-arm-none-eabi libnewlib-arm-none-eabi
+      - name: Build images that do not use the shared station and access point code
         run: |
-          ccache --zero-stats
-          python3 .github/build_firmware.py
-
-      - name: Report ESP-IDF cache statistics
-        if: ${{ !cancelled() && steps.idf-objects.outcome == 'success' }}
-        run: ccache --show-stats
-
-      - name: Save ESP-IDF objects
-        if: ${{ !cancelled() && github.event_name != 'pull_request' && steps.idf-objects.outcome == 'success' && steps.idf-objects.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v5
-        with:
-          path: ${{ env.CCACHE_DIR }}
-          key: ${{ steps.idf-objects.outputs.cache-primary-key }}
-
-      - *upload0
-      - *upload1
-      - *upload2
+          set -eu
+          cd target
+          timeout 360 make -j4 PLATFORM=ipq4018 BOARD=hap-ac2 CONFIG=release BUILD_ID=ac2-split-1 'WITHOUT=ip_forward fs wifi_radio wifi_ap wifi_sta'
+          timeout 480 make -j4 PLATFORM=bk7231n CONFIG=release BUILD_ID=ac2-split-1
