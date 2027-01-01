@@ -31,6 +31,18 @@ import protocol.modbus.message;
 import router.iface;
 import router.iface.packet;
 import router.iface.priority_queue;
+static if (has!"mstp")
+{
+    import router.iface.mstp : MstpFrame, MstpType, MstpReceiver, MstpManager;
+    import router.iface.mstp_port : MstpPort, MstpBus;
+}
+private enum mstpIP = has!"mstp" && has!"sixlowpan";
+static if (mstpIP)
+{
+    import protocol.ip.address : IPv6Address;
+    import router.iface.sixlowpan;
+    import router.iface.mstp : MstpIP;
+}
 import router.stream;
 
 //version = DebugModbusMessageFlow;
@@ -192,6 +204,35 @@ nothrow @nogc:
         restart();
     }
 
+    static if (has!"mstp")
+    {
+        alias SharedProperties = AliasSeq!(Prop!("station", station), Prop!("bacnet", bacnet));
+
+        ubyte station() const pure
+            => _station;
+        void station(ubyte value)
+        {
+            if (_station == value)
+                return;
+            _station = value;
+            mark_set!(typeof(this), "station")();
+            restart();
+        }
+
+        bool bacnet() const pure
+            => _bacnet;
+        void bacnet(bool value)
+        {
+            if (_bacnet == value)
+                return;
+            _bacnet = value;
+            mark_set!(typeof(this), "bacnet")();
+            restart();
+        }
+    }
+    else
+        alias SharedProperties = AliasSeq!();
+
     uint baud() const pure
         => _user_baud;
     void baud(uint value)
@@ -310,12 +351,12 @@ nothrow @nogc:
                                      Prop!("tls", tls),
                                      Prop!("keepalive", keepalive),
                                      Prop!("protocol", protocol),
-                                     Prop!("master", master));
+                                     Prop!("master", master), SharedProperties);
     }
     else
         alias Properties = AliasSeq!(Prop!("stream", stream),
                                      Prop!("protocol", protocol),
-                                     Prop!("master", master));
+                                     Prop!("master", master), SharedProperties);
 
 
     // API...
@@ -350,6 +391,15 @@ protected:
 
     override bool validate() const
     {
+        static if (has!"mstp")
+        {
+            if (_bacnet || _station != 255)
+            {
+                if (!master || _protocol != ModbusProtocol.rtu || !_stream)
+                    return false;
+                return _station <= (_bacnet ? 127 : MstpFrame.rtuMax);
+            }
+        }
         bool have_target = _stream !is null;
         static if (has!"tcp")
             have_target = have_target || _conn.has_remote();
@@ -369,10 +419,22 @@ protected:
             }
         }
 
+        static if (has!"mstp")
+            if (!open_bus())
+                return CompletionStatus.error;
         Stream s = active_stream();
         debug assert(s); // validate should prevent this!
         if (!_subscribed)
         {
+            static if (has!"mstp")
+            {
+                if (s.rx_handler)
+                {
+                    _fail_reason = "stream already in use";
+                    close_bus();
+                    return CompletionStatus.error;
+                }
+            }
             s.rx_handler = &incoming_bytes;
             s.subscribe(&stream_state);
             _subscribed = true;
@@ -383,6 +445,8 @@ protected:
     override void online()
     {
         super.online();
+        static if (has!"mstp")
+            start_bus();
 
         // allocate a universal address for the remote bus master on non-master interfaces
         if (!_is_bus_master && _master_address == 0)
@@ -411,6 +475,8 @@ protected:
         _queue.init(_support_simultaneous_requests ? 8 : 1, 0, PCP.be, this);
         _queue.set_queue_timeout(_queue_timeout.msecs);
         _queue.set_transport_timeout(_request_timeout.msecs);
+        static if (has!"mstp")
+            arm_bus();
     }
 
     override CompletionStatus shutdown()
@@ -429,6 +495,8 @@ protected:
         }
         _pending.clear();
         _queue.abort_all();
+        static if (has!"mstp")
+            close_bus();
 
         if (_master_address != 0)
         {
@@ -466,6 +534,18 @@ protected:
 
     override int transmit(Packet* packet, MessageCallback callback = null, const(QueuePolicy)* queue_policy = null) nothrow @nogc
     {
+        static if (mstpIP)
+        {
+            if (_bus && packet.type == PacketType._6lowpan)
+            {
+                if (!_bus.ip.enqueue(packet, _bacnet))
+                    return drop_tx(packet);
+                arm_bus();
+                return 0;
+            }
+            if (_bus && packet.length > 253)
+                return drop_tx(packet);
+        }
         if (packet.type != PacketType.modbus)
         {
             log.debug_("tx-drop: not a modbus packet");
@@ -540,6 +620,8 @@ protected:
 
     override void pcap_write(const(Packet)* packet, PacketDirection dir, scope void delegate(const void[] packetData) nothrow @nogc sink) const
     {
+        if (packet.type != PacketType.modbus)
+            return;
         ref const ModbusFrame hdr = packet.hdr!ModbusFrame();
         ubyte address = hdr.type == ModbusFrameType.request ? hdr.dst_address : hdr.src_address;
         ushort crc = modbus_crc((&address)[0 .. 1]);
@@ -573,6 +655,11 @@ private:
     }
 
     ModbusProtocol _protocol;
+    static if (has!"mstp")
+    {
+        mixin MstpPort!true;
+        bool _bacnet;
+    }
     bool _is_bus_master;
     bool _support_simultaneous_requests = false;
     uint _request_timeout = 800;   // ms - computed from baud rate in startup()
@@ -632,7 +719,26 @@ private:
 
     void incoming_bytes(Stream source, const(void)[] data, MonoTime rx_time)
     {
+        scope (exit)
+        {
+            static if (has!"mstp")
+                arm_bus();
+        }
         const(ubyte)[] src = cast(const(ubyte)[])data;
+        static if (has!"mstp")
+        {
+            if (_bus)
+            {
+                if (rx_time - _last_receive_event >= _gap_time_us.usecs)
+                {
+                    _tail_bytes = 0;
+                    if (_bus.receiver)
+                        _bus.receiver.reset();
+                }
+                _last_receive_event = rx_time;
+                _bus.manager.activity(rx_time);
+            }
+        }
 
         ubyte[1024] buffer = void;
         size_t length = _tail_bytes;
@@ -659,6 +765,46 @@ private:
                 ModbusFrameInfo frame_info = void;
                 size_t taken = 0;
 
+                static if (has!"mstp")
+                {
+                    if (_bus)
+                    {
+                        auto chunk = buffer[offset .. length];
+                        if (_bus.receiver && (_bus.receiver.partial || (chunk.length >= 2 && chunk[0] == 0x55 && chunk[1] == 0xFF)))
+                        {
+                            MstpFrame frame;
+                            auto result = _bus.receiver.push(buffer[offset++], frame);
+                            if (result == MstpReceiver.Result.complete)
+                                shared_frame(frame, rx_time);
+                            else if (result == MstpReceiver.Result.invalid)
+                                add_rx_drop();
+                            continue;
+                        }
+                        if (!_bus.receiver && MstpFrame.rtuSize(chunk))
+                        {
+                            size_t n = MstpFrame.rtuSize(chunk);
+                            if (chunk.length < n)
+                            {
+                                memmove(buffer.ptr, buffer.ptr + offset, chunk.length);
+                                length = chunk.length;
+                                partial = true;
+                                break;
+                            }
+                            MstpFrame frame;
+                            if (frame.decodeRTU(chunk[0 .. n]))
+                                shared_frame(frame, rx_time);
+                            else
+                            {
+                                add_rx_drop();
+                                static if (mstpIP)
+                                    if (!_bus.manager.duplicate && !_queue.in_flight_count)
+                                        _bus.ip.damagedTail(chunk[0 .. n], _station, _bus.manager.holder, rx_time, _request_timeout);
+                            }
+                            offset += n;
+                            continue;
+                        }
+                    }
+                }
                 final switch (protocol)
                 {
                     case ModbusProtocol.unknown:
@@ -710,6 +856,13 @@ private:
                     break;
                 }
                 offset += taken;
+                static if (has!"mstp")
+                    if (_bus && !_queue.in_flight_count)
+                    {
+                        if (_bus.manager.state == MstpManager.State.owner)
+                            _bus.manager.failed(rx_time);
+                        continue;
+                    }
                 incoming_frame(message, rx_time, frame_info);
             }
             if (!partial)
@@ -780,6 +933,14 @@ private:
 
     void send_queued_messages()
     {
+        scope (exit)
+        {
+            static if (has!"mstp")
+                arm_bus();
+        }
+        static if (has!"mstp")
+            if (_bus && !has_turn(getTime()))
+                return;
         if (!_support_simultaneous_requests && getTime() - _last_receive_event < _gap_time_us.usecs)
             return;
 
@@ -809,6 +970,9 @@ private:
                 continue;
             }
 
+            static if (has!"mstp")
+                if (_bus)
+                    _bus.manager.sent(getTime());
             if (pm.callback)
                 pm.callback(tag, MessageState.in_flight);
         }
@@ -1455,6 +1619,48 @@ bool valid_function_code(FunctionCode function_code)
     }
 }
 
+version (unittest)
+version (mstp)
+public void test_serial_claims(Stream serial, scope CompletionStatus delegate() nothrow @nogc acquire,
+                        scope CompletionStatus delegate() nothrow @nogc release) nothrow @nogc
+{
+    auto plain = Collection!ModbusInterface().alloc("ordinary-rtu");
+    Collection!ModbusInterface().add(plain);
+    plain.master = true;
+    plain.protocol = ModbusProtocol.rtu;
+    plain.stream = serial;
+    assert(acquire() == CompletionStatus.continue_);
+    auto original = serial.rx_handler;
+    assert(original && plain.startup() == CompletionStatus.error && serial.rx_handler is original);
+    assert(release() == CompletionStatus.complete && !serial.rx_handler);
+    assert(plain.startup() == CompletionStatus.continue_);
+    assert(acquire() == CompletionStatus.error && serial.rx_handler is &plain.incoming_bytes);
+    assert(plain.shutdown() == CompletionStatus.complete && !serial.rx_handler);
+    assert(acquire() == CompletionStatus.continue_);
+    assert(release() == CompletionStatus.complete && !serial.rx_handler);
+    plain.destroy();
+}
+
+version (mstp)
+unittest
+{
+    import router.stream.serial : SerialStream;
+    auto serial = Collection!SerialStream().alloc("shared-offline");
+    Collection!SerialStream().add(serial);
+    serial.baud_rate = 115200;
+    auto sharedBus = Collection!ModbusInterface().alloc("shared-rtu");
+    Collection!ModbusInterface().add(sharedBus);
+    sharedBus.master = true;
+    sharedBus.protocol = ModbusProtocol.rtu;
+    sharedBus.station = 4;
+    sharedBus.stream = serial;
+    test_serial_claims(serial, &sharedBus.startup, &sharedBus.shutdown);
+    sharedBus.destroy();
+    serial.destroy();
+    Collection!BaseInterface().update_all();
+    Collection!Stream().update_all();
+}
+
 unittest
 {
     import urt.mem.pagepool : page_category, page_free;
@@ -1556,6 +1762,68 @@ unittest
         iface._queue.complete(other);
         assert(probe.state[other] == MessageState.complete && iface._pending.empty);
 
+        static if (has!"mstp")
+        {
+            if (!simultaneous)
+            {
+                iface._protocol = ModbusProtocol.rtu;
+                iface._gap_time_us = 0;
+                iface._bus = alloc!(ModbusInterface.SharedBus)();
+                foreach (native; [false, true])
+                {
+                    if (native)
+                        iface._bus.receiver = alloc!MstpReceiver();
+                    MonoTime now = getTime();
+                    iface._station = 1;
+                    iface._bacnet = native;
+                    iface._bus.manager.start(1, now, native ? 127 : MstpFrame.rtuMax, !native);
+                    ubyte held = submit(0);
+                    iface.send_queued_messages();
+                    assert(iface._queue.is_queued(held));
+
+                    MstpFrame token = MstpFrame(MstpType.token, 1, 2);
+                    ubyte[8] control;
+                    size_t n = native ? token.encode(control[]) : token.encodeRTU(control[]);
+                    iface._gap_time_us = 1750;
+                    iface.incoming_bytes(wire, control[0 .. 1], now);
+                    assert(iface._bus.manager.state == MstpManager.State.idle);
+                    iface.incoming_bytes(wire, control[1 .. n], now);
+                    assert(iface._bus.manager.state == MstpManager.State.owner);
+                    iface._bus.manager.quiet = now - 2.msecs;
+                    iface._last_receive_event = now - 2.msecs;
+                    iface.send_queued_messages();
+                    assert(iface._queue.find_in_flight(held));
+                    assert(!iface.has_turn(now + 3.msecs));
+                    iface._queue.complete(held);
+                    assert(!iface.has_turn(now + 4.msecs));
+                    if (native)
+                        assert(iface._bus.manager.state == MstpManager.State.polling);
+                    else
+                        assert(iface._bus.manager.state == MstpManager.State.passing);
+                    static if (mstpIP)
+                    {
+                        ubyte[48] datagram;
+                        datagram[0] = 0x60;
+                        datagram[5] = 8;
+                        datagram[6] = 58;
+                        datagram[7] = 64;
+                        datagram[8] = 0xFE;
+                        datagram[9] = 0x80;
+                        auto link = MstpIP.link(1, native);
+                        lowpan_link_iid(datagram[16 .. 24], link[]);
+                        datagram[24] = 0xFF;
+                        datagram[25] = 2;
+                        datagram[39] = 1;
+                        StackPacket ip;
+                        ip.init!LowpanFrame(datagram[]);
+                        assert(iface.transmit(&ip.packet) == 0);
+                        assert(!iface.has_turn(now + 5.msecs) && iface._bus.ip.queued);
+                        iface.incoming_bytes(wire, control[0 .. n], now + 8.msecs);
+                        assert(!iface.has_turn(now + 11.msecs) && !iface._bus.ip.queued);
+                    }
+                }
+            }
+        }
         iface.destroy();
         wire.destroy();
         Collection!BaseInterface().update_all();

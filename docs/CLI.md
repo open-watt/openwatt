@@ -120,6 +120,47 @@ Here are some of the common commands used in the `conf/startup.conf` file:
 - `/apps/energy/appliance`: Configures appliances within the energy management system.
 - etc...
 
+### Shared serial masters
+
+With `modbus` and `mstp`, set a unique `station` on each participating RTU master.
+All participants must use the same framing and 115200 baud with local echo off.
+Choose eight data bits and one or two stop bits. Native MS/TP requires 8N1.
+
+```
+/interface/modbus add name=bus stream=rs485 protocol=rtu master=true station=2 bacnet=false
+```
+
+- `bacnet=false` selects private RTU framing. Stations 0 through 39 map to units 200
+  through 239. Keep this range free of meters.
+- `bacnet=true` selects BACnet MS/TP framing and directed successor polls. Use a
+  station from 0 through 127. This selects the link protocol only.
+- Omit `station` and leave `bacnet=false` to retain conventional Modbus behavior.
+
+Only the token holder starts a meter request. An ordinary RTU meter request
+is outside the MS/TP standard. Use mixed traffic only on an isolated bus with
+cooperating masters and verified slaves.
+
+For a native MS/TP link without Modbus, enable `bacnet` and `mstp`. Use a
+dedicated 115200 8N1 stream and a station number from 0 through 127.
+
+```
+/interface/bacnet add name=fieldbus stream=rs485 station=2
+```
+
+Use unique station addresses across both segments of a BACnet bridge.
+The outgoing port waits for its own token and sends the request under its
+own address. The remote station must reply immediately to that port.
+On the original segment the bridge returns the data under the remote
+station's address while the requester still holds its token. The requester
+must wait for that source and keep the line quiet. Allow for both transfers
+and the outgoing token wait within the 250 ms reply window. The bridge
+reserves 10 ms for serial latency and drops late or interrupted replies.
+Network payloads stay unchanged. Tokens, discovery and tests stay local.
+Deferred replies and BACnet object services are unsupported.
+
+With `sixlowpan`, either interface also gets a link-local IPv6 address.
+Direct unicast requires a peer with a matching station-derived address.
+
 ## Example Configuration
 
 The following is a hypothetical `startup.conf` file, where we configure ourself as a man-in-the-middle on a typical solar inverter's modbus link to its energy meter, so that we may also sample data from the energy meter directly.

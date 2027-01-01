@@ -198,6 +198,11 @@ ModuleRegistration[] collect_modules()
     result ~= collect_module!(router.iface)();
     static if (has!"bridge")
         result ~= collect_module!(router.iface.bridge)();
+    static if (has!"bacnet" && has!"mstp")
+    {
+        import router.iface.mstp_port;
+        result ~= collect_module!(router.iface.mstp_port)();
+    }
     import router.iface.i2c, router.iface.wifi_ap;
     result ~= collect_module!(router.iface.i2c)();
     result ~= collect_module!(router.iface.wifi)();

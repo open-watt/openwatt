@@ -342,11 +342,14 @@
     <DCompile Include="src\router\iface\rdp.d" />
     <DCompile Include="src\router\iface\sff8472.d" />
     <DCompile Include="src\router\iface\sfp.d" />
+    <DCompile Include="src\router\iface\sixlowpan.d" />
     <DCompile Include="src\router\iface\udp.d" />
     <DCompile Include="src\router\iface\vlan.d" />
     <DCompile Include="src\router\iface\wifi.d" />
     <DCompile Include="src\router\iface\wifi_ap.d" />
     <DCompile Include="src\router\iface\wifi_sta.d" />
+    <DCompile Include="src\router\iface\mstp.d" />
+    <DCompile Include="src\router\iface\mstp_port.d" />
     <DCompile Include="src\router\iface\wpan.d" />
     <DCompile Include="src\router\pcap.d" />
     <DCompile Include="src\router\pcap_server.d" />

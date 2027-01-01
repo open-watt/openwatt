@@ -35,6 +35,7 @@ enum PacketType : ushort
     cpc         = 11,
     i2c         = 12,
     udp         = 13,
+    bacnet      = 14,
     obd         = 15,
     count
 }

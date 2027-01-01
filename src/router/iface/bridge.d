@@ -409,6 +409,9 @@ protected:
                 goto drop_packet;
         }
 
+        // Reassembled IPv6 has no switchable station header.
+        if (packet.type == PacketType._6lowpan)
+            return local_dispatch(packet);
         src_address = source_address(packet);
         if (!src_address.is_multicast_address)
             _address_table.insert(src_address, src_port);
@@ -1321,6 +1324,13 @@ unittest
         Collection!BridgePort().unsubscribe(&module_.ports_changed);
         unregister_object_lifecycle_handler(&module_.endpoint_changed);
         free(module_);
+    }
+
+    version (bridge)
+    static if (has!"bacnet" && has!"mstp")
+    {
+        import router.iface.mstp_port : test_bacnet_switch;
+        test_bacnet_switch();
     }
 
     struct Observer
