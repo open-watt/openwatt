@@ -157,6 +157,10 @@ protected:
                 break;
         }
         ap_cfg.channel = radio.channel != 0 ? radio.channel : radio.active_channel;
+        WifiCapability caps;
+        const known = radio.drv_get_capability(radio.band, caps);
+        static if (wifi_selects_width)
+            ap_cfg.bandwidth = caps.bandwidth;
         static if (wifi_ap_follows_sta_channel)
             if (radio.has_sta_bound())
             {
@@ -167,6 +171,8 @@ protected:
                     return CompletionStatus.continue_;
                 }
                 ap_cfg.channel = radio.active_channel;
+                static if (wifi_selects_width)
+                    ap_cfg.bandwidth = link.bandwidth;
             }
         ap_cfg.max_clients = max_clients;
         ap_cfg.client_isolation = client_isolation;
@@ -184,8 +190,7 @@ protected:
         }
 
         // the BSS runs whatever the radio's protocol set allows, at the width we just configured
-        WifiCapability caps;
-        if (radio.drv_get_capability(radio.band, caps))
+        if (known)
             set_phy_mode(caps.phy_mode, ap_cfg.bandwidth, caps.nss, false);
 
         _ap_config_sent = true;
