@@ -187,9 +187,6 @@ private:
     size_t _total;
     size_t _received;
     size_t _next_progress_log;
-    size_t _chunks_since_progress;
-    size_t _min_chunk_size;
-    size_t _max_chunk_size;
 
     void server_state_change(ActiveObject, StateSignal signal)
     {
@@ -247,9 +244,6 @@ private:
         _total = req.contentLength;
         _received = 0;
         _next_progress_log = _total / 10;
-        _chunks_since_progress = 0;
-        _min_chunk_size = size_t.max;
-        _max_chunk_size = 0;
 
         log.notice("receiving ", req.contentLength, " bytes");
         return &on_chunk;
@@ -271,18 +265,11 @@ private:
                 return -1;
             }
             _received += chunk.length;
-            ++_chunks_since_progress;
-            if (chunk.length < _min_chunk_size) _min_chunk_size = chunk.length;
-            if (chunk.length > _max_chunk_size) _max_chunk_size = chunk.length;
             while (_total > 0 && _received >= _next_progress_log && _next_progress_log < _total)
             {
                 uint pct = cast(uint)((_received * 100) / _total);
-                log.info("progress ", pct, "% (", _received, "/", _total, " bytes, ",
-                         _chunks_since_progress, " chunks min=", _min_chunk_size, " max=", _max_chunk_size, ")");
+                log.info("progress ", pct, "% (", _received, "/", _total, " bytes)");
                 _next_progress_log += _total / 10;
-                _chunks_since_progress = 0;
-                _min_chunk_size = size_t.max;
-                _max_chunk_size = 0;
             }
         }
 
