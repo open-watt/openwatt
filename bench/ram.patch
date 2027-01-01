@@ -1063,7 +1063,7 @@
 +        if (mixed != mixed_clients)
 +        {
 +            mixed = !mixed;
-+            foreach (i, ref ap; aps)
++            foreach (i, ref ap; aps[])
 +                if (ap.beacons_due)
 +                    refresh_beacon(i);
 +        }
@@ -1127,7 +1127,7 @@
 +        auto ap = &aps[which];
 +        const link = ap_link(which);
 +        bool other;
-+        foreach (i, ref a; aps)
++        foreach (i, ref a; aps[])
 +            other |= i != which && a.wanted;
 +        const secured = cfg.auth == WifiAuth.wpa2_psk;
 +        // All access points use one channel, and the first to be set up chooses it.
@@ -2340,7 +2340,7 @@
 +    {
 +        const ap = ap_up, joined = links[station_link] == Link.up;
 +        bool moving = station > Station.finding && station != Station.connected;
-+        foreach (i, ref a; aps)
++        foreach (i, ref a; aps[])
 +            moving |= a.wanted && (links[ap_link(i)] != Link.up || a.restart);
 +        const wanted = opened && !moving && (mode == WifiMode.monitor || (on_raw && mode != WifiMode.none));
 +        const ubyte number = ap ? ap_current : joined ? bss.channel : fixed_channel ? fixed_channel : index ? 36 : 1;
@@ -3013,7 +3013,7 @@
 +        station = Station.idle;
 +        station_peers = 0;
 +        scan = Scan.none;
-+        foreach (i, ref ap; aps)
++        foreach (i, ref ap; aps[])
 +        {
 +            const lost = ap.stopping || (ap.wanted && ap.reported);
 +            ap.created = ap.beacons_due = ap.group_installed = ap.reported = ap.stopping = false;
@@ -3217,7 +3217,7 @@
 +            return;
 +        }
 +        static if (with_aps)
-+        foreach (i, ref ap; aps)
++        foreach (i, ref ap; aps[])
 +            if (ap.beacons_due)
 +                handle_ap_management(i, frame);
 +        if (with_station && station >= Station.authenticating && station <= Station.connected && frame[10 .. 16] == bss.bssid && frame[16 .. 22] == bss.bssid)
