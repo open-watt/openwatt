@@ -1398,6 +1398,16 @@ service 0000FFF0-0000-1000-8000-00805F9B34FB  handles 0x0008-0xFFFF
   0x000D  0x000C  -       --CW----  0000FFF2-0000-1000-8000-00805F9B34FB
 ```
 
+### `/protocol/zigbee`
+
+| Command | Syntax | Description |
+| --- | --- | --- |
+| `nodes` | `/protocol/zigbee/nodes` | List known nodes. |
+| `describe` | `/protocol/zigbee/describe <node>` | Show everything known about a node, by EUI-64, name or address (`0x1205`). |
+
+`ACCESS`: `r` read, `w` write, `p` reported, `?` unknown.
+Interview stages: `n` node, `p` power, `e` endpoints, `c` clusters, `a` attributes, `b`/`B` basic info requested/received.
+
 ### `/protocol/ip/*`
 
 IP configuration for the in-tree network stack. On desktop hosts the kernel's
