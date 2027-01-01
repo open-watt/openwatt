@@ -224,7 +224,6 @@ jobs:
             runner: ubuntu-24.04
             compiler: ldc-1.43.0
             toolchain: mipsel-linux-gnu
-            apt_key: mipsel
             packages: gcc-mipsel-linux-gnu meson ninja-build
             targets:
               - { platform: mt7621, board: rb760igs, artifact: rb760igs, image: kernel }
@@ -255,7 +254,6 @@ jobs:
           - group: bk7231
             runner: ubuntu-24.04
             toolchain: arm-none-eabi
-            packages: gcc-arm-none-eabi picolibc-arm-none-eabi python3.12-venv
             sdk_ref: 244bdfe86a1dd4324038814f3ebb8ebb24117dfb
             uf_ref: 0eff617610cc97e0d134bb8136cebb518a2a403b
             uf_sha256: de97f124582080a59e2640cf59831fe18562af3779c40325dbd23bd85be5173e
@@ -280,7 +278,6 @@ jobs:
         uses: ./.github/actions/setup-cross
         with:
           toolchain: ${{ matrix.toolchain }}
-          apt-key: ${{ matrix.apt_key }}
           packages: ${{ matrix.packages }}
 
       - name: Setup BK7231N SDK
