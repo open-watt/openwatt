@@ -832,38 +832,29 @@ nothrow @nogc:
 
         SysTime now = getSysTime();
 
-        // one signature for every line: each other set of argument types would instantiate the formatter again
-        void put(const(char)[] fmt, const(char)[] text, uint a = 0, uint b = 0, uint c = 0, uint d = 0)
-        {
-            pragma(inline, false);
-            session.writef(fmt, text, a, b, c, d);
-        }
-
-        put("node {0}", tconcat(n.eui));
-        put(" {0}\n", n.name[]);
+        session.write_line("node ", n.eui, " ", n.name);
         if (n.available)
-            put("  address: 0x{1,04x} on pan {2,04x}\n", null, n.id, n.pan_id);
-        put("  interview: {0}", n.interview_state(getTime()));
-        put(", stages {0}\n", n.interview_stages);
+            session.writef("  address: 0x{0,04x} on pan {1,04x}\n", n.id, n.pan_id);
+        session.write_line("  interview: ", n.interview_state(getTime()), ", stages ", n.interview_stages);
         if (n.interview_failure.reason)
-            put("  last failure: {0}\n", n.interview_failure.text);
+            session.write_line("  last failure: ", n.interview_failure.text);
         if (n.last_seen != SysTime())
-            put("  last seen: {1}s ago, lqi {2}, rssi {0}\n", tconcat(n.rssi), cast(uint)max((now - n.last_seen).as!"seconds", 0L), n.lqi);
-        put("  device: {0}\n", n.device ? n.device.id[] : "-");
+            session.write_line("  last seen: ", max((now - n.last_seen).as!"seconds", 0L), "s ago, lqi ", n.lqi, ", rssi ", n.rssi);
+        session.write_line("  device: ", n.device ? n.device.id[] : "-");
 
         if (n.initialised & 0x01)
         {
-            put("  type: {0}, manufacturer {1,04x}, stack revision {2}, mac capabilities {3,02x}, server capabilities {4,02x}\n",
+            session.writef("  type: {0}, manufacturer {1,04x}, stack revision {2}, mac capabilities {3,02x}, server capabilities {4,02x}\n",
                 enum_key_from_value!NodeType(n.desc.type), n.desc.manufacturer_code, n.desc.stack_compliance_revision, n.desc.mac_capabilities, n.desc.server_capabilities);
-            put("  max message: {1} bytes, fragmented {2} in, {3} out\n", null, n.desc.max_nsdu, n.desc.max_asdu_in, n.desc.max_asdu_out);
+            session.write_line("  max message: ", n.desc.max_nsdu, " bytes, fragmented ", n.desc.max_asdu_in, " in, ", n.desc.max_asdu_out, " out");
         }
         if (n.initialised & 0x02)
-            put("  power: mode {1}, sources {2,02x}, using {3,02x}, level {4}%\n", null, n.power.current_mode, n.power.available_sources, n.power.current_source, n.power.batt_level);
+            session.writef("  power: mode {0}, sources {1,02x}, using {2,02x}, level {3}%\n", ubyte(n.power.current_mode), n.power.available_sources, n.power.current_source, n.power.batt_level);
         if (n.initialised & 0x80)
-            put("  fingerprint: {0}\n", n.get_fingerprint()[]);
+            session.write_line("  fingerprint: ", n.get_fingerprint());
 
         foreach (ref kvp; n.tuya_datapoints)
-            put("  tuya datapoint {1}: {0}\n", tconcat(kvp.value), kvp.key);
+            session.write_line("  tuya datapoint ", kvp.key, ": ", kvp.value);
 
         Table t;
         t.add_column("ep", Table.TextAlign.right);
@@ -883,9 +874,9 @@ nothrow @nogc:
 
         foreach (ref NodeMap.Endpoint ep; n.endpoints.values)
         {
-            put("  endpoint {1}: profile {0}, device {2,04x} version {3}", ep.profile_id.profile_name, ep.endpoint, ep.device_id, ep.device_version);
+            session.writef("  endpoint {0}: profile {1}, device {2,04x} version {3}", ep.endpoint, ep.profile_id.profile_name, ep.device_id, ep.device_version);
             foreach (i, id; ep.out_clusters[])
-                put(i ? " {1,04x}" : ", client of {1,04x}", null, id);
+                session.writef(i ? " {0,04x}" : ", client of {0,04x}", id);
             session.write_line();
 
             foreach (ref NodeMap.Cluster c; ep.clusters.values)
