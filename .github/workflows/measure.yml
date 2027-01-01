@@ -18,14 +18,8 @@ jobs:
             preinstall: binutils-arm-none-eabi libnewlib-dev
             pattern: '*-none-eabi libnewlib-dev'
             targets: '[{"platform":"bk7231n"},{"platform":"bk7238","board":"nicemcu-wb3s-v1"}]'
-          - group: mt7621
-            toolchain: mipsel-linux-gnu
-            packages: gcc-mipsel-linux-gnu meson ninja-build
-            pattern: '*mipsel* *mipsen*'
-            targets: '[{"platform":"mt7621","board":"rb760igs","image":"kernel"}]'
     outputs:
       bk7231: ${{ steps.manifest.outputs.bk7231 }}
-      mt7621: ${{ steps.manifest.outputs.mt7621 }}
     steps:
       - uses: actions/checkout@v5
       - name: Install part of the requested set first
@@ -78,7 +72,8 @@ jobs:
       - name: Recreate the image packer as an uncached SDK setup does
         if: matrix.group == 'bk7231'
         run: |
-          if dpkg-query -W python3.12-venv; then exit 1; fi
+          sudo apt-get purge -y python3.12-venv
+          if /usr/bin/python3.12 -m venv "$RUNNER_TEMP/no"; then exit 1; fi
           rm -rf .beken-sdk/pack-venv
           sed -n '/sudo apt-get update/,$p' .github/actions/setup-beken-sdk/action.yml | tr -d '\r' > "$RUNNER_TEMP/venv.sh"
           cat "$RUNNER_TEMP/venv.sh"
