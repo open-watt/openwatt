@@ -16,14 +16,15 @@ runs:
       run: |
         echo "MIPSEL_GCC=$MIPSEL_GCC" >> "$GITHUB_ENV"
         echo "MIPSEL_SYSROOT=$RUNNER_TEMP/picolibc-mipsel" >> "$GITHUB_ENV"
-        echo "gcc_version=$("$MIPSEL_GCC" -dumpfullversion)" >> "$GITHUB_OUTPUT"
+        toolchain=$(dpkg-query -W -f='${db:Status-Abbrev}${Package}=${Version}\n' '*mipsel*' | grep '^ii' | sha256sum | cut -c1-12)
+        echo "toolchain=$toolchain" >> "$GITHUB_OUTPUT"
 
     - name: Cache MIPS sysroot
       id: sysroot
       uses: actions/cache/restore@v5
       with:
         path: ${{ env.MIPSEL_SYSROOT }}
-        key: rb760igs-ubuntu24-${{ steps.configure.outputs.gcc_version }}-${{ hashFiles('.github/actions/setup-mips-sysroot/build.sh') }}
+        key: rb760igs-ubuntu24-${{ steps.configure.outputs.toolchain }}-${{ hashFiles('.github/actions/setup-mips-sysroot/build.sh') }}
 
     - name: Build soft-float MIPS sysroot
       if: steps.sysroot.outputs.cache-hit != 'true'
