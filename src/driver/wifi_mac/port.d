@@ -167,7 +167,7 @@ nothrow @nogc:
     ubyte[32] scan_name;
     MonoTime scan_deadline;
     Found[] found;      // empty unless a scan runs
-    ubyte found_count;
+    ushort found_count;
 
     bool running() const
         => ready && radio.running;
