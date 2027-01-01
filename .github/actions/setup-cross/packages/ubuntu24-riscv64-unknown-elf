@@ -1,0 +1,3 @@
+binutils-riscv64-unknown-elf=2.42-1ubuntu1+6
+gcc-riscv64-unknown-elf=13.2.0-11ubuntu1+12
+picolibc-riscv64-unknown-elf=1.8.6-2

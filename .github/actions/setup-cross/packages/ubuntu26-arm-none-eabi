@@ -1,0 +1,5 @@
+binutils-arm-none-eabi=2.45.50.20251209-1ubuntu1+23build1
+gcc-arm-none-eabi=15:14.2.rel1-1
+libnewlib-arm-none-eabi=4.6.0.20260123-1
+libnewlib-dev=4.6.0.20260123-1
+picolibc-arm-none-eabi=1.8.10-3
