@@ -1341,6 +1341,8 @@ private:
     {
         foreach (i, item; batch.items[0..batch.count])
         {
+            if (item.due > now)
+                continue; // a report arrived while this was in flight
             auto status = results[i];
             ref policy = _zigbee_profile.schedules[item.schedule - 1];
             bool report = policy.rate == Frequency.report;
@@ -2539,16 +2541,41 @@ void test_zigbee_controller(bool sampling)
             assert(item.configured);
         }
 
+        void refuse_setup()
+        {
+            ++sensor.attachment;
+            wake();
+            answer(code, ZCLCommand.read_attributes_response, value);
+            wake();
+            bind_reply(ZDOStatus.not_supported);
+            assert(!item.bound && !item.configured && item.failures == ZigbeeController.report_attempts);
+            item.due = getTime();
+            wake();
+            assert(device.asked[$ - 1].command == ZCLCommand.read_attributes);
+        }
+
+        // a report overtakes the read that replaced the setup
+        foreach (timeout; [false, true])
+        {
+            refuse_setup();
+            report(60);
+            auto due = item.due;
+            if (timeout)
+            {
+                coord.abort_zcl_request(device.seq, ZigbeeResult.timeout);
+                async_update();
+            }
+            else
+                answer(code, ZCLCommand.read_attributes_response, value);
+            assert(!sensor.scan_in_progress && item.due == due && !item.failures);
+            controller.node_awake(sensor);
+            controller.pump();
+            assert(!device.pending);
+            sensor.sampling_window = MonoTime();
+        }
+
         // it refuses the setup and the reads that replace it, but reports anyway
-        ++sensor.attachment;
-        wake();
-        answer(code, ZCLCommand.read_attributes_response, value);
-        wake();
-        bind_reply(ZDOStatus.not_supported);
-        assert(!item.bound && !item.configured && item.failures == ZigbeeController.report_attempts);
-        item.due = getTime();
-        wake();
-        assert(device.asked[$ - 1].command == ZCLCommand.read_attributes);
+        refuse_setup();
         answer(code, ZCLCommand.read_attributes_response, denied);
         assert(item.rejected);
         foreach (ubyte reading; 60 .. 62)
@@ -3142,6 +3169,7 @@ unittest
     ZCLStatus[1] failed = ZCLStatus.failure;
     c.finish_batch(batch, failed[], now);
     assert(!sw.rejected && sw.due == now + 900.seconds);
+    sw.due = now;
     c.finish_batch(batch, ok[0..1], now);
     assert(sw.configured && sw.due == now + 910.seconds);
     assert(c.prepare_batch(n, *sw, sw.due, batch) && batch.action == C.Action.read);
