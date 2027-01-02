@@ -34,9 +34,13 @@ nothrow @nogc:
 alias CpuPortSink = int delegate(const(Packet)* packet) nothrow @nogc;
 alias PortsChangedHook = void delegate(BridgeInterface bridge) nothrow @nogc;
 alias CpuPromiscHook = void delegate(BridgeInterface bridge) nothrow @nogc;
+version (bridge_rstp)
+    alias PortFlushedHook = void delegate(BaseInterface port) nothrow @nogc;
 
 __gshared PortsChangedHook g_bridge_ports_changed;
 __gshared CpuPromiscHook g_bridge_cpu_promisc_changed;
+version (bridge_rstp)
+    __gshared PortFlushedHook g_bridge_port_flushed;
 
 void register_bridge_offload_hooks(PortsChangedHook ports_changed, CpuPromiscHook promisc_changed)
 {
@@ -266,20 +270,26 @@ nothrow @nogc:
 
     // --- kernel-bridge offload seam (driver.linux.bridge drives this) ---
 
-    // the kernel or a switch chip would forward these frames without our checks
+    // the kernel would forward these frames without our checks
     final bool software_only() const pure
     {
-        version (bridge_snooping)
-        {
-            if (_dhcp_snooping)
-                return true;
-        }
         version (bridge_rstp)
         {
             if (_rstp)
                 return true;
         }
-        return _vlan_filtering;
+        return filters_traffic;
+    }
+
+    // whether a switch chip may forward between this member and the others it may
+    final bool chip_forwards(size_t i) const
+    {
+        version (bridge_rstp)
+        {
+            if (_rstp && !(_members[i]._tree_number && _members[i]._state == PortState.forwarding))
+                return false;
+        }
+        return running && !filters_traffic;
     }
 
     final size_t member_count() const
@@ -814,6 +824,15 @@ private:
 
         void send_bpdu(TreePort* port, const(ubyte)[] bpdu)
         {
+            // A switch that failed to block a port still forwards through it until it restarts, so agree to nothing
+            static if (has!"eth_switch")
+            {
+                foreach (ref m; _members)
+                {
+                    if (m.hw_domain && m._state != PortState.forwarding)
+                        return;
+                }
+            }
             foreach (ref m; _members)
             {
                 if (&m._tree_port !is port)
@@ -830,10 +849,17 @@ private:
 
         void tree_state_changed(TreePort* port, PortState state)
         {
+            bool opened = state == PortState.forwarding;
             foreach (ref m; _members)
-                if (&m._tree_port is port)
-                    m.set_state(state);
-            _tree_opened |= state == PortState.forwarding;
+            {
+                if (&m._tree_port !is port)
+                    continue;
+                bool was_open = m._state == PortState.forwarding;
+                m.set_state(state);
+                if (opened != was_open && g_bridge_ports_changed)
+                    g_bridge_ports_changed(this);
+            }
+            _tree_opened |= opened;
         }
 
         void flush_tree_port(TreePort* port)
@@ -845,6 +871,8 @@ private:
                 _address_table.remove_port(cast(ubyte)i, cast(ubyte)i);
                 version (bridge_snooping)
                     _snoop.clear();
+                if (m.hw_domain && g_bridge_port_flushed)
+                    g_bridge_port_flushed(m.iface);
                 return;
             }
         }
@@ -913,6 +941,16 @@ private:
     }
 
     enum hardware_kept_ports = "the kernel or a switch chip still switches the bridge's ports";
+
+    bool filters_traffic() const pure
+    {
+        version (bridge_snooping)
+        {
+            if (_dhcp_snooping)
+                return true;
+        }
+        return _vlan_filtering;
+    }
 
     bool any_offloaded()
     {
@@ -1731,7 +1769,7 @@ private:
     {
         // A chip that hasn't let go may forward past us. Its switch restarts, which brings the port back later.
         bool tree_link()
-            => _iface.running && _iface.link_up && !hw_domain;
+            => _iface.running && _iface.link_up && !(hw_domain && _state != PortState.forwarding);
 
         PortConfig tree_config()
         {
@@ -2376,10 +2414,15 @@ unittest
             BaseInterface[2] ports;
             ubyte[2] groups;
             uint refusals;
+            uint flushes;
         nothrow @nogc:
             void regroup(BridgeInterface)
             {
                 group_ports(ports[], 1, true, &write);
+            }
+            void flush(BaseInterface)
+            {
+                ++flushes;
             }
             bool write(const(ubyte)[] value)
             {
@@ -2427,6 +2470,32 @@ unittest
             assert(master.rstp(true) !is null && !master.rstp && !master._tree_running && grouped(true));
             chip.refusals = 1;
             assert(master.rstp(true) is null && master._tree_running && grouped(false));
+
+            // The chip only switches between the ports that the tree opened
+            auto flushed_hook = g_bridge_port_flushed;
+            g_bridge_port_flushed = &chip.flush;
+            master.tree_state_changed(&port._tree_port, PortState.learning);
+            assert(grouped(false));
+            master.tree_state_changed(&port._tree_port, PortState.forwarding);
+            assert(chip.groups[0] && !chip.groups[1] && port.hw_domain && !peer_port.hw_domain);
+            master.flush_tree_port(&peer_port._tree_port);
+            assert(chip.flushes == 0);
+            master.tree_state_changed(&peer_port._tree_port, PortState.forwarding);
+            assert(grouped(true));
+            master.flush_tree_port(&peer_port._tree_port);
+            assert(chip.flushes == 1);
+            master.tree_state_changed(&port._tree_port, PortState.discarding);
+            assert(!chip.groups[0] && chip.groups[1] && !port.hw_domain && peer_port.hw_domain);
+            chip.refusals = 2;
+            master.tree_state_changed(&peer_port._tree_port, PortState.discarding);
+            static immutable ubyte[39] silenced;
+            peer_sends = peer.sends;
+            master.send_bpdu(&peer_port._tree_port, silenced[]);
+            assert(peer_port.hw_domain && peer.sends == peer_sends);
+            chip.regroup(master);
+            master.send_bpdu(&peer_port._tree_port, silenced[]);
+            assert(!peer_port.hw_domain && peer.sends == peer_sends + 1);
+            g_bridge_port_flushed = flushed_hook;
             assert(master.rstp(false) is null && grouped(true));
 
             // A port that the chip still forwards for stays out of its next bridge's tree
