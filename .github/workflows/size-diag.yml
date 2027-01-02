@@ -18,30 +18,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - group: bl808
-            compare: true
-            compiler: ldc-1.43.0
-            toolchain: riscv64-unknown-elf
-            targets:
-              - { platform: bl808 }
           - group: rtl8720
             toolchain: arm-none-eabi
             targets:
-              - { platform: rtl8720, image: km4_image2.bin }
+              - { platform: rtl8720, board: nicemcu-8720-v1, key: rtl8720, artifact: rtl8720_nicemcu-8720-v1, image: km4_image2.bin }
           - group: bk7258
             toolchain: arm-none-eabi
             targets:
-              - { platform: bk7258, image: app.bin }
-              - { platform: bk7239n, image: app.bin }
-          - group: bk7231
-            compare: true
-            toolchain: arm-none-eabi
-            uf_ref: 0eff617610cc97e0d134bb8136cebb518a2a403b
-            uf_sha256: de97f124582080a59e2640cf59831fe18562af3779c40325dbd23bd85be5173e
-            packer_version: '4.14.4'
-            targets:
-              - { platform: bk7231n, upload: openwatt.bin, ota: openwatt.rbl }
-              - { platform: bk7238, board: nicemcu-wb3s-v1, key: bk7238, artifact: bk7238, upload: openwatt.bin, ota: openwatt.rbl }
+              - { platform: bk7258, board: nicemcu-wb5e, key: bk7258, artifact: bk7258_nicemcu-wb5e, image: app.bin }
+              - { platform: bk7239n, board: nicemcu-bw05s, key: bk7239n, artifact: bk7239n_nicemcu-bw05s, image: app.bin }
     env:
       TARGETS: ${{ toJSON(matrix.targets) }}
       GCC: ${{ matrix.toolchain }}-gcc
