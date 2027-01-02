@@ -1,0 +1,50 @@
+name: LAG review evidence
+on:
+  push:
+    branches: [lag/review-evidence-2]
+permissions:
+  contents: read
+env:
+  BASE: 8ac4775e0ce5e44467086243593546fb8a4e345a
+  OLD: 4e24ae5dfc3123c4cb8c3c30a673b5d7d1a62ebd
+jobs:
+  kernel-bridge:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [fixed, control]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+      - uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ldc-1.43.0
+      - uses: ./.github/actions/apt-install
+        with:
+          key: mbedtls
+          packages: libmbedtls-dev
+      - name: Load the virtual CAN driver
+        run: |
+          sudo modprobe vcan || { sudo apt-get update; sudo apt-get install -y linux-modules-extra-$(uname -r); sudo modprobe vcan; }
+          sudo modprobe veth bridge || true
+      - name: Build
+        run: |
+          set -e
+          if [ "${{ matrix.variant }}" = control ]; then
+            git fetch --depth=1 origin $OLD
+            git show FETCH_HEAD:src/driver/linux/bridge.d > src/driver/linux/bridge.d
+          fi
+          git diff --stat
+          sha256sum src/driver/linux/bridge.d
+          make -j4 ARCH=x86_64 OS=linux COMPILER=ldc CONFIG=debug > build.log 2>&1 || { tail -50 build.log; exit 1; }
+      - name: Test
+        run: |
+          set +e
+          sudo unshare -nm --propagation private sh -c "mount -t sysfs sysfs /sys && $(which python3) test/test_linux_interfaces.py" > test.log 2>&1
+          status=$?
+          grep -E "^PASS|^ALL|Error|assert |must keep|ethbridge.*offload|nested.*line" test.log
+          if [ "${{ matrix.variant }}" = fixed ]; then exit $status; fi
+          if [ $status = 0 ]; then echo "CONTROL PASSED: no defect reproduced"; exit 1; fi
