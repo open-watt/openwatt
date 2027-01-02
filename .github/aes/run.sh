@@ -5,6 +5,7 @@ diag="$RUNNER_TEMP/diag"; mkdir -p "$diag"
 if [ -n "${TIMING:-}" ]; then git apply .github/aes/timing.patch; fi
 { echo "openwatt: $(git rev-parse HEAD)"; echo "before: $BEFORE"; echo "after: $AFTER"; ldc2 --version | head -1; } > "$diag/revisions.txt"
 case $PLATFORM in
+  bk7231n) export BK_PACK_PYTHON=.beken-sdk/pack-venv/bin/python ;;
   bk7239n) sh third_party/urt/tools/fetch_beken_idk.sh third_party/urt/.bk-idk/bk7239n bk7239n ;;
 esac
 git -C third_party/urt fetch --depth=1 origin "$AFTER"
@@ -16,7 +17,8 @@ for side in base candidate; do
   make -j"$(nproc)" CONFIG=release $MAKE_ARGS > "$diag/$side.log" 2>&1 || { tail -80 "$diag/$side.log"; exit 1; }
   ls -l bin/* > "$diag/$side.files"
   : > "$diag/$side.sections"; : > "$diag/$side.symbols"
-  mapfile -t elfs < <(find bin obj platforms -type f \( -name openwatt -o -name openwatt.elf \) -newer "$diag/revisions.txt")
+  case $PLATFORM in esp32*) image=openwatt.elf ;; *) image=openwatt ;; esac
+  mapfile -t elfs < <(find bin obj platforms -type f -name $image -newer "$diag/revisions.txt")
   test ${#elfs[@]} -gt 0
   printf '%s\n' "$side" "${elfs[@]}" >> "$diag/revisions.txt"
   n=0

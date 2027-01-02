@@ -2,6 +2,7 @@
 
 import collections
 import pathlib
+import re
 import sys
 
 d = pathlib.Path(sys.argv[1])
@@ -39,6 +40,26 @@ for v, k in deltas:
     by_type[k[0]] += v
 out += ["", "SYMBOL DELTA TOTALS BY nm TYPE"]
 out += [f"{t}  {v:+}" for t, v in sorted(by_type.items())]
+
+
+def module(name):
+    m, parts = re.match(r"_D(?=\d)", name), []
+    at = 2
+    while m and len(parts) < 4:
+        n = re.match(r"\d+", name[at:])
+        if not n or name[at] == "0":
+            break
+        at += len(n.group())
+        parts.append(name[at:at + int(n.group())])
+        at += int(n.group())
+    return ".".join(parts[:3]) if parts else "(C, assembly and compiler-made)"
+
+
+by_module = collections.Counter()
+for v, k in deltas:
+    by_module[(k[0].upper() in "BD" and "ram " or "code", module(k[1]))] += v
+out += ["", "BY MODULE (ram is data and bss symbols)"]
+out += [f"{v:>+8} {k[0]} {k[1]}" for k, v in sorted(by_module.items(), key=lambda x: -abs(x[1]))[:60]]
 out += ["", f"SYMBOLS CHANGED: {len(deltas)} (delta, base size, candidate size, type, name)"]
 for v, k in sorted(deltas, key=lambda x: -abs(x[0]))[:150]:
     out.append(f"{v:>+7} {yb[k]:>7} {yc[k]:>7} {k[0]} {k[1][:300]}")

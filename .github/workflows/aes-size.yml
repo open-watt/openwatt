@@ -20,10 +20,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: size-bl808, platform: bl808, runner: ubuntu-24.04, compiler: ldc-1.43.0, triple: riscv64-unknown-elf, make: PLATFORM=bl808 build }
-          - { name: size-bk7239n, platform: bk7239n, triple: arm-none-eabi, make: PLATFORM=bk7239n BOARD_APP_BYTES=1880064 build }
+          - { name: size-bk7231n, platform: bk7231n, runner: ubuntu-24.04, triple: arm-none-eabi, make: PLATFORM=bk7231n WITH=ble BK_TUYA_UF_LIB=.beken-sdk/libtuya_iot.a build }
+          - { name: size-smart-v30, platform: esp32, compiler: ldc-1.42.0, triple: xtensa-esp32-elf, idf: esp32, llc: 'true', make: BOARD=smartevse-v30 esp-idf-build COREDUMP=0 }
           - { name: size-esp32s3, platform: esp32-s3, compiler: ldc-1.42.0, triple: xtensa-esp32s3-elf, idf: esp32s3, llc: 'true', make: BOARD=waveshare-esp32-s3-rs485-can esp-idf-build COREDUMP=1 }
-          - { name: timing-bl808, platform: bl808, runner: ubuntu-24.04, compiler: ldc-1.43.0, triple: riscv64-unknown-elf, timing: 'true', make: PLATFORM=bl808 build }
           - { name: timing-esp32c6, platform: esp32-c6, triple: riscv32-esp-elf, idf: esp32c6, timing: 'true', make: PLATFORM=esp32-c6 esp-idf-build COREDUMP=0 }
     steps:
       - uses: actions/checkout@v5
@@ -37,6 +36,14 @@ jobs:
         if: ${{ !matrix.idf }}
         with:
           toolchain: ${{ matrix.triple }}
+          packages: ${{ matrix.packages }}
+      - uses: ./.github/actions/setup-beken-sdk
+        if: matrix.platform == 'bk7231n'
+        with:
+          runner-image: ubuntu-24.04
+          uf-ref: 0eff617610cc97e0d134bb8136cebb518a2a403b
+          uf-sha256: de97f124582080a59e2640cf59831fe18562af3779c40325dbd23bd85be5173e
+          packer-version: '4.14.4'
       - uses: ./.github/actions/setup-esp-idf
         id: esp-idf
         if: matrix.idf
