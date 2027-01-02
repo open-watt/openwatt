@@ -1356,7 +1356,7 @@ final class BridgePort : BaseObject
         private alias TreeProperties = AliasSeq!(Prop!("path-cost", path_cost),
                                                  Prop!("priority", priority),
                                                  Prop!("edge", edge),
-                                                 Prop!("point-to-point", point_to_point),
+                                                 Prop!("shared-link", shared_link),
                                                  Prop!("role", role, "status", "d"),
                                                  Prop!("state", state, "status", "d"));
     else
@@ -1516,12 +1516,12 @@ nothrow @nogc:
             changed();
         }
 
-        final bool point_to_point() const pure
-            => !_tree_config.shared_medium;
-        final void point_to_point(bool value)
+        final bool shared_link() const pure
+            => _tree_config.shared_medium;
+        final void shared_link(bool value)
         {
-            _tree_config.shared_medium = !value;
-            mark_set!(typeof(this), "point-to-point")();
+            _tree_config.shared_medium = value;
+            mark_set!(typeof(this), "shared-link")();
             changed();
         }
 
@@ -2426,13 +2426,14 @@ unittest
         broadcast(0);
 
         // With the root reachable, a bridge further from it that agrees opens its port, unless others may share the link
-        foreach (point_to_point; 0 .. 2)
+        static immutable bool[2] sharing = [true, false];
+        foreach (shared_link; sharing)
         {
-            leg_ports[2].point_to_point(point_to_point != 0);
+            leg_ports[2].shared_link = shared_link;
             hear_root(2, 0x3C, 39, true);
             assert(leg_ports[2].role == PortRole.designated && leg_ports[2].state == PortState.discarding);
             hear_root(2, 0x78, 39, true);
-            assert(leg_ports[2].state == (point_to_point ? PortState.forwarding : PortState.discarding));
+            assert(leg_ports[2].state == (shared_link ? PortState.discarding : PortState.forwarding));
         }
 
         // The other link takes over, and what was learned on the lost one is forgotten

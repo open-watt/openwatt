@@ -734,7 +734,7 @@ edge port until its link drops, so replacing a bridge with a host behind an unma
 switch costs the host 30 seconds.
 
 A wired link is taken to lead to one other bridge. Where three or more bridges meet at
-a hub or an unmanaged switch, set `point-to-point=false` on each port that leads there.
+a hub or an unmanaged switch, set `shared-link=true` on each port that leads there.
 Otherwise one of them agrees for the others, which can close a loop for a few seconds.
 
 RSTP controls only ports that the bridge switches in software. With `rstp` on,
@@ -765,7 +765,7 @@ A persistent membership collection with the standard `add`, `set`, `get`,
 | `path-cost` | `0` | Cost of reaching the root through this port; RSTP prefers the lowest sum. `0` sets it from the link speed: 200000 at 100 Mbps, 20000 at 1 Gbps. For WiFi `0` means 1000000 at any speed, so a wired link of 100 Mbps or more is preferred. |
 | `priority` | `128` | Breaks ties between ports of one bridge; the lowest wins. A multiple of 16. |
 | `edge` | `false` | Set to `true` if the port leads only to hosts. It then forwards as soon as its link comes up, until it hears a bridge. An access point always does. |
-| `point-to-point` | `true` | Set to `false` if the port may lead to several other bridges, through a hub or an unmanaged switch. It then waits up to 35 seconds to forward instead of taking one bridge's agreement. An access point always does. |
+| `shared-link` | `false` | Set to `true` if the port may lead to several other bridges, through a hub or an unmanaged switch. It then waits up to 35 seconds to forward instead of taking one bridge's agreement. An access point always does. |
 | `role` | read-only | RSTP role: `disabled`, `root`, `designated`, `alternate` or `backup`. |
 | `state` | read-only | `discarding`, `learning` or `forwarding`. Always `forwarding` with `rstp` off. |
 | `disabled` | `false` | Release the association while retaining its configuration. |
