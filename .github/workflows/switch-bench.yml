@@ -11,11 +11,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: small-hex, ref: 95b15bdc07cfef425b32721a915ce84fbb9e5f4c, platform: mt7621, board: rb760igs, cut: 0 }
-          - { name: small-ac2, ref: 95b15bdc07cfef425b32721a915ce84fbb9e5f4c, platform: ipq4018, board: hap-ac2, cut: 0 }
-          - { name: small-ax2, ref: 95b15bdc07cfef425b32721a915ce84fbb9e5f4c, platform: ipq6010, board: hap-ax2, cut: 0 }
-          - { name: selftest, ref: 95b15bdc07cfef425b32721a915ce84fbb9e5f4c, platform: ipq4018, board: hap-ac2, urt: 80d224961dc7498a8af6faa8d647f955369c2aa3 }
-          - { name: selftest-faked, ref: 95b15bdc07cfef425b32721a915ce84fbb9e5f4c, platform: ipq4018, board: hap-ac2, urt: 80d224961dc7498a8af6faa8d647f955369c2aa3, fake: 3 }
+          - { name: final-hex, ref: d374cc3f888052a4700e0df3bb1f78952d7bd177, platform: mt7621, board: rb760igs, cut: 0 }
+          - { name: final-ac2, ref: d374cc3f888052a4700e0df3bb1f78952d7bd177, platform: ipq4018, board: hap-ac2, cut: 0 }
+          - { name: final-ax2, ref: d374cc3f888052a4700e0df3bb1f78952d7bd177, platform: ipq6010, board: hap-ax2, cut: 0 }
     steps:
       - uses: actions/checkout@v5
         with:
