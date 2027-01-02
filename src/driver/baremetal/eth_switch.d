@@ -137,7 +137,7 @@ protected:
                     return fail("port name in use");
                 port.subscribe(&port_state_change);
             }
-            port.bind_switch_port(device_name, cast(ubyte)i);
+            port.bind_switch_port(this, device_name, cast(ubyte)i);
             if (create)
                 Collection!BuiltinEthernet().add(port);
         }
