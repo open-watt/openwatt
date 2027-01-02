@@ -1,0 +1,69 @@
+diff --git a/src/urt/driver/bl_common/sdmmc.d b/src/urt/driver/bl_common/sdmmc.d
+index a89d362b..5b6479d6 100644
+--- a/src/urt/driver/bl_common/sdmmc.d
++++ b/src/urt/driver/bl_common/sdmmc.d
+@@ -240,8 +240,17 @@ bool wait_register(uint address, uint mask, uint value)
+     return false;
+ }
+ 
++public __gshared uint bench_jam;
++__gshared bool bench_stuck;
++public __gshared uint bench_bad;
++
+ bool reset(uint what)
+ {
++    if (what == reset_lines && bench_stuck)
++    {
++        bench_stuck = false;
++        return false;
++    }
+     write(clock_control, read(clock_control) | what);
+     return wait_register(clock_control, what, 0);
+ }
+@@ -334,11 +343,21 @@ void sdh_isr(uint)
+     write(interrupt_status, status);
+     if (_t.phase == Phase.idle)
+         return;
++    if (bench_jam && --bench_jam == 0)
++    {
++        bench_stuck = true;
++        return failed(SdmmcError.bus);
++    }
+ 
+     if ((status & st_command_done) && !(status & (st_command_timeout | st_command_crc)) && _t.phase != Phase.stop)
+         take_response();
+     if (status & st_errors)
+         return failed(status & (st_command_timeout | st_data_timeout) ? SdmmcError.timeout : status & (st_command_crc | st_data_crc) ? SdmmcError.crc : SdmmcError.bus);
++    if (bench_bad && _t.read && _t.phase == Phase.data && (status & st_transfer_done) && !(status & st_errors))
++    {
++        --bench_bad;
++        return failed(SdmmcError.crc);
++    }
+     if (status & st_transfer_done)
+         return _t.phase == Phase.data && _t.stop ? stop_card() : finish(_t.error);
+     if (status & st_dma_boundary)
+diff --git a/src/urt/fibre.d b/src/urt/fibre.d
+index 0c6d7bed..7d28f402 100644
+--- a/src/urt/fibre.d
++++ b/src/urt/fibre.d
+@@ -428,6 +428,8 @@ else
+         return handle;
+     }
+ 
++    public __gshared void[] bench_stack;
++
+     cothread_t co_create(size_t stack_size, coentry_t entry, void* data)
+     {
+         if (stack_size < save_state_len * size_t.sizeof + 16 ||
+@@ -435,6 +437,11 @@ else
+             return null;
+ 
+         void[] memory = alloc(stack_size + co_fibre_data.sizeof + guard_band, max(co_fibre_data.alignof, 16), MemFlags.fast);
++        if (memory.length && stack_size == 8192)
++        {
++            (cast(ubyte[])memory)[] = 0x5A;
++            bench_stack = memory;
++        }
+         if(!memory)
+             return null;
+ 

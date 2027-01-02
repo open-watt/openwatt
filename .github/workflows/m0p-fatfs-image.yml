@@ -1,0 +1,49 @@
+name: M0P FatFs image
+
+on:
+  push:
+    branches: [ "bl618/fatfs-image" ]
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    name: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [ m0p-fatwait ]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ldc-1.43.0
+
+      - uses: ./.github/actions/setup-cross
+        with:
+          toolchain: riscv64-unknown-elf
+
+      - name: Add test hooks
+        run: |
+          git apply -v .github/m0p/bench.patch
+          git -C third_party/urt apply -v $PWD/.github/m0p/stack.patch
+
+      - name: Build
+        run: |
+          make PLATFORM=bl618 CONFIG=release BUILD_ID=${{ matrix.image }} "WITH=fs_fatfs" -j4
+          riscv64-unknown-elf-nm -n bin/bl618_release/openwatt | grep -iE 'flash_|sflash|bench_stack' || true
+          riscv64-unknown-elf-size bin/bl618_release/openwatt
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: ${{ matrix.image }}
+          path: |
+            bin/bl618_release/openwatt
+            bin/bl618_release/fw.bin
+          if-no-files-found: error

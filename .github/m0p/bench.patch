@@ -1,0 +1,197 @@
+diff --git a/src/manager/package.d b/src/manager/package.d
+index 8ba6546fe..8dd398481 100644
+--- a/src/manager/package.d
++++ b/src/manager/package.d
+@@ -476,6 +476,9 @@ nothrow @nogc:
+             console.register_command!(fs_write, "write")("/system/fs", this);
+             console.register_command!(fs_read, "read")("/system/fs", this);
+             console.register_command!(fs_ls, "ls")("/system/fs", this);
++            console.register_command!(fs_bench, "bench")("/system/fs", this);
++            console.register_command!(fs_jam, "jam")("/system/fs", this);
++            console.register_command!(fs_two, "two")("/system/fs", this);
+             console.register_command!(fs_rm, "rm")("/system/fs", this);
+         }
+ 
+diff --git a/src/manager/system.d b/src/manager/system.d
+index a24617ae6..cff212328 100644
+--- a/src/manager/system.d
++++ b/src/manager/system.d
+@@ -365,6 +365,19 @@ version (fs)
+     CommandState fs_ls(Session session, Nullable!(const(char)[]) path)
+         => launch(session, FsCommand.Kind.list, path ? path.value : null);
+ 
++    CommandState fs_bench(Session session, const(char)[] name, uint kb, uint chunk)
++        => alloc!FsBench(session, name, kb, chunk);
++
++    CommandState fs_two(Session session, const(char)[] a, const(char)[] b, uint bad)
++        => alloc!FsTwo(session, a, b, bad);
++
++    void fs_jam(Session session, uint count)
++    {
++        import urt.driver.bl_common.sdmmc : bench_jam;
++        session.write_line("jams left ", bench_jam);
++        bench_jam = count;
++    }
++
+     CommandState fs_rm(Session session, const(char)[] name)
+         => launch(session, FsCommand.Kind.remove, name);
+ 
+@@ -716,6 +729,158 @@ private:
+     }
+ }
+ 
++final class FsTwo : CommandState
++{
++nothrow @nogc:
++    ~this() { import urt.mem : free; free(_buffer); }
++
++    this(Session session, const(char)[] a, const(char)[] b, uint bad)
++    {
++        import urt.mem : alloc;
++        super(session, null);
++        _a = a.make_string();
++        _b = b.make_string();
++        _bad = bad;
++        _buffer = alloc(16384, 32);
++        _request.callback = &step;
++        fs.open(_request, _first, _a[], fs.FileOpenMode.ReadExisting);
++    }
++
++    override CommandCompletionState update() => _state;
++    override void request_cancel() {}
++
++private:
++    fs.FileRequest _request;
++    fs.File _first, _second;
++    String _a, _b;
++    void[] _buffer;
++    uint _bad, _stage;
++    CommandCompletionState _state;
++
++    void step(ref fs.FileRequest r)
++    {
++        import urt.driver.bl_common.sdmmc : bench_bad;
++        session.write_line("two: step ", _stage, r.result ? " ok" : " failed", ", bytes ", r.bytes, ", bad left ", bench_bad);
++        switch (_stage++)
++        {
++            case 0:
++                return fs.open(_request, _second, _b[], fs.FileOpenMode.ReadExisting);
++            case 1:
++                bench_bad = _bad;
++                return fs.read(_request, _first, _buffer);
++            case 2:
++                bench_bad = 0;
++                return fs.read(_request, _second, _buffer);
++            case 3:
++                uint wrong;
++                foreach (i, w; cast(uint[])_buffer)
++                    if (w != FsBench.word(cast(uint)(i * 4))) ++wrong;
++                session.write_line("two: wrong words ", wrong);
++                return fs.close(_request, _first);
++            case 4:
++                return fs.close(_request, _second);
++            default:
++                session.write_line("two: done");
++                _state = CommandCompletionState.finished;
++        }
++    }
++}
++
++final class FsBench : CommandState
++{
++nothrow @nogc:
++    ~this() { import urt.mem : free; free(_buffer); }
++
++    this(Session session, const(char)[] name, uint kb, uint chunk)
++    {
++        import urt.mem : alloc;
++        super(session, null);
++        _path = name.make_string();
++        _total = kb * 1024;
++        _buffer = alloc(chunk, 32);
++        _request.callback = &step;
++        fs.open(_request, _file, _path[], fs.FileOpenMode.ReadWriteTruncate);
++    }
++
++    override CommandCompletionState update() => _state;
++    override void request_cancel() { _stage = 6; }
++
++private:
++    fs.FileRequest _request;
++    fs.File _file;
++    String _path;
++    void[] _buffer;
++    uint _total, _at, _bad, _stage;
++    MonoTime _start, _sent;
++    Duration _worst;
++    CommandCompletionState _state;
++
++    static uint word(uint offset) { uint x = offset * 2654435761u; return x ^ x >> 15; }
++
++    void report(const(char)[] what)
++    {
++        immutable ms = (getTime() - _start).as!"msecs";
++        session.write_line(what, ": ", _at, " bytes in ", ms, " ms = ", ms ? _at / ms : 0, " KB/s, slowest request ", _worst.as!"msecs", " ms");
++    }
++
++    void step(ref fs.FileRequest r)
++    {
++        if (!r.result)
++        {
++            session.write_line("bench failed: stage ", _stage, " at ", _at, " code ", r.result.system_code);
++            _state = CommandCompletionState.error;
++            return;
++        }
++        immutable now = getTime();
++        if (_stage == 1 || _stage == 4)
++            if (now - _sent > _worst) _worst = now - _sent;
++        switch (_stage)
++        {
++            case 0:
++                _stage = 1; _start = now;
++                goto send;
++            case 1:
++                _at += r.bytes;
++                if (_at < _total) goto send;
++                _stage = 2;
++                return fs.flush(_request, _file);
++            case 2:
++                report("write");
++                _stage = 3;
++                return fs.set_pos(_request, _file, 0);
++            case 3:
++                _stage = 4; _at = 0; _worst = Duration.zero; _start = getTime();
++                goto fetch;
++            case 4:
++                foreach (i, w; cast(uint[])_buffer[0 .. r.bytes & ~3])
++                    if (w != word(cast(uint)(_at + i * 4))) ++_bad;
++                _at += r.bytes;
++                if (r.bytes && _at < _total) goto fetch;
++                report("read+check");
++                session.write_line("wrong words: ", _bad);
++                goto case;
++            case 6:
++                _stage = 7;
++                return fs.close(_request, _file);
++            default:
++                import urt.fibre : bench_stack;
++                size_t clean;
++                foreach (i, b; cast(ubyte[])bench_stack)
++                    if (b != 0x5A && i >= 64 && ++clean) { clean = i; break; }
++                session.write_line("worker stack: ", bench_stack.length - clean, " of ", bench_stack.length, " bytes used");
++                _state = CommandCompletionState.finished;
++                return;
++        }
++    send:
++        foreach (i, ref w; cast(uint[])_buffer) w = word(cast(uint)(_at + i * 4));
++        _sent = getTime();
++        return fs.write(_request, _file, _buffer);
++    fetch:
++        _sent = getTime();
++        return fs.read(_request, _file, _buffer);
++    }
++}
++
+ final class FileRead : CommandState
+ {
+     import router.stream.file : FileProducer;
