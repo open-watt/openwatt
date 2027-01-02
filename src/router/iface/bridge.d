@@ -451,6 +451,7 @@ protected:
         {
             if (_tree_running)
             {
+                run_tree(getTime());
                 _tree.set_identity(value, _priority);
                 tree_changed();
             }
@@ -538,6 +539,7 @@ protected:
                     immutable size_t length = packet.eth.ether_type;
                     if (length > 1500 || length > packet.data.length)
                         goto drop_packet;
+                    run_tree(getTime());
                     _tree.receive(&port._tree_port, cast(const(ubyte)[])packet.data[0 .. length]);
                     tree_changed();
                     return packet_free(packet);
@@ -659,8 +661,8 @@ private:
             _tree.on_flush = &flush_tree_port;
             _tree.root_changed = true;
             _tree_running = true;
-            refresh_tree();
             _tree_time = getTime();
+            refresh_tree();
             schedule_tree();
         }
 
@@ -684,6 +686,7 @@ private:
         {
             if (!_tree_running)
                 return;
+            run_tree(getTime());
             _tree.set_identity(mac, _priority);
             foreach (ref m; _members)
             {
@@ -723,6 +726,7 @@ private:
                 return;
             if (auto iface = port.iface)
                 iface.unsubscribe(&member_state_changed);
+            run_tree(getTime());
             _tree.remove(&port._tree_port);
         }
 
@@ -766,15 +770,17 @@ private:
         void tree_timer(MonoTime)
         {
             run_tree(getTime());
+            schedule_tree();
         }
 
-        // A late timer must not stretch the protocol's times
-        void run_tree(MonoTime now)
+        // Precedes every call into the tree: the timer may be late, and what happens now must not be charged for time before it
+        @noinline void run_tree(MonoTime now)
         {
             uint elapsed;
             for (; now - _tree_time >= 1.seconds; _tree_time += 1.seconds)
                 ++elapsed;
-            schedule_tree();
+            if (!elapsed)
+                return;
             _tree.tick(elapsed);
             tree_changed();
         }
@@ -2424,7 +2430,18 @@ unittest
         pass(1);
         assert(leg_ports[0].role == PortRole.root && leg_ports[0].state == PortState.forwarding);
         assert(leg_ports[1].role == PortRole.alternate && leg_ports[1].state == PortState.discarding);
-        broadcast(0);
+
+        // A hello that arrives before the late timer runs isn't charged for the time before it
+        hear_root(0);
+        hear_root(1);
+        immutable MonoTime late = getTime() - 4.seconds;
+        master._tree_time = late;
+        hear_root(0);
+        hear_root(1);
+        assert(master._tree_time == late + 4.seconds);
+        master.run_tree(getTime());
+        pass(4);
+        assert(leg_ports[0].role == PortRole.root && leg_ports[1].role == PortRole.alternate);
 
         // With the root reachable, a bridge further from it that agrees opens its port, unless others may share the link
         static immutable bool[2] sharing = [true, false];
@@ -2436,6 +2453,26 @@ unittest
             hear_root(2, 0x78, 39, true);
             assert(leg_ports[2].state == (shared_link ? PortState.discarding : PortState.forwarding));
         }
+
+        // A port that an agreement opened closes when its link becomes shared, and only the timers open it again
+        void share_for_15_seconds(PortState before, PortState after)
+        {
+            foreach (_; 0 .. 3)
+            {
+                assert(leg_ports[2].state == before);
+                hear_root(0);
+                hear_root(1);
+                hear_root(2, 0x78, 39, true);
+                pass(5);
+            }
+            assert(leg_ports[2].state == after);
+        }
+        leg_ports[2].shared_link = true;
+        share_for_15_seconds(PortState.discarding, PortState.learning);
+        share_for_15_seconds(PortState.learning, PortState.forwarding);
+        leg_ports[2].shared_link = false;
+        assert(leg_ports[2].state == PortState.forwarding);
+        broadcast(0);
 
         // The other link takes over, and what was learned on the lost one is forgotten
         legs[0].disabled = true;

@@ -1,48 +1,64 @@
-name: Short calls
+name: Symbol sizes
 on:
   push:
     branches: [ "ow/rstp-size" ]
 permissions:
   contents: read
 jobs:
-  build:
-    name: bl808 ${{ matrix.rev }}
+  test:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        rev: [ before, after ]
     steps:
       - uses: actions/checkout@v5
         with:
           submodules: recursive
           fetch-depth: 1
-      - if: matrix.rev == 'after'
-        run: |
-          cd third_party/urt
-          sed -i 's/^\( *\)\*(\.text \.text\.\*)/\1*(.text._D8protocol*)\n\1*(.text.OUTLINED_FUNCTION_*)\n\1*libgcc.a:*(.text .text.*)\n\1*libc.a:*(.text .text.*)\n&/' platforms/bl808_m0/bl808_m0.ld platforms/bl808_d0/bl808_d0.ld
-          git diff
+      - uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ldc
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq libmbedtls-dev
+      - run: make ARCH=x86_64 CONFIG=unittest OS=linux COMPILER=ldc
+      - run: ./bin/x86_64_linux_unittest/openwatt_test
+  build:
+    if: contains(github.event.head_commit.message, '[sizes]')
+    name: ${{ matrix.target.key }} ${{ matrix.rev.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        rev:
+          - { name: new }
+        target:
+          - { key: bl618, make: PLATFORM=bl618, toolchain: riscv64-unknown-elf }
+          - { key: rp2350, make: PLATFORM=rp2350, toolchain: arm-none-eabi }
+          - { key: hap-ac2, make: BOARD=hap-ac2, toolchain: arm-none-eabi }
+          - { key: rb760igs, make: BOARD=rb760igs, toolchain: mipsel-linux-gnu, packages: gcc-mipsel-linux-gnu meson ninja-build }
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ matrix.rev.sha }}
+          submodules: recursive
+          fetch-depth: 1
       - uses: dlang-community/setup-dlang@v2
         with:
           compiler: ldc-1.43.0
       - uses: ./.github/actions/setup-cross
         with:
-          toolchain: riscv64-unknown-elf
-      - run: make -j4 CONFIG=release PLATFORM=bl808 build
-      - name: Measure
+          toolchain: ${{ matrix.target.toolchain }}
+          packages: ${{ matrix.target.packages }}
+      - run: make -j4 CONFIG=release ${{ matrix.target.make }} build
+      - name: List symbols
         run: |
-          for core in bl808 bl808_d0; do
-            elf=bin/${core}_release/openwatt
-            mkdir -p out/$core
-            ls -l bin/${core}_release/*.bin
-            riscv64-unknown-elf-nm -n -S --demangle=dlang "$elf" > out/$core/nm.txt
-            riscv64-unknown-elf-objdump -h "$elf" > out/$core/sections.txt
-            riscv64-unknown-elf-objdump -d --no-show-raw-insn "$elf" > all.s
-            awk '/auipc/ { far = 1; next } far && /\t(jalr|jr)\t/ { n++; if (match($0, /<[^>]*>/)) to[substr($0, RSTART, RLENGTH)]++ } { far = 0 } /\tjal\t/ { near++ } END { print "long calls", n, "short", near; for (t in to) print to[t], t }' all.s | sort -rn > out/$core/calls.txt
-            echo "== $core"; grep "long calls" out/$core/calls.txt; grep -v "long calls" out/$core/calls.txt | head -12; grep -E " \.(text|rodata|ramfunc) " out/$core/sections.txt
-          done
+          elf=$(ls bin/*_release/openwatt)
+          mkdir out
+          sudo apt-get install -y -qq binutils-multiarch >/dev/null 2>&1 || true
+          ${{ matrix.target.toolchain }}-nm -S --size-sort --demangle=dlang "$elf" > out/nm.txt
+          ${{ matrix.target.toolchain }}-objdump -h "$elf" > out/sections.txt
+          ${{ matrix.target.toolchain }}-objdump -d -r --no-show-raw-insn --demangle=dlang "$elf" | awk '/^[0-9a-f]+ </{keep=/bridge|eth_switch/} keep' > out/bridge.s
+          wc out/*
       - uses: actions/upload-artifact@v4
         with:
-          name: calls-${{ matrix.rev }}
+          name: sym-${{ matrix.target.key }}-${{ matrix.rev.name }}
           path: out
+          if-no-files-found: error

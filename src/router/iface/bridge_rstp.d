@@ -210,6 +210,12 @@ nothrow @nogc:
     {
         if (config == port._config)
             return;
+        if (config.shared_medium && !port._config.shared_medium)
+        {
+            // Its neighbour's agreement no longer counts, so what that opened has to wait for the timers
+            port._agreed = false;
+            port._disputed = port._role == PortRole.designated && port._state != PortState.discarding && !port._oper_edge;
+        }
         port._config = config;
         port._id = cast(ushort)(config.priority << 8 | port.number);
         _reselect = true;
