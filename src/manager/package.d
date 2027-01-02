@@ -1717,6 +1717,7 @@ static if (has!"api" || has!"automation" || has!"mqtt" || has!"sync") unittest
         test_get_long_path();
     }
     version (automation) test_timer_release(app);
+    version (linux) version (ble) test_ble_connect_retry(app);
     version (mqtt)
     {
         import protocol.mqtt.ha_discovery : test_ha_discovery;
@@ -1732,6 +1733,23 @@ static if (has!"api" || has!"automation" || has!"mqtt" || has!"sync") unittest
         import protocol.ip : test_udp6_links;
         test_udp6_links();
     }
+}
+
+version (unittest) version (linux) version (ble)
+private void test_ble_connect_retry(Application app)
+{
+    import driver.linux.ble : test_connect_retry;
+
+    // Advance only the connect's own timer, leaving the application tick and heartbeat alone.
+    auto pending = app._timers;
+    app._timers = typeof(app._timers).init;
+    scope(exit) app._timers = pending;
+    test_connect_retry({
+        if (!app._timers.front)
+            return false;
+        app.process_due(app._timers.deadline());
+        return true;
+    });
 }
 
 version (unittest) version (automation)
