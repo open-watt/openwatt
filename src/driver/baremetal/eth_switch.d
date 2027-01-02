@@ -12,13 +12,12 @@ static if (has!"bridge")
     import router.iface.bridge;
 
 
-bool group_ports(const(BaseInterface)[] ports, ubyte domain, bool offload, scope bool delegate(const(ubyte)[] groups) nothrow @nogc write) nothrow @nogc
+bool group_ports(Port)(Port[] ports, ubyte domain, bool offload, scope bool delegate(const(ubyte)[] groups) nothrow @nogc write) nothrow @nogc
 {
     ubyte[max_ports] buffer;
     ubyte[] groups = buffer[0 .. ports.length];
     static if (has!"bridge")
     {
-        BridgePort[max_ports] members;
         foreach (bridge; Collection!BridgeInterface().values)
         {
             bool offloadable = offload && bridge.running && !bridge.software_only;
@@ -31,7 +30,6 @@ bool group_ports(const(BaseInterface)[] ports, ubyte domain, bool offload, scope
                 immutable index = port_index(ports, bridge.member_iface(i));
                 if (index == ports.length)
                     continue;
-                members[index] = bridge.member_port(i);
                 if (!offloadable)
                     continue;
                 if (!group)
@@ -48,13 +46,10 @@ bool group_ports(const(BaseInterface)[] ports, ubyte domain, bool offload, scope
             return false; // the chip may still forward in its old groups
     }
 
-    static if (has!"bridge")
+    foreach (i, group; groups)
     {
-        foreach (i, group; groups)
-        {
-            if (members[i])
-                members[i].hw_domain = group ? domain : 0;
-        }
+        if (ports[i])
+            ports[i].hw_domain = group ? domain : 0;
     }
     return true;
 }
