@@ -32,6 +32,8 @@ def build(target, jobs, directory):
     args = ["make", f"-j{jobs}", "CONFIG=release", "BOARD=" + board if board else "PLATFORM=" + platform]
     if platform == "rtl8720":
         args.extend(["FEATURES=switch-ip", "BOARD_KM4_BYTES=1912832"])
+    if platform == "bl808":
+        args.append("WIFI_MAC=own")
     if platform in ("bk7258", "bk7239n"):
         args.append("BOARD_APP_BYTES=1880064")
     if platform == "bk7231n":
