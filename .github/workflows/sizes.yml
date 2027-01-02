@@ -1,0 +1,89 @@
+name: Secret store size (do not merge)
+
+on:
+  push:
+    branches: [measure/secret-store-drop]
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    name: ${{ matrix.key }}
+    runs-on: ${{ matrix.esp && 'ubuntu-latest' || 'ubuntu-24.04' }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { key: smart-v30, esp: true, args: 'BOARD=smartevse-v30 COREDUMP=0' }
+          - { key: waveshare-s3, esp: true, args: 'BOARD=waveshare-esp32-s3-rs485-can COREDUMP=1' }
+          - { key: bk7231n, args: 'PLATFORM=bk7231n BK_TUYA_UF_LIB=.beken-sdk/libtuya_iot.a WITH=ble' }
+    env:
+      IDF_CCACHE_ENABLE: 1
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_COMPILERCHECK: content
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          fetch-depth: 6
+      - uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ${{ matrix.esp && 'ldc-1.42.0' || 'ldc' }}
+      - if: matrix.esp
+        id: idf
+        uses: ./.github/actions/setup-esp-idf
+        with:
+          targets: esp32,esp32s3
+          llc: true
+      - if: matrix.esp
+        uses: ./.github/actions/apt-install
+        with:
+          key: ccache-lld
+          packages: ccache lld
+      - if: matrix.esp
+        run: |
+          echo "CCACHE_DIR=$RUNNER_TEMP/esp-idf-ccache" >> "$GITHUB_ENV"
+          echo "IDF_OBJECT_CACHE=esp-idf-objects-v2-$ImageOS-xtensa-$IDF_REF-" >> "$GITHUB_ENV"
+      - if: matrix.esp
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ env.IDF_OBJECT_CACHE }}none
+          restore-keys: ${{ env.IDF_OBJECT_CACHE }}
+      - if: ${{ !matrix.esp }}
+        uses: ./.github/actions/setup-cross
+        with:
+          toolchain: arm-none-eabi
+      - if: ${{ !matrix.esp }}
+        uses: ./.github/actions/setup-beken-sdk
+        with:
+          runner-image: ubuntu-24.04
+          uf-ref: 0eff617610cc97e0d134bb8136cebb518a2a403b
+          uf-sha256: de97f124582080a59e2640cf59831fe18562af3779c40325dbd23bd85be5173e
+          packer-version: '4.14.4'
+      - name: Build and compare
+        env:
+          ARGS: ${{ matrix.args }}
+          ESP: ${{ matrix.esp }}
+          ESPRESSIF_LLC: ${{ steps.idf.outputs.llc }}
+          BK_PACK_PYTHON: .beken-sdk/pack-venv/bin/python
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/diag"; mkdir -p "$d"
+          goal=build; [ "$ESP" != true ] || goal="esp-idf-build ESPRESSIF_LLC=$ESPRESSIF_LLC"
+          build() {
+            git restore --source="$2" --staged --worktree -- src
+            rm -rf bin obj
+            make -j"$(nproc)" CONFIG=release $ARGS $goal > "$d/$1.log" 2>&1 || { tail -60 "$d/$1.log"; exit 1; }
+            if [ "$ESP" = true ]; then elf=$(find obj bin -name openwatt.elf | head -1); else elf=$(ls bin/*_release/openwatt); fi
+            readelf -sW "$elf" > "$d/$1.symbols"
+            readelf -SW "$elf" > "$d/$1.sections"
+            stat -c '%s %n' bin/*_release*/*.bin
+          }
+          build base HEAD~3
+          build first HEAD~2
+          build fixed HEAD~1
+          python3 .github/sizes.py "$d" base first
+          python3 .github/sizes.py "$d" base fixed
