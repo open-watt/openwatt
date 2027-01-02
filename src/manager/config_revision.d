@@ -32,6 +32,7 @@ nothrow @nogc:
 
     char[] data;
     int revision;
+    bool sole; // once loaded or saved, a revision replaces every other one, with their .tmp and .bad files
 
     bool pending() const
         => _op != Op.idle;
@@ -227,10 +228,9 @@ void transfer_step(ref ConfigRevisions job, Result result)
     log_info("config", "loaded revision '", job._path, "'");
     job.data = text;
     job.revision = job._revisions[job._index];
-    if (!checksum(job))
+    if (!checksum(job) && !job.sole)
         return finish(job, Result.success);
-    job._index += retained_checksum_revisions;
-    next_prune(job);
+    start_prune(job, job._index + retained_checksum_revisions);
 }
 
 void listed(ref ConfigRevisions job)
@@ -251,7 +251,7 @@ void listed(ref ConfigRevisions job)
             return next_remove(job);
         case Op.save:
             if (job._listed)
-                return start_prune(job, retained_config_revisions);
+                return start_prune(job, retained_config_revisions - 1);
             if (!job._revisions.empty && job._revisions[0] == int.max)
                 return finish(job, InternalResult.failed);
             job.revision = job._revisions.empty ? 1 : job._revisions[0] + 1;
@@ -273,6 +273,12 @@ void next_load(ref ConfigRevisions job)
 
 void start_prune(ref ConfigRevisions job, size_t keep)
 {
+    if (job.sole)
+    {
+        job._op = Op.erase;
+        job._listed = true;
+        return list(job);
+    }
     job._index = keep;
     next_prune(job);
 }
@@ -289,7 +295,14 @@ void next_prune(ref ConfigRevisions job)
 void next_remove(ref ConfigRevisions job)
 {
     if (job._index == job._revisions.length * erase_suffixes.length)
+    {
+        if (job.revision && !job._result)
+        {
+            log_warning("config", "could not delete every older '", job._base, "'");
+            job._result = Result.success;
+        }
         return finish(job, job._result);
+    }
     size_t i = job._index;
     job._path = concat(job._buffer[], job._base, '.', job._revisions[i / erase_suffixes.length], erase_suffixes[i % erase_suffixes.length]);
     job._step = Step.remove;
@@ -340,7 +353,7 @@ void collect(ref ConfigRevisions job)
     if (incomplete && (suffix.endsWith(".tmp") || suffix.endsWith(".bad")))
         suffix = suffix[0 .. $ - 4];
     int number;
-    if (revision_number(suffix, number))
+    if (revision_number(suffix, number) && number != job.revision)
         job._revisions ~= number;
 }
 
@@ -411,6 +424,7 @@ unittest
         FileTransfer file;
         FileRequest request;
         FileAttributes attributes;
+        char[64] name_buffer;
         void wait()
         {
             process_file_completions(() => !job.pending && !file.pending && !request.pending);
@@ -461,9 +475,23 @@ unittest
         assert(job.result);
         assert(load().startsWith("kept\n"));
         free(job.data);
+        save("newer", job.revision + 1);
+        int sole = job.revision;
+        save_file(file, "owr/state.90.tmp", "interrupted");
+        wait();
+        job.sole = true;
+        load_config_revision(job, base);
+        wait();
+        job.sole = false;
+        assert(job.result && job.revision == sole && job.data.startsWith("newer\n"));
+        free(job.data);
+        assert(load().startsWith("newer\n") && job.revision == sole);
+        free(job.data);
+        assert(!exists(concat(name_buffer[], base, '.', sole - 1)) && !exists("owr/state.90.tmp"));
+        assert(!exists("owr/state.1.bad") && !exists("owr/state.3.bad"));
         erase_config_revisions(job, base);
         wait();
-        assert(job.result && !exists("owr/state.1.bad") && !exists("owr/state.3.bad"));
+        assert(job.result && load() is null);
 
         assert(unmount_filesystem("owr"));
         assert(host_remove_directory(root));
