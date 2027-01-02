@@ -3,6 +3,7 @@ module router.iface.lag;
 version (lag):
 
 import urt.array;
+import urt.hash : fnv1a;
 import urt.string : String;
 import urt.util : ctz;
 
@@ -18,9 +19,16 @@ import router.iface.ethernet;
 nothrow @nogc:
 
 
+enum LAGMode : ubyte
+{
+    failover,
+    balanced,
+}
+
 final class LAGInterface : EthernetStation
 {
     alias Properties = AliasSeq!(Prop!("interfaces", interfaces),
+                                 Prop!("mode", mode),
                                  Prop!("active", active, "status"));
 nothrow @nogc:
 
@@ -60,6 +68,16 @@ nothrow @nogc:
         mark_set!(typeof(this), "interfaces")();
         restart();
         return null;
+    }
+
+    LAGMode mode() const pure
+        => _mode;
+    void mode(LAGMode value)
+    {
+        _mode = value;
+        mark_set!(typeof(this), "mode")();
+        if (running)
+            select_active();
     }
 
     Array!String active() const
@@ -124,7 +142,7 @@ protected:
 
     override void medium_tx(Packet* packet)
     {
-        BaseInterface iface = egress_member();
+        BaseInterface iface = egress_member(packet);
         if (!iface)
         {
             drop_tx(packet);
@@ -142,9 +160,23 @@ private:
 
     Array!(ObjectRef!BaseInterface) _members;
     uint _active;   // bit per member carrying traffic
+    LAGMode _mode;
 
-    BaseInterface egress_member()
-        => _active ? _members[ctz(_active)].get : null;
+    BaseInterface egress_member(const(Packet)* packet)
+    {
+        uint candidates = _active;
+        if (!candidates)
+            return null;
+        if (candidates & (candidates - 1))
+        {
+            uint count = 0;
+            for (uint m = candidates; m; m &= m - 1)
+                ++count;
+            for (uint skip = flow_hash(packet) % count; skip; --skip)
+                candidates &= candidates - 1;
+        }
+        return _members[ctz(candidates)].get;
+    }
 
     bool claim(BaseInterface iface, byte index)
     {
@@ -207,9 +239,12 @@ private:
         }
         if (limit != l2mtu)
             set_l2mtu(limit);
-        if (next & _active)
-            next &= _active;
-        next &= ~(next - 1);
+        if (_mode == LAGMode.failover)
+        {
+            if (next & _active)
+                next &= _active;
+            next &= ~(next - 1);
+        }
 
         uint added = next & ~_active;
         if (!set_active(next) || !running)
@@ -243,6 +278,7 @@ nothrow @nogc:
 
     void init()
     {
+        g_app.register_enum!LAGMode();
         g_app.console.register_collection!LAGInterface();
         register_object_lifecycle_handler(&object_changed);
     }
@@ -261,6 +297,36 @@ private:
             foreach (lag; Collection!LAGInterface().values)
                 lag.member_created(iface);
     }
+}
+
+private:
+
+// Frames of one flow must hash alike or they arrive out of order.
+uint flow_hash(const(Packet)* packet)
+{
+    uint hash = fnv1a(packet.eth.src.b[], fnv1a(packet.eth.dst.b[]));
+    const data = cast(const(ubyte)[])packet.data;
+    size_t ports = 0;
+    ubyte protocol = 0;
+    if (packet.eth.ether_type == EtherType.ip4 && data.length >= 20)
+    {
+        hash = fnv1a(data[12 .. 20], hash);
+        // only the first fragment has ports, so no fragment uses them
+        if (!(data[6] & 0x3F) && !data[7])
+        {
+            ports = (data[0] & 0xF) * 4;
+            protocol = data[9];
+        }
+    }
+    else if (packet.eth.ether_type == EtherType.ip6 && data.length >= 40)
+    {
+        hash = fnv1a(data[8 .. 40], hash);
+        ports = 40;
+        protocol = data[6];
+    }
+    if ((protocol == 6 || protocol == 17) && data.length >= ports + 4)
+        hash = fnv1a(data[ports .. ports + 4], hash);
+    return hash ^ (hash >> 16);     // the low bit of FNV-1a is only the parity of its input
 }
 
 
@@ -411,6 +477,47 @@ unittest
     Collection!BaseInterface().update_all();
     Collection!BaseInterface().update_all();
     assert(lag.running && (a.flags & ObjectFlags.slave) && lag.l2mtu == 1400);
+
+    // balanced: both members carry traffic, each flow on one of them
+    b.disabled = false;
+    lag.mode = LAGMode.balanced;
+    Collection!BaseInterface().update_all();
+    Collection!BaseInterface().update_all();
+    assert(lag.active.length == 2);
+
+    bool send_flow(ubyte port, bool fragment = false)
+    {
+        ubyte[24] datagram = [0x45, 0, 0, 24, 0, 0, 0, 0, 64, 17, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2, 0, port, 0, 53];
+        if (fragment)
+            datagram[6] = 0x20;
+        uint before = a.sends, total = a.sends + b.sends;
+        lag.send(peer, datagram[], EtherType.ip4);
+        assert(a.sends + b.sends == total + 1);
+        return a.sends != before;
+    }
+    uint on_a = 0;
+    foreach (ubyte i; 0 .. 16)
+    {
+        bool first = send_flow(cast(ubyte)(i * 2));
+        assert(send_flow(cast(ubyte)(i * 2)) == first);
+        on_a += first;
+        assert(send_flow(cast(ubyte)(i * 2), true) == send_flow(0, true));
+    }
+    assert(on_a > 0 && on_a < 16);
+    received = lag.rx_packets;
+    a.receive(lag.mac);
+    b.receive(lag.mac);
+    assert(lag.rx_packets == received + 2);
+
+    link_downs = lag.link_downs;
+    a.plug(false);
+    assert(carries("lag-test-b") && lag.link_downs == link_downs);
+    foreach (ubyte i; 0 .. 16)
+        assert(!send_flow(i));
+    a.plug(true);
+    assert(lag.active.length == 2);
+    lag.mode = LAGMode.failover;
+    assert(carries("lag-test-a") && lag.link_up);
 
     lag.destroy();
     assert(!(a.flags & ObjectFlags.slave));
