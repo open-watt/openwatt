@@ -71,6 +71,8 @@ nothrow @nogc:
             return "interface cannot be null";
         if (_interface is value)
             return null;
+        if (leads_to(value.name[], name[]))
+            return "interface leads back to this vlan";
         unsubscribe_parent();
         _interface = value;
         if (auto station = dyn_cast!EthernetStation(value))
@@ -192,6 +194,9 @@ protected:
     }
 
 package:
+    const(char)[] parent_name() const pure
+        => _interface.name[];
+
     final void vlan_incoming(Packet* packet)
     {
         assert(packet.vid == _vlan, "received packet for wrong vlan!");

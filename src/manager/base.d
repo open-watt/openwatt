@@ -409,6 +409,8 @@ nothrow @nogc:
         String old = name();
         if (old[] == value[])
             return null;
+        if (const(char)[] error = check_rename(value))
+            return error;
 
         if (!item_table(_typeInfo.collection_id).rename(_id, old[], value))
             return "name already in use";
@@ -687,6 +689,10 @@ protected:
     // validate configuration is in an operable state
     bool validate() const
         => true;
+
+    // references waiting for the new name will resolve to this object
+    const(char)[] check_rename(const(char)[] value)
+        => null;
 
     pragma(inline, true)
     void mark_set(T, string[] props)() nothrow @nogc
