@@ -32,6 +32,7 @@ def build(target, jobs, directory):
     args = ["make", f"-j{jobs}", "CONFIG=release", "BOARD=" + board if board else "PLATFORM=" + platform]
     if platform == "rtl8720":
         args.extend(["FEATURES=switch-ip", "BOARD_KM4_BYTES=1912832"])
+    args.extend(["BUILD_ID=mac49-808", "WIFI_MAC=own"])
     if platform in ("bk7258", "bk7239n"):
         args.append("BOARD_APP_BYTES=1880064")
     if platform == "bk7231n":
@@ -50,7 +51,7 @@ def build(target, jobs, directory):
         if env.get("ESP_IDF_LLC"):
             args.append("ESPRESSIF_LLC=" + env["ESP_IDF_LLC"])
     else:
-        args = ["timeout", "360" if platform == "bl618" else "180", *args, "build", "BINSTATS=true"]
+        args = ["timeout", "600", *args, "build", "BINSTATS=true"]
 
     with log.open("wb") as output:
         if platform == "rtl8720":
@@ -91,10 +92,10 @@ def build(target, jobs, directory):
                 image.write_bytes(unpadded_rtl8720((out / image.name).read_bytes()))
             measure.extend(["--image", image])
         stats = subprocess.check_output(measure, env=env)
-        files = [target.get("upload", image.name)]
+        files = [target.get("upload", image.name), "openwatt", "m0fw.bin", "d0/openwatt", "d0/d0fw.bin"]
+        shutil.copytree("bin/bl808_d0_release", out / "d0")
         if (out / "fw.uf2").exists():
             files.append("fw.uf2")
-        files += [notice.name for notice in out.glob("LICENSE.*")]
 
     subprocess.run(["python3", "tools/size_ledger.py", "measure", key, "true" if status else "false", log],
                    input=stats, env=env, check=True)

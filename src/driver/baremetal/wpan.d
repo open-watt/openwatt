@@ -9,6 +9,7 @@ import urt.atomic;
 import urt.log;
 import urt.mem.page : Page;
 import urt.mem.pagepool : page_free;
+import urt.meta.nullable;
 import urt.time;
 
 import manager;
@@ -207,8 +208,23 @@ private:
         }
     }
 
+    __gshared uint trial_left, trial_target;
+    __gshared uint[8] trial_results;
+
+    // One data frame that asks for an acknowledgement, from our address to another on the same PAN.
+    void trial_send()
+    {
+        __gshared ubyte number;
+        const ushort pan = pan_id, from = short_address;
+        const ubyte[20] frame = [0x61, 0x88, ++number, cast(ubyte)pan, cast(ubyte)(pan >> 8), cast(ubyte)trial_target, cast(ubyte)(trial_target >> 8),
+            cast(ubyte)from, cast(ubyte)(from >> 8), 't', 'r', 'i', 'a', 'l', 0, 0, 0, 0, 0, 0];
+        if (trial_left && _in_flight < 0 && wpan_tx(_wpan, frame, _cca).succeeded)
+            --trial_left;
+    }
+
     void on_tx_done(WpanTxError error)
     {
+        ++trial_results[error & 7];
         int tag = _in_flight;
         _in_flight = -1;
         // null when the frame was aborted while the radio held it; _in_flight gated the radio until now
@@ -226,6 +242,7 @@ private:
             }
         }
         send_next();
+        trial_send();
     }
 
     void arm_deadline()
@@ -302,6 +319,34 @@ private:
 }
 
 
+void register_peek(Session session, uint address, Nullable!uint count)
+{
+    import core.volatile : volatileLoad;
+    foreach (i; 0 .. count ? count.value : 1)
+        session.writef("{0,08x}{1}", volatileLoad(cast(uint*)size_t(address + i * 4)), i % 8 == 7 ? "\n" : " ");
+    session.write_line("");
+}
+
+void register_poke(Session session, uint address, uint value)
+{
+    import core.volatile : volatileLoad, volatileStore;
+    volatileStore(cast(uint*)size_t(address), value);
+    session.writef("{0,08x}\n", volatileLoad(cast(uint*)size_t(address)));
+}
+
+void wpan_trial(Session session, uint address, uint count)
+{
+    session.writef("results {0} {1} {2} {3} {4} {5} {6} {7} left {8}\n", BuiltinWpan.trial_results[0], BuiltinWpan.trial_results[1], BuiltinWpan.trial_results[2], BuiltinWpan.trial_results[3],
+        BuiltinWpan.trial_results[4], BuiltinWpan.trial_results[5], BuiltinWpan.trial_results[6], BuiltinWpan.trial_results[7], BuiltinWpan.trial_left);
+    if (!count || !BuiltinWpan._active_radios[0])
+        return;
+    BuiltinWpan.trial_results = 0;
+    BuiltinWpan.trial_target = address;
+    BuiltinWpan.trial_left = count;
+    BuiltinWpan._active_radios[0].trial_send();
+}
+
+
 struct BuiltinWpanModule
 {
     mixin DeclareStaticModule!"interface.wpan.builtin";
@@ -310,6 +355,9 @@ nothrow @nogc:
     static void init()
     {
         g_app.console.register_collection!BuiltinWpan();
+        g_app.console.register_command!(register_peek, "peek")("/system", null);
+        g_app.console.register_command!(register_poke, "poke")("/system", null);
+        g_app.console.register_command!(wpan_trial, "wsend")("/system", null);
         BuiltinWpan._service_doorbell = register_doorbell(&BuiltinWpan.service_radios, EventPriority.bulk);
     }
 }
