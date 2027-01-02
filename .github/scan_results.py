@@ -1,5 +1,5 @@
 """Compiles the real scan-result functions of the BL618, BL808 and BK7231 vendor drivers over fake vendor libraries."""
-import re,subprocess
+import re,subprocess,tempfile
 U='third_party/urt/src/urt/driver/'
 rd=lambda p:open(U+p).read()
 def block(s,start,after=0):
@@ -97,6 +97,8 @@ void main()
     check("BK7231 vendor closed", 0, null);
 }
 '''
-for n,t in src.items():
-    open(n+'_results.d','w').write('module '+n+'_results;\n'+t)
-    subprocess.check_call(['ldc2','-g',n+'_results.d']);subprocess.check_call(['./'+n+'_results'])
+# Built elsewhere: the repository's ldc2.conf leaves out the D runtime.
+with tempfile.TemporaryDirectory() as d:
+    for n,t in src.items():
+        open(d+'/'+n+'_results.d','w').write('module '+n+'_results;\n'+t)
+        subprocess.check_call(['ldc2','-g',n+'_results.d'],cwd=d);subprocess.check_call([d+'/'+n+'_results'])
