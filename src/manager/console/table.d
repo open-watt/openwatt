@@ -49,6 +49,7 @@ nothrow @nogc:
         _columns ~= ColumnDef(header, alignment);
     }
 
+    pragma(inline, false)
     void add_row()
     {
         pad_incomplete_row();
