@@ -158,6 +158,9 @@ nothrow @nogc:
     bool is_root() const pure
         => _root_priority.root == _bridge_id;
 
+    const(TreePort)* root_port() const pure
+        => _root_port;
+
     void set_identity(MACAddress mac, ushort priority, MonoTime now)
     {
         immutable ulong id = bridge_identifier(mac, priority);

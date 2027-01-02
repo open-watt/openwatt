@@ -229,7 +229,7 @@ private:
 
         if (bridge.software_only)
         {
-            log_info(ModuleName, "bridge '", bridge.name[], "': not offloaded, as VLAN filtering and DHCP snooping are done in software");
+            log_info(ModuleName, "bridge '", bridge.name[], "': not offloaded, as VLAN filtering, RSTP and DHCP snooping are done in software");
             return;
         }
 
