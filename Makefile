@@ -396,6 +396,9 @@ ifdef BAREMETAL_DIR
     ifdef BOARD_UPDATE_START
       DFLAGS := $(DFLAGS) -L--defsym=__update_start=$(BOARD_UPDATE_START) -L--defsym=__update_end=$(BOARD_UPDATE_END)
     endif
+    ifdef BOARD_UPDATE_RECORD_START
+      DFLAGS := $(DFLAGS) -L--defsym=__update_record_start=$(BOARD_UPDATE_RECORD_START) -L--defsym=__update_record_end=$(BOARD_UPDATE_RECORD_END)
+    endif
   endif
 
   ifdef BAREMETAL_LD
@@ -507,10 +510,8 @@ ifeq ($(PLATFORM),rtl8720)
 endif
 ifneq ($(filter bk7258 bk7239n,$(PLATFORM)),)
     EXTRA_ARTEFACTS := $(TARGETDIR)/app.bin
-    ifeq ($(PLATFORM),bk7239n)
     ifdef BOARD_UPDATE_START
-        EXTRA_ARTEFACTS := $(EXTRA_ARTEFACTS) $(TARGETDIR)/openwatt.rbl
-    endif
+        EXTRA_ARTEFACTS := $(EXTRA_ARTEFACTS) $(TARGETDIR)/openwatt.$(if $(filter bk7258,$(PLATFORM)),update,rbl)
     endif
 endif
 ifneq ($(filter rp2040 rp2350,$(PLATFORM)),)
@@ -564,6 +565,9 @@ $(TARGETDIR)/app.bin: $(TARGET) $(URT_DIR)/tools/pack_bk7258.py $(BOARD_MAKEFILE
 
 $(TARGETDIR)/openwatt.rbl: $(TARGETDIR)/app.bin tools/pack_bk7239n.py $(BOARD_MAKEFILES)
 	$(BK_PACK_PYTHON) tools/pack_bk7239n.py $< $@ $(BOARD_UPDATE_START) $(BOARD_UPDATE_END)
+
+$(TARGETDIR)/openwatt.update: $(TARGETDIR)/app.bin tools/pack_bk7258_update.py $(BOARD_MAKEFILES)
+	python3 tools/pack_bk7258_update.py $< $@ $(BOARD_UPDATE_START) $(BOARD_UPDATE_END)
 endif
 
 ifeq ($(PLATFORM),ipq4018)
