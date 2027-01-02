@@ -1515,6 +1515,11 @@ void register_object_state_handler(StateSignalHandler handler) nothrow @nogc
     _on_object_state ~= handler;
 }
 
+void unregister_object_state_handler(StateSignalHandler handler) nothrow @nogc
+{
+    _on_object_state.removeFirstSwapLast(handler);
+}
+
 ushort sync_state_alloc(BaseObject channel) nothrow @nogc
 {
     ushort slot;
