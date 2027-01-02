@@ -151,6 +151,15 @@ ModuleRegistration[] collect_modules()
         }
     }
 
+    version (HapAx2)
+    {
+        static if (has!"wifi_radio")
+        {
+            import driver.boards.hap_ax2;
+            result ~= collect_module!(driver.boards.hap_ax2)();
+        }
+    }
+
     version (linux)
     {
         import driver.linux.fdwatch;
