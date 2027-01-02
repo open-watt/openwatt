@@ -20,6 +20,8 @@ version (bridge_rstp)
     import router.iface.bridge_rstp;
 version (bridge_snooping)
     import router.iface.bridge_snooping;
+version (wifi_radio)
+    import router.iface.wifi : WLANBaseInterface;
 
 nothrow @nogc:
 
@@ -1446,6 +1448,10 @@ private struct BridgePortConfig
     bool untagged_egress = true;
 }
 
+// Any wired link down to 20 Mbps is preferred. A radio's rate never settles, and each change would rebuild the tree.
+version (bridge_rstp)
+private enum uint default_wifi_path_cost = 1_000_000;
+
 version (bridge_rstp)
 enum PortChoice : ubyte
 {
@@ -1623,9 +1629,9 @@ nothrow @nogc:
             changed();
         }
 
-        final bool point_to_point() const pure
+        final PortChoice point_to_point() const pure
             => _point_to_point;
-        final void point_to_point(bool value)
+        final void point_to_point(PortChoice value)
         {
             _point_to_point = value;
             mark_set!(typeof(this), "point-to-point")();
@@ -1665,7 +1671,7 @@ private:
         ubyte _tree_number;     // 0 when the tree doesn't include this port
         ubyte _priority = default_port_priority;
         PortChoice _edge;
-        bool _point_to_point = true;
+        PortChoice _point_to_point;
         PortRole _role;
         PortState _state = PortState.forwarding;
         uint _path_cost;
@@ -1692,14 +1698,27 @@ private:
         PortConfig tree_config()
         {
             PortConfig config;
+            bool is_ap;
+            uint wifi_cost;
+            version (wifi_radio)
+            {
+                if (auto wlan = dyn_cast!WLANBaseInterface(_iface.get))
+                {
+                    is_ap = wlan.is_ap;
+                    wifi_cost = default_wifi_path_cost;
+                }
+            }
             if (_path_cost)
                 config.path_cost = _path_cost;
+            else if (wifi_cost)
+                config.path_cost = wifi_cost;
             else if (ulong speed = _iface.tx_link_speed)
                 config.path_cost = default_path_cost(speed);
             config.priority = _priority;
-            config.edge = _edge == PortChoice.yes;
+            // Most access points only serve hosts. One with bridges behind it has them share its air.
+            config.edge = _edge == PortChoice.yes || (is_ap && _edge == PortChoice.detect);
             config.auto_edge = _edge == PortChoice.detect;
-            config.point_to_point = _point_to_point;
+            config.point_to_point = _point_to_point == PortChoice.yes || (!is_ap && _point_to_point == PortChoice.detect);
             return config;
         }
 
@@ -2477,6 +2496,41 @@ unittest
         foreach (leg; legs)
             leg.destroy();
         master.destroy();
+    }
+    version (bridge_rstp) version (wifi_radio)
+    {
+        final class TestWlan(bool ap) : WLANBaseInterface
+        {
+            enum type_name = ap ? "bridge-test-ap" : "bridge-test-wlan";
+        nothrow @nogc:
+
+            ~this() {}
+            this(CID id, ObjectFlags flags = ObjectFlags.none)
+            {
+                super(collection_type_info!(typeof(this)), id, flags, ap);
+            }
+
+            override int wire_send(const(ubyte)[])
+                => -1;
+        }
+
+        void check_defaults(bool ap)()
+        {
+            auto wlan = Collection!(TestWlan!ap)().create("bridge-test-radio");
+            auto wlan_port = Collection!BridgePort().alloc("bridge-test-radio-port");
+            assert(wlan_port.interface_name(wlan.name[]) is null);
+            PortConfig config = wlan_port.tree_config;
+            assert(config.path_cost == 1_000_000 && config.edge == ap && config.auto_edge && config.point_to_point == !ap);
+            wlan_port.edge = PortChoice.no;
+            wlan_port.point_to_point = PortChoice.yes;
+            assert(wlan_port.path_cost(5) is null);
+            config = wlan_port.tree_config;
+            assert(config.path_cost == 5 && !config.edge && !config.auto_edge && config.point_to_point);
+            free(wlan_port);
+            wlan.destroy();
+        }
+        check_defaults!true();
+        check_defaults!false();
     }
     member.destroy();
 }
