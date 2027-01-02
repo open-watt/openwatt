@@ -110,7 +110,7 @@ protected:
         auto result = super.startup();
         if (result != CompletionStatus.complete)
             return result;
-        take_parent_limits();
+        take_parent_capacity();
         if (!_subscribed)
         {
             if (auto station = dyn_cast!EthernetStation(_interface.get))
@@ -135,15 +135,6 @@ protected:
     {
         const(BaseInterface) i = _interface.get;
         return i && i.link_up;
-    }
-
-    override void online()
-    {
-        super.online();
-
-        // later changes arrive by push from the parent's set_link_speed
-        if (BaseInterface i = _interface)
-            set_link_speed(i.tx_link_speed, i.rx_link_speed);
     }
 
     override const(char)[] apply_mac(ref MACAddress value)
@@ -197,6 +188,12 @@ package:
     const(char)[] parent_name() const pure
         => _interface.name[];
 
+    void take_parent_capacity()
+    {
+        set_l2mtu(inside_tag(_interface.l2mtu), inside_tag(_interface.max_l2mtu));
+        set_link_speed(_interface.tx_link_speed, _interface.rx_link_speed);
+    }
+
     final void vlan_incoming(Packet* packet)
     {
         assert(packet.vid == _vlan, "received packet for wrong vlan!");
@@ -219,10 +216,6 @@ private:
     ushort inside_tag(ushort size) const pure
         => on_ethernet && size != ushort.max ? cast(ushort)(size - 4) : size;
 
-    // a parent settles its capacity as it comes up (a CPC handshake, a renegotiation), so it is taken again then
-    void take_parent_limits()
-        => set_l2mtu(inside_tag(_interface.l2mtu), inside_tag(_interface.max_l2mtu));
-
     void adopt_parent_mac(EthernetStation station)
     {
         if (mac == station.mac)
@@ -242,8 +235,6 @@ private:
     {
         if (signal == StateSignal.destroyed)
             restart();
-        else if (signal == StateSignal.online)
-            take_parent_limits();
         else if (running && (signal == StateSignal.link_up || signal == StateSignal.link_down))
             set_link(signal == StateSignal.link_up);
     }
