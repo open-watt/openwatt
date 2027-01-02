@@ -316,10 +316,12 @@
     <DCompile Include="src\protocol\tesla\twc.d" />
     <DCompile Include="src\protocol\tesla\vehicle_codec.d" />
     <DCompile Include="src\protocol\tesla\vehicle_crypto.d" />
+    <DCompile Include="src\protocol\tesla\vehicle_current.d" />
     <DCompile Include="src\protocol\tesla\vehicle_device.d" />
     <DCompile Include="src\protocol\tesla\vehicle_retry.d" />
     <DCompile Include="src\protocol\tesla\vehicle_scanner.d" />
     <DCompile Include="src\protocol\tesla\vehicle_session.d" />
+    <DCompile Include="src\protocol\tesla\vehicle_telemetry.d" />
     <DCompile Include="src\protocol\tls\certificate.d" />
     <DCompile Include="src\protocol\tls\package.d" />
     <DCompile Include="src\protocol\tls\stream.d" />

@@ -67,6 +67,11 @@ void run_allocator(Device energy_device, ControlRegistry registry, ref Planner p
             record_decision(energy_device, p, "no actuator element", float.nan, now, null, ctl);
             continue;
         }
+        if (!ctl.can_drive)
+        {
+            record_decision(energy_device, p, "setpoint is read-only", float.nan, now, null, ctl);
+            continue;
+        }
         if (control_already_driven(driven, ctl))
         {
             record_decision(energy_device, p, "shadowed by higher-tier policy", float.nan, now, null, ctl);
@@ -607,7 +612,7 @@ bool setpoint_already(ref const Control ctl, VarQuantity target)
 
 float release_control(ref Control ctl, SysTime now, MonoTime mt)
 {
-    if (ctl.setpoint_e is null && ctl.enable_e is null)
+    if (!ctl.can_drive)
     {
         ctl.current_setpoint = float.nan;
         return float.nan;
@@ -698,4 +703,64 @@ void record_decision(Device energy_device, Policy p, const(char)[] reason, float
         put(DecisionField.path_voltage, ctx.path.voltage);
         put(DecisionField.limiting_link, (ctx.path.limiting_link ? ctx.path.limiting_link.id[] : "").make_string());
     }
+}
+
+
+unittest
+{
+    import manager.series : register_value_format;
+
+    DeviceTable devices;
+    Device energy_device = devices.create("allocator-energy").device;
+    scope(exit) free(energy_device);
+
+    Appliance car = Collection!Appliance().alloc("allocator-car");
+    Collection!Appliance().add(car);
+    Policy policy = Collection!Policy().alloc("allocator-policy");
+    Collection!Policy().add(policy);
+    scope(exit)
+    {
+        policy.destroy();
+        Collection!Policy().update_all();
+        Collection!Appliance().remove(car);
+        free(car);
+    }
+    assert(policy.target("allocator-car") is null && policy.goal("soc(80)") is null);
+    while (!policy.running)
+        Collection!Policy().update_all();
+
+    Element setpoint, maximum, enable;
+    setpoint.format = register_value_format!float();
+    maximum.format = register_value_format!float();
+    enable.format = register_value_format!bool();
+    maximum.value(16.0f);
+
+    ControlRegistry registry = alloc!ControlRegistry();
+    scope(exit) free(registry);
+    Control added;
+    added.setpoint_e = &setpoint;
+    added.max_e = &maximum;
+    added.enable_e = &enable;
+    registry.by_owner.replace(car.id, added.move);
+    Control* ctl = registry.lookup(car);
+
+    Planner planner;
+    Islands islands;
+    TopologyGraph graph;
+    void allocate(Access access, bool driven)
+    {
+        setpoint.value(32.0f);
+        enable.value(false);
+        setpoint.access = access;
+        run_allocator(energy_device, registry, planner, islands, graph);
+        assert(setpoint.normalised_value() == (driven ? 16 : 32));
+        assert(enable.value.asBool == driven);
+        assert((ctl.current_setpoint == 16) == driven);
+        assert((energy_device.find_element("allocation.allocator-policy.reason").text_value == "setpoint is read-only") == !driven);
+    }
+    allocate(Access.read, false);
+    allocate(Access.none, false);
+    allocate(Access.read_write, true);
+    allocate(Access.read, false);
+    allocate(Access.read_write, true);
 }
