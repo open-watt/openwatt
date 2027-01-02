@@ -16,6 +16,7 @@ import manager.component;
 
 import manager.sample.codec : Encoding;
 import manager.config;
+import manager.const_table;
 import manager.device;
 import manager.element;
 import manager.sample : find_enum_info, register_desc, register_enum_info, SampleDesc;
@@ -1744,7 +1745,7 @@ const(KnownElementTemplate)* find_known_element(const(char)[] template_, const(c
     {
         if (template_ != known.name)
             continue;
-        foreach (ref e; known.elements)
+        foreach (ref e; known.elements[])
         {
             if (id == e.id())
                 return &e;
@@ -1913,42 +1914,42 @@ template make_element_template(string id, string units, string name, string desc
 private struct KnownElements
 {
     string name;
-    immutable(KnownElementTemplate)[] elements;
+    ConstTable!(immutable KnownElementTemplate) elements;
 }
 
-__gshared immutable KnownElements[] g_well_known_elements = [
-    KnownElements("DeviceInfo", g_DeviceInfo_elements),
-    KnownElements("DeviceStatus", g_DeviceStatus_elements),
-    KnownElements("Network", g_Network_elements),
-    KnownElements("Modbus", g_Modbus_elements),
-    KnownElements("Ethernet", g_Ethernet_elements),
-    KnownElements("Wifi", g_Wifi_elements),
-    KnownElements("Cellular", g_Cellular_elements),
-    KnownElements("Zigbee", g_Zigbee_elements),
-    KnownElements("EnergyMeter", g_EnergyMeter_elements),
-    KnownElements("Battery", g_Battery_elements),
-    KnownElements("BatteryConfig", g_BatteryConfig_elements),
-    KnownElements("Solar", g_Solar_elements),
-    KnownElements("SolarConfig", g_SolarConfig_elements),
-    KnownElements("Inverter", g_Inverter_elements),
-    KnownElements("InverterConfig", g_InverterConfig_elements),
-    KnownElements("EVSE", g_EVSE_elements),
-    KnownElements("Port", g_Port_elements),
-    KnownElements("Vehicle", g_Vehicle_elements),
-    KnownElements("WaterHeater", g_WaterHeater_elements),
-    KnownElements("PowerControl", g_PowerControl_elements),
-    KnownElements("Switch", g_Switch_elements),
-    KnownElements("Light", g_Light_elements),
-    KnownElements("Button", g_Button_elements),
-    KnownElements("ContactSensor", g_ContactSensor_elements),
-    KnownElements("ModbusConfig", g_ModbusConfig_elements),
-    KnownElements("EthernetConfig", g_EthernetConfig_elements),
-    KnownElements("WifiConfig", g_WifiConfig_elements),
-    KnownElements("CellularConfig", g_CellularConfig_elements),
-    KnownElements("ZigbeeConfig", g_ZigbeeConfig_elements),
-];
+__gshared immutable g_well_known_elements = fixed_array([
+    KnownElements("DeviceInfo", const_table!g_DeviceInfo_elements),
+    KnownElements("DeviceStatus", const_table!g_DeviceStatus_elements),
+    KnownElements("Network", const_table!g_Network_elements),
+    KnownElements("Modbus", const_table!g_Modbus_elements),
+    KnownElements("Ethernet", const_table!g_Ethernet_elements),
+    KnownElements("Wifi", const_table!g_Wifi_elements),
+    KnownElements("Cellular", const_table!g_Cellular_elements),
+    KnownElements("Zigbee", const_table!g_Zigbee_elements),
+    KnownElements("EnergyMeter", const_table!g_EnergyMeter_elements),
+    KnownElements("Battery", const_table!g_Battery_elements),
+    KnownElements("BatteryConfig", const_table!g_BatteryConfig_elements),
+    KnownElements("Solar", const_table!g_Solar_elements),
+    KnownElements("SolarConfig", const_table!g_SolarConfig_elements),
+    KnownElements("Inverter", const_table!g_Inverter_elements),
+    KnownElements("InverterConfig", const_table!g_InverterConfig_elements),
+    KnownElements("EVSE", const_table!g_EVSE_elements),
+    KnownElements("Port", const_table!g_Port_elements),
+    KnownElements("Vehicle", const_table!g_Vehicle_elements),
+    KnownElements("WaterHeater", const_table!g_WaterHeater_elements),
+    KnownElements("PowerControl", const_table!g_PowerControl_elements),
+    KnownElements("Switch", const_table!g_Switch_elements),
+    KnownElements("Light", const_table!g_Light_elements),
+    KnownElements("Button", const_table!g_Button_elements),
+    KnownElements("ContactSensor", const_table!g_ContactSensor_elements),
+    KnownElements("ModbusConfig", const_table!g_ModbusConfig_elements),
+    KnownElements("EthernetConfig", const_table!g_EthernetConfig_elements),
+    KnownElements("WifiConfig", const_table!g_WifiConfig_elements),
+    KnownElements("CellularConfig", const_table!g_CellularConfig_elements),
+    KnownElements("ZigbeeConfig", const_table!g_ZigbeeConfig_elements),
+]);
 
-__gshared immutable KnownElementTemplate[] g_DeviceInfo_elements = [
+__gshared immutable g_DeviceInfo_elements = fixed_array([
     make_element_template!("type", null, "Device Type", "Device category", Frequency.constant),
     make_element_template!("name", null, "Device Name", "Device display name", Frequency.constant),
     make_element_template!("manufacturer_name", null, "Manufacturer", "Manufacturer display name", Frequency.constant),
@@ -1963,59 +1964,59 @@ __gshared immutable KnownElementTemplate[] g_DeviceInfo_elements = [
     make_element_template!("software_version", null, "Software Version", null, Frequency.constant),
     make_element_template!("app_ver", null, "Application Version", "Zigbee application version", Frequency.constant),
     make_element_template!("zcl_ver", null, "ZCL Version", "Zigbee ZCL version", Frequency.constant),
-];
+]);
 
-__gshared immutable KnownElementTemplate[] g_DeviceStatus_elements = [
+__gshared immutable g_DeviceStatus_elements = fixed_array([
     make_element_template!("time", "systime", "Current Time", null, Frequency.high),
     make_element_template!("up_time", "s", "Uptime", null, Frequency.high),
     make_element_template!("running_time", "s", "Running Time", "Total Running Time", Frequency.high),
     make_element_template!("running_time_with_load", "s", "Running Time With Load", "Running time under load", Frequency.high),
-];
+]);
 
-__gshared immutable KnownElementTemplate[] g_Network_elements = [
+__gshared immutable g_Network_elements = fixed_array([
     make_element_template!("mode", null, "Network Mode", "Active network mode/type", Frequency.high),
-];
+]);
 
-__gshared immutable KnownElementTemplate[] g_Modbus_elements = [
+__gshared immutable g_Modbus_elements = fixed_array([
     make_element_template!("status", null, "Connection Status", null, Frequency.high),
     make_element_template!("variant", null, "Protocol Variant", "rtu, tcp, or ascii", Frequency.constant),
     make_element_template!("address", null, "Device Address", "Modbus slave/unit address", Frequency.constant),
-];
+]);
 
-__gshared immutable KnownElementTemplate[] g_Ethernet_elements = [
+__gshared immutable g_Ethernet_elements = fixed_array([
     make_element_template!("status", null, "Connection Status", null, Frequency.high),
     make_element_template!("link_speed", "Mbps", "Link Speed", null, Frequency.high),
     make_element_template!("mac_address", null, "MAC Address", null, Frequency.low),
     make_element_template!("ip_address", null, "IP Address", null, Frequency.medium),
     make_element_template!("gateway", null, "Default Gateway", null, Frequency.medium),
-];
+]);
 
-__gshared immutable KnownElementTemplate[] g_Wifi_elements = [
+__gshared immutable g_Wifi_elements = fixed_array([
     make_element_template!("status", null, "Connection Status", null, Frequency.high),
     make_element_template!("ssid", null, "SSID", "Connected network SSID", Frequency.high),
     make_element_template!("rssi", "dBm", "Signal Strength", null, Frequency.high),
     make_element_template!("bssid", null, "BSSID", "Connected AP MAC address", Frequency.high),
     make_element_template!("channel", null, "Channel", "Wi-Fi channel", Frequency.high),
-];
+]);
 
-__gshared immutable KnownElementTemplate[] g_Cellular_elements = [
+__gshared immutable g_Cellular_elements = fixed_array([
     make_element_template!("status", null, "Connection Status", null, Frequency.high),
     make_element_template!("signal_strength", "dBm", "Signal Strength", null, Frequency.realtime),
     make_element_template!("operator", null, "Network Operator", null, Frequency.low),
     make_element_template!("imei", null, "Device IMEI", null, Frequency.low),
     make_element_template!("iccid", null, "SIM ICCID", "ID of GPRS/4G module", Frequency.low),
     make_element_template!("ip_address", null, "IP Address", null, Frequency.medium),
-];
+]);
 
-__gshared immutable KnownElementTemplate[] g_Zigbee_elements = [
+__gshared immutable g_Zigbee_elements = fixed_array([
     make_element_template!("status", null, "Connection Status", null, Frequency.high),
     make_element_template!("rssi", "dBm", "Received Signal Power", null, Frequency.realtime),
     make_element_template!("lqi", null, "Link Quality Index", null, Frequency.realtime),
     make_element_template!("eui", null, "EUI64", "MAC address", Frequency.low),
     make_element_template!("address", null, "Network Address", null, Frequency.medium),
-];
+]);
 
-__gshared immutable KnownElementTemplate[] g_EnergyMeter_elements = [
+__gshared immutable g_EnergyMeter_elements = fixed_array([
     make_element_template!("type", "CircuitType", "Meter Type", "Circuit type of energy meter", Frequency.constant),
     make_element_template!("voltage", "V", "Voltage", "Line voltage", Frequency.realtime),
     make_element_template!("voltage1", "V", "Voltage 1", "Phase A Voltage", Frequency.realtime),
@@ -2132,9 +2133,9 @@ __gshared immutable KnownElementTemplate[] g_EnergyMeter_elements = [
     make_element_template!("max_import_demand", "W", "Maximum Import Demand", "Maximum import active power demand", Frequency.medium),
     make_element_template!("max_export_demand", "W", "Maximum Export Demand", "Maximum export active power demand", Frequency.medium),
     make_element_template!("min_demand", "W", "Minimum Demand", "Minimum active power demand", Frequency.medium),
-];
+]);
 
-__gshared immutable KnownElementTemplate[] g_Battery_elements = [
+__gshared immutable g_Battery_elements = fixed_array([
     make_element_template!("soc", "%", "State of Charge", null, Frequency.high),
     make_element_template!("soh", "%", "State of Health", null, Frequency.low),
 //    make_element_template!("mode", "BatteryMode", "Battery Mode", "Current battery operating mode", Frequency.high), // TODO: move enum and hook up
@@ -2157,9 +2158,9 @@ __gshared immutable KnownElementTemplate[] g_Battery_elements = [
 //    make_element_template!("protection_flag", "Bitfield", "Protection Flags", "Battery protection flags", Frequency.high),
 //    make_element_template!("status_fault_flag", "Bitfield", "Status/Fault Flags", "Battery status/fault flags", Frequency.high),
 //    make_element_template!("balance_status", "Bitfield", "Cell Balance Status", "Battery cell balance status", Frequency.high),
-];
+]);
 
-__gshared immutable KnownElementTemplate[] g_BatteryConfig_elements = [
+__gshared immutable g_BatteryConfig_elements = fixed_array([
     make_element_template!("topology", null, "Battery Topology", "Battery arrangement description", Frequency.constant),
     make_element_template!("pack_count", null, "Pack Count", "Number of battery packs/modules", Frequency.constant),
     make_element_template!("packs_series", null, "Packs in Series", "Number of battery packs in series", Frequency.constant),
@@ -2184,16 +2185,16 @@ __gshared immutable KnownElementTemplate[] g_BatteryConfig_elements = [
     make_element_template!("temp_max_charge", "°C", "Max Charging Temperature", "Maximum allowable charging temperature", Frequency.constant),
     make_element_template!("temp_min_discharge", "°C", "Min Discharging Temperature", "Minimum allowable discharging temperature", Frequency.constant),
     make_element_template!("temp_max_discharge", "°C", "Max Discharging Temperature", "Maximum allowable discharging temperature", Frequency.constant),
-];
+]);
 
-__gshared immutable KnownElementTemplate[] g_Solar_elements = [
+__gshared immutable g_Solar_elements = fixed_array([
 //    make_element_template!("state", "PVState", "PV State", "Current solar PV state", Frequency.high), // TODO: move enum and hook up
 //    make_element_template!("mode", "PVModes", "Operating Mode", "Current solar PV operating mode", Frequency.high), // TODO: move enum and hook up
     make_element_template!("temp", "°C", "Temperature", "Panel/module temperature", Frequency.low),
     make_element_template!("efficiency", "%", "Efficiency", "MPPT/conversion efficiency", Frequency.medium),
-];
+]);
 
-__gshared immutable KnownElementTemplate[] g_SolarConfig_elements = [
+__gshared immutable g_SolarConfig_elements = fixed_array([
     make_element_template!("panel_count", null, "Panel Count", "Total number of panels in the array", Frequency.constant),
     make_element_template!("string_count", null, "String Count", "Number of strings in the array", Frequency.constant),
     make_element_template!("topology", null, "Array Topology", "Array arrangement description", Frequency.constant),
@@ -2204,9 +2205,9 @@ __gshared immutable KnownElementTemplate[] g_SolarConfig_elements = [
     make_element_template!("current_sc", "A", "Short Circuit Current", null, Frequency.constant),
     make_element_template!("temp_coeff_power", "%/°C", "Temperature Coefficient of Power", null, Frequency.constant),
     make_element_template!("temp_coeff_voltage", "V/°C", "Temperature Coefficient of Voltage", null, Frequency.constant),
-];
+]);
 
-__gshared immutable KnownElementTemplate[] g_Inverter_elements = [
+__gshared immutable g_Inverter_elements = fixed_array([
     make_element_template!("state", null, "Inverter State", "Operating state", Frequency.high),
     make_element_template!("events", null, "Event Flags", "Active fault/event flags (bitfield)", Frequency.high),
 //    make_element_template!("mode", "???", "Inverter Mode", "Current inverter operating mode", Frequency.high),
@@ -2217,9 +2218,9 @@ __gshared immutable KnownElementTemplate[] g_Inverter_elements = [
     make_element_template!("rated_power", "W", "Rated Power", "Inverter rated output power", Frequency.constant),
     make_element_template!("efficiency", "%", "Efficiency", "Current conversion efficiency", Frequency.high),
     make_element_template!("bus_voltage", "V", "DC Bus Voltage", null, Frequency.realtime),
-];
+]);
 
-__gshared immutable KnownElementTemplate[] g_InverterConfig_elements = [
+__gshared immutable g_InverterConfig_elements = fixed_array([
     make_element_template!("rated_power", "W", "Rated Power", "Rated active power output", Frequency.constant),
     make_element_template!("rated_apparent", "VA", "Rated Apparent Power", "Rated apparent power output", Frequency.constant),
     make_element_template!("rated_current", "A", "Rated Current", "Rated AC current", Frequency.constant),
@@ -2231,17 +2232,17 @@ __gshared immutable KnownElementTemplate[] g_InverterConfig_elements = [
     make_element_template!("voltage_min", "V", "Minimum Voltage", "Minimum operational AC line voltage", Frequency.constant),
     make_element_template!("voltage_max", "V", "Maximum Voltage", "Maximum operational AC line voltage", Frequency.constant),
     make_element_template!("intentional_islanding", null, "Intentional Islanding Modes", "Bitfield of supported intentional islanding categories", Frequency.constant),
-];
+]);
 
-__gshared immutable KnownElementTemplate[] g_EVSE_elements = [
+__gshared immutable g_EVSE_elements = fixed_array([
 //    make_element_template!("state", "J1772PilotState", "EVSE State", "Current J1772 pilot state", Frequency.high), // TODO: ...
 //    make_element_template!("error", "Bitfield", "Error Flags", "EVSE error flags", Frequency.high),
     make_element_template!("connected", "Boolean", "Vehicle Connected", null, Frequency.medium),
     make_element_template!("session_energy", "Wh", "Session Energy", "Energy delivered in current charging session", Frequency.low),
     make_element_template!("lifetime_energy", "Wh", "Lifetime Energy", "Total energy delivered by the EVSE", Frequency.low),
-];
+]);
 
-__gshared immutable KnownElementTemplate[] g_Port_elements = [
+__gshared immutable g_Port_elements = fixed_array([
     make_element_template!("role", null, "Port Role", "Stable electrical terminal role", Frequency.constant),
     make_element_template!("flow", null, "Flow Domain", "consume | supply | bidirectional", Frequency.constant),
     make_element_template!("circuit", null, "Circuit", "Connected circuit name", Frequency.high),
@@ -2249,16 +2250,16 @@ __gshared immutable KnownElementTemplate[] g_Port_elements = [
     make_element_template!("closed", "Boolean", "Closed", "Electrical continuity state", Frequency.high),
     make_element_template!("phase", null, "Meter Phase", "Per-phase meter slot", Frequency.constant),
     make_element_template!("meter_sign", null, "Meter Sign", "normal | inverted", Frequency.constant),
-];
+]);
 
-__gshared immutable KnownElementTemplate[] g_Vehicle_elements = [
+__gshared immutable g_Vehicle_elements = fixed_array([
     make_element_template!("vin", null, "Vehicle Identification Number", null, Frequency.constant),
     make_element_template!("soc", "%", "State of Charge", null, Frequency.medium),
     make_element_template!("range", "km", "Remaining Range", null, Frequency.medium),
     make_element_template!("battery_capacity", "kWh", "Battery Capacity", null, Frequency.constant),
-];
+]);
 
-__gshared immutable KnownElementTemplate[] g_PowerControl_elements = [
+__gshared immutable g_PowerControl_elements = fixed_array([
     make_element_template!("kind", null, "Control Kind", "autonomous | discrete | continuous | staged", Frequency.constant),
     make_element_template!("direction", null, "Direction", "consume | produce | bidirectional", Frequency.constant),
     make_element_template!("unit", null, "Setpoint Unit", "A | W | percent | nameplate_fraction", Frequency.constant),
@@ -2274,9 +2275,9 @@ __gshared immutable KnownElementTemplate[] g_PowerControl_elements = [
     make_element_template!("ramp_rate", null, "Ramp Rate", "Maximum rate of setpoint change in `unit`/s", Frequency.constant),
     make_element_template!("command_latency", "s", "Command Latency", "Typical command-to-effect lag (informational)", Frequency.constant),
     make_element_template!("autonomous_mode", null, "Autonomous Mode", "track_meter | schedule | weather | unknown (when kind=autonomous)", Frequency.constant),
-];
+]);
 
-__gshared immutable KnownElementTemplate[] g_WaterHeater_elements = [
+__gshared immutable g_WaterHeater_elements = fixed_array([
     make_element_template!("temperature", "°C", "Temperature", "Current water temperature", Frequency.high),
     make_element_template!("target_temperature", "°C", "Target Temperature", "Normal heating setpoint", Frequency.high),
     make_element_template!("min_temperature", "°C", "Min Temperature", "Comfort floor for hot water availability", Frequency.constant),
@@ -2284,9 +2285,9 @@ __gshared immutable KnownElementTemplate[] g_WaterHeater_elements = [
     make_element_template!("state", null, "Heater State", "Heating/idle/error", Frequency.high),
     make_element_template!("mode", null, "Operating Mode", "Normal/vacation/boost/etc", Frequency.constant),
     make_element_template!("volume", "L", "Tank Volume", "Tank capacity (informational)", Frequency.constant),
-];
+]);
 
-__gshared immutable KnownElementTemplate[] g_Switch_elements = [
+__gshared immutable g_Switch_elements = fixed_array([
     make_element_template!("switch", "Boolean", "Switch State", null, Frequency.realtime),
     make_element_template!("type", null, "Switch Type", "Load hint: light | outlet | power | fan", Frequency.constant),
     make_element_template!("timer", "s", "Timer", "Timer value", Frequency.high),
@@ -2298,9 +2299,9 @@ __gshared immutable KnownElementTemplate[] g_Switch_elements = [
     make_element_template!("max_cycles_per_hour", "Count", "Max Cycles per Hour", "Cap on on-off cycles per hour (relay-protection)", Frequency.constant),
     make_element_template!("command_latency", "s", "Command Latency", "Typical command-to-effect lag (informational)", Frequency.constant),
     make_element_template!("can_disable", "Boolean", "Can Disable", "False for switches that accept commands but cannot be cleanly turned off", Frequency.constant),
-];
+]);
 
-__gshared immutable KnownElementTemplate[] g_Light_elements = g_Switch_elements ~ [
+__gshared immutable KnownElementTemplate[g_Switch_elements.length + 10] g_Light_elements = g_Switch_elements ~ [
     make_element_template!("level", "%", "Level", "Brightness", Frequency.realtime),
     make_element_template!("cct", "K", "Colour Temperature", null, Frequency.realtime),
     make_element_template!("min_cct", "K", "Min Colour Temperature", null, Frequency.constant),
@@ -2313,49 +2314,48 @@ __gshared immutable KnownElementTemplate[] g_Light_elements = g_Switch_elements 
     make_element_template!("pulse", "Boolean", "Pulse", "Each write briefly inverts a steady output", Frequency.realtime),
 ];
 
-__gshared immutable KnownElementTemplate[] g_Button_elements = [
+__gshared immutable g_Button_elements = fixed_array([
     make_element_template!("mode", null, "Button Mode", "momentary | latching", Frequency.constant),
     make_element_template!("state", "Boolean", "Button State", "Pressed, or the switch position", Frequency.realtime),
     make_element_template!("event", null, "Button Event", "click | double | triple | hold | release", Frequency.realtime),
-];
+]);
 
-__gshared immutable KnownElementTemplate[] g_ContactSensor_elements = [
+__gshared immutable g_ContactSensor_elements = fixed_array([
     make_element_template!("open", "Boolean", "Open State", "Open/closed state of the sensor", Frequency.realtime),
     make_element_template!("alarm", "Boolean", "Alarm Status", "Alarm status of the sensor", Frequency.realtime),
     make_element_template!("tamper", "Boolean", "Tamper Detection", "Tamper detection status", Frequency.high),
-];
+]);
 
-__gshared immutable KnownElementTemplate[] g_ModbusConfig_elements = [
+__gshared immutable g_ModbusConfig_elements = fixed_array([
     make_element_template!("address", null, "Modbus Address", "Modbus slave address (1-247)", Frequency.configuration),
     make_element_template!("baud_rate", null, "Baud Rate", "Serial baud rate", Frequency.configuration),
     make_element_template!("parity", null, "Parity", "Serial parity setting", Frequency.configuration),
     make_element_template!("stop_bits", null, "Stop Bits", "Number of stop bits", Frequency.configuration),
-];
+]);
 
-__gshared immutable KnownElementTemplate[] g_EthernetConfig_elements = [
+__gshared immutable g_EthernetConfig_elements = fixed_array([
     make_element_template!("dhcp_enabled", "Boolean", "DHCP Enabled", "DHCP enable/disable", Frequency.configuration),
     make_element_template!("ip_address", null, "IP Address", "Static IPv4 address", Frequency.configuration),
     make_element_template!("gateway", null, "Default Gateway", "Default gateway", Frequency.configuration),
     make_element_template!("dns_primary", null, "Primary DNS Server", "Primary DNS server address", Frequency.configuration),
     make_element_template!("dns_secondary", null, "Secondary DNS Server", "Secondary DNS server address", Frequency.configuration),
     make_element_template!("hostname", null, "Hostname", "Device hostname", Frequency.configuration),
-];
+]);
 
-__gshared immutable KnownElementTemplate[] g_WifiConfig_elements = [
+__gshared immutable g_WifiConfig_elements = fixed_array([
     make_element_template!("ssid", null, "SSID", "Target network SSID", Frequency.configuration),
     make_element_template!("password", null, "Password", "Wi-Fi password/key", Frequency.configuration),
     make_element_template!("security", null, "Security Mode", "Wi-Fi security mode", Frequency.configuration),
     make_element_template!("dhcp_enabled", "Boolean", "DHCP Enabled", "DHCP enable/disable", Frequency.configuration),
     make_element_template!("ip_address", null, "IP Address", "Static IPv4 address", Frequency.configuration),
     make_element_template!("gateway", null, "Default Gateway", "Default gateway", Frequency.configuration),
-];
+]);
 
-__gshared immutable KnownElementTemplate[] g_CellularConfig_elements = [
+__gshared immutable g_CellularConfig_elements = fixed_array([
     make_element_template!("apn", null, "APN", "Access point name", Frequency.configuration),
     make_element_template!("username", null, "Username", "APN username", Frequency.configuration),
     make_element_template!("password", null, "Password", "APN password", Frequency.configuration),
     make_element_template!("pin", null, "SIM PIN", "SIM PIN code", Frequency.configuration),
-];
+]);
 
-__gshared immutable KnownElementTemplate[] g_ZigbeeConfig_elements = [
-];
+__gshared immutable KnownElementTemplate[0] g_ZigbeeConfig_elements = [];

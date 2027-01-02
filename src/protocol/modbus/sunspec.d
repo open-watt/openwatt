@@ -19,6 +19,7 @@ import manager.base;
 import manager.binding;
 import manager.collection;
 import manager.component;
+import manager.const_table;
 import manager.device;
 import manager.element;
 import manager.plugin;
@@ -137,31 +138,31 @@ private struct RepeatBlock
     ushort first_offset;                   // .d offset where the first instance starts
     ushort stride;                         // words per instance
     string path_prefix;                    // e.g. "solar.mppt" with instance index appended
-    immutable(ComponentDef)[] components;  // paths RELATIVE to the per-instance root
-    immutable(FieldDef)[] fields;          // offsets are WITHIN the instance; scale_off is the model's .d
+    ConstTable!(immutable ComponentDef) components;  // paths RELATIVE to the per-instance root
+    ConstTable!(immutable FieldDef) fields;          // offsets are WITHIN the instance; scale_off is the model's .d
 }
 
 private struct ModelMapping
 {
     ushort model_id;
     string device_type;  // value for DeviceInfo.type (single device_type per binding)
-    immutable(ComponentDef)[] components;
-    immutable(FieldDef)[] fields;
+    ConstTable!(immutable ComponentDef) components;
+    ConstTable!(immutable FieldDef) fields;
     RepeatBlock repeat;  // empty if model has no repeating section
 }
 
 
 // Model 1: Common
 
-private immutable ComponentDef[] m1_components = [
+private immutable m1_components = fixed_array([
     ComponentDef("info", "DeviceInfo", null),
-];
-private immutable FieldDef[] m1_fields = [
+]);
+private immutable m1_fields = fixed_array([
     FieldDef(0, "manufacturer_name", null,  0, -1, FieldType.str_, 16, Frequency.constant),
     FieldDef(0, "model_name",        null, 16, -1, FieldType.str_, 16, Frequency.constant),
     FieldDef(0, "firmware_version",  null, 40, -1, FieldType.str_,  8, Frequency.constant),
     FieldDef(0, "serial_number",     null, 48, -1, FieldType.str_, 16, Frequency.constant),
-];
+]);
 
 // Models 101/102/103: Inverter (integer with scale factors).
 //
@@ -176,43 +177,43 @@ private immutable FieldDef[] m1_fields = [
 // coexisting CT (model 201/203) is the property-gateway export meter and is placed
 // at inverter.export_meter below, not here.
 
-private immutable ComponentDef[] inverter_components_single = [
+private immutable inverter_components_single = fixed_array([
     ComponentDef("inverter",             "Inverter",    null),
     ComponentDef("solar",                "Port",        null),
     ComponentDef("solar.meter",          "EnergyMeter", "dc"),
     ComponentDef("grid",                 "Port",        null),
     ComponentDef("grid.meter",           "EnergyMeter", "single-phase"),
-];
-private immutable ComponentDef[] inverter_components_three = [
+]);
+private immutable inverter_components_three = fixed_array([
     ComponentDef("inverter",             "Inverter",    null),
     ComponentDef("solar",                "Port",        null),
     ComponentDef("solar.meter",          "EnergyMeter", "dc"),
     ComponentDef("grid",                 "Port",        null),
     ComponentDef("grid.meter",           "EnergyMeter", "three-phase"),
-];
-private immutable ComponentDef[] inverter_components_split = [
+]);
+private immutable inverter_components_split = fixed_array([
     ComponentDef("inverter",             "Inverter",    null),
     ComponentDef("solar",                "Port",        null),
     ComponentDef("solar.meter",          "EnergyMeter", "dc"),
     ComponentDef("grid",                 "Port",        null),
     ComponentDef("grid.meter",           "EnergyMeter", "split-phase"),
-];
-private immutable ComponentDef[] inverter_components_single_mppt = [
+]);
+private immutable inverter_components_single_mppt = fixed_array([
     ComponentDef("inverter",             "Inverter",    null),
     ComponentDef("solar",                "Solar",       null),
     ComponentDef("solar.meter",          "EnergyMeter", "dc"),
     ComponentDef("grid",                 "Port",        null),
     ComponentDef("grid.meter",           "EnergyMeter", "single-phase"),
-];
-private immutable ComponentDef[] inverter_components_three_mppt = [
+]);
+private immutable inverter_components_three_mppt = fixed_array([
     ComponentDef("inverter",             "Inverter",    null),
     ComponentDef("solar",                "Solar",       null),
     ComponentDef("solar.meter",          "EnergyMeter", "dc"),
     ComponentDef("grid",                 "Port",        null),
     ComponentDef("grid.meter",           "EnergyMeter", "three-phase"),
-];
+]);
 
-private immutable FieldDef[] m101_fields = [
+private immutable m101_fields = fixed_array([
     // AC output -> grid.meter
     FieldDef(4, "current",        "A",     0,  4, FieldType.u16,   0, Frequency.realtime),
     FieldDef(4, "voltage",        "V",     8, 11, FieldType.u16,   0, Frequency.realtime),
@@ -233,9 +234,9 @@ private immutable FieldDef[] m101_fields = [
     // Operating state + event flags (SunSpec model 101 St / Evt1)
     FieldDef(0, "state",  "SunSpecInverterState", 36, -1, FieldType.enum16,    0, Frequency.high),
     FieldDef(0, "events", "SunSpecInverterEvent", 38, -1, FieldType.bitfield32, 0, Frequency.high),
-];
+]);
 
-private immutable FieldDef[] m102_fields = [
+private immutable m102_fields = fixed_array([
     FieldDef(4, "current",        "A",     0,  4, FieldType.u16,   0, Frequency.realtime),
     FieldDef(4, "current1",       "A",     1,  4, FieldType.u16,   0, Frequency.realtime),
     FieldDef(4, "current2",       "A",     2,  4, FieldType.u16,   0, Frequency.realtime),
@@ -257,9 +258,9 @@ private immutable FieldDef[] m102_fields = [
     FieldDef(0, "transformer_temp", null, 33, 35, FieldType.i16,   0, Frequency.low),
     FieldDef(0, "state",  "SunSpecInverterState", 36, -1, FieldType.enum16,    0, Frequency.high),
     FieldDef(0, "events", "SunSpecInverterEvent", 38, -1, FieldType.bitfield32, 0, Frequency.high),
-];
+]);
 
-private immutable FieldDef[] m103_fields = [
+private immutable m103_fields = fixed_array([
     FieldDef(4, "current",        "A",     0,  4, FieldType.u16,   0, Frequency.realtime),
     FieldDef(4, "current1",       "A",     1,  4, FieldType.u16,   0, Frequency.realtime),
     FieldDef(4, "current2",       "A",     2,  4, FieldType.u16,   0, Frequency.realtime),
@@ -285,11 +286,11 @@ private immutable FieldDef[] m103_fields = [
     FieldDef(0, "transformer_temp", null, 33, 35, FieldType.i16,   0, Frequency.low),
     FieldDef(0, "state",  "SunSpecInverterState", 36, -1, FieldType.enum16,    0, Frequency.high),
     FieldDef(0, "events", "SunSpecInverterEvent", 38, -1, FieldType.bitfield32, 0, Frequency.high),
-];
+]);
 
 // Models 111/112/113: Inverter (float32). No scale factors; each f32 is 2 regs.
 
-private immutable FieldDef[] m111_fields = [
+private immutable m111_fields = fixed_array([
     FieldDef(4, "current",        "A",     0, -1, FieldType.f32,   0, Frequency.realtime),
     FieldDef(4, "voltage",        "V",    14, -1, FieldType.f32,   0, Frequency.realtime),
     FieldDef(4, "power",          "W",    20, -1, FieldType.f32,   0, Frequency.realtime),
@@ -306,9 +307,9 @@ private immutable FieldDef[] m111_fields = [
     FieldDef(0, "transformer_temp", null, 42, -1, FieldType.f32,   0, Frequency.low),
     FieldDef(0, "state",  "SunSpecInverterState", 46, -1, FieldType.enum16,    0, Frequency.high),
     FieldDef(0, "events", "SunSpecInverterEvent", 48, -1, FieldType.bitfield32, 0, Frequency.high),
-];
+]);
 
-private immutable FieldDef[] m112_fields = [
+private immutable m112_fields = fixed_array([
     FieldDef(4, "current",        "A",     0, -1, FieldType.f32,   0, Frequency.realtime),
     FieldDef(4, "current1",       "A",     2, -1, FieldType.f32,   0, Frequency.realtime),
     FieldDef(4, "current2",       "A",     4, -1, FieldType.f32,   0, Frequency.realtime),
@@ -330,9 +331,9 @@ private immutable FieldDef[] m112_fields = [
     FieldDef(0, "transformer_temp", null, 42, -1, FieldType.f32,   0, Frequency.low),
     FieldDef(0, "state",  "SunSpecInverterState", 46, -1, FieldType.enum16,    0, Frequency.high),
     FieldDef(0, "events", "SunSpecInverterEvent", 48, -1, FieldType.bitfield32, 0, Frequency.high),
-];
+]);
 
-private immutable FieldDef[] m113_fields = [
+private immutable m113_fields = fixed_array([
     FieldDef(4, "current",        "A",     0, -1, FieldType.f32,   0, Frequency.realtime),
     FieldDef(4, "current1",       "A",     2, -1, FieldType.f32,   0, Frequency.realtime),
     FieldDef(4, "current2",       "A",     4, -1, FieldType.f32,   0, Frequency.realtime),
@@ -358,7 +359,7 @@ private immutable FieldDef[] m113_fields = [
     FieldDef(0, "transformer_temp", null, 42, -1, FieldType.f32,   0, Frequency.low),
     FieldDef(0, "state",  "SunSpecInverterState", 46, -1, FieldType.enum16,    0, Frequency.high),
     FieldDef(0, "events", "SunSpecInverterEvent", 48, -1, FieldType.bitfield32, 0, Frequency.high),
-];
+]);
 
 // Models 201/203: AC Meter (integer with scale factors).
 //
@@ -367,25 +368,25 @@ private immutable FieldDef[] m113_fields = [
 // device it is remapped to `inverter.export_meter` below (the inverter's own AC
 // output already owns the top-level `meter`).
 
-private immutable ComponentDef[] meter_single_components = [
+private immutable meter_single_components = fixed_array([
     ComponentDef("meter", "EnergyMeter", "single-phase"),
-];
-private immutable ComponentDef[] meter_three_components = [
+]);
+private immutable meter_three_components = fixed_array([
     ComponentDef("meter", "EnergyMeter", "three-phase"),
-];
+]);
 
 // When a meter model coexists with an inverter on the same physical device
 // (e.g. SolarEdge with its grid CT), that meter sits at the property gateway and
 // is the export-limiting / self-consumption reference, not the inverter's exchange
 // with its own circuit. It lives under the Inverter component as `export_meter`.
-private immutable ComponentDef[] inverter_export_meter_single_components = [
+private immutable inverter_export_meter_single_components = fixed_array([
     ComponentDef("inverter.export_meter", "EnergyMeter", "single-phase"),
-];
-private immutable ComponentDef[] inverter_export_meter_three_components = [
+]);
+private immutable inverter_export_meter_three_components = fixed_array([
     ComponentDef("inverter.export_meter", "EnergyMeter", "three-phase"),
-];
+]);
 
-private immutable FieldDef[] m203_fields = [
+private immutable m203_fields = fixed_array([
     FieldDef(0, "current",      "A",     0,  4, FieldType.i16,   0, Frequency.realtime),
     FieldDef(0, "current1",     "A",     1,  4, FieldType.i16,   0, Frequency.realtime),
     FieldDef(0, "current2",     "A",     2,  4, FieldType.i16,   0, Frequency.realtime),
@@ -439,7 +440,7 @@ private immutable FieldDef[] m203_fields = [
     FieldDef(0, "q4",           "varh", 94, 102, FieldType.acc32, 0, Frequency.medium),
     // Meter event flags (no canonical enum yet - exposed as raw bitfield32)
     FieldDef(0, "events",       null,  103, -1, FieldType.bitfield32, 0, Frequency.high),
-];
+]);
 
 // Model 702: DER Capacity (static nameplate ratings -> inverter.config).
 // SF block lives at the END of the model: W_SF=43, PF_SF=44, VA_SF=45, Var_SF=46,
@@ -448,12 +449,12 @@ private immutable FieldDef[] m203_fields = [
 // We expose ratings only; the parallel settings block (WMax/VNom/etc. at .d 24-42)
 // is RW and properly belongs on a separate "settings" surface, not InverterConfig.
 
-private immutable ComponentDef[] m702_components = [
+private immutable m702_components = fixed_array([
     ComponentDef("inverter",        "Inverter",       null),
     ComponentDef("inverter.config", "InverterConfig", null),
-];
+]);
 
-private immutable FieldDef[] m702_fields = [
+private immutable m702_fields = fixed_array([
     FieldDef(1, "rated_power",            "W",   0, 43, FieldType.u16, 0, Frequency.constant),  // WMaxRtg
     FieldDef(1, "rated_apparent",         "VA",  5, 45, FieldType.u16, 0, Frequency.constant),  // VAMaxRtg
     FieldDef(1, "rated_reactive_inject",  "var", 6, 46, FieldType.u16, 0, Frequency.constant),  // VarMaxInjRtg
@@ -465,26 +466,26 @@ private immutable FieldDef[] m702_fields = [
     FieldDef(1, "pf_over_excited",        null, 16, 44, FieldType.u16, 0, Frequency.constant),  // PFOvrExtRtg
     FieldDef(1, "pf_under_excited",       null, 17, 44, FieldType.u16, 0, Frequency.constant),  // PFUndExtRtg
     FieldDef(1, "intentional_islanding",  null, 23, -1, FieldType.u16, 0, Frequency.constant),  // IntIslandCatRtg (bitfield16; raw u16 for now)
-];
+]);
 
 
 // Model 160: Multi-MPPT Inverter Extension (repeating per-input DC telemetry).
 // Fixed section holds 4 SFs + Evt + N + TmsPer; each repeating instance has
 // 20 words (ID, IDStr, DCA, DCV, DCW, DCWH, Tms, Tmp, DCSt, DCEvt).
 
-private immutable ComponentDef[] m160_components = [
+private immutable m160_components = fixed_array([
     ComponentDef("solar", "Solar", null),
-];
+]);
 
-private immutable FieldDef[] m160_fields = [];  // fixed-block fields we expose go here if needed
+private immutable FieldDef[0] m160_fields = [];  // fixed-block fields we expose go here if needed
 
-private immutable ComponentDef[] m160_repeat_components = [
+private immutable m160_repeat_components = fixed_array([
     ComponentDef("",      "Port",        null),    // the mpptN port itself
     ComponentDef("info",  "DeviceInfo",  "input"), // per-input identity (model_id, name)
     ComponentDef("meter", "EnergyMeter", "dc"),    // DC measurements
-];
+]);
 
-private immutable FieldDef[] m160_repeat_fields = [
+private immutable m160_repeat_fields = fixed_array([
     FieldDef(1, "model_id", null, 0, -1, FieldType.u16,   0, Frequency.constant),
     FieldDef(1, "name",     null, 1, -1, FieldType.str_,  8, Frequency.constant),
     FieldDef(2, "current",  "A",  9,  0, FieldType.u16,   0, Frequency.realtime),
@@ -494,21 +495,21 @@ private immutable FieldDef[] m160_repeat_fields = [
     FieldDef(0, "temp",     "C", 16, -1, FieldType.i16,   0, Frequency.medium),
     FieldDef(0, "state",    "SunSpecInverterState", 17, -1, FieldType.enum16, 0, Frequency.high),
     FieldDef(0, "events",   null, 18, -1, FieldType.bitfield32, 0, Frequency.high),
-];
+]);
 
 
-private immutable ModelMapping[] g_models = [
-    ModelMapping(  1, null,           m1_components,                  m1_fields),
-    ModelMapping(101, "inverter",     inverter_components_single,     m101_fields),
-    ModelMapping(102, "inverter",     inverter_components_split,      m102_fields),
-    ModelMapping(103, "inverter",     inverter_components_three,      m103_fields),
-    ModelMapping(111, "inverter",     inverter_components_single,     m111_fields),
-    ModelMapping(112, "inverter",     inverter_components_split,      m112_fields),
-    ModelMapping(113, "inverter",     inverter_components_three,      m113_fields),
-    ModelMapping(160, "inverter",     m160_components,                m160_fields, RepeatBlock(6, 8, 20, "solar.mppt", m160_repeat_components, m160_repeat_fields)),
-    ModelMapping(203, "energy-meter", meter_three_components,         m203_fields),
-    ModelMapping(702, "inverter",     m702_components,                m702_fields),
-];
+private immutable g_models = fixed_array([
+    ModelMapping(  1, null,           const_table!m1_components,                  const_table!m1_fields),
+    ModelMapping(101, "inverter",     const_table!inverter_components_single,     const_table!m101_fields),
+    ModelMapping(102, "inverter",     const_table!inverter_components_split,      const_table!m102_fields),
+    ModelMapping(103, "inverter",     const_table!inverter_components_three,      const_table!m103_fields),
+    ModelMapping(111, "inverter",     const_table!inverter_components_single,     const_table!m111_fields),
+    ModelMapping(112, "inverter",     const_table!inverter_components_split,      const_table!m112_fields),
+    ModelMapping(113, "inverter",     const_table!inverter_components_three,      const_table!m113_fields),
+    ModelMapping(160, "inverter",     const_table!m160_components,                const_table!m160_fields, RepeatBlock(6, 8, 20, "solar.mppt", const_table!m160_repeat_components, const_table!m160_repeat_fields)),
+    ModelMapping(203, "energy-meter", const_table!meter_three_components,         const_table!m203_fields),
+    ModelMapping(702, "inverter",     const_table!m702_components,                const_table!m702_fields),
+]);
 
 private const(ModelMapping)* find_model_mapping(ushort id) pure
 {
@@ -1101,19 +1102,19 @@ private:
             // Context-sensitive component layout: meter models that share a
             // device with an inverter map to inverter.export_meter, not the
             // device-root meter slot.
-            const(ComponentDef)[] comp_defs = mm.components;
+            const(ComponentDef)[] comp_defs = mm.components[];
             if (has_inverter)
             {
                 if (ml.model_id == 203)
-                    comp_defs = inverter_export_meter_three_components;
+                    comp_defs = inverter_export_meter_three_components[];
                 else if (ml.model_id == 201)
-                    comp_defs = inverter_export_meter_single_components;
+                    comp_defs = inverter_export_meter_single_components[];
                 else if (pv_has_subports)
                 {
                     if (ml.model_id == 101 || ml.model_id == 111)
-                        comp_defs = inverter_components_single_mppt;
+                        comp_defs = inverter_components_single_mppt[];
                     else if (ml.model_id == 102 || ml.model_id == 103 || ml.model_id == 112 || ml.model_id == 113)
-                        comp_defs = inverter_components_three_mppt;
+                        comp_defs = inverter_components_three_mppt[];
                 }
                 else if (ml.model_id == 160)
                 {
@@ -1136,7 +1137,7 @@ private:
                 log.tracef("materialise: model {0} -> {1} component(s), {2} field(s)", ml.model_id, mm.components.length, mm.fields.length);
 
             Array!StripeField mf;
-            foreach (ref fd; mm.fields)
+            foreach (ref fd; mm.fields[])
                 emit_field(b, ml, *mm, fd, comps[fd.component_index], mf);
 
             if (mm.repeat.stride > 0 && mm.repeat.fields.length > 0)
@@ -1256,7 +1257,7 @@ private:
             const(char)[] inst_path = n == 1 ? path_prefix : tconcat(path_prefix, inst + 1);
 
             Component[8] inst_comps;
-            foreach (ci, ref cd; mm.repeat.components)
+            foreach (ci, ref cd; mm.repeat.components[])
             {
                 const(char)[] full_path = cd.path.length == 0 ? inst_path : tconcat(inst_path, ".", cd.path);
                 ComponentDef synth = ComponentDef(cast(string)full_path, cd.template_, cd.type_value);
@@ -1267,7 +1268,7 @@ private:
             }
 
             ushort inst_offset = cast(ushort)(mm.repeat.first_offset + inst * mm.repeat.stride);
-            foreach (ref fd; mm.repeat.fields)
+            foreach (ref fd; mm.repeat.fields[])
                 emit_field(b, ml, mm, fd, inst_comps[fd.component_index], out_fields, inst_offset);
         }
     }
