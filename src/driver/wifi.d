@@ -38,6 +38,11 @@ else version (linux)
         import driver.linux.wifi_ap;
         alias WifiApModule = LinuxApModule;
     }
+    version (wifi_scan)
+    {
+        import driver.linux.wifi_scan;
+        alias WifiScanModule = LinuxScanModule;
+    }
 }
 else static if (num_wifi > 0)
 {
@@ -52,5 +57,10 @@ else static if (num_wifi > 0)
     {
         import driver.baremetal.wifi_ap;
         alias WifiApModule = BuiltinApModule;
+    }
+    version (wifi_scan)
+    {
+        import driver.baremetal.wifi_scan;
+        alias WifiScanModule = BuiltinScanModule;
     }
 }

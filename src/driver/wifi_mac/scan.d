@@ -81,7 +81,7 @@ nothrow @nogc:
 
     bool grow_found()
     {
-        enum size_t most = 32;
+        enum size_t most = 256;     // anyone nearby can send beacons of networks that do not exist
         if (found.length >= most)
             return false;
         auto more = alloc_array!Found(found.length ? found.length * 2 : 4);
