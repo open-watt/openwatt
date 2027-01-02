@@ -10,6 +10,9 @@ import urt.time;
 
 import urt.internal.sys.posix;
 
+import router.iface.checksum : complete_checksum;
+import router.iface.packet : EtherType;
+
 nothrow @nogc:
 
 
@@ -283,7 +286,10 @@ nothrow @nogc:
             return 0;
 
         size_t len = cast(size_t)n;
-        read_vlan_tag(msg, vlan_tci, vlan_tpid);
+        const(tpacket_auxdata)* aux = packet_auxdata(msg);
+        read_vlan_tag(aux, vlan_tci, vlan_tpid);
+        if (aux && (aux.tp_status & TP_STATUS_CSUMNOTREADY))
+            finish_checksum(rx_buf[0 .. len]);
 
         data = rx_buf[0 .. len];
         wire_len = cast(uint)len;
@@ -485,6 +491,7 @@ struct tpacket_auxdata
 }
 
 enum PACKET_AUXDATA = 8;
+enum TP_STATUS_CSUMNOTREADY = 1 << 3;
 enum TP_STATUS_VLAN_VALID = 1 << 4;
 enum TP_STATUS_VLAN_TPID_VALID = 1 << 6;
 
@@ -521,15 +528,42 @@ const(tpacket_auxdata)* packet_auxdata(ref const msghdr msg)
     return null;
 }
 
-bool read_vlan_tag(ref const msghdr msg, out ushort tci, out ushort tpid)
+bool read_vlan_tag(const(tpacket_auxdata)* aux, out ushort tci, out ushort tpid)
 {
-    const(tpacket_auxdata)* aux = packet_auxdata(msg);
     if (!aux || !(aux.tp_status & TP_STATUS_VLAN_VALID))
         return false;
 
     tci = aux.tp_vlan_tci;
     tpid = aux.tp_status & TP_STATUS_VLAN_TPID_VALID ? aux.tp_vlan_tpid : 0x8100;
     return true;
+}
+
+// Linux leaves the checksum to the NIC, and traffic from this host's own containers and VMs never meets one
+void finish_checksum(ubyte[] frame)
+{
+    if (frame.length < 14 + 20 + 8)
+        return;
+    ubyte[] ip = frame[14 .. $];
+    EtherType type = cast(EtherType)loadBigEndian(cast(const(ushort)*)&frame[12]);
+    size_t l4, length;
+    ubyte protocol;
+    if (type == EtherType.ip4 && ip[0] >= 0x45 && ip[0] <= 0x4F)
+    {
+        if (loadBigEndian(cast(const(ushort)*)&ip[6]) & 0x3FFF)
+            return; // a fragment
+        l4 = (ip[0] & 0xF) * 4;
+        length = loadBigEndian(cast(const(ushort)*)&ip[2]);
+        protocol = ip[9];
+    }
+    else if (type == EtherType.ip6 && ip[0] >> 4 == 6)
+    {
+        l4 = 40;
+        length = l4 + loadBigEndian(cast(const(ushort)*)&ip[4]);
+        protocol = ip[6];
+    }
+    size_t header = protocol == 6 ? 20 : protocol == 17 ? 8 : 0;
+    if (header && length >= l4 + header && length <= ip.length)
+        complete_checksum(ip[0 .. length], type);
 }
 
 
@@ -542,6 +576,8 @@ unittest
         assert(msghdr.sizeof == 56);
     else
         assert(msghdr.sizeof == 28);
+
+    import urt.hash : internet_checksum;
 
     size_t[8] control;
     cmsghdr* header = cast(cmsghdr*)control.ptr;
@@ -559,17 +595,82 @@ unittest
 
     ushort tci;
     ushort tpid;
-    assert(read_vlan_tag(msg, tci, tpid));
+    assert(read_vlan_tag(packet_auxdata(msg), tci, tpid));
     assert(tci == 0xA123);
     assert(tpid == 0x8100);
 
     aux.tp_status |= TP_STATUS_VLAN_TPID_VALID;
-    assert(read_vlan_tag(msg, tci, tpid));
+    assert(read_vlan_tag(packet_auxdata(msg), tci, tpid));
     assert(tci == 0xA123);
     assert(tpid == 0x88A8);
 
     header.cmsg_len = msg.msg_controllen + 1;
-    assert(!read_vlan_tag(msg, tci, tpid));
+    assert(!read_vlan_tag(packet_auxdata(msg), tci, tpid));
     assert(tci == 0);
     assert(tpid == 0);
+
+    static immutable ubyte[44] udp = [2, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 2, 8, 0,
+                                      0x45, 0, 0, 30, 0, 0, 0, 0, 64, 17, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2,
+                                      0, 1, 0, 2, 0, 10, 0x14, 0x20, 'h', 'i'];
+    static immutable ubyte[12] pseudo = [10, 0, 0, 1, 10, 0, 0, 2, 0, 17, 0, 10];
+
+    // padded to the minimum frame, which the checksum must not cover
+    align(4) ubyte[74] frame = 0;
+    frame[0 .. 44] = udp[];
+    frame[59] = 0xAA;
+    finish_checksum(frame[0 .. 60]);
+    assert(internet_checksum(frame[34 .. 44], internet_checksum(pseudo[])) == 0);
+
+    void rejects(size_t offset, ubyte value, size_t length = 60)
+    {
+        frame[] = 0;
+        frame[0 .. 44] = udp[];
+        frame[offset] = value;
+        ubyte[74] before = frame;
+        finish_checksum(frame[0 .. length]);
+        assert(frame == before, "a frame that cannot carry this checksum is left alone");
+    }
+    rejects(0, 2, 41);
+    rejects(0, 2, 43);
+    rejects(23, 1);
+    foreach (version_and_ihl; [0x00, 0x40, 0x44, 0x4F, 0x55, 0x65])
+        rejects(14, cast(ubyte)version_and_ihl);
+    foreach (total_length; [0, 8, 27, 47])
+        rejects(17, cast(ubyte)total_length);
+    rejects(20, 0x20);
+    rejects(21, 1);
+    rejects(12, 0x86);
+
+    // IPv4 options move the UDP header along
+    frame[] = 0;
+    frame[0 .. 34] = udp[0 .. 34];
+    frame[14] = 0x46;
+    frame[17] = 34;
+    frame[34 .. 38] = 1;
+    frame[38 .. 48] = udp[34 .. 44];
+    finish_checksum(frame[0 .. 60]);
+    assert(frame[34 .. 38] == [1, 1, 1, 1]);
+    assert(internet_checksum(frame[38 .. 48], internet_checksum(pseudo[])) == 0);
+
+    // TCP over IPv6, fd00::1 to fd00::2
+    frame[] = 0;
+    frame[12] = 0x86;
+    frame[13] = 0xDD;
+    frame[14] = 0x60;
+    frame[19] = 20;
+    frame[20] = 6;
+    frame[22] = frame[38] = 0xFD;
+    frame[37] = 1;
+    frame[53] = 2;
+    frame[66] = 0x50;
+    finish_checksum(frame[]);
+    ubyte[40] pseudo6 = 0;
+    pseudo6[0 .. 32] = frame[22 .. 54];
+    pseudo6[35] = 20;
+    pseudo6[39] = 6;
+    assert(frame[70] | frame[71]);
+    assert(internet_checksum(frame[54 .. 74], internet_checksum(pseudo6[])) == 0);
+    ubyte[74] whole = frame;
+    finish_checksum(frame[0 .. 73]);
+    assert(frame == whole);
 }
