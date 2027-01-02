@@ -97,7 +97,7 @@ LEGACY_MODS_switch-https := $(LEGACY_MODS_switch-http) tls
 LEGACY_BARRED = $(if $(filter 0,$(MODBUS)),modbus) $(if $(filter 0,$(HTTP_CLIENT)),http_client) \
     $(if $(filter 0,$(HTTP_FILESERVER)),http_files) $(if $(filter 0,$(IPV6)),inet6) \
     $(if $(filter 0,$(GATEWAY)),ip_forward ipv6_ra dhcp_server) $(if $(filter 0,$(RDP)),rdp) \
-    $(if $(filter 0,$(SFP)),sfp) $(if $(filter 1,$(HEADLESS)),shell)
+    $(if $(filter 0,$(SFP)),sfp) $(if $(filter 1,$(TINY)),lag) $(if $(filter 1,$(HEADLESS)),shell)
 
 mod_comma := ,
 MOD_SELECTORS := MODULES WITH WITHOUT BOARD BOARD_MODULES BOARD_WITHOUT PLATFORM_WITHOUT TINY FEATURES HEADLESS MODBUS HTTP_CLIENT HTTP_FILESERVER IPV6 GATEWAY RDP SFP
