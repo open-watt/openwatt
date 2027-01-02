@@ -11,12 +11,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: sym-hex-master, ref: 0a6d82a3ef382953097f20d68762ca34b4785a70, platform: mt7621, board: rb760igs }
-          - { name: sym-hex-merged, ref: 0a6d82a3ef382953097f20d68762ca34b4785a70, platform: mt7621, board: rb760igs, urt: c7bb07363c0d8d9f458180bd1b89d7996410f6f4 }
-          - { name: sym-hex-change, ref: b122ca1474346830444aedf446e130307bc5b18a, platform: mt7621, board: rb760igs }
-          - { name: sym-ac2-master, ref: 0a6d82a3ef382953097f20d68762ca34b4785a70, platform: ipq4018, board: hap-ac2 }
-          - { name: sym-ac2-merged, ref: 0a6d82a3ef382953097f20d68762ca34b4785a70, platform: ipq4018, board: hap-ac2, urt: c7bb07363c0d8d9f458180bd1b89d7996410f6f4 }
-          - { name: sym-ac2-change, ref: b122ca1474346830444aedf446e130307bc5b18a, platform: ipq4018, board: hap-ac2 }
+          - { name: selftest, ref: b122ca1474346830444aedf446e130307bc5b18a, platform: ipq4018, board: hap-ac2, urt: 6fd9f370c2b24650028008626c24b5efa134b73a }
+          - { name: selftest-faked, ref: b122ca1474346830444aedf446e130307bc5b18a, platform: ipq4018, board: hap-ac2, urt: 6fd9f370c2b24650028008626c24b5efa134b73a, fake: 3 }
     steps:
       - uses: actions/checkout@v5
         with:
@@ -27,6 +23,14 @@ jobs:
         if: matrix.urt
         working-directory: third_party/urt
         run: git fetch --depth 1 origin ${{ matrix.urt }} && git checkout FETCH_HEAD
+      - name: Log the retries
+        if: matrix.urt
+        run: |
+          u=third_party/urt/src/urt/driver/ipq4018
+          sed -i 's/^private:/uint calibration_retries() => _calibration.retries;\r\n\r\nprivate:/' $u/ports.d
+          if [ -n "${{ matrix.fake }}" ]; then sed -i 's/if (!deaf || retries == max_retries)/if ((!deaf \&\& retries >= ${{ matrix.fake }}) || retries == max_retries)/' $u/psgmii.d; grep -c 'retries >= ${{ matrix.fake }}' $u/psgmii.d; fi
+          sed -i 's/^module driver.baremetal.ethernet;/module driver.baremetal.ethernet;\r\nimport bench_ports = urt.driver.ipq4018.ports;/; s/log.info("link up: ", /log.info("calibration retries ", bench_ports.calibration_retries(), ", link up: ", /' src/driver/baremetal/ethernet.d
+          grep -n "calibration_retries" $u/ports.d src/driver/baremetal/ethernet.d
       - uses: dlang-community/setup-dlang@v2
         with:
           compiler: ${{ matrix.platform == 'mt7621' && 'ldc-1.43.0' || 'ldc' }}
