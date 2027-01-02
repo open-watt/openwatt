@@ -176,3 +176,20 @@ jobs:
         with:
           name: sizes-${{ matrix.variant }}
           path: evidence
+
+  results:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          fetch-depth: 1
+      - uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ldc
+      - name: Check the scan results of the vendor drivers
+        run: |
+          python3 .github/scan_results.py
+          cd third_party/urt
+          make -f Makefile -f test/driver/driver.mk bk7258-wlan ARCH=x86_64 OS=linux CONFIG=debug COMPILER=ldc
