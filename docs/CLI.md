@@ -713,7 +713,7 @@ learning source addresses and flooding broadcast and unknown traffic.
 
 | Property | Default | Description |
 | --- | --- | --- |
-| `vlan-filtering` | `false` | Enable 802.1Q processing on member ports. |
+| `vlan-filtering` | `false` | Enable 802.1Q processing on member ports. Setting it fails if the kernel or a switch chip will not hand the ports back. |
 | `pvid` | `1` | VLAN ID of the bridge's own port. |
 | `ingress-filtering` | `false` | Drop tagged frames for VLANs the bridge's own port does not belong to. |
 | `untagged-egress` | `true` | Strip the VLAN tag from frames delivered to the bridge's own port. |

@@ -110,11 +110,18 @@ nothrow @nogc:
     // Properties...
     final bool vlan_filtering() const
         => _vlan_filtering;
-    final void vlan_filtering(bool value)
+    final const(char)[] vlan_filtering(bool value)
     {
+        immutable previous = _vlan_filtering;
         _vlan_filtering = value;
-        mark_set!(typeof(this), "vlan-filtering")();
         ports_changed();
+        if (value && any_offloaded)
+        {
+            _vlan_filtering = previous;
+            return hardware_kept_ports;
+        }
+        mark_set!(typeof(this), "vlan-filtering")();
+        return null;
     }
 
     final ushort pvid() const
@@ -1907,10 +1914,10 @@ unittest
         g_bridge_ports_changed = &chip.regroup;
         chip.regroup(master);
         assert(grouped(true));
-        master.vlan_filtering = true;
-        assert(grouped(false));
-        master.vlan_filtering = false;
-        assert(grouped(true));
+        chip.refusals = 2;
+        assert(master.vlan_filtering(true) !is null && !master.vlan_filtering && grouped(true));
+        assert(master.vlan_filtering(true) is null && grouped(false));
+        assert(master.vlan_filtering(false) is null && grouped(true));
         version (bridge_snooping)
         {
             master.igmp_snooping = true;
