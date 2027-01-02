@@ -286,8 +286,6 @@ protected:
 
     override CompletionStatus shutdown()
     {
-        _num_adv_entries = 0;
-
         while (_sessions.length > 0)
             destroy_session(_sessions[0]);
 
@@ -314,7 +312,7 @@ protected:
         if (packet.type != PacketType.ble)
             return drop_tx(packet);
 
-        PendingMessage pending = PendingMessage(callback, packet.hdr!BLEFrame, cast(ushort)packet.data.length, getTime());
+        PendingMessage pending = PendingMessage(callback, cast(ushort)packet.data.length);
         int tag = _queue.enqueue(packet, &on_frame_complete);
         if (tag < 0)
         {
@@ -354,15 +352,7 @@ protected:
     struct PendingMessage
     {
         MessageCallback callback;
-        BLEFrame frame;
         ushort message_length;
-        MonoTime send_time;
-    }
-
-    struct AdvEntry
-    {
-        MACAddress advertiser;
-        MACAddress source;
     }
 
     ubyte _max_in_flight = 4;
@@ -372,63 +362,14 @@ protected:
     PriorityPacketQueue _queue;
     Map!(ubyte, PendingMessage) _pending;
 
-    enum max_adv_entries = 8;
-    AdvEntry[max_adv_entries] _adv_table;
-    ubyte _num_adv_entries;
-
-    final MACAddress find_adv_source(MACAddress advertiser)
-    {
-        foreach (ref e; _adv_table[0 .. _num_adv_entries])
-        {
-            if (e.advertiser == advertiser)
-                return e.source;
-        }
-        return MACAddress.init;
-    }
-
-    final void register_adv_source(MACAddress advertiser, MACAddress source)
-    {
-        foreach (ref e; _adv_table[0 .. _num_adv_entries])
-        {
-            if (e.advertiser == advertiser)
-            {
-                e.source = source;
-                return;
-            }
-        }
-        if (_num_adv_entries < max_adv_entries)
-            _adv_table[_num_adv_entries++] = AdvEntry(advertiser, source);
-    }
-
-    // incoming packet handler - NAT rewriting and dispatch
     final void on_incoming(Packet* p)
     {
         ref f = p.hdr!BLEFrame;
 
-        final switch (f.kind)
+        if (f.kind == BLEFrameKind.att)
         {
-            case BLEFrameKind.advert:
-                if (f.code == BLEAdvPDU.connect_ind)
-                {
-                    MACAddress server = find_adv_source(f.dst);
-                    if (server)
-                    {
-                        f.dst = server;
-                        log.info("incoming connection from ", f.src, " routed to ", server);
-                    }
-                    else
-                        log.warning("incoming connection to unknown advertisement ", f.dst);
-                }
-                break;
-
-            case BLEFrameKind.control:
-                break;
-
-            case BLEFrameKind.att:
-                auto session = find_session_by_peer(f.src);
-                if (session)
-                    f.dst = session.client;
-                break;
+            if (BLESession* session = find_session_by_peer(f.src))
+                f.dst = session.client;
         }
 
         version (DebugBLEInterface)
@@ -485,9 +426,10 @@ protected:
 
     final void send_queued_messages()
     {
-        for (QueuedFrame* frame = _queue.dequeue(); frame !is null; frame = _queue.dequeue())
+        while (submit_capacity())
         {
-            if (!submit_capacity())
+            QueuedFrame* frame = _queue.dequeue();
+            if (!frame)
                 return;
 
             version (DebugBLEInterface)

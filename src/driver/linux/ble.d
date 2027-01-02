@@ -421,7 +421,6 @@ private:
         bool connectable = f.code == BLEAdvPDU.adv_ind || f.code == BLEAdvPDU.adv_direct_ind;
         get_module!LinuxBLEModule.cmd_add_advertising(_index, instance, connectable, adv_data);
 
-        register_adv_source(f.src, f.src);
         _queue.complete(frame.tag, MessageState.complete);
         return true;
     }

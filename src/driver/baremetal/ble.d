@@ -280,7 +280,6 @@ private:
                 }
                 else
                     _adv_handles[f.src] = adv;
-                register_adv_source(f.src, f.src);
                 _queue.complete(frame.tag, MessageState.complete);
                 return true;
 
