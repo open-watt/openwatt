@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   image:
-    if: ${{ github.head_ref == 'mikrotik-wifi/ax2-rng-1' }}
+    if: ${{ github.head_ref == 'mikrotik-wifi/ax2-rng-2' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -26,12 +26,12 @@ jobs:
         run: |
           set -o pipefail
           mkdir out
-          make -j4 CONFIG=release BOARD=hap-ax2 BUILD_ID=ax2-rng-1 build 2>&1 | tee out/build.log
+          make -j4 CONFIG=release BOARD=hap-ax2 BUILD_ID=ax2-rng-2 build 2>&1 | tee out/build.log
           cp bin/ipq6010_hap-ax2_release/kernel out/
           python3 tools/check-routerboot-elf.py out/kernel 0x01100000
           (cd out && sha256sum kernel build.log | tee SHA256SUMS)
       - uses: actions/upload-artifact@v6
         with:
-          name: ax2-rng-1
+          name: ax2-rng-2
           path: out/
           if-no-files-found: error

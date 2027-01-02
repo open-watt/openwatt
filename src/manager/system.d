@@ -157,6 +157,78 @@ void rng(Session session)
     session.write_line("status ", reg[]);
 }
 
+// Asks the secure firmware which radio processor calls it has and reads the shared memory table. Starts nothing.
+private extern(C) extern __gshared ulong _translation_tables;
+
+private long secure_call(ref ulong[8] r)
+{
+    const first = r;
+    foreach (attempt; 0 .. 1000)
+    {
+        asm nothrow @nogc
+        {
+            "ldp x0, x1, [%0]; ldp x2, x3, [%0, #16]; ldp x4, x5, [%0, #32]; ldp x6, x7, [%0, #48]; smc #0; stp x0, x1, [%0]; stp x2, x3, [%0, #16]; str x6, [%0, #48]"
+                : : "r"(r.ptr) : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory";
+        }
+        if (r[0] != 1)
+            return cast(long)r[0];
+        // interrupted: resume with the session it returned in x6
+        const session = r[6];
+        r = first;
+        r[0] = 1;
+        r[6] = session;
+    }
+    return 1;
+}
+
+private void secure_query(Session session, const(char)[] what, uint command, bool fast, ulong arg)
+{
+    ulong[8] r = [0x4200_0000u | (fast ? 0x8000_0000u : 0) | command, 1, arg, 0, 0, 0, 0, 0];
+    const status = secure_call(r);
+    session.write_line(what, ": status ", status, ", result ", r[1]);
+}
+
+void wcss(Session session)
+{
+    import core.volatile : volatileLoad, volatileStore;
+
+    static immutable uint[6] calls = [0x201, 0x202, 0x205, 0x206, 0x207, 0x50a];
+    ulong el;
+    asm nothrow @nogc { "mrs %0, CurrentEL" : "=r"(el); }
+    session.write_line("exception level ", el >> 2);
+    foreach (call; calls)
+        secure_query(session, tconcat("call ", call, " available"), 0x601, true, 0x0200_0000 | call);
+    secure_query(session, "radio processor supported", 0x207, false, 6);
+
+    // 2 MiB from the shared memory, as Device and never executed
+    enum size_t smem = 0x4aa0_0000;
+    auto entry = &_translation_tables + 512 + (smem >> 21);
+    const before = volatileLoad(entry);
+    if (before == 0)
+    {
+        volatileStore(entry, smem | 0x0040_0000_0000_0401);
+        asm nothrow @nogc { "dsb ishst; isb" ::: "memory"; }
+    }
+    else
+        session.write_line("shared memory was already mapped");
+
+    static uint at(size_t offset)
+        => volatileLoad(cast(uint*)(smem + offset));
+
+    session.write_line("smem version ", at(64 + 7 * 4) >> 16, ", initialized ", at(192), ", free ", at(196), ", available ", at(200));
+    enum size_t table = 0x10_0000 - 0x1000;
+    session.write_line("partition table ", at(table), " version ", at(table + 4), " entries ", at(table + 8));
+    if (at(table) == 0x434f_5424)
+        foreach (i; 0 .. at(table + 8) < 20 ? at(table + 8) : 20)
+        {
+            const e = table + 32 + i * 48;
+            session.write_line("  offset ", at(e), " size ", at(e + 4), " hosts ", at(e + 12) & 0xffff, " ", at(e + 12) >> 16);
+        }
+    foreach (i; 0 .. 512)
+        if (at(208 + i * 16))
+            session.write_line("  item ", i, " offset ", at(212 + i * 16), " size ", at(216 + i * 16));
+}
+
 void uptime(Session session)
 {
     session.write_line(getAppTime());
