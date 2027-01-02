@@ -351,6 +351,16 @@ private:
         // a chip without trunks leaves their bridges to the CPU
         if (result.failed && result != InternalResult.unsupported)
             log.warning("switch refused its port groups");
+        {
+            import urt.mem.temp : tconcat;
+            const(char)[] text = result.succeeded ? "groups" : "groups refused";
+            foreach (ref p; settings)
+                text = tconcat(text, ' ', p.group);
+            text = tconcat(text, " trunks");
+            foreach (ref p; settings)
+                text = tconcat(text, ' ', p.trunk);
+            log.notice(text);
+        }
         return result.succeeded;
     }
 }

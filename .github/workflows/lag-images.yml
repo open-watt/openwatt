@@ -1,0 +1,57 @@
+name: LAG bench images
+on:
+  push:
+    branches: [lag/trunk-images]
+concurrency:
+  group: lag-trunk-images
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+      - uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ldc
+      - run: sudo apt-get install -y libmbedtls-dev > /dev/null
+      - run: |
+          make ARCH=x86_64 CONFIG=unittest OS=linux COMPILER=ldc > build.log 2>&1 || { tail -40 build.log; exit 1; }
+          ./bin/x86_64_linux_unittest/openwatt_test
+  image:
+    runs-on: ${{ matrix.runner || 'ubuntu-latest' }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { board: hap-ac2, toolchain: arm-none-eabi }
+          - { board: hap-ax2, toolchain: aarch64-none-elf }
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+      - uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ${{ matrix.compiler || 'ldc' }}
+      - uses: ./.github/actions/setup-cross
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          packages: ${{ matrix.packages }}
+      - name: Build
+        run: |
+          make -j4 BOARD=${{ matrix.board }} CONFIG=release build > build.log 2>&1 || { tail -40 build.log; exit 1; }
+          sha256sum bin/*_release/kernel
+          nm -S --size-sort bin/*_release/openwatt > bin/symbols.txt
+      - uses: actions/upload-artifact@v6
+        with:
+          name: trunk-${{ matrix.board }}
+          path: |
+            bin/*_release/kernel
+            bin/*_release/openwatt
+            bin/symbols.txt
+          if-no-files-found: error
