@@ -102,7 +102,8 @@ int main(string[] args)
     bool interactive_mode = false;
     const(char)[] config_path = "conf/startup.conf";
     bool config_path_explicit = false;
-    const(char)[] profile_path;
+    static if (has!"profile")
+        const(char)[] profile_path;
     for (size_t i = 1; i < args.length; ++i)
     {
         if (args[i] == "--interactive" || args[i] == "-i")
@@ -118,7 +119,11 @@ int main(string[] args)
         else if (args[i] == "--profile-path")
         {
             if (i + 1 < args.length)
-                profile_path = args[++i];
+            {
+                ++i;
+                static if (has!"profile")
+                    profile_path = args[i];
+            }
         }
     }
 
@@ -166,10 +171,14 @@ int main(string[] args)
 
     log_info("system", "OpenWatt build ", build_id);
     create_application();
-    if (profile_path && !g_app.override_profile_path(profile_path))
+    static if (has!"profile")
     {
-        log_error("system", "Invalid profile path override: ", profile_path);
-        return -1;
+        import manager.profile.registry : ProfileModule;
+        if (profile_path && !get_module!ProfileModule.override_profile_path(profile_path))
+        {
+            log_error("system", "Invalid profile path override: ", profile_path);
+            return -1;
+        }
     }
 
     version (SoftwareWatchdogFeed)

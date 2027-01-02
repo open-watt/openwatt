@@ -1844,7 +1844,6 @@ Step 5 boxed the clean modules and compiles all of `src/`; these are what it lef
   - bridge -> vlan: router/iface/bridge.d
   - core -> bridge: router/iface/package.d, router/stream/package.d
   - core -> ethernet: router/iface/package.d
-  - core -> profile: manager/binding.d, manager/device.d, manager/package.d
   - core -> serial: router/stream/package.d
   - core -> shell: manager/console/collection_commands.d, manager/console/package.d, manager/log.d, manager/record.d
   - core -> sync: manager/panel.d

@@ -182,7 +182,11 @@
     <DCompile Include="src\manager\panel.d" />
     <DCompile Include="src\manager\path.d" />
     <DCompile Include="src\manager\plugin.d" />
-    <DCompile Include="src\manager\profile.d" />
+    <DCompile Include="src\manager\profile\binding.d" />
+    <DCompile Include="src\manager\profile\device.d" />
+    <DCompile Include="src\manager\profile\known_elements.d" />
+    <DCompile Include="src\manager\profile\package.d" />
+    <DCompile Include="src\manager\profile\registry.d" />
     <DCompile Include="src\manager\reactor.d" />
     <DCompile Include="src\manager\record.d" />
     <DCompile Include="src\manager\sample\codec.d" />
