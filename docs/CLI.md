@@ -720,6 +720,8 @@ learning source addresses and flooding broadcast and unknown traffic.
 | `rstp` | `false` | Run the Rapid Spanning Tree Protocol, so that cabling bridges in a loop is safe. |
 | `priority` | `32768` | The bridge with the lowest priority becomes the root, then the one with the lowest MAC address. A multiple of 4096. |
 | `root-id` | read-only | Priority (hexadecimal) and address of the root bridge. Equal to this bridge's own when it is the root. |
+| `root-port` | read-only | Member that leads to the root. Empty on the root itself. |
+| `root-path-cost` | read-only | Sum of the path costs to the root. |
 
 With `rstp` on, ports that would close a loop discard traffic until they are needed.
 A new port discards while it listens for other bridges. If it hears none within 3
@@ -761,6 +763,8 @@ A persistent membership collection with the standard `add`, `set`, `get`,
 | `ingress-filtering` | `true` | Apply ingress VLAN filtering when the bridge has VLAN filtering enabled. |
 | `untagged-egress` | `true` | Strip the port's VLAN tag on egress. |
 | `path-cost` | `0` | Cost of reaching the root through this port; RSTP prefers the lowest sum. `0` sets it from the link speed: 200000 at 100 Mbps, 20000 at 1 Gbps. For WiFi `0` means 1000000 at any speed, so a wired link of 100 Mbps or more is preferred. |
+| `priority` | `128` | Breaks ties between ports of one bridge; the lowest wins. A multiple of 16. |
+| `edge` | `false` | Set to `true` if the port leads only to hosts. It then forwards as soon as its link comes up, until it hears a bridge. An access point always does. |
 | `point-to-point` | `true` | Set to `false` if the port may lead to several other bridges, through a hub or an unmanaged switch. It then waits up to 35 seconds to forward instead of taking one bridge's agreement. An access point always does. |
 | `role` | read-only | RSTP role: `disabled`, `root`, `designated`, `alternate` or `backup`. |
 | `state` | read-only | `discarding`, `learning` or `forwarding`. Always `forwarding` with `rstp` off. |

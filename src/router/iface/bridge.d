@@ -58,7 +58,9 @@ class BridgeInterface : EthernetStation
     version (bridge_rstp)
         private alias TreeProperties = AliasSeq!(Prop!("rstp", rstp),
                                                  Prop!("priority", priority),
-                                                 Prop!("root-id", root_id, "status"));
+                                                 Prop!("root-id", root_id, "status"),
+                                                 Prop!("root-port", root_port, "status"),
+                                                 Prop!("root-path-cost", root_path_cost, "status"));
     else
         private alias TreeProperties = AliasSeq!();
 
@@ -212,6 +214,19 @@ nothrow @nogc:
             immutable ubyte[6] address = root[2 .. 8];
             return tformat("{0,04x}.{1}", root[0 .. 2].bigEndianToNative!ushort, MACAddress(address));
         }
+
+        final const(char)[] root_port() const
+        {
+            foreach (ref m; _members)
+            {
+                if (m.role == PortRole.root)
+                    return m.interface_name;
+            }
+            return null;
+        }
+
+        final uint root_path_cost() const pure
+            => _tree.root_path_cost;
     }
 
     // API...
@@ -769,7 +784,7 @@ private:
             if (_tree.root_changed)
             {
                 _tree.root_changed = false;
-                mark_set!(typeof(this), "root-id")();
+                mark_set!(typeof(this), [ "root-id", "root-port", "root-path-cost" ])();
             }
 
             // the other stations couldn't hear us while the port discarded
@@ -1339,6 +1354,8 @@ final class BridgePort : BaseObject
 {
     version (bridge_rstp)
         private alias TreeProperties = AliasSeq!(Prop!("path-cost", path_cost),
+                                                 Prop!("priority", priority),
+                                                 Prop!("edge", edge),
                                                  Prop!("point-to-point", point_to_point),
                                                  Prop!("role", role, "status", "d"),
                                                  Prop!("state", state, "status", "d"));
@@ -1476,6 +1493,27 @@ nothrow @nogc:
             mark_set!(typeof(this), "path-cost")();
             changed();
             return null;
+        }
+
+        final ubyte priority() const pure
+            => _tree_config.priority;
+        final const(char)[] priority(ubyte value)
+        {
+            if (value & 0xF)
+                return "priority must be a multiple of 16";
+            _tree_config.priority = value;
+            mark_set!(typeof(this), "priority")();
+            changed();
+            return null;
+        }
+
+        final bool edge() const pure
+            => _tree_config.edge;
+        final void edge(bool value)
+        {
+            _tree_config.edge = value;
+            mark_set!(typeof(this), "edge")();
+            changed();
         }
 
         final bool point_to_point() const pure
@@ -2362,6 +2400,7 @@ unittest
         assert(leg_ports[0].role == PortRole.root && leg_ports[0].state == PortState.forwarding);
         assert(leg_ports[1].role == PortRole.alternate && leg_ports[1].state == PortState.discarding);
         assert(leg_ports[2].role == PortRole.designated && leg_ports[2].state == PortState.forwarding);
+        assert(master.root_port == leg_names[0] && master.root_path_cost == leg_ports[0].tree_config.path_cost);
         delivered = master.rx_packets;
         assert(broadcast(1) == 0 && master.rx_packets == delivered && master._address_table.get(source(1)) == -1);
         assert(broadcast(0) == 0b100 && master.rx_packets == delivered + 1 && master._address_table.get(source(0)) == 0);
@@ -2405,8 +2444,19 @@ unittest
         leg_ports[0].destroy();
         assert(leg_ports[1].role == PortRole.root && leg_ports[1]._tree_port.number == 2 && broadcast(2) == 0b010);
 
+        assert(master.root_port == leg_names[1]);
         assert(master.priority(4095) !is null && master.priority(0) is null);
         assert(leg_ports[1].role == PortRole.designated);
+        assert(master.root_port.length == 0 && master.root_path_cost == 0);
+        assert(leg_ports[1].priority(100) !is null && leg_ports[1].priority(0x70) is null);
+        assert(leg_ports[1]._tree_port.number == 2);
+
+        // An edge port forwards as soon as its link is up
+        leg_ports[2].edge = true;
+        legs[2].disabled = true;
+        legs[2].disabled = false;
+        legs[2].start();
+        assert(leg_ports[2].role == PortRole.designated && leg_ports[2].state == PortState.forwarding);
 
         assert(master.rstp(false) is null);
         foreach (leg_port; leg_ports[1 .. 3])

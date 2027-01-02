@@ -31,6 +31,7 @@ enum PortState : ubyte
 }
 
 enum ushort default_bridge_priority = 0x8000;
+enum ubyte default_port_priority = 0x80;
 
 // The recommended cost of 802.1D-2004 table 17-3, which is inversely proportional to speed
 uint default_path_cost(ulong bits_per_second) pure
@@ -44,6 +45,7 @@ uint default_path_cost(ulong bits_per_second) pure
 struct PortConfig
 {
     uint path_cost = 20_000;
+    ubyte priority = default_port_priority;     // a multiple of 16
     bool edge;              // starts as an edge port, until it hears a BPDU
     bool shared_medium;     // may lead to several bridges, so that one can't agree for the others
 }
@@ -150,7 +152,7 @@ nothrow @nogc:
     SendHandler on_send;        // `bpdu` starts at the LLC header; its length is the frame's length field
     StateHandler on_change;     // a new role or state; must not call back into the tree
     FlushHandler on_flush;      // forget the addresses learned on this port; must not call back into the tree
-    bool root_changed;          // for the owner to clear
+    bool root_changed;          // another root, root port or cost; for the owner to clear
 
     @disable this(this);
 
@@ -158,6 +160,9 @@ nothrow @nogc:
 
     ref const(ubyte[8]) root_id() const pure return
         => _designated.root;
+
+    uint root_path_cost() const pure
+        => _designated.cost.bigEndianToNative!uint;
 
     @noinline void set_identity(MACAddress mac, ushort priority)
     {
@@ -176,7 +181,7 @@ nothrow @nogc:
         debug assert(number && number < 0x1000, "Port numbers are 12 bits, from 1");
 
         *port = TreePort.init;
-        port._id = 0x8000 | number;
+        port._id = default_port_priority << 8 | number;
         port._synced = true;
         port._send_rstp = true;
         port._next = _ports;
@@ -206,6 +211,7 @@ nothrow @nogc:
         if (config == port._config)
             return;
         port._config = config;
+        port._id = cast(ushort)(config.priority << 8 | port.number);
         _reselect = true;
         run();
     }
@@ -410,7 +416,8 @@ private:
             ++_times.message_age;
             root_port = p;
         }
-        root_changed |= best.root != _designated.root;
+        root_changed |= best.root != _designated.root || best.cost != _designated.cost
+            || (root_port && root_port._selected_role != PortRole.root);
         best.bridge = _own;
 
         for (TreePort* p = _ports; p; p = p._next)
