@@ -163,6 +163,16 @@ private bool walk_to(const(char)[] from, const(char)[] target)
     }
     if (auto vlan = dyn_cast!VLANInterface(iface))
         return walk_to(vlan.parent_name, target);
+    static if (has!"lag")
+    {
+        import router.iface.lag : LAGInterface;
+        if (const lag = dyn_cast!LAGInterface(iface))
+        {
+            foreach (ref member; lag.interfaces)
+                if (walk_to(member.name[], target))
+                    return true;
+        }
+    }
     static if (has!"bridge")
     {
         import router.iface.bridge : BridgePort;

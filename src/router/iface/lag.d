@@ -55,8 +55,10 @@ nothrow @nogc:
             return "too many interfaces";
         foreach (i, iface; value)
         {
-            if (!dyn_cast!EthernetInterface(iface))
+            if (!dyn_cast!EthernetStation(iface))
                 return "members must be Ethernet interfaces";
+            if (leads_to(iface.name[], name[]))
+                return "membership would form a loop";
             if ((iface.flags & ObjectFlags.slave) && iface._master.get !is this)
                 return "interface already has a master";
             foreach (other; value[0 .. i])
@@ -90,12 +92,23 @@ nothrow @nogc:
         return carrying;
     }
 
-    bool several_active() const pure
-        => (_active & (_active - 1)) != 0;
+    bool several_active()
+    {
+        if (spreads)
+            return true;
+        auto inner = _active ? dyn_cast!LAGInterface(_members[ctz(_active)].get) : null;
+        return inner && inner.several_active;
+    }
 
     // The port a switch chip can forward to for us.
     BaseInterface sole_active()
-        => _active && !several_active ? _members[ctz(_active)].get : null;
+    {
+        if (!_active || spreads)
+            return null;
+        BaseInterface member = _members[ctz(_active)].get;
+        auto inner = dyn_cast!LAGInterface(member);
+        return inner ? inner.sole_active : member;
+    }
 
 protected:
 
@@ -106,7 +119,7 @@ protected:
     {
         if (claim_members())
             return CompletionStatus.complete;
-        _fail_reason = "interface already has a master";
+        _fail_reason = "a member has another master or leads back to this lag";
         return CompletionStatus.error;
     }
 
@@ -154,10 +167,13 @@ private:
     uint _active;   // bit per member carrying traffic
     LAGMode _mode;
 
+    bool spreads() const pure
+        => (_active & (_active - 1)) != 0;
+
     BaseInterface egress_member(const(Packet)* packet)
     {
         uint candidates = _active;
-        if (several_active)
+        if (spreads)
         {
             // a lost member's flows move to the next one and the rest stay put
             uint ahead = candidates & (~0u << ((flow_hash(packet) >> 16) * cast(uint)_members.length >> 16));
@@ -175,9 +191,9 @@ private:
             BaseInterface iface = member.get;
             if (!iface || (iface._state & _destroyed) || iface._master.get is this)
                 continue;
-            if ((iface.flags & ObjectFlags.slave) || !dyn_cast!EthernetInterface(iface))
+            if ((iface.flags & ObjectFlags.slave) || !dyn_cast!EthernetStation(iface) || leads_to(iface.name[], name[]))
             {
-                log.warning("member '", iface.name, "' is unsuitable or already has a master");
+                log.warning("member '", iface.name, "' is unsuitable, already has a master or leads back to this lag");
                 claimed = false;
                 continue;
             }
@@ -249,16 +265,20 @@ private:
         mark_set!(typeof(this), "active")();
         static if (has!"bridge" && has!"eth_switch")
         {
-            auto bridge = dyn_cast!BridgeInterface(_master.get);
+            BaseInterface master = _master.get;
+            while (auto outer = dyn_cast!LAGInterface(master))
+                master = outer._master.get;
+            auto bridge = dyn_cast!BridgeInterface(master);
             if (bridge && g_bridge_ports_changed)
                 g_bridge_ports_changed(bridge);
         }
         if (!running)
             return;
-        if (added && link_up)
-            station_link_up();  // a broadcast from our address moves it to the new port in the switch's table
-        else
-            set_link(next != 0);
+        if (!added || !link_up)
+            return set_link(next != 0);
+        // a broadcast from each address we carry moves it to the new port in the switch's table
+        for (LAGInterface lag = this; lag && lag.link_up; lag = dyn_cast!LAGInterface(lag._master.get))
+            lag.station_link_up();
     }
 }
 
@@ -283,7 +303,7 @@ nothrow @nogc:
 private:
     void object_changed(BaseObject object, ObjectLifecycleEvent event)
     {
-        if (event == ObjectLifecycleEvent.created && dyn_cast!EthernetInterface(object))
+        if (event == ObjectLifecycleEvent.created && dyn_cast!EthernetStation(object))
             foreach (lag; Collection!LAGInterface().values)
                 if (lag.running)
                     lag.claim_members();
@@ -330,7 +350,9 @@ uint mix(uint hash, const(ubyte)* word) pure
 unittest
 {
     import urt.mem : alloc, free;
+    import urt.time : getTime;
     import manager.features : has;
+    import router.iface.vlan : VLANInterface;
 
     static final class TestPort : EthernetInterface
     {
@@ -349,7 +371,14 @@ unittest
         {
             ++sends;
             sent_from = MACAddress(frame[6 .. 12]);
+            sent_length = frame.length < sent.length ? frame.length : sent.length;
+            sent[0 .. sent_length] = frame[0 .. sent_length];
             return 0;
+        }
+
+        void echo()
+        {
+            incoming_ethernet_frame(sent[0 .. sent_length], getTime());
         }
 
         void limit(ushort value)
@@ -382,6 +411,8 @@ unittest
         }
 
         MACAddress sent_from;
+        ubyte[64] sent;
+        size_t sent_length;
         uint sends;
         bool has_carrier = true;
         bool hold_shutdown;
@@ -488,7 +519,7 @@ unittest
 
     static if (has!"bridge")
     {
-        import router.iface.bridge : BridgePort;
+        import router.iface.bridge : BridgeInterface, BridgePort;
         BridgePort port = Collection!BridgePort().alloc("lag-test-bridge-port");
         assert(port.interface_name("lag-test-a") !is null);
         assert(port.interface_name("lag-test") is null);
@@ -618,6 +649,104 @@ unittest
 
     lag.destroy();
     assert(!(a.flags & ObjectFlags.slave));
+
+    // VLANs and other LAGs are members like any other
+    a.plug(true);
+    b.plug(true);
+    c.plug(false);
+    VLANInterface a20 = Collection!VLANInterface().create("lag-test-a20");
+    VLANInterface b30 = Collection!VLANInterface().create("lag-test-b30");
+    VLANInterface top = Collection!VLANInterface().create("lag-test-top");
+    LAGInterface inner = Collection!LAGInterface().create("lag-test-inner");
+    LAGInterface outer = Collection!LAGInterface().create("lag-test-outer");
+    assert(a20.iface(a) is null && a20.vlan(20) is null);
+    assert(b30.iface(b) is null && b30.vlan(30) is null);
+    assert(inner.interfaces(a20, b30) is null);
+    assert(outer.interfaces(inner, c) is null);
+    assert(top.iface(outer) is null && top.vlan(40) is null);
+    foreach (i; 0 .. 5)
+        Collection!BaseInterface().update_all();
+    c.plug(true);
+    assert(top.running && top.link_up && outer.sole_active is a20);
+    assert(inner.l2mtu == 1396 && top.l2mtu == 1392);
+    b.limit(1300);
+    assert(top.l2mtu == 1292);
+
+    a_sends = a.sends;
+    top.send(peer, "hello", EtherType.ip4);
+    immutable ubyte[10] tags = [0x81, 0, 0, 20, 0x81, 0, 0, 40, 0x08, 0];
+    assert(a.sends == a_sends + 1 && a.sent_from == outer.mac && a.sent[12 .. 22] == tags[]);
+    received = top.rx_packets;
+    a.echo();
+    assert(top.rx_packets == received + 1);
+
+    // failover inside announces the outer address too
+    a.plug(false);
+    assert(outer.sole_active is b30 && outer.link_up && b.sent_from == outer.mac);
+    a.plug(true);
+
+    assert(inner.interfaces(outer) !is null);
+    assert(inner.interfaces(top) !is null);
+    assert(b30.iface(top) !is null && b30.iface is b);
+
+    // a member that a rename turns into a loop stays out
+    TestPort gone = Collection!TestPort().create("lag-test-gone");
+    LAGInterface ring = Collection!LAGInterface().create("lag-test-ring");
+    assert(ring.interfaces(gone) is null);
+    gone.destroy();
+    Collection!BaseInterface().update_all();
+    VLANInterface late = Collection!VLANInterface().create("lag-test-late");
+    assert(late.iface(ring) is null && late.vlan(50) is null);
+    assert(late.name("lag-test-gone") is null && ring._members[0].get is late);
+    foreach (i; 0 .. 4)
+        Collection!BaseInterface().update_all();
+    assert(!late.running && !(late.flags & ObjectFlags.slave));
+    late.destroy();
+    ring.destroy();
+
+    static if (has!"bridge")
+    {
+        // the bridge need not exist yet
+        BridgePort top_port = Collection!BridgePort().alloc("lag-test-top-port");
+        assert(top_port.bridge("lag-test-loop") is null && top_port.interface_name("lag-test-top") is null);
+        Collection!BridgePort().add(top_port);
+        auto loop = Collection!BridgeInterface().create("lag-test-loop");
+        assert(b30.iface(loop) !is null);
+        assert(inner.interfaces(loop) !is null);
+        LAGInterface over = Collection!LAGInterface().create("lag-test-over");
+        assert(over.interfaces(loop) is null);
+        BridgePort over_port = Collection!BridgePort().alloc("lag-test-over-port");
+        assert(over_port.bridge("lag-test-loop") is null && over_port.interface_name("lag-test-over") !is null);
+        free(over_port);
+        over.destroy();
+        Collection!BridgePort().remove(top_port);
+        free(top_port);
+        loop.destroy();
+    }
+
+    static if (has!"bridge" && has!"eth_switch")
+    {
+        // a change inside a nested LAG reaches the bridge
+        bridge = Collection!BridgeInterface().create("lag-test-nested");
+        outer.set_master(ObjectRef!BaseInterface(bridge), 0);
+        watcher = Watcher(outer);
+        g_bridge_ports_changed = &watcher.regroup;
+        inner.mode = LAGMode.balanced;
+        assert(outer.several_active);
+        b.plug(false);
+        a.plug(false);
+        g_bridge_ports_changed = previous;
+        assert(!outer.several_active && !watcher.seen[0] && watcher.seen[1] is a20 && !watcher.seen[2]);
+        assert(watcher.count == 4 && watcher.seen[3] is c);
+        outer.set_master(ObjectRef!BaseInterface.init, 0);
+        bridge.destroy();
+    }
+
+    top.destroy();
+    outer.destroy();
+    inner.destroy();
+    a20.destroy();
+    b30.destroy();
     a.destroy();
     b.destroy();
     c.destroy();
