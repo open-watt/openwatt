@@ -1,0 +1,48 @@
+name: LAG checks
+on:
+  push:
+    branches: [lag/mt7530-probe]
+concurrency:
+  group: lag-images
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: no-lag, without: WITHOUT=lag }
+          - { name: no-vlan-check, unfix: vlan, pattern: 's/if (leads_to(parent_name, name\[\]))/if (false)/' }
+          - { name: no-port-check, unfix: bridge, pattern: 's/if (leads_to(interface_name, bridge))/if (false)/' }
+          - { name: no-member-check, unfix: lag, pattern: 's/ || leads_to(iface.name\[\], name\[\]))/)/' }
+          - { name: bind, ref: 49e498a62992b8e61cf1b073d038a139152231de }
+          - { name: loops, ref: 18a5389420c614f23b033609aca658230df9a6f5 }
+          - { name: capacity, ref: 6b5b9d11eb140990dfde525136d7c1606a8e50e8 }
+    name: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          ref: ${{ matrix.ref }}
+      - uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ldc
+      - run: sudo apt-get install -y libmbedtls-dev > /dev/null
+      - if: ${{ matrix.unfix }}
+        run: |
+          sed -i '${{ matrix.pattern }}' src/router/iface/${{ matrix.unfix }}.d
+          git diff --exit-code && exit 1 || true
+      - run: |
+          make ARCH=x86_64 CONFIG=unittest OS=linux COMPILER=ldc ${{ matrix.without }} > build.log 2>&1 || { tail -40 build.log; exit 1; }
+          grep -c -- '-d-version=vlan' build.log
+          if [ -n "${{ matrix.without }}" ]; then ! grep -q -- '-d-version=lag ' build.log; fi
+          if [ -n "${{ matrix.unfix }}" ]; then
+            ! ./bin/x86_64_linux_unittest/openwatt_test > test.log 2>&1 || { echo "the test passes without the fix"; exit 1; }
+            tail -15 test.log; grep -q 'ASSERT: src/router/iface' test.log
+          else
+            ./bin/x86_64_linux_unittest/openwatt_test
+          fi
