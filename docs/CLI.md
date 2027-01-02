@@ -938,13 +938,26 @@ adds:
 ```
 
 Most boards have one Ethernet port and don't need `device`. On a board with several, `device` picks
-one. The ports of a built-in switch are set up by `/interface/switch`, below, instead.
+one.
+
+On a router with a built-in switch, such as the MikroTik hEX S, hAP ac2 or hAP ax2, you can use the
+row of ports in one of two ways. Use one or the other: whichever starts first has the switch, and the
+other fails to start.
+
+- **As one plain switch:** add an interface here on the processor's connection to it, `ge1` on the
+  hEX S or `eth0` on the others. All the jacks are connected to each other and share this interface.
+  Its link shows as up even with no cable plugged in.
+  On the hEX S this is also what you get without a `device`; the SFP port is `/interface/sfp` with
+  `device=ge2`.
+- **As separate ports:** add `/interface/switch`, below. The routers' built-in setup does this.
 
 | Property | Default | Description |
 | --- | --- | --- |
-| `device` | the first that isn't a switch | The port's hardware name, such as `ge2`, or `eth0` on boards that don't name theirs. Can't be changed on a switch port. |
+| `device` | the first one | The port's hardware name, such as `ge2`, or `eth0` on boards that don't name theirs. Can't be changed on a switch port. |
 
 ### `/interface/switch`
+
+Requires the `eth_switch` module.
 
 Sets up the row of Ethernet ports on a router such as the MikroTik hEX S, hAP ac2 or hAP ax2. It
 creates one `/interface/ethernet` for each port, and those are what you configure. The router's

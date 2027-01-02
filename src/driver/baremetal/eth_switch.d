@@ -259,7 +259,7 @@ protected:
         _ports = ports;
         _mac = mac;
         _bound = true;
-        String device_name = _device ? _device : eth_name(mac).make_string();
+        String device_name = _device ? _device : eth_switch_name(mac).make_string();
         foreach (i, ref port; _ports[0 .. count])
         {
             immutable create = !port;
@@ -275,7 +275,7 @@ protected:
                 Collection!BuiltinEthernet().add(port);
         }
         if (!program_groups(true))
-            return fail("switch refused its port groups");
+            return fail("switch refused its port groups; an ethernet interface may be using it");
         return CompletionStatus.complete;
     }
 
