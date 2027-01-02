@@ -165,17 +165,20 @@ nothrow @nogc:
         return true;
     }
 
+    mixin IPv6Listening;
     static if (has!"tls")
         alias Properties = AliasSeq!(Prop!("port", port),
                                      Prop!("tls-port", tls_port),
                                      Prop!("certificates", certificates),
                                      Prop!("https-redirect", https_redirect),
                                      Prop!("max-request-body", max_request_body),
-                                     Prop!("allowed-origin", allowed_origin));
+                                     Prop!("allowed-origin", allowed_origin),
+                                     IPv6Properties);
     else
         alias Properties = AliasSeq!(Prop!("port", port),
                                      Prop!("max-request-body", max_request_body),
-                                     Prop!("allowed-origin", allowed_origin));
+                                     Prop!("allowed-origin", allowed_origin),
+                                     IPv6Properties);
 
     void set_default_request_handler(RequestHandler default_request_handler)
     {
@@ -498,6 +501,8 @@ private:
             log.error("failed to create HTTP listener");
             return false;
         }
+        static if (has!"inet6")
+            _server.ipv6 = ipv6;
         _server.set_connection_callback(&accept_http_connection, null);
         _server.subscribe(&server_state_change);
         log.notice("listening on HTTP port ", _port);
@@ -527,6 +532,8 @@ private:
             log.error("failed to create TLS listener");
             return;
         }
+        static if (has!"inet6")
+            _tls_server.ipv6 = ipv6;
         _tls_server.set_connection_callback(&accept_tls_connection, null);
         _tls_server.subscribe(&server_state_change);
         log.notice("listening on HTTPS port ", _tls_port);
