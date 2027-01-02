@@ -765,6 +765,8 @@ An AP interface is one BSS served by a WiFi radio. Built with the `wifi_ap` modu
 | `hidden` | read/write | boolean | `false` | Suppresses SSID broadcast. |
 | `installation` | read/write | `any`, `indoor`, `outdoor` | `any` | Declared installation environment. |
 
+An access point whose `secret` has no password that the `wifi` service may use does not start.
+
 ### `/interface/ble`
 
 A BLE interface is one Bluetooth LE radio. It scans continuously while running,
