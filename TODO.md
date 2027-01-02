@@ -950,6 +950,57 @@ one primitive (most belong in urt) and its copies deleted:
   when importing) above the 50 W noise floor. The accounts are unaffected because `add_island_rogue`
   skips `island.root`, but the published bus state lies.
 
+- **Implement or de-document the energy-app setpoints**: COMPONENT_TEMPLATES.md describes
+  `Battery.target_state`/`min_state`, `WaterHeater` and `HVAC` `min_temperature`/`super_temperature`,
+  and `PowerControl.measured`/`autonomous_reference` as driven or read by the energy app. The
+  allocator writes only `setpoint` and `enable`, and nothing reads the two aliases. Wire them, or
+  mark them planned so profile authors stop expecting them.
+
+- **Several control surfaces per appliance**: the spec lets a device expose more than one
+  `PowerControl` (split charge and discharge surfaces) and conditions Switch-as-control on Port
+  association; `find_actuator_in` takes the first match anywhere in the tree and the registry holds
+  one `Control` per appliance.
+
+- **Reconcile the `DeviceInfo.type` vocabulary**: the doc enumerates `energy-meter`, `inverter`,
+  `battery`, `evse`, `smart-switch`, `contact-sensor`; the energy app takes an appliance's kind from
+  `info.type` and acts on `pv`, `solar`, `generator`, `battery`, `inverter`, `evse`, `car`,
+  `vehicle` and `grid`. A standalone PV device typed from the documented list is not booked as solar
+  unless its ports declare a `pv` role.
+
+- **Pylon profile limits**: `can_profiles/pylon.conf` maps `chargeCurrentLimit` and
+  `dischargeCurrentLimit` under a `BMS` template no template table knows; the documented home is
+  `Battery.max_charge_current`/`max_discharge_current`. Fix alongside the energy-app change that
+  first reads them.
+
+- **Bound `meter-phase`**: link `meter-phase` and the Port `phase` element are a `ubyte` that
+  `extract_phase` uses to index four-slot meter arrays (total, L1, L2, L3); nothing rejects values
+  above 3. Refuse them in the setter and in `read_port_phase`.
+
+- **Link validation disagrees with the graph**: `EnergyLink.validate` requires `parent` whenever
+  `child` is set, but `add_config_link` takes `circuit`, then `grid`, as the upstream side and builds
+  every link regardless of state. Accept `circuit` with `child` in validation, or skip invalid links
+  in the build.
+
+- **Tier contracts are not enforced**: ENERGY.draft.md says `important` never buys from the grid and
+  `essential` must reach its goal by its deadline. The allocator special-cases only `opportunistic`;
+  `essential` and `important` differ by planner weight (0.8 and 0.5) and the deadline slack boost,
+  and every tier drives at full rate. Enforce the source contracts or rewrite the draft.
+
+- **Opportunistic switch controls ignore surplus**: the surplus cap applies only to controls with a
+  setpoint. A relay-switched load (`setpoint_e` null) under an `opportunistic` `temp()` or `soc()`
+  goal is driven on whenever its rank is nonzero, whatever the export. Gate it on `nameplate_power`
+  against the surplus as the boolean `PowerControl` path does.
+
+- **HVAC temperature witness**: `pick_state_element` knows only `Battery` and `WaterHeater`. An HVAC
+  appliance's ambient `temperature` is found only when it sits directly on the device or `state=`
+  component, and `state=` at an `HVAC` component picks its `state` enum first. Add HVAC once `temp()`
+  on HVAC has a defined meaning.
+
+- **`shape=window` is not a policy property**: conf/startup.conf adds `evie_ready` and
+  `zephyr_ready` with `shape=window`, and its comment calls the property parsed and published, but
+  `Policy` has no `shape`, so `add` refuses both lines and neither policy exists. Implement
+  charge-window intent or drop the argument; dropping it brings both policies live.
+
 ## Tesla TWC
 
 - Mark sampled series gaps when a binding loses observation. TWC master outages
