@@ -55,6 +55,9 @@ int main(string[] args)
     expect("weak marker", ["MODULES=mqtt?"], [], [], "MODULES: 'mqtt?' is not a module name");
     expect("without pattern", ["WITHOUT=r%"], [], [], "WITHOUT: 'r%' is not a module name");
     expect("legacy", ["FEATURES=switch-http", "MODBUS=0", "TINY=1"], ["http_server", "ota"], ["modbus", "ip_forward", "mqtt"]);
+    expect("tiny", ["TINY=1"], ["bridge", "ethernet"], ["lag"]);
+    expect("tiny with", ["TINY=1", "WITH=lag"], ["lag"]);
+    expect("lag", ["MODULES=lag"], ["lag", "ethernet"], ["bridge"]);
     expect("legacy with", ["FEATURES=switch", "WITH=mqtt"], ["mqtt", "bridge"], ["zigbee", "http_server"]);
     expect("legacy conflict", ["FEATURES=switch", "MODULES=l2"], [], [], "MODULES replaces FEATURES");
     expect("board removal skipped", ["BOARD_WITHOUT=aes_gcm"], ["ble", "http_client"], ["tesla_vehicle", "aes_gcm"]);

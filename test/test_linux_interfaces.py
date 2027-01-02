@@ -281,6 +281,16 @@ def main():
             command(f"{ports}/remove eth-nested")
             command(f"{ports}/remove nested-third")
             print("PASS parent offload follows a nested bridge", flush=True)
+
+            command("/interface/lag/add name=lag interfaces=wire3", delay=1)
+            assert '"wire3"' in get("/interface/lag", "lag", "active")
+            command(f"{ports}/add name=eth-lag bridge=ethbridge interface=lag", delay=1)
+            assert not wire_master.exists(), "A LAG member must keep its bridge in software"
+            assert reaches_third()
+            command("/interface/lag/remove lag", delay=1)
+            assert wire_master.exists()
+            command(f"{ports}/remove eth-lag")
+            print("PASS bridge offload follows a LAG", flush=True)
             before = int(get(ether_path, "wire", "rx-packets"))
             command(f"{ether_path}/remove wire3")
             ip("link", "del", "ow503eth3")
