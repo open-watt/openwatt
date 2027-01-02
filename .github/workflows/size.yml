@@ -6,7 +6,7 @@ permissions:
   contents: read
 jobs:
   build:
-    name: bl618 ${{ matrix.rev }}
+    name: bl808 ${{ matrix.rev }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
@@ -19,24 +19,29 @@ jobs:
           submodules: recursive
           fetch-depth: 1
       - if: matrix.rev == 'after'
-        run: cd third_party/urt && git fetch -q --depth 1 origin ow/bl618-short-calls && git checkout FETCH_HEAD -- platforms/bl618/bl618.ld && git diff --cached --stat
+        run: |
+          cd third_party/urt
+          sed -i 's/^\( *\)\*(\.text \.text\.\*)/\1*(.text._D8protocol*)\n\1*(.text.OUTLINED_FUNCTION_*)\n\1*libgcc.a:*(.text .text.*)\n\1*libc.a:*(.text .text.*)\n&/' platforms/bl808_m0/bl808_m0.ld platforms/bl808_d0/bl808_d0.ld
+          git diff
       - uses: dlang-community/setup-dlang@v2
         with:
           compiler: ldc-1.43.0
       - uses: ./.github/actions/setup-cross
         with:
           toolchain: riscv64-unknown-elf
-      - run: make -j4 CONFIG=release PLATFORM=bl618 build
+      - run: make -j4 CONFIG=release PLATFORM=bl808 build
       - name: Measure
         run: |
-          elf=$(ls bin/*_release/openwatt)
-          mkdir out
-          riscv64-unknown-elf-nm -n -S --demangle=dlang "$elf" > out/nm.txt
-          riscv64-unknown-elf-objdump -h "$elf" > out/sections.txt
-          riscv64-unknown-elf-objdump -d --no-show-raw-insn "$elf" > all.s
-          awk '/auipc/ { far = 1; next } far && /\t(jalr|jr)\t/ { n++; if (match($0, /<[^>]*>/)) to[substr($0, RSTART, RLENGTH)]++ } { far = 0 } /\tjal\t/ { near++ } END { print "long calls", n, "short", near; for (t in to) print to[t], t }' all.s | sort -rn > out/calls.txt
-          grep "long calls" out/calls.txt; grep -v "long calls" out/calls.txt | head -25; grep -E " \.(text|rodata|ramfunc) " out/sections.txt
-          for f in memcpy memset __riscv_save_0 __riscv_restore_0 OUTLINED_FUNCTION_825; do grep -w "$f" out/nm.txt | head -2; done
+          for core in bl808 bl808_d0; do
+            elf=bin/${core}_release/openwatt
+            mkdir -p out/$core
+            ls -l bin/${core}_release/*.bin
+            riscv64-unknown-elf-nm -n -S --demangle=dlang "$elf" > out/$core/nm.txt
+            riscv64-unknown-elf-objdump -h "$elf" > out/$core/sections.txt
+            riscv64-unknown-elf-objdump -d --no-show-raw-insn "$elf" > all.s
+            awk '/auipc/ { far = 1; next } far && /\t(jalr|jr)\t/ { n++; if (match($0, /<[^>]*>/)) to[substr($0, RSTART, RLENGTH)]++ } { far = 0 } /\tjal\t/ { near++ } END { print "long calls", n, "short", near; for (t in to) print to[t], t }' all.s | sort -rn > out/$core/calls.txt
+            echo "== $core"; grep "long calls" out/$core/calls.txt; grep -v "long calls" out/$core/calls.txt | head -12; grep -E " \.(text|rodata|ramfunc) " out/$core/sections.txt
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: calls-${{ matrix.rev }}
