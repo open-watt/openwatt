@@ -60,7 +60,7 @@ jobs:
           set -euo pipefail
           git rev-parse HEAD > revisions.txt
           git -C third_party/urt rev-parse HEAD >> revisions.txt
-          opts=(PLATFORM=esp32-c6 CONFIG=release "MODULES=serial shell wifi_radio wifi_sta wifi_scan" PRESERVE_NVS=1)
+          opts=(PLATFORM=esp32-c6 CONFIG=release "MODULES=serial shell wifi_radio wifi_sta wifi_ap wifi_scan" PRESERVE_NVS=1)
           make "${opts[@]}" module-versions > modules.txt
           cat modules.txt
           make -j4 "${opts[@]}" esp-idf-build

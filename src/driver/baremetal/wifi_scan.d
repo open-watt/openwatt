@@ -132,7 +132,8 @@ enum Read : ubyte { all, none, sizes }
 __gshared Read p_read;
 __gshared uint p_event, p_events;
 __gshared size_t p_null, p_short, p_all, p_good;
-__gshared bool p_untouched, p_restart;
+__gshared bool p_untouched, p_restart, p_reopen;
+__gshared Wifi* p_wifi;
 __gshared WifiScanResult[64] p_rows;
 
 void probe_event(Wifi wifi, WifiEvent event, const(void)*)
@@ -141,6 +142,17 @@ void probe_event(Wifi wifi, WifiEvent event, const(void)*)
         return;
     p_event = event == WifiEvent.scan_done ? 1 : 2;
     ++p_events;
+    if (p_reopen)
+    {
+        p_reopen = false;
+        wifi_close(*p_wifi);
+        WifiConfig open;
+        WifiScanConfig any;
+        p_restart = cast(bool)wifi_open(*p_wifi, 0, open);
+        wifi_set_event_callback(*p_wifi, &probe_event);
+        p_restart &= cast(bool)wifi_set_mode(*p_wifi, WifiMode.sta) && wifi_scan_start(*p_wifi, any);
+        return;
+    }
     if (event != WifiEvent.scan_done || p_read == Read.none)
         return;
     if (p_read == Read.sizes)
@@ -285,6 +297,17 @@ void run_probe(Session session, ref Wifi radio)
     wifi_set_mode(wifi, WifiMode.sta);
     session.write_line(tconcat("probe reopen: ", ok));
     probe_next(session, wifi, "reopen");
+
+    p_wifi = &wifi;
+    p_reopen = true;
+    probe_start(wifi);
+    probe_wait(wifi, 8_000);
+    uint first = p_event;
+    p_event = 0;
+    probe_clears = 0;
+    ms = probe_wait(wifi, 8_000);
+    session.write_line(tconcat("probe reopen-in-callback: first event ", first, " reopened and started ", p_restart, ", then event ", p_event, " in ", ms, " ms, networks ", p_all, " clears ", probe_clears));
+    probe_next(session, wifi, "reopen-in-callback");
     session.write_line("probe end");
 }
 
