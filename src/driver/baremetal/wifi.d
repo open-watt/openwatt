@@ -2,13 +2,14 @@ module driver.baremetal.wifi;
 
 version (wifi_radio):
 
-import urt.driver.wifi;
+import driver.wifi_mac;
 
 static if (num_wifi > 0) {
 
 import urt.atomic;
 import urt.endian;
 import urt.result;
+import urt.string.ascii : to_upper;
 import urt.time;
 
 import manager;
@@ -27,6 +28,15 @@ nothrow @nogc:
 
 // TODO: integrate TX completion/backpressure accounting; see the uRT #258 follow-up in TODO.md.
 
+static if (wifi_selects_width)
+    enum ChannelWidth : ubyte
+    {
+        auto_,
+        _20mhz = 20,
+        _40mhz = 40,
+        _80mhz = 80,
+    }
+
 final class BuiltinWiFi : WiFiInterface
 {
 nothrow @nogc:
@@ -34,6 +44,7 @@ nothrow @nogc:
     ~this() {}
 
     enum bool supports_apsta = wifi_supports_apsta;
+    enum bool fewer_aps_beside_sta = supports_apsta && wifi_max_aps > wifi_max_aps_beside_sta;
 
     enum type_name = "wifi";
     enum path = "/interface/wifi";
@@ -42,6 +53,26 @@ nothrow @nogc:
     {
         super(collection_type_info!BuiltinWiFi, id, flags);
     }
+
+    static if (num_wifi > 1)
+    {
+        final ubyte port() const pure
+            => _port;
+        final const(char)[] port(ubyte value)
+        {
+            if (value >= num_wifi)
+                return "invalid radio port";
+            if (_port == value)
+                return null;
+            _port = value;
+            mark_set!(typeof(this), "port")();
+            restart();
+            return null;
+        }
+    }
+
+    static if (num_wifi > 1 || wifi_selects_width)
+        alias Properties = RadioProperties!();
 
     final Result drv_transmit(WifiVif vif, const(ubyte)[] data)
     {
@@ -153,8 +184,8 @@ nothrow @nogc:
             return "only one STA per radio";
         if (!supports_apsta && sta_count > 0 && ap_count > 0)
             return "concurrent AP+STA is not supported by this WiFi firmware";
-        if (wifi_max_aps > 1 && sta_count > 0 && ap_count > 1)
-            return ap_pair_with_sta;
+        if (fewer_aps_beside_sta && sta_count > 0 && ap_count > wifi_max_aps_beside_sta)
+            return too_many_beside_sta;
         return null;
     }
 
@@ -209,18 +240,18 @@ nothrow @nogc:
 protected:
     override bool validate() const
     {
-        if (_num_ap > wifi_max_aps || _num_client > 1 || (wifi_max_aps > 1 && _num_ap > 1 && _num_client > 0))
+        if (_num_ap > wifi_max_aps || _num_client > 1 || (fewer_aps_beside_sta && _num_ap > wifi_max_aps_beside_sta && _num_client > 0))
             return false;
         if (!supports_apsta && _num_ap > 0 && _num_client > 0)
             return false;
-        if (!wifi_band_supported(0, band))
+        if (!wifi_band_supported(_port, band))
             return false;
         return super.validate();
     }
 
     override const(char)[] status_message() const
     {
-        if (!wifi_band_supported(0, band))
+        if (!wifi_band_supported(_port, band))
             return "band is not supported by this radio";
         if (_num_ap > wifi_max_aps)
             return too_many_aps;
@@ -228,8 +259,8 @@ protected:
             return "only one STA per radio";
         if (!supports_apsta && _num_ap > 0 && _num_client > 0)
             return "concurrent AP+STA is not supported by this WiFi firmware";
-        if (wifi_max_aps > 1 && _num_ap > 1 && _num_client > 0)
-            return ap_pair_with_sta;
+        if (fewer_aps_beside_sta && _num_ap > wifi_max_aps_beside_sta && _num_client > 0)
+            return too_many_beside_sta;
         return super.status_message();
     }
 
@@ -241,8 +272,17 @@ protected:
             cfg.tx_power = tx_power;
             cfg.channel = super.channel;
             cfg.band = band;
+            static if (wifi_selects_width)
+                cfg.max_width = prop_read!(BuiltinWiFi, "channel-width");
+            static if (wifi_selects_country)
+            {
+                if (country.length == 2)
+                    cfg.country = [cast(ubyte)country[0].to_upper, cast(ubyte)country[1].to_upper];
+                else if (country.length)
+                    log.warning("country must be two letters");
+            }
 
-            if (!wifi_open(_wifi, 0, cfg))
+            if (!wifi_open(_wifi, _port, cfg))
             {
                 log.error("WiFi radio init failed");
                 return CompletionStatus.error;
@@ -308,6 +348,12 @@ protected:
         schedule_mode_update(getTime());
     }
 
+    static if (wifi_selects_country)
+        override void on_country_changed()
+        {
+            restart();
+        }
+
     override void on_tx_power_changed()
     {
         if (_wifi.is_open)
@@ -335,7 +381,8 @@ protected:
             return;
         if (_num_client > 0)
             return;
-        if (_num_ap > 0 || !running)
+        // Going back to automatic means forgetting the last channel, which takes a fresh start.
+        if (_num_ap > 0 || ch == 0 || !running)
         {
             restart();
             return;
@@ -361,10 +408,27 @@ protected:
     }
 
 private:
-    enum too_many_aps = wifi_max_aps > 1 ? "only two APs per radio" : "only one AP per radio";
-    enum ap_pair_with_sta = "two APs cannot run beside a STA";
+    enum too_many_aps = wifi_max_aps > 1 ? "too many APs for this radio" : "only one AP per radio";
+    enum too_many_beside_sta = "too many APs to run beside a STA";
+
+    template RadioProperties()
+    {
+        static if (num_wifi > 1)
+            alias Ports = AliasSeq!(Prop!("port", port));
+        else
+            alias Ports = AliasSeq!();
+        static if (wifi_selects_width)
+            alias Widths = AliasSeq!(Elem!("channel-width", ChannelWidth, OnChange!restart, Category!"radio"));
+        else
+            alias Widths = AliasSeq!();
+        alias RadioProperties = AliasSeq!(Ports, Widths);
+    }
 
     Wifi _wifi;
+    static if (num_wifi > 1)
+        ubyte _port;
+    else
+        enum ubyte _port = 0;
     static if (wifi_max_aps > 1)
     {
         WLANBaseInterface[wifi_max_aps] _aps;
@@ -384,10 +448,10 @@ private:
 
     Result update_drv_mode()
     {
-        // A station needs the second access point's interface. One that runs there moves to the first as it restarts.
-        static if (wifi_max_aps > 1)
+        // A station may need an access point's interface. One that runs there moves to a lower one as it restarts.
+        static if (fewer_aps_beside_sta)
             if (_num_client > 0)
-                foreach (ap; _aps[1 .. $])
+                foreach (ap; _aps[wifi_max_aps_beside_sta .. $])
                     if (ap)
                     {
                         ap.restart();
@@ -468,12 +532,18 @@ private:
             g_app.cancel(&mode_update_event);
             _mode_retry_scheduled = false;
         }
+        set_active_channel(0);
         if (_wifi.is_open)
         {
             wifi_set_rx_callback(_wifi, null);
             wifi_set_event_callback(_wifi, null);
-            wifi_set_ready_callback(null);
             _active_radios[_wifi.port] = null;
+            // The callback serves every radio, so it goes with the last one.
+            bool others;
+            foreach (radio; _active_radios)
+                others |= radio !is null;
+            if (!others)
+                wifi_set_ready_callback(null);
             wifi_close(_wifi);
         }
         atomicStore!(MemoryOrder.release)(_wifi_pump_pending, 0u);
@@ -690,6 +760,8 @@ nothrow @nogc:
 
     static void init()
     {
+        static if (wifi_selects_width)
+            g_app.register_enum!ChannelWidth();
         g_app.console.register_collection!BuiltinWiFi();
         BuiltinWiFi._pump_doorbell = register_doorbell(&BuiltinWiFi.pump_radios, EventPriority.bulk);
     }

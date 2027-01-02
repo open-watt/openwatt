@@ -332,6 +332,14 @@ endif
 ifdef CONF_DIR
     DFLAGS := $(DFLAGS) -J $(CONF_DIR)
     CONF_SOURCES := $(wildcard $(CONF_DIR)/system.conf $(CONF_DIR)/default.conf)
+    ifeq ($(BOARD),hap-ac2)
+        CONF_SOURCES += $(CONF_DIR)/radios.conf $(CONF_DIR)/lan.conf
+        ifneq ($(filter wifi_radio,$(MOD_SET)),)
+            AC2_RADIO_DIR := platforms/ipq4018/vendor/hap-ac2
+            DFLAGS += -J $(AC2_RADIO_DIR)
+            CONF_SOURCES += $(AC2_RADIO_DIR)/firmware-5.bin $(AC2_RADIO_DIR)/lzor-dictionary.bin
+        endif
+    endif
 endif
 
 # RouterOS marker adds the container tarball as a build artefact
@@ -531,8 +539,17 @@ ifneq ($(filter ipq4018 ipq6010,$(PLATFORM)),)
     EXTRA_ARTEFACTS := $(TARGETDIR)/kernel
 endif
 
+ifdef AC2_RADIO_DIR
+    EXTRA_ARTEFACTS += $(TARGETDIR)/LICENSE.QualcommAtheros-ath10k
+endif
+
 .PHONY: build
 build: $(TARGET) $(EXTRA_ARTEFACTS)
+
+ifdef AC2_RADIO_DIR
+$(TARGETDIR)/LICENSE.QualcommAtheros-ath10k: $(AC2_RADIO_DIR)/LICENSE.QualcommAtheros-ath10k | $(TARGET)
+	cp $< $@
+endif
 
 ifeq ($(PLATFORM),rtl8720)
 $(TARGETDIR)/km4_image2.bin: $(TARGET) $(URT_DIR)/tools/pack_amebad.py $(BOARD_MAKEFILES)

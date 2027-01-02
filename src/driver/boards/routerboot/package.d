@@ -194,9 +194,22 @@ version (RouterBootSpiNor)
 
 version (HapAx2) version = WlanCalibration;
 else version (unittest) version = WlanCalibration;
+version (HapAc2) version = WlanRecords;
+else version (unittest) version = WlanRecords;
 
 version (WlanCalibration)
     enum wlan_workspace_size = 2 * 65536;
+
+version (WlanRecords)
+{
+    enum wlan_block_size = 0x2f20;
+    // One radio's calibration, then its board data.
+    enum wlan_record_size = 2 * wlan_block_size;
+}
+
+version (HapAc2)
+    bool board_wlan_calibration(ubyte radio, const(ubyte)[] dictionary, ubyte[] workspace, ref ubyte[wlan_record_size] record)
+        => decode_record(hard_config(), radio, dictionary, workspace, record);
 
 version (HapAx2)
     const(ubyte)[] board_wlan_calibration(ubyte[] workspace) => decode_calibration(hard_config(), workspace);
@@ -341,6 +354,35 @@ version (WlanCalibration)
         auto runs = find_tag!true(scratch[4 .. n], 0x8001);
         auto result = workspace[0 .. size];
         return unpack_runs(runs, result) == size ? result : null;
+    }
+}
+
+version (WlanRecords)
+{
+    import driver.boards.routerboot.calibration : unpack_lzo, unpack_runs;
+
+    bool decode_record(const(ubyte)[] records, ubyte radio, const(ubyte)[] dictionary, ubyte[] workspace, ref ubyte[wlan_record_size] record)
+    {
+        auto payload = find_tag!true(records, Tag.wlan);
+        if (radio > 1 || payload.length < 4 || littleEndianToNative!uint(payload[0 .. 4]) != 0x524f_5a4c)
+            return false;
+        const(ubyte)[] unpacked = workspace[0 .. unpack_lzo(dictionary, payload[4 .. $], workspace)];
+        // The dictionary leaves its own bytes in front of the records.
+        while (unpacked.length >= 4 && littleEndianToNative!uint(unpacked[0 .. 4]) != 0x0045_5244)
+            unpacked = unpacked[4 .. $];
+        if (unpacked.length < 4)
+            return false;
+        auto runs = find_tag!true(unpacked[4 .. $], radio ? 0x8201 : 0x8001);
+        return unpack_runs(runs, record) == record.length && block_valid(record[0 .. wlan_block_size]) && block_valid(record[wlan_block_size .. $]);
+    }
+
+    // Each block starts with its length, and the XOR of its words is all ones.
+    bool block_valid(const(ubyte)[] block)
+    {
+        ushort sum;
+        for (size_t i = 0; i < block.length; i += 2)
+            sum ^= block[i] | block[i + 1] << 8;
+        return sum == 0xffff && (block[0] | block[1] << 8) == block.length;
     }
 }
 
@@ -852,4 +894,68 @@ unittest
         assert(!decode_calibration(factory[0 .. n], workspace).length);
     static immutable ubyte[] duplicate = [1, 128, 1, 0, 2, 0, 0, 0, 1, 128, 1, 0, 3, 0, 0, 0, 0, 0, 0, 0];
     assert(!find_tag!true(duplicate, 0x8001).length);
+}
+
+unittest
+{
+    static ubyte[] store(ubyte[] dst, scope const(ubyte)[] src...)
+    {
+        dst[0 .. src.length] = src[];
+        return dst[src.length .. $];
+    }
+
+    // Two blocks for each radio, holding only their length, the word that balances it and a mark.
+    ubyte[1024] runs = void;
+    ubyte[] rest = store(runs[], 0x44, 0x52, 0x45, 0);
+    foreach (ubyte radio; 0 .. 2)
+    {
+        enum repeats = (wlan_block_size - 8) / 127, left = (wlan_block_size - 8) % 127;
+        enum ushort length = 2 * (9 + 2 * repeats + 2);
+        rest = store(rest, 0x01, radio ? 0x82 : 0x80, length & 0xff, length >> 8);
+        foreach (block; 0 .. 2)
+        {
+            rest = store(rest, 0xf8, 0x20, 0x2f, 0xdf, 0xd0, radio, 0, radio, 0);
+            foreach (i; 0 .. repeats)
+                rest = store(rest, 127, 0);
+            rest = store(rest, left, 0);
+        }
+        rest = store(rest, 0, 0);
+        static assert(length % 4 == 2);
+    }
+    rest = store(rest, 0, 0, 0, 0);
+    const size = runs.length - rest.length;
+
+    // One LZO literal run, split so that the first part comes from the dictionary.
+    ubyte[1100] packed = void;
+    size_t head = 1, extra = size - 18;
+    packed[0] = 0;
+    for (; extra > 255; extra -= 255)
+        packed[head++] = 0;
+    packed[head++] = cast(ubyte)extra;
+    packed[head .. head + size] = runs[0 .. size];
+    store(packed[head + size .. $], 17, 0, 0);
+    const total = head + size + 3;
+    const split = head + 4;
+    ubyte[1100] factory = void;
+    const length = total - split + 4;
+    rest = store(factory[], 0x16, 0, cast(ubyte)length, cast(ubyte)(length >> 8), 'L', 'Z', 'O', 'R');
+    rest = store(rest, packed[split .. total]);
+    const padding = (4 - length % 4) % 4;
+    rest[0 .. padding + 4] = 0;
+    const(ubyte)[] records = factory[0 .. factory.length - rest.length + padding + 4];
+
+    ubyte[1100] workspace = void;
+    ubyte[wlan_record_size] record = void;
+    foreach (ubyte radio; 0 .. 2)
+    {
+        assert(decode_record(records, radio, packed[0 .. split], workspace[], record));
+        assert(record[4] == radio && record[wlan_block_size + 6] == radio && !record[$ - 1]);
+    }
+    foreach (n; 0 .. records.length)
+        assert(!decode_record(records[0 .. n], 0, packed[0 .. split], workspace[], record));
+    assert(!decode_record(records, 2, packed[0 .. split], workspace[], record));
+    assert(!decode_record(records, 0, null, workspace[], record));
+    assert(!decode_record(records, 0, packed[0 .. split], workspace[0 .. 100], record));
+    record[100] ^= 1;
+    assert(!block_valid(record[0 .. wlan_block_size]));
 }

@@ -2,7 +2,7 @@ module driver.baremetal.wifi_ap;
 
 version (wifi_ap):
 
-import urt.driver.wifi;
+import driver.wifi_mac;
 
 static if (num_wifi > 0) {
 
@@ -51,12 +51,12 @@ nothrow @nogc:
     }
 
 protected:
-    override void on_max_clients_changed(ubyte value)
+    override void on_max_clients_changed(WifiClientCount value)
     {
         auto r = dyn_cast!BuiltinWiFi(radio);
         if (!r || !running || !r.running)
             return;
-        if (!wifi_ap_set_max_clients(r.wifi, value))
+        if (!wifi_ap_set_max_clients(r.wifi, value, _vif))
             restart();
     }
 
@@ -138,25 +138,29 @@ protected:
         final switch (auth)
         {
             case router.iface.wifi_ap.WifiAuth.open:
-                ap_cfg.auth = urt.driver.wifi.WifiAuth.open;
+                ap_cfg.auth = driver.wifi_mac.WifiAuth.open;
                 break;
             case router.iface.wifi_ap.WifiAuth.wpa2:
-                ap_cfg.auth = urt.driver.wifi.WifiAuth.wpa2_psk;
+                ap_cfg.auth = driver.wifi_mac.WifiAuth.wpa2_psk;
                 break;
             case router.iface.wifi_ap.WifiAuth.wpa3:
-                ap_cfg.auth = urt.driver.wifi.WifiAuth.wpa3_psk;
+                ap_cfg.auth = driver.wifi_mac.WifiAuth.wpa3_psk;
                 break;
             case router.iface.wifi_ap.WifiAuth.wpa2_wpa3:
-                ap_cfg.auth = urt.driver.wifi.WifiAuth.wpa2_wpa3_psk;
+                ap_cfg.auth = driver.wifi_mac.WifiAuth.wpa2_wpa3_psk;
                 break;
             case router.iface.wifi_ap.WifiAuth.wpa2_enterprise:
-                ap_cfg.auth = urt.driver.wifi.WifiAuth.wpa2_enterprise;
+                ap_cfg.auth = driver.wifi_mac.WifiAuth.wpa2_enterprise;
                 break;
             case router.iface.wifi_ap.WifiAuth.wpa3_enterprise:
-                ap_cfg.auth = urt.driver.wifi.WifiAuth.wpa3_enterprise;
+                ap_cfg.auth = driver.wifi_mac.WifiAuth.wpa3_enterprise;
                 break;
         }
         ap_cfg.channel = radio.channel != 0 ? radio.channel : radio.active_channel;
+        WifiCapability caps;
+        const known = radio.drv_get_capability(radio.band, caps);
+        static if (wifi_selects_width)
+            ap_cfg.bandwidth = caps.bandwidth;
         static if (wifi_ap_follows_sta_channel)
             if (radio.has_sta_bound())
             {
@@ -167,8 +171,11 @@ protected:
                     return CompletionStatus.continue_;
                 }
                 ap_cfg.channel = radio.active_channel;
+                static if (wifi_selects_width)
+                    ap_cfg.bandwidth = link.bandwidth;
             }
         ap_cfg.max_clients = max_clients;
+        ap_cfg.client_isolation = client_isolation;
         ap_cfg.hidden = hidden;
 
         _ap_started_seq_start = radio.ap_started_seq[_vif - WifiVif.ap];
@@ -183,8 +190,7 @@ protected:
         }
 
         // the BSS runs whatever the radio's protocol set allows, at the width we just configured
-        WifiCapability caps;
-        if (radio.drv_get_capability(radio.band, caps))
+        if (known)
             set_phy_mode(caps.phy_mode, ap_cfg.bandwidth, caps.nss, false);
 
         _ap_config_sent = true;

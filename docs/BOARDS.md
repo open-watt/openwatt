@@ -117,6 +117,7 @@ CI builds generic `rtl8720`, `bk7258` and `bk7239n` images. For installation on
 a NiceMCU board, build with its `BOARD` selector to enforce the application
 slot limit and reserve the correct filesystem region.
 
+- **MikroTik hAP ac²**: Connect to the open `OpenWatt-hAP-ac2-2.4g` or `OpenWatt-hAP-ac2-5g` network for console access over Telnet, or use Ethernet with DHCP. See [Wi-Fi notes](../platforms/ipq4018/vendor/hap-ac2/README.md).
 - **SmartEVSE v3.0**: Follow the [installation and stock firmware recovery guide](../platforms/esp32/boards/smartevse-v30/MIGRATION.md).
 - **Waveshare ESP32-S3-RS485-CAN**: Connect to the `OpenWatt-Waveshare` setup network with password `openwatt-setup` for console access over Telnet.
 - **Wireless-Tag WT99P4C5-S1**: Use Ethernet with DHCP or the serial console on `USB_UART`. Wireless networking is unavailable.
