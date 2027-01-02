@@ -11,6 +11,9 @@ every 32 bytes.
 
 OpenWatt replaces the factory application and keeps the factory bootloader.
 
+The build also produces `openwatt.rbl`, an image for updates over the network. That
+step needs `ltchiptool==4.14.4` from pip.
+
 The light marked P18 is the status light, dimmed by PWM.
 
 ## Radio
@@ -61,11 +64,40 @@ board only.
 | --- | --- |
 | 0x000000 to 0x011000 | Factory bootloader. Never write it: the loader depends on it. |
 | 0x011000 to 0x1dc000 | Application |
-| 0x200000 to 0x3c0000 | OpenWatt's littlefs |
+| 0x1dc000 to 0x253000 | Unused. The bootloader erases it with every update. |
+| 0x253000 to 0x37c000 | Update slot, 1188 KiB |
+| 0x37c000 to 0x3fc000 | OpenWatt's littlefs, 512 KiB |
 | 0x3fc000 to 0x400000 | Factory settings, unused by OpenWatt |
 
-The factory does not write-protect this flash. OpenWatt writes only to its
-littlefs, but a loader can reach the bootloader, so check its offsets.
+The factory does not write-protect this flash. OpenWatt writes only to its update
+slot and littlefs, but a loader can reach the bootloader, so check its offsets.
+
+## Updates
+
+Network updates need `FEATURES=switch-http`, or a build with the `ota` module, and a
+working network interface. Send `openwatt.rbl` to the address set in `/apps/ota`.
+OpenWatt checks the package's header and checksum before it reboots, and the factory
+bootloader checks them again before it replaces the application. A damaged or incomplete
+upload leaves the running version in place.
+
+Install only packages made by this build. Nothing checks the real unpacked size, so a
+package made with a false one could overwrite the bootloader, and the board could then
+not be recovered over serial.
+
+## Moving from a build with the littlefs at 0x200000
+
+Older builds kept the littlefs at 0x200000 to 0x3c0000. This one does not read it, so
+saved settings are lost once, when you first write it over serial.
+
+1. Before that, run `/system/config/export` and keep the output.
+2. Write the new build, then run `/system/fs/format` and reboot.
+3. Enter the exported commands on the console and save them with `/system/config/save`.
+
+A serial read of the old range is only a recovery copy for going back to an older build.
+Never write it while a newer build is installed: it is larger than the new littlefs, and
+would overwrite the update slot.
+
+## Console and recovery
 
 The console is UART0, on the USB serial adapter at 115200 baud. A new board
 needs `/system/fs/format` once before configuration can be saved.
