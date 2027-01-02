@@ -90,3 +90,89 @@ jobs:
         with:
           name: c6-scan
           path: evidence
+
+  sizes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        arch: [riscv]
+        variant: [old, old-scan, new, new-scan]
+    env:
+      UPLOAD_FIRMWARE: ${{ github.event_name != 'pull_request' }}
+      IDF_TARGETS: ${{ matrix.arch == 'xtensa' && 'esp32,esp32s3' || 'esp32c5,esp32c6,esp32p4' }}
+      IDF_CCACHE_ENABLE: 1
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_COMPILERCHECK: content
+      CCACHE_MAXSIZE: 384M
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      # Xtensa passes LDC bitcode to esp-clang's llc, which uses LLVM 21 in the pinned IDF.
+      - name: Setup LDC
+        uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ${{ matrix.arch == 'xtensa' && 'ldc-1.42.0' || 'ldc' }}
+
+      - name: Setup ESP-IDF
+        id: esp-idf
+        uses: ./.github/actions/setup-esp-idf
+        with:
+          targets: ${{ env.IDF_TARGETS }}
+          llc: ${{ matrix.arch == 'xtensa' }}
+
+      - name: Install ESP build tools
+        uses: ./.github/actions/apt-install
+        with:
+          key: ccache-lld
+          packages: ccache lld
+
+      - name: Configure ESP-IDF object cache
+        run: |
+          echo "CCACHE_DIR=$RUNNER_TEMP/esp-idf-ccache" >> "$GITHUB_ENV"
+          echo "IDF_OBJECT_CACHE=esp-idf-objects-v2-$ImageOS-${{ matrix.arch }}-$IDF_REF-" >> "$GITHUB_ENV"
+
+      - name: Restore ESP-IDF objects
+        id: idf-objects
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ env.IDF_OBJECT_CACHE }}${{ hashFiles('platforms/**/sdkconfig*', 'platforms/**/CMakeLists.txt', 'platforms/esp32-common/*.cmake', 'Makefile', 'features.mk') }}
+          restore-keys: ${{ env.IDF_OBJECT_CACHE }}
+
+      - name: Build the normal C6 firmware
+        env:
+          V: ${{ matrix.variant }}
+        run: |
+          set -euo pipefail
+          git fetch -q --depth 1 origin c9a7a3d3c3f7082c71fcb95bf5206b05c34036be
+          git checkout -q FETCH_HEAD -- platforms/esp32c6 src/driver/baremetal/wifi_scan.d
+          rm platforms/esp32c6/main/volatile.c
+          case $V in old*)
+            git -C third_party/urt fetch -q --depth 1 origin master
+            git -C third_party/urt checkout -q FETCH_HEAD
+            # the old driver asserts when asked to scan; claim that it can, so the same OpenWatt code links
+            sed -i 's/version (Espressif) enum bool wifi_supports_scan = false;/version (Espressif) enum bool wifi_supports_scan = true;/' third_party/urt/src/urt/driver/wifi.d
+            grep -q 'version (Espressif) enum bool wifi_supports_scan = true;' third_party/urt/src/urt/driver/wifi.d
+          esac
+          without=
+          case $V in old|new) without=WITHOUT=wifi_scan;; esac
+          make -j4 PLATFORM=esp32-c6 CONFIG=release $without esp-idf-build
+          out=obj/esp32-c6_release/esp-idf
+          mkdir evidence
+          git -C third_party/urt rev-parse HEAD > evidence/urt.txt
+          set +u
+          . "$ESP_IDF_PATH/export.sh" >/dev/null
+          set -u
+          riscv32-esp-elf-readelf -SW "$out/openwatt.elf" | tee evidence/sections.txt
+          riscv32-esp-elf-nm -S "$out/openwatt.elf" > evidence/symbols.txt
+          cp "$out/openwatt.map" evidence/ || true
+          stat -c %s "$out/openwatt.bin" | tee evidence/bin.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sizes-${{ matrix.variant }}
+          path: evidence
