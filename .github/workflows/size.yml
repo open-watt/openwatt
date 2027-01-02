@@ -1,0 +1,67 @@
+name: Symbol sizes
+concurrency:
+  group: rstp-size
+  cancel-in-progress: true
+on:
+  push:
+    branches: [ "ow/rstp-size" ]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          fetch-depth: 1
+      - uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ldc
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq libmbedtls-dev
+      - run: make ARCH=x86_64 CONFIG=unittest OS=linux COMPILER=ldc
+      - run: ./bin/x86_64_linux_unittest/openwatt_test
+  build:
+    name: ${{ matrix.target.key }} ${{ matrix.rev.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        rev:
+          - { name: base, sha: 599c421f96ce6fc76761d91ea43ca4f436bc3b49 }
+          - { name: new }
+        target:
+          - { key: bl618, make: PLATFORM=bl618, toolchain: riscv64-unknown-elf }
+          - { key: rp2350, make: PLATFORM=rp2350, toolchain: arm-none-eabi }
+          - { key: hap-ac2, make: BOARD=hap-ac2, toolchain: arm-none-eabi }
+          - { key: rb760igs, make: BOARD=rb760igs, toolchain: mipsel-linux-gnu, packages: gcc-mipsel-linux-gnu meson ninja-build }
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ matrix.rev.sha }}
+          submodules: recursive
+          fetch-depth: 1
+      - uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ldc-1.43.0
+      - uses: ./.github/actions/setup-cross
+        with:
+          toolchain: ${{ matrix.target.toolchain }}
+          packages: ${{ matrix.target.packages }}
+      - run: make -j4 CONFIG=release ${{ matrix.target.make }} build
+      - name: List symbols
+        run: |
+          elf=$(ls bin/*_release/openwatt)
+          mkdir out
+          sudo apt-get install -y -qq binutils-multiarch >/dev/null 2>&1 || true
+          ${{ matrix.target.toolchain }}-nm -S --size-sort --demangle=dlang "$elf" > out/nm.txt
+          ${{ matrix.target.toolchain }}-objdump -h "$elf" > out/sections.txt
+          ${{ matrix.target.toolchain }}-objdump -d -r --no-show-raw-insn --demangle=dlang "$elf" | awk '/^[0-9a-f]+ </{keep=/bridge|eth_switch/} keep' > out/bridge.s
+          wc out/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sym-${{ matrix.target.key }}-${{ matrix.rev.name }}
+          path: out
+          if-no-files-found: error
