@@ -1015,6 +1015,8 @@ nothrow @nogc:
                 ushort s = cast(ushort)(_tx_una + k);
                 release_frame(s, newest, clean);
                 complete_items(s);
+                if (_phase != Phase.established)
+                    return;
                 Frame* f = &_frames[s & (window_max - 1)];
                 foreach (l, c; f.chunks)
                     _unacked[l] -= c;
@@ -2576,6 +2578,42 @@ unittest
         w.tick();
         assert(ex.established == 1 && ey.established == 1 && ex.closed == 0 && ey.closed == 0);
         assert(at_a.count == 1 && at_a.bad == 0 && sent.other == 0 && sent.complete == (source != 2));
+        w.a.close();
+        w.b.close();
+    }
+
+    // a completion that closes the session leaves the reopened one's window alone
+    {
+        static struct Closer
+        {
+            RDPEndpoint* ep;
+            InetAddress peer;
+            void done(int, MessageState) nothrow @nogc
+            {
+                ep.close_session(peer);
+            }
+        }
+
+        Wire w;
+        w.addr_a = wire.addr_a;
+        w.addr_b = wire.addr_b;
+        Sink at_a, at_b;
+        Events ex, ey;
+        w.b = make_endpoint(w, at_b, ey, null);
+        w.a = make_endpoint(w, at_a, ex, &w.addr_b);
+        w.pump();
+        Closer closer = Closer(w.a, w.addr_b);
+        assert(w.a.send(make_message(0, 20, PCP.be), w.addr_b, &closer.done) > 0);
+        w.flush(w.b);
+        w.b._sessions[0].send_ack(g_test_time);
+        w.flush(w.a);
+        RDPSession* s = w.a._sessions[0];
+        assert(ex.closed == 1 && s._phase == RDPSession.Phase.opening && s._tx_una == s._isn + 1 && s._unacked == (ubyte[lanes]).init);
+        at_b.next[] = 0;
+        w.tick();
+        assert(w.a.send(make_message(0, 20, PCP.be), w.addr_b) > 0);
+        w.tick();
+        assert(at_b.count == 2 && at_b.bad == 0 && s.in_flight == 0);
         w.a.close();
         w.b.close();
     }
