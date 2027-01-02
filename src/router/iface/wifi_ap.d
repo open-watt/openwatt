@@ -92,6 +92,10 @@ nothrow @nogc:
 protected:
     void on_max_clients_changed(ubyte value) {}
 
+    // Starting can take many attempts, and the password may be taken away after the first.
+    override CompletionStatus startup()
+        => password_missing() ? CompletionStatus.error : super.startup();
+
 private:
     WifiAuth _auth;
     bool _client_isolation;
