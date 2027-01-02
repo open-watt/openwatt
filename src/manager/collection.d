@@ -8,6 +8,7 @@ import urt.result;
 import urt.string;
 import urt.time : Duration, MonoTime, getTime;
 
+import manager.features : has;
 import manager.id;
 
 public import manager.base;
@@ -87,7 +88,8 @@ enum CollectionType : ubyte
     telnet_server,
     bridge_port,
     mdns_server,
-    count
+    eth_switch, // last, so that a build without the module has no table for it
+    count = has!"eth_switch" ? eth_switch + 1 : eth_switch
 }
 
 // A collection past the type field's width would alias another's table and lose its name.

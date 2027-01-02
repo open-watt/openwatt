@@ -144,14 +144,11 @@ ModuleRegistration[] collect_modules()
 
     version (HapAc2)
     {
-        import driver.boards.hap_ac2;
-        result ~= collect_module!(driver.boards.hap_ac2)();
-    }
-
-    version (HapAx2)
-    {
-        import driver.boards.hap_ax2;
-        result ~= collect_module!(driver.boards.hap_ax2)();
+        static if (has!"wifi_radio")
+        {
+            import driver.boards.hap_ac2;
+            result ~= collect_module!(driver.boards.hap_ac2)();
+        }
     }
 
     version (linux)
@@ -217,7 +214,8 @@ ModuleRegistration[] collect_modules()
     static if (has!"wpan" && is(WpanModule))
         result ~= collect_module!(driver.wpan)();
 
-    import driver.sfp;
+    import driver.baremetal.eth_switch, driver.sfp;
+    result ~= collect_module!(driver.baremetal.eth_switch)();
     result ~= collect_module!(driver.sfp)();
 
     import driver.power.regulator, driver.rtc.pcf85063;

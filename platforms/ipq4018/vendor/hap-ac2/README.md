@@ -11,4 +11,4 @@ The dictionary supplies the initial LZO stream. Each board supplies its own cali
 
 ## Default access points
 
-Both access points start open, and the console has no password. OpenWatt also routes from them to Ethernet. Secure or disable them once the board is set up.
+Both access points start open, and the console has no password. OpenWatt also routes from them to `ether1`. Secure or disable them once the board is set up.
