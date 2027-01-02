@@ -11,6 +11,7 @@ import urt.util : align_down;
 version (pcap_cli)
     import urt.string.format : concat;
 
+import router.iface.checksum : complete_checksum;
 public import router.iface.mac;
 
 nothrow @nogc:
@@ -340,6 +341,22 @@ nothrow @nogc:
     {
         vlan &= 0xF000;
         vlan_tag = VlanTag.none;
+    }
+
+    // moves the tag into the payload to make way for an outer one; the packet needs 4 bytes of headroom
+    void bury_vlan_tag()
+    {
+        // a frame's checksum can't be completed once its IP header is behind a tag
+        if (checksum_pending)
+        {
+            complete_checksum(cast(ubyte[])payload, cast(EtherType)eth.ether_type);
+            checksum_pending = false;
+        }
+        ushort* tci = cast(ushort*)alloc_prefix(4).ptr;
+        storeBigEndian(tci, vlan);
+        storeBigEndian(tci + 1, eth.ether_type);
+        eth.ether_type = vlan_tpid(vlan_tag == VlanTag.none ? VlanTag._8100 : vlan_tag);
+        consume_vlan_tag();
     }
 
     bool has_hw_timestamp() const pure

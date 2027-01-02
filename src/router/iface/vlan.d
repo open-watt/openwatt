@@ -183,11 +183,15 @@ protected:
     {
         if (packet.type != PacketType.ethernet)
             return super.forward(packet, callback, queue_policy);
+        immutable tagged = packet.vid != 0 || packet.vlan_tag != VlanTag.none;
+        if (tagged)
+            packet = packet_mutable(packet, 4);
         packet = admit(packet, callback);
         if (!packet)
             return -1;
 
-        debug assert(packet.vid == 0 && packet.vlan_tag == VlanTag.none, "packet already has a vlan tag");
+        if (tagged)
+            packet.bury_vlan_tag();
         packet.vlan = (packet.vlan & 0xF000) | (_vlan & 0xFFF);
         packet.vlan_tag = _tag;
 
