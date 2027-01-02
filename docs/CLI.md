@@ -741,21 +741,6 @@ If either will not hand the ports back, setting it fails. A switch chip then
 restarts, which may interrupt forwarding. A port that moves here from another bridge
 waits until the chip has let go of it.
 
-With `rstp` on, ports that would close a loop discard traffic until they are needed.
-A new port discards while it listens for other bridges, for 3 seconds, or 20 on a
-shared link. If it hears none it is taken for an edge port, one that leads only to
-hosts, and forwards. A port that leads to a bridge forwards as soon as that bridge
-agrees. On a shared link, or when the bridge doesn't answer, it waits up to 35
-seconds instead. A neighbour that only speaks the older STP is detected and answered
-in STP. Once a port has heard a bridge it is no edge port until its link drops, so
-replacing a bridge with a host behind an unmanaged switch costs the host 30 seconds.
-
-RSTP controls only ports that the bridge switches in software. With `rstp` on,
-neither the Linux kernel nor a switch chip switches for the bridge, which is slower.
-If either will not hand the ports back, setting it fails. A switch chip then
-restarts, which may interrupt forwarding. A port that moves here from another bridge
-waits until the chip has let go of it.
-
 ```text
 /interface/bridge/add name=lan rstp=true priority=4096
 /interface/bridge/port/add bridge=lan interface=ether1
@@ -979,8 +964,7 @@ network, add them to the same bridge:
 ```
 
 The switch then passes traffic between them by itself, without loading the processor. With
-`vlan-filtering` or `rstp` on, the processor does that work instead,
-which is slower.
+`vlan-filtering` or `rstp` on, the processor does that work instead, which is slower.
 
 - **If the switch doesn't start,** its status says why: for example, two ports have the same name, or
   a name is already in use.
