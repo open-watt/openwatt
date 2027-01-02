@@ -201,7 +201,7 @@ nothrow @nogc:
         }
     }
 
-private:
+public:
     UDPEndpoint* _udp;
     RDPRecvHandler _on_recv;
     RDPEventHandler _on_event;
@@ -438,7 +438,7 @@ private:
 }
 
 
-private:
+public:
 
 enum window_max = 16;
 // the window's last slots are kept for frames led by control traffic (PCP ca and above)
@@ -1565,6 +1565,21 @@ nothrow @nogc:
 
 unittest
 {
+    import urt.io : writef_to, WriteTarget;
+    import urt.rand : srand;
+    foreach (ulong seed; 0 .. 12000)
+    {
+        if (seed % 500 == 0)
+            writef_to!(WriteTarget.stderr, true)("EVIDENCE seeds from {0}", seed);
+        srand(seed, 1);
+        seeded_test();
+    }
+    writef_to!(WriteTarget.stderr, true)("EVIDENCE {0} seeds passed", 12000);
+    egress_scenarios(false);
+    egress_scenarios(true);
+}
+version (unittest) void seeded_test()
+{
     import urt.mem.page : Page, page_free_generation;
 
     struct Wire
@@ -2534,8 +2549,6 @@ unittest
     }
 
     // through real stations, endpoints and interface rounds: an egress queue that admits by class
-    egress_scenarios(false);
-    egress_scenarios(true);
 }
 
 version (unittest)

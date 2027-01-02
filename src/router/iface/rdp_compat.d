@@ -1,0 +1,249 @@
+module router.iface.rdp_compat;
+
+version (unittest):
+version (rdp):
+
+import urt.array;
+import urt.inet;
+import urt.lifetime : move;
+import urt.time;
+
+import router.iface;
+import router.iface.endpoint;
+
+import cur = router.iface.rdp;
+import old = router.iface.rdp_prev;
+
+nothrow @nogc:
+
+struct Sink(alias M)
+{
+nothrow @nogc:
+    uint count;
+    uint bad;
+
+    void on_message(M.RDPEndpoint*, const(void)[] message, PCP, ref UDPReceiveInfo)
+    {
+        ++count;
+        const(ubyte)[] b = cast(const(ubyte)[])message;
+        foreach (i, v; b)
+            if (v != cast(ubyte)(b.length * 3 + i))
+                ++bad;
+    }
+
+    void on_event(M.RDPEndpoint*, ref const InetAddress, M.RDPEvent)
+    {
+    }
+}
+
+struct Link(alias A, alias B)
+{
+nothrow @nogc:
+    struct Datagram
+    {
+        Array!ubyte bytes;
+        bool to_b;
+    }
+
+    A.RDPEndpoint* a;
+    B.RDPEndpoint* b;
+    Sink!A at_a;
+    Sink!B at_b;
+    InetAddress addr_a;
+    InetAddress addr_b;
+    Array!Datagram queue;
+    MonoTime time;
+    uint seed = 7;
+    ubyte loss_percent;
+
+    void from_a(A.RDPEndpoint*, const(ubyte)[] frame, ref const InetAddress peer)
+        => carry(frame, true);
+
+    void from_b(B.RDPEndpoint*, const(ubyte)[] frame, ref const InetAddress peer)
+        => carry(frame, false);
+
+    void carry(const(ubyte)[] frame, bool to_b)
+    {
+        seed = seed * 1103515245 + 12345;
+        if (loss_percent && (seed >> 16) % 100 < loss_percent)
+            return;
+        Datagram d;
+        d.bytes ~= frame;
+        d.to_b = to_b;
+        queue ~= d.move;
+    }
+
+    void set_time(MonoTime t)
+    {
+        time = t;
+        cur.g_test_time = t;
+        old.g_test_time = t;
+    }
+
+    void make_a(bool dial)
+    {
+        a = A.rdp_create(&at_a.on_message, &at_a.on_event, 4);
+        a._test_wire = &from_a;
+        a._test_room = 500;
+        if (dial)
+            assert(a.connect(addr_b));
+    }
+
+    void make_b(bool dial)
+    {
+        b = B.rdp_create(&at_b.on_message, &at_b.on_event, 4);
+        b._test_wire = &from_b;
+        b._test_room = 500;
+        if (dial)
+            assert(b.connect(addr_a));
+    }
+
+    void pump(uint limit = uint.max)
+    {
+        for (; limit && !queue.empty; --limit)
+        {
+            Datagram d = queue.pop_front();
+            UDPReceiveInfo info;
+            info.rx_time = time;
+            info.source = d.to_b ? addr_a : addr_b;
+            if (d.to_b)
+                b.on_datagram(null, d.bytes[], info);
+            else
+                a.on_datagram(null, d.bytes[], info);
+        }
+    }
+
+    void run(uint steps)
+    {
+        foreach (_; 0 .. steps)
+        {
+            pump();
+            set_time(time + 25.msecs);
+            foreach (s; a._sessions[])
+                s.on_timer(time);
+            foreach (s; b._sessions[])
+                s.on_timer(time);
+        }
+    }
+
+    static Packet* message(ushort len)
+    {
+        Packet* p = alloc_packet!RawFrame(len);
+        foreach (i, ref v; cast(ubyte[])p.payload)
+            v = cast(ubyte)(len * 3 + i);
+        p.pcp = PCP.be;
+        return p;
+    }
+
+    // both ways, a short message and the longest
+    void exchange(const(char)[] what)
+    {
+        // an end that restarted is only found out by traffic, and what was in flight to it fails
+        a.send(message(20), addr_b);
+        b.send(message(20), addr_a);
+        run(1200);
+        uint na = at_a.count;
+        uint nb = at_b.count;
+        assert(a.send(message(20), addr_b) > 0, what);
+        assert(a.send(message(1200), addr_b) > 0, what);
+        assert(b.send(message(20), addr_a) > 0, what);
+        assert(b.send(message(1200), addr_a) > 0, what);
+        run(1200);
+        assert(at_a.count == na + 2 && at_b.count == nb + 2 && !at_a.bad && !at_b.bad, what);
+        assert(a.established(addr_b) && b.established(addr_a), what);
+    }
+}
+
+void scenario(alias A, alias B)()
+{
+    static immutable ubyte[6] mac_a = [0x02, 0, 0, 0, 0, 0x0A];
+    static immutable ubyte[6] mac_b = [0x02, 0, 0, 0, 0, 0x0B];
+
+    foreach (dials; 1 .. 4)
+    {
+        bool dial_a = (dials & 1) != 0;
+        bool dial_b = (dials & 2) != 0;
+        Link!(A, B) l;
+        l.addr_a = InetAddress(mac_a, 4000);
+        l.addr_b = InetAddress(mac_b, 4000);
+        l.set_time(MonoTime(1_000_000_000));
+        l.make_a(dial_a);
+        l.make_b(dial_b);
+        l.run(4);
+        assert(l.a.established(l.addr_b) && l.b.established(l.addr_a), "no session");
+        l.exchange("first session");
+
+        l.a.close_session(l.addr_b);
+        l.run(1200);
+        l.exchange("a closed it");
+        l.b.close_session(l.addr_a);
+        l.run(1200);
+        l.exchange("b closed it");
+
+        // a restart without a word, then whoever dials finds the other's old session
+        l.a.close();
+        l.queue.clear();
+        l.make_a(dial_a);
+        l.run(1200);
+        l.exchange("a restarted");
+        l.b.close();
+        l.queue.clear();
+        l.make_b(dial_b);
+        l.run(1200);
+        l.exchange("b restarted");
+
+        // closed again with the handshake at every stage
+        foreach (stage; 0 .. 8)
+        {
+            if (dial_a)
+                l.a.close_session(l.addr_b);
+            else
+                l.b.close_session(l.addr_a);
+            l.pump(stage);
+            if (dial_a)
+                l.a.close_session(l.addr_b);
+            else
+                l.b.close_session(l.addr_a);
+            l.run(1200);
+            l.exchange("closed during its handshake");
+        }
+
+        // opened over a lossy link
+        foreach (uint seed; 1 .. 9)
+        {
+            l.seed = seed;
+            l.loss_percent = 25;
+            if (dial_a)
+                l.a.close_session(l.addr_b);
+            else
+                l.b.close_session(l.addr_a);
+            l.run(200);
+            l.loss_percent = 0;
+            l.run(1200);
+            l.exchange("opened under loss");
+        }
+        l.a.close();
+        l.b.close();
+    }
+}
+
+unittest
+{
+    scope (exit)
+    {
+        cur.g_test_time = MonoTime.init;
+        old.g_test_time = MonoTime.init;
+    }
+    import urt.io : writef_to, WriteTarget;
+    import urt.rand : srand;
+    foreach (ulong seed; 0 .. 10)
+    {
+        srand(seed, 1);
+        scenario!(cur, old)();
+        writef_to!(WriteTarget.stderr, true)("EVIDENCE seed {0}: new with old passed", seed);
+        scenario!(old, cur)();
+        writef_to!(WriteTarget.stderr, true)("EVIDENCE seed {0}: old with new passed", seed);
+        scenario!(cur, cur)();
+        writef_to!(WriteTarget.stderr, true)("EVIDENCE seed {0}: new with new passed", seed);
+    }
+}
