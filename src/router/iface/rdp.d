@@ -1553,6 +1553,8 @@ unittest
 
         void carry(RDPEndpoint*, const(ubyte)[] frame, ref const InetAddress peer)
         {
+            if (peer != addr_a && peer != addr_b)
+                return;
             if (frame[0] >> 5 == type_data && frame.length == RDPSession.items_at(frame) + 1)
                 ++probes;
             seed = seed * 1103515245 + 12345;
@@ -2269,6 +2271,7 @@ unittest
         const(RDPSession)* old_b = wire.b.find(wire.addr_a);
         ubyte old_nonce = old_b._nonce;
         ubyte old_isn = old_b._isn;
+        assert(a._sessions[0]._peer_nonce == old_nonce && a._sessions[0]._peer_isn == old_isn);
         wire.b.close();
         wire.clear();
         wire.b = make_endpoint(wire, sink_reborn[i], ev_reborn[i], &wire.addr_a);
