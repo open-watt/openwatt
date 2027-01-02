@@ -1,0 +1,67 @@
+name: What Matter costs (do not merge)
+
+on:
+  push:
+    branches: [ow/matter-size-ci]
+
+permissions:
+  contents: read
+
+
+jobs:
+  measure:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner || 'ubuntu-latest' }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: esp32-c6, platform: esp32-c6, triple: riscv32-esp-elf, idf: esp32c6, make: PLATFORM=esp32-c6 esp-idf-build COREDUMP=0 }
+          - { name: rb760igs, platform: mt7621, runner: ubuntu-24.04, compiler: ldc-1.43.0, triple: mipsel-linux-gnu, packages: gcc-mipsel-linux-gnu meson ninja-build, make: BOARD=rb760igs build BINSTATS=true }
+          - { name: hap-ac2, platform: ipq4018, triple: arm-none-eabi, make: BOARD=hap-ac2 build BINSTATS=true }
+          - { name: hap-ax2, platform: ipq6010, triple: aarch64-none-elf, make: BOARD=hap-ax2 build BINSTATS=true }
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          fetch-depth: 1
+      - uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ${{ matrix.compiler || 'ldc' }}
+      - uses: ./.github/actions/setup-cross
+        if: ${{ !matrix.idf }}
+        with:
+          toolchain: ${{ matrix.triple }}
+          packages: ${{ matrix.packages }}
+      - uses: ./.github/actions/setup-esp-idf
+        id: esp-idf
+        if: matrix.idf
+        with:
+          targets: ${{ matrix.idf }}
+          llc: ${{ matrix.llc || 'false' }}
+      - uses: ./.github/actions/apt-install
+        if: matrix.idf
+        with:
+          key: ccache-lld
+          packages: ccache lld
+      - name: Build before and after
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          TRIPLE: ${{ matrix.triple }}
+          TIMING: ${{ matrix.timing }}
+          MAKE_ARGS: ${{ matrix.make }}${{ matrix.llc && format(' ESPRESSIF_LLC={0}', steps.esp-idf.outputs.llc) || '' }}
+        run: bash .github/aes/run.sh
+      - uses: actions/upload-artifact@v6
+        if: ${{ !cancelled() }}
+        with:
+          name: matter-${{ matrix.name }}
+          path: |
+            ${{ runner.temp }}/diag/report.txt
+            ${{ runner.temp }}/diag/revisions.txt
+            ${{ runner.temp }}/diag/*.s
+      - uses: actions/upload-artifact@v6
+        if: matrix.idf
+        with:
+          name: matter-${{ matrix.name }}-firmware
+          path: ${{ runner.temp }}/fw
