@@ -35,7 +35,7 @@ import manager.plugin;
 import router.iface;
 import router.iface.bridge;
 import router.iface.checksum : complete_checksum;
-import router.iface.ethernet : EthernetInterface, encode_ethernet_header;
+import router.iface.ethernet : EthernetStation, encode_ethernet_header;
 
 import driver.linux.ethernet : LinuxRawEthernet;
 import driver.linux.netlink_write;
@@ -114,36 +114,35 @@ private:
 
     void on_object_state(ActiveObject obj, StateSignal sig)
     {
-        BridgeInterface bridge = dyn_cast!BridgeInterface(obj);
-        if (!bridge)
-        {
-            if (!dyn_cast!EthernetInterface(obj))
-                return;
-            foreach (b; Collection!BridgeInterface().values)
-            {
-                foreach (i; 0 .. b.member_count)
-                    if (b.member_iface(i) is obj)
-                    {
-                        g_app.cancel(&sync_ports);
-                        g_app.schedule(getTime(), &sync_ports);
-                        return;
-                    }
-            }
+        if (!dyn_cast!EthernetStation(obj))
             return;
+        if (BridgeInterface bridge = dyn_cast!BridgeInterface(obj))
+        {
+            final switch (sig)
+            {
+                case StateSignal.online:
+                    engage(bridge);
+                    break;
+                case StateSignal.offline:
+                case StateSignal.destroyed:
+                    disengage(bridge);
+                    break;
+                case StateSignal.link_up:
+                case StateSignal.link_down:
+                    break;
+            }
         }
 
-        final switch (sig)
+        // a bridge can itself be a member of another
+        foreach (b; Collection!BridgeInterface().values)
         {
-            case StateSignal.online:
-                engage(bridge);
-                break;
-            case StateSignal.offline:
-            case StateSignal.destroyed:
-                disengage(bridge);
-                break;
-            case StateSignal.link_up:
-            case StateSignal.link_down:
-                break;
+            foreach (i; 0 .. b.member_count)
+                if (b.member_iface(i) is obj)
+                {
+                    g_app.cancel(&sync_ports);
+                    g_app.schedule(getTime(), &sync_ports);
+                    return;
+                }
         }
     }
 
@@ -171,7 +170,7 @@ private:
                 continue;
             if (dyn_cast!LinuxRawEthernet(member))
                 ++count;
-            else if (dyn_cast!EthernetInterface(member))
+            else if (dyn_cast!EthernetStation(member))
                 software_ethernet = true;
         }
         if (count < 2 || software_ethernet || bridge.vlan_filtering)
@@ -236,7 +235,7 @@ private:
                 continue;
             if (dyn_cast!LinuxRawEthernet(m))
                 ++netdev_members;
-            else if (dyn_cast!EthernetInterface(m))
+            else if (dyn_cast!EthernetStation(m))
             {
                 log_info(ModuleName, "bridge '", bridge.name[], "': software ethernet member '", m.name[], "' prevents kernel offload");
                 return;
