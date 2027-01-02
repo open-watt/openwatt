@@ -8,8 +8,10 @@ import manager.collection;
 import manager.plugin;
 
 import router.iface;
+import router.iface.address;
 import router.iface.mac;
 import router.iface.packet;
+import router.iface.ping;
 
 nothrow @nogc:
 
@@ -33,7 +35,6 @@ enum WpanAddressMode : ubyte
     extended = 3,
 }
 
-enum ushort wpan_broadcast_pan = 0xFFFF;
 enum ushort wpan_broadcast_short = 0xFFFF;
 enum ushort wpan_no_short_address = 0xFFFE;
 
@@ -313,6 +314,18 @@ nothrow @nogc:
         on_promiscuous_changed(value);
     }
 
+    // 802.15.4 has no ping of its own, so an OpenWatt peer answers this one; the reply goes to ping_reply()
+    static if (has_wpan)
+    final const(char)[] ping(ref const WpanAddress to, uint id)
+    {
+        if (to.extended ? to.addr.is_multicast : to.addr.ul >= wpan_no_short_address)
+            return "ping is unicast";
+        if (!to.extended && _short_address >= wpan_no_short_address)
+            return "this interface has no short address";
+        send_ping(to.extended, to.extended || to.pan != wpan_broadcast_pan ? to.pan : _pan_id, to.addr, id, false);
+        return null;
+    }
+
 protected:
 
     override bool validate() const
@@ -356,7 +369,56 @@ protected:
     }
 
 private:
+    // a data frame holding the signature, 1 for a request or 2 for a reply, and the id
+    enum ushort short_ping = 0x9841, extended_ping = 0xDC41;
+    static immutable ubyte[4] ping_signature = [0x3F, 'O', 'W', 'P'];   // 0x3F is not a 6LoWPAN dispatch
+
+    static if (has_wpan)
+    void send_ping(bool extended, ushort pan, EUI64 peer, uint id, bool reply)
+    {
+        const size_t width = extended ? 8 : 2;
+        EUI64 source = _extended_address;
+        if (!extended)
+            source.ul = _short_address;
+        ubyte[30] data = void;
+        data[0 .. 2] = (extended ? extended_ping : short_ping).nativeToLittleEndian;
+        data[2] = _ping_sequence++;
+        data[3 .. 5] = pan.nativeToLittleEndian;
+        foreach (i; 0 .. width)
+        {
+            data[5 + i] = extended ? peer.b[7 - i] : cast(ubyte)(peer.ul >> (i * 8));
+            data[5 + width + i] = extended ? source.b[7 - i] : cast(ubyte)(source.ul >> (i * 8));
+        }
+        ubyte[] payload = data[5 + width * 2 .. 14 + width * 2];
+        payload[0 .. 4] = ping_signature[];
+        payload[4] = reply ? 2 : 1;
+        payload[5 .. 9] = id.nativeToLittleEndian;
+        StackPacket packet;
+        packet.init!WpanFrame(data[0 .. 14 + width * 2]).parse(data[]);
+        forward(&packet.packet);
+    }
+
+    static if (has_wpan)
+    void receive_ping(const(Packet)* packet)
+    {
+        ref const frame = packet.hdr!WpanFrame;
+        const data = cast(const(ubyte)[])packet.data;
+        const bool extended = frame.frame_control == extended_ping;
+        if (!extended && frame.frame_control != short_ping || data.length != (extended ? 30 : 18))
+            return;
+        const payload = data[$ - 9 .. $];
+        if (payload[0 .. 4] != ping_signature[] || (extended ? frame.dst != _extended_address : frame.dst.ul != _short_address))
+            return;
+        const uint id = payload[5 .. 9].littleEndianToNative!uint;
+        if (payload[4] == 1)
+            send_ping(extended, frame.dst_pan, frame.src, id, true);
+        else if (payload[4] == 2)
+            ping_reply(id, NetAddress(extended ? WpanAddress(frame.dst_pan, frame.src) : WpanAddress(frame.dst_pan, cast(ushort)frame.src.ul)), this);
+    }
+
     EUI64 _extended_address;
+    static if (has_wpan)
+        ubyte _ping_sequence;
     ushort _pan_id = wpan_broadcast_pan;
     ushort _short_address = wpan_no_short_address;
     ubyte _channel;
@@ -376,6 +438,20 @@ nothrow @nogc:
     static void init()
     {
         register_packet_codec!WpanFrame();
+        static if (has_wpan)
+        {
+            __gshared WpanInterfaceModule input;
+            register_frame_handler(PacketType.wpan, &input.receive);
+        }
+    }
+
+private:
+    static if (has_wpan)
+    void receive(Packet* packet, BaseInterface iface)
+    {
+        if (auto radio = dyn_cast!WpanInterface(iface))
+            radio.receive_ping(packet);
+        packet_free(packet);
     }
 }
 
@@ -472,4 +548,64 @@ unittest
     wire[0] = 0x01;
     wire[1] = 0x14;
     assert(WpanFrame.decode_ow_header(&q.packet, wire[0 .. WpanFrame.ow_header_size]) == -1);
+}
+
+version (wpan)
+unittest
+{
+    import urt.inet : InetAddress;
+
+    static final class Radio : WpanInterface
+    {
+        enum type_name = "ping-test-radio";
+    nothrow @nogc:
+
+        ~this() {}
+        this(CID id, ObjectFlags flags = ObjectFlags.none)
+        {
+            super(collection_type_info!Radio, id, flags);
+            _state = State.running;
+        }
+        override int transmit(Packet* packet, MessageCallback callback, const(QueuePolicy)* policy)
+        {
+            ++sent;
+            StackPacket copy;
+            copy.init!WpanFrame(packet.data).parse(cast(const(ubyte)[])packet.data);
+            peer.receive_ping(&copy.packet);
+            packet_free(packet);
+            return 0;
+        }
+        Radio peer;
+        uint sent;
+    }
+    Radio a = Collection!Radio().create("ping-test-a");
+    Radio b = Collection!Radio().create("ping-test-b");
+    scope(exit)
+    {
+        a.destroy();
+        b.destroy();
+        Collection!BaseInterface().update_all();
+    }
+    a.peer = b;
+    b.peer = a;
+    a._pan_id = b._pan_id = 0x1234;
+    a._extended_address = EUI64(2, 0, 0, 0, 0, 0, 0, 1);
+    b._extended_address = EUI64(2, 0, 0, 0, 0, 0, 0, 2);
+    b._short_address = 2;
+    PingProbe probe = PingProbe(a);
+    probe.expect(InetAddress.init, 42);
+
+    WpanAddress to = WpanAddress(0x1234, 2);
+    assert(a.ping(to, 42) && !a.sent);
+    a._short_address = 1;
+    probe.command.targets[0].address = NetAddress(to);
+    assert(!a.ping(to, 42) && a.sent == 1 && b.sent == 1 && probe.replies == 1);
+    probe.expect(InetAddress.init, 43);
+    to = WpanAddress(wpan_broadcast_pan, EUI64(2, 0, 0, 0, 0, 0, 0, 2));
+    probe.command.targets[0].address = NetAddress(to);
+    assert(!a.ping(to, 43) && b.sent == 2 && probe.replies == 1);
+    to.addr.b[7] = 3;
+    assert(!a.ping(to, 44) && a.sent == 3 && b.sent == 2);
+    to = WpanAddress(0x1234, wpan_broadcast_short);
+    assert(a.ping(to, 45));
 }

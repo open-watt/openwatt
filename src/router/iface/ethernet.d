@@ -2,6 +2,7 @@ module router.iface.ethernet;
 
 import urt.array;
 import urt.endian;
+import urt.inet : InetAddress;
 import urt.log;
 import urt.map;
 import urt.mem.pagepool : Page, page_free;
@@ -16,6 +17,7 @@ import manager.plugin;
 
 import router.iface;
 import router.iface.checksum;
+import router.iface.ping;
 
 //version = DebugEthernetFlow;
 
@@ -71,10 +73,9 @@ nothrow @nogc:
         return forward(&p.packet, callback);
     }
 
-    // 802.1ag loopback at our maintenance level; the pending entry expires quietly after 10s unless cancelled
-    final uint ping(MACAddress dst, MacPingHandler handler)
+    // 802.1ag loopback at our maintenance level; the reply goes to ping_reply()
+    final void ping(MACAddress dst, uint txid)
     {
-        uint txid = _next_ping_txid++;
         ubyte[9] lbm = void;
         lbm[0] = cast(ubyte)(_cfm_level << 5);
         lbm[1] = cfm_opcode_lbm;
@@ -82,9 +83,7 @@ nothrow @nogc:
         lbm[3] = 4;  // first TLV offset: past the transaction id
         lbm[4 .. 8] = txid.nativeToBigEndian;
         lbm[8] = 0;  // End TLV
-        _pending_pings ~= PendingPing(getTime(), handler, id, txid, dst);
         send(dst, lbm, EtherType.cfm);
-        return txid;
     }
 
     // txid comes from mac_discover_begin(); 0 sweeps for neighbour state with no reply correlation
@@ -546,20 +545,8 @@ private:
             }
 
             case cfm_opcode_lbr:
-            {
-                uint txid = pdu[4 .. 8].bigEndianToNative!uint;
-                foreach (i, ref p; _pending_pings[])
-                {
-                    if (p.txid != txid || p.destination != packet.eth.src || p.iface != id)
-                        continue;
-                    Duration rtt = getTime() - p.sent;
-                    MacPingHandler handler = p.handler;
-                    _pending_pings.removeSwapLast(i);
-                    handler(packet.eth.src, rtt, cfm_sender_identity(pdu));
-                    return;
-                }
+                ping_reply(pdu[4 .. 8].bigEndianToNative!uint, InetAddress(packet.eth.src.b, 0), this, cfm_sender_identity(pdu));
                 return;
-            }
 
             default:
                 return;
@@ -737,19 +724,7 @@ enum ubyte cfm_opcode_lbr = 2;
 enum ubyte cfm_opcode_lbm = 3;
 enum ubyte cfm_tlv_sender_id = 1;
 
-alias MacPingHandler = void delegate(MACAddress from, Duration rtt, scope const(char)[] identity) nothrow @nogc;
 alias MacDiscoverHandler = void delegate(MACAddress from, scope const(char)[] identity, scope const(ulong)[] addresses) nothrow @nogc;
-void mac_ping_cancel(uint txid)
-{
-    foreach (i, ref p; _pending_pings[])
-    {
-        if (p.txid == txid)
-        {
-            _pending_pings.removeSwapLast(i);
-            return;
-        }
-    }
-}
 
 // pass the returned txid to discover() on each participating station; reports correlate back until expiry
 uint mac_discover_begin(MacDiscoverHandler handler)
@@ -773,14 +748,9 @@ void mac_discover_cancel(uint txid)
     }
 }
 
-package void expire_mac_probes()
+package void expire_mac_sweeps()
 {
     MonoTime now = getTime();
-    for (size_t i = _pending_pings.length; i-- > 0; )
-    {
-        if (now - _pending_pings[i].sent >= 10.seconds)
-            _pending_pings.removeSwapLast(i);
-    }
     for (size_t i = _pending_sweeps.length; i-- > 0; )
     {
         if (now - _pending_sweeps[i].begun >= 10.seconds)
@@ -799,15 +769,6 @@ private void sweep_reply(uint txid, MACAddress from, scope const(char)[] identit
     }
 }
 
-private struct PendingPing
-{
-    MonoTime sent;
-    MacPingHandler handler;
-    CID iface;
-    uint txid;
-    MACAddress destination;
-}
-
 private struct PendingSweep
 {
     uint txid;
@@ -815,8 +776,6 @@ private struct PendingSweep
     MacDiscoverHandler handler;
 }
 
-private __gshared Array!PendingPing _pending_pings;
-private __gshared uint _next_ping_txid = 1;
 private __gshared Array!PendingSweep _pending_sweeps;
 private __gshared uint _next_sweep_txid = 1;
 
@@ -1003,67 +962,6 @@ unittest
     import manager.console : Console, Session;
     import urt.string : StringLit;
 
-    static class MacPingTestLink : EthernetStation
-    {
-        enum type_name = "mac-ping-test-link";
-    nothrow @nogc:
-
-        ~this() {}
-        this(CID id, ObjectFlags flags = ObjectFlags.none)
-        {
-            super(collection_type_info!MacPingTestLink, id, flags);
-            _state = State.running;
-        }
-        override void medium_tx(Packet* packet) { packet_free(packet); }
-    }
-    auto first = Collection!MacPingTestLink().create("mac-ping-test-first");
-    auto second = Collection!MacPingTestLink().create("mac-ping-test-second");
-    scope(exit)
-    {
-        first.destroy();
-        second.destroy();
-        Collection!BaseInterface().update_all();
-    }
-    struct Results
-    {
-        uint replies;
-        void reply(MACAddress, Duration, scope const(char)[]) nothrow @nogc { ++replies; }
-    }
-    Results results;
-    MACAddress remote = MACAddress(2, 0, 0, 0, 0, 3);
-    uint txid = first.ping(remote, &results.reply);
-    scope(exit) mac_ping_cancel(txid);
-    ubyte[9] data;
-    data[0] = cast(ubyte)(first.cfm_level << 5);
-    data[1] = cfm_opcode_lbr;
-    data[3] = 4;
-    data[4 .. 8] = txid.nativeToBigEndian;
-    StackPacket packet;
-    ref eth = packet.init!Ethernet(data[]);
-    eth.ether_type = EtherType.cfm;
-    eth.src = MACAddress(2, 0, 0, 0, 0, 4);
-    first.cfm_ingress(&packet.packet);
-    eth.src = remote;
-    second.cfm_ingress(&packet.packet);
-    assert(results.replies == 0);
-    first.cfm_ingress(&packet.packet);
-    first.cfm_ingress(&packet.packet);
-    assert(results.replies == 1);
-
-    Console* console = alloc!Console(null, StringLit!"test.mac-ping");
-    Session session = alloc!Session(CID(1), ObjectFlags.none, *console);
-    scope(exit) free(session);
-    size_t pending = _pending_pings.length;
-    auto command = alloc!(InterfaceModule.MacPingState)(session, remote, 4, first);
-    assert(_pending_pings.length == pending + 1);
-    free(command);
-    assert(_pending_pings.length == pending);
-    command = alloc!(InterfaceModule.MacPingState)(session, remote, 4, first);
-    assert(command.subscribed);
-    first.disabled(true);
-    assert(!command.subscribed && _pending_pings.length == pending);
-    free(command);
-
     static class Wire : EthernetInterface
     {
         enum type_name = "checksum-test-wire";
@@ -1153,7 +1051,7 @@ unittest
         assert(wire.station_egress(request, true));
         assert(wire.sent_from is bytes - 29 && wire.sent[29 .. 34] == pdu[]);
         Packet* reply = alloc_packet!Ethernet(wire.sent[18 .. 34]);
-        reply.eth.src = remote;
+        reply.eth.src = MACAddress(2, 0, 0, 0, 0, 3);
         bytes = reply.data.ptr + 11;
         assert(wire.station_ingress(reply));
         assert(wire.received_from is bytes);
