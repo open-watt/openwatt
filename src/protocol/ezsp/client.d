@@ -944,21 +944,29 @@ private:
             dispatch_command(0, 2, command, data);
         }
 
-        package(protocol) void complete_lookup_for_test(ubyte[8] eui, EmberStatus status = EmberStatus.SUCCESS)
+        package(protocol) const(ubyte)[] first_queued_data() const
+            => cast(const(ubyte)[])_queued_requests[0].request.data;
+
+        package(protocol) void answer_for_test(const(ubyte)[] response)
         {
-            assert(!_in_flight && queued_count == 1);
+            assert(!_in_flight && queued_count);
             ref req = _queued_requests[0];
-            assert(req.cmd == EZSP_LookupEui64ByNodeId.Command);
-            assert(req.user_data);
             // Model ASH taking ownership. Dispatch the reply through the actual queue.
             packet_free(req.request);
             req.request = null;
             req.sequence_number = 1;
             _in_flight = 1;
+            dispatch_command(1, 0, req.cmd, response);
+        }
+
+        package(protocol) void complete_lookup_for_test(ubyte[8] eui, EmberStatus status = EmberStatus.SUCCESS)
+        {
+            assert(queued_count == 1 && first_queued_command == EZSP_LookupEui64ByNodeId.Command);
+            assert(_queued_requests[0].user_data);
             ubyte[9] response;
             response[0] = status;
             response[1..$] = eui[];
-            dispatch_command(1, 0, EZSP_LookupEui64ByNodeId.Command, response[]);
+            answer_for_test(response[]);
             assert(!queued_count);
         }
     }

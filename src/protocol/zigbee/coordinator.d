@@ -3,6 +3,7 @@ module protocol.zigbee.coordinator;
 version (zigbee):
 
 import urt.async;
+import urt.crypto.random : crypto_random_bytes;
 import urt.endian;
 import urt.lifetime;
 import urt.log;
@@ -299,6 +300,11 @@ private:
 
     Promise!bool* _init_promise;
 
+    version (unittest)
+        typeof(&crypto_random_bytes) _random_bytes = &crypto_random_bytes;
+    else
+        alias _random_bytes = crypto_random_bytes;
+
     bool init()
     {
         auto ezsp = get_ezsp();
@@ -425,19 +431,12 @@ private:
         {
             log.info("network init failed: ", status);
 
-            // TODO: better keygen?
-            // TODO: also, allow user to supply one
-            import urt.rand;
-            debug
+            // TODO: allow user to supply one
+            auto drawn = _random_bytes(_network_key[]);
+            if (drawn.failed)
             {
-                _network_key = [ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 ];
-            }
-            else
-            {
-                (cast(uint[])_network_key)[0] = rand();
-                (cast(uint[])_network_key)[1] = rand();
-                (cast(uint[])_network_key)[2] = rand();
-                (cast(uint[])_network_key)[3] = rand();
+                log.error("can't form a network: generating a secure key failed: error=", drawn.system_code);
+                return false;
             }
 
             // configure the security state...
@@ -464,9 +463,13 @@ private:
             if (!sec_status.ok)
                 return false;
             if (sec_status.value != EmberStatus.SUCCESS)
-                log.warning("SetInitialSecurityState failed: ", sec_status.value);
+            {
+                log.error("SetInitialSecurityState failed: ", sec_status.value);
+                return false;
+            }
 
             // we should form a network here...
+            import urt.rand;
             uint[2] id = [ rand(), rand() ];
             while (id[1] == 0xFFFFFFFF)
                 id[1] = rand();
@@ -895,5 +898,125 @@ protected:
         assert(node.parent_id == 0 && node.desc.type == NodeType.sleepy_end_device);
         assert(client.queued_count == 1 && client.first_queued_command == EZSP_SetExtendedTimeout.Command);
         client.cancel_request(null);
+    }
+
+    unittest
+    {
+        import urt.mem : alloc, free;
+        import urt.result : InternalResult, Result;
+
+        auto clients = Collection!EZSPClient();
+        auto client = clients.create("network-key", ObjectFlags.disabled);
+        scope(exit) free(client);
+        scope(exit) clients.remove(client);
+        client.hold_commands_for_test(true);
+        scope(exit) client.hold_commands_for_test(false);
+        auto radio = alloc!ZigbeeInterface(CID(2));
+        scope(exit) free(radio);
+        assert(radio.ezsp_client(client).succeeded);
+        auto coord = alloc!ZigbeeCoordinator(CID(3));
+        scope(exit) free(coord);
+        coord._interface = radio;
+
+        EmberStatus stored = EmberStatus.NOT_JOINED, secured = EmberStatus.SUCCESS;
+        ubyte[16] key;
+        size_t keys_set, forms;
+        const ncp_eui = EUI64(1, 2, 3, 4, 5, 6, 7, 8), stored_pan_eui = EUI64(8, 7, 6, 5, 4, 3, 2, 1);
+        static size_t draws;
+        static bool has_random;
+        has_random = true;
+        static Result draw(ubyte[] dst)
+        {
+            ++draws;
+            if (!has_random)
+                return InternalResult.failed;
+            dst[] = 0xA5;
+            return Result.success;
+        }
+        coord._random_bytes = &draw;
+
+        // the NCP holds a stored network or none, and always refuses to form one
+        bool bring_up()
+        {
+            keys_set = forms = draws = 0;
+            auto promise = async(&coord.init);
+            while (client.queued_count)
+            {
+                ubyte[22] reply;
+                size_t length = 1;
+                switch (client.first_queued_command)
+                {
+                    case EZSP_NetworkState.Command:
+                        reply[0] = EmberNetworkStatus.NO_NETWORK;
+                        break;
+                    case EZSP_GetEui64.Command:
+                        reply[0 .. 8] = ncp_eui.b[];
+                        length = 8;
+                        break;
+                    case EZSP_GetCurrentSecurityState.Command:
+                        length = 11;
+                        break;
+                    case EZSP_NetworkInit.Command:
+                        reply[0] = stored;
+                        break;
+                    case EZSP_SetInitialSecurityState.Command:
+                        ++keys_set;
+                        key[] = client.first_queued_data[18 .. 34];
+                        reply[0] = secured;
+                        break;
+                    case EZSP_FormNetwork.Command:
+                        ++forms;
+                        reply[0] = EmberStatus.INVALID_CALL;
+                        break;
+                    case EZSP_GetNetworkParameters.Command:
+                        reply[1] = EmberNodeType.COORDINATOR;
+                        reply[2 .. 10] = stored_pan_eui.b[];
+                        reply[10] = 0x62;
+                        reply[11] = 0x03;
+                        reply[13] = 15;
+                        length = 22;
+                        break;
+                    case EZSP_GetNodeId.Command:
+                        length = 2;
+                        break;
+                    case EZSP_GetConfigurationValue.Command:
+                        length = 3;
+                        break;
+                    default:
+                        break;
+                }
+                client.answer_for_test(reply[0 .. length]);
+                async_update();
+            }
+            assert(promise.finished);
+            bool up = promise.result;
+            free_promise(promise);
+            return up;
+        }
+
+        // a new network gets the key that was drawn
+        assert(!bring_up());
+        assert(draws == 1 && keys_set == 1 && forms == 1);
+        foreach (b; key)
+            assert(b == 0xA5);
+
+        // it isn't formed if the NCP didn't take the key, or there is none
+        secured = EmberStatus.INVALID_CALL;
+        assert(!bring_up());
+        assert(keys_set == 1 && forms == 0);
+        secured = EmberStatus.SUCCESS;
+        has_random = false;
+        assert(!bring_up());
+        assert(draws == 1 && keys_set == 0 && forms == 0);
+
+        // a stored network comes up without a new key, even with no random source
+        stored = EmberStatus.SUCCESS;
+        radio._network_status = EmberStatus.NETWORK_UP;
+        scope(exit) radio._network_status = EmberStatus.NETWORK_DOWN;
+        scope(exit) get_module!ZigbeeProtocolModule.remove_node(ncp_eui);
+        assert(bring_up());
+        assert(draws == 0 && keys_set == 0 && forms == 0);
+        assert(coord._network_params.extended_pan_id == stored_pan_eui);
+        assert(coord.pan_id == 0x0362 && coord._node_id == 0 && coord._network_params.radio_channel == 15);
     }
 }
