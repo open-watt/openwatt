@@ -18,7 +18,7 @@ import router.iface.ethernet;
 import router.iface.vlan;
 version (bridge_rstp)
 {
-    import urt.attribute : optStrategy;
+    import urt.attribute : noinline, optStrategy;
     import urt.endian : bigEndianToNative;
     import router.iface.bridge_rstp;
     version (wifi_radio)
@@ -637,7 +637,7 @@ private:
     {
     @optStrategy("optsize"):
 
-        void start_tree()
+        @noinline void start_tree()
         {
             _tree.on_send = &send_bpdu;
             _tree.on_change = &tree_port_changed;
@@ -648,7 +648,7 @@ private:
             schedule_tree();
         }
 
-        void stop_tree()
+        @noinline void stop_tree()
         {
             if (!_tree_running)
                 return;
@@ -664,7 +664,7 @@ private:
         }
 
         // Tells the tree what has changed in the bridge, its ports and their links
-        void refresh_tree()
+        @noinline void refresh_tree()
         {
             if (!_tree_running)
                 return;
@@ -760,7 +760,7 @@ private:
         }
 
         // Follows every call into the tree
-        void tree_changed()
+        @noinline void tree_changed()
         {
             if (_tree.root_changed)
             {

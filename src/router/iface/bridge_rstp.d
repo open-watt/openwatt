@@ -159,7 +159,7 @@ nothrow @nogc:
     ref const(ubyte[8]) root_id() const pure return
         => _designated.root;
 
-    void set_identity(MACAddress mac, ushort priority)
+    @noinline void set_identity(MACAddress mac, ushort priority)
     {
         ubyte[8] own;
         own[0 .. 2] = priority.nativeToBigEndian;
