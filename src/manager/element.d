@@ -1138,7 +1138,8 @@ private:
         {
             // no history: the newest record overwrites the register buffer in place, so a value
             // rewritten forever (a display buffer, a key) neither appends nor reallocates
-            set_wide_register((cast(const(ubyte)[])update.records)[$ - data_format.stride .. $]);
+            if (!set_wide_register((cast(const(ubyte)[])update.records)[$ - data_format.stride .. $]))
+                return false;
         }
 
         bool recorded = update.times.length ? append(update.records, update.times) : append(update.records, update.ticks);
@@ -1215,12 +1216,15 @@ private:
     ref inout(void)* wide_register() inout pure
         => *cast(inout(void)**)_latest.raw.ptr;
 
-    void set_wide_register(const(void)[] record)
+    bool set_wide_register(const(void)[] record)
     {
         void** p = cast(void**)_latest.raw.ptr;
         if (!*p)
             *p = alloc(record.length, MemFlags.slow).ptr;      // stride is fixed per format; allocated once
+        if (!*p)
+            return false;
         (cast(ubyte*)*p)[0 .. record.length] = cast(const(ubyte)[])record;
+        return true;
     }
 
     void release_register()
