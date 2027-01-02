@@ -9,6 +9,8 @@ The build produces `bin/bk7258_nicemcu-wb5e_release/app.bin`, ready for flash
 offset 0x11000: it already carries the CRC the flash controller checks behind
 every 32 bytes.
 
+The build also produces `openwatt.update`, an image for updates over the network.
+
 OpenWatt replaces the factory application and keeps the factory bootloader. It
 runs on the first of the three cores.
 
@@ -45,12 +47,32 @@ board only.
 | --- | --- |
 | 0x000000 to 0x011000 | Factory bootloader. Never write it: the loader depends on it. |
 | 0x011000 to 0x1dc000 | Application |
+| 0x400000 to 0x5c0000 | Update slot, 1792 KiB |
 | 0x5c6000, 0x7ed000 and 0x7ee000 | Factory settings, unused by OpenWatt |
 | 0x600000 to 0x7c0000 | OpenWatt's littlefs |
+| 0x7cb000 to 0x7cd000 | The bootloader's record of an update to install |
 
 The factory write-protects the lower 4 MiB in the flash's status registers. A
 loader has to lift that to write the application, and should put it back.
-OpenWatt never lifts it, so nothing it does can reach the bootloader or itself.
+OpenWatt never unprotects that half, so nothing it does can reach the bootloader or
+itself.
+
+## Updates
+
+Network updates need `FEATURES=switch-http`, or a build with the `ota` module, and a
+working network interface. Send `openwatt.update` to the address set in `/apps/ota`.
+OpenWatt refuses a package with a damaged header before it erases anything, and checks
+the rest before it reboots. A damaged or incomplete upload leaves the running version in
+place.
+
+Only send packages made by this build. The bootloader checks the unpacked application
+after it has replaced the old one, so a faulty package with correct checksums leaves the
+board without an application. Recover it with the serial loader.
+
+The bootloader lifts the write protection to install, and then protects the whole flash.
+OpenWatt goes back to the factory setting when it next starts.
+
+## Console and recovery
 
 The console is UART0, on the USB serial adapter at 115200 baud. A new board
 needs `/system/fs/format` once before configuration can be saved.
