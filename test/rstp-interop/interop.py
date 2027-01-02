@@ -56,6 +56,7 @@ open(f'{work}/conf/startup.conf', 'w').write(f'''/stream/console/add name=pipes 
 /interface/bridge/port/add name=l3 bridge=lan interface=e3
 ''')
 dump = subprocess.Popen(f'ip netns exec {ow} timeout 200 tcpdump -lnevvi p1 -Q out ether dst 01:80:c2:00:00:00 > {work}/bpdus 2>&1', shell=True)
+links = subprocess.Popen(f'ip netns exec {ow} ip -ts monitor link > {work}/links', shell=True)
 process = subprocess.Popen(['ip', 'netns', 'exec', ow, binary], cwd=work, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(f'{work}/ow.log', 'w'), bufsize=0)
 out, early = [], []
 def console():
@@ -118,7 +119,11 @@ def carried():
     x = count(); time.sleep(1); y = count(); d = [b - a for a, b in zip(x, y)]
     return d.index(max(d)), d, min(d) < 10 and max(d) > 50
 used, seen, single = carried(); expect(f'one link carries the frames {seen}', single)
-t = time.time(); sh(f'ip link set {q[used]} down'); settle(f'link {used + 1} lost', t, slow); show()
+t = time.time(); sh(f'ip link set {q[used]} down'); settle(f'link {used + 1} lost', t, slow)
+for stamp in re.findall(r'\[([0-9T:.-]+)\] \d+: p%d\S* <NO-CARRIER' % (used + 1), open(f'{work}/links').read()):
+    late = __import__('datetime').datetime.fromisoformat(stamp).timestamp() - t
+    if late > -0.1: print(tag, f'ok   kernel reports the lost carrier after {late:.2f} s')
+show()
 expect(f'no copies ({copies()})', copies() <= 1)
 t = time.time(); sh(f'ip link set {q[used]} up'); time.sleep(3 if kind == 'rstp' else 33); settle(f'link {used + 1} back', t, slow); show()
 used, seen, single = carried(); expect(f'one link carries the frames {seen}', single)
