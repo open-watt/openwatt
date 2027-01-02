@@ -117,6 +117,7 @@ CI builds generic `rtl8720`, `bk7258` and `bk7239n` images. For installation on
 a NiceMCU board, build with its `BOARD` selector to enforce the application
 slot limit and reserve the correct filesystem region.
 
+- **MikroTik hAP ac²** is a router by default. Plug an existing network into `ether1`, which takes an address by DHCP. `ether2` to `ether5` and two open access points, `OpenWatt-hAP-ac2-2.4g` and `OpenWatt-hAP-ac2-5g`, are one LAN that hands out addresses; connect to `192.168.4.1` there for console access over Telnet. Anyone in range can join that LAN and reach the console until you secure or disable the access points. See [radio data and firmware notices](../platforms/ipq4018/vendor/hap-ac2/README.md).
 - **SmartEVSE v3.0**: Follow the [installation and stock firmware recovery guide](../platforms/esp32/boards/smartevse-v30/MIGRATION.md).
 - **Waveshare ESP32-S3-RS485-CAN**: Connect to the `OpenWatt-Waveshare` setup network with password `openwatt-setup` for console access over Telnet.
 - **Wireless-Tag WT99P4C5-S1**: Use Ethernet with DHCP or the serial console on `USB_UART`. Wireless networking is unavailable.
