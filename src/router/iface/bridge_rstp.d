@@ -285,8 +285,8 @@ private:
     Priority _root_priority;
     Times _root_times = bridge_times;
     TreePort* _root_port;
-    bool _reselect;
     MonoTime _last_run;
+    bool _reselect;
     bool _transmitting;
     bool _changed;
 
