@@ -57,6 +57,7 @@ from the [README](../README.md); outstanding work is in [TODO.md](../TODO.md).
 | TLS | Working | Windows/mbedTLS-backed streams, certificates, HTTPS server and client. |
 | WebSocket | Working | Server, used by the sync channel and the web app. |
 | PPP | Working | Client and server. |
+| Rapid Spanning Tree | Alpha | Bridge `rstp` (802.1D-2004), falling back to STP per port. Tested on simulated networks, on virtual links against Linux's own STP and mstpd's RSTP, and on two MikroTik routers joined by two cables. A bridge with it on is switched in software. |
 | IGMP and DHCP snooping | WIP | Bridge snooping is built on a branch; host membership is on master. |
 
 ## Protocols and buses
