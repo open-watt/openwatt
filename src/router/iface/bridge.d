@@ -20,6 +20,8 @@ version (bridge_rstp)
     import router.iface.bridge_rstp;
 version (bridge_snooping)
     import router.iface.bridge_snooping;
+version (wifi_radio)
+    import router.iface.wifi : WLANBaseInterface;
 
 nothrow @nogc:
 
@@ -1450,6 +1452,10 @@ private struct BridgePortConfig
     bool untagged_egress = true;
 }
 
+// Any wired link down to 20 Mbps is preferred. A radio's rate never settles, and each change would rebuild the tree.
+version (bridge_rstp)
+private enum uint default_wifi_path_cost = 1_000_000;
+
 version (bridge_rstp)
 enum PortChoice : ubyte
 {
@@ -1627,9 +1633,9 @@ nothrow @nogc:
             changed();
         }
 
-        final bool point_to_point() const pure
+        final PortChoice point_to_point() const pure
             => _point_to_point;
-        final void point_to_point(bool value)
+        final void point_to_point(PortChoice value)
         {
             _point_to_point = value;
             mark_set!(typeof(this), "point-to-point")();
@@ -1669,7 +1675,7 @@ private:
         ubyte _tree_number;     // 0 when the tree doesn't include this port
         ubyte _priority = default_port_priority;
         PortChoice _edge;
-        bool _point_to_point = true;
+        PortChoice _point_to_point;
         PortRole _role;
         PortState _state = PortState.forwarding;
         uint _path_cost;
@@ -1696,14 +1702,27 @@ private:
         PortConfig tree_config()
         {
             PortConfig config;
+            bool is_ap;
+            uint wifi_cost;
+            version (wifi_radio)
+            {
+                if (auto wlan = dyn_cast!WLANBaseInterface(_iface.get))
+                {
+                    is_ap = wlan.is_ap;
+                    wifi_cost = default_wifi_path_cost;
+                }
+            }
             if (_path_cost)
                 config.path_cost = _path_cost;
+            else if (wifi_cost)
+                config.path_cost = wifi_cost;
             else if (ulong speed = _iface.tx_link_speed)
                 config.path_cost = default_path_cost(speed);
             config.priority = _priority;
-            config.edge = _edge == PortChoice.yes;
+            // Most access points only serve hosts. One with bridges behind it has them share its air.
+            config.edge = _edge == PortChoice.yes || (is_ap && _edge == PortChoice.detect);
             config.auto_edge = _edge == PortChoice.detect;
-            config.point_to_point = _point_to_point;
+            config.point_to_point = _point_to_point == PortChoice.yes || (!is_ap && _point_to_point == PortChoice.detect);
             return config;
         }
 
@@ -2532,6 +2551,112 @@ unittest
         leg_ports[2].destroy();
         foreach (leg; legs)
             leg.destroy();
+        master.destroy();
+    }
+    version (bridge_rstp) version (wifi_radio)
+    {
+        final class TestWlan(bool ap) : WLANBaseInterface
+        {
+            enum type_name = ap ? "bridge-test-ap" : "bridge-test-wlan";
+        nothrow @nogc:
+
+            ~this() {}
+            this(CID id, ObjectFlags flags = ObjectFlags.none)
+            {
+                super(collection_type_info!(typeof(this)), id, flags, ap);
+            }
+
+            void start()
+            {
+                if (!running)
+                    set_state(State.validate);
+                set_state(State.starting);
+            }
+
+            override bool validate() const
+                => true;
+
+            override int wire_send(const(ubyte)[])
+            {
+                ++sends;
+                return 0;
+            }
+
+            uint sends;
+        }
+
+        void check_defaults(bool ap)()
+        {
+            auto wlan = Collection!(TestWlan!ap)().create("bridge-test-radio");
+            auto wlan_port = Collection!BridgePort().alloc("bridge-test-radio-port");
+            assert(wlan_port.interface_name(wlan.name[]) is null);
+            PortConfig config = wlan_port.tree_config;
+            assert(config.path_cost == 1_000_000 && config.edge == ap && config.auto_edge && config.point_to_point == !ap);
+            wlan_port.edge = PortChoice.no;
+            wlan_port.point_to_point = PortChoice.yes;
+            assert(wlan_port.path_cost(5) is null);
+            config = wlan_port.tree_config;
+            assert(config.path_cost == 5 && !config.edge && !config.auto_edge && config.point_to_point);
+            free(wlan_port);
+            wlan.destroy();
+        }
+        check_defaults!true();
+        check_defaults!false();
+
+        master = Collection!BridgeInterface().create("bridge-test-air");
+        assert(master.rstp(true) is null);
+        auto ap = Collection!(TestWlan!true)().create("bridge-test-air-ap");
+        auto ap_port = Collection!BridgePort().alloc("bridge-test-air-port");
+        assert(ap_port.bridge(master.name[]) is null);
+        assert(ap_port.interface_name(ap.name[]) is null);
+        Collection!BridgePort().add(ap_port);
+        ap.start();
+
+        void hear_air(MACAddress dst, ushort type, const(ubyte)[] payload)
+        {
+            ubyte[60] frame;
+            auto src = MACAddress(2, 0, 0, 0, 0, 1);
+            frame[0 .. 6] = dst.b[];
+            frame[6 .. 12] = src.b[];
+            frame[12] = cast(ubyte)(type >> 8);
+            frame[13] = cast(ubyte)type;
+            frame[14 .. 14 + payload.length] = payload[];
+            ap.on_radio_rx(frame[], getTime());
+        }
+        bool delivers()
+        {
+            auto earlier = master.rx_packets;
+            hear_air(MACAddress.broadcast, EtherType.ip4, null);
+            return master.rx_packets == earlier + 1;
+        }
+        bool reaches_air()
+        {
+            StackPacket data_out;
+            ref out_frame = data_out.init!Ethernet(null);
+            out_frame.dst = MACAddress.broadcast;
+            out_frame.src = master.mac;
+            uint earlier = ap.sends;
+            master.transmit(&data_out.packet, null, null);
+            return ap.sends == earlier + 1;
+        }
+
+        // An access point forwards at once, until a bridge behind it claims to forward as well
+        assert(master.priority(0) is null);
+        assert(ap_port.role == PortRole.designated && ap_port.state == PortState.forwarding && delivers() && reaches_air());
+        ubyte[46] bpdu = test_bpdu(1, 0x3C);
+        hear_air(MACAddress.stp_multicast, 39, bpdu[]);
+        assert(ap_port.role == PortRole.designated && ap_port.state == PortState.discarding && !delivers() && !reaches_air());
+
+        // One bridge's agreement says nothing about the others that may share the air
+        bpdu = test_bpdu(1, 0x78);
+        hear_air(MACAddress.stp_multicast, 39, bpdu[]);
+        assert(ap_port.state == PortState.discarding);
+        ap_port.point_to_point = PortChoice.yes;
+        hear_air(MACAddress.stp_multicast, 39, bpdu[]);
+        assert(ap_port.state == PortState.forwarding && delivers() && reaches_air());
+
+        ap_port.destroy();
+        ap.destroy();
         master.destroy();
     }
     member.destroy();
