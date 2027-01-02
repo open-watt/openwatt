@@ -81,12 +81,15 @@ endif
 FS_BACKEND ?= $(if $(filter windows linux ubuntu freebsd,$(OS)),host,$(if $(filter esp% bl808,$(PLATFORM)),littlefs,$(if $(and $(filter bk7231n,$(PLATFORM)),$(BK_TUYA_UF_LIB)),tuya_uf)))
 FS_MODULES := fs_$(FS_BACKEND) $(if $(filter unittest/linux,$(CONFIG)/$(OS)),fs_littlefs)
 
+# Hosts and routers, the targets with Ethernet ports to spare.
+MULTI_PORT := $(filter windows linux ubuntu,$(OS))$(filter mt7621 ipq4018 ipq6010,$(PLATFORM))
+
 # What urt lacks on this platform cannot be selected; a board.mk drops more from its default set with BOARD_WITHOUT.
 override PLATFORM_WITHOUT += $(filter-out $(BOARD_MODULES),routerboot) $(if $(filter 1,$(USE_MBEDTLS))$(filter windows,$(OS)),,aes_gcm) \
     $(if $(FS_BACKEND),,fs) $(filter-out $(FS_MODULES),fs_host fs_littlefs fs_spiffs fs_tuya_uf) \
     $(if $(filter windows linux ubuntu,$(OS))$(filter bk7231n bk7231t bk7238 bl808 rtl8720 bk7258 bk7239n esp32 esp32-s2 esp32-s3 esp32-s31 esp32-c2 esp32-c3 esp32-c5 esp32-c6 ipq4018,$(PLATFORM))$(filter bl618:1,$(PLATFORM):$(BL618_WIFI_ADAPTER)),,wifi_radio) \
     $(if $(filter windows,$(OS))$(filter bk7231t,$(PLATFORM)),wifi_ap) \
-    $(if $(filter windows linux ubuntu,$(OS))$(filter mt7621 ipq4018 ipq6010,$(PLATFORM)),,eth_switch)
+    $(if $(MULTI_PORT),,eth_switch)
 
 include modules.mk
 
@@ -98,7 +101,7 @@ LEGACY_MODS_switch-https := $(LEGACY_MODS_switch-http) tls
 LEGACY_BARRED = $(if $(filter 0,$(MODBUS)),modbus) $(if $(filter 0,$(HTTP_CLIENT)),http_client) \
     $(if $(filter 0,$(HTTP_FILESERVER)),http_files) $(if $(filter 0,$(IPV6)),inet6) \
     $(if $(filter 0,$(GATEWAY)),ip_forward ipv6_ra dhcp_server) $(if $(filter 0,$(RDP)),rdp) \
-    $(if $(filter 0,$(SFP)),sfp) $(if $(filter 1,$(HEADLESS)),shell)
+    $(if $(filter 0,$(SFP)),sfp) $(if $(MULTI_PORT),,lag) $(if $(filter 1,$(HEADLESS)),shell)
 
 mod_comma := ,
 MOD_SELECTORS := MODULES WITH WITHOUT BOARD BOARD_MODULES BOARD_WITHOUT PLATFORM_WITHOUT TINY FEATURES HEADLESS MODBUS HTTP_CLIENT HTTP_FILESERVER IPV6 GATEWAY RDP SFP
