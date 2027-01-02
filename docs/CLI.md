@@ -717,8 +717,25 @@ learning source addresses and flooding broadcast and unknown traffic.
 | `pvid` | `1` | VLAN ID of the bridge's own port. |
 | `ingress-filtering` | `false` | Drop tagged frames for VLANs the bridge's own port does not belong to. |
 | `untagged-egress` | `true` | Strip the VLAN tag from frames delivered to the bridge's own port. |
+| `rstp` | `false` | Run the Rapid Spanning Tree Protocol, so that cabling bridges in a loop is safe. |
+| `priority` | `32768` | The bridge with the lowest priority becomes the root, then the one with the lowest MAC address. A multiple of 4096. |
+| `root-id` | read-only | Priority (hexadecimal) and address of the root bridge. Equal to this bridge's own when it is the root. |
+| `root-port` | read-only | Member that leads to the root. Empty on the root itself. |
+| `root-path-cost` | read-only | Sum of the path costs to the root. |
 | `igmp-snooping` | `false` | Send IPv4 and IPv6 multicast only to the ports that asked for it and to multicast routers. |
 | `dhcp-snooping` | `false` | Drop DHCP and DHCPv6 server traffic from member ports that are not `trusted`. |
+
+With `rstp` on, ports that would close a loop discard traffic until they are needed.
+A new port discards for 3 seconds while it listens for other bridges. If it hears
+none it is taken for an edge port, one that leads only to hosts, and forwards at once.
+A port that leads to a bridge forwards as soon as that bridge agrees, or after 30
+seconds if it doesn't answer. A neighbour that only speaks the older STP is detected
+and answered in STP. Once a port has heard a bridge it is no edge port until its link
+drops, so replacing a bridge with a host behind an unmanaged switch costs the host
+30 seconds.
+
+On Linux, a bridge with `rstp` on is switched by OpenWatt rather than the kernel,
+which is slower. If the kernel will not hand the ports back, setting it fails.
 
 Multicast snooping needs a querier on the network, usually the multicast router;
 the bridge sends no queries itself. Until a VLAN has heard one, separately for IPv4
@@ -742,6 +759,8 @@ with its own multicast snooping, and `mdb/print` does not show what it has learn
 /interface/bridge/port/add bridge=lan interface=ether1 trusted=true
 /interface/bridge/port/add bridge=lan interface=wlan1
 /interface/bridge/mdb/print
+/interface/bridge/set lan rstp=true priority=4096
+/interface/bridge/port/print
 ```
 
 ### `/interface/bridge/port`
@@ -756,6 +775,12 @@ A persistent membership collection with the standard `add`, `set`, `get`,
 | `pvid` | `1` | Port VLAN ID, `1` through `4094`. |
 | `ingress-filtering` | `true` | Apply ingress VLAN filtering when the bridge has VLAN filtering enabled. |
 | `untagged-egress` | `true` | Strip the port's VLAN tag on egress. |
+| `path-cost` | `0` | Cost of reaching the root through this port; RSTP prefers the lowest sum. `0` takes it from the link speed: 200000 at 100 Mbps, 20000 at 1 Gbps. |
+| `priority` | `128` | Breaks ties between ports of one bridge; the lowest wins. A multiple of 16. |
+| `edge` | `detect` | Whether the port leads only to hosts and may forward at once: `detect`, `no` or `yes`. A port set to `yes` still stops being one when it hears a bridge. |
+| `point-to-point` | `true` | Set to `false` on a hub or other link that several bridges share. |
+| `role` | read-only | RSTP role: `disabled`, `root`, `designated`, `alternate` or `backup`. |
+| `state` | read-only | `discarding`, `learning` or `forwarding`. Always `forwarding` with `rstp` off. |
 | `trusted` | `false` | Accept DHCP server traffic from this port when the bridge has `dhcp-snooping` on. Set it on the port facing the real server. |
 | `disabled` | `false` | Release the association while retaining its configuration. |
 
