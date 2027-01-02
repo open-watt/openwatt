@@ -54,6 +54,124 @@ unittest
     assert(!translate_legacy_byte_type("u16", buffer, length));
 }
 
+unittest
+{
+    import manager.console.console : Console;
+    import manager.console.session : StringSession;
+
+    Console* console = alloc!Console(null, StringLit!"test.modbus-request");
+    scope(exit) free(console);
+    StringSession session = console.createSession!StringSession();
+    scope(exit)
+    {
+        console.destroy_session(session);
+        Collection!Session().update_all();
+    }
+    ModbusProtocolModule* mb = &ModbusProtocolModule.module_state;
+
+    // a count in range gets as far as looking for the client
+    bool in_range()
+    {
+        scope(exit) session.clearOutput();
+        return session.getOutput() == "Client 'none' doesn't exist\n";
+    }
+    static struct Limit
+    {
+        string type;
+        ushort most;
+    }
+    static immutable Limit[4] reads = [Limit("coil", 2000), Limit("discrete", 2000), Limit("input", 125), Limit("holding", 125)];
+    foreach (ref l; reads)
+    {
+        foreach (count; [0, 1, l.most, l.most + 1])
+        {
+            assert(!mb.request_read(session, "none", "1", l.type, 0, Nullable!ushort(cast(ushort)count), Nullable!(const(char)[])()));
+            assert(in_range() == (count >= 1 && count <= l.most));
+        }
+    }
+    static immutable Limit[4] writes = [Limit("holding", 123), Limit("coil", 1968), Limit("discrete", 0), Limit("input", 0)];
+    ushort[1969] values;
+    foreach (ref l; writes)
+    {
+        foreach (count; [0, 1, l.most, l.most + 1])
+        {
+            assert(!mb.request_write(session, "none", "1", l.type, 0, Nullable!ushort(), Nullable!(ushort[])(values[0 .. count])));
+            assert(in_range() == (count >= 1 && count <= l.most));
+        }
+    }
+    ubyte[254] message;
+    foreach (count; [0, 1, 253, 254])
+    {
+        assert(!mb.request_raw(session, "none", "1", message[0 .. count]));
+        assert(in_range() == (count == 1 || count == 253));
+    }
+}
+
+unittest
+{
+    import manager.console.console : Console;
+    import manager.console.session : StringSession;
+
+    Console* console = alloc!Console(null, StringLit!"test.modbus-reply");
+    scope(exit) free(console);
+    StringSession session = console.createSession!StringSession();
+    scope(exit)
+    {
+        console.destroy_session(session);
+        Collection!Session().update_all();
+    }
+
+    void answer(ref ModbusPDU request, ubyte code, const(ubyte)[] data)
+    {
+        ModbusRequestState state = alloc!ModbusRequestState(session, "1");
+        scope(exit) free(state);
+        ModbusPDU response = ModbusPDU(cast(FunctionCode)code, data);
+        session.clearOutput();
+        state.response_handler(request, response, MonoTime(), MonoTime());
+        assert(state.update() == CommandCompletionState.finished);
+    }
+    bool prints(const(char)[] text)
+        => session.getOutput()[].contains(text);
+
+    // a device's reply may hold less than it claims, or nothing
+    static struct Case
+    {
+        ubyte code;
+        immutable(ubyte)[] reply;
+        string complete;
+    }
+    static immutable Case[5] cases = [Case(FunctionCode.read_coils, [4, 0, 1, 0, 2], "  25: ON"),
+                                      Case(FunctionCode.read_holding_registers, [4, 0, 1, 0, 2], "0001_0002"),
+                                      Case(FunctionCode.write_single_register, [0, 0, 0, 32], "  0: 0020"),
+                                      Case(FunctionCode.write_multiple_registers, [0, 0, 0, 32], "32 written"),
+                                      Case(0x83, [2], "code: illegal_data_address")];
+    foreach (ref c; cases)
+    {
+        ubyte[4] fields = [0, 0, 0, c.code == FunctionCode.read_holding_registers ? 2 : 32];
+        ModbusPDU request = ModbusPDU(cast(FunctionCode)(c.code & 0x7F), fields[]);
+        foreach (n; 0 .. c.reply.length)
+        {
+            answer(request, c.code, c.reply[0 .. n]);
+            assert(prints("Incomplete response"));
+        }
+        answer(request, c.code, c.reply);
+        assert(prints(c.complete) && !prints("Incomplete"));
+
+        // a raw request too short to describe the reply, and a reply to another function, are only shown
+        if (c.code & 0x80)
+            continue;
+        foreach (n; 0 .. 4)
+        {
+            request = ModbusPDU(cast(FunctionCode)c.code, fields[0 .. n]);
+            answer(request, c.code, c.reply);
+            assert(prints("Response from 1") && !prints(c.complete));
+        }
+        request = ModbusPDU(FunctionCode.diagnostics, fields[]);
+        answer(request, c.code, c.reply);
+        assert(prints("Response from 1") && !prints(c.complete));
+    }
+}
+
 struct ModbusProtocolModule
 {
     mixin DeclareStaticModule!"protocol.mb";
@@ -149,6 +267,13 @@ nothrow @nogc:
 
         if (!b.compile_value(type, following, modbus_context, mb.desc, mb.length))
             return false;
+        immutable uint max_words = mb.reg_type == RegisterType.holding_register && (b.access & Access.write) ? 123 : 125;
+        if (mb.reg_type >= RegisterType.input_register && mb.length / 2 > max_words)
+        {
+            writeWarning("Modbus element ", b.element_id, " is too long for one request, which carries at most ", max_words, " registers");
+            mb.desc = ushort.max;
+            return false;
+        }
         if (mb.reg_type >= RegisterType.input_register && (mb.length == 0 || (mb.length & 1)))
         {
             writeWarning("Modbus register values require a non-zero whole-word span: ", b.element_id);
@@ -321,9 +446,9 @@ nothrow @nogc:
 
     ModbusRequestState request_raw(Session session, const(char)[] client, const(char)[] slave, ubyte[] message)
     {
-        if (message.length == 0)
+        if (message.length < 1 || message.length > 1 + ModbusMessageDataMaxLength)
         {
-            session.write_line("Message must contain at least one byte (function code).");
+            session.write_line("One message takes 1 to ", 1 + ModbusMessageDataMaxLength, " bytes, the first being the function code");
             return null;
         }
         ModbusPDU msg = ModbusPDU(cast(FunctionCode)message[0], message[1..$]);
@@ -339,7 +464,15 @@ nothrow @nogc:
             return null;
         }
 
-        ModbusPDU msg = createMessage_Read(ty, register, count ? count.value : 1);
+        immutable ushort n = count ? count.value : 1;
+        immutable ushort most = ty < RegisterType.input_register ? 2000 : 125;
+        if (n < 1 || n > most)
+        {
+            session.write_line("One request reads 1 to ", most, " of register type '", reg_type, "'");
+            return null;
+        }
+
+        ModbusPDU msg = createMessage_Read(ty, register, n);
         return sendRequest(session, client, slave, msg);
     }
 
@@ -352,13 +485,21 @@ nothrow @nogc:
         }
 
         RegisterType ty = parseRegisterType(reg_type);
-        if (ty == RegisterType.invalid)
+        if (ty != RegisterType.coil && ty != RegisterType.holding_register)
         {
             session.write_line("Invalid register type '", reg_type, "'");
             return null;
         }
 
-        ModbusPDU msg = createMessage_Write(ty, register, values ? values.value : (&value.value)[0..1]);
+        ushort[] data = values ? values.value : (&value.value)[0..1];
+        immutable ushort most = ty == RegisterType.coil ? 1968 : 123;
+        if (data.length < 1 || data.length > most)
+        {
+            session.write_line("One request writes 1 to ", most, " of register type '", reg_type, "'");
+            return null;
+        }
+
+        ModbusPDU msg = createMessage_Write(ty, register, data);
         return sendRequest(session, client, slave, msg);
     }
 
@@ -479,17 +620,27 @@ nothrow @nogc:
         if (response.function_code & 0x80)
         {
             import urt.meta.enuminfo : enum_key_from_value;
-            session.write_line("Exception response from ", slave[], ", code: ", enum_key_from_value!ExceptionCode(response.data[0]));
+            if (response.data.length == 0)
+                session.write_line("Incomplete response...");
+            else
+                session.write_line("Exception response from ", slave[], ", code: ", enum_key_from_value!ExceptionCode(response.data[0]));
         }
         else
         {
             session.write_line("Response from ", slave[], " in ", (response_time - request_time).as!"msecs", "ms: ", toHexString(response.data));
-            switch (response.function_code)
+            // the raw command sends requests of any shape
+            immutable bool known = response.function_code == request.function_code && request.data.length >= 4;
+            switch (known ? response.function_code : ubyte(0))
             {
                 case FunctionCode.read_coils:
                 case FunctionCode.read_discrete_inputs:
                 case FunctionCode.read_input_registers:
                 case FunctionCode.read_holding_registers:
+                    if (response.data.length == 0 || response.data.length <= response.data[0])
+                    {
+                        session.write_line("Incomplete response...");
+                        break;
+                    }
                     ubyte byteCount = response.data[0];
                     ushort first = request.data[0..2].bigEndianToNative!ushort;
                     ushort count = request.data[2..4].bigEndianToNative!ushort;
@@ -536,6 +687,11 @@ nothrow @nogc:
                     break;
                 case FunctionCode.write_single_coil:
                 case FunctionCode.write_single_register:
+                    if (response.data.length < 4)
+                    {
+                        session.write_line("Incomplete response...");
+                        break;
+                    }
                     ushort reg = request.data[0..2].bigEndianToNative!ushort;
                     ushort value = request.data[2..4].bigEndianToNative!ushort;
                     session.writef("  {0}: {1, 04x} ({2})\n", reg, value, value);
@@ -544,7 +700,7 @@ nothrow @nogc:
                 case FunctionCode.write_multiple_registers:
                     if (response.data.length < 4)
                     {
-                        session.write_line("Invalid write response...");
+                        session.write_line("Incomplete response...");
                         break;
                     }
                     ushort start = response.data[0..2].bigEndianToNative!ushort;
