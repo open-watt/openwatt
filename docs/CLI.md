@@ -713,7 +713,7 @@ learning source addresses and flooding broadcast and unknown traffic.
 
 | Property | Default | Description |
 | --- | --- | --- |
-| `vlan-filtering` | `false` | Enable 802.1Q processing on member ports. |
+| `vlan-filtering` | `false` | Enable 802.1Q processing on member ports. Setting it fails if the kernel or a switch chip will not hand the ports back. |
 | `pvid` | `1` | VLAN ID of the bridge's own port. |
 | `ingress-filtering` | `false` | Drop tagged frames for VLANs the bridge's own port does not belong to. |
 | `untagged-egress` | `true` | Strip the VLAN tag from frames delivered to the bridge's own port. |
@@ -736,7 +736,7 @@ replacing a bridge with a host behind an unmanaged switch costs the host 30 seco
 
 RSTP controls only ports that the bridge switches in software. With `rstp` on,
 neither the Linux kernel nor a switch chip switches for the bridge, which is slower.
-If the kernel will not hand the ports back, setting it fails.
+If the kernel or the chip will not hand the ports back, setting it fails.
 
 Multicast snooping needs a querier on the network, usually the multicast router;
 the bridge sends no queries itself. Until a VLAN has heard one, separately for IPv4
