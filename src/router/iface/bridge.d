@@ -771,8 +771,9 @@ private:
         // A late timer must not stretch the protocol's times
         void run_tree(MonoTime now)
         {
-            immutable uint elapsed = cast(uint)(now - _tree_time).as!"seconds";
-            _tree_time += elapsed.seconds;
+            uint elapsed;
+            for (; now - _tree_time >= 1.seconds; _tree_time += 1.seconds)
+                ++elapsed;
             schedule_tree();
             _tree.tick(elapsed);
             tree_changed();
