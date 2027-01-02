@@ -1,15 +1,55 @@
 # NiceMCU BW05S
 
 Run `make BOARD=nicemcu-bw05s CONFIG=release` from the repository root with the
-pinned uRT submodule, LDC, arm-none-eabi GCC and picolibc installed. The build
-produces `bin/bk7239n_nicemcu-bw05s_release/app.bin`, ready for flash offset
-0x11000: it already carries the CRC the flash controller checks behind every
-32 bytes.
+pinned uRT submodule, LDC, arm-none-eabi GCC and picolibc installed. The radio is
+built from Beken's IDK, which is not part of this repository. Fetch it once with
+`sh third_party/urt/tools/fetch_beken_idk.sh third_party/urt/.bk-idk/bk7239n bk7239n`.
 
-OpenWatt replaces the factory application and keeps the factory bootloader. The
-radio is not supported yet.
+The build produces `bin/bk7239n_nicemcu-bw05s_release/app.bin`, ready for flash
+offset 0x11000: it already carries the CRC the flash controller checks behind
+every 32 bytes.
+
+OpenWatt replaces the factory application and keeps the factory bootloader.
 
 The light marked P18 is the status light, dimmed by PWM.
+
+## Radio
+
+One radio serves Wi-Fi on 2.4 and 5 GHz, one channel at a time, Bluetooth LE and
+802.15.4. A station, an access point and Bluetooth can run together, and 802.15.4
+runs beside a station and Bluetooth. They take turns, so frames that arrive during
+another's turn have to be repeated by their sender, and Wi-Fi answers more slowly.
+Networks are open or WPA2 with a password of 8 to 63 characters. WPA3 is not
+supported.
+
+802.15.4 hears nothing while the board runs an access point or `monitor` is on. It
+also hears nothing after a station joins, until Wi-Fi sleeps between its own frames.
+The board asks Wi-Fi to sleep when the station sends its first packet from an IPv4 or
+routable IPv6 address, or after 15 seconds if it sends none, and 802.15.4 hears frames
+again shortly afterwards. Getting an address is not enough by itself. An IPv6
+link-local address does not count, but an IPv4 one does.
+
+- `channel` selects the band for the access point: 1 to 13 on 2.4 GHz, 36 to 48
+  and 149 to 165 on 5 GHz. With 0 the access point uses the radio's current
+  channel, or 1 if it has none, or 36 with `band=5ghz`. A station that has joined
+  a network always decides the channel.
+- The station also finds networks on channels 52 to 64.
+- When the station joins a network on another channel, the access point moves
+  there and its clients have to reconnect. On channels 52 to 64 only the
+  station can operate. The access point stops with a warning and cannot
+  start until the station leaves or moves to a supported channel.
+- The access point serves up to four clients.
+- Without a station, the radio can run two access points on one channel. They
+  share the four clients.
+- The access point accepts a station with `four-address` set, without a setting of
+  its own.
+- The 802.15.4 radio uses the calibrated power for each channel. You cannot
+  adjust `tx-power` on `/interface/wpan`.
+- `monitor` captures raw frames, alone on `channel` or beside a station or access
+  point on the network's channel. During a scan it follows the radio, and each frame
+  carries the channel it was heard on. On 5 GHz, capture is tested only beside an
+  access point.
+- `country` is not supported, and a radio with `tx-power` set does not start.
 
 ## Flash layout and recovery
 
