@@ -20,6 +20,7 @@ import manager.device;
 import manager.element;
 import manager.plugin;
 import manager.profile;
+import manager.profile.registry : ProfileModule;
 import manager.sample;
 import manager.series;
 
@@ -219,7 +220,7 @@ nothrow @nogc:
 
         if (_serve_profile_data)
         {
-            g_app.release_profile(_serve_profile_data);
+            get_module!ProfileModule.release_profile(_serve_profile_data);
             _serve_profile_data = null;
         }
         return super.shutdown();
@@ -353,7 +354,7 @@ protected:
         if (!_serve_profile_data && _serve && _slave_server && _profile_name_explicit.length > 0 && _profile_name_explicit[] != _slave_server.profile[])
         {
             const(char)[] pname = _profile_name_explicit[];
-            materialised = g_app.acquire_profile(pname, _serve_profile_data);
+            materialised = get_module!ProfileModule.acquire_profile(pname, _serve_profile_data);
             if (materialised == CompletionStatus.continue_)
                 return materialised;
             if (materialised == CompletionStatus.error)
