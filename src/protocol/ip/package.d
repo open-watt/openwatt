@@ -2599,6 +2599,11 @@ nothrow @nogc:
             {
                 cancel_round();
                 release_interface();
+                if (loading)
+                {
+                    import protocol.ip.icmp : icmp_echo_forget;
+                    icmp_echo_forget();
+                }
             }
 
             override CommandCompletionState update()
@@ -2611,6 +2616,8 @@ nothrow @nogc:
                 }
                 if (state != CommandCompletionState.in_progress)
                     return state;
+                if (count >= 100_000)
+                    return load();
                 if (getTime() - last_send >= 1.seconds)
                 {
                     cancel_round();
@@ -2645,6 +2652,52 @@ nothrow @nogc:
             uint replies;
             ushort seq;
             bool subscribed;
+
+            // Trial: 1400-byte echoes, up to 16 on their way, for count - 100000 seconds.
+            CommandCompletionState load()
+            {
+                import protocol.ip.icmp : echo_bytes, icmp_echo_forget, icmp_echo_send;
+                const now = getTime();
+                if (!loading)
+                {
+                    loading = true;
+                    began = heard = now;
+                    sent = replies = 0;
+                    icmp_echo_forget();
+                }
+                if (now - began >= (count - 100_000).seconds)
+                {
+                    echo_bytes = 60;
+                    icmp_echo_forget();
+                    session.write_line(replies, " of ", sent, " echoes of 1400 bytes came back in ", count - 100_000, " s, ", lost, " stalls");
+                    return state = CommandCompletionState.finished;
+                }
+                if (now - heard > 100.msecs)
+                {
+                    ++lost;
+                    heard = now;
+                    icmp_echo_forget();
+                    inflight = 0;
+                }
+                echo_bytes = 1400;
+                for (; inflight < 16; ++inflight, ++sent)
+                    if (!icmp_echo_send(*stack, dst._a.ipv4.addr, iface, &on_load_reply, null))
+                        break;
+                echo_bytes = 60;
+                return state;
+            }
+
+            bool loading;
+            uint inflight, lost;
+            MonoTime began, heard;
+
+            void on_load_reply(IPAddr, Duration)
+            {
+                ++replies;
+                heard = getTime();
+                if (inflight)
+                    --inflight;
+            }
 
             void cancel_round()
             {

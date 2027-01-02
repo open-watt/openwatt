@@ -83,7 +83,7 @@ ushort icmp_echo_send(ref IPStack stack, IPAddr destination, BaseInterface iface
         sequence = _next_echo_sequence++;
     while (sequence == 0 || echo_sequence_pending(sequence));
 
-    Packet* packet = alloc_datagram(60);
+    Packet* packet = alloc_datagram(echo_bytes);
     if (!packet)
         return 0;
     ubyte[] buffer = cast(ubyte[])packet.payload;
@@ -427,6 +427,9 @@ struct PendingEcho
 enum ushort echo_identifier = 0x4f57;
 __gshared ushort _next_echo_sequence = 1;
 __gshared Array!PendingEcho _pending_echoes;
+// Trial: lets ping make traffic.
+package __gshared size_t echo_bytes = 60;
+package void icmp_echo_forget() { _pending_echoes.clear(); }
 
 void handle_echo_request(ref IPStack stack, const(Packet)* pkt, size_t ip_hdr_len)
 {

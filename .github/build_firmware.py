@@ -32,6 +32,8 @@ def build(target, jobs, directory):
     args = ["make", f"-j{jobs}", "CONFIG=release", "BOARD=" + board if board else "PLATFORM=" + platform]
     if platform == "rtl8720":
         args.extend(["FEATURES=switch-ip", "BOARD_KM4_BYTES=1912832"])
+    args.extend(["D0=0", "WITH=dhcp_server", "BUILD_ID=mac48-808", "WIFI_MAC=own",
+                 "MODULES=serial shell gpio wifi_ap wifi_sta wifi_scan wpan ble ip_stack inet udp dhcp_client"])
     if platform in ("bk7258", "bk7239n"):
         args.append("BOARD_APP_BYTES=1880064")
     if platform == "bk7231n":
@@ -91,10 +93,9 @@ def build(target, jobs, directory):
                 image.write_bytes(unpadded_rtl8720((out / image.name).read_bytes()))
             measure.extend(["--image", image])
         stats = subprocess.check_output(measure, env=env)
-        files = [target.get("upload", image.name)]
+        files = [target.get("upload", image.name), "openwatt"]
         if (out / "fw.uf2").exists():
             files.append("fw.uf2")
-        files += [notice.name for notice in out.glob("LICENSE.*")]
 
     subprocess.run(["python3", "tools/size_ledger.py", "measure", key, "true" if status else "false", log],
                    input=stats, env=env, check=True)
