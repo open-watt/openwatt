@@ -11,7 +11,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: start-ac2, ref: 84c32d9a44e6f76bcdfe9ec504a936ad90c76d38, platform: ipq4018, board: hap-ac2, pick: 84cfa6850ed4e01cf9663fa02e50da1ca98367da }
+          - { name: final-hex, ref: b122ca1474346830444aedf446e130307bc5b18a, platform: mt7621, board: rb760igs }
+          - { name: final-ac2, ref: b122ca1474346830444aedf446e130307bc5b18a, platform: ipq4018, board: hap-ac2 }
+          - { name: final-ax2, ref: b122ca1474346830444aedf446e130307bc5b18a, platform: ipq6010, board: hap-ax2 }
     steps:
       - uses: actions/checkout@v5
         with:
