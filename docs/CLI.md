@@ -796,11 +796,11 @@ The existing `add bridge=... interface=...` form still works; omitting `name` ge
 
 ### `/interface/lag`
 
-Joins Ethernet interfaces into one port that stays up while any member has a link. Put addresses, VLANs and bridge membership on the LAG. For failover, connect it to an ordinary switch or bridge: two failover LAGs joined to each other can pick different cables and pass nothing.
+Joins interfaces into one port that stays up while any member has a link. Any Ethernet-type interface can be a member, including a VLAN, a bridge or another LAG. Put addresses, VLANs and bridge membership on the LAG. For failover, connect it to an ordinary switch or bridge: two failover LAGs joined to each other can pick different cables and pass nothing.
 
 | Property | Access | Default | Description |
 | --- | --- | --- | --- |
-| `interfaces` | read/write | none | Members, in order of preference. Each can have only one master. Leave `promiscuous` on where a member has it, or it won't hear the LAG's address. |
+| `interfaces` | read/write | none | Members, in order of preference. Each can have only one master. Leave `promiscuous` on where a member has it, or it won't hear the LAG's address. A bridge counts as having a link whenever it is running, so `failover` won't leave it when its ports lose theirs. |
 | `mode` | read/write | `failover` | `failover`: one member carries the traffic and another takes over when its link drops. `balanced`: connections are spread over all members; the switch needs a matching static LAG. |
 | `active` | read-only | | Members carrying traffic. |
 
