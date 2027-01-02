@@ -20,14 +20,10 @@ import urt.string;
 import urt.time;
 
 import urt.driver.wifi : WifiScanResult, WifiScanConfig, WifiBand, WifiStaLinkInfo, DrvWifiAuth = WifiAuth;
-import urt.meta.nullable : Nullable;
 
 import manager;
 import manager.collection;
 import manager.console;
-import manager.console.command : CommandState, CommandCompletionState;
-import manager.console.live_view : LiveViewState;
-import manager.console.table : Table;
 import manager.plugin;
 
 import driver.linux.netlink;
@@ -1025,7 +1021,7 @@ private:
 
     // Synchronous GET_SCAN dump of the kernel's cached BSS table -- fast (no
     // trigger). Used by the scan-completion path and by the CLI scan command.
-    size_t dump_scan_results(WifiScanResult[] buf)
+    package size_t dump_scan_results(WifiScanResult[] buf)
     {
         if (_scan_cmd_fd < 0 || _nl_family == 0)
             return 0;
@@ -1074,7 +1070,7 @@ private:
 
     // Kick a fresh broadcast scan without a completion handler; results land in
     // the kernel cache, readable later via dump_scan_results.
-    bool trigger_scan()
+    package bool trigger_scan()
     {
         if (_scan_cmd_fd < 0 || _nl_family == 0 || !running)
             return false;
@@ -1193,92 +1189,6 @@ uint channel_to_freq(ubyte ch, WifiBand band) pure
 }
 
 
-// Live view of nearby APs: re-scans on a timer and redraws a table each poll.
-// Modelled on CollectionWatchState (the collection `print --watch` live view).
-private final class WifiScanView : LiveViewState
-{
-nothrow @nogc:
-
-    this(Session session, LinuxWifiRadio radio)
-    {
-        super(session, null);
-        _radio = radio;
-        radio.subscribe(&radio_state_changed);
-        refresh();
-    }
-
-    ~this()
-    {
-        if (_radio)
-            _radio.unsubscribe(&radio_state_changed);
-    }
-
-    override uint content_height()
-        => cast(uint)_count;
-
-    override uint header_rows()
-        => 1;
-
-    override CommandCompletionState update()
-    {
-        if (_radio && getSysTime() - _last_refresh >= 2.seconds)
-            refresh();
-        return super.update();
-    }
-
-    override void render_content(uint offset, uint count, uint width)
-    {
-        if (width != _prev_width)
-        {
-            _sticky_widths[] = 0;
-            _prev_width = width;
-        }
-
-        Table table;
-        table.add_column("BSSID");
-        table.add_column("CH", Table.TextAlign.right);
-        table.add_column("SIGNAL", Table.TextAlign.right);
-        table.add_column("SSID");
-        foreach (ref res; _results[0 .. _count])
-        {
-            table.add_row();
-            table.cell(tconcat(MACAddress(res.bssid)));
-            table.cell(tconcat(res.channel));
-            table.cell(tconcat(res.rssi, " dBm"));
-            table.cell(res.ssid);
-        }
-        table.render_viewport(session, offset, count, _sticky_widths[]);
-    }
-
-    override const(char)[] status_text()
-        => tconcat(_count, " APs | rescans every 2s");
-
-private:
-    ObjectRef!LinuxWifiRadio _radio;
-    WifiScanResult[64] _results = void;
-    size_t _count;
-    SysTime _last_refresh;
-    size_t[Table.max_cols] _sticky_widths;
-    uint _prev_width;
-
-    void radio_state_changed(ActiveObject radio, StateSignal signal)
-    {
-        if (signal != StateSignal.destroyed)
-            return;
-        radio.unsubscribe(&radio_state_changed);
-        _radio = null;
-        request_cancel();
-    }
-
-    void refresh()
-    {
-        _count = _radio.dump_scan_results(_results[]);
-        _radio.trigger_scan();
-        _last_refresh = getSysTime();
-    }
-}
-
-
 // ---------------------------------------------------------------------------
 // Driver module: discovers wifi adapters at startup, then receives async
 // notifications from manager.os.netlink (RTM_NEWLINK / RTM_DELLINK) to keep
@@ -1299,7 +1209,6 @@ nothrow @nogc:
     void init()
     {
         g_app.console.register_collection!LinuxWifiRadio();
-        g_app.console.register_command!(scan_cmd, "scan")("/interface/wifi", &this);
     }
 
     void update()
@@ -1315,25 +1224,6 @@ nothrow @nogc:
             _initial_sync_done = true;
             sync_radios();
         }
-    }
-
-    // /interface/wifi/scan [radio] -- live view of nearby APs; re-scans every
-    // couple of seconds and redraws (q/Ctrl-C to quit). <radio> defaults to the
-    // first wifi radio.
-    CommandState scan_cmd(Session session, Nullable!String radio)
-    {
-        LinuxWifiRadio r;
-        foreach (rr; Collection!LinuxWifiRadio().values)
-        {
-            if (!radio) { r = rr; break; }
-            if (rr.name == radio.value[]) { r = rr; break; }
-        }
-        if (!r)
-        {
-            session.write_line("no wifi radio found");
-            return null;
-        }
-        return alloc!WifiScanView(session, r);
     }
 
 private:
@@ -1427,25 +1317,4 @@ private:
         }
         return tconcat("wlan", 999);
     }
-}
-
-
-unittest
-{
-    auto console = Console(null, StringLit!"scan-test");
-    auto session = console.createSession!StringSession();
-    scope(exit)
-    {
-        console.destroy_session(session);
-        Collection!Session().update_all();
-    }
-    auto radio = Collection!LinuxWifiRadio().create("scan-test-radio", cast(ObjectFlags)(ObjectFlags.dynamic | ObjectFlags.disabled));
-    auto view = alloc!WifiScanView(session, radio);
-    radio.destroy();
-    assert(view._radio is null);
-    radio = Collection!LinuxWifiRadio().create("scan-test-radio", cast(ObjectFlags)(ObjectFlags.dynamic | ObjectFlags.disabled));
-    assert(view._radio is null);
-    assert(view.update() == CommandCompletionState.cancelled);
-    free(view);
-    radio.destroy();
 }

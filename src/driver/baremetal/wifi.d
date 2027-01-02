@@ -8,9 +8,11 @@ static if (num_wifi > 0) {
 
 import urt.atomic;
 import urt.endian;
+import urt.mem : alloc_array, free;
 import urt.result;
 import urt.string.ascii : to_upper;
 import urt.time;
+import urt.util : min;
 
 import manager;
 import manager.base;
@@ -126,26 +128,26 @@ nothrow @nogc:
 
     final ref Wifi wifi() pure { return _wifi; }
 
-    override bool scanning() const
-        => _scanning;
-
-    override void cancel_scan()
+    version (wifi_scan)
     {
-        if (_wifi.is_open)
+        override bool scanning() const
+            => _scan_handler !is null;
+
+        override void cancel_scan()
+        {
+            if (!scanning)
+                return;
             wifi_scan_stop(_wifi);
-        _scan_handler = null;
-        _scanning = false;
-    }
+            finish_scan(null, false);
+        }
 
-    override bool start_scan(ref const WifiScanConfig cfg, ScanHandler done)
-    {
-        if (_scanning || !_wifi.is_open)
-            return false;
-        if (!wifi_scan_start(_wifi, cfg))
-            return false;
-        _scan_handler = done;
-        _scanning = true;
-        return true;
+        override bool start_scan(ref const WifiScanConfig cfg, ScanHandler done)
+        {
+            if (scanning || !running || !wifi_scan_start(_wifi, cfg))
+                return false;
+            _scan_handler = done;
+            return true;
+        }
     }
 
     final const(char)[] would_accept(const(WLANBaseInterface) candidate) const pure
@@ -330,6 +332,8 @@ protected:
 
     override CompletionStatus shutdown()
     {
+        version (wifi_scan)
+            finish_scan(null, false);
         if (_wifi.is_open)
         {
             // wifi_service, which the pump keeps calling, may have to finish what the driver is doing
@@ -439,12 +443,21 @@ private:
     bool _mode_update_warned;
     bool _mode_retry_scheduled;
     bool _service_deadline_scheduled;
-    ScanHandler _scan_handler;
-    bool _scanning;
+    version (wifi_scan)
+        ScanHandler _scan_handler;
 
     __gshared BuiltinWiFi[num_wifi] _active_radios;
     __gshared ubyte _pump_doorbell;
     shared uint _wifi_pump_pending;
+
+    version (wifi_scan)
+        void finish_scan(scope const(WifiScanResult)[] results, bool ok)
+        {
+            auto done = _scan_handler;
+            _scan_handler = null;
+            if (done !is null)
+                done(results, ok);
+        }
 
     Result update_drv_mode()
     {
@@ -733,18 +746,21 @@ private:
                 break;
             case WifiEvent.scan_failed:
             case WifiEvent.scan_done:
-                if (_scanning)
+                version (wifi_scan)
                 {
-                    _scanning = false;
-                    ScanHandler h = _scan_handler;
-                    _scan_handler = null;
-                    if (h !is null)
+                    if (!scanning)
+                        break;
+                    bool ok = event == WifiEvent.scan_done;
+                    size_t n = ok ? wifi_scan_get_results(_wifi, null) : 0;
+                    WifiScanResult[] found;
+                    if (n)
                     {
-                        immutable ok = event == WifiEvent.scan_done;
-                        WifiScanResult[32] buf = void;
-                        size_t n = ok ? wifi_scan_get_results(_wifi, buf[]) : 0;
-                        h(buf[0 .. n], ok);
+                        found = alloc_array!WifiScanResult(n);
+                        ok = found !is null;
+                        n = ok ? min(wifi_scan_get_results(_wifi, found), n) : 0;
                     }
+                    finish_scan(found[0 .. n], ok);
+                    free(found);
                 }
                 break;
         }

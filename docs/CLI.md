@@ -1106,6 +1106,13 @@ still scans, captures in monitor mode and sends raw frames.
 | `netdev` | read-only | Linux netdev name | empty | Primary Linux virtual interface adopted or created for the radio. |
 | `adapter` | read/write | Windows adapter name | required on Windows | Physical Windows WiFi adapter to manage. |
 
+`/interface/wifi/scan <radio>` scans once and lists each network's BSSID, channel, signal, authentication
+and name. Built with the `wifi_scan` module; Windows and the NiceMCU 8720 V1 cannot scan and leave
+it out, and Tiny builds have it only with `WITH=wifi_scan`.
+Ctrl-C cancels it. After a cancelled scan, a new one may be refused for a few seconds. The AUTH column shows
+`unknown` where the radio does not report it. On Linux the radio can be left out, and the list refreshes
+every 2 seconds until Ctrl-C or `q`; it has no AUTH column.
+
 Radios differ in what they support. The NiceMCU 8720 V1 cannot scan, does not support `tx-power` or
 `country`, and runs an access point on 2.4GHz only; see
 [its README](../platforms/rtl8720/boards/nicemcu-8720-v1/README.md#radio).

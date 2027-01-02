@@ -321,7 +321,7 @@ version (unittest)
     __gshared TestRadio!()[2] test_radios;
     alias FullPort = WifiPort!(TestRadio!());
     alias StationPort = WifiPort!(TestRadio!(), true, false);
-    alias ApPort = WifiPort!(TestRadio!(), false, true);
+    alias ApPort = WifiPort!(TestRadio!(), false, true, false);
     template test_port(Port, uint i)
     {
         __gshared Port test_port;
@@ -508,14 +508,15 @@ unittest
     Bss heard;
     heard.ssid_length = 1;
     heard.ssid[0] = 'a';
-    foreach (ubyte i; 0 .. 40)
+    foreach (i; 0 .. 300)
     {
-        heard.bssid[5] = i;
-        port.record(heard, cast(byte)(i - 90));
-        assert(port.found_count == (i < 32 ? i + 1 : 32) && port.found.length < 2 * port.found_count + 4);
+        heard.bssid[4] = cast(ubyte)(i >> 8);
+        heard.bssid[5] = cast(ubyte)i;
+        port.record(heard, cast(byte)(i / 3 - 128));
+        assert(port.found_count == (i < 256 ? i + 1 : 256) && port.found.length < 2 * port.found_count + 4);
     }
     foreach (ref known; port.found)
-        assert(known.rssi >= -82);
+        assert(known.rssi >= -114);
     port.drop_found();
 }
 
