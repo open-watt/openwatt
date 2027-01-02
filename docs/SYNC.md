@@ -26,9 +26,8 @@ command named here.
 
 A session is a `/sync/peer`. It binds to a link one of two ways, the last set winning:
 `transport=<interface>` takes an interface that delivers raw frames reliably and in order (a
-WebSocket, `/interface/xram`, a `reliable=yes` UDP interface), and a peer on any other interface
-fails to start; `remote=<address>:<port>` (`ip:port`, `[ipv6]:port` or `[mac]:port`, port required)
-opens an RDP session the peer owns. `encoder=json|binary` selects the wire encoding, and
+WebSocket, `/interface/xram`), and a peer on any other interface fails to start;
+`remote=<address>:<port>` (`ip:port`, `[ipv6]:port` or `[mac]:port`, port required) opens an RDP session the peer owns. `encoder=json|binary` selects the wire encoding, and
 `time-authority=yes` designates the remote as this node's clock source by hand.
 
 A session runs while its transport's link is up: a link that drops restarts it, and the next
