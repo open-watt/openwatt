@@ -734,11 +734,11 @@ seconds instead. A neighbour that only speaks the older STP is detected and answ
 in STP. Once a port has heard a bridge it is no edge port until its link drops, so
 replacing a bridge with a host behind an unmanaged switch costs the host 30 seconds.
 
-RSTP controls only ports that the bridge switches in software. With `rstp` on,
-neither the Linux kernel nor a switch chip switches for the bridge, which is slower.
-If either will not hand the ports back, setting it fails. A switch chip then
-restarts, which may interrupt forwarding. A port that moves here from another bridge
-waits until the chip has let go of it.
+With `rstp` on, a switch chip keeps switching between the ports that forward, and the
+bridge takes the others out of it. The Linux kernel doesn't switch for the bridge
+then, which is slower. If either will not hand the ports back, setting it fails. A
+switch chip then restarts, which may interrupt forwarding. A port that moves here from
+another bridge waits until the chip has let go of it.
 
 Multicast snooping needs a querier on the network, usually the multicast router;
 the bridge sends no queries itself. Until a VLAN has heard one, separately for IPv4
@@ -991,7 +991,7 @@ network, add them to the same bridge:
 ```
 
 The switch then passes traffic between them by itself, without loading the processor. With
-`vlan-filtering`, `igmp-snooping`, `dhcp-snooping` or `rstp` on, the processor does that work instead,
+`vlan-filtering`, `igmp-snooping` or `dhcp-snooping` on, the processor does that work instead,
 which is slower.
 
 - **If the switch doesn't start,** its status says why: for example, two ports have the same name, or

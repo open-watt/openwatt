@@ -25,7 +25,7 @@ bool group_ports(const(BaseInterface)[] ports, ubyte domain, bool offload, scope
         BaseInterface[max_ports] members;
         foreach (bridge; Collection!BridgeInterface().values)
         {
-            bool offloadable = offload && bridge.running && !bridge.software_only;
+            bool offloadable = offload;
             // The chip floods reports, and a host that hears another's withholds its own
             version (bridge_snooping)
                 offloadable = offloadable && !bridge.igmp_snooping;
@@ -35,19 +35,16 @@ bool group_ports(const(BaseInterface)[] ports, ubyte domain, bool offload, scope
                 BaseInterface iface = bridge.member_iface(i);
                 static if (has!"lag")
                 {
-                    if (auto lag = dyn_cast!LAGInterface(iface))
-                    {
-                        // The LAG's ports would have to stay standalone, and the ac2's chip drops what a standalone
-                        // port receives for an address it learned on a grouped one.
-                        if (lag.several_active)
-                            offloadable = false;
-                        iface = lag.sole_active;
-                    }
+                    // The LAG's ports would have to stay standalone, and the ac2's chip drops what a standalone
+                    // port receives for an address it learned on a grouped one.
+                    auto lag = dyn_cast!LAGInterface(iface);
+                    if (lag && lag.several_active)
+                        offloadable = false;
                 }
-                immutable index = port_index(ports, iface);
-                if (index == ports.length)
+                immutable index = jack_index(ports, iface);
+                if (index == ports.length || !bridge.chip_forwards(i))
                     continue;
-                members[index] = bridge.member_iface(i);
+                members[index] = iface;
                 mask |= 1u << index;
             }
             if (!offloadable)
@@ -86,6 +83,17 @@ bool group_ports(const(BaseInterface)[] ports, ubyte domain, bool offload, scope
 }
 
 private enum max_ports = 8;
+
+// The port that carries a bridge member's traffic
+private size_t jack_index(const(BaseInterface)[] ports, BaseInterface iface) nothrow @nogc
+{
+    static if (has!"lag")
+    {
+        if (auto lag = dyn_cast!LAGInterface(iface))
+            iface = lag.sole_active;
+    }
+    return port_index(ports, iface);
+}
 
 // Out of line: the optimiser copies these into every step of the loops over the ports.
 pragma(inline, false)
@@ -301,6 +309,18 @@ private:
     bool program_groups(bool offload)
         => group_ports(_ports[0 .. eth_ports(_mac)], cast(ubyte)(_mac + 1), offload, &write_groups);
 
+    version (bridge_rstp)
+    {
+        void flush_port(BaseInterface iface)
+        {
+            immutable index = jack_index(_ports[], iface);
+            if (index == max_ports || eth_flush_addresses(_mac, 1u << index).succeeded)
+                return;
+            log.warning("switch refused to forget its addresses");
+            restart_deferred();
+        }
+    }
+
     bool write_groups(const(ubyte)[] groups)
     {
         if (eth_set_port_groups(_mac, groups).succeeded)
@@ -323,6 +343,8 @@ nothrow @nogc:
         static if (has!"bridge")
         {
             g_bridge_ports_changed = &regroup;
+            version (bridge_rstp)
+                g_bridge_port_flushed = &flush;
             register_object_state_handler(&on_object_state);
         }
     }
@@ -342,6 +364,18 @@ private:
             {
                 if (s.running && !s.program_groups(true))
                     s.restart_deferred();
+            }
+        }
+
+        version (bridge_rstp)
+        {
+            void flush(BaseInterface iface)
+            {
+                foreach (s; Collection!EthSwitch().values)
+                {
+                    if (s.running)
+                        s.flush_port(iface);
+                }
             }
         }
 
