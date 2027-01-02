@@ -1137,7 +1137,7 @@ the radio can run two access points. They share its four clients and must use th
 
 ### `/interface/wpan`
 
-The raw IEEE 802.15.4 radio, present on the ESP32-C5, C6, H2 and S31, the BK7239N and the BL808. On its own it delivers the beacon,
+The raw IEEE 802.15.4 radio, present on the ESP32-C5, C6, H2 and S31, the BK7239N, the BL618 and the BL808. On its own it delivers the beacon,
 data, acknowledgement and command frames it hears as `wpan` packets and transmits frames handed to
 it; Zigbee and Thread will layer on top. Multipurpose, fragment and extended frames are not parsed
 and count as `rx-dropped`. With the default `pan-id` and `short-address` the radio has no network
@@ -1157,10 +1157,12 @@ identity, so only broadcast frames and `promiscuous` capture reach the interface
 /interface/wpan/add name=wpan1 channel=15 promiscuous=yes
 ```
 
-The BL808 hears either Wi-Fi or 802.15.4, so it takes turns while both are in use. Light Wi-Fi traffic gets
-through if the other end keeps resending, but heavy traffic slows to a crawl. None of its default
-configurations add this interface. It can't set `tx-power` either: with any value but `0` the interface
-does not start, and a change while it runs only logs a warning until the next start.
+The BL618 and the BL808 hear either Wi-Fi or 802.15.4, so they take turns of a few milliseconds while both are
+in use. Light traffic on either gets through if the other end keeps resending, but heavy Wi-Fi traffic becomes
+unreliable and can slow to a crawl.
+
+None of the BL808's default configurations add this interface. It can't set `tx-power` either: with any value
+but `0` the interface does not start, and a change while it runs only logs a warning until the next start.
 
 ### `/interface/wlan`
 

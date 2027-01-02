@@ -40,7 +40,7 @@ def build(target, jobs, directory):
         args.extend(["WITH=dhcp_server",
                      "MODULES=serial shell gpio ble ip_stack inet udp wifi_sta wifi_ap dhcp_client"])
     if platform == "bl618":
-        args.extend(["BL618_SDK=.bouffalo-sdk", "WITH=dhcp_server ble"])
+        args.extend(["BL618_SDK=.bouffalo-sdk", "WITH=dhcp_server ble wpan"])
     if platform in ("bk7231n", "bk7238"):
         env["BK_PACK_PYTHON"] = ".beken-sdk/pack-venv/bin/python"
 
