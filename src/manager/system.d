@@ -118,6 +118,45 @@ void get_hostname(Session session)
     session.write_line(hostname);
 }
 
+void rng(Session session)
+{
+    import core.volatile : volatileLoad;
+    import urt.conv : format_uint;
+    import urt.crypto.random : crypto_random_bytes;
+
+    ubyte[32] data = 0;
+    foreach (call; 0 .. 2)
+    {
+        data[] = 0;
+        const ok = crypto_random_bytes(data[]).succeeded;
+        char[64] hex = void;
+        foreach (i, b; data)
+            format_uint(b, hex[i * 2 .. i * 2 + 2], 16, 2, '0');
+        session.write_line(ok ? "ok " : "FAILED ", hex[]);
+    }
+
+    uint failures, ones;
+    const start = getTime();
+    foreach (i; 0 .. 512)
+    {
+        if (!crypto_random_bytes(data[]).succeeded)
+        {
+            ++failures;
+            continue;
+        }
+        foreach (b; data)
+            for (uint v = b; v; v &= v - 1)
+                ++ones;
+    }
+    const elapsed = getTime() - start;
+    session.write_line("16384 bytes: failures ", failures, ", one bits ", ones, " of 131072, ", elapsed.as!"usecs", " us");
+    char[8] reg = void;
+    format_uint(volatileLoad(cast(uint*)0x0181_3004), reg[], 16, 8, '0');
+    session.write_line("clock ", reg[]);
+    format_uint(volatileLoad(cast(uint*)0x000e_3004), reg[], 16, 8, '0');
+    session.write_line("status ", reg[]);
+}
+
 void uptime(Session session)
 {
     session.write_line(getAppTime());
