@@ -344,10 +344,18 @@ protected:
         if (!super.bind_vlan(vlan_interface, remove))
             return false;
         ulong key = vlan_interface.mac.ul | (ulong(vlan_interface.vlan) << 48) | (ulong(PacketType.ethernet) << 60);
-        if (remove)
-            _address_table.remove(key);
-        else
+        if (!remove)
+        {
             _address_table.insert(key, _local_port);
+            return true;
+        }
+        // the bridge itself and vlans that differ only in tag can share the address
+        if (vlan_interface.vlan == _bridge_port.pvid && vlan_interface.mac == mac)
+            return true;
+        foreach (vif; _vlans[])
+            if (vif.vlan == vlan_interface.vlan && vif.mac == vlan_interface.mac)
+                return true;
+        _address_table.remove(key);
         return true;
     }
 
@@ -1508,6 +1516,60 @@ unittest
     link_local.packet.vlan_tag = VlanTag._8100;
     member.receive(&link_local.packet);
     assert(master._address_table.get(own | (20UL << 48)) == 0);
+
+    // Two VLANs that differ only in tag share an address, which stays local until both are gone.
+    import manager.expression : NamedArgument;
+    VLANInterface inner = Collection!VLANInterface().create("bridge-test-8100", ObjectFlags.none, NamedArgument("interface", master), NamedArgument("vlan", 20));
+    VLANInterface outer = Collection!VLANInterface().alloc("bridge-test-88a8");
+    assert(outer.iface(master) is null && outer.vlan(20) is null && outer.tag(VlanTag._88a8) is null);
+    Collection!VLANInterface().add(outer);
+    auto neighbour = Collection!TestPort().create("bridge-test-neighbour");
+    auto vlan_port = Collection!BridgePort().alloc("bridge-test-vlan-port");
+    assert(vlan_port.bridge(master.name[]) is null && vlan_port.interface_name(neighbour.name[]) is null && vlan_port.pvid(20) is null);
+    Collection!BridgePort().add(vlan_port);
+    neighbour.start();
+    Collection!BaseInterface().update_all();
+    Collection!BaseInterface().update_all();
+    assert(inner.running && outer.running && inner.mac == master.mac);
+    outer.disabled = true;
+    Collection!BaseInterface().update_all();
+    link_frame.src = MACAddress(2, 0, 0, 0, 0, 8);
+    link_frame.dst = master.mac;
+    link_local.packet.vlan = 20;
+    link_local.packet.vlan_tag = VlanTag._8100;
+    delivered = inner.rx_packets;
+    uint flooded = neighbour.sends;
+    member.receive(&link_local.packet);
+    assert(inner.rx_packets == delivered + 1 && neighbour.sends == flooded);
+    inner.disabled = true;
+    Collection!BaseInterface().update_all();
+    link_local.packet.vlan = 20;
+    link_local.packet.vlan_tag = VlanTag._8100;
+    member.receive(&link_local.packet);
+    assert(neighbour.sends == flooded + 1);
+
+    // The bridge keeps its own address when a VLAN with the bridge's VLAN ID stops.
+    assert(master.pvid(20) is null);
+    inner.disabled = false;
+    Collection!BaseInterface().update_all();
+    Collection!BaseInterface().update_all();
+    assert(inner.running);
+    inner.disabled = true;
+    Collection!BaseInterface().update_all();
+    link_local.packet.vlan = 20;
+    link_local.packet.vlan_tag = VlanTag._8100;
+    delivered = master.rx_packets;
+    flooded = neighbour.sends;
+    member.receive(&link_local.packet);
+    assert(master.rx_packets == delivered + 1);
+    assert(neighbour.sends == flooded);
+    assert(master.pvid(1) is null);
+
+    inner.destroy();
+    outer.destroy();
+    vlan_port.destroy();
+    neighbour.destroy();
+    Collection!BaseInterface().update_all();
     port.ingress_filtering = true;
     master.vlan_filtering = false;
 

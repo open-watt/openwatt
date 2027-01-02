@@ -1,7 +1,6 @@
 module router.iface.vlan;
 
 import urt.lifetime;
-import urt.mem.temp;
 import urt.string;
 
 import manager;
@@ -44,11 +43,9 @@ nothrow @nogc:
             return "invalid vlan id";
         if (value == _vlan)
             return null;
-        if (_interface !is null && _vlan != 0)
-            _interface.bind_vlan(this, true);
+        bind(false);
         _vlan = value;
-        if (_interface !is null)
-            _interface.bind_vlan(this, false);
+        bind(true);
         mark_set!(typeof(this), "vlan")();
         return null;
     }
@@ -74,17 +71,6 @@ nothrow @nogc:
             return "interface cannot be null";
         if (_interface is value)
             return null;
-        if (_interface !is null && _vlan != 0)
-            _interface.bind_vlan(this, true);
-        if (_vlan != 0)
-        {
-            if (!value.bind_vlan(this, false))
-            {
-                if (_interface !is null)
-                    _interface.bind_vlan(this, false);
-                return tconcat("interface ", value.name, " of type ", value.type, " does not support vlans");
-            }
-        }
         unsubscribe_parent();
         _interface = value;
         if (auto station = dyn_cast!EthernetStation(value))
@@ -132,6 +118,7 @@ protected:
             }
             _interface.subscribe(&parent_state_change);
             _subscribed = true;
+            bind(true);
         }
         return CompletionStatus.complete;
     }
@@ -235,12 +222,9 @@ private:
     {
         if (mac == station.mac)
             return;
-        bool rebound = _interface !is null && _vlan != 0;
-        if (rebound)
-            _interface.bind_vlan(this, true);
+        bind(false);
         adopt_mac(station.mac);
-        if (rebound)
-            _interface.bind_vlan(this, false);
+        bind(true);
     }
 
     void parent_mac_changed(ref const SampleUpdate)
@@ -259,10 +243,17 @@ private:
             set_link(signal == StateSignal.link_up);
     }
 
+    void bind(bool bound)
+    {
+        if (_subscribed && _interface)
+            _interface.bind_vlan(this, !bound);
+    }
+
     void unsubscribe_parent()
     {
         if (!_subscribed)
             return;
+        bind(false);
         if (auto station = dyn_cast!EthernetStation(_interface.get))
             station.prop_element(prop_index!(EthernetStation, "mac")).unsubscribe(&parent_mac_changed);
         _interface.unsubscribe(&parent_state_change);
