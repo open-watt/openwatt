@@ -11,9 +11,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: final-hex, ref: b122ca1474346830444aedf446e130307bc5b18a, platform: mt7621, board: rb760igs }
-          - { name: final-ac2, ref: b122ca1474346830444aedf446e130307bc5b18a, platform: ipq4018, board: hap-ac2 }
-          - { name: final-ax2, ref: b122ca1474346830444aedf446e130307bc5b18a, platform: ipq6010, board: hap-ax2 }
+          - { name: ess-full, ref: b122ca1474346830444aedf446e130307bc5b18a, platform: ipq4018, board: hap-ac2, pick: b8bcdb2d4e1bdf07f48c760e583e9b956b1942aa }
+          - { name: ess-plain, ref: b122ca1474346830444aedf446e130307bc5b18a, platform: ipq4018, board: hap-ac2, pick: b8bcdb2d4e1bdf07f48c760e583e9b956b1942aa, without: eth_switch }
     steps:
       - uses: actions/checkout@v5
         with:
