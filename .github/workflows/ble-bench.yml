@@ -13,9 +13,7 @@ jobs:
       matrix:
         include:
           - target: candidate
-            source: b970bd755a2d0f6dfb69355090f9b19127aec50d
-          - target: control
-            source: 0a6d82a3ef382953097f20d68762ca34b4785a70
+            source: 87e955e949d0f263e5a49cf11ec9c8c697e803b2
     steps:
       - uses: actions/checkout@v5
         with:
