@@ -1,0 +1,43 @@
+name: ESS address table trial
+on:
+  push:
+    branches: [ow/ess-tables-trial]
+permissions:
+  contents: read
+jobs:
+  ac2:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        urt:
+          - { name: before, commit: 3b1a9c8d }
+          - { name: after, commit: 101c8e5de884974e3964c24ded71e8041aafad6d }
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          fetch-depth: 1
+      - name: Select uRT
+        working-directory: third_party/urt
+        run: |
+          git fetch --depth 20 origin 101c8e5de884974e3964c24ded71e8041aafad6d
+          git checkout ${{ matrix.urt.commit }}
+      - uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ldc
+      - uses: ./.github/actions/setup-cross
+        with:
+          toolchain: arm-none-eabi
+      - name: Build
+        run: make -j2 PLATFORM=ipq4018 BOARD=hap-ac2 CONFIG=release
+      - name: Record
+        run: |
+          mkdir out
+          cp bin/ipq4018_hap-ac2_release/kernel out/
+          { git rev-parse HEAD; git -C third_party/urt rev-parse HEAD; sha256sum out/kernel; } | tee out/build.txt
+          arm-none-eabi-size bin/ipq4018_hap-ac2_release/openwatt | tee -a out/build.txt
+      - uses: actions/upload-artifact@v6
+        with:
+          name: ess-${{ matrix.urt.name }}
+          path: out
