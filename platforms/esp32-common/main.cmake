@@ -49,6 +49,12 @@ elseif(OW_FS_BACKEND STREQUAL "spiffs")
     list(APPEND ESP32_SYS_SOURCES "${OW_FS_DIR}/spiffs_glue.c")
 endif()
 
+if(OW_FATFS)
+    set(FATFS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../third_party/fatfs")
+    list(APPEND ESP32_SYS_SOURCES "${OW_FS_DIR}/fatfs_glue.c"
+                                  "${FATFS_DIR}/ff.c" "${FATFS_DIR}/ffunicode.c")
+endif()
+
 idf_component_register(SRCS ${ESP32_SYS_SOURCES}
                        INCLUDE_DIRS ""
                        PRIV_REQUIRES ${MAIN_PRIV_REQUIRES}
@@ -57,6 +63,10 @@ idf_component_register(SRCS ${ESP32_SYS_SOURCES}
 file(SHA256 "${IDF_PATH}/components/esp_driver_spi/src/gpspi/spi_common.c" spi_hash)
 if(NOT spi_hash STREQUAL "ce2e385502818a93d9e23ff166329b482ea83c49416597a48c5c03c500e0e8ba")
     message(FATAL_ERROR "Unexpected IDF SPI implementation. Check the SDK revision and uRT receive buffer rules.")
+endif()
+
+if(OW_FATFS)
+    target_include_directories(${COMPONENT_LIB} PRIVATE "${FATFS_DIR}")
 endif()
 
 if(PRESERVE_NVS)

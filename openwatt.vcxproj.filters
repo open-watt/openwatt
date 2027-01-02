@@ -439,6 +439,9 @@
     <DCompile Include="src\driver\boards\smartevse\pins.d">
       <Filter>src\driver\boards\smartevse</Filter>
     </DCompile>
+    <DCompile Include="src\driver\block.d">
+      <Filter>src\driver</Filter>
+    </DCompile>
     <DCompile Include="src\driver\can.d">
       <Filter>src\driver</Filter>
     </DCompile>
@@ -470,6 +473,12 @@
       <Filter>src\driver\flash</Filter>
     </DCompile>
     <DCompile Include="src\driver\fs\flat_directory.d">
+      <Filter>src\driver\fs</Filter>
+    </DCompile>
+    <DCompile Include="src\driver\fs\fatfs.d">
+      <Filter>src\driver\fs</Filter>
+    </DCompile>
+    <DCompile Include="src\driver\fs\file_worker.d">
       <Filter>src\driver\fs</Filter>
     </DCompile>
     <DCompile Include="src\driver\fs\host.d">
@@ -567,6 +576,9 @@
     </DCompile>
     <DCompile Include="src\driver\rtc\pcf85063.d">
       <Filter>src\driver\rtc</Filter>
+    </DCompile>
+    <DCompile Include="src\driver\sdmmc.d">
+      <Filter>src\driver</Filter>
     </DCompile>
     <DCompile Include="src\driver\sfp.d">
       <Filter>src\driver</Filter>
