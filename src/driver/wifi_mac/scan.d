@@ -132,11 +132,10 @@ nothrow @nogc:
 
     size_t scan_results(WifiScanResult[] buffer)
     {
-        size_t count;
-        foreach (ref known; found[0 .. found_count])
+        foreach (i, ref known; found[0 .. found_count])
         {
             const heard = &known.bss;
-            if (count == buffer.length)
+            if (i == buffer.length)
                 break;
             WifiScanResult result;
             result.bssid = heard.bssid;
@@ -147,8 +146,8 @@ nothrow @nogc:
                 : heard.privacy ? WifiAuth.wpa_psk : WifiAuth.open;
             result.ssid_len = heard.ssid_length;
             result.ssid_buf[0 .. heard.ssid_length] = cast(const(char)[])heard.ssid[0 .. heard.ssid_length];
-            buffer[count++] = result;
+            buffer[i] = result;
         }
-        return count;
+        return found_count;
     }
 }
