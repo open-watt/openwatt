@@ -599,6 +599,7 @@ nothrow @nogc:
     bool _turning;
     bool _writable_due;
     bool _receiving;
+    bool _heard;        // a frame has passed this session's check, so the peer has finished its handshake
 
     ~this()
     {
@@ -1192,6 +1193,9 @@ nothrow @nogc:
                     return fail_session(now, true);
                 }
                 ++f.retries;
+                // the peer may hold an earlier attempt's identity, or we its: asked again, it takes ours and gives its own
+                if (!_heard)
+                    send_control(type_open, now);
                 resend(f, now);
                 if (_backoff < 4)
                     ++_backoff;
@@ -1255,6 +1259,7 @@ nothrow @nogc:
         ushort seq = type == type_data ? expand(_rx_next, body[0] & 31, window_max - 1) : 0;
         if (frame[$ - 1] != check(body, _peer_nonce, _nonce, seq, ack))
             return;
+        _heard = true;
         _quiet_since = now;
         process_ack(ack, sack, now);
         if (type == type_data && _phase == Phase.established)
@@ -1269,6 +1274,16 @@ nothrow @nogc:
             {
                 if (!is_ack)
                     send_control(type_open_ack, now);
+                return;
+            }
+            if (!_heard)
+            {
+                // nothing has been received or acked, so all that was sent goes again, after the answer
+                adopt(isn, nonce, peer_max);
+                if (!is_ack)
+                    send_control(type_open_ack, now);
+                foreach (k; 0 .. in_flight)
+                    resend(&_frames[(_tx_una + k) & (window_max - 1)], now);
                 return;
             }
             if (is_ack)
@@ -1289,17 +1304,23 @@ nothrow @nogc:
             send_control(type_open_ack, now);
     }
 
-    void establish(ubyte isn, ubyte nonce, ushort peer_max, MonoTime now)
+    void adopt(ubyte isn, ubyte nonce, ushort peer_max)
     {
         _peer_nonce = nonce;
         _peer_isn = isn;
         _rx_next = cast(ushort)(isn + 1);
+        _limit = peer_max < rdp_max_message ? peer_max : rdp_max_message;
+    }
+
+    void establish(ubyte isn, ubyte nonce, ushort peer_max, MonoTime now)
+    {
+        adopt(isn, nonce, peer_max);
         _rx_mask = 0;
         _rx_lane[] = 0;
         release_held();
         acked_out();
-        _limit = peer_max < rdp_max_message ? peer_max : rdp_max_message;
         _phase = Phase.established;
+        _heard = false;
         _quiet_since = now;
         _ep.event(_peer, RDPEvent.established);
         if (_phase == Phase.established)
@@ -2283,6 +2304,61 @@ unittest
         assert(a.send(make_message(0, 30, PCP.ca), wire.addr_b) > 0);
         wire.tick();
         assert(sink_reborn[i].count == 1 && sink_reborn[i].bad == 0);
+    }
+
+    // a session closed with its handshake in flight reopens, and handshake frames of the first attempt reach the second:
+    // the old ack first, the new one lost, the old one last, and an old open last
+    foreach (held; 0 .. 2)
+    {
+        foreach (order; 0 .. 4)
+        {
+            Wire w;
+            w.addr_a = wire.addr_a;
+            w.addr_b = wire.addr_b;
+            Sink at_a, at_b;
+            Events ex, ey;
+            w.b = make_endpoint(w, at_b, ey, null);
+            w.a = make_endpoint(w, at_a, ex, &w.addr_b);
+            if (held)
+                w.b.connect(w.addr_a);
+            w.flush(w.b);
+            Array!(Wire.Datagram) old = w.to_a.move;
+            w.a.close_session(w.addr_b);
+            uint closed = ex.closed;
+            w.flush(w.b);
+            RDPSession* accepted = w.b.find(w.addr_a);
+            assert(w.b.established(w.addr_a));
+            // identities are random and the check is 8 bits, so the old one is set to differ
+            foreach (ref d; old[])
+            {
+                ubyte[] bytes = d.bytes[];
+                bytes[0] = cast(ubyte)((order == 3 ? type_open : bytes[0] >> 5) << 5 | (accepted._isn < 16 ? accepted._isn + 1 : accepted._isn - 1));
+                bytes[3] = cast(ubyte)(accepted._nonce + 1);
+                bytes[$ - 1] = check(bytes[0 .. $ - 1], 0, 0, 0, 0);
+            }
+            if (order < 2)
+            {
+                foreach (ref d; old[])
+                    w.deliver(d, w.a);
+                assert(w.a.established(w.addr_b));
+            }
+            if (order == 1)
+                w.to_a.clear();
+            w.flush(w.a);
+            if (order >= 2)
+                foreach (ref d; old[])
+                    w.deliver(d, w.a);
+            foreach (ubyte i; 0 .. 3)
+                assert(w.a.send(make_message(i, 100, PCP.ca), w.addr_b) > 0);
+            w.tick(60);
+            assert(at_b.count == 3 && at_b.bad == 0, "the two ends disagree on the session");
+            assert(w.b.send(make_message(0, 100, PCP.ca), w.addr_a) > 0);
+            w.tick();
+            assert(at_a.count == 1 && at_a.bad == 0 && w.a._sessions[0].in_flight == 0 && w.b._sessions[0].in_flight == 0);
+            assert(ex.closed == closed && ey.closed == 1);
+            w.a.close();
+            w.b.close();
+        }
     }
 
     // through real stations, endpoints and interface rounds: an egress queue that admits by class
