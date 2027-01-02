@@ -33,7 +33,7 @@ def compare(target, args, env, out, directory):
     shutil.copytree(".", plain, symlinks=True, ignore=lambda path, names: {"bin", "obj"} if path == "." else ())
     bridge = plain / "src/router/iface/bridge.d"
     text = bridge.read_text()
-    bridge.write_text(text.replace("            size_probe();\n", ""))
+    bridge.write_text(text.replace("            size_probe();", "            {}"))
     assert bridge.read_text() != text
     with (directory / "build.log").open("ab") as output:
         subprocess.run(args, env=env, cwd=plain, stdout=output, stderr=subprocess.STDOUT, check=True)
