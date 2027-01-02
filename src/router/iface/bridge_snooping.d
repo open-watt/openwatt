@@ -69,19 +69,16 @@ nothrow @nogc:
                         refresh(querier, src_port, now);
                     }
                     return uint.max;
-                case igmp_v1_report, igmp_v2_report, mld_v1_report:
-                    size_t offset = ip.v6 ? 8 : 4;
-                    if (msg.length >= offset + size)
-                        join(msg[offset .. offset + size], domain, src_port, now);
-                    break;
-                case igmp_v3_report, mld_v2_report:
-                    uint count = msg[6 .. 8].bigEndianToNative!ushort;
-                    msg = msg[8 .. $];
+                case igmp_v1_report, igmp_v2_report, mld_v1_report, igmp_v3_report, mld_v2_report:
+                    // an old report has its one group where a record would
+                    bool old = msg[0] != igmp_v3_report && msg[0] != mld_v2_report;
+                    uint count = old ? 1 : msg[6 .. 8].bigEndianToNative!ushort;
+                    msg = msg[!old ? 8 : ip.v6 ? 4 : 0 .. $];
                     while (count-- && msg.length >= 4 + size)
                     {
                         uint sources = msg[2 .. 4].bigEndianToNative!ushort;
                         // odd types are include-mode, a leave when they name no source
-                        if (sources || !(msg[0] & 1))
+                        if (old || sources || !(msg[0] & 1))
                             join(msg[4 .. 4 + size], domain, src_port, now);
                         size_t length = 4 + size + sources * size + msg[1] * 4;
                         if (length > msg.length)
@@ -121,23 +118,14 @@ private:
     void join(const(ubyte)[] group, ulong domain, ubyte port, MonoTime now)
     {
         // 224.0.0.0/24 and the all-nodes group must always flood, and so must whatever shares their MACs
-        uint low = group[$ - 4 .. $][0 .. 4].bigEndianToNative!uint;
-        MACAddress mac = MACAddress(0x33, 0x33, 0, 0, 0, 0);
+        const(ubyte)[] low = group[$ - 4 .. $];
         if (group.length == 4)
         {
-            low &= 0x7F_FFFF;
-            if (low < 256)
-                return;
-            mac = MACAddress(0x01, 0x00, 0x5E, 0, 0, 0);
+            if ((low[1] & 0x7F) | low[2])
+                refresh(MACAddress(0x01, 0x00, 0x5E, low[1] & 0x7F, low[2], low[3]).ul | domain, port, now);
         }
-        else if (low == 1)
-            return;
-        else
-            mac.b[2] = cast(ubyte)(low >> 24);
-        mac.b[3] = cast(ubyte)(low >> 16);
-        mac.b[4] = cast(ubyte)(low >> 8);
-        mac.b[5] = cast(ubyte)low;
-        refresh(mac.ul | domain, port, now);
+        else if (low[0] | low[1] | low[2] | (low[3] ^ 1))
+            refresh(MACAddress(0x33, 0x33, low[0], low[1], low[2], low[3]).ul | domain, port, now);
     }
 
     void refresh(ulong address, ubyte port, MonoTime now)
@@ -296,6 +284,9 @@ unittest
     assert(send4(0, 0, group) == 0b110);
     assert(send4(0, 0, [239, 9, 9, 9]) == uint.max);
 
+    send4(1, query, none);
+    send4(2, v2_report, group);
+
     // groups that share a MAC with the local control block are never masked
     assert(send4(3, v2_report, [239, 128, 0, 251]) == 0b10 && send4(0, 0, [224, 0, 0, 251]) == uint.max);
 
@@ -361,6 +352,19 @@ unittest
     assert(send4(0, 0, group) == uint.max);
     now = now + 160.seconds;
     assert(send4(0, 0, group) == 0b110);
+    snoop.clear();
+
+    // an MLDv1 report
+    ubyte[64] old6;
+    old6[0] = 0x60;
+    old6[5] = 24;
+    old6[6] = 58;
+    old6[8] = 0xFE;
+    old6[40] = 131;
+    old6[48] = 0xFF;
+    old6[61 .. 64] = group6[1 .. 4];
+    flood(old6[], 2, 0);
+    assert(snoop.entries.length == 1 && (snoop.entries[0].address ^ eth) == MACAddress(0x33, 0x33, 0, 1, 0, 3).ul);
     snoop.clear();
 
     // a leave, then a record claiming more sources than the report holds

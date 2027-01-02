@@ -733,10 +733,11 @@ entries: one for each port in each group on each VLAN, and one for each port wit
 querier.
 
 DHCP snooping also drops IP packets from ports that are not `trusted` when they are
-too short to tell whether they carry server traffic.
+too short to tell whether they carry server traffic. What it drops counts in the
+bridge's `rx-dropped`.
 
-`/interface/bridge/mdb/print` lists the learned groups: bridge, group MAC, VLAN,
-port, and the time left before the entry expires.
+`/interface/bridge/mdb/print` lists the learned groups, one line for each port: group
+MAC, VLAN, seconds until the entry expires, bridge and port. VLAN 0 is untagged traffic.
 
 A bridge with `dhcp-snooping` on is switched by OpenWatt rather than the Linux
 kernel or a switch chip, which is slower. If either will not hand the ports back,

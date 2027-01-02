@@ -466,14 +466,7 @@ protected:
         version (bridge_snooping)
         {
             if (_dhcp_snooping && !port.trusted && may_be_dhcp_server(packet))
-            {
-                if (packet.creation_time >= _next_dhcp_warning)
-                {
-                    log.warning("dropping DHCP server traffic from untrusted port ", port.interface_name);
-                    _next_dhcp_warning = packet.creation_time + 10.seconds;
-                }
                 goto drop_packet;
-            }
         }
 
         src_address = source_address(packet);
@@ -695,7 +688,6 @@ private:
     {
         bool _igmp_snooping;
         bool _dhcp_snooping;
-        MonoTime _next_dhcp_warning;
         MulticastSnoop _snoop;
     }
 
@@ -1391,16 +1383,6 @@ nothrow @nogc:
     version (bridge_snooping)
     CommandState mdb_print(Session session)
     {
-        import manager.console.table;
-        import urt.mem.temp : tconcat;
-
-        Table t;
-        t.add_column("bridge");
-        t.add_column("group");
-        t.add_column("vid", Table.TextAlign.right);
-        t.add_column("port");
-        t.add_column("expires", Table.TextAlign.right);
-
         MonoTime now = getTime();
         foreach (bridge; Collection!BridgeInterface().values)
         {
@@ -1408,16 +1390,11 @@ nothrow @nogc:
             {
                 if (now >= e.expiry || !e.address.is_multicast_address)
                     continue;
-                ushort vid = (e.address & network_address_vid_mask) >> 48;
-                t.add_row();
-                t.cell(bridge.name[]);
-                t.cell(tconcat(MACAddress.from_ul(e.address)));
-                t.cell(vid ? tconcat(vid) : "");
-                t.cell(e.port < bridge._members.length ? bridge._members[e.port].interface_name : bridge.name[]);
-                t.cell(tconcat((e.expiry - now).as!"seconds", "s"));
+                session.writef("{0}  vlan {1}  {2}s  {3}  {4}\n", MACAddress.from_ul(e.address), (e.address & network_address_vid_mask) >> 48,
+                    (e.expiry - now).as!"seconds", bridge.name[], e.port < bridge._members.length ? bridge._members[e.port].interface_name : bridge.name[]);
             }
         }
-        return print_table(session, t);
+        return null;
     }
 
 private:
