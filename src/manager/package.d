@@ -1717,6 +1717,12 @@ static if (has!"api" || has!"automation" || has!"mqtt" || has!"sync") unittest
         test_get_long_path();
     }
     version (automation) test_timer_release(app);
+    {
+        import router.stream.console : test_console_rx;
+        import router.stream.memory : test_memory_rx;
+        test_console_rx(app);
+        test_memory_rx(app);
+    }
     version (mqtt)
     {
         import protocol.mqtt.ha_discovery : test_ha_discovery;
