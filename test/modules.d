@@ -21,7 +21,7 @@ int main(string[] args)
 {
     make = [environment.get("MAKE", "make"), "--no-print-directory", "-s"] ~ args[1 .. $];
 
-    expect("default", [], ["full", "mqtt", "tcp", "shell"]);
+    expect("default", [], ["full", "mqtt", "tcp", "shell", "lag"]);
     expect("closure", ["MODULES=mqtt"], ["mqtt", "tcp", "profile", "ip_stack"], ["http_server", "inet", "shell"], null,
            "module tcp adapts to inet or inet6 and none is selected; it does nothing");
     expect("carried", ["MODULES=mqtt inet"], ["tcp", "ip_stack"]);
@@ -55,6 +55,9 @@ int main(string[] args)
     expect("weak marker", ["MODULES=mqtt?"], [], [], "MODULES: 'mqtt?' is not a module name");
     expect("without pattern", ["WITHOUT=r%"], [], [], "WITHOUT: 'r%' is not a module name");
     expect("legacy", ["FEATURES=switch-http", "MODBUS=0", "TINY=1"], ["http_server", "ota"], ["modbus", "ip_forward", "mqtt"]);
+    expect("one port", ["PLATFORM=rp2350", "OS=baremetal"], ["bridge", "ethernet"], ["lag", "eth_switch"]);
+    expect("one port with", ["PLATFORM=rp2350", "OS=baremetal", "WITH=lag"], ["lag"]);
+    expect("lag", ["MODULES=lag"], ["lag", "ethernet"], ["bridge"]);
     expect("legacy with", ["FEATURES=switch", "WITH=mqtt"], ["mqtt", "bridge"], ["zigbee", "http_server"]);
     expect("legacy conflict", ["FEATURES=switch", "MODULES=l2"], [], [], "MODULES replaces FEATURES");
     expect("board removal skipped", ["BOARD_WITHOUT=aes_gcm"], ["ble", "http_client"], ["tesla_vehicle", "aes_gcm"]);
