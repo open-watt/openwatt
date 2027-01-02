@@ -1,0 +1,45 @@
+name: LAG round 3 evidence
+on:
+  push:
+    branches: [lag/round3-evidence]
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        kind: [kernel, control-teardown, control-options, control-short]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+      - uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ldc-1.43.0
+      - uses: ./.github/actions/apt-install
+        with:
+          key: mbedtls
+          packages: libmbedtls-dev
+      - name: Kernel bridge and LAG
+        if: matrix.kind == 'kernel'
+        run: |
+          sudo modprobe vcan || { sudo apt-get update; sudo apt-get install -y linux-modules-extra-$(uname -r); sudo modprobe vcan; }
+          sudo modprobe veth bridge || true
+          make -j4 ARCH=x86_64 OS=linux COMPILER=ldc CONFIG=debug
+          sudo unshare -nm --propagation private sh -c "mount -t sysfs sysfs /sys && $(which python3) test/test_linux_interfaces.py --binary bin/x86_64_linux_debug/openwatt"
+      - name: Unit test must fail without the fix
+        if: matrix.kind != 'kernel'
+        run: |
+          f=src/router/iface/lag.d
+          case ${{ matrix.kind }} in
+            control-teardown) sed -i 's/(iface._state & _destroyed) || //' $f ;;
+            control-options) sed -i "s/if (!(data\[6\] & 0x3F) && !data\[7\])/if (data[0] == 0x45 \&\& !(data[6] \& 0x3F) \&\& !data[7])/" $f ;;
+            control-short) sed -i 's/EtherType.ip4 && data.length >= 20)/EtherType.ip4 \&\& data.length >= 24)/' $f ;;
+          esac
+          git diff --stat; git diff --quiet && exit 1
+          make -j4 ARCH=x86_64 OS=linux COMPILER=ldc CONFIG=unittest > build.log 2>&1 || { tail -30 build.log; exit 1; }
+          if ./bin/x86_64_linux_unittest/openwatt_test > test.log 2>&1; then echo "CONTROL PASSED: not caught"; exit 1; fi
+          grep -n "lag.d" test.log | head -5
