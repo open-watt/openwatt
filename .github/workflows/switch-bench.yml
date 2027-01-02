@@ -1,0 +1,51 @@
+name: Switch bench images
+on:
+  push:
+    branches: [ow/switch-bench-images]
+permissions:
+  contents: read
+jobs:
+  routers:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: plain-hex, ref: 84c32d9a44e6f76bcdfe9ec504a936ad90c76d38, platform: mt7621, board: rb760igs, without: eth_switch }
+          - { name: plain-ac2, ref: 84c32d9a44e6f76bcdfe9ec504a936ad90c76d38, platform: ipq4018, board: hap-ac2, without: eth_switch }
+          - { name: plain-ax2, ref: 84c32d9a44e6f76bcdfe9ec504a936ad90c76d38, platform: ipq6010, board: hap-ax2, without: eth_switch }
+          - { name: full-hex, ref: 84c32d9a44e6f76bcdfe9ec504a936ad90c76d38, platform: mt7621, board: rb760igs }
+          - { name: full-ac2, ref: 84c32d9a44e6f76bcdfe9ec504a936ad90c76d38, platform: ipq4018, board: hap-ac2 }
+          - { name: full-ax2, ref: 84c32d9a44e6f76bcdfe9ec504a936ad90c76d38, platform: ipq6010, board: hap-ax2 }
+          - { name: ess-before, ref: 1a1b2885397646fa86ebaaf486b52be0688d68b9, platform: ipq4018, board: hap-ac2, urt: dcb31db25b37edf12d4e9b7fd64e3529c505b451 }
+          - { name: ess-after, ref: 1a1b2885397646fa86ebaaf486b52be0688d68b9, platform: ipq4018, board: hap-ac2, urt: 82a474b637669af9603e5dcb3f70bbd53d215a91 }
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ matrix.ref }}
+          submodules: recursive
+          fetch-depth: 1
+      - name: Select uRT
+        if: matrix.urt
+        working-directory: third_party/urt
+        run: |
+          git fetch --depth 20 origin 82a474b637669af9603e5dcb3f70bbd53d215a91
+          git checkout ${{ matrix.urt }}
+      - uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ${{ matrix.platform == 'mt7621' && 'ldc-1.43.0' || 'ldc' }}
+      - uses: ./.github/actions/setup-cross
+        with:
+          toolchain: ${{ matrix.platform == 'mt7621' && 'mipsel-linux-gnu' || matrix.platform == 'ipq4018' && 'arm-none-eabi' || 'aarch64-none-elf' }}
+          packages: ${{ matrix.platform == 'mt7621' && 'gcc-mipsel-linux-gnu meson ninja-build' || '' }}
+      - name: Build
+        run: make -j2 PLATFORM=${{ matrix.platform }} BOARD=${{ matrix.board }} CONFIG=release WITHOUT="${{ matrix.without }}"
+      - name: Record
+        run: |
+          mkdir out
+          cp bin/${{ matrix.platform }}_${{ matrix.board }}_release/kernel out/
+          { echo "${{ matrix.name }}"; git rev-parse HEAD; git -C third_party/urt rev-parse HEAD; sha256sum out/kernel; } | tee out/build.txt
+      - uses: actions/upload-artifact@v6
+        with:
+          name: bench-${{ matrix.name }}
+          path: out
