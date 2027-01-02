@@ -32,6 +32,11 @@ version (Windows) {}
 else version (linux) {}
 else
 {
+    import urt.time : Duration;
+
+    Duration os_timezone_offset() nothrow @nogc
+        => Duration.zero;
+
     void system_reboot() nothrow @nogc
     {
         import urt.driver.reset : ResetMark, has_system_reset, reset_record_mark, system_reset;
