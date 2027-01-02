@@ -288,7 +288,9 @@ version (IPQ4018)
     {
         import urt.driver.ethernet : eth_hw_tx;
         ubyte[1518] frame = 0x5a;
-        frame[0 .. 12] = [0x01, 0x80, 0xc2, 0, 0, cast(ubyte)last, 2, 0x13, 0x37, 0xe8, 0xb4, 0x65];
+        static immutable ubyte[12] head = [0x01, 0x80, 0xc2, 0, 0, 0, 2, 0x13, 0x37, 0xe8, 0xb4, 0x65];
+        frame[0 .. 12] = head[];
+        frame[5] = cast(ubyte)last;
         frame[12] = cast(ubyte)(type >> 8);
         frame[13] = cast(ubyte)type;
         session.write_line("TX ", eth_hw_tx(0, 3, frame[0 .. size], false));
