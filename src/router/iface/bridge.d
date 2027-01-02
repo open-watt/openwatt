@@ -451,7 +451,7 @@ protected:
         {
             if (_tree_running)
             {
-                run_tree(getTime());
+                catch_up_tree();
                 _tree.set_identity(value, _priority);
                 tree_changed();
             }
@@ -539,7 +539,7 @@ protected:
                     immutable size_t length = packet.eth.ether_type;
                     if (length > 1500 || length > packet.data.length)
                         goto drop_packet;
-                    run_tree(getTime());
+                    catch_up_tree();
                     _tree.receive(&port._tree_port, cast(const(ubyte)[])packet.data[0 .. length]);
                     tree_changed();
                     return packet_free(packet);
@@ -686,7 +686,7 @@ private:
         {
             if (!_tree_running)
                 return;
-            run_tree(getTime());
+            catch_up_tree();
             _tree.set_identity(mac, _priority);
             foreach (ref m; _members)
             {
@@ -726,7 +726,7 @@ private:
                 return;
             if (auto iface = port.iface)
                 iface.unsubscribe(&member_state_changed);
-            run_tree(getTime());
+            catch_up_tree();
             _tree.remove(&port._tree_port);
         }
 
@@ -769,12 +769,17 @@ private:
 
         void tree_timer(MonoTime)
         {
-            run_tree(getTime());
+            catch_up_tree();
             schedule_tree();
         }
 
         // Precedes every call into the tree: the timer may be late, and what happens now must not be charged for time before it
-        @noinline void run_tree(MonoTime now)
+        @noinline void catch_up_tree()
+        {
+            run_tree(getTime());
+        }
+
+        void run_tree(MonoTime now)
         {
             uint elapsed;
             for (; now - _tree_time >= 1.seconds; _tree_time += 1.seconds)
