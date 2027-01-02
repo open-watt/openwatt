@@ -128,6 +128,10 @@ MOD_EXPLAIN := $(foreach m,$(MOD_SET),$(subst $(mod_space),~,$(call mod_chain,$m
 
 # TODO: telnet is boxed by the shell split (step 9) and tesla by its twc/vehicle split; until then their sources build only when selected.
 FEATURE_EXCLUDES := $(if $(filter telnet,$(MOD_SET)),,protocol/telnet/%)     $(if $(filter tesla_twc tesla_vehicle,$(MOD_SET)),$(if $(filter tesla_vehicle,$(MOD_SET)),,protocol/tesla/vehicle_%),protocol/tesla/%)
+# urt builds driver/wpa for Windows only in unittest builds, and no other Windows build uses our Wi-Fi MAC.
+ifeq ($(OS)/$(filter unittest,$(CONFIG)),windows/)
+    FEATURE_EXCLUDES += driver/wifi_mac/%
+endif
 
 FEATURE_DFLAGS += $(addprefix $(VERSION_FLAG),$(MOD_SET))
 
