@@ -104,9 +104,17 @@ If several configured sessions identify the same node, the authority keeps its p
 acknowledged claim on the current session. Refusal, detach or an offline session releases that
 claim; a later sweep can claim over another running session. This does not migrate session state.
 
-The dial has ten seconds to establish and exchange hellos. Expiry, a refused claim, or the session
-dying tears the pair down and demotes the link the attempt went through (30s, doubling to 10m), so
-a member that sees an authority on two segments settles on the one that works.
+The dial has ten seconds to establish. Expiry tears the pair down and demotes the link the attempt
+went through (30s, doubling to 10m), so a member that sees an authority on two segments settles on
+the one that works.
+
+When a claimed session drops, its claim ends at once, but RDP reopens the session by itself and the
+member keeps the pair for ten seconds. Only a new claim inside that window saves it, and a later one
+is refused; otherwise the pair is torn down and demoted like a failed dial. Further drops do not
+extend the window, and another opens no sooner than a minute after the last, so a flapping link still
+backs off. A session that drops unclaimed opens no window: it must be claimed within what is left of
+the dial's ten seconds. Disabling or removing the peer or its link ends the attempt without waiting,
+and a claim on it is refused from then on.
 
 Claims are runtime state. When the last claimant's session dies the member reverts to unbound and
 is re-claimed within a beacon interval; `startup.conf` declares role and domains, and the fleet
@@ -170,7 +178,8 @@ The MITM window is the adoption instant itself, as with every pairing scheme.
 | beacon interval | 30s, per domain (`interval=`) |
 | neighbour and link max age | 10 minutes of silence |
 | member sweep | 5s |
-| dial deadline | 10s from open to hellos exchanged |
+| dial deadline | 10s from open to established |
+| reclaim window | 10s from the drop of a claimed session to a new claim, at most one a minute per dial |
 | dial backoff | 30s doubling to 10m, per link |
 | discovery port | 4826 (`port=`) |
 | sync port | 4827 (`sync-port=`), RDP sessions, announced while the listener serves |
