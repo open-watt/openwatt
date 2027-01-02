@@ -14,8 +14,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { image: m0p-flash80, platform: bl618, options: '"WITH=dhcp_server ble wpan" "WITHOUT=esphome goodwe obd snmp tesla_twc tesla_vehicle"' }
-          - { image: bl808-flash80, platform: bl808, options: '' }
+          - { image: m0p-clock2, platform: bl618, options: '"WITH=dhcp_server ble wpan" "WITHOUT=esphome goodwe obd snmp tesla_twc tesla_vehicle"' }
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
