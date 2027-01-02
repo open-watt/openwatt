@@ -110,11 +110,17 @@ nothrow @nogc:
     // Properties...
     final bool vlan_filtering() const
         => _vlan_filtering;
-    final void vlan_filtering(bool value)
+    final const(char)[] vlan_filtering(bool value)
     {
         _vlan_filtering = value;
-        mark_set!(typeof(this), "vlan-filtering")();
         ports_changed();
+        if (value && any_offloaded)
+        {
+            _vlan_filtering = false;
+            return hardware_kept_ports;
+        }
+        mark_set!(typeof(this), "vlan-filtering")();
+        return null;
     }
 
     final ushort pvid() const
@@ -167,13 +173,10 @@ nothrow @nogc:
         {
             _dhcp_snooping = value;
             ports_changed();
-            foreach (ref m; _members)
+            if (value && any_offloaded)
             {
-                if (value && m.offloaded)
-                {
-                    _dhcp_snooping = false;
-                    return "the kernel did not release the bridge's ports";
-                }
+                _dhcp_snooping = false;
+                return hardware_kept_ports;
             }
             mark_set!(typeof(this), "dhcp-snooping")();
             return null;
@@ -567,6 +570,16 @@ private:
             ports_changed();
             return;
         }
+    }
+
+    enum hardware_kept_ports = "the kernel or a switch chip still switches the bridge's ports";
+
+    bool any_offloaded()
+    {
+        foreach (ref m; _members)
+            if (m.offloaded || m.hw_domain)
+                return true;
+        return false;
     }
 
     void cancel_port(BaseInterface iface)
@@ -1856,6 +1869,59 @@ unittest
         flood_frame.dst = answer_frame.dst;
         assert(master.transmit(&flood.packet, null, null) == 0);
         assert(peer.sends == peer_sends + 3 && member.sends == member_sends + 1);
+
+        import driver.baremetal.eth_switch : write_port_groups;
+
+        struct Chip
+        {
+            BridgeInterface bridge;
+            ubyte*[2] domains;
+            ubyte[2] groups;
+            uint refusals;
+        nothrow @nogc:
+            void regroup(BridgeInterface)
+            {
+                ubyte[2] wanted = bridge.software_only ? 0 : 1;
+                write_port_groups(wanted[], domains[], 1, &write);
+            }
+            bool write(const(ubyte)[] value)
+            {
+                if (refusals)
+                {
+                    --refusals;
+                    return false;
+                }
+                groups[] = value[];
+                return true;
+            }
+        }
+        auto chip = Chip(master);
+        chip.domains[0] = &port.hw_domain;
+        chip.domains[1] = &peer_port.hw_domain;
+        static immutable ubyte[2] grouped = [1, 1];
+        static immutable ubyte[2] released = [0, 0];
+        auto previous_hook = g_bridge_ports_changed;
+        g_bridge_ports_changed = &chip.regroup;
+        chip.regroup(master);
+        assert(chip.groups == grouped && port.hw_domain == 1 && peer_port.hw_domain == 1);
+
+        // A chip that keeps its groups may still forward, so nothing that needs the software bridge turns on
+        chip.refusals = 2;
+        assert(master.vlan_filtering(true) !is null && !master.vlan_filtering);
+        assert(chip.groups == grouped && port.hw_domain == 1 && peer_port.hw_domain == 1);
+        version (bridge_snooping)
+        {
+            chip.refusals = 2;
+            assert(master.dhcp_snooping(true) !is null && !master.dhcp_snooping);
+        }
+
+        // Standalone ports are as good as the groups it refused
+        chip.refusals = 1;
+        assert(master.vlan_filtering(true) is null && master.vlan_filtering);
+        assert(chip.groups == released && !port.hw_domain && !peer_port.hw_domain);
+        assert(master.vlan_filtering(false) is null && chip.groups == grouped && port.hw_domain == 1);
+        g_bridge_ports_changed = previous_hook;
+
         peer_port.destroy();
         peer.destroy();
         port.destroy();

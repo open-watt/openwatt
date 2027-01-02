@@ -4,6 +4,25 @@ version (eth_switch):
 
 import urt.driver.ethernet;
 
+
+// Falls back to standalone ports. A switch that refuses those too may still forward as before, so the domains stay as they are.
+bool write_port_groups(ubyte[] groups, ubyte*[] domains, ubyte domain, scope bool delegate(const(ubyte)[] groups) nothrow @nogc write) nothrow @nogc
+{
+    if (!write(groups))
+    {
+        groups[] = 0;
+        if (!write(groups))
+            return false;
+    }
+    foreach (i, group; groups)
+    {
+        if (domains[i])
+            *domains[i] = group ? domain : 0;
+    }
+    return true;
+}
+
+
 static if (num_ethernet > 0)
 {
 
@@ -227,9 +246,9 @@ private:
     {
         ubyte[max_ports] buffer;
         ubyte[] groups = buffer[0 .. eth_ports(_mac)];
+        ubyte*[max_ports] domains;
         static if (has!"bridge")
         {
-            BridgePort[max_ports] members;
             foreach (bridge; Collection!BridgeInterface().values)
             {
                 bool offloadable = offload && bridge.running && !bridge.software_only;
@@ -242,7 +261,7 @@ private:
                     immutable index = port_index(_ports, bridge.member_iface(i));
                     if (index == max_ports)
                         continue;
-                    members[index] = bridge.member_port(i);
+                    domains[index] = &bridge.member_port(i).hw_domain;
                     if (!offloadable)
                         continue;
                     if (!group)
@@ -252,23 +271,15 @@ private:
             }
         }
 
-        bool known = eth_set_port_groups(_mac, groups).succeeded;
-        if (!known)
-        {
-            log.warning("switch refused the port groups; bridges forward in software");
-            groups[] = 0;
-            known = eth_set_port_groups(_mac, groups).succeeded;
-        }
+        return write_port_groups(groups, domains[], cast(ubyte)(_mac + 1), &write_groups);
+    }
 
-        static if (has!"bridge")
-        {
-            foreach (i, group; groups)
-            {
-                if (members[i])
-                    members[i].hw_domain = group ? cast(ubyte)(_mac + 1) : 0;
-            }
-        }
-        return known;
+    bool write_groups(const(ubyte)[] groups)
+    {
+        if (eth_set_port_groups(_mac, groups).succeeded)
+            return true;
+        log.warning("switch refused its port groups");
+        return false;
     }
 }
 

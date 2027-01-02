@@ -713,7 +713,7 @@ learning source addresses and flooding broadcast and unknown traffic.
 
 | Property | Default | Description |
 | --- | --- | --- |
-| `vlan-filtering` | `false` | Enable 802.1Q processing on member ports. |
+| `vlan-filtering` | `false` | Enable 802.1Q processing on member ports. Setting it fails if the kernel or a switch chip will not hand the ports back. |
 | `pvid` | `1` | VLAN ID of the bridge's own port. |
 | `ingress-filtering` | `false` | Drop tagged frames for VLANs the bridge's own port does not belong to. |
 | `untagged-egress` | `true` | Strip the VLAN tag from frames delivered to the bridge's own port. |
@@ -732,10 +732,11 @@ too damaged or cut short to tell whether they carry server traffic.
 `/interface/bridge/mdb/print` lists the learned groups: bridge, group MAC, VLAN,
 port, and the time left before the entry expires.
 
-On Linux, a bridge with `dhcp-snooping` on is switched by OpenWatt rather than the
-kernel, which is slower. If the kernel will not hand the ports back, setting it
-fails and the bridge carries on as it was. Otherwise the kernel may do the switching,
-with its own multicast snooping, and `mdb/print` does not show what it has learned.
+A bridge with `dhcp-snooping` on is switched by OpenWatt rather than the Linux
+kernel or a switch chip, which is slower. If they will not hand the ports back,
+setting it fails and the bridge carries on as it was. Without it, the Linux kernel
+may do the switching, with its own multicast snooping, and `mdb/print` does not show
+what it has learned.
 
 ```text
 /interface/bridge/add name=lan igmp-snooping=true dhcp-snooping=true
