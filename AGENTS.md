@@ -41,6 +41,7 @@ make WITH=sfp WITHOUT="shell rdp"      # Add to and remove from the default set
 make modlint                           # Check the code against modules.mk (--report lists the seams still open)
 make windows-props                     # Regenerate build/windows.props after a modules.mk change
 make PLATFORM=bl808                    # BL808: M0 (the network node) with D0 appended; D0=0 leaves D0 out
+make PLATFORM=bl808 WIFI_MAC=own       # BL808 with our Wi-Fi MAC instead of the vendor's (the default)
 
 # Testing
 make CONFIG=unittest                    # Build with unit tests enabled
