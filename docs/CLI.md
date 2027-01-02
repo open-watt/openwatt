@@ -1140,8 +1140,10 @@ the radio can run two access points. They share its four clients and must use th
 The raw IEEE 802.15.4 radio, present on the ESP32-C5, C6, H2 and S31, the BK7239N, the BL618 and the BL808. On its own it delivers the beacon,
 data, acknowledgement and command frames it hears as `wpan` packets and transmits frames handed to
 it; Zigbee and Thread will layer on top. Multipurpose, fragment and extended frames are not parsed
-and count as `rx-dropped`. With the default `pan-id` and `short-address` the radio has no network
-identity, so only broadcast frames and `promiscuous` capture reach the interface.
+and count as `rx-dropped`. A frame that nobody acknowledges is sent again up to three times, and one
+that finds the air busy up to four, before it counts as `tx-dropped`. With the default `pan-id` and
+`short-address` the radio has no network identity, so only broadcast frames and `promiscuous` capture
+reach the interface.
 
 | Property | Access | Values | Default | Description |
 | --- | --- | --- | --- | --- |
