@@ -71,6 +71,8 @@ nothrow @nogc:
             return "interface cannot be null";
         if (_interface is value)
             return null;
+        if (leads_to(value.name[], name[]))
+            return loop_error;
         unsubscribe_parent();
         _interface = value;
         if (auto station = dyn_cast!EthernetStation(value))
@@ -108,6 +110,12 @@ protected:
         auto result = super.startup();
         if (result != CompletionStatus.complete)
             return result;
+        // a rename can close a loop after the setter's check
+        if (leads_to(parent_name, name[]))
+        {
+            _fail_reason = loop_error;
+            return CompletionStatus.error;
+        }
         take_parent_limits();
         if (!_subscribed)
         {
@@ -192,6 +200,9 @@ protected:
     }
 
 package:
+    const(char)[] parent_name() const pure
+        => _interface.name[];
+
     final void vlan_incoming(Packet* packet)
     {
         assert(packet.vid == _vlan, "received packet for wrong vlan!");
@@ -201,6 +212,8 @@ package:
     }
 
 private:
+    enum loop_error = "interface leads back to this vlan";
+
     ObjectRef!BaseInterface _interface;
     ushort _vlan;
     VlanTag _tag = VlanTag._8100;

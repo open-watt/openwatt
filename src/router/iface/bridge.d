@@ -1148,11 +1148,16 @@ nothrow @nogc:
         changed();
     }
 
+package:
+    uint _last_walk;
+
 protected:
     override bool validate() const
         => bridge.length && interface_name.length;
 
 private:
+    enum cycle_error = "bridge membership would form a cycle";
+
     Array!ChangedHandler _subscribers;
     ObjectRef!BridgeInterface _bridge;
     ObjectRef!BaseInterface _iface;
@@ -1172,20 +1177,8 @@ private:
         foreach (p; Collection!BridgePort().values)
             if (p !is this && p.interface_name == member)
                 return "interface already has a bridge port";
-        const(char)[] ancestor = master;
-        for (uint depth = 0; ancestor.length; ++depth)
-        {
-            if (ancestor == member || depth > Collection!BridgePort().item_count)
-                return "bridge membership would form a cycle";
-            const(char)[] next;
-            foreach (p; Collection!BridgePort().values)
-                if (p !is this && p.interface_name == ancestor)
-                {
-                    next = p.bridge;
-                    break;
-                }
-            ancestor = next;
-        }
+        if (master.length && leads_to(member, master))
+            return cycle_error;
         uint count;
         foreach (p; Collection!BridgePort().values)
             if (p !is this && p.bridge == master)
@@ -1230,6 +1223,9 @@ private:
         }
         if (!_iface)
             return;
+        // a rename can close a cycle after the setter's check
+        if (leads_to(interface_name, bridge))
+            return log.warning(cycle_error);
         static if (has!"lag")
             if ((_iface.flags & ObjectFlags.slave) && _iface._master.get !is bridge_object())
                 return log.warning("interface already has a master");
@@ -1564,6 +1560,16 @@ unittest
     assert(master.rx_packets == delivered + 1);
     assert(neighbour.sends == flooded);
     assert(master.pvid(1) is null);
+
+    // A rename can't put the bridge in itself.
+    auto waiting = Collection!BridgePort().alloc("bridge-test-waiting");
+    assert(waiting.bridge(master.name[]) is null && waiting.interface_name("bridge-test-later") is null);
+    Collection!BridgePort().add(waiting);
+    size_t members = master.member_count;
+    assert(inner.name("bridge-test-later") is null);
+    assert(waiting.pvid(20) is null);
+    assert(waiting.iface is inner && master.member_count == members && !(inner.flags & ObjectFlags.slave));
+    waiting.destroy();
 
     inner.destroy();
     outer.destroy();
