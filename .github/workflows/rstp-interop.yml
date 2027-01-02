@@ -1,0 +1,31 @@
+name: RSTP interop
+on:
+  pull_request:
+    branches: [ "master" ]
+permissions:
+  contents: read
+jobs:
+  interop:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          fetch-depth: 1
+      - uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ldc
+      - name: Packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libmbedtls-dev tcpdump
+          sudo apt-get install -y -qq mstpd || {
+            sudo apt-get install -y -qq autoconf automake libtool pkg-config libmnl-dev
+            git clone -q --depth 1 https://github.com/mstpd/mstpd.git "$RUNNER_TEMP/mstpd"
+            cd "$RUNNER_TEMP/mstpd" && ./autogen.sh && ./configure --prefix=/usr --sysconfdir=/etc && make -j4 && sudo make install
+          }
+      - name: Build
+        run: make -j4 ARCH=x86_64 OS=linux COMPILER=ldc release 2>&1 | tail -5
+      - name: Interop
+        run: sudo sh test/rstp-interop/run.sh "$PWD/bin/x86_64_linux_release/openwatt"
