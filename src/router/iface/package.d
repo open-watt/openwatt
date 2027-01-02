@@ -701,7 +701,7 @@ protected:
     // every forward() passes this first: a packet the link can send and the caller may edit, or null having dropped it
     final Packet* admit(Packet* packet, MessageCallback callback)
     {
-        if (running && packet.length <= actual_mtu)
+        if (packet && running && packet.length <= actual_mtu)
         {
             if (Packet* writable = packet_mutable(packet))
                 return writable;
