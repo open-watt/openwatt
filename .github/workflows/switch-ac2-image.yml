@@ -1,0 +1,41 @@
+name: Build the hAP ac2 image
+on:
+  push:
+    branches: [ow/switch-ac2-image]
+permissions:
+  contents: read
+jobs:
+  kernel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      SRC: 26c27399ac0debc89485b7efe5e245b654940914
+      URT: 22be31582e73b4c71ce23711b233a2670528322a
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.SRC }}
+          submodules: recursive
+          persist-credentials: false
+      - uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ldc
+      - uses: ./.github/actions/setup-cross
+        with:
+          toolchain: arm-none-eabi
+      - name: Build
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SRC"
+          test "$(git -C third_party/urt rev-parse HEAD)" = "$URT"
+          make -j4 PLATFORM=ipq4018 BOARD=hap-ac2 CONFIG=release
+          mkdir evidence
+          cp bin/ipq4018_hap-ac2_release/kernel bin/ipq4018_hap-ac2_release/LICENSE.QualcommAtheros-ath10k evidence/
+          { git rev-parse HEAD; git -C third_party/urt rev-parse HEAD; ldc2 --version | head -1; arm-none-eabi-gcc --version | head -1; } > evidence/build.txt
+          cd evidence && sha256sum kernel | tee SHA256SUMS
+      - uses: actions/upload-artifact@v6
+        with:
+          name: switch-ac2-image
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 7
