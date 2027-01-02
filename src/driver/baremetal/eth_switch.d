@@ -22,7 +22,7 @@ bool group_ports(const(BaseInterface)[] ports, ubyte domain, bool offload, scope
     ubyte[] groups = buffer[0 .. ports.length];
     static if (has!"bridge")
     {
-        BridgePort[max_ports] members;
+        BaseInterface[max_ports] members;
         foreach (bridge; Collection!BridgeInterface().values)
         {
             bool offloadable = offload && bridge.running && !bridge.software_only;
@@ -47,7 +47,7 @@ bool group_ports(const(BaseInterface)[] ports, ubyte domain, bool offload, scope
                 immutable index = port_index(ports, iface);
                 if (index == ports.length)
                     continue;
-                members[index] = bridge.member_port(i);
+                members[index] = bridge.member_iface(i);
                 mask |= 1u << index;
             }
             if (!offloadable)
@@ -66,13 +66,10 @@ bool group_ports(const(BaseInterface)[] ports, ubyte domain, bool offload, scope
 
     static if (has!"bridge")
     {
-        foreach (bridge; Collection!BridgeInterface().values)
+        foreach (iface; Collection!BaseInterface().values)
         {
-            foreach (i; 0 .. bridge.member_count)
-            {
-                if (bridge.member_port(i).hw_domain == domain)
-                    bridge.member_port(i).hw_domain = 0;
-            }
+            if (iface.hw_domain == domain)
+                iface.hw_domain = 0;
         }
         foreach (i, group; groups)
         {

@@ -304,6 +304,10 @@ nothrow @nogc:
     enum path = "/interface";
     enum collection_id = CollectionType.interface_;
 
+    // Interfaces sharing a non-zero domain are switched together in hardware, so a bridge does not forward between them.
+    static if (has!"eth_switch")
+        ubyte hw_domain;
+
     this(const CollectionTypeInfo* type_info, CID id, ObjectFlags flags = ObjectFlags.none)
     {
         super(type_info, id, flags);

@@ -222,9 +222,6 @@ nothrow @nogc:
         }
     }
 
-    final BridgePort member_port(size_t i)
-        => _members[i];
-
     final void attach_cpu_port(CpuPortSink sink)
     {
         _cpu.send = sink;
@@ -1155,12 +1152,6 @@ nothrow @nogc:
 
     alias ChangedHandler = void delegate(BridgePort) nothrow @nogc;
 
-    // Members sharing a non-zero domain are switched together in hardware, so the bridge does not forward between them.
-    static if (has!"eth_switch")
-        ubyte hw_domain;
-    else
-        enum ubyte hw_domain = 0;
-
     void subscribe(ChangedHandler handler)
     {
         _subscribers ~= handler;
@@ -1294,6 +1285,14 @@ private:
     BaseInterface iface()
         => _iface;
 
+    static if (has!"eth_switch")
+    {
+        ubyte hw_domain()
+            => _iface ? _iface.hw_domain : 0;
+    }
+    else
+        enum ubyte hw_domain = 0;
+
     BridgeInterface bridge_object()
         => _bridge.get;
 
@@ -1332,8 +1331,6 @@ private:
         if (_iface && _iface._master.name[] == bridge)
             _iface.set_master(ObjectRef!BaseInterface.init, 0);
         offloaded = false;
-        static if (has!"eth_switch")
-            hw_domain = 0;
     }
 
     void endpoint_created()
@@ -1477,8 +1474,6 @@ private:
                 if (auto b = port.bridge_object())
                     b.detach_port(port);
                 port.offloaded = false;
-                static if (has!"eth_switch")
-                    port.hw_domain = 0;
             }
         }
     }
@@ -1870,18 +1865,18 @@ unittest
         delivered = master.rx_packets;
         member.receive(&flood.packet);
         assert(peer.sends == peer_sends + 1 && master.rx_packets == delivered + 1);
-        port.hw_domain = 1;
-        peer_port.hw_domain = 1;
+        member.hw_domain = 1;
+        peer.hw_domain = 1;
         member.receive(&flood.packet);
         peer.receive(&answer.packet);
         assert(peer.sends == peer_sends + 1 && member.sends == member_sends && master.rx_packets == delivered + 3);
         flood_frame.dst = answer_frame.src;
         member.receive(&flood.packet);
         assert(peer.sends == peer_sends + 1);
-        peer_port.hw_domain = 2;
+        peer.hw_domain = 2;
         member.receive(&flood.packet);
         assert(peer.sends == peer_sends + 2);
-        peer_port.hw_domain = 1;
+        peer.hw_domain = 1;
         flood_frame.src = master.mac;
         flood_frame.dst = answer_frame.dst;
         assert(master.transmit(&flood.packet, null, null) == 0);
@@ -1984,13 +1979,15 @@ unittest
             first.disabled = true;
             assert(chip.groups == [0, 2, 2] && port.hw_domain == 1 && peer_port.hw_domain == 1);
         }
-        g_bridge_ports_changed = ports_hook;
 
         peer_port.destroy();
-        peer.destroy();
         port.destroy();
+        assert(!member.hw_domain && !peer.hw_domain);
+        g_bridge_ports_changed = ports_hook;
+        peer.destroy();
         static if (has!"lag")
         {
+            assert(!lag.hw_domain);
             lag.destroy();
             first.destroy();
             second.destroy();
