@@ -323,7 +323,7 @@ private:
     else version (BL618) enum bringup_available = has!"wifi_ap" && has!"inet" && has!"dhcp_server";
     else enum bringup_available = true;
     version (HapAc2)
-        static immutable default_conf = import("default.conf") ~ (has!"wifi_ap" && has!"bridge" && has!"dhcp_server" ? "\n" ~ import("lan.conf") : "");
+        static immutable default_conf = import("default.conf") ~ (has!"wifi_ap" && has!"bridge" ? "\n" ~ import("lan.conf") : "");
     else static if (bringup_available && __traits(compiles, import("default.conf")))
         static immutable default_conf = import("default.conf");
     else

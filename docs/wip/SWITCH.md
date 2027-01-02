@@ -72,15 +72,17 @@ no trap for the others, so each is a static entry in VLAN 0 for the CPU port.
 |---|---|---|
 | hEX S | MT7621, MT7530 | ether1..5 are MT7530 ports 0..4 |
 | hAP ax2 | IPQ6010 PPE, QCA8075 | ether1..5 are PPE ports 5..1 |
+| hAP ac2 | IPQ4018 ESS, QCA8075 | ether1..5 are ESS ports 5..1 |
 
 A Qualcomm switch takes its groups at any time and applies them once it is up.
 
 By default ether1 is the WAN with a DHCP client, and ether2..5 are one bridge with a DHCP server,
-so first boot programs one group.
+so first boot programs one group. On the hAP ac2 both Wi-Fi access points join that bridge, which
+forwards between them and the jacks in software.
 
 ## Hardware status
 
-Run on the hEX S and the hAP ax2 with ether2 and ether3 cabled to a PC:
+Run on the hEX S, the hAP ax2 and the hAP ac2 with ether2 and ether3 cabled to a PC:
 
 - frames cross a group both ways, tagged and untagged, between a gigabit link and a 100 Mb/s one, and
   known unicast does not reach the CPU;
@@ -89,7 +91,7 @@ Run on the hEX S and the hAP ax2 with ether2 and ether3 cabled to a PC:
 - a frame to each reserved address, 01-80-C2-00-00-00 to -0F, tagged or untagged, reaches the CPU
   from its own jack and no other jack.
 
-On the hAP ax2, a disabled jack is also cut off, and the bridge's own address answers on the jack that
+On the two hAPs, a disabled jack is also cut off, and the bridge's own address answers on the jack that
 asked and on no other. Not run on any board: ether4, ether5 and a 10 Mb/s link.
 
 What the hAP ax2 driver takes from the QSDK U-Boot `ipq6018_edma.c`/`ipq6018_ppe.c`, nss-dp `edma_v1`
@@ -103,3 +105,11 @@ or qca-ssdk `hppe` without proof:
   word 0 holds both ports and the CPU in every byte, word 1 has bits 0 and 3, learning, set;
 - the FDB flush (FDB_TBL_OP type 4) when groups change, and that its result count tells a failure;
 - that entry 0 of APP_CTRL, which the reserved address rule takes, held nothing RouterBOOT needs.
+
+What the hAP ac2 driver takes from OpenWrt's qca8k, ipqess and essedma without proof:
+
+- that a frame sent to one port bypasses lookup and the lookup members, which is inferred; no source
+  states it;
+- the address flush of one port, ATU function 5 with a port (`qca8k_port_fast_age`);
+- `ether4` and `ether5` as ESS ports 2 and 1 (OpenWrt `qcom-ipq4018-hap-ac2.dts` with
+  `707-arm-dts-ipq4019-add-switch-node.patch`).

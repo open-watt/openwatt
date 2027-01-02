@@ -144,8 +144,11 @@ ModuleRegistration[] collect_modules()
 
     version (HapAc2)
     {
-        import driver.boards.hap_ac2;
-        result ~= collect_module!(driver.boards.hap_ac2)();
+        static if (has!"wifi_radio")
+        {
+            import driver.boards.hap_ac2;
+            result ~= collect_module!(driver.boards.hap_ac2)();
+        }
     }
 
     version (linux)
