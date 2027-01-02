@@ -2447,6 +2447,10 @@ unittest
     dark.carrier_change(true);
     dark.disabled = true;
     assert(vlan.running && !vlan.link_up && vlan.link_downs == 2);
+    assert(dark._vlans.length == 1);
+    vlan.disabled = true;
+    Collection!BaseInterface().update_all();
+    assert(dark._vlans.length == 0);
 
     vlan.destroy();
     follows.destroy();
