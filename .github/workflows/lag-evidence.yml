@@ -1,0 +1,91 @@
+name: LAG slimming
+on:
+  push:
+    branches: [lag/slim-evidence]
+permissions:
+  contents: read
+env:
+  BASE: 8ac4775e0ce5e44467086243593546fb8a4e345a
+  OLD: 96716938d96b5ca18eaa16082dd7189c6b5b85f7
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        kind: [unittest, kernel]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+      - uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ldc-1.43.0
+      - uses: ./.github/actions/apt-install
+        with:
+          key: mbedtls
+          packages: libmbedtls-dev
+      - name: Unit tests
+        if: matrix.kind == 'unittest'
+        run: |
+          make -j4 ARCH=x86_64 OS=linux COMPILER=ldc CONFIG=unittest
+          ./bin/x86_64_linux_unittest/openwatt_test
+        shell: bash
+      - name: Kernel bridge and LAG
+        if: matrix.kind == 'kernel'
+        run: |
+          sudo modprobe vcan || { sudo apt-get update; sudo apt-get install -y linux-modules-extra-$(uname -r); sudo modprobe vcan; }
+          sudo modprobe veth bridge || true
+          make -j4 ARCH=x86_64 OS=linux COMPILER=ldc CONFIG=debug
+          sudo unshare -nm --propagation private sh -c "mount -t sysfs sysfs /sys && $(which python3) test/test_linux_interfaces.py --binary bin/x86_64_linux_debug/openwatt"
+  sizes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [BOARD=hap-ac2, PLATFORM=rp2350, PLATFORM=bk7231n]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          fetch-depth: 0
+      - uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ldc-1.43.0
+      - uses: ./.github/actions/setup-cross
+        with:
+          toolchain: arm-none-eabi
+      - name: Build and compare
+        run: |
+          set -e
+          new=$(git rev-parse HEAD~1)
+          build() {
+            git checkout -q --recurse-submodules "$2"
+            rm -rf obj bin
+            timeout 500 make -j4 CONFIG=release ${{ matrix.target }} $3 build > build.log 2>&1 || { tail -40 build.log; exit 1; }
+            mkdir -p ../out; cp "$(ls bin/*_release/openwatt)" ../out/$1
+            echo "== $1"; arm-none-eabi-size -A -d ../out/$1 | grep -E '^\.(text|rodata|data|bss|ARM)'
+          }
+          build base $BASE
+          build old $OLD
+          build new $new
+          build nolag $new WITHOUT=lag
+          cat > ../cmp.py <<'P'
+          import subprocess, collections
+          def syms(f):
+              d = collections.Counter(); seen = set()
+              for l in subprocess.run(['arm-none-eabi-nm', '-S', f], capture_output=True, text=True, check=True).stdout.splitlines():
+                  p = l.split(None, 3)
+                  if len(p) == 4 and p[2] in 'tTrRdDbBvVwW' and (p[0], p[1]) not in seen and not p[3].startswith(('.dynarray', '.constarray')):
+                      seen.add((p[0], p[1])); d[p[3]] += int(p[1], 16)
+              return d
+          for a, b in (('base', 'nolag'), ('nolag', 'new'), ('nolag', 'old')):
+              x, y = syms('../out/' + a), syms('../out/' + b)
+              ch = {k: y[k] - x[k] for k in set(x) | set(y) if y[k] != x[k]}
+              print(f'== {a} -> {b}: {sum(ch.values()):+}')
+              for k, v in sorted(ch.items(), key=lambda i: -abs(i[1]))[:40]:
+                  print(f'{v:+7} {k[:150]}')
+          P
+          python3 ../cmp.py
