@@ -1,0 +1,58 @@
+name: Size trace
+on:
+  pull_request:
+    branches: [ "master" ]
+permissions:
+  contents: read
+jobs:
+  trace:
+    name: ${{ matrix.target.platform }} ${{ matrix.commit }}
+    runs-on: ${{ matrix.target.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        commit: [ d32f40a07aa37872c14a63843b72a42a94229d22, f1a267e62dcbd008f0b4dc9d120a4f18ce4792f7 ]
+        target:
+          - { platform: bl808, runner: ubuntu-24.04, compiler: ldc-1.43.0, toolchain: riscv64-unknown-elf, image: fw.bin }
+          - { platform: ipq4018, board: hap-ac2, runner: ubuntu-latest, compiler: ldc, toolchain: arm-none-eabi, image: kernel }
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          fetch-depth: 1
+          ref: ${{ matrix.commit }}
+      - uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ${{ matrix.target.compiler }}
+      - uses: ./.github/actions/setup-cross
+        with:
+          toolchain: ${{ matrix.target.toolchain }}
+      - name: Build
+        env:
+          TARGETS: ${{ format('[{0}]', toJSON(matrix.target)) }}
+          GCC: ${{ matrix.target.toolchain }}-gcc
+        run: python3 .github/build_firmware.py
+      - name: Record symbols
+        if: ${{ !cancelled() }}
+        env:
+          T: ${{ matrix.target.toolchain }}
+        run: |
+          mkdir -p trace
+          find bin -type f -size +1k -printf '%s %p\n' | tee trace/files.txt
+          n=0
+          for elf in $(find bin obj -type f -name 'openwatt*' ! -name '*.*'); do
+            n=$((n+1)); echo "$n $elf" >> trace/elfs.txt
+            $T-nm -S -n "$elf" > trace/$n-nm.txt || continue
+            $T-readelf -W -S -l "$elf" > trace/$n-sections.txt
+            $T-objdump -d --no-show-raw-insn "$elf" > trace/$n.S
+            $T-objcopy -g "$elf" trace/$n.elf
+          done
+          cp $(find bin obj -name '*.map') trace/ || true
+          ls -l trace
+      - uses: actions/upload-artifact@v6
+        if: ${{ !cancelled() }}
+        with:
+          name: trace-${{ matrix.target.platform }}-${{ matrix.commit }}
+          path: trace
+          retention-days: 7
