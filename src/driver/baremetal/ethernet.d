@@ -24,6 +24,9 @@ import router.iface.mac;
 import router.iface.packet;
 import router.status;
 
+static if (has!"eth_switch")
+    import driver.baremetal.eth_switch : EthSwitch;
+
 nothrow @nogc:
 
 
@@ -146,6 +149,12 @@ nothrow @nogc:
         apply_link_mode();
     }
 
+    static if (has!"eth_switch")
+    {
+        final inout(EthSwitch) switch_() inout pure
+            => _switch;
+    }
+
     alias CommonProperties = AliasSeq!(Prop!("device", device),
                                        Prop!("phy", phy),
                                        Prop!("phy-address", phy_address),
@@ -175,15 +184,21 @@ nothrow @nogc:
         alias TxChecksumProperties = AliasSeq!(Prop!("tx-checksum", tx_checksum));
     else
         alias TxChecksumProperties = AliasSeq!();
-    alias Properties = AliasSeq!(CommonProperties, PinSelectProperties, TxChecksumProperties);
+    static if (has!"eth_switch")
+        alias SwitchProperties = AliasSeq!(Prop!("switch", switch_, null, "d"));
+    else
+        alias SwitchProperties = AliasSeq!();
+    alias Properties = AliasSeq!(CommonProperties, PinSelectProperties, TxChecksumProperties, SwitchProperties);
 
     final Duplex duplex() const pure
         => _duplex;
 
     static if (has!"eth_switch")
     {
-        final void bind_switch_port(String device, ubyte port)
+        final void bind_switch_port(EthSwitch owner, String device, ubyte port)
         {
+            _switch = owner;
+            mark_set!(typeof(this), "switch")();
             _port.switch_port = true;
             _port.device = device;
             _port.port = port;
@@ -277,6 +292,8 @@ protected:
 private:
     MacPort _port;
     Duplex _duplex = Duplex.unknown;
+    static if (has!"eth_switch")
+        ObjectRef!EthSwitch _switch;
 
     void set_wiring(string prop, T)(ref T field, T value)
     {

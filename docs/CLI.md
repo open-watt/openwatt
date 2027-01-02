@@ -878,6 +878,7 @@ one. The ports of a built-in switch are set up by `/interface/switch`, below, in
 | Property | Default | Description |
 | --- | --- | --- |
 | `device` | the first that isn't a switch | The port's hardware name, such as `ge2`, or `eth0` on boards that don't name theirs. Can't be changed on a switch port. |
+| `switch` | none | The `/interface/switch` that the port belongs to. Read-only, and only there with the `eth_switch` module. |
 
 ### `/interface/switch`
 
