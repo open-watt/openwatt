@@ -228,7 +228,7 @@ private:
 
         if (bridge.software_only)
         {
-            log_info(ModuleName, "bridge '", bridge.name[], "': not offloaded, as VLAN filtering is done in software");
+            log_info(ModuleName, "bridge '", bridge.name[], "': not offloaded, as VLAN filtering and RSTP are done in software");
             return;
         }
 
