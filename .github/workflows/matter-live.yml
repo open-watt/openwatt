@@ -1,0 +1,62 @@
+name: Matter live discovery (do not merge)
+
+on:
+  push:
+    branches: [ow/matter-live-ci]
+
+permissions:
+  contents: read
+
+jobs:
+  live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          fetch-depth: 2
+      - uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ldc
+      - uses: ./.github/actions/apt-install
+        with:
+          key: mbedtls
+          packages: libmbedtls-dev
+      - name: Check that only the test was added
+        run: |
+          git diff --name-only HEAD^ HEAD
+          ! git diff --name-only HEAD^ HEAD | grep -v '^\.github/'
+      - name: Build OpenWatt
+        run: make -j"$(nproc)" ARCH=x86_64 OS=linux COMPILER=ldc CONFIG=debug
+      - name: Install the matter.js light
+        run: |
+          sudo apt-get install -y --no-install-recommends tcpdump
+          t="$RUNNER_TEMP/t"; mkdir -p "$t/live" "$t/app"
+          cp .github/matter-live/scen.py "$t/live/"
+          cp .github/matter-live/{light2.mjs,package.json,package-lock.json} "$t/app/"
+          cd "$t/app" && npm ci --ignore-scripts --no-audit --no-fund
+          cp "$(command -v node)" node && ./node --version
+      - name: Run the scenarios
+        run: |
+          t="$RUNNER_TEMP/t"; bin="$PWD/bin/x86_64_linux_debug/openwatt"; mkdir -p "$t/matter-out"
+          free -m
+          for s in restart cable move two wrong; do
+            sudo unshare -mn bash -c '
+              mount -t sysfs s /sys; mount -t tmpfs t /run; mkdir -p /run/netns /run/mj /run/out
+              cp -r "$1"/app/. /run/mj; rmdir /run/out
+              timeout 420 python3 "$1/live/scen.py" "$2" "$3"; echo "exit $?"' _ "$t" "$bin" "$s" > "$t/matter-out/$s.txt" 2>&1 &
+          done
+          wait
+          status=0
+          for s in restart cable move two wrong; do
+            echo "::group::$s"; cat "$t/matter-out/$s.txt"; echo "::endgroup::"
+            grep -q '^exit 0' "$t/matter-out/$s.txt" && ! grep -qE '^ *[0-9.]+ FAIL|openwatt alive False' "$t/matter-out/$s.txt" || { echo "::error::$s failed"; status=1; }
+          done
+          sudo chown -R "$USER" "$t/matter-out"
+          exit $status
+      - uses: actions/upload-artifact@v6
+        if: ${{ !cancelled() }}
+        with:
+          name: matter-live
+          path: ${{ runner.temp }}/t/matter-out
