@@ -236,9 +236,13 @@ nothrow @nogc:
 
     override CommandCompletionState update()
     {
+        // the command being dispatched may close or stop whatever runs this script, which updates it again
+        if (session._executing_context is this)
+            return CommandCompletionState.in_progress;
+
         while (true)
         {
-            if (session !is null && session._returning)
+            if (session._returning)
             {
                 assert(_waiting_on is null, "in-flight child should have settled _returning before returning");
                 if (frame_kind == FrameKind.function_)
@@ -248,6 +252,12 @@ nothrow @nogc:
                 }
                 _state = State.done;
                 return CommandCompletionState.finished;
+            }
+
+            if (_waiting_on is null && (_cancelled || session.close_requested))
+            {
+                result = Variant();
+                return CommandCompletionState.cancelled;
             }
 
             final switch (_state)
@@ -317,6 +327,7 @@ nothrow @nogc:
 
     override void request_cancel()
     {
+        _cancelled = true;
         if (_waiting_on)
             _waiting_on.request_cancel();
     }
@@ -332,6 +343,7 @@ nothrow @nogc:
 
 private:
     State _state = State.next_stmt;
+    bool _cancelled;
     size_t _stmt = 0;
     CommandState _waiting_on;
 
@@ -547,6 +559,115 @@ unittest
     assert(destroyed == 3, "free through CommandState runs the derived and parent destructors");
 }
 
+private __gshared uint g_latent_started;
+private __gshared bool g_latent_release;
+
+private CommandState latent(Session session)
+{
+    static final class LatentState : CommandState
+    {
+    nothrow @nogc:
+        ~this() {}
+        this(Session session)
+        {
+            super(session);
+            result = Variant(7);
+        }
+
+        override CommandCompletionState update()
+        {
+            if (g_latent_release)
+                return CommandCompletionState.finished;
+            if (!_stopping)
+                return CommandCompletionState.in_progress;
+            return --_stopping ? CommandCompletionState.cancel_pending : CommandCompletionState.finished;
+        }
+
+        override void request_cancel()
+        {
+            if (!_stopping)
+                _stopping = 3;
+        }
+
+    private:
+        uint _stopping;
+    }
+
+    ++g_latent_started;
+    return alloc!LatentState(session);
+}
+
+unittest
+{
+    Console* console = alloc!Console(null, StringLit!"test.cancel");
+    console.register_command!latent("/", cast(void*)null);
+
+    StringSession s = console.createSession!StringSession();
+    Variant r;
+
+    static immutable string[10] scripts = [
+        "/latent",
+        "/latent; :put no",
+        "/latent; /latent",
+        ":if cond=1 then={ /latent; :put no }; :put no",
+        ":while cond={ :eval 1 } do={ /latent; :put no }; :put no",
+        ":while cond={ /latent; :eval 1 } do={ :put no }; :put no",
+        ":run script={ :if cond=1 then={ /latent; :put no }; :put no }; :put no",
+        ":eval 5; :put [ /latent; :eval no ]",
+        ":set x=[ /latent ]; :put no",
+        "/latent; :return no",
+    ];
+    foreach (script; scripts)
+    {
+        foreach (cancels; 1 .. 3)
+        {
+            g_latent_started = 0;
+            CommandState cmd = console.execute(s, script, r);
+            assert(cmd && cmd.update() == CommandCompletionState.in_progress);
+            foreach (_; 0 .. cancels)
+            {
+                cmd.request_cancel();
+                assert(cmd.update() == CommandCompletionState.cancel_pending, "the running command takes its time to stop");
+            }
+            CommandCompletionState state;
+            foreach (_; 0 .. 8)
+            {
+                state = cmd.update();
+                if (state >= CommandCompletionState.finished)
+                    break;
+            }
+            assert(state == CommandCompletionState.cancelled, script);
+            assert(g_latent_started == 1 && s.getOutput().length == 0 && cmd.result.isNull, script);
+            free(cmd);
+        }
+    }
+
+    // Ctrl-C ends the script; what was typed after it still runs
+    static immutable string[2] typed = ["/latent\n", "/latent; :put no\n"];
+    foreach (script; typed)
+    {
+        s.feed_input(script);
+        s.feed_input("\x03:put yes\n");
+        foreach (_; 0 .. 4)
+            s.update();
+        assert(s.is_idle && s.takeOutput() == "yes\n", "a stopped command's value is not echoed");
+    }
+
+    // a script that closes its own session ends there, at once or after it has waited
+    g_latent_release = true;
+    s.feed_input(":if cond=1 then={ :exit; :put no }; :put no\n");
+    assert(!s.attached && s.getOutput().length == 0);
+
+    s = console.createSession!StringSession();
+    g_latent_release = false;
+    s.feed_input("/latent; :if cond=1 then={ :exit; :put no }; :put no\n");
+    g_latent_release = true;
+    s.update();
+    assert(!s.attached && s.is_idle && s.getOutput().length == 0);
+    g_latent_release = false;
+    Collection!Session().update_all();
+}
+
 unittest
 {
 
@@ -659,6 +780,21 @@ unittest
         assert(out_[] == "from-file\n");
         run_script(*console, ":run file=command_run_file.missing", out_, r);
         assert(out_[].contains("cannot read"));
+
+        StringSession file_session = console.createSession!StringSession();
+        CommandState run = console.execute(file_session, ":run file=" ~ filename ~ "; :put no", r);
+        assert(run);
+        run.request_cancel();
+        CommandCompletionState run_state;
+        bool stopped()
+        {
+            run_state = run.update();
+            return run_state >= CommandCompletionState.finished;
+        }
+        fs.process_file_completions(&stopped);
+        assert(run_state == CommandCompletionState.cancelled && file_session.getOutput().length == 0);
+        free(run);
+        console.destroy_session(file_session);
 
         fs.FileRequest remove;
         assert(fs.run_file_request(remove, (ref r) => fs.delete_file(r, filename)));

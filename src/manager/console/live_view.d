@@ -144,7 +144,7 @@ private:
 
         for (size_t i = 0; i < n; ++i)
         {
-            if (buf[i] == 'q' || buf[i] == '\x03')
+            if (buf[i] == 'q')
                 return false;
 
             size_t consumed;

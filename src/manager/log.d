@@ -1055,7 +1055,7 @@ nothrow @nogc:
             {
                 foreach (c; input[0 .. count])
                 {
-                    if (c == 'q' || c == '\x03')
+                    if (c == 'q')
                     {
                         close_consumer();
                         return CommandCompletionState.finished;
