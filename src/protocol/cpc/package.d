@@ -14,9 +14,9 @@ version (cpc):
 // each CPCEndpoint carries the decapsulated payload for its own endpoint (like a VLAN sub-interface for
 // its vid). TX: CPCEndpoint.transmit() wraps a raw packet into a CPCFrame (borrowing the payload) and
 // forward()s it to the trunk; CPCInterface.transmit() enqueues it on that endpoint's per-endpoint FIFO
-// and the scheduler emits it. RX: on_bytes parses a frame, builds a CPCFrame packet (payload borrowed
-// from the rx buffer), and incoming_packet()s it; ingress() runs the ARQ, then either handles ep0 system
-// traffic or hands the decapsulated payload to the child endpoint. Sequence numbers are stamped by the
+// and the scheduler emits it. RX: on_bytes assembles a frame's payload in a CPCFrame packet and
+// incoming_packet()s it; ingress() runs the ARQ, then either handles ep0 system traffic or hands the
+// packet on to the child endpoint. Sequence numbers are stamped by the
 // trunk at emit time, never pre-baked by the endpoint.
 //
 // Scheduling: per-endpoint order is strict FIFO (the endpoint sub-protocols -- EZSP, Spinel, HCI -- carry
@@ -54,6 +54,7 @@ import urt.mem.temp;
 import urt.result;
 import urt.string;
 import urt.time;
+import urt.util : min;
 
 import manager;
 import manager.base;
@@ -72,7 +73,7 @@ nothrow @nogc:
 alias cpc_crc = calculate_crc!(Algorithm.crc16_xmodem);
 
 // The trunk's packet type: the endpoint id and control byte ride in the embed header; the payload is the
-// endpoint's frame (borrowed from the rx buffer on ingress, or the consumer's buffer on egress).
+// endpoint's frame.
 struct CPCFrame
 {
     enum Type = PacketType.cpc;
@@ -355,6 +356,8 @@ protected:
         _ucmd_prop = SystemProperty.last_status;
         _phase_start = MonoTime();
         _ucmd_sent = MonoTime();
+        packet_free(_rx_frame);
+        _rx_frame = null;
         _rx_offset = 0;
         _rx_capability = 0;
         _protocol_version = 0;
@@ -447,14 +450,15 @@ protected:
     {
         scope (exit) packet_free(packet);
         // count the full wire frame (header + payload + FCS), matching what emit_frame counts on tx, so
-        // the trunk's rx/tx byte stats stay comparable; the packet carries only the borrowed payload
+        // the trunk's rx/tx byte stats stay comparable; the packet carries only the payload
         add_rx_frame(cpc_header_size + (packet.length ? packet.length + 2 : 0));
         fire_subscribers(packet);
+        if (!_subscribed)
+            return; // a subscriber took the trunk down
 
         ubyte endpoint = packet.hdr!CPCFrame.endpoint;
         ubyte control = packet.hdr!CPCFrame.control;
         const(ubyte)[] payload = cast(const(ubyte)[])packet.data;
-        MonoTime rx_time = packet.creation_time;
 
         version (DebugCPCMessageFlow)
             log.tracef("<-- ep {0} ctrl [{1,02x}] {2} bytes", endpoint, control, payload.length);
@@ -471,8 +475,11 @@ protected:
             }
             else if (CPCEndpoint child = find_endpoint(endpoint))
             {
-                if (channel_rx_iframe(child._channel, endpoint, control))
-                    child.deliver_payload(payload, rx_time);
+                if (channel_rx_iframe(child._channel, endpoint, control, &packet))
+                {
+                    child.deliver(packet);
+                    packet = null;
+                }
             }
             else
             {
@@ -597,7 +604,9 @@ private:
     Array!PendingCommand _pending_cmds;
     Message* _free_messages;
 
-    size_t _rx_offset;
+    Packet* _rx_frame;                  // the payload and FCS being received; null if no page could be had for them
+    ushort _rx_offset;                  // bytes of the frame received, header included
+    ubyte[cpc_header_size] _rx_header;
     Buffers* _buf;
 
     void stream_state_change(ActiveObject, StateSignal signal)
@@ -608,7 +617,7 @@ private:
 
     // Recover a wedged channel: bounce the child (guarded, since a destroying-but-still-registered
     // endpoint would trip restart()'s destroyed assert), or defer a trunk restart for ep0 -- never
-    // restart the trunk synchronously from its own rx path (it would clear the rx buffer mid-parse).
+    // restart the trunk synchronously from its own rx path (it would clear the channel ingress() is using).
     void restart_or_defer(CPCEndpoint child)
     {
         if (child)
@@ -854,90 +863,103 @@ private:
         const(ubyte)[] input = cast(const(ubyte)[])data;
         while (input.length)
         {
-            size_t space = _buf.rx.length - _rx_offset;
-            if (space == 0)
+            if (_rx_offset < cpc_header_size)
             {
-                add_rx_drop();
-                _rx_offset = 0;
-                space = _buf.rx.length;
-            }
-            size_t take = input.length < space ? input.length : space;
-            _buf.rx[_rx_offset .. _rx_offset + take] = input[0 .. take];
-            _rx_offset += take;
-            input = input[take .. $];
-            parse_buffer(rx_time);
-            if (!_subscribed)
-                return; // torn down beneath the callback; the buffer is no longer ours
-        }
-    }
-
-    void parse_buffer(MonoTime rx_time)
-    {
-        size_t start = 0;
-        while (_rx_offset - start >= cpc_header_size)
-        {
-            const(ubyte)[] buf = _buf.rx[start .. _rx_offset];
-            if (buf[0] != cpc_flag ||
-                buf[0 .. 5].cpc_crc() != buf[5 .. 7][0 .. 2].littleEndianToNative!ushort)
-            {
-                ++start; // resync: slide to the next byte that could start a valid header
-                continue;
-            }
-            ushort length = buf[2 .. 4][0 .. 2].littleEndianToNative!ushort;
-            if (length == 1 || length == 2)
-            {
-                ++start; // valid HCS with an impossible length (payload zone can't hold its own FCS)
-                continue;
-            }
-            size_t frame_len = cpc_header_size + length;
-            if (frame_len > _buf.rx.length)
-            {
-                add_rx_drop();
-                start += cpc_header_size;
-                continue;
-            }
-            if (buf.length < frame_len)
-                break; // incomplete; wait for more bytes
-
-            ubyte endpoint = buf[1];
-            ubyte control = buf[4];
-            if (length)
-            {
-                const(ubyte)[] payload = buf[cpc_header_size .. frame_len - 2];
-                if (payload.cpc_crc() != buf[frame_len - 2 .. frame_len][0 .. 2].littleEndianToNative!ushort)
+                _rx_header[_rx_offset++] = input[0];
+                input = input[1 .. $];
+                if (_rx_header[0] != cpc_flag)
+                    _rx_offset = 0;
+                if (_rx_offset < cpc_header_size)
+                    continue;
+                if (!begin_frame())
                 {
-                    add_rx_drop();
-                    ubyte[1] reason = [ RejectReason.checksum_mismatch ];
-                    emit_frame(endpoint, sframe_control(SupervisoryFunction.reject, channel_ack_for(endpoint)), reason);
+                    resync();
+                    continue;
                 }
-                else
-                    deliver_frame(endpoint, control, payload, rx_time);
             }
             else
-                deliver_frame(endpoint, control, null, rx_time);
-
-            if (!_subscribed)
-                return; // a subscriber under deliver_frame tore us down; the buffer was cleared
-
-            start += frame_len;
-        }
-
-        _rx_offset -= start;
-        if (start > 0 && _rx_offset > 0)
-        {
-            import urt.mem : memmove;
-            memmove(_buf.rx.ptr, _buf.rx.ptr + start, _rx_offset);
+            {
+                size_t offset = _rx_offset - cpc_header_size;
+                size_t take = min(input.length, rx_length - offset);
+                if (_rx_frame)
+                    (cast(ubyte[])_rx_frame.payload)[offset .. offset + take] = input[0 .. take];
+                _rx_offset += cast(ushort)take;
+                input = input[take .. $];
+            }
+            if (_rx_offset == cpc_header_size + rx_length)
+            {
+                end_frame(rx_time);
+                if (!_subscribed)
+                    return; // torn down beneath the callback; the rest of the input is no longer ours
+            }
         }
     }
 
-    // build a CPCFrame packet (payload borrowed from the rx buffer) and push it through the packet path
-    void deliver_frame(ubyte endpoint, ubyte control, const(ubyte)[] payload, MonoTime rx_time)
+    ushort rx_length() const pure
+        => _rx_header[2 .. 4].littleEndianToNative!ushort;
+
+    bool begin_frame()
     {
-        StackPacket p;
-        CPCFrame* f = &p.init!CPCFrame(payload, rx_time);
-        f.endpoint = endpoint;
-        f.control = control;
-        incoming_packet(&p.packet);
+        if (_rx_header[0 .. 5].cpc_crc() != _rx_header[5 .. 7].littleEndianToNative!ushort)
+            return false;
+        ushort length = rx_length;
+        if (length == 1 || length == 2)
+            return false; // valid HCS with an impossible length (payload zone can't hold its own FCS)
+        if (length > cpc_max_rx_length)
+        {
+            add_rx_drop();
+            return false;
+        }
+        if (length)
+        {
+            _rx_frame = alloc_packet!CPCFrame(length, 0);
+            if (!_rx_frame)
+                add_rx_drop();
+        }
+        return true;
+    }
+
+    // slide to the next byte that could start a valid header
+    void resync()
+    {
+        size_t start = 1;
+        while (start < cpc_header_size && _rx_header[start] != cpc_flag)
+            ++start;
+        _rx_offset = cast(ushort)(cpc_header_size - start);
+        memmove(_rx_header.ptr, _rx_header.ptr + start, _rx_offset);
+    }
+
+    void end_frame(MonoTime rx_time)
+    {
+        CPCFrame header = CPCFrame(_rx_header[1], _rx_header[4]);
+        ushort length = rx_length;
+        Packet* packet = _rx_frame;
+        _rx_frame = null;
+        _rx_offset = 0;
+
+        if (length == 0)
+        {
+            StackPacket p;
+            p.init!CPCFrame(null, rx_time) = header;
+            incoming_packet(&p.packet);
+            return;
+        }
+        if (!packet)
+            return;
+
+        const(ubyte)[] frame = cast(const(ubyte)[])packet.data;
+        if (frame[0 .. $ - 2].cpc_crc() != frame[$ - 2 .. $][0 .. 2].littleEndianToNative!ushort)
+        {
+            packet_free(packet);
+            add_rx_drop();
+            ubyte[1] reason = [ RejectReason.checksum_mismatch ];
+            emit_frame(header.endpoint, sframe_control(SupervisoryFunction.reject, channel_ack_for(header.endpoint)), reason);
+            return;
+        }
+        packet.truncate(length - 2);
+        packet.creation_time = rx_time;
+        packet.hdr!CPCFrame = header;
+        incoming_packet(packet);
     }
 
     ubyte channel_ack_for(ubyte endpoint) pure
@@ -1185,14 +1207,24 @@ private:
         }
     }
 
-    // returns true when the payload is new in-sequence data the caller should deliver
-    bool channel_rx_iframe(ref Channel ch, ubyte endpoint, ubyte control)
+    // returns true when the payload is new in-sequence data the caller should deliver; a packet to hand on is made
+    // writable before the ack, so the secondary resends a frame there was no page to copy
+    bool channel_rx_iframe(ref Channel ch, ubyte endpoint, ubyte control, Packet** packet = null)
     {
         channel_ack(ch, endpoint, control & 7); // piggybacked ack
 
         ubyte seq = (control >> 4) & 7;
         if (seq == ch.rx_ack)
         {
+            if (packet)
+            {
+                *packet = packet_mutable(*packet);
+                if (!*packet)
+                {
+                    add_rx_drop();
+                    return false;
+                }
+            }
             ch.rx_ack = (ch.rx_ack + 1) & 7;
             emit_frame(endpoint, sframe_control(SupervisoryFunction.ack, ch.rx_ack), null);
             return true;
@@ -1437,13 +1469,12 @@ package:
     bool _connected;
     Channel _channel;
 
-    // decapsulate: the trunk hands us the endpoint payload (borrowed from its rx buffer); re-enter the
-    // packet path as a RawFrame so our subscribers see it and our rx counters advance.
-    void deliver_payload(const(ubyte)[] payload, MonoTime rx_time)
+    // decapsulate: the trunk's frame re-enters the packet path as a RawFrame so our subscribers see it and
+    // our rx counters advance.
+    void deliver(Packet* packet)
     {
-        StackPacket p;
-        p.init!RawFrame(payload, rx_time);
-        incoming_packet(&p.packet);
+        packet.reframe!RawFrame() = RawFrame();
+        incoming_packet(packet);
     }
 
     void on_connect_reply(EndpointState state)
@@ -1579,6 +1610,9 @@ nothrow @nogc:
 
 unittest
 {
+    import manager.expression : NamedArgument;
+    import urt.mem.pagepool : page_category_heap, page_pool_num_categories, page_pool_stats;
+
     // control-byte and header vectors cross-checked against cpc-daemon v4.4.5 (hdlc.h/hdlc.c/crc.c)
     assert(cpc_crc(cast(const(ubyte)[])"123456789") == 0x31C3);
 
@@ -1620,6 +1654,10 @@ unittest
             output ~= cast(const(ubyte)[])data;
             return data.length;
         }
+        void push(const(void)[] data)
+        {
+            incoming(data, getTime());
+        }
         Array!ubyte output;
     }
     Line line = Collection!Line().create("cpc-test-line");
@@ -1652,6 +1690,237 @@ unittest
     cpc.channel_clear(cpc._ep0);
     for (Message* m = cpc._free_messages; m; m = m.next)
         assert(!m.packet);
+
+    static void put(ref Array!ubyte wire, ubyte endpoint, ubyte control, const(ubyte)[] payload)
+    {
+        ubyte[cpc_header_size] header = void;
+        build_frame_header(header, endpoint, payload.length ? cast(ushort)(payload.length + 2) : 0, control);
+        wire ~= header[];
+        if (payload.length)
+        {
+            wire ~= payload;
+            wire ~= payload.cpc_crc().nativeToLittleEndian[];
+        }
+    }
+
+    static struct Observer
+    {
+    nothrow @nogc:
+        void received(const(Packet)* packet, BaseInterface iface, PacketDirection, void*)
+        {
+            ++frames;
+            bytes ~= cast(const(ubyte)[])packet.data;
+            if (keep)
+                kept = packet_retain(packet);
+            shared_page = keep && kept is packet;
+            if (teardown)
+                teardown.restart();
+        }
+        uint frames;
+        Array!ubyte bytes;
+        bool keep, shared_page;
+        Packet* kept;
+        CPCInterface teardown;
+    }
+
+    static void bring_up(CPCInterface trunk, CPCEndpoint endpoint)
+    {
+        foreach (_; 0 .. 4)
+            Collection!BaseInterface().update_all();
+        assert(trunk._subscribed);
+        trunk._ucmd_active = false;
+        trunk._phase = CPCInterface.Phase.done;
+        foreach (_; 0 .. 4)
+            Collection!BaseInterface().update_all();
+        assert(trunk.running && endpoint._bound);
+        endpoint.on_connect_reply(EndpointState.connected);
+        Collection!BaseInterface().update_all();
+        assert(endpoint.running);
+    }
+
+    Line rx_line = Collection!Line().create("cpc-rx-line");
+    foreach (_; 0 .. 2)
+        Collection!Stream().update_all();
+    CPCInterface trunk = Collection!CPCInterface().create("cpc-rx", ObjectFlags.none, NamedArgument("stream", rx_line));
+    CPCEndpoint endpoint = Collection!CPCEndpoint().create("cpc-rx-ep", ObjectFlags.none, NamedArgument("cpc", trunk));
+    endpoint.endpoint = CPCEndpointId.openthread;
+    scope (exit)
+    {
+        endpoint.destroy();
+        trunk.destroy();
+        rx_line.destroy();
+    }
+    bring_up(trunk, endpoint);
+
+    Observer observer;
+    PacketFilter raw;
+    raw.type = PacketType.raw;
+    endpoint.subscribe(&observer.received, raw);
+    scope (exit) endpoint.unsubscribe(&observer.received);
+
+    ubyte[300] payload = void;
+    foreach (i, ref b; payload)
+        b = cast(ubyte)(i * 7);
+    enum ubyte id = CPCEndpointId.openthread;
+    Array!ubyte wire;
+
+    void begin()
+    {
+        endpoint._channel = Channel();
+        observer.frames = 0;
+        observer.bytes.clear();
+        rx_line.output.clear();
+        wire.clear();
+    }
+
+    begin();
+    put(wire, id, iframe_control(0, 0, false), payload[0 .. 20]);
+    put(wire, id, sframe_control(SupervisoryFunction.ack, 0), null);
+    foreach (split; 0 .. wire.length + 1)
+    {
+        endpoint._channel = Channel();
+        observer.frames = 0;
+        observer.bytes.clear();
+        rx_line.push(wire[0 .. split]);
+        assert((trunk._rx_frame !is null) == (split >= cpc_header_size && split < cpc_header_size + 22), "a page is held only while a payload is partly received");
+        rx_line.push(wire[split .. $]);
+        assert(observer.frames == 1 && observer.bytes[] == payload[0 .. 20]);
+        assert(!trunk._rx_frame && !trunk._rx_offset);
+    }
+
+    begin();
+    foreach (ubyte i; 0 .. 5)
+        put(wire, id, iframe_control(i, 0, false), payload[i * 60 .. (i + 1) * 60]);
+    rx_line.push(wire[]);
+    assert(observer.frames == 5 && observer.bytes[] == payload[]);
+    begin();
+    foreach (ubyte i; 0 .. 5)
+        put(wire, id, iframe_control(i, 0, false), payload[i * 60 .. (i + 1) * 60]);
+    foreach (ref b; wire[])
+        rx_line.push((&b)[0 .. 1]);
+    assert(observer.frames == 5 && observer.bytes[] == payload[]);
+
+    begin();
+    immutable ubyte[9] noise = [ 0x00, cpc_flag, cpc_flag, 0x55, cpc_flag, 0x01, 0x02, 0x03, cpc_flag ];
+    wire ~= noise[];
+    ulong dropped = trunk.rx_dropped;
+    foreach (ushort length; [ 1, 2, cpc_max_rx_length + 1, ushort.max ])
+    {
+        build_frame_header(header, id, length, 0);
+        wire ~= header[];
+    }
+    wire ~= header[0 .. 4];
+    put(wire, id, iframe_control(0, 0, false), payload[0 .. 20]);
+    rx_line.push(wire[]);
+    assert(observer.frames == 1 && observer.bytes[] == payload[0 .. 20]);
+    assert(trunk.rx_dropped == dropped + 2, "the two oversize lengths are drops");
+
+    begin();
+    Array!ubyte longest;
+    longest.resize(cpc_max_rx_length - 2);
+    longest[][] = 0x14;
+    put(wire, id, iframe_control(0, 0, false), longest[]);
+    rx_line.push(wire[]);
+    assert(observer.frames == 1 && observer.bytes[] == longest[]);
+    begin();
+    put(wire, id, iframe_control(0, 0, false), payload[0 .. 20]);
+    wire[cpc_header_size] ^= 1;
+    put(wire, id, iframe_control(0, 0, false), payload[0 .. 20]);
+    rx_line.push(wire[]);
+    assert(observer.frames == 1 && observer.bytes[] == payload[0 .. 20]);
+    assert(rx_line.output[4] == sframe_control(SupervisoryFunction.reject, 0) && rx_line.output[cpc_header_size] == RejectReason.checksum_mismatch);
+
+    // the pool cannot be made to refuse a page, so this sets the state a refusal leaves
+    begin();
+    put(wire, id, iframe_control(0, 0, false), payload[0 .. 20]);
+    rx_line.push(wire[0 .. cpc_header_size]);
+    packet_free(trunk._rx_frame);
+    trunk._rx_frame = null;
+    rx_line.push(wire[cpc_header_size .. $]);
+    assert(observer.frames == 0 && rx_line.output.empty && endpoint._channel.rx_ack == 0);
+    rx_line.push(wire[]);
+    assert(observer.frames == 1 && observer.bytes[] == payload[0 .. 20] && endpoint._channel.rx_ack == 1);
+
+    begin();
+    observer.keep = true;
+    put(wire, id, iframe_control(0, 0, false), payload[0 .. 20]);
+    rx_line.push(wire[]);
+    assert(observer.shared_page);
+    observer.keep = false;
+    Packet* kept = observer.kept;
+    wire.clear();
+    put(wire, id, iframe_control(1, 0, false), payload[20 .. 40]);
+    rx_line.push(wire[]);
+    assert(observer.frames == 2 && cast(const(ubyte)[])kept.data == payload[0 .. 20] && kept.payload.ptr);
+    packet_free(kept);
+
+    begin();
+    Observer sniffer;
+    sniffer.keep = true;
+    PacketFilter framed;
+    framed.type = PacketType.cpc;
+    trunk.subscribe(&sniffer.received, framed);
+    put(wire, id, iframe_control(0, 0, false), payload[0 .. 20]);
+    rx_line.push(wire[]);
+    trunk.unsubscribe(&sniffer.received);
+    assert(sniffer.shared_page && sniffer.kept.hdr!CPCFrame.endpoint == id && sniffer.kept.payload.ptr);
+    assert(observer.frames == 1 && observer.bytes[] == payload[0 .. 20]);
+    packet_free(sniffer.kept);
+
+    static uint pages_taken()
+    {
+        uint n = page_pool_stats(page_category_heap).alloc_count;
+        foreach (i; 0 .. page_pool_num_categories())
+            n += page_pool_stats(cast(ubyte)i).alloc_count;
+        return n;
+    }
+
+    // both are received in a page and acked from another; only new data takes a third, for the endpoint's copy
+    uint[2] pages;
+    trunk.subscribe(&sniffer.received, framed);
+    begin();
+    put(wire, id, iframe_control(0, 0, false), payload[0 .. 20]);
+    foreach (ref n; pages)
+    {
+        rx_line.output.clear();
+        n = pages_taken();
+        rx_line.push(wire[]);
+        n = pages_taken() - n;
+        assert(rx_line.output[4] == sframe_control(SupervisoryFunction.ack, 1));
+        packet_free(sniffer.kept);
+    }
+    assert(observer.frames == 1 && pages == [ 3, 2 ]);
+
+    begin();
+    sniffer.keep = false;
+    sniffer.frames = 0;
+    sniffer.teardown = trunk;
+    put(wire, id, iframe_control(0, 0, false), payload[0 .. 20]);
+    put(wire, id, iframe_control(1, 0, false), payload[20 .. 40]);
+    rx_line.push(wire[]);
+    trunk.unsubscribe(&sniffer.received);
+    assert(sniffer.frames == 1 && observer.frames == 0 && !trunk._subscribed && !trunk._rx_frame && !trunk._rx_offset);
+    bring_up(trunk, endpoint);
+
+    begin();
+    observer.teardown = trunk;
+    put(wire, id, iframe_control(0, 0, false), payload[0 .. 20]);
+    put(wire, id, iframe_control(1, 0, false), payload[20 .. 40]);
+    rx_line.push(wire[]);
+    assert(observer.frames == 1 && !trunk._subscribed && !trunk._rx_frame && !trunk._rx_offset);
+    observer.teardown = null;
+    bring_up(trunk, endpoint);
+    begin();
+    put(wire, id, iframe_control(0, 0, false), payload[0 .. 20]);
+    rx_line.push(wire[0 .. 15]);
+    assert(trunk._rx_frame);
+    trunk.restart();
+    assert(!trunk._rx_frame && !trunk._rx_offset);
+    bring_up(trunk, endpoint);
+    begin();
+    put(wire, id, iframe_control(0, 0, false), payload[0 .. 20]);
+    rx_line.push(wire[]);
+    assert(observer.frames == 1 && observer.bytes[] == payload[0 .. 20]);
 }
 
 
@@ -1660,6 +1929,7 @@ private:
 enum ubyte cpc_flag = 0x14;
 enum cpc_header_size = 7;
 enum cpc_max_payload = 256;
+enum cpc_max_rx_length = 4096 - cpc_header_size;
 enum max_channel_queue = 16;
 
 enum FrameType : ubyte
@@ -1746,7 +2016,6 @@ struct Buffers
     ubyte[16] ucmd = void;
     char[16] secondary_version = 0;
     char[32] app_version = 0;
-    ubyte[4096] rx = void;
 }
 
 struct Message
