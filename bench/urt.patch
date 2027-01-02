@@ -1,0 +1,1391 @@
+diff --git a/src/urt/driver/ethernet.d b/src/urt/driver/ethernet.d
+index 8e27b52b..95c23323 100644
+--- a/src/urt/driver/ethernet.d
++++ b/src/urt/driver/ethernet.d
+@@ -142,13 +142,18 @@ void eth_set_ready_callback(EthReadyCallback cb)
+         eth_hw_set_ready_callback(cb);
+ }
+ 
+-// The vendor's name for the MAC (e.g. "ge1"); null where the platform does not name its MACs.
++// The device name of the MAC, "eth0" where the platform does not name its own.
+ const(char)[] eth_name(ubyte mac)
+ {
++    if (mac >= num_ethernet)
++        return null;
+     static if (__traits(compiles, eth_hw_name(mac)))
+-        return mac < num_ethernet ? eth_hw_name(mac) : null;
++        return eth_hw_name(mac);
+     else
+-        return null;
++    {
++        static assert(num_ethernet <= 1);
++        return "eth0";
++    }
+ }
+ 
+ uint eth_ports(ubyte mac)
+@@ -283,6 +288,25 @@ Result eth_set_link_mode(ref EthPort p, bool autonegotiate, EthSpeed speed, bool
+     }
+ }
+ 
++// The complete forwarding state of a MAC's front ports, one group per port. Group 0 is standalone, to and
++// from the CPU only; ports sharing a group also forward to each other, with learning, and still flood to the CPU.
++Result eth_set_port_groups(ubyte mac, scope const(ubyte)[] groups)
++{
++    static if (num_ethernet == 0)
++        assert(false, "no ethernet MAC on this platform");
++    else
++    {
++        if (mac >= num_ethernet || groups.length != eth_hw_ports(mac))
++            return InternalResult.invalid_parameter;
++        if (groups.length < 2)
++            return InternalResult.unsupported;
++        static if (__traits(compiles, eth_hw_set_port_groups(mac, groups)))
++            return eth_hw_set_port_groups(mac, groups) ? Result.success : InternalResult.failed;
++        else
++            return InternalResult.unsupported;
++    }
++}
++
+ // Deliver queued frames and link events of every port on the MAC in caller context; returns true
+ // when work remains after budget callbacks, false for a MAC with no port open.
+ bool eth_service(ubyte mac, size_t budget = 32)
+diff --git a/src/urt/driver/ipq4018/datapath.d b/src/urt/driver/ipq4018/datapath.d
+index 94b73157..14704fca 100644
+--- a/src/urt/driver/ipq4018/datapath.d
++++ b/src/urt/driver/ipq4018/datapath.d
+@@ -2,6 +2,7 @@ module urt.driver.ipq4018.datapath;
+ 
+ import urt.driver.dma;
+ import urt.driver.ethernet : EthReadyCallback, eth_max_frame;
++import urt.driver.ipq4018.ess : ess_init;
+ import urt.driver.irq : irq_handler_set, irq_line_enable, irq_line_set_priority;
+ import urt.driver.qualcomm.dma : barrier;
+ import urt.driver.qualcomm.timer : GenericTimer;
+@@ -10,38 +11,19 @@ import core.volatile : volatileLoad, volatileStore;
+ 
+ nothrow @nogc:
+ 
+-void set_egress_ports(uint ports)
+-{
+-    _tx_destination = (ports & 0x7f) << tx_port_shift;
+-}
+-
+ void set_rx_ready(EthReadyCallback callback)
+ {
+     _ready = callback;
+ }
+ 
+-alias ConfigureSwitch = bool function() nothrow @nogc;
+-
+-void set_calibrated_switch(ConfigureSwitch configure)
+-{
+-    _configure_switch = configure;
+-}
+-
+-bool switch_calibrated() => _configure_switch !is null;
+-
+-bool start_dma(const ref GenericTimer)
++void signal_ready()
+ {
+-    if (!_configure_switch)
+-        return false;
+-    if (start_calibrated())
+-        return true;
+-    // A base may already have been latched. Require a fresh ESS reset and
+-    // calibration before another open can enter this sequence.
+-    _configure_switch = null;
+-    return false;
++    if (_ready)
++        _ready();
+ }
+ 
+-private bool start_calibrated()
++// Needs the ESS fresh out of reset: a ring base that is already latched refuses the start.
++bool start_dma()
+ {
+     foreach (queue; 0 .. 16)
+         if (dma_read(tx_ring_base + queue * 4))
+@@ -71,7 +53,7 @@ private bool start_calibrated()
+     dma_write(0x408, 0);
+     barrier();
+     dma_write(0x400, dma_read(0x400) | (1 << 16));
+-    if (!_configure_switch())
++    if (!ess_init())
+         return false;
+     _rx_tail = rx_consumer();
+     if (_rx_tail >= rx_count || (dma_read(misc_irq_status) & 0x1f00))
+@@ -92,7 +74,7 @@ private bool start_calibrated()
+     return true;
+ }
+ 
+-size_t poll_rx(scope ubyte[] frame, out bool consumed, out bool)
++size_t poll_rx(scope ubyte[] frame, out uint port, out bool consumed, out bool)
+ {
+     dma_write(rx_irq_status, 1u);
+     const consumer = rx_consumer();
+@@ -109,6 +91,8 @@ size_t poll_rx(scope ubyte[] frame, out bool consumed, out bool)
+         return 0;
+ 
+     consumed = true;
++    if (valid)
++        port = rrd_port(buffer);
+     size_t received;
+     if (valid && count == 1 && length >= 14 && length <= eth_max_frame && length <= frame.length && rx_header_bytes + length <= buffer.length)
+     {
+@@ -124,9 +108,7 @@ size_t poll_rx(scope ubyte[] frame, out bool consumed, out bool)
+     return received;
+ }
+ 
+-bool tx_stalled(const ref GenericTimer) => false;
+-
+-bool transmit(const ref GenericTimer, uint, scope const(ubyte)[] frame)
++bool transmit(const ref GenericTimer, uint port, scope const(ubyte)[] frame)
+ {
+     const indices = dma_read(tx_index);
+     const consumer = indices >> 16;
+@@ -140,7 +122,7 @@ bool transmit(const ref GenericTimer, uint, scope const(ubyte)[] frame)
+     const length = frame.length < 60 ? 60 : frame.length;
+     buffer[frame.length .. length] = 0;
+     dma_prepare_tx(buffer.ptr, length);
+-    _tx_ring[head] = TxDescriptor(cast(ushort)length, 0, tx_eop, dma_address(buffer.ptr), _tx_destination);
++    _tx_ring[head] = TxDescriptor(cast(ushort)length, 0, tx_eop, dma_address(buffer.ptr), 1u << (tx_port_shift + port));
+     barrier();
+     dma_write(tx_software_consumer, consumer);
+     dma_write(tx_index, (indices & 0xffff_0000) | next);
+@@ -182,8 +164,7 @@ __gshared TxDescriptor* _tx_ring;
+ __gshared uint* _rx_ring;
+ __gshared ubyte[buffer_bytes]* _buffers;
+ __gshared EthReadyCallback _ready;
+-__gshared ConfigureSwitch _configure_switch;
+-__gshared uint _rx_tail, _tx_destination;
++__gshared uint _rx_tail;
+ 
+ uint dma_read(uint reg) => volatileLoad(cast(uint*)(dma_base + reg));
+ 
+@@ -198,6 +179,7 @@ uint dma_address(const void* pointer) => cast(uint)pointer;
+ ushort rrd(const(ubyte)[] buffer, uint word) => volatileLoad(cast(ushort*)buffer.ptr + word);
+ bool rrd_valid(const(ubyte)[] buffer) => (rrd(buffer, 7) & 0x8000) != 0;
+ uint rrd_count(const(ubyte)[] buffer) => rrd(buffer, 1) & 0xf;
++uint rrd_port(const(ubyte)[] buffer) => (rrd(buffer, 1) >> 12) & 7;
+ uint rrd_length(const(ubyte)[] buffer) => rrd(buffer, 6) & 0x3fff;
+ void rrd_clear(ubyte[] buffer) => volatileStore(cast(ushort*)buffer.ptr + 7, cast(ushort)0);
+ 
+@@ -206,8 +188,7 @@ uint rx_consumer() => (dma_read(rx_index) >> 16) & 0xfff;
+ void rx_interrupt(uint)
+ {
+     dma_write(rx_irq_status, 1u);
+-    if (_ready)
+-        _ready();
++    signal_ready();
+ }
+ 
+ void reset_dma_interrupts()
+diff --git a/src/urt/driver/ipq4018/ess.d b/src/urt/driver/ipq4018/ess.d
+index d6b85207..64eee638 100644
+--- a/src/urt/driver/ipq4018/ess.d
++++ b/src/urt/driver/ipq4018/ess.d
+@@ -1,24 +1,136 @@
+ module urt.driver.ipq4018.ess;
+ 
++import urt.driver.ethernet : EthLinkInfo, EthSpeed;
++import urt.driver.qualcomm.ethernet : num_front_ports;
++import urt.driver.timer : mtime_freq_hz, mtime_read;
++
+ import core.volatile : volatileLoad, volatileStore;
+ 
+ nothrow @nogc:
+ 
+-enum uint mac_enable = (1u << 2) | (1u << 3);
+-enum uint mac_auto = 1u << 9;
+-enum uint mac_link_up = 1u << 8;
+-enum uint mac_full_duplex = 1u << 6;
+-enum uint mac_speed_mask = 3;
++bool ess_init()
++{
++    // RouterBOOT allocates the switch queues after the ring bases load.
++    write(port_status, cpu_mac);
++    foreach (port; 0 .. num_ports)
++    {
++        write(hol_ctrl0 + 8 * port, port == cpu_port || port == 5 ? 0x1e44_4444 : 0x1e00_4444);
++        write(hol_ctrl1 + 8 * port, 0x1c6);
++    }
++    immutable start = mtime_read();
++    while (mtime_read() - start < mtime_freq_hz / 1000) {}
++    write(port_status, cpu_mac | mac_enable);
++    update(module_en, 0, mib_enable);
+ 
+-uint mac_status_register(uint switch_port) pure => 0x7c + switch_port * 4;
++    foreach (port; 0 .. num_ports)
++        update(port_lookup + lookup_stride * port, lookup_state, 0);
++    if (!address_table(atu_flush))
++        return false;
++    // Frames to the reserved bridge addresses, 01-80-C2-00-00-00 to -0F, are redirected to the CPU.
++    foreach (last; 0 .. 16)
++    {
++        write(reserved_table + 16 * last, 0xc200_0000 | last);
++        write(reserved_table + 16 * last + 4, reserved_redirect | (1 << (reserved_ports_shift + cpu_port)) | 0x0180);
++        write(reserved_table + 16 * last + 8, reserved_valid);
++    }
++    update(fw_ctrl0, 0, cpu_port_enable);
++    write(fw_ctrl1, all_ports * 0x0101_0101);
++    update(port_lookup, lookup_fields, front_ports | lookup_forward);
++    foreach (port; 0 .. num_front_ports)
++    {
++        ess_set_peers(port, 0, false);
++        update(port_status + 4 * ess_port(port), 0, mac_auto | mac_enable);
++    }
++    return true;
++}
+ 
+-uint ess_read(uint offset) => volatileLoad(cast(uint*)(ess_base + offset));
++void ess_set_peers(uint port, uint peers, bool learn)
++{
++    update(port_lookup + lookup_stride * ess_port(port), lookup_fields, (1 << cpu_port) | peers | lookup_forward | (learn ? lookup_learn : 0));
++}
+ 
+-void ess_write(uint offset, uint value)
++bool ess_flush_addresses(uint ports)
+ {
+-    volatileStore(cast(uint*)(ess_base + offset), value);
++    foreach (port; 0 .. num_ports)
++    {
++        if ((ports & (1u << port)) && !address_table(atu_flush_port | atu_port_enable | (port << atu_port_shift)))
++            return false;
++    }
++    return true;
++}
++
++bool ess_port_link(uint port, out EthLinkInfo info)
++{
++    immutable status = read(port_status + 4 * ess_port(port));
++    immutable speed = status & mac_speed;
++    if (!(status & mac_link_up) || speed > EthSpeed.s1000m)
++        return false;
++    info = EthLinkInfo(cast(EthSpeed)speed, (status & mac_full_duplex) != 0);
++    return true;
+ }
+ 
++// The hAP ac2 wires its jacks in reverse: ether1 is ESS port 5. The mapping is its own inverse.
++uint ess_port(uint front)
++    => num_front_ports - front;
++
+ private:
+ 
+-enum uint ess_base = 0x0c00_0000;
++enum size_t ess_base = 0x0c00_0000;
++
++enum uint num_ports = num_front_ports + 1, cpu_port = 0;
++enum uint all_ports = (1 << num_ports) - 1, front_ports = all_ports & ~(1 << cpu_port);
++
++enum uint module_en = 0x30, mib_enable = 1;
++
++enum uint port_status = 0x7c;
++enum uint mac_speed = 3, mac_enable = 3 << 2, mac_flow = 3 << 4, mac_full_duplex = 1 << 6, mac_link_up = 1 << 8, mac_auto = 1 << 9;
++enum uint cpu_mac = EthSpeed.s1000m | mac_flow | mac_full_duplex;
++
++enum uint atu_func = 0x60c, atu_busy = 1u << 31;
++enum uint atu_flush = 1, atu_flush_port = 5, atu_port_enable = 1 << 14, atu_port_shift = 8;
++
++enum uint fw_ctrl0 = 0x620, cpu_port_enable = 1 << 10;
++
++// Flood destinations of unknown unicast, unknown multicast, broadcast and IGMP, a byte each.
++enum uint fw_ctrl1 = 0x624;
++
++enum uint port_lookup = 0x660, lookup_stride = 12;
++enum uint lookup_members = 0x7f, lookup_vlan_mode = 3 << 8, lookup_state = 7 << 16, lookup_forward = 4 << 16, lookup_learn = 1 << 20;
++enum uint lookup_fields = lookup_members | lookup_vlan_mode | lookup_state | lookup_learn;
++
++enum uint hol_ctrl0 = 0x970, hol_ctrl1 = 0x974;
++
++enum uint reserved_table = 0x3c000, reserved_redirect = 1 << 30, reserved_ports_shift = 16, reserved_valid = 1;
++
++bool address_table(uint command)
++{
++    if (!address_table_idle())
++        return false;
++    write(atu_func, atu_busy | command);
++    return address_table_idle();
++}
++
++pragma(inline, false)
++bool address_table_idle()
++{
++    immutable start = mtime_read();
++    while (read(atu_func) & atu_busy)
++        if (mtime_read() - start >= mtime_freq_hz / 100)
++            return false;
++    return true;
++}
++
++uint read(uint offset) => volatileLoad(cast(uint*)(ess_base + offset));
++
++void write(uint offset, uint value)
++{
++    volatileStore(cast(uint*)(ess_base + offset), value);
++}
++
++void update(uint offset, uint mask, uint value)
++{
++    immutable current = read(offset);
++    immutable next = (current & ~mask) | value;
++    if (next != current)
++        write(offset, next);
++}
+diff --git a/src/urt/driver/ipq4018/ports.d b/src/urt/driver/ipq4018/ports.d
+new file mode 100644
+index 00000000..dbabd7ae
+--- /dev/null
++++ b/src/urt/driver/ipq4018/ports.d
+@@ -0,0 +1,70 @@
++module urt.driver.ipq4018.ports;
++
++import urt.driver.ethernet : EthLinkInfo;
++import urt.driver.ipq4018.datapath : signal_ready, start_dma;
++import urt.driver.ipq4018.ess : ess_port, ess_port_link;
++import urt.driver.ipq4018.psgmii : Calibration, calibration_restart;
++import urt.driver.qualcomm.ethernet : SwitchStart;
++import urt.driver.qualcomm.timer : GenericTimer;
++import urt.driver.timer : mtime_read, oneshot_set, TimerRequest;
++
++public import urt.driver.ipq4018.datapath : poll_rx, set_rx_ready, transmit;
++public import urt.driver.ipq4018.ess : flush_addresses = ess_flush_addresses, set_port_peers = ess_set_peers;
++
++nothrow @nogc:
++
++alias switch_port = ess_port;
++alias front_port = ess_port;
++
++SwitchStart switch_start(const ref GenericTimer)
++{
++    final switch (_stage)
++    {
++    case Stage.idle:
++        return calibrate(0);
++    case Stage.calibrating:
++        return SwitchStart.pending;
++    case Stage.calibrated:
++        _stage = Stage.idle;
++        return start_dma() ? SwitchStart.running : calibrate(calibration_restart);
++    }
++}
++
++bool port_link(const ref GenericTimer, uint port, out EthLinkInfo info, out bool)
++    => ess_port_link(port, info);
++
++private:
++
++enum uint psgmii_phy = 5;
++
++enum Stage : ubyte
++{
++    idle,
++    calibrating,
++    calibrated,
++}
++
++__gshared Calibration _calibration;
++__gshared TimerRequest _step;
++__gshared Stage _stage;
++
++SwitchStart calibrate(uint delay_ms)
++{
++    _calibration = Calibration.init;
++    _stage = Stage.calibrating;
++    if (oneshot_set(_step, mtime_read() + delay_ms * 1_000_000UL, &step))
++        return SwitchStart.pending;
++    _stage = Stage.idle;
++    return SwitchStart.failed;
++}
++
++// Runs in the timer interrupt.
++void step(void*)
++{
++    const timer = GenericTimer.from_cpu();
++    immutable delay_ms = _calibration.advance(timer, psgmii_phy);
++    if (delay_ms && oneshot_set(_step, mtime_read() + delay_ms * 1_000_000UL, &step))
++        return;
++    _stage = delay_ms ? Stage.idle : Stage.calibrated;
++    signal_ready();
++}
+diff --git a/src/urt/driver/ipq4018/psgmii.d b/src/urt/driver/ipq4018/psgmii.d
+index 1d83e63b..e47b2195 100644
+--- a/src/urt/driver/ipq4018/psgmii.d
++++ b/src/urt/driver/ipq4018/psgmii.d
+@@ -5,18 +5,19 @@ import urt.driver.qualcomm.timer : GenericTimer;
+ 
+ nothrow @nogc:
+ 
+-// advance() returns a timer delay in milliseconds, or zero once both PLLs
+-// have locked and the external PHYs can carry traffic.
++enum uint calibration_restart = 1000;
++
+ struct Calibration
+ {
+     nothrow @nogc:
+ 
+     uint advance(const ref GenericTimer timer, uint phy)
+     {
+-        enum uint clock = 0x0181_2010, reset = 0x0181_2008;
++        enum uint clock = 0x0181_2010, reset = 0x0181_2008, tcsr_ess_interface = 0x0195_3000;
+         final switch (step)
+         {
+         case Step.start:
++            write(tcsr_ess_interface, 0); // All five PHYs use PSGMII.
+             write(clock, read(clock) | 1);
+             deadline = timer.read() + timer.ticks_at(100_000_000);
+             step = Step.clock;
+@@ -135,7 +136,7 @@ private:
+         if (timer.read() < limit)
+             return delay;
+         this = Calibration.init;
+-        return 1000;
++        return calibration_restart;
+     }
+ }
+ 
+diff --git a/src/urt/driver/ipq6010/datapath.d b/src/urt/driver/ipq6010/datapath.d
+index 20a908d9..9327cab3 100644
+--- a/src/urt/driver/ipq6010/datapath.d
++++ b/src/urt/driver/ipq6010/datapath.d
+@@ -1,7 +1,7 @@
+ module urt.driver.ipq6010.datapath;
+ 
+ import urt.driver.dma;
+-import urt.driver.ethernet : EthReadyCallback;
++import urt.driver.ethernet : EthReadyCallback, EthSpeed;
+ import urt.driver.irq : irq_handler_set, irq_line_enable, irq_line_set_priority;
+ import urt.driver.qualcomm.timer : GenericTimer;
+ import urt.driver.ipq6010.edma : Descriptor, prepare_rx, prepare_tx, completed_rx, metadata_size;
+@@ -15,6 +15,20 @@ void set_rx_ready(EthReadyCallback callback)
+     rx_ready = callback;
+ }
+ 
++// A port's MAC takes its receive and transmit clocks from the 125 MHz PSGMII lane, divided to 25 MHz at 100 Mb/s and 2.5 MHz at 10.
++void set_port_clocks(uint port, EthSpeed speed)
++{
++    foreach (direction; 0 .. 2)
++    {
++        immutable source = port_clock + 0x10 * (port - 1) + 8 * direction;
++        immutable divider = port_clock_divider + 0x10 * (port - 1) + 4 * direction;
++        gcc_write(source + 4, (gcc_read(source + 4) & ~clock_select) | (speed == EthSpeed.s1000m ? lane_div_1 : lane_div_5));
++        gcc_write(divider, (gcc_read(divider) & ~0xf) | (speed == EthSpeed.s10m ? 9 : 0));
++        gcc_write(source, gcc_read(source) | clock_update);
++    }
++    barrier();
++}
++
+ bool start_dma(const ref GenericTimer timer)
+ {
+     if ((!dma && !allocate_rings()) || !timer.frequency || !enable_clocks(timer))
+@@ -74,7 +88,7 @@ bool start_dma(const ref GenericTimer timer)
+     return false;
+ }
+ 
+-size_t poll_rx(scope ubyte[] frame, out bool consumed, out bool restart)
++size_t poll_rx(scope ubyte[] frame, out uint port, out bool consumed, out bool restart)
+ {
+     immutable index = read(rx_ring + consumer) & rx_mask;
+     if (index == (read(rx_ring + producer) & rx_mask))
+@@ -110,7 +124,6 @@ size_t poll_rx(scope ubyte[] frame, out bool consumed, out bool restart)
+             source_written |= volatileLoad(&buffer[i]) != 0;
+         if (volatileLoad(preheader) == expected && source_written)
+         {
+-            uint port;
+             size_t received;
+             if (completed_rx(desc, buffer, expected, port, received) && received <= frame.length)
+             {
+@@ -134,10 +147,16 @@ bool tx_stalled(const ref GenericTimer timer)
+     return tx_in_flight && timer.read() - tx_started >= timer.ticks_at(100_000_000);
+ }
+ 
++// TODO: every frame shares one buffer, so a frame waits for the one before it; give each ring slot its own.
+ bool transmit(const ref GenericTimer timer, uint port, scope const(ubyte)[] frame)
+ {
+-    if (tx_in_flight)
++    immutable limit = timer.ticks_at(1_000_000);
++    while (tx_in_flight)
++    {
+         poll_tx();
++        if (timer.read() - tx_started >= limit)
++            break;
++    }
+     if (tx_in_flight)
+         return false;
+ 
+@@ -238,6 +257,10 @@ enum uint reset_control = 0x68014, edma_reset = 0x0030_0000;
+ enum uint branch_enable = 1, branch_off = 1u << 31;
+ enum uint port_control = 4, port_pad = 1, port_enable = 2;
+ 
++// Port clocks from Linux gcc-ipq6018.c and ipq6018_speed_clock_set in the QSDK U-Boot.
++enum uint port_clock = 0x68020, port_clock_divider = 0x68400;
++enum uint clock_select = 0x71f, lane_div_1 = 0x101, lane_div_5 = 0x109, clock_update = 1;
++
+ // Gate dependencies from OpenWrt ipq6018-ess.dtsi and Linux gcc-ipq6018.c.
+ // RouterBOOT has already supplied the parent clocks for its Ethernet transfer.
+ enum uint[] clock_branches = [
+diff --git a/src/urt/driver/ipq6010/edma.d b/src/urt/driver/ipq6010/edma.d
+index 281d456b..89ff3435 100644
+--- a/src/urt/driver/ipq6010/edma.d
++++ b/src/urt/driver/ipq6010/edma.d
+@@ -21,17 +21,12 @@ static assert(Descriptor.flags.offsetof == 4);
+ // The caller owns this DMA buffer and holds it until TX completion.
+ bool prepare_tx(ref Descriptor descriptor, scope ubyte[] buffer, uint address, uint port, scope const(ubyte)[] frame)
+ {
+-    if (port > 5 || frame.length < 14 || frame.length > max_frame_size || buffer.length < metadata_size + frame.length || !address)
++    if (port < 1 || port > 5 || frame.length < 14 || frame.length > max_frame_size || buffer.length < metadata_size + frame.length || !address)
+         return false;
+ 
+     prepare_preheader(buffer, address);
+-    if (port == 0)
+-        buffer[5] = physical_port >> 8; // Inject at CPU ingress for switch forwarding.
+-    else
+-    {
+-        buffer[6] = cast(ubyte)port;
+-        buffer[7] = physical_port >> 8;
+-    }
++    buffer[6] = cast(ubyte)port;
++    buffer[7] = physical_port >> 8;
+     foreach (i, byte_value; frame)
+         buffer[metadata_size + i] = byte_value;
+     descriptor.address = address;
+@@ -106,8 +101,7 @@ unittest
+     assert(buffer[0 .. 8] == [0, 0x40, 0x12, 1, 0, 0, 5, 0x20]);
+     assert(buffer[32 .. 46] == frame[]);
+     assert(descriptor.flags == 0x2020_000e);
+-    assert(prepare_tx(descriptor, buffer[], address, 0, frame[]));
+-    assert(buffer[4 .. 8] == [0, 0x20, 0, 0]);
++    assert(!prepare_tx(descriptor, buffer[], address, 0, frame[]));
+     assert(!prepare_tx(descriptor, buffer[], address, 6, frame[]));
+     assert(!prepare_tx(descriptor, buffer[0 .. 44], address, 5, frame[]));
+ 
+diff --git a/src/urt/driver/ipq6010/ports.d b/src/urt/driver/ipq6010/ports.d
+new file mode 100644
+index 00000000..c0928693
+--- /dev/null
++++ b/src/urt/driver/ipq6010/ports.d
+@@ -0,0 +1,65 @@
++module urt.driver.ipq6010.ports;
++
++import urt.driver.ethernet : EthLinkInfo, EthSpeed;
++import urt.driver.ipq6010.datapath : start_dma;
++import urt.driver.ipq6010.mdio : mdio_clock_running, mdio_read;
++import urt.driver.ipq6010.ppe : ppe_init;
++import urt.driver.qualcomm.ethernet : num_front_ports, SwitchStart;
++import urt.driver.qualcomm.timer : GenericTimer;
++
++public import urt.driver.ipq6010.datapath : poll_rx, set_rx_ready, transmit, tx_stalled;
++public import urt.driver.ipq6010.ppe : flush_addresses = ppe_flush_addresses, front_port = ppe_port, set_port_domain = ppe_set_domain, set_port_mac = ppe_set_mac, set_port_peers = ppe_set_peers, switch_port = ppe_port;
++
++nothrow @nogc:
++
++SwitchStart switch_start(const ref GenericTimer timer)
++    => start_dma(timer) && (_switch_ready || switch_init(timer)) ? SwitchStart.running : SwitchStart.failed;
++
++// BMSR's link bit latches low: the first read tells whether the link dropped since the last sample, the second is the live state.
++bool port_link(const ref GenericTimer timer, uint port, out EthLinkInfo info, out bool lost)
++{
++    enum ushort link_status = 1 << 2, resolved = 1 << 11, full_duplex = 1 << 13;
++    immutable phy = _phy_base + switch_port(port) - 1;
++    ushort latched, bmsr, status;
++    if (!mdio_read(timer, phy, 1, latched) || !mdio_read(timer, phy, 1, bmsr) || bmsr == ushort.max || !(bmsr & link_status))
++        return false;
++    if (!mdio_read(timer, phy, 0x11, status) || status == ushort.max || !(status & resolved) || (status >> 14) > EthSpeed.s1000m)
++        return false;
++    lost = !(latched & link_status);
++    info = EthLinkInfo(cast(EthSpeed)(status >> 14), (status & full_duplex) != 0);
++    return true;
++}
++
++private:
++
++__gshared ubyte _phy_base;
++__gshared bool _switch_ready;
++
++bool switch_init(const ref GenericTimer timer)
++{
++    if (!find_qca8075(timer))
++        return false;
++    ppe_init();
++    _switch_ready = true;
++    return true;
++}
++
++bool find_qca8075(const ref GenericTimer timer)
++{
++    if (!mdio_clock_running())
++        return false;
++    uint consecutive;
++    foreach (phy; 0u .. 32u)
++    {
++        ushort high, low;
++        if (!mdio_read(timer, phy, 2, high) || !mdio_read(timer, phy, 3, low))
++            return false;
++        consecutive = ((cast(uint)high << 16) | low) == 0x004d_d0b1 ? consecutive + 1 : 0;
++        if (consecutive == num_front_ports)
++        {
++            _phy_base = cast(ubyte)(phy + 1 - num_front_ports);
++            return true;
++        }
++    }
++    return false;
++}
+diff --git a/src/urt/driver/ipq6010/ppe.d b/src/urt/driver/ipq6010/ppe.d
+new file mode 100644
+index 00000000..73daed76
+--- /dev/null
++++ b/src/urt/driver/ipq6010/ppe.d
+@@ -0,0 +1,147 @@
++module urt.driver.ipq6010.ppe;
++
++import urt.driver.ethernet : EthLinkInfo;
++import urt.driver.ipq6010.datapath : set_port_clocks;
++import urt.driver.qualcomm.ethernet : num_front_ports;
++
++import core.volatile : volatileLoad, volatileStore;
++
++nothrow @nogc:
++
++void ppe_init()
++{
++    // Frames to the reserved bridge addresses, 01-80-C2-00-00-00 to -0F, are redirected to the CPU.
++    foreach (last; 0 .. 16)
++    {
++        write(rfdb_tbl + 8 * last, 0xc200_0000 | last);
++        write(rfdb_tbl + 8 * last + 4, rfdb_valid | 0x0180);
++    }
++    write(app_ctrl, app_valid | app_rfdb | (0xffff << app_rfdb_shift));
++    write(app_ctrl + 4, 0);
++    write(app_ctrl + 8, app_ports | (front_ports << app_ports_shift) | app_bypass_stp | app_redirect);
++    update(l2_global_conf, 0, learning_enable | ageing_enable);
++    foreach (port; 0 .. num_front_ports + 1)
++        update(cst_state + 4 * port, stp_state, stp_forwarding);
++    update(port_bridge_ctrl, bridge_learning | bridge_isolation | bridge_tx, (all_ports << 8) | bridge_tx);
++    foreach (port; 0 .. num_front_ports)
++        ppe_set_domain(port, 0);
++    foreach (port; 0 .. num_front_ports)
++    {
++        ppe_set_mac(port, false, EthLinkInfo.init);
++        ppe_set_peers(port, 0, false);
++    }
++}
++
++void ppe_set_peers(uint port, uint peers, bool learn)
++{
++    update(port_bridge_ctrl + 4 * ppe_port(port), bridge_learning | bridge_isolation | bridge_tx, (learn ? learning : 0) | (members(port, peers) << 8) | bridge_tx);
++}
++
++void ppe_set_domain(uint port, uint peers)
++{
++    uint first = port;
++    foreach_reverse (other; 0 .. port)
++    {
++        if (peers & (1u << ppe_port(other)))
++            first = other;
++    }
++    immutable entry = vsi_tbl + 0x10 * (first_vsi + first);
++    immutable ports = members(port, peers) * 0x0101_0101;
++    immutable current = read(entry + 4);
++    immutable control = (current & ~learning) | (peers ? learning : 0);
++    if (read(entry) != ports || control != current)
++    {
++        write(entry, ports);
++        write(entry + 4, control);
++    }
++    set_port_vsi(ppe_port(port), first_vsi + first);
++}
++
++bool ppe_flush_addresses(uint)
++{
++    write(fdb_op_data, 0);
++    write(fdb_op_data + 4, fdb_entry_valid | fdb_lookup_valid);
++    write(fdb_op_data + 8, fdb_port_destination | fdb_hit_age);
++    write(fdb_op, fdb_flush | fdb_all_hash_blocks);
++    // The operation has no busy bit; qca-ssdk reads the result entry back before the status.
++    foreach (i; 0 .. 3)
++        read(fdb_rd_op_result_data + 4 * i);
++    return ((read(fdb_op_result) >> fdb_result_count_shift) & fdb_result_count) <= fdb_fifo_depth;
++}
++
++void ppe_set_mac(uint port, bool up, const ref EthLinkInfo info)
++{
++    immutable gmac = mac_base + 0x200 * (ppe_port(port) - 1);
++    if (up)
++    {
++        set_port_clocks(ppe_port(port), info.speed);
++        update(gmac + mac_speed, mac_speed_mask, info.speed);
++    }
++    update(gmac, mac_enable | mac_duplex, up ? mac_enable | (info.full_duplex ? mac_duplex : 0) : 0);
++}
++
++// The hAP ax2 wires its jacks in reverse: ether1 is PPE port 5. The mapping is its own inverse.
++uint ppe_port(uint front)
++    => num_front_ports - front;
++
++private:
++
++enum size_t ppe_base = 0x3a00_0000;
++
++enum uint mac_base = 0x001000, mac_speed = 4;
++enum uint mac_enable = 3, mac_duplex = 1 << 4, mac_speed_mask = 3;
++
++enum uint fdb_op = 0x060008, fdb_op_result = 0x060020, fdb_rd_op_result_data = 0x060200, fdb_op_data = 0x060230;
++enum uint fdb_flush = 4 << 5, fdb_all_hash_blocks = 3 << 8;
++enum uint fdb_result_count_shift = 5, fdb_result_count = 0xf, fdb_fifo_depth = 8;
++enum uint fdb_entry_valid = 1 << 16, fdb_lookup_valid = 1 << 17;
++enum uint fdb_port_destination = 2 << 3, fdb_hit_age = 2 << 9;
++
++enum uint rfdb_tbl = 0x061000, rfdb_valid = 1 << 16;
++enum uint app_ctrl = 0x061400, app_valid = 1 << 0, app_rfdb = 1 << 1, app_rfdb_shift = 2;
++enum uint app_ports = 1 << 2, app_ports_shift = 3, app_bypass_stp = 1 << 12, app_redirect = 3 << 15;
++enum uint l2_global_conf = 0x060038, learning_enable = 1 << 6, ageing_enable = 1 << 7;
++enum uint cst_state = 0x060100, stp_state = 3, stp_forwarding = 3;
++enum uint port_bridge_ctrl = 0x060300;
++enum uint bridge_learning = 0x3f, bridge_isolation = 0xff << 8, bridge_tx = 1 << 16;
++
++// New address and station move learning, at the same bits of a VSI's second word and PORT_BRIDGE_CTRL.
++enum uint learning = (1 << 0) | (1 << 3);
++
++// RouterBOOT keeps VSIs 2 to 5; front port n owns VSI first_vsi + n, and a group uses its lowest port's.
++enum uint vsi_tbl = 0x061800, first_vsi = 6;
++enum uint l3_vp_port_tbl = 0x201000, vp_vsi_valid = 1 << 9, vp_vsi = 0x1f << 10;
++
++enum uint cpu_mask = 1, all_ports = (1 << (num_front_ports + 1)) - 1, front_ports = all_ports & ~cpu_mask;
++
++uint members(uint port, uint peers)
++    => cpu_mask | (1u << ppe_port(port)) | peers;
++
++void set_port_vsi(uint port, uint vsi)
++{
++    immutable entry = l3_vp_port_tbl + 0x10 * port;
++    immutable first = read(entry);
++    immutable second = read(entry + 4);
++    immutable last = read(entry + 8);
++    immutable next = (second & ~(vp_vsi_valid | vp_vsi)) | vp_vsi_valid | (vsi << 10);
++    if (next == second)
++        return;
++    write(entry, first);
++    write(entry + 4, next);
++    write(entry + 8, last);
++}
++
++uint read(uint offset) => volatileLoad(cast(uint*)(ppe_base + offset));
++
++void write(uint offset, uint value)
++{
++    volatileStore(cast(uint*)(ppe_base + offset), value);
++}
++
++void update(uint offset, uint mask, uint value)
++{
++    immutable current = read(offset);
++    immutable next = (current & ~mask) | value;
++    if (next != current)
++        write(offset, next);
++}
+diff --git a/src/urt/driver/mt7621/ethernet.d b/src/urt/driver/mt7621/ethernet.d
+index c01d4d08..75d7523a 100644
+--- a/src/urt/driver/mt7621/ethernet.d
++++ b/src/urt/driver/mt7621/ethernet.d
+@@ -21,7 +21,7 @@ enum bool has_eth_tx_checksum = false;
+ enum uint num_front_ports = 5;
+ 
+ const(char)[] eth_hw_name(uint mac)
+-    => mac == 0 ? "ge1" : "ge2";
++    => mac == 0 ? "switch0" : "ge2";
+ 
+ uint eth_hw_ports(uint mac)
+     => mac == 0 ? num_front_ports : 1;
+@@ -212,6 +212,14 @@ bool eth_hw_get_link(uint mac, uint port, ref EthLinkInfo info)
+ bool eth_hw_set_link_mode(uint mac, uint port, bool autonegotiate, EthSpeed speed, bool full_duplex)
+     => false;
+ 
++bool eth_hw_set_port_groups(uint mac, scope const(ubyte)[] groups)
++{
++    if (!_ready)
++        return false;
++    _groups[] = groups[];
++    return switch_apply();
++}
++
+ void eth_hw_set_ready_callback(EthReadyCallback cb)
+ {
+     _ready_callback = cb;
+@@ -431,13 +439,57 @@ enum uint mt7530_top_sig_ctrl = 0x7808;
+ enum uint top_sig_ctrl_normal = (1 << 17) | (1 << 16);
+ enum uint switch_ports = (1 << num_front_ports) - 1;
+ enum uint mfc_flood_cpu    = (1 << cpu_port) << 24 | (1 << cpu_port) << 16 | (1 << cpu_port) << 8;
++enum uint mfc_flood_front  = switch_ports << 24 | switch_ports << 16 | switch_ports << 8;
++enum uint mfc_cpu_mask     = (1 << 7) | (7 << 4);
++enum uint mfc_cpu_trap     = (1 << 7) | (cpu_port << 4);
++// BPC: BPDU (:00) in the low half, PAE in the high. RGAC1: :01 low, :02 high. RGAC2: :03 low, :0E high.
++enum uint mt7530_bpc       = 0x24;
++enum uint mt7530_rgac1     = 0x28;
++enum uint mt7530_rgac2     = 0x2C;
++enum uint trap_cpu_only    = 6;
++enum uint trap_bpdu_mask   = (7 << 6) | 7;
++enum uint trap_low_mask    = (1 << 9) | trap_bpdu_mask;
++enum uint trap_low         = (1 << 9) | trap_cpu_only;
++enum uint trap_high_mask   = (1 << 25) | (7 << 22) | (7 << 16);
++enum uint trap_high        = (1 << 25) | (trap_cpu_only << 16);
++// The reserved addresses with no trap (:04 to :0D and :0F) are static entries for the CPU port alone.
++enum uint reserved_untrapped = 0xBFF0;
++enum uint mt7530_ata1      = 0x74;
++enum uint mt7530_ata2      = 0x78;
++enum uint mt7530_atwd      = 0x7C;
++enum uint ata2_ivl         = 1 << 15;
++enum uint atwd_static      = (0xFF << 24) | (3 << 2);
++enum uint mt7530_atc       = 0x80;
++enum uint atc_busy         = 1 << 15;
++enum uint atc_write        = 1;
++enum uint atc_flush        = 2;
++enum uint atc_flush_learned = (4 << 8) | atc_flush;
++enum uint mt7530_vtcr      = 0x90;
++enum uint vtcr_busy        = 1u << 31;
++enum uint vtcr_invalid     = 1 << 16;
++enum uint vtcr_write_vid0  = 1 << 12;
++enum uint mt7530_vawd1     = 0x94;
++enum uint bridge_fid       = 1;
++enum uint vawd1_ivl        = 1 << 30;
++enum uint vawd1_eg_consistent = 1 << 29;
++enum uint vawd1_all_ports  = 0xFF << 16;
++enum uint vawd1_valid      = 1;
++enum uint ssp_forwarding   = 3 << (bridge_fid * 2);
+ enum uint pcr_matrix_mask  = 0xFF << 16;
++enum uint pcr_vlan_mask    = 3;
+ enum uint pcr_fallback     = 1;
+ enum uint psc_sa_dis       = 1 << 4;
++// RouterBOOT enables the MAC of the port it boots through and leaves the others off.
++enum uint pmcr_front       = (1 << 18) | (1 << 16) | (1 << 14) | (1 << 13) | (1 << 9) | (1 << 8) | (1 << 5) | (1 << 4);
+ enum uint pvc_spec_tag     = 1 << 5;
+ enum uint pvc_eg_tag_mask  = 7 << 8;
+ enum uint pvc_eg_consistent = 1 << 8;
++enum uint pvc_attr_mask    = 3 << 6;
++enum uint pvc_transparent  = 3 << 6;
++enum uint pvc_accept_mask  = 3;
+ enum uint ppbv_vid_mask    = 0xFFF;
++enum uint switch_polls     = 1000;
++enum ubyte applied_unknown = 0xFF;
+ enum uint pmsr_link        = 1 << 0;
+ enum uint pmsr_duplex      = 1 << 1;
+ enum uint pmsr_speed_100   = 1 << 2;
+@@ -497,6 +549,8 @@ __gshared uint _link_up;
+ __gshared uint _rx_drops;   // TODO: frames the tag attributes to no port land here and are reported nowhere.
+ __gshared ulong _ge2_polled;
+ __gshared uint _link_samples;
++__gshared ubyte[num_front_ports] _groups;
++__gshared ubyte[num_front_ports] _applied;
+ __gshared bool _switch_irq_pending;
+ __gshared Port[num_front_ports + 1] _ports;
+ __gshared ubyte _ge2_phy;
+@@ -514,6 +568,9 @@ uint tx_desc_phys(uint i)
+ uint pcr_matrix(uint ports)
+     => ports << 16;
+ 
++uint mt7530_ssp(uint p)
++    => 0x2000 + p * 0x100;
++
+ uint mt7530_pcr(uint p)
+     => 0x2004 + p * 0x100;
+ 
+@@ -526,6 +583,9 @@ uint mt7530_pvc(uint p)
+ uint mt7530_ppbv1(uint p)
+     => 0x2014 + p * 0x100;
+ 
++uint mt7530_pmcr(uint p)
++    => 0x3000 + p * 0x100;
++
+ uint mt7530_pmsr(uint p)
+     => 0x3008 + p * 0x100;
+ 
+@@ -578,19 +638,61 @@ bool tx_submit(uint len, uint fport)
+ 
+ bool port_enable(uint slot, bool enable)
+ {
+-    if (slot == ge2_slot ? !(enable ? phy_open() : phy_close()) : !switch_port_enable(slot, enable))
+-        return false;
+     immutable bit = 1u << slot;
++    immutable was = _enabled;
+     _enabled = enable ? _enabled | bit : _enabled & ~bit;
++    if (slot == ge2_slot ? !(enable ? phy_open() : phy_close()) : !switch_apply())
++    {
++        _enabled = was;
++        if (slot != ge2_slot)
++            switch_apply();
++        return false;
++    }
+     if (!enable && (_link_up & bit))
+         set_link(slot, false, true);
+     return true;
+ }
+ 
+-bool switch_port_enable(uint port, bool enable)
++bool switch_apply()
+ {
+-    uint pcr;
+-    return sw_read(mt7530_pcr(port), pcr) && sw_write(mt7530_pcr(port), (pcr & ~pcr_matrix_mask) | (enable ? pcr_matrix(1 << cpu_port) : 0));
++    ubyte[num_front_ports] next;
++    foreach (p; 0 .. num_front_ports)
++    {
++        if (!(_enabled & (1u << p)))
++            continue;
++        next[p] = 1 << cpu_port;
++        foreach (q; 0 .. num_front_ports)
++        {
++            if (_groups[p] && q != p && _groups[q] == _groups[p] && (_enabled & (1u << q)))
++                next[p] |= 1u << q;
++        }
++    }
++    // No port joins a new peer until every port has dropped the peers it is leaving.
++    bool flush;
++    foreach (p; 0 .. num_front_ports)
++    {
++        if (next[p] == _applied[p])
++            continue;
++        flush |= ((next[p] | _applied[p]) & switch_ports) != 0;
++        immutable narrow = next[p] & (_applied[p] == applied_unknown ? 1 << cpu_port : _applied[p]);
++        _applied[p] = applied_unknown;
++        if (!sw_forward(p, narrow, false))
++            return false;
++    }
++    if (flush && !sw_command(mt7530_atc, atc_busy | atc_flush_learned, atc_busy))
++        return false;
++    bool ok = true;
++    foreach (p; 0 .. num_front_ports)
++    {
++        immutable state = next[p];
++        if (state == _applied[p])
++            continue;
++        if (sw_forward(p, state, (state & switch_ports) != 0))
++            _applied[p] = state;
++        else
++            ok = false;
++    }
++    return ok;
+ }
+ 
+ // GE2's MAC is forced to what its PHY negotiated; the switch ports' link lives in the MT7530.
+@@ -643,13 +745,33 @@ bool phy_link(out bool full_duplex)
+ bool switch_init()
+ {
+     if (!sw_write(mt7530_pvc(cpu_port), pvc_spec_tag | pvc_eg_consistent) ||
+-        !sw_modify(mt7530_mfc, 0, mfc_flood_cpu) ||
+-        !sw_write(mt7530_pcr(cpu_port), pcr_matrix(switch_ports) | pcr_fallback))
++        !sw_modify(mt7530_mfc, mfc_cpu_mask, mfc_flood_cpu | mfc_flood_front | mfc_cpu_trap) ||
++        !sw_modify(mt7530_bpc, trap_high_mask | trap_bpdu_mask, trap_high | trap_cpu_only) ||
++        !sw_modify(mt7530_rgac1, trap_high_mask | trap_low_mask, trap_high | trap_low) ||
++        !sw_modify(mt7530_rgac2, trap_high_mask | trap_low_mask, trap_high | trap_low) ||
++        !sw_write(mt7530_pcr(cpu_port), pcr_matrix(switch_ports) | pcr_fallback) ||
++        !sw_modify(mt7530_psc(cpu_port), 0, psc_sa_dis) ||
++        !sw_modify(mt7530_ppbv1(cpu_port), ppbv_vid_mask, 0) ||
++        !sw_modify(mt7530_ssp(cpu_port), 0, ssp_forwarding))
+         return false;
+     foreach (p; 0 .. num_front_ports)
+     {
+-        if (!sw_modify(mt7530_pcr(p), pcr_matrix_mask, 0) || !sw_modify(mt7530_psc(p), 0, psc_sa_dis) ||
+-            !sw_modify(mt7530_ppbv1(p), ppbv_vid_mask, 0) || !sw_modify(mt7530_pvc(p), pvc_eg_tag_mask, pvc_eg_consistent))
++        if (!sw_forward(p, 0, false) ||
++            !sw_modify(mt7530_ppbv1(p), ppbv_vid_mask, 0) || !sw_modify(mt7530_ssp(p), 0, ssp_forwarding) ||
++            !sw_modify(mt7530_pvc(p), pvc_eg_tag_mask | pvc_attr_mask | pvc_accept_mask, pvc_eg_consistent | pvc_transparent) ||
++            !sw_write(mt7530_pmcr(p), pmcr_front))
++            return false;
++    }
++    if (!sw_write(mt7530_vawd1, vawd1_ivl | vawd1_eg_consistent | vawd1_all_ports | (bridge_fid << 1) | vawd1_valid) ||
++        !sw_command(mt7530_vtcr, vtcr_busy | vtcr_write_vid0, vtcr_busy, vtcr_invalid) ||
++        !sw_command(mt7530_atc, atc_busy | atc_flush, atc_busy))
++        return false;
++    foreach (last; 0 .. 16)
++    {
++        if (!(reserved_untrapped & (1u << last)))
++            continue;
++        if (!sw_write(mt7530_ata1, 0x0180_C200) || !sw_write(mt7530_ata2, (last << 16) | ata2_ivl | (bridge_fid << 12)) ||
++            !sw_write(mt7530_atwd, atwd_static | (1 << (cpu_port + 4))) || !sw_command(mt7530_atc, atc_busy | atc_write, atc_busy))
+             return false;
+     }
+     return sw_write(mt7530_sys_int_en, 0) &&
+@@ -731,6 +853,8 @@ bool mdio(uint cmd, uint phy, uint reg, uint data, out uint value)
+     return false;
+ }
+ 
++// Each register access is several polled MDIO transfers, so the calls stay out of line for size.
++pragma(inline, false)
+ bool sw_read(uint reg, out uint value)
+ {
+     uint lo, hi, unused;
+@@ -742,6 +866,7 @@ bool sw_read(uint reg, out uint value)
+     return true;
+ }
+ 
++pragma(inline, false)
+ bool sw_write(uint reg, uint value)
+ {
+     uint unused;
+@@ -750,12 +875,33 @@ bool sw_write(uint reg, uint value)
+            mdio(phy_iac_write, mt7530_mdio_addr, 0x10, value >> 16, unused);
+ }
+ 
++pragma(inline, false)
+ bool sw_modify(uint reg, uint clear, uint set)
+ {
+     uint value;
+     return sw_read(reg, value) && sw_write(reg, (value & ~clear) | set);
+ }
+ 
++pragma(inline, false)
++bool sw_forward(uint port, uint matrix, bool learn)
++    => sw_modify(mt7530_psc(port), psc_sa_dis, learn ? 0 : psc_sa_dis) &&
++       sw_modify(mt7530_pcr(port), pcr_matrix_mask | pcr_vlan_mask, pcr_matrix(matrix) | (matrix & switch_ports ? pcr_fallback : 0));
++
++bool sw_command(uint reg, uint command, uint busy, uint refused = 0)
++{
++    if (!sw_write(reg, command))
++        return false;
++    foreach (k; 0 .. switch_polls)
++    {
++        uint value;
++        if (!sw_read(reg, value))
++            return false;
++        if (!(value & busy))
++            return !(value & refused);
++    }
++    return false;
++}
++
+ // Waits for the frame engine to release up to `desc` and hands it back; one frame is in flight at a time.
+ // TODO: reclaim asynchronously from the release ring instead of waiting per frame.
+ bool tx_released(uint desc)
+diff --git a/src/urt/driver/qualcomm/ethernet.d b/src/urt/driver/qualcomm/ethernet.d
+index 4df6756a..ff526a38 100644
+--- a/src/urt/driver/qualcomm/ethernet.d
++++ b/src/urt/driver/qualcomm/ethernet.d
+@@ -1,87 +1,90 @@
+ module urt.driver.qualcomm.ethernet;
+ 
++import urt.driver.ethernet : EthernetConfig, EthLinkCallback, EthLinkEvent, EthLinkInfo, EthReadyCallback, EthRxCallback, EthRxInfo, EthSpeed, eth_max_frame;
+ import urt.driver.qualcomm.timer : GenericTimer;
+-import urt.driver.ethernet : EthernetConfig, EthLinkInfo, EthLinkEvent, EthSpeed, EthRxCallback, EthLinkCallback, EthReadyCallback, EthRxInfo, eth_max_frame;
+ 
+ version (IPQ4018)
+-    import urt.driver.ipq4018.datapath : start_dma, poll_rx, transmit, tx_stalled, set_rx_ready;
++    import urt.driver.ipq4018.ports;
+ else version (IPQ6010)
+-    import urt.driver.ipq6010.datapath : start_dma, poll_rx, transmit, tx_stalled, set_rx_ready;
++    import urt.driver.ipq6010.ports;
+ 
+ nothrow @nogc:
+ 
+ enum uint num_ethernet = 1;
++enum uint num_front_ports = 5;
+ enum bool has_eth_timestamp = false;
+ enum bool has_eth_gigabit = true;
+ enum bool has_eth_pin_select = false;
+ enum bool has_eth_tx_checksum = false;
+ 
+-uint eth_hw_ports(ubyte)
+-    => 1;
++// A pending chip finishes on its own and rings the ready callback; a failed one is retried by the next open or service.
++enum SwitchStart : ubyte
++{
++    failed,
++    pending,
++    running,
++}
++
++const(char)[] eth_hw_name(uint mac)
++    => "switch0";
+ 
+-bool eth_hw_open(ubyte, ubyte port, ref const EthernetConfig cfg, EthRxCallback rx, EthLinkCallback link, void* context)
++uint eth_hw_ports(uint mac)
++    => num_front_ports;
++
++bool eth_hw_open(uint mac, uint port, ref const EthernetConfig cfg, EthRxCallback rx, EthLinkCallback link, void* context)
+ {
+-    if (port != cpu_port || !ensure_started())
++    if (!rx || (!ensure_started() && _start == SwitchStart.failed))
+         return false;
+-    _port.open = true;
+-    _port.context = context;
+-    _port.rx = rx;
+-    _port.link = link;
+-    _port.promiscuous = cfg.promiscuous;
++    _ports[port] = Port(rx, link, context);
++    _ports[port].promiscuous = cfg.promiscuous;
++    apply_groups();
+     return true;
+ }
+ 
+-bool eth_hw_close(ubyte, ubyte port)
++bool eth_hw_close(uint mac, uint port)
+ {
+-    if (port != cpu_port)
+-        return false;
+-    // Keep ownership of the shared rings across OpenWatt interface restarts.
+-    _port = Port.init;
++    _link_up &= ~(1u << port);
++    version (IPQ6010)
++        set_port_mac(port, false, _ports[port].link_info);
++    _ports[port] = Port.init;
++    apply_groups();
+     return true;
+ }
+ 
+-bool eth_hw_tx(ubyte, ubyte port, const(ubyte)[] frame, bool insert_checksum)
+-    => port == cpu_port && !insert_checksum && frame.length <= eth_max_frame && _started && _port.up && transmit(_timer, cpu_port, frame);
++bool eth_hw_tx(uint mac, uint port, const(ubyte)[] frame, bool insert_checksum)
++    => !insert_checksum && _start == SwitchStart.running && (_link_up & (1u << port)) && transmit(_timer, switch_port(port), frame);
+ 
+-bool eth_hw_checksum_insertable(ubyte, ubyte, const(ubyte)[])
++bool eth_hw_checksum_insertable(uint mac, uint port, const(ubyte)[] frame)
+     => false;
+ 
+-bool eth_hw_get_hardware_address(ubyte, ubyte, ref ubyte[6])
++bool eth_hw_get_hardware_address(uint mac, uint port, ref ubyte[6] address)
+     => false;
+ 
+-bool eth_hw_set_address(ubyte, ubyte port, ref const ubyte[6] address)
++bool eth_hw_set_address(uint mac, uint port, ref const ubyte[6] address)
+ {
+-    if (port != cpu_port)
+-        return false;
+-    _port.address = address;
++    _ports[port].address = address;
+     return true;
+ }
+ 
+-bool eth_hw_set_promiscuous(ubyte, ubyte port, bool enable)
++bool eth_hw_set_promiscuous(uint mac, uint port, bool enable)
+ {
+-    if (port != cpu_port)
+-        return false;
+-    _port.promiscuous = enable;
++    _ports[port].promiscuous = enable;
+     return true;
+ }
+ 
+-bool eth_hw_get_link(ubyte, ubyte port, ref EthLinkInfo info)
++bool eth_hw_get_link(uint mac, uint port, ref EthLinkInfo info)
+ {
+-    if (port != cpu_port)
+-        return false;
+-    info = _link_info;
+-    return _started && _port.up;
++    info = _ports[port].link_info;
++    return (_link_up & (1u << port)) != 0;
+ }
+ 
+-bool eth_hw_set_link_mode(ubyte, ubyte, bool, EthSpeed, bool)
++bool eth_hw_set_link_mode(uint mac, uint port, bool autonegotiate, EthSpeed speed, bool full_duplex)
+     => false;
+ 
+-// The board supplies external reachability for this conduit. Deliver the
+-// resulting Ethernet event from eth_service, like other Ethernet backends.
+-void set_conduit_link(bool up, const ref EthLinkInfo info)
++bool eth_hw_set_port_groups(uint mac, scope const(ubyte)[] groups)
+ {
+-    _link_info = info;
+-    _conduit_up = up;
++    _groups[] = groups[];
++    return apply_groups();
+ }
+ 
+ void eth_hw_set_ready_callback(EthReadyCallback callback)
+@@ -89,79 +92,164 @@ void eth_hw_set_ready_callback(EthReadyCallback callback)
+     set_rx_ready(callback);
+ }
+ 
+-bool eth_hw_service(ubyte, size_t budget)
++bool eth_hw_service(uint mac, size_t budget)
+ {
+-    if (!_port.open)
+-        return false;
+-    if (_started && tx_stalled(_timer))
+-        _started = false;
+-    immutable ready = ensure_started();
+-    immutable up = ready && _conduit_up;
+-    if (_port.up != up)
++    version (IPQ6010)
+     {
+-        _port.up = up;
+-        if (_port.link)
+-            _port.link(_port.context, _port.up ? EthLinkEvent.up : EthLinkEvent.down);
++        if (_start == SwitchStart.running && tx_stalled(_timer))
++            _start = SwitchStart.failed;
+     }
+-    if (!ready || !_port.open)
++    if (!ensure_started())
++    {
++        foreach (port; 0 .. num_front_ports)
++        {
++            if (_link_up & (1u << port))
++                set_link(port, false);
++        }
+         return false;
++    }
++    service_links();
+ 
+     const EthRxInfo info;
+     foreach (i; 0 .. budget)
+     {
++        uint source;
+         bool consumed, restart;
+-        immutable length = poll_rx(_frame[], consumed, restart);
++        immutable length = poll_rx(_frame[], source, consumed, restart);
+         if (restart)
+         {
+-            ++_port.drops;
+-            _started = false;
++            _start = SwitchStart.failed;
+             return true;
+         }
+         if (!consumed)
+             return false;
+-        if (!length)
+-            ++_port.drops;
+-        else if (_port.up && _port.rx && (_port.promiscuous || (_frame[0] & 1) || _frame[0 .. 6] == _port.address[]))
+-            _port.rx(_port.context, _frame[0 .. length], info);
++        immutable port = front_port(source);
++        if (port >= num_front_ports)
++            continue;
++        Port* p = &_ports[port];
++        if (!length || !p.rx)
++            ++p.drops;
++        else if (p.promiscuous || (_frame[0] & 1) || _frame[0 .. 6] == p.address[])
++            p.rx(p.context, _frame[0 .. length], info);
+     }
+     return budget != 0;
+ }
+ 
+-uint eth_hw_take_rx_drops(ubyte, ubyte port)
++uint eth_hw_take_rx_drops(uint mac, uint port)
+ {
+-    if (port != cpu_port)
+-        return 0;
+-    immutable drops = _port.drops;
+-    _port.drops = 0;
++    immutable drops = _ports[port].drops;
++    _ports[port].drops = 0;
+     return drops;
+ }
+ 
+ private:
+ 
+-enum ubyte cpu_port = 0;
+-
+ struct Port
+ {
+     EthRxCallback rx;
+     EthLinkCallback link;
+     void* context;
+-    ubyte[6] address;
+     uint drops;
+-    bool open, up, promiscuous;
++    ubyte[6] address;
++    EthLinkInfo link_info;
++    bool promiscuous;
+ }
+ 
+-__gshared Port _port;
+-align(8) __gshared ubyte[eth_max_frame] _frame;
+-__gshared EthLinkInfo _link_info;
++__gshared Port[num_front_ports] _ports;
+ __gshared GenericTimer _timer;
+-__gshared bool _started, _conduit_up;
++__gshared ulong _links_polled;
++align(8) __gshared ubyte[eth_max_frame] _frame;
++__gshared ubyte[num_front_ports] _groups, _applied;
++__gshared uint _flush_pending;
++__gshared ubyte _link_up;
++__gshared SwitchStart _start;
+ 
+ bool ensure_started()
+ {
+-    if (!_started)
++    if (_start != SwitchStart.running)
+     {
+         _timer = GenericTimer.from_cpu();
+-        _started = start_dma(_timer);
++        _start = switch_start(_timer);
++        if (_start == SwitchStart.running)
++            apply_groups();
+     }
+-    return _started;
++    return _start == SwitchStart.running;
++}
++
++bool apply_groups()
++{
++    // The other open ports of each port's group, as a mask of switch ports.
++    ubyte[num_front_ports] next;
++    foreach (port, ref peers; next)
++    {
++        foreach (other; 0 .. num_front_ports)
++        {
++            if (_groups[port] && _groups[other] == _groups[port] && other != port && _ports[port].rx && _ports[other].rx)
++                peers |= 1 << switch_port(other);
++        }
++    }
++    if (_start != SwitchStart.running || (next == _applied && !_flush_pending))
++        return true;
++    // No port joins a new peer until every port has dropped the peers it is leaving.
++    foreach (port; 0 .. num_front_ports)
++    {
++        immutable bit = 1u << switch_port(port);
++        if (_applied[port] != next[port])
++            _flush_pending |= bit;
++        _applied[port] &= next[port];
++        set_port_peers(port, _applied[port], _applied[port] && !(_flush_pending & bit));
++    }
++    version (IPQ6010)
++    {
++        foreach (port; 0 .. num_front_ports)
++            set_port_domain(port, next[port]);
++    }
++    if (!flush_addresses(_flush_pending))
++        return false;
++    _flush_pending = 0;
++    foreach (port; 0 .. num_front_ports)
++        set_port_peers(port, next[port], next[port] != 0);
++    _applied = next;
++    return true;
++}
++
++// TODO: no link interrupt is known for the QCA8075, so links are sampled when the MAC is serviced.
++void service_links()
++{
++    immutable now = _timer.read();
++    if (now - _links_polled < _timer.ticks_at(100_000_000))
++        return;
++    _links_polled = now;
++    if (_flush_pending)
++        apply_groups();
++    foreach (port; 0 .. num_front_ports)
++    {
++        if (!_ports[port].rx)
++            continue;
++        EthLinkInfo info;
++        bool lost;
++        immutable up = port_link(_timer, port, info, lost);
++        immutable was_up = (_link_up & (1u << port)) != 0;
++        if (was_up)
++        {
++            // The callback may close or reopen the port, so a bounced link comes back up on the next sample.
++            if (lost || !up)
++                set_link(port, false);
++        }
++        else if (up)
++        {
++            _ports[port].link_info = info;
++            set_link(port, true);
++        }
++    }
++}
++
++void set_link(uint port, bool up)
++{
++    immutable bit = 1u << port;
++    _link_up = cast(ubyte)(up ? _link_up | bit : _link_up & ~bit);
++    version (IPQ6010)
++        set_port_mac(port, up, _ports[port].link_info);
++    if (_ports[port].link)
++        _ports[port].link(_ports[port].context, up ? EthLinkEvent.up : EthLinkEvent.down);
+ }
