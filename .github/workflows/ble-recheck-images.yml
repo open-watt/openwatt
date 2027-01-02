@@ -1,0 +1,83 @@
+name: Bluetooth recheck images
+
+on:
+  push:
+    branches: [ "ble-hci/m0p-trial" ]
+
+permissions:
+  contents: read
+
+jobs:
+  firmware:
+    name: ${{ matrix.group }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: rtl8720
+            toolchain: arm-none-eabi
+            targets:
+              - { platform: rtl8720, board: nicemcu-8720-v1, key: rtl8720, artifact: rtl8720_nicemcu-8720-v1, image: km4_image2.bin }
+          - group: bk7258
+            toolchain: arm-none-eabi
+            targets:
+              - { platform: bk7258, board: nicemcu-wb5e, key: bk7258, artifact: bk7258_nicemcu-wb5e, image: app.bin }
+              - { platform: bk7239n, board: nicemcu-bw05s, key: bk7239n, artifact: bk7239n_nicemcu-bw05s, image: app.bin }
+    env:
+      TARGETS: ${{ toJSON(matrix.targets) }}
+      GCC: ${{ matrix.toolchain }}-gcc
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ${{ matrix.compiler || 'ldc' }}
+
+      - uses: ./.github/actions/setup-cross
+        with:
+          toolchain: ${{ matrix.toolchain }}
+
+      - name: Build the candidate
+        id: measure
+        run: python3 .github/build_firmware.py
+
+      - name: Dump its symbols
+        run: |
+          mkdir -p symbols
+          for elf in bin/*_release/openwatt; do
+            name=symbols/$(basename "$(dirname "$elf")")
+            ${{ matrix.toolchain }}-objdump -h "$elf" > "$name.sections"
+            ${{ matrix.toolchain }}-nm -S --size-sort "$elf" > "$name.symbols"
+          done
+
+      - name: Upload first image
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ fromJSON(steps.measure.outputs.artifact0).name }}
+          path: |
+            ${{ fromJSON(steps.measure.outputs.artifact0).path }}
+            ${{ fromJSON(steps.measure.outputs.artifact0).ota }}
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Upload second image
+        if: steps.measure.outputs.artifact1
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ fromJSON(steps.measure.outputs.artifact1).name }}
+          path: |
+            ${{ fromJSON(steps.measure.outputs.artifact1).path }}
+            ${{ fromJSON(steps.measure.outputs.artifact1).ota }}
+          if-no-files-found: error
+          retention-days: 3
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: symbols-${{ matrix.group }}
+          path: symbols
+          retention-days: 3
