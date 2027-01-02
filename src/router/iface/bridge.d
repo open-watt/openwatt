@@ -645,6 +645,7 @@ private:
             _tree.root_changed = true;
             _tree_running = true;
             refresh_tree();
+            _tree_time = getTime();
             schedule_tree();
         }
 
@@ -744,18 +745,21 @@ private:
             version (unittest)
                 if (!g_app)
                     return;
-            g_app.schedule(getTime() + 1.seconds, &tree_timer);
+            g_app.schedule(_tree_time + 1.seconds, &tree_timer);
         }
 
         void tree_timer(MonoTime)
         {
-            schedule_tree();
-            run_tree();
+            run_tree(getTime());
         }
 
-        void run_tree()
+        // A late timer must not stretch the protocol's times
+        void run_tree(MonoTime now)
         {
-            _tree.tick();
+            immutable uint elapsed = cast(uint)(now - _tree_time).as!"seconds";
+            _tree_time += elapsed.seconds;
+            schedule_tree();
+            _tree.tick(elapsed);
             tree_changed();
         }
 
@@ -915,6 +919,7 @@ private:
         bool _tree_running;
         bool _tree_opened;
         ushort _priority = default_bridge_priority;
+        MonoTime _tree_time;    // up to which the tree's timers have run
         SpanningTree _tree;
     }
 
@@ -1334,6 +1339,7 @@ final class BridgePort : BaseObject
 {
     version (bridge_rstp)
         private alias TreeProperties = AliasSeq!(Prop!("path-cost", path_cost),
+                                                 Prop!("point-to-point", point_to_point),
                                                  Prop!("role", role, "status", "d"),
                                                  Prop!("state", state, "status", "d"));
     else
@@ -1461,15 +1467,24 @@ nothrow @nogc:
     {
         // 0 follows the link speed
         final uint path_cost() const pure
-            => _path_cost;
+            => _tree_config.path_cost;
         final const(char)[] path_cost(uint value)
         {
             if (value > 200_000_000)
                 return "path cost must be at most 200000000";
-            _path_cost = value;
+            _tree_config.path_cost = value;
             mark_set!(typeof(this), "path-cost")();
             changed();
             return null;
+        }
+
+        final bool point_to_point() const pure
+            => !_tree_config.shared_medium;
+        final void point_to_point(bool value)
+        {
+            _tree_config.shared_medium = !value;
+            mark_set!(typeof(this), "point-to-point")();
+            changed();
         }
 
         final PortRole role() const pure
@@ -1491,7 +1506,7 @@ private:
     bool offloaded;
     version (bridge_rstp)
     {
-        uint _path_cost;
+        PortConfig _tree_config = { path_cost: 0 };
         TreePort _tree_port;
     }
 
@@ -1526,20 +1541,22 @@ private:
 
         PortConfig tree_config()
         {
-            PortConfig config;
+            PortConfig config = _tree_config;
+            uint path_cost = PortConfig.init.path_cost;
             if (ulong speed = _iface.tx_link_speed)
-                config.path_cost = default_path_cost(speed);
+                path_cost = default_path_cost(speed);
             version (wifi_radio)
             {
                 if (auto wlan = dyn_cast!WLANBaseInterface(_iface.get))
                 {
                     // Most access points only serve hosts. One with bridges behind it has them share its air.
-                    config.edge = config.shared_medium = wlan.is_ap;
-                    config.path_cost = default_wifi_path_cost;
+                    if (wlan.is_ap)
+                        config.edge = config.shared_medium = true;
+                    path_cost = default_wifi_path_cost;
                 }
             }
-            if (_path_cost)
-                config.path_cost = _path_cost;
+            if (!config.path_cost)
+                config.path_cost = path_cost;
             return config;
         }
 
@@ -2278,15 +2295,22 @@ unittest
             padded[0 .. bpdu.length] = bpdu[];
             return padded;
         }
-        void hear_root(size_t leg, ubyte flags = 0x3C, ushort length = 39)
+        void hear_root(size_t leg, ubyte flags = 0x3C, ushort length = 39, bool far = false)
         {
             ubyte[46] bpdu = test_bpdu(cast(ubyte)(leg + 1), flags);
+            bpdu[16] = far; // in the cost, where it makes the offer worse than any of ours
             StackPacket heard;
             ref heard_frame = heard.init!Ethernet(bpdu[]);
             heard_frame.dst = MACAddress.stp_multicast;
             heard_frame.src = MACAddress(2, 0, 0, 0, 0, 1);
             heard_frame.ether_type = length;
             legs[leg].receive(&heard.packet);
+        }
+
+        // The timer runs once, this many seconds after it last did
+        void pass(uint seconds)
+        {
+            master.run_tree(master._tree_time + seconds.seconds);
         }
 
         struct Offload
@@ -2333,7 +2357,7 @@ unittest
         assert(leg_ports[0].role == PortRole.root);
         hear_root(1);
         foreach (_; 0 .. 4)
-            master.run_tree();
+            pass(1);
         assert(master.root_id == "1000.02:00:00:00:00:01");
         assert(leg_ports[0].role == PortRole.root && leg_ports[0].state == PortState.forwarding);
         assert(leg_ports[1].role == PortRole.alternate && leg_ports[1].state == PortState.discarding);
@@ -2345,6 +2369,32 @@ unittest
         master._address_table.insert(source(1), 1);
         assert(send_local(MACAddress(2, 0, 0, 0, 1, 1), false) == 0 && send_local(MACAddress(2, 0, 0, 0, 1, 1), true) == 0);
         assert(send_local(MACAddress(2, 0, 0, 0, 1, 0), false) == 0b001 && send_local(MACAddress(2, 0, 0, 0, 1, 0), true) == 0b001);
+
+        // When the timer runs late, a silent root is given up no later, and it is found again as before
+        hear_root(0);
+        hear_root(1);
+        pass(5);
+        assert(leg_ports[0].role == PortRole.root && leg_ports[1].role == PortRole.alternate);
+        pass(7);
+        assert(master.root_id != "1000.02:00:00:00:00:01");
+        assert(leg_ports[0].role == PortRole.designated && leg_ports[1].role == PortRole.designated);
+        assert(leg_ports[1].state == PortState.discarding);
+        hear_root(0);
+        hear_root(1);
+        pass(1);
+        assert(leg_ports[0].role == PortRole.root && leg_ports[0].state == PortState.forwarding);
+        assert(leg_ports[1].role == PortRole.alternate && leg_ports[1].state == PortState.discarding);
+        broadcast(0);
+
+        // With the root reachable, a bridge further from it that agrees opens its port, unless others may share the link
+        foreach (point_to_point; 0 .. 2)
+        {
+            leg_ports[2].point_to_point(point_to_point != 0);
+            hear_root(2, 0x3C, 39, true);
+            assert(leg_ports[2].role == PortRole.designated && leg_ports[2].state == PortState.discarding);
+            hear_root(2, 0x78, 39, true);
+            assert(leg_ports[2].state == (point_to_point ? PortState.forwarding : PortState.discarding));
+        }
 
         // The other link takes over, and what was learned on the lost one is forgotten
         legs[0].disabled = true;
@@ -2367,10 +2417,9 @@ unittest
         assert(master.rstp(true) is null);
         hear_root(1, 0x0C);
         foreach (_; 0 .. 4)
-            master.run_tree();
+            pass(1);
         assert(leg_ports[1].state == PortState.discarding && leg_ports[2].state == PortState.forwarding);
-        foreach (_; 4 .. 21)
-            master.run_tree();
+        pass(17);
         assert(leg_ports[1].state == PortState.learning);
         master._address_table.remove(source(1));
         delivered = master.rx_packets;
@@ -2378,8 +2427,7 @@ unittest
         assert(broadcast(2) == 0 && master.rx_packets == delivered + 1);
         assert(send_local(MACAddress.broadcast, false) == 0b100 && send_local(MACAddress.broadcast, true) == 0b100);
         assert(send_local(MACAddress(2, 0, 0, 0, 1, 1), false) == 0 && send_local(MACAddress(2, 0, 0, 0, 1, 1), true) == 0);
-        foreach (_; 21 .. 37)
-            master.run_tree();
+        pass(16);
         assert(leg_ports[1].state == PortState.forwarding && broadcast(1) == 0b100 && broadcast(2) == 0b010);
 
         leg_ports[1].destroy();

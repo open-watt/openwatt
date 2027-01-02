@@ -253,13 +253,13 @@ nothrow @nogc:
         run();
     }
 
-    // Once a second while the tree has ports
-    void tick()
+    // At least once a second while the tree has ports, with the whole seconds since the last call
+    void tick(uint seconds = 1)
     {
         for (TreePort* p = _ports; p; p = p._next)
         {
             foreach (ref t; p._timers)
-                t -= t != 0;
+                t = t > seconds ? cast(ubyte)(t - seconds) : 0;
             age(p);
         }
         run();

@@ -725,15 +725,15 @@ With `rstp` on, ports that would close a loop discard traffic until they are nee
 A new port discards while it listens for other bridges. If it hears none within 3
 seconds it is taken for an edge port, one that leads only to hosts, and forwards. An
 access point is an edge port from the start. A port that leads to a bridge forwards
-as soon as that bridge agrees. An access point that hears a bridge, or a port whose
-bridge doesn't answer, waits 30 seconds instead. A neighbour that only speaks the
-older STP is detected and answered in STP. Once a port has heard a bridge it is no
+as soon as that bridge agrees. An access point that hears a bridge waits 30 seconds
+instead, and a port whose bridge doesn't answer up to 35. A neighbour that only speaks
+the older STP is detected and answered in STP. Once a port has heard a bridge it is no
 edge port until its link drops, so replacing a bridge with a host behind an unmanaged
 switch costs the host 30 seconds.
 
-A wired link is taken to lead to one other bridge. Don't join three or more bridges
-through a hub or an unmanaged switch: one of them would agree for the others, which
-can close a loop for a few seconds.
+A wired link is taken to lead to one other bridge. Where three or more bridges meet at
+a hub or an unmanaged switch, set `point-to-point=false` on each port that leads there.
+Otherwise one of them agrees for the others, which can close a loop for a few seconds.
 
 RSTP controls only ports that the bridge switches in software. With `rstp` on,
 neither the Linux kernel nor a switch chip switches for the bridge, which is slower.
@@ -761,6 +761,7 @@ A persistent membership collection with the standard `add`, `set`, `get`,
 | `ingress-filtering` | `true` | Apply ingress VLAN filtering when the bridge has VLAN filtering enabled. |
 | `untagged-egress` | `true` | Strip the port's VLAN tag on egress. |
 | `path-cost` | `0` | Cost of reaching the root through this port; RSTP prefers the lowest sum. `0` sets it from the link speed: 200000 at 100 Mbps, 20000 at 1 Gbps. For WiFi `0` means 1000000 at any speed, so a wired link of 100 Mbps or more is preferred. |
+| `point-to-point` | `true` | Set to `false` if the port may lead to several other bridges, through a hub or an unmanaged switch. It then waits up to 35 seconds to forward instead of taking one bridge's agreement. An access point always does. |
 | `role` | read-only | RSTP role: `disabled`, `root`, `designated`, `alternate` or `backup`. |
 | `state` | read-only | `discarding`, `learning` or `forwarding`. Always `forwarding` with `rstp` off. |
 | `disabled` | `false` | Release the association while retaining its configuration. |
