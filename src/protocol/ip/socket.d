@@ -90,8 +90,6 @@ SocketResult c_create(AddressFamily af, SocketType type, Protocol proto, out Soc
 {
     if (!family_supported(af))
         return SocketResult.invalid_argument;
-    if (type == SocketType.stream && af != AddressFamily.ipv4)
-        return SocketResult.invalid_argument;    // TODO: TCPv6
 
     Slot* s = alloc!Slot();
     s.sock_type = type;
@@ -179,7 +177,7 @@ SocketResult c_listen(Socket socket, uint backlog)
     if (!s.tcp)
         return SocketResult.invalid_argument;
     if (s.tcp.local.family == AddressFamily.unspecified)
-        s.tcp.local = InetAddress(IPAddr.any, 0);
+        s.tcp.local = any_address(s.family);
     if (s.tcp.local.port == 0)
         s.tcp.local.port = allocate_ephemeral();
     tcp_listen(s.tcp);
@@ -199,19 +197,12 @@ SocketResult c_connect(Socket socket, ref const InetAddress address)
         if (s.tcp.state != TcpState.closed)
             return SocketResult.already_connected;
         if (s.tcp.local.family == AddressFamily.unspecified)
-            s.tcp.local = InetAddress(IPAddr.any, 0);
+            s.tcp.local = any_address(s.family);
         if (s.tcp.local.port == 0)
             s.tcp.local.port = allocate_ephemeral();
         s.tcp.remote = address;
-        if (s.tcp.local.addr_any)
-        {
-            IPAddr src = _stack.select_source_v4(s.tcp.remote._a.ipv4.addr);
-            if (src == IPAddr.any)
-                return SocketResult.network_unreachable;
-            s.tcp.local = InetAddress(src, s.tcp.local.port);
-        }
         if (!tcp_connect(*_stack, s.tcp))
-            return SocketResult.failure;
+            return SocketResult.network_unreachable;
         return SocketResult.would_block;
     }
     if (s.udp)
@@ -224,6 +215,9 @@ SocketResult c_connect(Socket socket, ref const InetAddress address)
     }
     return SocketResult.invalid_argument;
 }
+
+InetAddress any_address(AddressFamily af)
+    => af == AddressFamily.ipv6 ? InetAddress(IPv6Addr.any, 0) : InetAddress(IPAddr.any, 0);
 
 bool family_supported(AddressFamily af) pure
     => af == AddressFamily.ipv4 || (has!"inet6" && af == AddressFamily.ipv6);
@@ -243,7 +237,7 @@ SocketResult c_accept(Socket socket, out Socket connection, InetAddress* remote)
     int h = _next_handle++;
     Slot* cs = alloc!Slot();
     cs.sock_type = SocketType.stream;
-    cs.family    = AddressFamily.ipv4;
+    cs.family    = s.family;
     cs.tcp       = child;
     child.handle = h;
     _slots[h] = cs;
