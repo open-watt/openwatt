@@ -686,7 +686,7 @@ command from the direct system console, such as the host terminal or onboard con
 
 ### Ethernet station properties
 
-Ethernet-class interfaces (`ethernet`, `wlan`, `ap`, `bridge`, and `vlan`)
+Ethernet-class interfaces (`ethernet`, `wlan`, `ap`, `bridge`, `lag`, and `vlan`)
 expose these properties in addition to the common interface properties above:
 
 | Property | Access | Values | Default | Description |
@@ -702,7 +702,7 @@ matches the address accepted by the medium. A supported `mac` assignment is
 accepted only after the driver has reprogrammed that address, which drops that
 interface's link while it is applied. An ESP32 `wlan` and `ap` use independent
 addresses, and only the assigned interface restarts. In APSTA mode, the station's
-reconnection scan can still disrupt clients of the running AP. A bridge generates
+reconnection scan can still disrupt clients of the running AP. A bridge or LAG generates
 an address from the node id, while a VLAN follows its parent interface's address
 and cannot be assigned independently.
 
@@ -748,6 +748,20 @@ yet available.
 ```
 
 The existing `add bridge=... interface=...` form still works; omitting `name` generates a membership name.
+
+### `/interface/lag`
+
+Joins Ethernet interfaces into one port. One member carries the traffic and another takes over when its
+link drops. Put addresses, VLANs and bridge membership on the LAG.
+
+| Property | Access | Default | Description |
+| --- | --- | --- | --- |
+| `interfaces` | read/write | none | Members, in order of preference. Each can have only one master. Leave `promiscuous` on where a member has it, or it won't hear the LAG's address. |
+| `active` | read-only | | Member carrying the traffic. It keeps it until its link drops. |
+
+```text
+/interface/lag/add name=uplink interfaces=ether1,ether2
+```
 
 ### `/interface/ap`
 
