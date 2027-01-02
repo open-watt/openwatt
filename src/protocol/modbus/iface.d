@@ -346,6 +346,13 @@ nothrow @nogc:
     final override ubyte tx_floor() const
         => _queue.floor();
 
+    final override void member_stations(scope void delegate(ulong address) nothrow @nogc sink)
+    {
+        foreach (ref map; get_module!ModbusProtocolModule().remote_servers.values)
+            if (map.iface is this)
+                sink(map.universal_address | (ulong(PacketType.modbus) << 60));
+    }
+
 protected:
 
     override bool validate() const
@@ -1561,4 +1568,94 @@ unittest
         Collection!BaseInterface().update_all();
         Collection!Stream().update_all();
     }
+}
+
+// run from the bridge's unittest, where bridge port membership is live
+version (unittest) public void test_modbus_bridge_stations()
+{
+    import router.iface.bridge : BridgeInterface, BridgePort;
+    import router.stream.memory : MemoryMode, MemoryStream;
+
+    register_packet_codec!ModbusFrame();
+    auto mod = get_module!ModbusProtocolModule();
+
+    BridgeInterface bridge = Collection!BridgeInterface().create("modbus-station-bridge");
+    static immutable string[2] wire_names = [ "modbus-station-wire-a", "modbus-station-wire-b" ];
+    static immutable string[2] bus_names = [ "modbus-station-bus-a", "modbus-station-bus-b" ];
+    static immutable string[2] port_names = [ "modbus-station-port-a", "modbus-station-port-b" ];
+    MemoryStream[2] wire;
+    ModbusInterface[2] bus;
+    BridgePort[2] port;
+    foreach (i; 0 .. 2)
+    {
+        wire[i] = Collection!MemoryStream().alloc(wire_names[i]);
+        Collection!MemoryStream().add(wire[i]);
+        wire[i].tx_mode = MemoryMode.dynamic;
+        bus[i] = Collection!ModbusInterface().alloc(bus_names[i]);
+        Collection!ModbusInterface().add(bus[i]);
+        bus[i].master = true;
+        bus[i].protocol = ModbusProtocol.tcp;
+        bus[i].stream = wire[i];
+        port[i] = Collection!BridgePort().alloc(port_names[i]);
+        assert(port[i].bridge(bridge.name[]) is null);
+        assert(port[i].interface_name(bus_names[i]) is null);
+        Collection!BridgePort().add(port[i]);
+    }
+    Collection!Stream().update_all();
+    Collection!BaseInterface().update_all();
+    assert(bridge.running && bus[0].running && bus[1].running && bridge.member_count == 2);
+
+    // both devices are declared after their ports joined, and neither has sent a frame
+    mod.add_remote_server("modbus-station-a", bus[0], 1, null, null, 42);
+    mod.add_remote_server("modbus-station-b", bus[1], 1, null, null, 43);
+
+    void request(ubyte unit)
+    {
+        immutable ubyte[5] read = [ FunctionCode.read_holding_registers, 0x9C, 0x40, 0x00, 0x02 ];
+        StackPacket packet;
+        ref frame = packet.init!ModbusFrame(read[]);
+        frame.type = ModbusFrameType.request;
+        frame.src_address = 210;
+        frame.dst_address = unit;
+        bridge.forward(&packet.packet);
+    }
+
+    size_t queued(size_t i)
+    {
+        size_t count;
+        foreach (kvp; bus[i]._pending[])
+            ++count;
+        return count;
+    }
+
+    ulong[2] drops = [ bus[0].tx_dropped, bus[1].tx_dropped ];
+    request(42);
+    assert(queued(0) == 1 && queued(1) == 0 && bus[1].tx_dropped == drops[1]);
+    request(43);
+    assert(queued(0) == 1 && queued(1) == 1 && bus[0].tx_dropped == drops[0]);
+
+    bridge.vlan_filtering = true;
+    assert(bridge.pvid(2) is null && port[0].pvid(2) is null && port[1].pvid(3) is null);
+    request(42);
+    assert(queued(0) == 2 && queued(1) == 1 && bus[1].tx_dropped == drops[1]);
+    request(43);
+    assert(queued(1) == 1 && bus[1].tx_dropped == drops[1]);
+    assert(bridge.pvid(3) is null);
+    drops[0] = bus[0].tx_dropped;
+    request(43);
+    assert(queued(1) == 2 && queued(0) == 2 && bus[0].tx_dropped == drops[0]);
+
+    foreach (i; 0 .. 2)
+    {
+        port[i].destroy();
+        bus[i].destroy();
+        wire[i].destroy();
+    }
+    bridge.destroy();
+    mod.remote_servers.remove(42);
+    mod.remote_servers.remove(43);
+    mod.release_universal_address(42);
+    mod.release_universal_address(43);
+    Collection!BaseInterface().update_all();
+    Collection!Stream().update_all();
 }

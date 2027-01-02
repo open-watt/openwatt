@@ -17,13 +17,13 @@ nothrow @nogc:
 
     this(ubyte cache_capacity)
     {
-        size_t total = cache_capacity * (ulong.sizeof + ubyte.sizeof + ubyte.sizeof);
+        size_t total = cache_capacity * (ulong.sizeof + ushort.sizeof + ubyte.sizeof);
         void[] block = alloc(total, ulong.alignof);
         ubyte* p = cast(ubyte*)block.ptr;
         _keys = cast(ulong*)p;
         p += cache_capacity * ulong.sizeof;
-        _values = p;
-        p += cache_capacity;
+        _values = cast(ushort*)p;
+        p += cache_capacity * ushort.sizeof;
         _gen = p;
         _capacity = cache_capacity;
     }
@@ -32,7 +32,7 @@ nothrow @nogc:
     {
         if (_keys)
         {
-            size_t total = _capacity * (ulong.sizeof + ubyte.sizeof + ubyte.sizeof);
+            size_t total = _capacity * (ulong.sizeof + ushort.sizeof + ubyte.sizeof);
             free((cast(ubyte*)_keys)[0 .. total]);
         }
         _backing.destroy();
@@ -44,33 +44,26 @@ nothrow @nogc:
         if (idx < _len)
         {
             _gen[idx] = ++_clock;
-            return _values[idx];
+            return cast(ubyte)_values[idx];
         }
-        if (ubyte* p = _backing.get(key))
+        if (ushort* p = _backing.get(key))
         {
-            ubyte port = *p;
-            cache_promote(key, port);
-            return port;
+            ushort value = *p;
+            cache_promote(key, value);
+            return cast(ubyte)value;
         }
         return -1;
     }
 
+    // a learned entry never displaces a static one
     void insert(ulong key, ubyte port)
     {
-        auto idx = cache_scan(key);
-        if (idx < _len)
-        {
-            _values[idx] = port;
-            _gen[idx] = ++_clock;
-            return;
-        }
-        if (ubyte* p = _backing.get(key))
-        {
-            *p = port;
-            cache_promote(key, port);
-            return;
-        }
-        cache_insert(key, port);
+        put(key, port);
+    }
+
+    void insert_static(ulong key, ubyte port)
+    {
+        put(key, port | static_entry);
     }
 
     void remove(ulong key)
@@ -86,12 +79,12 @@ nothrow @nogc:
     {
         foreach (i; 0 .. _len)
         {
-            if (int r = dg(_keys[i], _values[i]))
+            if (int r = dg(_keys[i], cast(ubyte)_values[i]))
                 return r;
         }
         foreach (ref kvp; _backing)
         {
-            if (int r = dg(kvp.key, kvp.value))
+            if (int r = dg(kvp.key, cast(ubyte)kvp.value))
                 return r;
         }
         return 0;
@@ -99,56 +92,76 @@ nothrow @nogc:
 
     void remove_port(ubyte port_index, ubyte port_limit = ubyte.max)
     {
-        ulong[64] remove_buf = void;
-        size_t remove_count = 0;
-        foreach (ref kvp; _backing)
-        {
-            if (kvp.value == port_index)
-            {
-                if (remove_count < remove_buf.length)
-                    remove_buf[remove_count++] = kvp.key;
-            }
-        }
-        do
-        {
-            foreach (k; remove_buf[0 .. remove_count])
-                _backing.remove(k);
-            if (remove_count < remove_buf.length)
-                break;
-            // drain excess removals in following batches
-            remove_count = 0;
-            foreach (ref kvp; _backing)
-                if (kvp.value == port_index)
-                    if (remove_count < remove_buf.length)
-                        remove_buf[remove_count++] = kvp.key;
-        }
-        while (remove_count > 0);
+        remove_matching(port_index, 0xFF);
 
         foreach (ref kvp; _backing)
-            if (kvp.value > port_index && kvp.value < port_limit)
+            if (cast(ubyte)kvp.value > port_index && cast(ubyte)kvp.value < port_limit)
                 --kvp.value;
 
-        for (ubyte i = 0; i < _len;)
-        {
-            if (_values[i] == port_index)
-                cache_remove(i);
-            else
-            {
-                if (_values[i] > port_index && _values[i] < port_limit)
-                    --_values[i];
-                ++i;
-            }
-        }
+        foreach (i; 0 .. _len)
+            if (cast(ubyte)_values[i] > port_index && cast(ubyte)_values[i] < port_limit)
+                --_values[i];
+    }
+
+    void remove_static(ubyte port)
+    {
+        remove_matching(port | static_entry, 0xFFFF);
     }
 
 private:
+    enum ushort static_entry = 0x100;
+
     ulong* _keys;
-    ubyte* _values;
+    ushort* _values;
     ubyte* _gen;
-    Map!(ulong, ubyte) _backing;
+    Map!(ulong, ushort) _backing;
     ubyte _capacity;
     ubyte _len;
     ubyte _clock;
+
+    void put(ulong key, ushort value)
+    {
+        auto idx = cache_scan(key);
+        if (idx < _len)
+        {
+            if ((value | ~_values[idx]) & static_entry)
+                _values[idx] = value;
+            _gen[idx] = ++_clock;
+            return;
+        }
+        if (ushort* p = _backing.get(key))
+        {
+            if ((value | ~*p) & static_entry)
+                *p = value;
+            cache_promote(key, *p);
+            return;
+        }
+        cache_insert(key, value);
+    }
+
+    void remove_matching(ushort value, ushort mask)
+    {
+        ulong[64] remove_buf = void;
+        size_t remove_count;
+        do
+        {
+            remove_count = 0;
+            foreach (ref kvp; _backing)
+                if ((kvp.value & mask) == value && remove_count < remove_buf.length)
+                    remove_buf[remove_count++] = kvp.key;
+            foreach (k; remove_buf[0 .. remove_count])
+                _backing.remove(k);
+        }
+        while (remove_count == remove_buf.length);
+
+        for (ubyte i = 0; i < _len;)
+        {
+            if ((_values[i] & mask) == value)
+                cache_remove(i);
+            else
+                ++i;
+        }
+    }
 
     ubyte cache_scan(ulong key) const
     {
@@ -174,7 +187,7 @@ private:
         return oldest;
     }
 
-    void cache_promote(ulong key, ubyte port)
+    void cache_promote(ulong key, ushort port)
     {
         if (_len < _capacity)
         {
@@ -191,7 +204,7 @@ private:
         _backing.remove(key);
     }
 
-    void cache_insert(ulong key, ubyte port)
+    void cache_insert(ulong key, ushort port)
     {
         if (_len < _capacity)
         {
@@ -206,7 +219,7 @@ private:
         _gen[slot] = ++_clock;
     }
 
-    void cache_append(ulong key, ubyte port)
+    void cache_append(ulong key, ushort port)
     {
         ubyte slot = _len++;
         _keys[slot] = key;
@@ -238,4 +251,27 @@ unittest
     foreach (ulong key; 1 .. 201)
         assert(table.get(key) == (key <= 100 ? -1 : 7));
     assert(table.get(300) == 0xFC && table.get(301) == 0xFE);
+
+    // learning never moves a static entry, in the cache or behind it
+    table.insert_static(400, 3);
+    table.insert(400, 5);
+    assert(table.get(400) == 3);
+    foreach (ulong key; 500 .. 510)
+        table.insert(key, 9);
+    table.insert(400, 5);
+    assert(table.get(400) == 3);
+    table.insert_static(400, 4);
+    assert(table.get(400) == 4);
+
+    table.insert(401, 4);
+    table.remove_static(4);
+    assert(table.get(400) == -1 && table.get(401) == 4);
+
+    table.insert_static(402, 6);
+    table.remove_port(5, 0xFC);
+    assert(table.get(402) == 5);
+    table.insert(402, 1);
+    assert(table.get(402) == 5);
+    table.remove_port(5, 0xFC);
+    assert(table.get(402) == -1);
 }
