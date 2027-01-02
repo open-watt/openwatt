@@ -88,8 +88,10 @@ enum CollectionType : ubyte
     telnet_server,
     bridge_port,
     mdns_server,
-    eth_switch, // last, so that a build without the module has no table for it
-    count = has!"eth_switch" ? eth_switch + 1 : eth_switch
+    eth_switch, // from here on, a build without the modules at the end has no tables for them
+    matter_controller,
+    matter_node,
+    count = has!"matter" ? matter_node + 1 : has!"eth_switch" ? eth_switch + 1 : eth_switch
 }
 
 // A collection past the type field's width would alias another's table and lose its name.

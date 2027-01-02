@@ -1687,7 +1687,7 @@ private Variant device_display_value(const(Element)* e)
     return value;
 }
 
-static if (has!"api" || has!"automation" || has!"mqtt" || has!"sync") unittest
+static if (has!"api" || has!"automation" || has!"matter" || has!"mqtt" || has!"sync") unittest
 {
     // A second application startup fails on Windows, regardless of test order.
     auto app = create_application();
@@ -1726,6 +1726,11 @@ static if (has!"api" || has!"automation" || has!"mqtt" || has!"sync") unittest
     {
         import protocol.dhcp.client : test_client_answers;
         test_client_answers(app);
+    }
+    version (matter)
+    {
+        import protocol.matter : test_matter;
+        test_matter();
     }
     version (UseInternalIPStack) version (inet6)
     {
