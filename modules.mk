@@ -2,8 +2,9 @@
 # OpenWatt -- module registry and resolver
 #
 # One line per module: key, requires, then the carriers it adapts to.
-# A `?` marks a weak require, taken only once its own requires are in
-# the set. A module with carriers does nothing without one in the set.
+# A `?` marks a weak require, taken only once its own requires and one
+# of its carriers are in the set. A module with carriers does nothing
+# without one.
 # An umbrella owns no code; a removed require drops the umbrella instead
 # of failing. Each built key is passed to D as -version=<key>; code
 # tests it with manager.features.has. What urt provides is a module in
@@ -79,8 +80,13 @@ $(call module, mqtt,          tcp profile)
 $(call module, mqtt_broker,   mqtt)
 $(call module, esphome,       tcp profile)
 
-$(call module, modbus,        profile)
-$(call module, sunspec,       modbus)
+$(call module, modbus_iface,  )
+$(call module, modbus_node,   modbus_iface)
+$(call module, modbus_binding, modbus_node profile)
+$(call module, modbus_server, modbus_binding)
+$(call module, modbus_snoop,  modbus_binding)
+$(call module, modbus_request, modbus_node, shell telnet sync api)
+$(call module, sunspec,       modbus_node profile)
 $(call module, goodwe,        profile)
 $(call module, can,           profile)
 $(call module, obd,           can profile)
@@ -102,6 +108,7 @@ $(call umbrella, gateway,     ip_forward dhcp_server ipv6_ra?)
 $(call umbrella, l2,          bridge vlan)
 $(call umbrella, wifi,        wifi_radio wifi_sta? wifi_ap?)
 $(call umbrella, pcap,        pcap_binary pcap_cli)
+$(call umbrella, modbus,      modbus_iface modbus_node modbus_binding modbus_server modbus_snoop modbus_request?)
 $(call umbrella, full,        $(addsuffix ?,$(filter-out $(MOD_UMBRELLAS),$(MODULE_KEYS))))
 
 # Files no naming convention places yet (src/-relative; a directory covers everything below it, the longest
@@ -121,6 +128,7 @@ $(call owns, dhcp_client,   protocol/dhcp/)
 $(call owns, dhcp_server,   protocol/dhcp/lease.d)
 $(call owns, http_files,    protocol/http/fileserver.d)
 $(call owns, mqtt_broker,   protocol/mqtt/session.d protocol/mqtt/topic.d)
+$(call owns, modbus_iface,  protocol/modbus/)
 $(call owns, tesla_twc,     protocol/tesla/)
 
 # mod_resolve(roots, barred) closes over the mod_root sets named in roots into MOD_SET, MOD_WHY_<key> and MOD_ERRORS.
@@ -128,7 +136,7 @@ $(call owns, tesla_twc,     protocol/tesla/)
 mod_root = $(eval MOD_REQ_@$1 := $3)$(eval MOD_LABEL_@$1 := $2)$(eval MOD_UMBRELLAS += @$1)
 mod_hard = $(filter-out %?,$(MOD_REQ_$1))
 mod_weak = $(patsubst %?,%,$(filter %?,$(MOD_REQ_$1)))
-mod_ready = $(if $(filter-out $(MOD_SET),$(call mod_hard,$1)),,y)
+mod_ready = $(if $(filter-out $(MOD_SET),$(call mod_hard,$1)),,$(if $(MOD_CARRIERS_$1),$(filter $(MOD_CARRIERS_$1),$(MOD_SET)),y))
 mod_add = $(if $(filter $1,$(MOD_SET)),,$(eval MOD_SET += $1)$(eval MOD_WHY_$1 := $2))
 mod_chain = $1$(if $(filter @%,$(MOD_WHY_$1)), ($(MOD_LABEL_$(MOD_WHY_$1))), <- $(call mod_chain,$(MOD_WHY_$1)))
 mod_barred_by = $(if $(filter $1,$(WITHOUT)),WITHOUT,$(if $(filter $1,$(BOARD_WITHOUT)),BOARD_WITHOUT,$(if $(filter $1,$(PLATFORM_WITHOUT)),PLATFORM_WITHOUT,WITHOUT)))

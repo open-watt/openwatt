@@ -1141,7 +1141,7 @@ unittest
     wire.medium_tx(own);
     assert(wire.sent_from is own_data - 14 && wire.sent[12] == 0x08);
 
-    version (modbus)
+    version (modbus_iface)
     {
         import protocol.modbus.iface : ModbusFrame, ModbusFrameType;
         register_packet_codec!ModbusFrame();
