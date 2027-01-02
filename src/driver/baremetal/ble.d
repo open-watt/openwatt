@@ -81,13 +81,6 @@ nothrow @nogc:
         {
             bool pending = ble_service(_ble);
             account_driver_drops();
-            schedule_deadline();
-            if (running && ble_failed(_ble))
-            {
-                log.error("BLE radio failed; restarting");
-                restart();
-                return;
-            }
             if (pending)
             {
                 import protocol.ble : BLEModule;
@@ -105,41 +98,27 @@ protected:
 
     override CompletionStatus startup()
     {
-        if (!_ble.is_open)
+        CompletionStatus s = super.startup();
+        if (s != CompletionStatus.complete)
+            return s;
+
+        BLEConfig cfg;
+        auto r = ble_open(_ble, _port, cfg);
+        if (!r)
         {
-            CompletionStatus s = super.startup();
-            if (s != CompletionStatus.complete)
-                return s;
-
-            BLEConfig cfg;
-            auto r = ble_open(_ble, _port, cfg);
-            if (!r)
-            {
-                log.error("BLE radio init failed");
-                return CompletionStatus.error;
-            }
-
-            ble_set_scan_callback(_ble, &scan_dispatch);
-            ble_set_conn_callback(_ble, &conn_dispatch);
-            ble_set_discover_callback(_ble, &discover_dispatch);
-            ble_set_read_callback(_ble, &read_dispatch);
-            ble_set_write_callback(_ble, &write_dispatch);
-            ble_set_notify_callback(_ble, &notify_dispatch);
-            ble_set_ready_callback(_ble, &ready_dispatch);
-
-            _active_radios[_port] = this;
-
-            // Opening can signal before the ready callback is set.
-            schedule_deadline();
-        }
-
-        if (ble_failed(_ble))
-        {
-            log.error("BLE radio failed to start");
+            log.error("BLE radio init failed");
             return CompletionStatus.error;
         }
-        if (ble_starting(_ble))
-            return CompletionStatus.continue_;
+
+        ble_set_scan_callback(_ble, &scan_dispatch);
+        ble_set_conn_callback(_ble, &conn_dispatch);
+        ble_set_discover_callback(_ble, &discover_dispatch);
+        ble_set_read_callback(_ble, &read_dispatch);
+        ble_set_write_callback(_ble, &write_dispatch);
+        ble_set_notify_callback(_ble, &notify_dispatch);
+        ble_set_ready_callback(_ble, &ready_dispatch);
+
+        _active_radios[_port] = this;
 
         BLEScanConfig scan_cfg;
         ble_scan_start(_ble, scan_cfg);
@@ -152,11 +131,6 @@ protected:
     {
         if (_ble.is_open)
         {
-            if (!ble_stop(_ble))
-                return CompletionStatus.continue_;
-            if (_deadline_scheduled)
-                g_app.cancel(&deadline_event);
-            _deadline_scheduled = false;
             ble_set_ready_callback(_ble, null);
             _active_radios[_ble.port] = null;
             ble_close(_ble);
@@ -219,7 +193,6 @@ private:
 
     BLE _ble;
     ubyte _port;
-    bool _deadline_scheduled;
 
     // pending connect state
     enum Duration pending_connect_timeout = 10.seconds;
@@ -237,22 +210,6 @@ private:
     Map!(MACAddress, BLEAdv) _adv_handles;
     Map!(MACAddress, BLEAddrType) _addr_types; // LE address type by device, learnt from adverts
     Array!(Packet*) _emu_responses;
-
-    void schedule_deadline()
-    {
-        if (_deadline_scheduled)
-            g_app.cancel(&deadline_event);
-        MonoTime deadline = _ble.is_open ? ble_service_deadline(_ble) : MonoTime.init;
-        _deadline_scheduled = cast(bool)deadline;
-        if (_deadline_scheduled)
-            g_app.schedule(deadline, &deadline_event);
-    }
-
-    void deadline_event(MonoTime)
-    {
-        _deadline_scheduled = false;
-        service();
-    }
 
     void account_driver_drops()
     {
@@ -323,7 +280,6 @@ private:
                 }
                 else
                     _adv_handles[f.src] = adv;
-                register_adv_source(f.src, f.src);
                 _queue.complete(frame.tag, MessageState.complete);
                 return true;
 

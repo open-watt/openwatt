@@ -13,6 +13,7 @@ import urt.string;
 version (pcap_cli)
     import urt.string.format : concat;
 import urt.time;
+import urt.util : min;
 import urt.uuid;
 
 import manager;
@@ -167,6 +168,9 @@ static assert(BLEFrame.sizeof <= 24);
 
 enum uint ble_queue_timeout = 5000; // milliseconds
 
+// most radios can't scan while connecting; hear advertisers between attempts that time out
+enum Duration ble_scan_window = 10.seconds;
+
 // LE 1M PHY symbol rate; LE 2M and coded PHYs exist but nothing here negotiates them yet
 enum ble_le_1m_bitrate = 1_000_000;
 
@@ -286,8 +290,6 @@ protected:
 
     override CompletionStatus shutdown()
     {
-        _num_adv_entries = 0;
-
         while (_sessions.length > 0)
             destroy_session(_sessions[0]);
 
@@ -314,7 +316,7 @@ protected:
         if (packet.type != PacketType.ble)
             return drop_tx(packet);
 
-        PendingMessage pending = PendingMessage(callback, packet.hdr!BLEFrame, cast(ushort)packet.data.length, getTime());
+        PendingMessage pending = PendingMessage(callback, cast(ushort)packet.data.length);
         int tag = _queue.enqueue(packet, &on_frame_complete);
         if (tag < 0)
         {
@@ -346,6 +348,14 @@ protected:
     {
     }
 
+    // Backend hooks for one that connects to a single peer at a time. It passes its connects to submit_connect, and calls
+    // start_waiting_connects when one may start. start_connect takes a frame as submit_frame does.
+    bool can_connect() const
+        => false;
+
+    bool start_connect(QueuedFrame* frame)
+        => false;
+
     // Backend hook: tear down the transport connection backing a session.
     void transport_close(BLESession* session)
     {
@@ -354,81 +364,28 @@ protected:
     struct PendingMessage
     {
         MessageCallback callback;
-        BLEFrame frame;
         ushort message_length;
-        MonoTime send_time;
-    }
-
-    struct AdvEntry
-    {
-        MACAddress advertiser;
-        MACAddress source;
     }
 
     ubyte _max_in_flight = 4;
 
     Array!(BLESession*) _sessions;
 
+    enum max_waiting_connects = 32;
+    Array!ubyte _waiting_connects; // tags, in the order they start
+    MonoTime _connect_after;
+
     PriorityPacketQueue _queue;
     Map!(ubyte, PendingMessage) _pending;
 
-    enum max_adv_entries = 8;
-    AdvEntry[max_adv_entries] _adv_table;
-    ubyte _num_adv_entries;
-
-    final MACAddress find_adv_source(MACAddress advertiser)
-    {
-        foreach (ref e; _adv_table[0 .. _num_adv_entries])
-        {
-            if (e.advertiser == advertiser)
-                return e.source;
-        }
-        return MACAddress.init;
-    }
-
-    final void register_adv_source(MACAddress advertiser, MACAddress source)
-    {
-        foreach (ref e; _adv_table[0 .. _num_adv_entries])
-        {
-            if (e.advertiser == advertiser)
-            {
-                e.source = source;
-                return;
-            }
-        }
-        if (_num_adv_entries < max_adv_entries)
-            _adv_table[_num_adv_entries++] = AdvEntry(advertiser, source);
-    }
-
-    // incoming packet handler - NAT rewriting and dispatch
     final void on_incoming(Packet* p)
     {
         ref f = p.hdr!BLEFrame;
 
-        final switch (f.kind)
+        if (f.kind == BLEFrameKind.att)
         {
-            case BLEFrameKind.advert:
-                if (f.code == BLEAdvPDU.connect_ind)
-                {
-                    MACAddress server = find_adv_source(f.dst);
-                    if (server)
-                    {
-                        f.dst = server;
-                        log.info("incoming connection from ", f.src, " routed to ", server);
-                    }
-                    else
-                        log.warning("incoming connection to unknown advertisement ", f.dst);
-                }
-                break;
-
-            case BLEFrameKind.control:
-                break;
-
-            case BLEFrameKind.att:
-                auto session = find_session_by_peer(f.src);
-                if (session)
-                    f.dst = session.client;
-                break;
+            if (BLESession* session = find_session_by_peer(f.src))
+                f.dst = session.client;
         }
 
         version (DebugBLEInterface)
@@ -485,9 +442,10 @@ protected:
 
     final void send_queued_messages()
     {
-        for (QueuedFrame* frame = _queue.dequeue(); frame !is null; frame = _queue.dequeue())
+        while (submit_capacity())
         {
-            if (!submit_capacity())
+            QueuedFrame* frame = _queue.dequeue();
+            if (!frame)
                 return;
 
             version (DebugBLEInterface)
@@ -504,6 +462,51 @@ protected:
             else
                 _queue.complete(frame.tag, MessageState.failed);
         }
+    }
+
+    final bool submit_connect(QueuedFrame* frame)
+    {
+        if (_waiting_connects.empty && can_connect() && getTime() >= _connect_after)
+            return start_connect(frame);
+        if (_waiting_connects.length >= max_waiting_connects || _max_in_flight + _waiting_connects.length >= PriorityPacketQueue.max_slots)
+        {
+            log.warning("too many connections waiting");
+            return false;
+        }
+        _waiting_connects ~= frame.tag;
+        update_capacity();
+        return true;
+    }
+
+    final void start_waiting_connects(MonoTime now)
+    {
+        while (!_waiting_connects.empty && can_connect() && now >= _connect_after)
+        {
+            QueuedFrame* frame = _queue.find_in_flight(_waiting_connects[0]);
+            drop_waiting_connect(frame.tag);
+            if (!start_connect(frame))
+                _queue.complete(frame.tag, MessageState.failed);
+        }
+    }
+
+    final bool drop_waiting_connect(ubyte tag)
+    {
+        foreach (i, waiting; _waiting_connects[])
+        {
+            if (waiting == tag)
+            {
+                _waiting_connects.remove(i);
+                update_capacity();
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // a waiting connect isn't on the air, so it doesn't use a slot
+    final void update_capacity()
+    {
+        _queue.set_capacity(cast(ubyte)min(_max_in_flight + _waiting_connects.length, ubyte.max));
     }
 
     final void on_frame_complete(int tag, MessageState state)

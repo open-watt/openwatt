@@ -795,9 +795,10 @@ Two settings depend on the WiFi driver:
 
 A BLE interface is one Bluetooth LE radio. It scans continuously while running,
 feeding discovered advertisements to `/protocol/ble/device/print`, and carries
-connections opened by `/protocol/ble/client` entries. On Linux, scanning pauses
-while connecting, and an attempt that times out after about 10 seconds is
-followed by about 10 seconds of scanning before the next one.
+connections opened by `/protocol/ble/client` entries. Scanning pauses while
+connecting, except on Windows and ESP32, and an attempt times out after about 10
+seconds. Except on Windows and ESP32, connections wait their turn, and about 10
+seconds of scanning follow an attempt that timed out.
 
 | Property | Access | Values | Default | Description |
 | --- | --- | --- | --- | --- |
