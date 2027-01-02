@@ -1,0 +1,70 @@
+name: AES key cost and timing (do not merge)
+
+on:
+  push:
+    branches: [ow/aes-size-ci]
+
+permissions:
+  contents: read
+
+env:
+  BEFORE: aa103a5ac739b8c67eeabffeb5a3d89eed063fc1
+  AFTER: aa73524dde01f78ffd1352dae46f36f1ce4f2462
+
+jobs:
+  measure:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner || 'ubuntu-latest' }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: size-bl808, platform: bl808, runner: ubuntu-24.04, compiler: ldc-1.43.0, triple: riscv64-unknown-elf, make: PLATFORM=bl808 build }
+          - { name: size-bk7239n, platform: bk7239n, triple: arm-none-eabi, make: PLATFORM=bk7239n BOARD_APP_BYTES=1880064 build }
+          - { name: size-esp32s3, platform: esp32-s3, compiler: ldc-1.42.0, triple: xtensa-esp32s3-elf, idf: esp32s3, llc: 'true', make: BOARD=waveshare-esp32-s3-rs485-can esp-idf-build COREDUMP=1 }
+          - { name: timing-bl808, platform: bl808, runner: ubuntu-24.04, compiler: ldc-1.43.0, triple: riscv64-unknown-elf, timing: 'true', make: PLATFORM=bl808 build }
+          - { name: timing-esp32c6, platform: esp32-c6, triple: riscv32-esp-elf, idf: esp32c6, timing: 'true', make: PLATFORM=esp32-c6 esp-idf-build COREDUMP=0 }
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          fetch-depth: 1
+      - uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ${{ matrix.compiler || 'ldc' }}
+      - uses: ./.github/actions/setup-cross
+        if: ${{ !matrix.idf }}
+        with:
+          toolchain: ${{ matrix.triple }}
+      - uses: ./.github/actions/setup-esp-idf
+        id: esp-idf
+        if: matrix.idf
+        with:
+          targets: ${{ matrix.idf }}
+          llc: ${{ matrix.llc || 'false' }}
+      - uses: ./.github/actions/apt-install
+        if: matrix.idf
+        with:
+          key: ccache-lld
+          packages: ccache lld
+      - name: Build before and after
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          TRIPLE: ${{ matrix.triple }}
+          TIMING: ${{ matrix.timing }}
+          MAKE_ARGS: ${{ matrix.make }}${{ matrix.llc && format(' ESPRESSIF_LLC={0}', steps.esp-idf.outputs.llc) || '' }}
+        run: bash .github/aes/run.sh
+      - uses: actions/upload-artifact@v6
+        if: ${{ !cancelled() }}
+        with:
+          name: aes-${{ matrix.name }}
+          path: |
+            ${{ runner.temp }}/diag/report.txt
+            ${{ runner.temp }}/diag/revisions.txt
+            ${{ runner.temp }}/diag/*.s
+      - uses: actions/upload-artifact@v6
+        if: matrix.timing
+        with:
+          name: aes-${{ matrix.name }}-firmware
+          path: ${{ runner.temp }}/fw

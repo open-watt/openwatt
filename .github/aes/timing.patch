@@ -1,0 +1,36 @@
+diff --git a/src/protocol/matter/package.d b/src/protocol/matter/package.d
+index 5efeab0b2..01efbe090 100644
+--- a/src/protocol/matter/package.d
++++ b/src/protocol/matter/package.d
+@@ -33,6 +33,31 @@ nothrow @nogc:
+         g_app.console.register_command!(read, "read")("/protocol/matter", cast(void*)null);
+         g_app.console.register_command!(write, "write")("/protocol/matter", cast(void*)null);
+         g_app.console.register_command!(invoke, "invoke")("/protocol/matter", cast(void*)null);
++        g_app.console.register_command!(aes_time, "aes-time")("/protocol/matter", cast(void*)null);
++    }
++
++    // a full 802.15.4 frame: 127 bytes less the checksum, a 23 byte header and a 4 byte tag
++    static void aes_time(Session session)
++    {
++        import urt.crypto.aes_ccm : aes_ccm;
++        import urt.time : getTime;
++
++        enum rounds = 500;
++        ubyte[16] key = 0x5A;
++        ubyte[13] nonce = 7;
++        ubyte[125] frame = 0xA5;
++        foreach (pass; 0 .. 3)
++        {
++            bool ok = true;
++            const start = getTime();
++            foreach (i; 0 .. rounds)
++            {
++                nonce[0] = cast(ubyte)i;
++                ok &= aes_ccm(key, nonce, frame, 23, 4, false);
++            }
++            const ulong taken = (getTime() - start).as!"usecs";
++            session.write_line("seal: ", taken, " us for ", cast(uint)rounds, " frames", ok ? "" : " FAILED");
++        }
+     }
+ 
+     static void update()
