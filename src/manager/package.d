@@ -1731,6 +1731,11 @@ static if (has!"api" || has!"automation" || has!"mqtt" || has!"sync") unittest
     {
         import protocol.ip : test_udp6_links;
         test_udp6_links();
+        version (ipv6_ra)
+        {
+            import protocol.ip.ra : test_ra_routes;
+            test_ra_routes();
+        }
     }
 }
 
