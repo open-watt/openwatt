@@ -1025,16 +1025,7 @@ private:
         // handle redirects
         if (response.status_code >= 300 && response.status_code < 400)
         {
-            const(char)[] location;
-            foreach (ref h; response.headers[])
-            {
-                if (h.key[].ieq("location"))
-                {
-                    location = h.value[];
-                    break;
-                }
-            }
-
+            const(char)[] location = response.header("Location")[];
             if (location.empty)
             {
                 log.warning("redirect with no Location header");

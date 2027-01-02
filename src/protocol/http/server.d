@@ -984,6 +984,34 @@ HTTPServer.Session* session_of(Stream stream)
 }
 
 
+// gzip, 29 bytes
+version (unittest)
+enum zeros_1000 = "\x1F\x8B\x08\x00\x00\x00\x00\x00\x02\x0A\x63\x60\x18\x05\xA3\x60\x14\x0C\x77\x00\x00\x80\x17\x0B\x06\xE8\x03\x00\x00";
+
+version (unittest)
+package final class Line : Stream
+{
+nothrow @nogc:
+    enum type_name = "http-test-line";
+    ~this() {}
+    this(CID id, ObjectFlags flags = ObjectFlags.none)
+    {
+        super(collection_type_info!Line, id, flags);
+    }
+    override size_t tx_request() const
+        => room;
+    override void queue_tx_page(Page* page)
+    {
+        room -= page.length;
+        output ~= cast(const(char)[])page.data;
+        page_free(page);
+    }
+    void activate() { set_state(State.running); }
+    void deactivate() { set_state(State.disabled); }
+    size_t room = size_t.max;
+    Array!char output;
+}
+
 unittest
 {
     static struct Text
@@ -1041,28 +1069,6 @@ unittest
         page = chunked.produce(req, status);
         output.clear();
         assert(status == TxStatus.end && take(page, output) == "0\r\n\r\n");
-    }
-
-    static class Line : Stream
-    {
-    nothrow @nogc:
-        enum type_name = "http-test-line";
-        ~this() {}
-        this(CID id, ObjectFlags flags = ObjectFlags.none)
-        {
-            super(collection_type_info!Line, id, flags);
-        }
-        override size_t tx_request() const
-            => room;
-        override void queue_tx_page(Page* page)
-        {
-            room -= page.length;
-            take(page, output);
-        }
-        void activate() { set_state(State.running); }
-        void deactivate() { set_state(State.disabled); }
-        size_t room = size_t.max;
-        Array!char output;
     }
 
     HTTPServer server = alloc!HTTPServer(CID(1));
@@ -1141,4 +1147,227 @@ unittest
         server.remove_uri_handler(HTTPMethod.PUT, &upload.begin);
     }
     line.deactivate();
+}
+
+unittest
+{
+    static struct Sink
+    {
+    nothrow @nogc:
+        uint heads, messages;
+        size_t length, fields;
+        bool credentials;
+
+        int head(ref const HTTPMessage, out StreamingChunkHandler)
+        {
+            ++heads;
+            return 0;
+        }
+        int take(ref const HTTPMessage message)
+        {
+            ++messages;
+            length = message.content.length;
+            fields = message.headers.length;
+            credentials = message.username == "a" && message.password == "b";
+            return 0;
+        }
+    }
+
+    Line line = alloc!Line(CID(1));
+    scope (exit) free(line);
+    line.activate();
+    scope (exit) line.deactivate();
+    Sink sink;
+
+    int parse(scope const(char)[][] parts...)
+    {
+        sink = Sink();
+        HTTPParser parser = HTTPParser(&sink.take);
+        parser.headers_ready_handler = &sink.head;
+        int result;
+        foreach (part; parts)
+        {
+            result = parser.feed(cast(const(ubyte)[])part, line);
+            if (result != 0)
+                break;
+        }
+        return result;
+    }
+
+    // header names match in any case, as do the coding and the auth scheme
+    assert(parse("POST / HTTP/1.1\r\ncontent-length: 3\r\nAUTHORIZATION: basic YTpi\r\n\r\nabc") == 0 && sink.messages == 1 && sink.length == 3 && sink.credentials);
+
+    // a body has one length or the request is refused, before a handler hears of it
+    enum post = "POST / HTTP/1.1\r\n";
+    enum chunked = "Transfer-Encoding: chunked\r\n";
+    foreach (const(char)[] bad; ["Content-Length: -1\r\n", "Content-Length: +3\r\n", "Content-Length: 3x\r\n", "Content-Length: 0x3\r\n", "Content-Length:\r\n",
+                                 "Content-Length: 18446744073709551616\r\n", "Content-Length: 3, 3\r\n", "Content-Length: 3\r\nContent-Length: 4\r\n",
+                                 "Content-Length: 3\r\n" ~ chunked, chunked ~ "content-length: 3\r\n", chunked ~ chunked,
+                                 "Transfer-Encoding: gzip, chunked\r\n", "Transfer-Encoding: identity\r\n", "Transfer-Encoding: xchunked\r\n",
+                                 "Content-Length : 3\r\n", "X: a\nContent-Length: 3\r\n"])
+        assert(parse(post, bad, "\r\n", "abc") < 0 && sink.heads == 0 && sink.messages == 0, bad);
+    static if (size_t.sizeof == 4)
+        assert(parse(post, "Content-Length: 4294967299\r\n\r\nabc") < 0);
+    assert(parse("POST / HTTP/1.0\r\n", chunked, "\r\n") < 0 && sink.heads == 0);
+    assert(parse("HEAD / HTTP/1.1\r\nContent-Length: 3\r\n\r\nabc") < 0 && parse("HEAD / HTTP/1.1\r\n", chunked, "\r\n") < 0);
+    assert(parse("HEAD / HTTP/1.1\r\nContent-Length: 0\r\n\r\n") == 0 && sink.messages == 1);
+    assert(parse(post, "Content-Length: 3\r\nContent-Length: 3\r\n\r\nabc") == 0 && sink.length == 3);
+
+    foreach (const(char)[] bad; ["-1", "+3", "", "3;x", "10000000000000003"])
+        assert(parse(post, chunked, "\r\n", bad, "\r\nabc\r\n") < 0 && sink.messages == 0, bad);
+    static if (size_t.sizeof == 4)
+        assert(parse(post, chunked, "\r\n100000003\r\nabc\r\n") < 0);
+
+    // a request's field name is a token, and its value holds no control character but a tab
+    enum chunk = "\r\n3\r\nabc\r\n0\r\n";
+    foreach (const(char)[] bad; [": a\r\n", " : a\r\n", "X : a\r\n", "X\t: a\r\n", "X Y: a\r\n", "X\x01: a\r\n", "X\x7F: a\r\n", "X\x80: a\r\n", "X\r\n",
+                                 "X: a\0b\r\n", "X: \x01\r\n", "X: a\x0B\r\n", "X: a\x1F\r\n", "X: a\x7Fb\r\n", "X: a\rb\r\n", "X: a\r\r\n", "X:\n a\r\n"])
+    {
+        assert(parse(post, bad, "\r\n") < 0 && sink.heads == 0 && sink.messages == 0, bad);
+        assert(parse(post, chunked, chunk, bad, "\r\n") < 0 && sink.messages == 0, bad);
+    }
+    foreach (c; `"(),/;<=>?@[\]{}`)
+        assert(parse(post, "X", (&c)[0 .. 1], ": a\r\n\r\n") < 0 && sink.heads == 0);
+    assert(parse(post, "!#$%&'*+-.^_`|~09azAZ: a\tb\x80\xFF\r\nX:\r\n\r\n") == 0 && sink.messages == 1 && sink.fields == 2);
+
+    // a trailer never joins the headers, nor alters what they said
+    foreach (const(char)[] late; ["Authorization: Basic YTpi\r\n", "Host: b\r\n", "Origin: b\r\n", "Content-Encoding: gzip\r\n", "Content-Encoding: x-unknown\r\n", "Content-Type: text/html\r\n",
+                                  "Content-Length: 9\r\n", "Transfer-Encoding: gzip\r\n", "Host: b\r\nContent-Length: 0\r\n"])
+    {
+        assert(parse(post, "transfer-encoding: Chunked\r\n", chunk, late, "\r\n") == 0 && sink.messages == 1, late);
+        assert(sink.length == 3 && sink.fields == 1 && !sink.credentials, late);
+        assert(parse("HTTP/1.1 200 OK\r\n", chunked, chunk, late, "\r\n") == 0 && sink.messages == 1 && sink.length == 3 && sink.fields == 1, late);
+    }
+
+    // but it counts toward the same limits
+    Array!char half;
+    foreach (_; 0 .. 64)
+        half ~= "X: a\r\n";
+    assert(parse(post, chunked, chunk, half[], half[0 .. $ - 6], "\r\n") == 0 && sink.messages == 1 && sink.fields == 1);
+    assert(parse(post, chunked, chunk, half[], half[], "\r\n") < 0 && sink.messages == 0);
+    char[8192] wide = 'x';
+    assert(parse(post, chunked, chunk, "X:", wide[], "\r\n\r\n") < 0 && sink.messages == 0);
+
+    // a response is read more loosely: chunked may repeat and wins over any length, identity says nothing, and a name may be padded
+    enum abc = "\r\n3\r\nabc\r\n0\r\n\r\n";
+    foreach (const(char)[] odd; ["Content-Length : 9\r\n", "Content-Length: -1\r\n", "Content-Length: 3\r\nContent-Length: 4\r\n", chunked, "Transfer-Encoding: identity\r\n", "X Y: \x01\r\n"])
+        assert(parse("HTTP/1.1 200 OK\r\n", odd, chunked, abc) == 0 && sink.messages == 1 && sink.length == 3, odd);
+    assert(parse("HTTP/1.0 200 OK\r\n", chunked, abc) == 0 && sink.length == 3);
+    assert(parse("HTTP/1.1 200 OK\r\nTransfer-Encoding: identity\r\nContent-Length: 3\r\n\r\nabc") == 0 && sink.messages == 1 && sink.length == 3);
+    foreach (const(char)[] bad; ["Content-Length: -1\r\n", "Content-Length: 3\r\nContent-Length: 4\r\n", "Transfer-Encoding: gzip, chunked\r\n"])
+        assert(parse("HTTP/1.1 200 OK\r\n", bad, "\r\nabc") < 0 && sink.messages == 0, bad);
+
+    // a header line that never ends and a reason too long for a String are refused
+    char[1000] filler = 'x';
+    assert(parse(post, filler[], filler[], filler[], filler[], filler[], filler[], filler[], filler[], filler[]) < 0);
+    Array!char reply;
+    reply ~= "HTTP/1.1 200 ";
+    foreach (_; 0 .. 33)
+        reply ~= filler[];
+    reply ~= "\r\n\r\n";
+    assert(parse(reply[]) < 0);
+
+    // with no limit on the body, a gzip trailer that claims more than deflate could hold is refused before the buffer is allocated
+    {
+        import urt.mem.reclaim : memory_in_use, register_memory_threat, unregister_memory_threat;
+
+        static struct Watch
+        {
+            bool fired;
+            void on(size_t) nothrow @nogc { fired = true; }
+        }
+        Watch watch;
+        size_t used = memory_in_use();
+        assert(register_memory_threat(&watch.on, used + 0x80000, used + 0x40000));
+        scope (exit) unregister_memory_threat(&watch.on);
+        enum gzipped = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 29\r\n\r\n";
+        assert(parse(gzipped, zeros_1000) == 0 && sink.messages == 1 && sink.length == 1000);
+        assert(parse(gzipped, zeros_1000[0 .. $ - 4], "\0\0\x10\0") < 0 && sink.messages == 0 && !watch.fired);
+    }
+
+    // only a coding the parser can decode is offered
+    HTTPMessage get;
+    get.http_version = HTTPVersion.V1_1;
+    Array!char offer = format_message_head(get, "x", false, 0);
+    assert(offer[].contains("Accept-Encoding: gzip\r\n"));
+}
+
+// an upgrade is answered whatever the client offers with it, and nothing it sends reaches an assert
+version (unittest) version (websocket)
+public void test_ws_upgrade()
+{
+    import protocol.http.websocket : WebSocket, WebSocketServer;
+    import router.iface.bridge : BridgeInterface;
+
+    HTTPServer http = Collection!HTTPServer().create("ws-test-http");
+    WebSocketServer ws_server = Collection!WebSocketServer().create("ws-test", ObjectFlags.none, NamedArgument("http-server", http));
+    assert(ws_server && ws_server.running);
+
+    // what the server answered; empty if it closed the connection without a word
+    static const(char)[] request(HTTPServer http, const(char)[] text, ref Array!char answer)
+    {
+        Line line = Collection!Line().create("ws-test-line");
+        assert(line && line.running);
+        http.accept_http_connection(line, InetAddress(), null);
+        HTTPServer.Session* session = http._sessions[$ - 1];
+        session.on_data(line, text, MonoTime());
+        answer = line.output[];
+        if (!answer.length)
+            assert(session._finished);
+        session._finished = true;
+        http.update();
+        Collection!BaseInterface().update_all();
+        foreach (ws; Collection!WebSocket().values)
+        {
+            assert(ws.running);
+            ws.destroy();
+        }
+        foreach (_; 0 .. 4)
+        {
+            Collection!BaseInterface().update_all();
+            Collection!Stream().update_all();
+        }
+        assert(http._sessions.empty && Collection!Line().item_count == 0 && Collection!WebSocket().item_count == 0);
+        return answer[];
+    }
+
+    enum upgrade = "GET /ws HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n";
+    enum key = "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+    enum version_13 = "Sec-WebSocket-Version: 13\r\n";
+    Array!char answer;
+
+    // an interface that holds the session's name costs that client its connection, and the next one is served
+    BridgeInterface holder = Collection!BridgeInterface().create("ws-test1");
+    assert(holder && request(http, tconcat(upgrade, key, version_13, "\r\n"), answer).empty);
+    holder.destroy();
+
+    foreach (const(char)[] offer; ["", "permessage-deflate", "permessage-deflate; server_no_context_takeover", "x-unknown; a=\"b;c\", ;;,", ";"])
+    {
+        const(char)[] accepted = request(http, tconcat(upgrade, key, version_13, "Sec-WebSocket-Extensions: ", offer, "\r\n\r\n"), answer);
+        assert(accepted.startsWith("HTTP/1.1 101 ") && accepted.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"));
+        assert(!accepted.contains("Sec-WebSocket-Extensions"));
+    }
+
+    foreach (const(char)[] bad; ["", "Sec-WebSocket-Key: \r\n", "Sec-WebSocket-Key: ab\r\n", "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQAA\r\n", "Sec-WebSocket-Key: !!!!!!!!!!!!!!!!!!!!!!==\r\n"])
+        assert(request(http, tconcat(upgrade, bad, version_13, "\r\n"), answer).startsWith("HTTP/1.1 400 "));
+    foreach (const(char)[] bad; ["", "Sec-WebSocket-Version: 8\r\n", "Sec-WebSocket-Version: 99999999999999999999\r\n"])
+    {
+        const(char)[] refused = request(http, tconcat(upgrade, key, bad, "\r\n"), answer);
+        assert(refused.startsWith("HTTP/1.1 426 ") && refused.contains("Sec-WebSocket-Version: 13\r\n"));
+    }
+    assert(request(http, "GET /ws HTTP/1.1\r\nupgrade: WebSocket\r\nconnection: upgrade\r\nSec-Websocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nsec-websocket-version: 13\r\n\r\n", answer).startsWith("HTTP/1.1 101 "));
+
+    // a body the parser cannot decode, or one that would outgrow the limit, closes the connection
+    foreach (const(char)[] encoding; ["deflate", "br", "x-unknown"])
+        assert(request(http, tconcat(upgrade, key, version_13, "Content-Encoding: ", encoding, "\r\n\r\n"), answer).empty);
+    http.max_request_body = 100;
+    assert(request(http, tconcat(upgrade, key, version_13, "Content-Encoding: gzip\r\nContent-Length: 29\r\n\r\n", zeros_1000), answer).empty);
+    http.max_request_body = 1000;
+    assert(request(http, tconcat(upgrade, key, version_13, "Content-Encoding: gzip\r\nContent-Length: 29\r\n\r\n", zeros_1000), answer).startsWith("HTTP/1.1 101 "));
+    assert(request(http, tconcat(upgrade, key, version_13, "Transfer-Encoding: chunked\r\n\r\n1\r\nx\r\n", size_t.sizeof == 8 ? "FFFFFFFFFFFFFFFF" : "FFFFFFFF", "\r\n"), answer).empty);
+
+    ws_server.destroy();
+    http.destroy();
+    Collection!WebSocketServer().update_all();
+    Collection!HTTPServer().update_all();
 }
