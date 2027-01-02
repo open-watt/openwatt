@@ -289,7 +289,8 @@ their own. A producer sends while the session admits bulk, which stops at half i
 frames always find room above it; the session's room re-invites the producer. A refused control
 frame restarts the session, and a refused value or log is backpressure its producer keeps. A session
 that closes restarts its peer, and a remote that reboots opens a new session, which a server answers
-with a new peer.
+with a new peer. Two nodes that dial each other should be updated together, as an older build may not
+reconnect to a newer one.
 
 ## The link contract
 

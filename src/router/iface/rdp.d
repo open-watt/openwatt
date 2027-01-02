@@ -603,6 +603,7 @@ nothrow @nogc:
     bool _writable_due;
     bool _receiving;
     bool _heard;        // a frame has passed this session's check, so the peer has finished its handshake
+    bool _answering;    // the answer to the peer's open goes before data, and in place of an open of our own
 
     ~this()
     {
@@ -817,7 +818,7 @@ nothrow @nogc:
 
     bool cut_frame(MonoTime now, bool probe = false)
     {
-        if (_phase != Phase.established || !(probe || window_open()))
+        if (_phase != Phase.established || _answering || !(probe || window_open()))
             return false;
         if (!_ep.egress_ready(_peer, probe ? PCP.nc : cast(PCP)top_lane()))
         {
@@ -972,7 +973,8 @@ nothrow @nogc:
 
     void send_open(MonoTime now)
     {
-        send_control(type_open, now);
+        if (!_answering)
+            send_control(type_open, now);
         uint wait = _rto_us << (_open_tries < 4 ? _open_tries : 4);
         if (wait > rto_max_us)
             wait = rto_max_us;
@@ -1283,7 +1285,8 @@ nothrow @nogc:
                     send_control(type_open_ack, now);
                 return;
             }
-            // two answers to this open: the peer has replaced a session, and which one cannot be told
+            // the peer has restarted, or given this open two answers: it replaced a session, and which one cannot be told
+            _answering = !is_ack;
             fail_session(now, false);
             if (is_ack || _ep._closing)
                 return;
@@ -1294,10 +1297,15 @@ nothrow @nogc:
                 return;
             begin();
         }
+        _answering = true;
         establish(isn, nonce, peer_max, now);
+        _answering = false;
         // the established handler may have refused the session
-        if (!is_ack && _phase == Phase.established && !_ep._closing)
+        if (_phase != Phase.established || _ep._closing)
+            return;
+        if (!is_ack)
             send_control(type_open_ack, now);
+        pump(now);
     }
 
     void establish(ubyte isn, ubyte nonce, ushort peer_max, MonoTime now)
@@ -1313,8 +1321,6 @@ nothrow @nogc:
         _phase = Phase.established;
         _quiet_since = now;
         _ep.event(_peer, RDPEvent.established);
-        if (_phase == Phase.established)
-            pump(now);
     }
 
     // a held endpoint reopens at once; any other session is swept when the endpoint's handlers return
@@ -1666,6 +1672,7 @@ unittest
         uint writable;
         bool close_on_writable;
         bool refuse;
+        Packet* greeting;
 
         void on_event(RDPEndpoint* ep, ref const InetAddress peer, RDPEvent e) nothrow @nogc
         {
@@ -1677,6 +1684,11 @@ unittest
             }
             if (e == RDPEvent.writable && close_on_writable)
                 ep.close();
+            if (e == RDPEvent.established && greeting)
+            {
+                assert(ep.send(greeting, peer) > 0);
+                greeting = null;
+            }
             if (e == RDPEvent.established && refuse)
                 ep.close_session(peer, false);
         }
@@ -2562,6 +2574,58 @@ unittest
         assert(w.a.send(make_message(0, 20, PCP.be), w.addr_b) > 0);
         w.tick();
         assert(sk.count == 2 && sk.bad == 0 && unused[1].count == 0 && ex[1].closed == 0);
+        w.a.close();
+        w.b.close();
+    }
+
+    // an open is answered before data goes back, whether the messages wait in a listener's own open, a dialled
+    // endpoint's or the established handler; the accepting end's open is lost, so its opener has only the answer
+    foreach (source; 0 .. 3)
+    {
+        Wire w;
+        w.addr_a = wire.addr_a;
+        w.addr_b = wire.addr_b;
+        Sink at_a, at_b;
+        Events ex, ey;
+        Completions sent;
+        w.a = make_endpoint(w, at_a, ex, &w.addr_b);
+        w.b = make_endpoint(w, at_b, ey, source == 1 ? &w.addr_a : null);
+        if (source == 2)
+            ey.greeting = make_message(0, 20, PCP.be);
+        else
+            assert(w.b.send(make_message(0, 20, PCP.be), w.addr_a, &sent.done) > 0);
+        w.to_a.clear();
+        w.flush(w.b);
+        assert(w.to_a.length == 2 && w.to_a[0].bytes[0] >> 5 == type_open_ack, "data overtakes the open-ack");
+        w.tick();
+        assert(ex.established == 1 && ey.established == 1 && ex.closed == 0 && ey.closed == 0);
+        assert(at_a.count == 1 && at_a.bad == 0 && sent.other == 0 && sent.complete == (source != 2));
+        w.a.close();
+        w.b.close();
+    }
+
+    // both ends dial, and one reopens while the other's open is on its way: they settle, and each open is answered once
+    foreach (quiet; 0 .. 2)
+    {
+        Wire w;
+        w.addr_a = wire.addr_a;
+        w.addr_b = wire.addr_b;
+        Sink at_a, at_b;
+        Events ex, ey;
+        w.a = make_endpoint(w, at_a, ex, &w.addr_b);
+        w.b = make_endpoint(w, at_b, ey, &w.addr_a);
+        w.flush(w.a);
+        w.b.close_session(w.addr_a, quiet == 0);
+        foreach (_; 0 .. 20)
+        {
+            w.flush(w.b);
+            w.flush(w.a);
+        }
+        assert(w.to_a.empty && w.to_b.empty, "the two ends replace each other's session for ever");
+        assert(w.a.send(make_message(0, 20, PCP.be), w.addr_b) > 0);
+        assert(w.b.send(make_message(0, 20, PCP.be), w.addr_a) > 0);
+        w.tick(60);
+        assert(at_a.count == 1 && at_b.count == 1 && at_a.bad == 0 && at_b.bad == 0, "the two ends disagree on the session");
         w.a.close();
         w.b.close();
     }
