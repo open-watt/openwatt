@@ -1,7 +1,7 @@
 name: RSTP bench images
 on:
-  pull_request:
-    branches: [ "master" ]
+  push:
+    branches: [ "ow/rstp-bench" ]
 permissions:
   contents: read
 jobs:
