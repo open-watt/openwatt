@@ -139,6 +139,45 @@ version (pcap_cli)
 
 __gshared IncomingPacketHandler[PacketType.count] _frame_handlers;
 
+// Whether frames sent to one interface can leave by the other. By name, as either may not exist yet.
+bool leads_to(const(char)[] from, const(char)[] target)
+{
+    ++_walk;
+    return walk_to(from, target);
+}
+
+private __gshared uint _walk;
+
+private bool walk_to(const(char)[] from, const(char)[] target)
+{
+    if (from == target)
+        return true;
+    if (!from.length)
+        return false;
+    BaseInterface iface = Collection!BaseInterface().get(from);
+    if (iface)
+    {
+        if (iface._last_walk == _walk)
+            return false;
+        iface._last_walk = _walk;
+    }
+    if (auto vlan = dyn_cast!VLANInterface(iface))
+        return walk_to(vlan.parent_name, target);
+    static if (has!"bridge")
+    {
+        import router.iface.bridge : BridgePort;
+        foreach (port; Collection!BridgePort().values)
+        {
+            if (port._last_walk == _walk || port.bridge != from)
+                continue;
+            port._last_walk = _walk;
+            if (walk_to(port.interface_name, target))
+                return true;
+        }
+    }
+    return false;
+}
+
 bool register_frame_handler(PacketType type, IncomingPacketHandler handler)
 {
     if (_frame_handlers[type] !is null)
@@ -692,6 +731,9 @@ protected:
 
     enum ushort default_mtu = 1500;
 
+    override const(char)[] check_rename(const(char)[] value)
+        => leads_to(name[], value) || leads_to(value, name[]) ? "name would make the interface lead back to itself" : null;
+
     void on_mtu_changed() {}
 
     ushort l2_header() const pure
@@ -1051,6 +1093,7 @@ protected:
 
     // TODO: this package section should be refactored out of existence!
 package:
+    uint _last_walk;
     ObjectRef!BaseInterface _master;
     byte _slave_id;
     bool _master_subscribed;
@@ -2456,6 +2499,48 @@ unittest
     follows.destroy();
     own.destroy();
     dark.destroy();
+    Collection!BaseInterface().update_all();
+
+    // a vlan can't ride on itself
+    VLANInterface lower = Collection!VLANInterface().create("link-test-lower", ObjectFlags.none, NamedArgument("vlan", 31));
+    VLANInterface upper = Collection!VLANInterface().create("link-test-upper", ObjectFlags.none, NamedArgument("interface", lower), NamedArgument("vlan", 32));
+    assert(upper.iface is lower);
+    assert(lower.iface(lower) !is null && lower.iface(upper) !is null && lower.iface is null);
+
+    // however many are stacked
+    VLANInterface[40] stack;
+    foreach (i, ref v; stack)
+    {
+        v = Collection!VLANInterface().create(null, ObjectFlags.none, NamedArgument("interface", i ? stack[i - 1] : upper), NamedArgument("vlan", 10));
+        assert(v);
+    }
+    assert(lower.iface(stack[$ - 1]) !is null && lower.iface is null);
+    foreach_reverse (v; stack)
+        v.destroy();
+
+    // nor by a rename to a name that something above it waits for; any other interface may take it
+    lower.destroy();
+    Collection!BaseInterface().update_all();
+    lower = Collection!VLANInterface().create("link-test-loop", ObjectFlags.none, NamedArgument("interface", upper), NamedArgument("vlan", 31));
+    assert(lower && lower.name("link-test-lower") !is null && lower.name[] == "link-test-loop");
+    assert(upper.iface is null);
+    lower.destroy();
+    Port base = Collection!Port().create("link-test-base");
+    foreach (renamed; 0 .. 2)
+    {
+        lower = Collection!VLANInterface().create(renamed ? "link-test-other" : "link-test-lower", ObjectFlags.none, NamedArgument("interface", base), NamedArgument("vlan", 31));
+        assert(lower && (!renamed || lower.name("link-test-lower") is null));
+        foreach (_; 0 .. 4)
+            Collection!BaseInterface().update_all();
+        assert(upper.iface is lower && upper.running);
+        lower.set_link_speed(100 + renamed);
+        assert(upper.tx_link_speed == 100 + renamed);
+        lower.destroy();
+        Collection!BaseInterface().update_all();
+        assert(upper.iface is null && !upper.running);
+    }
+    upper.destroy();
+    base.destroy();
     Collection!BaseInterface().update_all();
 
     // a vlan takes its parent's capacity again each time the parent comes up

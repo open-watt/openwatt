@@ -1539,6 +1539,9 @@ nothrow @nogc:
             => _tree_port.state;
     }
 
+package:
+    uint _last_walk;
+
 protected:
     override bool validate() const
         => bridge.length && interface_name.length;
@@ -1619,20 +1622,8 @@ private:
         foreach (p; Collection!BridgePort().values)
             if (p !is this && p.interface_name == member)
                 return "interface already has a bridge port";
-        const(char)[] ancestor = master;
-        for (uint depth = 0; ancestor.length; ++depth)
-        {
-            if (ancestor == member || depth > Collection!BridgePort().item_count)
-                return "bridge membership would form a cycle";
-            const(char)[] next;
-            foreach (p; Collection!BridgePort().values)
-                if (p !is this && p.interface_name == ancestor)
-                {
-                    next = p.bridge;
-                    break;
-                }
-            ancestor = next;
-        }
+        if (master.length && leads_to(member, master))
+            return "bridge membership would form a cycle";
         uint count;
         foreach (p; Collection!BridgePort().values)
             if (p !is this && p.bridge == master)
