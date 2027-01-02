@@ -10,13 +10,14 @@ import urt.inet;
 import urt.log;
 import urt.map;
 import urt.mem;
-import urt.mem.pagepool : Page;
+import urt.mem.pagepool : Page, page_alloc, page_free;
 import urt.meta.nullable;
 import urt.result;
 import urt.string;
 version (pcap_cli)
     import urt.string.format : concat;
 import urt.time;
+import urt.util : min;
 
 import manager;
 import manager.base;
@@ -420,7 +421,11 @@ protected:
         _expect_message_type = ModbusFrameType.unknown;
         _last_receive_event = MonoTime();
         _baud_estimated = false;
-        _tail_bytes = 0;
+        if (_rx_page)
+            page_free(_rx_page);
+        _rx_page = null;
+        _rx_header_length = 0;
+        _rx_skip = 0;
 
         foreach (kvp; _pending[])
         {
@@ -593,8 +598,11 @@ private:
     ushort _sequence_number;
     ModbusFrameType _expect_message_type = ModbusFrameType.unknown;
 
-    ubyte[260] _tail;
-    ushort _tail_bytes;
+    enum max_adu_length = 260;
+    Page* _rx_page;     // the start of a frame whose end has not arrived
+    uint _rx_skip;      // what is still to come of a TCP frame being passed over
+    ubyte[mbap_length] _rx_header;  // the start of a TCP frame, until its length is known
+    ubyte _rx_header_length;
 
     Stream active_stream()
     {
@@ -633,27 +641,52 @@ private:
     void incoming_bytes(Stream source, const(void)[] data, MonoTime rx_time)
     {
         const(ubyte)[] src = cast(const(ubyte)[])data;
-
-        ubyte[1024] buffer = void;
-        size_t length = _tail_bytes;
-        if (_tail_bytes)
-            buffer[0 .. _tail_bytes] = _tail[0 .. _tail_bytes];
-        _tail_bytes = 0;
-
-        while (true)
+        receive: while (src.length)
         {
-            size_t space = buffer.length - length;
-            size_t take = src.length < space ? src.length : space;
-            if (take)
+            if (_rx_skip)
             {
-                buffer[length .. length + take] = src[0 .. take];
-                length += take;
+                size_t skip = min(_rx_skip, src.length);
+                _rx_skip -= cast(uint)skip;
+                src = src[skip .. $];
+                continue;
+            }
+            if (_rx_header_length)
+            {
+                size_t take = min(mbap_length - _rx_header_length, src.length);
+                _rx_header[_rx_header_length .. _rx_header_length + take] = src[0 .. take];
+                _rx_header_length += take;
                 src = src[take .. $];
+                if (_rx_header_length < mbap_length)
+                    return;
+                _rx_header_length = 0;
+                if (valid_mbap(_rx_header))
+                    hold_partial(null, _rx_header);
+                else
+                    pass_over(_rx_header);
+                continue;
+            }
+
+            Page* page = _rx_page;
+            _rx_page = null;
+            scope (exit)
+            {
+                if (page)
+                    page_free(page);
+            }
+
+            const(ubyte)[] bytes = src;
+            size_t held = 0;
+            if (page)
+            {
+                held = page.length;
+                size_t take = min(src.length, page.tailroom);
+                page.length += cast(ushort)take;
+                (cast(ubyte[])page.data)[held .. $] = src[0 .. take];
+                bytes = cast(const(ubyte)[])page.data;
             }
 
             size_t offset = 0;
-            bool partial = false;
-            while (offset < length)
+            while (offset < bytes.length && !(page && offset >= held))
             {
                 const(void)[] message = void;
                 ModbusFrameInfo frame_info = void;
@@ -662,19 +695,19 @@ private:
                 final switch (protocol)
                 {
                     case ModbusProtocol.unknown:
-                        taken = parse_rtu(buffer[offset .. length], message, frame_info);
+                        taken = parse_rtu(bytes[offset .. $], message, frame_info);
                         if (taken > 0)
                         {
                             protocol = ModbusProtocol.rtu;
                             goto set_running;
                         }
-                        taken = parse_tcp(buffer[offset .. length], message, frame_info);
+                        taken = parse_tcp(bytes[offset .. $], message, frame_info);
                         if (taken > 0)
                         {
                             protocol = ModbusProtocol.tcp;
                             goto set_running;
                         }
-                        taken = parse_ascii(buffer[offset .. length], message, frame_info);
+                        taken = parse_ascii(bytes[offset .. $], message, frame_info);
                         if (taken > 0)
                         {
                             protocol = ModbusProtocol.ascii;
@@ -684,13 +717,19 @@ private:
                         restart();
                         return;
                     case ModbusProtocol.rtu:
-                        taken = parse_rtu(buffer[offset .. length], message, frame_info);
+                        taken = parse_rtu(bytes[offset .. $], message, frame_info);
                         break;
                     case ModbusProtocol.tcp:
-                        taken = parse_tcp(buffer[offset .. length], message, frame_info);
+                        if (bytes.length - offset >= mbap_length && !valid_mbap(bytes[offset .. $]))
+                        {
+                            pass_over(bytes[offset .. offset + mbap_length]);
+                            src = src[offset + mbap_length .. $];
+                            continue receive;
+                        }
+                        taken = parse_tcp(bytes[offset .. $], message, frame_info);
                         break;
                     case ModbusProtocol.ascii:
-                        taken = parse_ascii(buffer[offset .. length], message, frame_info);
+                        taken = parse_ascii(bytes[offset .. $], message, frame_info);
                         break;
                     set_running:
                         set_state(State.running);
@@ -698,33 +737,60 @@ private:
                 }
 
                 if (taken == 0)
-                {
-                    // split packet; keep at most one message worth at the front
-                    import urt.util : min;
-                    size_t remain = length - offset;
-                    size_t keep = min(remain, 259);
-                    size_t trunc = remain - keep;
-                    memmove(buffer.ptr, buffer.ptr + offset + trunc, keep);
-                    length = keep;
-                    partial = true;
                     break;
-                }
                 offset += taken;
                 incoming_frame(message, rx_time, frame_info);
+                if (!_subscribed)
+                    return; // torn down beneath the callback; the rest of the input is no longer ours
             }
-            if (!partial)
-                length = 0;
 
-            if (src.length == 0)
+            if (page && offset >= held)
             {
-                if (length)
-                {
-                    _tail[0 .. length] = buffer[0 .. length];
-                    _tail_bytes = cast(ushort)length;
-                }
-                return;
+                // the held frame is complete; what follows it is parsed where it lies
+                src = src[offset - held .. $];
+                continue;
             }
+            src = src[bytes.length - held .. $];
+
+            // split packet; keep at most one message worth
+            const(ubyte)[] partial = bytes[offset .. $];
+            if (partial.length == 0)
+                return;
+            if (partial.length >= max_adu_length)
+                partial = partial[$ - (max_adu_length - 1) .. $];
+            hold_partial(page, partial);
+            page = null;
         }
+    }
+
+    void hold_partial(Page* page, const(ubyte)[] partial)
+    {
+        if (protocol == ModbusProtocol.tcp && partial.length < mbap_length)
+        {
+            _rx_header[0 .. partial.length] = partial[];
+            _rx_header_length = cast(ubyte)partial.length;
+            return;
+        }
+        if (!page)
+            page = page_alloc(max_adu_length);
+        if (!page)
+        {
+            if (protocol == ModbusProtocol.tcp)
+                pass_over(partial);
+            else
+                add_rx_drop();
+            return;
+        }
+        memmove(page.data.ptr, partial.ptr, partial.length);
+        page.length = cast(ushort)partial.length;
+        _rx_page = page;
+    }
+
+    // nothing in a Modbus TCP stream marks where a frame starts, so the next one is found by this one's length
+    void pass_over(const(ubyte)[] partial)
+    {
+        add_rx_drop();
+        _rx_skip = cast(uint)(mbap_length + partial[4 .. 6].bigEndianToNative!ushort - partial.length);
     }
 
     int frame_and_send(ubyte address, Packet* packet, ushort tx_id = 0)
@@ -1308,6 +1374,15 @@ size_t parse_rtu(const(ubyte)[] data, out const(void)[] message, out ModbusFrame
     return 0;
 }
 
+enum mbap_length = 6;   // up to and including the length field
+
+bool valid_mbap(const(ubyte)[] header)
+{
+    // the length counts the unit ID, the function code and up to 252 bytes of data
+    ushort len = header[4 .. 6].bigEndianToNative!ushort;
+    return header[2 .. 4].bigEndianToNative!ushort == 0 && len >= 2 && len <= 254;
+}
+
 size_t parse_tcp(const(ubyte)[] data, out const(void)[] message, out ModbusFrameInfo frame_info)
 {
     // Modbus TCP ADU: [TxID:2][ProtocolID:2=0][Length:2][UnitID:1][PDU:N]
@@ -1315,14 +1390,11 @@ size_t parse_tcp(const(ubyte)[] data, out const(void)[] message, out ModbusFrame
     if (data.length < 8) // 6 MBAP header + unit ID + function code (min)
         return 0;
 
-    if (data[2..4].bigEndianToNative!ushort != 0) // protocol identifier must be 0x0000
+    if (!valid_mbap(data))
         return 0;
 
     ushort len = data[4..6].bigEndianToNative!ushort;
-    if (len < 2) // must have at least unit ID + function code
-        return 0;
-
-    const size_t frame_length = 6 + len;
+    const size_t frame_length = mbap_length + len;
 
     if (data.length < frame_length)
         return 0; // incomplete frame, wait for more data
@@ -1457,7 +1529,7 @@ bool valid_function_code(FunctionCode function_code)
 
 unittest
 {
-    import urt.mem.pagepool : page_category, page_free;
+    import urt.mem.pagepool : page_category;
     import router.stream.memory : MemoryMode, MemoryStream;
 
     ubyte[253] bytes;
@@ -1480,10 +1552,15 @@ unittest
     {
         uint delivered;
         MessageState[256] state;
+        Array!ubyte bytes;
+        ModbusInterface teardown;
     nothrow @nogc:
-        void packet(const(Packet)*, BaseInterface, PacketDirection, void*)
+        void packet(const(Packet)* packet, BaseInterface, PacketDirection, void*)
         {
             ++delivered;
+            bytes ~= cast(const(ubyte)[])packet.data;
+            if (teardown)
+                teardown.restart();
         }
         void status(int tag, MessageState s)
         {
@@ -1555,6 +1632,173 @@ unittest
         assert(iface._queue.find_in_flight(other) && other in iface._pending);
         iface._queue.complete(other);
         assert(probe.state[other] == MessageState.complete && iface._pending.empty);
+
+        iface.destroy();
+        wire.destroy();
+        Collection!BaseInterface().update_all();
+        Collection!Stream().update_all();
+    }
+
+    foreach (tcp; [true, false])
+    {
+        MemoryStream wire = Collection!MemoryStream().alloc("modbus-rx-wire");
+        Collection!MemoryStream().add(wire);
+        wire.tx_mode = MemoryMode.dynamic;
+        ModbusInterface iface = Collection!ModbusInterface().alloc("modbus-rx");
+        Collection!ModbusInterface().add(iface);
+        iface.master = true;
+        iface.protocol = tcp ? ModbusProtocol.tcp : ModbusProtocol.rtu;
+        iface.stream = wire;
+        Collection!Stream().update_all();
+        Collection!BaseInterface().update_all();
+        assert(iface.running);
+
+        Probe probe;
+        PacketFilter filter = PacketFilter(type: PacketType.modbus);
+        iface.subscribe(&probe.packet, filter);
+
+        Array!ubyte input, expect;
+
+        void exchange(size_t count, ubyte registers = 2)
+        {
+            foreach (_; 0 .. count)
+            {
+                immutable ubyte[5] read = [ FunctionCode.read_holding_registers, 0x9C, 0x40, 0x00, registers ];
+                StackPacket request;
+                request.init!ModbusFrame(read[]);
+                int tag = iface._queue.enqueue(&request.packet, &iface.on_frame_complete);
+                assert(tag > 0);
+                iface._pending[cast(ubyte)tag] = ModbusInterface.PendingModbus(callback: &probe.status);
+
+                ubyte[260] frame = void;
+                size_t pdu = tcp ? 7 : 1;
+                size_t end = pdu + 2 + registers * 2;
+                frame[0 .. pdu] = 0;
+                frame[pdu] = FunctionCode.read_holding_registers;
+                frame[pdu + 1] = cast(ubyte)(registers * 2);
+                foreach (i, ref b; frame[pdu + 2 .. end])
+                    b = cast(ubyte)(tag * 16 + i);
+                expect ~= frame[pdu .. end];
+                if (tcp)
+                {
+                    frame[1] = cast(ubyte)tag;
+                    frame[4 .. 6] = nativeToBigEndian(cast(ushort)(end - 6));
+                }
+                else
+                {
+                    frame[end .. end + 2][0 .. 2] = frame[0 .. end].modbus_crc().nativeToLittleEndian;
+                    end += 2;
+                }
+                input ~= frame[0 .. end];
+            }
+            iface.send_queued_messages();
+        }
+        void begin()
+        {
+            input.clear();
+            expect.clear();
+            probe.bytes.clear();
+            probe.delivered = 0;
+        }
+        void push(const(ubyte)[] bytes)
+        {
+            iface.incoming_bytes(wire, bytes, getTime());
+        }
+
+        size_t length = tcp ? 13 : 9;
+        foreach (split; 0 .. length + 1)
+        {
+            begin();
+            exchange(1);
+            assert(input.length == length);
+            push(input[0 .. split]);
+            assert((iface._rx_page !is null) == (split >= (tcp ? mbap_length : 1) && split < length), "a page is held only while a frame is partly received");
+            push(input[split .. $]);
+            assert(probe.delivered == 1 && probe.bytes[] == expect[] && !iface._rx_page);
+        }
+
+        foreach (step; [ 1, 7, 300, size_t.max ])
+        {
+            begin();
+            exchange(6, 120);
+            for (size_t at = 0; at < input.length; )
+            {
+                size_t take = min(step, input.length - at);
+                push(input[at .. at + take]);
+                at += take;
+            }
+            assert(probe.delivered == 6 && probe.bytes[] == expect[] && !iface._rx_page);
+        }
+
+        if (tcp)
+        {
+            foreach (split; 0 .. ModbusInterface.max_adu_length + 1)
+            {
+                begin();
+                exchange(1, 125);
+                input ~= ubyte(0x5A);
+                expect ~= ubyte(0x5A);
+                input[][5] = 254;
+                assert(input.length == ModbusInterface.max_adu_length);
+                push(input[0 .. split]);
+                push(input[split .. $]);
+                assert(probe.delivered == 1 && probe.bytes[] == expect[] && !iface._rx_page);
+            }
+
+            static immutable ushort[2][4] invalid = [ [0, 255], [0, 1000], [0, 1], [1, 20] ];
+            foreach (ref header; invalid)
+            {
+                foreach (split; 0 .. mbap_length + header[1] + 1)
+                {
+                    begin();
+                    exchange(1);
+                    Array!ubyte bad;
+                    bad ~= ushort(0).nativeToBigEndian[];
+                    bad ~= header[0].nativeToBigEndian[];
+                    bad ~= header[1].nativeToBigEndian[];
+                    // the rest looks like a good reply, but for its last byte
+                    foreach (i; 0 .. header[1])
+                        bad ~= cast(ubyte)(input[i % length] ^ (i % length == length - 1));
+                    bad ~= input[];
+                    ulong dropped = iface.rx_dropped;
+                    push(bad[0 .. split]);
+                    push(bad[split .. $]);
+                    assert(probe.delivered == 1 && probe.bytes[] == expect[] && !iface._rx_page && !iface._rx_skip);
+                    assert(iface.rx_dropped == dropped + 1);
+                }
+            }
+        }
+        else
+        {
+            foreach (noise; [ 3, 1000 ])
+            {
+                begin();
+                foreach (_; 0 .. noise)
+                    input ~= ubyte(0xFF);
+                push(input[]);
+                assert(iface._rx_page && iface._rx_page.length == min(noise, ModbusInterface.max_adu_length - 1));
+                input.clear();
+                exchange(1);
+                push(input[]);
+                assert(probe.delivered == 1 && probe.bytes[] == expect[] && !iface._rx_page);
+            }
+        }
+
+        begin();
+        exchange(2);
+        probe.teardown = iface;
+        push(input[]);
+        assert(probe.delivered == 1 && !iface._subscribed && !iface._rx_page);
+        probe.teardown = null;
+        foreach (_; 0 .. 4)
+            Collection!BaseInterface().update_all();
+        assert(iface.running);
+        begin();
+        exchange(1);
+        push(input[0 .. 7]);
+        assert(iface._rx_page);
+        iface.restart();
+        assert(!iface._rx_page);
 
         iface.destroy();
         wire.destroy();
