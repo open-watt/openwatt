@@ -62,6 +62,15 @@ Before you can build OpenWatt, you need a working D compiler. You can find insta
 
     Windows users can also use the Visual Studio solution file (`openwatt.sln`) to build and run the project.
 
+### FreeRTOS on STM32H7 and RP2350
+
+Add `OS=freertos` to the usual firmware build to run OpenWatt alongside
+native FreeRTOS tasks. For example, run
+`make BOARD=devebox-h7xx-m CONFIG=release OS=freertos`. The first build
+downloads the pinned kernel. See the [uRT build notes](third_party/urt/README.md)
+for offline builds and task memory requirements. Omitting the option keeps
+the bare-metal default on these boards. ESP builds retain their SDK kernel.
+
 ## Licensing
 
 This project is dual-licensed.
