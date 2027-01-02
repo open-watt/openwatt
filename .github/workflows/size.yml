@@ -1,7 +1,4 @@
 name: Symbol sizes
-concurrency:
-  group: rstp-size
-  cancel-in-progress: true
 on:
   push:
     branches: [ "ow/rstp-size" ]
@@ -30,7 +27,6 @@ jobs:
       fail-fast: false
       matrix:
         rev:
-          - { name: base, sha: 599c421f96ce6fc76761d91ea43ca4f436bc3b49 }
           - { name: new }
         target:
           - { key: bl618, make: PLATFORM=bl618, toolchain: riscv64-unknown-elf }

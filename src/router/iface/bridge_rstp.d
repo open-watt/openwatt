@@ -912,7 +912,8 @@ bool decode_bpdu(const(ubyte)[] data, out Message m)
 const(ubyte)[] encode_bpdu(ref const Message m, return ref ubyte[Bpdu.sizeof] buffer)
 {
     buffer[] = 0;
-    buffer[0 .. 3] = [0x42, 0x42, 0x03];
+    buffer[0] = buffer[1] = 0x42;
+    buffer[2] = 3;
     buffer[6] = m.type;
     if (m.type == BpduType.topology_change)
         return buffer[0 .. 7];
