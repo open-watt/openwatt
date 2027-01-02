@@ -1,0 +1,202 @@
+diff --git a/src/urt/driver/bl618/start.S b/src/urt/driver/bl618/start.S
+index ba63036..214f040 100644
+--- a/src/urt/driver/bl618/start.S
++++ b/src/urt/driver/bl618/start.S
+@@ -65,6 +65,8 @@ _start:
+     la      t0, _irq_stack_top
+     csrw    mscratch, t0
+ 
++    call    rec_begin
++
+     /* -- 3. Section init ------------------------------------------- */
+ 
+     la      a0, _ramfunc_start
+@@ -174,6 +176,7 @@ _start:
+      * irq_global_enable(). Keeping MIE off through the D ctor chain rules
+      * out spurious IRQs before subsystems are wired. */
+ 
++    call    rec_check
+     call    sys_init
+ 
+     la      s0, __init_array_start
+diff --git a/src/urt/driver/bl618/irq.d b/src/urt/driver/bl618/irq.d
+index 4d4a19a..1aa8af3 100644
+--- a/src/urt/driver/bl618/irq.d
++++ b/src/urt/driver/bl618/irq.d
+@@ -175,8 +175,116 @@ extern(C) void irq_init()
+ // Dispatch (called from _clic_dispatch in clic.S)
+ // ====================================================================
+ 
++// DIAGNOSTIC flight recorder in always-on RAM. Header at 0x20010800, this boot at +0x40, six earlier boots from +0x100.
++enum uint rec_head = 0x2001_0800, rec_now = 0x2001_0840, rec_old = 0x2001_0900, rec_words = 48, rec_boots = 6;
++enum uint rec_magic = 0x3143_4552;
++enum Rec : uint { boot, stage, beats, beat_time, irqs, irq_id, irq_pc, irq_sp, irq_time, glb, wsr, crash_cause, crash_pc, crash_tval, crash_ra, crash_sp, stack }
++
++pragma(inline, true) void rec_set(uint at, uint v) { volatileStore(cast(uint*)(rec_now + at * 4), v); }
++pragma(inline, true) uint rec_get(uint at) { return volatileLoad(cast(uint*)(rec_now + at * 4)); }
++pragma(inline, true) uint* rec_header(uint at) { return cast(uint*)(rec_head + at * 4); }
++
++// Called from start.S as soon as there is a stack: no globals.
++extern(C) void rec_begin()
++{
++    import urt.driver.bl808.watchdog : wdt_start;
++    import urt.driver.riscv.csr : mtime_read;
++    immutable uint glb = volatileLoad(cast(uint*)0x2000_F030), wsr = volatileLoad(cast(uint*)0x2000_A570);
++    if (volatileLoad(rec_header(0)) != rec_magic)
++    {
++        foreach (i; 0 .. 16)
++            volatileStore(rec_header(i), 0);
++        foreach (i; 0 .. rec_words * rec_boots)
++            volatileStore(cast(uint*)(rec_old + i * 4), 0);
++        volatileStore(rec_header(0), rec_magic);
++    }
++    else
++    {
++        immutable uint slot = volatileLoad(rec_header(2)) % rec_boots;
++        foreach (i; 0 .. rec_words)
++            volatileStore(cast(uint*)(rec_old + (slot * rec_words + i) * 4), rec_get(i));
++        volatileStore(rec_header(2), slot + 1);
++    }
++    immutable uint boot = volatileLoad(rec_header(1)) + 1;
++    volatileStore(rec_header(1), boot);
++    volatileStore(rec_header(4), rec_get(Rec.stage));
++    foreach (i; 0 .. rec_words)
++        rec_set(i, 0);
++    rec_set(Rec.boot, boot);
++    rec_set(Rec.glb, glb);
++    rec_set(Rec.wsr, wsr);
++    rec_set(Rec.beat_time, cast(uint)mtime_read());
++    rec_set(Rec.stage, 1);
++    wdt_start(30_000);
++}
++
++// After a watchdog reset, stop in the USB loader once, with the record intact.
++extern(C) void rec_check()
++{
++    import urt.driver.bl618.reset : bootloader_reset;
++    rec_set(Rec.stage, 2);
++    if (!(rec_get(Rec.glb) & 1 << 7) && !(rec_get(Rec.wsr) & 1) || volatileLoad(rec_header(3)))
++        return;
++    volatileStore(rec_header(3), 1);
++    volatileStore(cast(uint*)0x2000_F030, rec_get(Rec.glb) | 1 << 13);
++    bootloader_reset();
++}
++
++extern(C) void rec_stage(uint stage) { rec_set(Rec.stage, stage); }
++
++extern(C) void rec_beat(uint stage)
++{
++    import urt.driver.riscv.csr : mtime_read;
++    rec_set(Rec.stage, stage);
++    rec_set(Rec.beats, rec_get(Rec.beats) + 1);
++    rec_set(Rec.beat_time, cast(uint)mtime_read());
++}
++
++// main gave up, so its watchdog is off. Turn it on again to get a reset.
++extern(C) void rec_ended(uint stage)
++{
++    import urt.driver.bl808.watchdog : wdt_start;
++    rec_set(Rec.stage, stage);
++    wdt_start(5_000);
++}
++
++void rec_stack(uint sp)
++{
++    if (sp < 0x62FC_0000 || sp > 0x6301_0000 - 128)
++        return;
++    foreach (i; 0 .. rec_words - Rec.stack)
++        rec_set(Rec.stack + i, volatileLoad(cast(uint*)(sp & ~3u) + i));
++}
++
++void rec_irq(uint id)
++{
++    import urt.driver.riscv.csr : mtime_read;
++    uint pc, sp;
++    asm @nogc nothrow { "csrr %0, mepc" : "=r" (pc); }
++    asm @nogc nothrow { "csrr %0, mscratch" : "=r" (sp); }
++    immutable uint now = cast(uint)mtime_read();
++    rec_set(Rec.irqs, rec_get(Rec.irqs) + 1);
++    rec_set(Rec.irq_id, id);
++    rec_set(Rec.irq_pc, pc);
++    rec_set(Rec.irq_sp, sp);
++    rec_set(Rec.irq_time, now);
++    if (!rec_get(Rec.crash_cause) && now - rec_get(Rec.beat_time) > 2_000_000)
++        rec_stack(sp);
++}
++
++extern(C) void rec_crash(uint cause, uint pc, uint tval, uint ra, uint sp)
++{
++    rec_set(Rec.crash_cause, cause | 1u << 30);
++    rec_set(Rec.crash_pc, pc);
++    rec_set(Rec.crash_tval, tval);
++    rec_set(Rec.crash_ra, ra);
++    rec_set(Rec.crash_sp, sp);
++    rec_stack(sp);
++}
++
+ extern(C) void _irq_dispatch(uint cause) @nogc nothrow
+ {
++    version (BL618) rec_irq(cause & 0x3FF);
+     import urt.driver.irq : irq_dispatch;
+     import urt.driver.timer : timer_compare_fired;
+ 
+diff --git a/src/urt/driver/riscv/exception.d b/src/urt/driver/riscv/exception.d
+index 43c500f..55ea121 100644
+--- a/src/urt/driver/riscv/exception.d
++++ b/src/urt/driver/riscv/exception.d
+@@ -27,6 +27,7 @@ extern(C) void exception_init()
+ private:
+ 
+ extern(C) void __register_frame_info(const void*, void*);
++extern(C) void rec_crash(uint cause, uint pc, uint tval, uint ra, uint sp);
+ extern(C) extern const ubyte __eh_frame_start;
+ __gshared ubyte[48] __eh_frame_object;  // libgcc unwinder state -- opaque
+ 
+@@ -69,6 +70,7 @@ public:
+ ///  [17]=s2..[26]=s11 [27]=t3..[30]=t6
+ extern(C) void _crash_handler(size_t* regs, size_t mcause, size_t mepc, size_t mtval) @nogc nothrow
+ {
++    version (BL618) rec_crash(cast(uint)mcause, cast(uint)mepc, cast(uint)mtval, cast(uint)regs[0], cast(uint)regs[1]);
+     import urt.driver.reset : reset_record_crash;
+     reset_record_crash();
+ 
+diff --git a/src/urt/driver/bl_common/system.d b/src/urt/driver/bl_common/system.d
+index b6c3920..dfe4d04 100644
+--- a/src/urt/driver/bl_common/system.d
++++ b/src/urt/driver/bl_common/system.d
+@@ -22,6 +22,8 @@ else version (BL618) private enum string chip_name = "BL618";
+ else static assert(false, "bl_common/system.d included on a non-Bouffalo target");
+ 
+ 
++extern(C) void rec_stage(uint stage);
++
+ extern(C) void sys_init()
+ {
+     version (BL808)
+@@ -34,6 +36,7 @@ extern(C) void sys_init()
+         import urt.driver.bl618.reset : latch_reset_cause;
+         latch_reset_cause();
+     }
++    version (BL618) rec_stage(3);
+     exception_init();
+ 
+     version (BL808_M0) {}
+@@ -52,15 +55,18 @@ extern(C) void sys_init()
+ 
+     uart0_hw_puts(chip_name ~ ": sys_init\n");
+ 
++    version (BL618) rec_stage(4);
+     irq_init();
+ 
+     // SEC_ENG hardware RNG. trng_init is idempotent and lazily retried on
+     // first read, so a failure here only loses the eager bring-up -- mbedtls
+     // entropy poll still works as long as the block is reachable.
++    version (BL618) rec_stage(5);
+     if (!trng_init())
+         uart0_hw_puts(chip_name ~ ": TRNG init failed\n");
+ 
+     chip_post_init();
++    version (BL618) rec_stage(6);
+ 
+     // mstatus.MIE on now that every controller is in a known state and
+     // every default handler is wired (or null-and-silent). After this

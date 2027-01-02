@@ -42,8 +42,13 @@ else version (linux) version = SoftwareWatchdogFeed;
 nothrow @nogc:
 
 
+extern(C) void rec_stage(uint stage);
+extern(C) void rec_beat(uint stage);
+extern(C) void rec_ended(uint stage);
+
 extern(C) void app_init_drivers()
 {
+    rec_stage(0x10);
     import urt.driver : urt_platform_init;
     urt_platform_init();
 
@@ -52,6 +57,7 @@ extern(C) void app_init_drivers()
         import urt.driver.uart : uart_init;
         uart_init();
     }
+    rec_stage(0x11);
     import urt.driver.nvs : nvs_init;
     nvs_init();
     version (ethernet)
@@ -61,23 +67,28 @@ extern(C) void app_init_drivers()
     }
     version (i2c)
     {
+        rec_stage(0x12);
         import urt.driver.i2c : i2c_init;
         i2c_init();
     }
     version (wifi_radio)
     {
+        rec_stage(0x13);
         import urt.driver.wifi : wifi_radio_init;
         wifi_radio_init();
     }
     version (wifi_sta)
     {
+        rec_stage(0x14);
         import urt.driver.wifi : wifi_sta_init;
         wifi_sta_init();
     }
     version (wifi_ap)
     {
+        rec_stage(0x15);
         import urt.driver.wifi : wifi_ap_init;
         wifi_ap_init();
+        rec_stage(0x16);
     }
 }
 
@@ -165,7 +176,9 @@ int main(string[] args)
         set_bootstrap_log_sink(register_log_sink(&stderr_log_sink, null));
 
     log_info("system", "OpenWatt build ", build_id);
+    rec_stage(0x20);
     create_application();
+    rec_stage(0x21);
     if (profile_path && !g_app.override_profile_path(profile_path))
     {
         log_error("system", "Invalid profile path override: ", profile_path);
@@ -189,7 +202,9 @@ int main(string[] args)
     boot.config_path_explicit = config_path_explicit;
     boot.interactive_mode = interactive_mode;
     boot.stderr_redirected = stderr_redirected;
+    rec_stage(0x22);
     boot.start();
+    rec_stage(0x23);
 
     Session startup_session = g_app.console.createSession!Session();
     Indication booting = indicate(Gesture.booting);
@@ -207,6 +222,7 @@ int main(string[] args)
 
     for (;;)
     {
+        rec_beat(0x30);
         if (boot.done && !applied)
         {
             if (reboot_pending())
@@ -243,6 +259,7 @@ int main(string[] args)
             trace_checkpoint(3);
         }
         // handle any expired timers (heartbeat-driven update() lives in here).
+        rec_stage(0x31);
         MonoTime next_deadline = g_app.process_due();
 
         version (BL618WifiTrace) trace_checkpoint(4);
@@ -254,12 +271,15 @@ int main(string[] args)
 
         // sleep until either the next timer deadline or an event fires.
         version (BL618WifiTrace) trace_checkpoint(5);
+        rec_stage(0x32);
         g_app.wait_for_wake(next_deadline);
         version (BL618WifiTrace) trace_checkpoint(6);
+        rec_stage(0x33);
         g_app.process_events();
     }
 
     watchdog_stop();
+    rec_ended(boot.ok ? 0x41 : 0x40);
 
     static if (has_application_shutdown)
         shutdown_application();
