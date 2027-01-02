@@ -1,0 +1,316 @@
+--- a/platforms/ipq4018/boards/hap-ac2/default.conf
++++ b/platforms/ipq4018/boards/hap-ac2/default.conf
+@@ -1,10 +1,2 @@
+-/interface/ap add name=wap1 radio=wifi-2g ssid="OpenWatt-hAP-ac2-2.4g" auth=open
+-/interface/ap add name=wap2 radio=wifi-5g ssid="OpenWatt-hAP-ac2-5g" auth=open
+-
+-/interface/bridge add name=lan
+-/interface/bridge/port/add bridge=lan interface=switch
+-/interface/bridge/port/add bridge=lan interface=wap1
+-/interface/bridge/port/add bridge=lan interface=wap2
+-
+-/protocol/dhcp/client/add name=management interface=lan add-default-route=true
++/protocol/dhcp/client/add name=management interface=switch add-default-route=false
+ /protocol/telnet/server add name=console port=23
+--- a/platforms/ipq4018/boards/hap-ac2/radios.conf
++++ b/platforms/ipq4018/boards/hap-ac2/radios.conf
+@@ -1,2 +1 @@
+-/interface/wifi add name=wifi-2g port=0 band=2_4ghz
+-/interface/wifi add name=wifi-5g port=1 band=5ghz
++/interface/wifi add name=wifi-2g port=0 band=2_4ghz channel=6
+--- a/platforms/ipq4018/boards/hap-ac2/wired.conf
++++ b/platforms/ipq4018/boards/hap-ac2/wired.conf
+@@ -1,2 +1,2 @@
+-/protocol/dhcp/client/add name=management interface=switch add-default-route=true
++/protocol/dhcp/client/add name=management interface=switch add-default-route=false
+ /protocol/telnet/server add name=console port=23
+--- a/src/driver/boards/hap_ac2.d
++++ b/src/driver/boards/hap_ac2.d
+@@ -14,6 +14,9 @@
+ import driver.switches.ipq4018 : poll_link, switch_driver;
+ 
+ nothrow @nogc:
++
++// The test image restarts when nobody has asked for the uptime lately.
++__gshared MonoTime test_started, test_contact;
+ 
+ struct HapAc2Module
+ {
+@@ -102,6 +105,12 @@
+     void service(MonoTime scheduled) nothrow @nogc
+     {
+         import urt.driver.ipq4018.datapath : switch_calibrated, set_calibrated_switch;
++        import driver.system : system_reboot;
++        const now = getTime();
++        if (test_started == MonoTime.init)
++            test_started = test_contact = now;
++        if (now - test_contact > seconds(600) || now - test_started > seconds(4500))
++            system_reboot();
+         if (!switch_calibrated())
+         {
+             ready = false;
+--- a/src/driver/wifi_mac/access_point.d
++++ b/src/driver/wifi_mac/access_point.d
+@@ -214,7 +214,10 @@
+                 radio.raise_link(link, 0, macs[link]);
+                 // Clients from before a restart still think they are joined, and not every radio passes on what they encrypt.
+                 static immutable ubyte[6] everyone = 0xff;
+-                send_away(which, everyone, 2);
++                if (ap.max_clients != 7)
++                    send_away(which, everyone, 2);
++                else
++                    log_info("wifi", "RT no goodbye");
+             }
+             if (!ap.reported)
+             {
+@@ -382,7 +385,9 @@
+                 continue;
+             next_refusal = now + msecs(100);
+             const ubyte[6] mac = original[10 .. 16];
+-            send_away(i, mac, 7);
++            const slot = send_away(i, mac, 7);
++            log_info("wifi", "RT refuse slot=", slot, " sender=", mac[5]);
++            rt_refusal = slot + 1;
+             return;
+         }
+     }
+@@ -513,8 +518,15 @@
+         }
+     }
+ 
++    int rt_refusal;
++
+     void sent(uint slot, bool acknowledged)
+     {
++        if (rt_refusal == slot + 1)
++        {
++            rt_refusal = 0;
++            log_info("wifi", "RT refusal sent slot=", slot, " acknowledged=", acknowledged);
++        }
+         static if (with_aps)
+         foreach (ref client; present)
+         {
+--- a/src/manager/system.d
++++ b/src/manager/system.d
+@@ -120,6 +120,11 @@
+ 
+ void uptime(Session session)
+ {
++    version (HapAc2)
++    {
++        import driver.boards.hap_ac2 : test_contact;
++        test_contact = getTime();
++    }
+     session.write_line(getAppTime());
+ }
+ 
+--- a/third_party/urt/src/urt/crypto/random.d
++++ b/third_party/urt/src/urt/crypto/random.d
+@@ -70,6 +70,11 @@
+         import urt.driver.stm32.trng : trng_read;
+         return trng_read(dst) ? Result.success : InternalResult.failed;
+     }
++    else version (Qualcomm)
++    {
++        import urt.driver.qualcomm.trng : trng_read;
++        return trng_read(dst) ? Result.success : InternalResult.failed;
++    }
+     else
+         return InternalResult.unsupported;
+ }
+--- a/third_party/urt/src/urt/driver/ipq4018/radio.d
++++ b/third_party/urt/src/urt/driver/ipq4018/radio.d
+@@ -184,6 +184,18 @@
+         info.group = (volatileLoad(buffer + 60) & 1) != 0;
+         // The radio has no key for a sender it does not know, but its address is still readable.
+         info.stranger = !info.raw && !info.group && flags & undecrypted && (flags & (unknown_sender | broken | damaged | not_data)) == unknown_sender;
++        if (!info.raw && !info.group && flags & undecrypted)
++        {
++            import urt.log : log_info;
++            import urt.time : getTime, MonoTime, msecs;
++            __gshared MonoTime next;
++            const now = getTime();
++            if (now >= next)
++            {
++                next = now + msecs(300);
++                log_info("wifi", "RT closed flags=", flags, " stranger=", info.stranger, " sender=", volatileLoad(buffer + 62) >> 24, " format=", volatileLoad(buffer + 8) >> 8 & 3);
++            }
++        }
+         if (info.stranger)
+             return true;
+         if (flags & damaged || (!info.raw && flags & undecrypted))
+--- /dev/null
++++ b/third_party/urt/src/urt/driver/qualcomm/gcc.d
+@@ -0,0 +1,25 @@
++// The global clock controller. Offsets are from Linux's gcc-ipq4019.c and gcc-ipq6018.c.
++module urt.driver.qualcomm.gcc;
++
++import core.volatile : volatileLoad, volatileStore;
++
++nothrow @nogc:
++
++version (IPQ4018)
++    enum uint branch_ena_vote = 0x06000;
++else
++    enum uint branch_ena_vote = 0x0b004;
++
++enum uint clock_off = 1u << 31;
++
++uint gcc(uint offset) => volatileLoad(cast(uint*)(gcc_base + offset));
++
++void gcc(uint offset, uint value)
++{
++    volatileStore(cast(uint*)(gcc_base + offset), value);
++}
++
++
++private:
++
++enum size_t gcc_base = 0x0180_0000;
+--- a/third_party/urt/src/urt/driver/qualcomm/qup.d
++++ b/third_party/urt/src/urt/driver/qualcomm/qup.d
+@@ -1,6 +1,7 @@
+ // The BLSP1 QUP core, shared by its SPI and I2C modes: clocks, the state machine and the FIFOs. See Linux's IPQ clock drivers and spi-qup.c.
+ module urt.driver.qualcomm.qup;
+ 
++import urt.driver.qualcomm.gcc;
+ import urt.time : get_time, usecs;
+ 
+ import core.volatile : volatileLoad, volatileStore;
+@@ -108,30 +109,16 @@
+ private:
+ 
+ version (IPQ4018)
+-{
+     enum uint xo_hz = 48_000_000;
+-    enum uint branch_ena_vote = 0x06000;
+-}
+ else
+-{
+     enum uint xo_hz = 24_000_000;
+-    enum uint branch_ena_vote = 0x0b004;
+-}
+ enum uint gpll0_hz = 800_000_000;
+ enum uint rcg_src_xo = 0, rcg_src_gpll0 = 1;
+ // CFG is `source << 8 | divider`, with the divider in half steps less one.
+ enum uint rcg_divider_max = 31;
+ 
+-enum size_t gcc_base = 0x0180_0000;
+ enum uint blsp1_ahb_halt = 0x01008;
+ enum uint rcg_cfg = 4;
+ enum uint rcg_update = 1 << 0;
+-enum uint clock_enable = 1 << 0, clock_off = 1u << 31, blsp1_ahb_vote = 1 << 10;
++enum uint clock_enable = 1 << 0, blsp1_ahb_vote = 1 << 10;
+ enum uint state_valid = 1 << 2, state_mask = 3, state_clear = 2;
+-
+-uint gcc(uint offset) => volatileLoad(cast(uint*)(gcc_base + offset));
+-
+-void gcc(uint offset, uint value)
+-{
+-    volatileStore(cast(uint*)(gcc_base + offset), value);
+-}
+--- /dev/null
++++ b/third_party/urt/src/urt/driver/qualcomm/trng.d
+@@ -0,0 +1,102 @@
++// The PRNG block, per Linux's qcom-rng.c.
++module urt.driver.qualcomm.trng;
++
++import urt.driver.qualcomm.gcc;
++import urt.time : get_time, msecs, usecs;
++
++import core.volatile : volatileLoad, volatileStore;
++
++nothrow @nogc:
++
++bool trng_read(ubyte[] dst)
++{
++    if (!_enabled && !enable())
++        return false;
++
++    while (dst.length)
++    {
++        uint word;
++        if (!next(word))
++            return false;
++        const n = dst.length < 4 ? dst.length : 4;
++        foreach (i; 0 .. n)
++            dst[i] = cast(ubyte)(word >> (8 * i));
++        dst = dst[n .. $];
++    }
++    return true;
++}
++
++
++private:
++
++version (IPQ4018)
++    enum size_t prng_base = 0x0002_2000;
++else
++    enum size_t prng_base = 0x000e_3000;
++
++enum uint prng_data_out = 0x0000;
++enum uint prng_status = 0x0004;
++enum uint prng_lfsr_cfg = 0x0100;
++enum uint prng_config = 0x0104;
++
++enum uint status_data_avail = 1 << 0;
++enum uint lfsr_cfg_mask = 0xffff, lfsr_cfg_clocks = 0xdddd;
++enum uint config_hw_enable = 1 << 1;
++
++enum uint prng_ahb_halt = 0x13004;
++enum uint prng_ahb_vote = 1 << 8;
++
++__gshared bool _enabled;
++__gshared uint _last;
++
++uint prng(uint offset) => volatileLoad(cast(uint*)(prng_base + offset));
++
++void prng(uint offset, uint value)
++{
++    volatileStore(cast(uint*)(prng_base + offset), value);
++}
++
++bool enable()
++{
++    gcc(branch_ena_vote, gcc(branch_ena_vote) | prng_ahb_vote);
++    immutable deadline = get_time() + 200.usecs;
++    while (gcc(prng_ahb_halt) & clock_off)
++    {
++        if (get_time() >= deadline)
++            return false;
++    }
++
++    // The secure firmware owns this setup on the IPQ6010.
++    version (IPQ4018)
++    {
++        if (!(prng(prng_config) & config_hw_enable))
++        {
++            prng(prng_lfsr_cfg, (prng(prng_lfsr_cfg) & ~lfsr_cfg_mask) | lfsr_cfg_clocks);
++            prng(prng_config, prng(prng_config) | config_hw_enable);
++        }
++    }
++
++    // The first word is never handed out; it primes the repetition check.
++    _enabled = raw(_last);
++    return _enabled;
++}
++
++bool raw(out uint word)
++{
++    immutable deadline = get_time() + 10.msecs;
++    while (!(prng(prng_status) & status_data_avail))
++    {
++        if (get_time() >= deadline)
++            return false;
++    }
++    word = prng(prng_data_out);
++    return word != 0;
++}
++
++bool next(out uint word)
++{
++    if (!raw(word) || word == _last)
++        return false;
++    _last = word;
++    return true;
++}
