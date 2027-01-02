@@ -1,0 +1,34 @@
+name: RSTP bench images
+on:
+  pull_request:
+    branches: [ "master" ]
+permissions:
+  contents: read
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { board: hap-ac2, toolchain: arm-none-eabi, dir: ipq4018_hap-ac2_release }
+          - { board: hap-ax2, toolchain: aarch64-none-elf, dir: ipq6010_hap-ax2_release }
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          fetch-depth: 1
+      - uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ldc
+      - uses: ./.github/actions/setup-cross
+        with:
+          toolchain: ${{ matrix.toolchain }}
+      - run: make -j4 BOARD=${{ matrix.board }} CONFIG=release
+      - run: ls -la bin/* && sha256sum bin/${{ matrix.dir }}/kernel
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.board }}-bench
+          path: bin/${{ matrix.dir }}/kernel
+          if-no-files-found: error

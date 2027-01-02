@@ -942,7 +942,7 @@ private:
     AddressTable _address_table;
     version (bridge_rstp)
     {
-        bool _rstp;
+        bool _rstp = true;
         bool _tree_running;
         bool _tree_opened;
         ushort _priority = default_bridge_priority;
