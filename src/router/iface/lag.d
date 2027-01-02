@@ -3,6 +3,7 @@ module router.iface.lag;
 version (lag):
 
 import urt.array;
+import urt.endian : littleEndianToNative;
 import urt.util : ctz;
 
 import manager;
@@ -17,9 +18,16 @@ import router.iface.ethernet;
 nothrow @nogc:
 
 
+enum LAGMode : ubyte
+{
+    failover,
+    balanced,
+}
+
 final class LAGInterface : EthernetStation
 {
     alias Properties = AliasSeq!(Prop!("interfaces", interfaces),
+                                 Prop!("mode", mode),
                                  Prop!("active", active, "status"));
 nothrow @nogc:
 
@@ -59,6 +67,15 @@ nothrow @nogc:
         mark_set!(typeof(this), "interfaces")();
         restart();
         return null;
+    }
+
+    LAGMode mode() const pure
+        => _mode;
+    void mode(LAGMode value)
+    {
+        _mode = value;
+        mark_set!(typeof(this), "mode")();
+        select_active();
     }
 
     Array!(ObjectRef!BaseInterface) active() const
@@ -107,7 +124,7 @@ protected:
 
     override void medium_tx(Packet* packet)
     {
-        BaseInterface iface = egress_member();
+        BaseInterface iface = egress_member(packet);
         if (!iface)
         {
             drop_tx(packet);
@@ -125,9 +142,20 @@ private:
 
     Array!(ObjectRef!BaseInterface) _members;
     uint _active;   // bit per member carrying traffic
+    LAGMode _mode;
 
-    BaseInterface egress_member()
-        => _active ? _members[ctz(_active)].get : null;
+    BaseInterface egress_member(const(Packet)* packet)
+    {
+        uint candidates = _active;
+        if (candidates & (candidates - 1))
+        {
+            // a lost member's flows move to the next one and the rest stay put
+            uint ahead = candidates & (~0u << ((flow_hash(packet) >> 16) * cast(uint)_members.length >> 16));
+            if (ahead)
+                candidates = ahead;
+        }
+        return candidates ? _members[ctz(candidates)].get : null;
+    }
 
     bool claim_members()
     {
@@ -186,9 +214,12 @@ private:
         }
         if (limit != l2mtu)
             set_l2mtu(limit);
-        if (next & _active)
-            next &= _active;
-        next &= ~(next - 1);
+        if (_mode == LAGMode.failover)
+        {
+            if (next & _active)
+                next &= _active;
+            next &= ~(next - 1);
+        }
 
         uint added = next & ~_active;
         bool changed = next != _active;
@@ -223,6 +254,7 @@ nothrow @nogc:
 
     void init()
     {
+        g_app.register_enum!LAGMode();
         g_app.console.register_collection!LAGInterface();
         register_object_lifecycle_handler(&object_changed);
     }
@@ -241,6 +273,42 @@ private:
                     lag.claim_members();
     }
 }
+
+private:
+
+// Frames of one flow must hash alike or they arrive out of order. The high bits are the well mixed ones.
+uint flow_hash(const(Packet)* packet)
+{
+    const data = cast(const(ubyte)[])packet.data;
+    const(ubyte)[] key = packet.eth.dst.b.ptr[0 .. 12];     // both MAC addresses
+    size_t ports = 0;
+    ubyte protocol = 0;
+    if (packet.eth.ether_type == EtherType.ip4 && data.length >= 20)
+    {
+        key = data[12 .. 20];
+        // only the first fragment has ports, so no fragment uses them
+        if (!(data[6] & 0x3F) && !data[7])
+        {
+            ports = (data[0] & 0xF) * 4;
+            protocol = data[9];
+        }
+    }
+    else if (packet.eth.ether_type == EtherType.ip6 && data.length >= 40)
+    {
+        key = data[8 .. 40];
+        ports = 40;
+        protocol = data[6];
+    }
+    uint hash = 0;
+    if ((protocol == 6 || protocol == 17) && data.length >= ports + 4)
+        hash = mix(hash, data.ptr + ports);
+    for (size_t i = 0; i < key.length; i += 4)
+        hash = mix(hash, key.ptr + i);
+    return hash;
+}
+
+uint mix(uint hash, const(ubyte)* word) pure
+    => (hash ^ littleEndianToNative!uint(word[0 .. 4])) * 0x9E3779B1;
 
 
 unittest
@@ -419,6 +487,89 @@ unittest
     Collection!BaseInterface().update_all();
     Collection!BaseInterface().update_all();
     assert(lag.running && (a.flags & ObjectFlags.slave) && lag.l2mtu == 1400);
+
+    // balanced: both members carry traffic, each flow on one of them
+    b.disabled = false;
+    lag.mode = LAGMode.balanced;
+    Collection!BaseInterface().update_all();
+    Collection!BaseInterface().update_all();
+    assert(lag.active.length == 2);
+
+    TestPort[3] ports = [a, b, c];
+    TestPort send_flow(ubyte host, ubyte port, bool fragment = false, size_t options = 0, size_t payload = 4)
+    {
+        ubyte[28] datagram = [0x45, 0, 0, 0, 0, 0, 0, 0, 64, 17, 0, 0, 10, 0, 0, 1, 10, 0, 0, host, 0, 0, 0, 0, 0, 0, 0, 0];
+        datagram[0] += options / 4;
+        datagram[6] = fragment ? 0x20 : 0;
+        datagram[21 + options] = port;
+        uint[3] before = [a.sends, b.sends, c.sends];
+        lag.send(peer, datagram[0 .. 20 + options + payload], EtherType.ip4);
+        TestPort sender;
+        foreach (i, p; ports)
+        {
+            if (p.sends == before[i])
+                continue;
+            assert(!sender && p.sends == before[i] + 1);
+            sender = p;
+        }
+        assert(sender);
+        return sender;
+    }
+    uint on_a = 0;
+    foreach (ubyte i; 0 .. 16)
+    {
+        TestPort sender = send_flow(2, cast(ubyte)(i * 2));
+        on_a += sender is a;
+        assert(send_flow(2, cast(ubyte)(i * 2)) is sender);
+        assert(send_flow(2, cast(ubyte)(i * 2), false, 4) is sender);
+
+        // without ports the addresses decide
+        sender = send_flow(i, 0, true);
+        assert(send_flow(i, 9, true) is sender);
+        assert(send_flow(i, 0, false, 0, 0) is sender);
+    }
+    assert(on_a > 0 && on_a < 16);
+    received = lag.rx_packets;
+    a.receive(lag.mac);
+    b.receive(lag.mac);
+    assert(lag.rx_packets == received + 2);
+
+    link_downs = lag.link_downs;
+    a.plug(false);
+    assert(carries("lag-test-b") && lag.link_downs == link_downs);
+    foreach (ubyte i; 0 .. 16)
+        assert(send_flow(2, i) is b);
+    a.plug(true);
+    assert(lag.active.length == 2);
+
+    // losing one of three members moves only its own flows
+    assert(lag.interfaces(a, b, c) is null);
+    Collection!BaseInterface().update_all();
+    Collection!BaseInterface().update_all();
+    a.rate(1);
+    b.rate(10);
+    c.rate(100);
+    assert(lag.active.length == 3 && lag.tx_link_speed == 111 && lag.rx_link_speed == 111);
+    TestPort[32] senders;
+    uint[3] flows;
+    foreach (ubyte i; 0 .. 32)
+    {
+        senders[i] = send_flow(2, i);
+        foreach (j, p; ports)
+            flows[j] += senders[i] is p;
+    }
+    assert(flows[0] && flows[1] && flows[2]);
+    b.plug(false);
+    assert(lag.active.length == 2 && lag.link_up && lag.tx_link_speed == 101);
+    foreach (ubyte i; 0 .. 32)
+        assert(send_flow(2, i) is (senders[i] is b ? c : senders[i]));
+    b.plug(true);
+    assert(lag.tx_link_speed == 111);
+    foreach (ubyte i; 0 .. 32)
+        assert(send_flow(2, i) is senders[i]);
+
+    lag.mode = LAGMode.failover;
+    assert(carries("lag-test-a") && lag.link_up);
 
     lag.destroy();
     assert(!(a.flags & ObjectFlags.slave));

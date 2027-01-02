@@ -45,7 +45,7 @@ from the [README](../README.md); outstanding work is in [TODO.md](../TODO.md).
 | Ethernet | Working | Linux raw sockets, Windows (npcap), ESP32; OpenWatt ethertype encapsulation for exotic packets over ethernet. |
 | WiFi | Working | Station and access point on Linux (nl80211), Windows (station), ESP32 (station and AP). Link speed and PHY mode reported. Station and AP on Beken BK7231N and BK7238; BK7231T station is WIP. |
 | Bridge, VLAN, interface groups | Working | L2 bridging with an address table, 802.1Q VLANs with priority flow, interface groups. |
-| Link aggregation | Alpha | Active-backup failover between Ethernet ports; no load balancing or LACP yet. In Windows, Linux and MikroTik builds. Not reachable by the host's IP stack on Linux and Windows. |
+| Link aggregation | Alpha | Failover and static balancing between Ethernet ports; no LACP yet. In Windows, Linux and MikroTik builds. Not reachable by the host's IP stack on Linux and Windows. |
 | 802.1ag CFM | Working | Unicast loopback ping against third-party gear and a broadcast discovery sweep of OpenWatt stations. |
 | UDP packet interface | Working | Unicast and multi-drop, over IP or a bare MAC (`[mac]:port`), so IP-less builds carry sync and discovery. |
 | IP stack (IPv4 and IPv6) | Working | In-tree stack: addresses, routes, ARP and ND, ICMP and ICMPv6, IGMP and MLD membership, address pools, firewall, transit forwarding (`ip_forward`), Linux mirroring. `WITHOUT=inet6` builds without the v6 half. |
