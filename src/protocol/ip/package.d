@@ -160,11 +160,6 @@ nothrow @nogc:
 //     [small] (low)
 //
 // IPv6
-//   - ingress_v6 is a stub: no header validation, no extension-header walk,
-//     no reassembly, no route lookup, no output, no ND. [large] (high if
-//     we ever ship to a v6-only network; low for current deployments)
-//   - No DHCPv6 / SLAAC. [medium] (paired with above)
-//   - No ICMPv6 (echo, ND, MLD). [medium]
 //   - 6LoWPAN frame handler not registered (PacketType._6lowpan). [medium]
 //     (only valuable if we get a 6LoWPAN driver on board)
 //   - No privacy extensions (RFC 4941). [small] (low)
