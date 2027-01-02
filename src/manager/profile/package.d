@@ -1,5 +1,7 @@
 module manager.profile;
 
+version (profile):
+
 import urt.algorithm : binary_search, qsort;
 import urt.array;
 import urt.conv;
@@ -21,6 +23,9 @@ import manager.element;
 import manager.sample : find_enum_info, register_desc, register_enum_info, SampleDesc;
 import manager.series : DataFormat, ValueType;
 import manager.sample.spec : compile_spec, LayoutContext;
+
+public import manager.profile.binding;
+public import manager.profile.device;
 
 nothrow @nogc:
 
@@ -45,15 +50,6 @@ enum Frequency : ubyte
     on_demand,
     report,
     configuration
-}
-
-enum SumType : ubyte
-{
-    sum,                // strict sum
-    right,              // Riemann sum - right (when samples are already averages for the period)
-    trapezoid,          // Riemann sum - trapezoid (for instantaneous samples)
-    positive_trapezoid, // Riemann sum - trapezoid excluding negative signal
-    negative_trapezoid, // Riemann sum - trapezoid excluding positive signal
 }
 
 SamplingMode freq_to_element_mode(Frequency frequency)
@@ -891,16 +887,25 @@ unittest
         ref const TRoot root = *cast(const(TRoot)*)root_data.ptr;
         assert(prof.get_section_string(root.first) == "alpha");
         assert(prof.get_section_string(root.second) == "beta");
+
+        Profile* split = parse_profile("elements:\n\ttsec: 1, u16\tdesc: first\nregisters:\n\ttsec: 2, u16\tdesc: second\n\ttsec: 3, u16\tdesc: third\n", "tsplit");
+        assert(split.find_element("first") == 0);
+        assert(split.find_element("second") == 1);
+        assert(split.find_element("third") == 2);
+
+        enum string nested = "elements:\n\ttsec: 1, u16\tdesc: first\na:\n b:\n  c:\n   d:\n    e:\n     f:\n      g:\n       h:\n        i:\n         j:\n          k:\n           l:\n            m:\n             n:\n              o:\n               p:\n";
+        assert(parse_profile(nested, "tdeep"));
+        assert(!parse_profile(nested ~ "                q:\n", "tdeeper"));
     }
 }
 
 Profile* parse_profile(const(char)[] conf, const(char)[] profile_name = null)
 {
-    ConfItem root = parse_config(conf);
-    return parse_profile(root, profile_name);
+    ConfItem root;
+    return parse_config(conf, root) ? parse_profile(root, profile_name) : null;
 }
 
-Profile* parse_profile(ConfItem conf, const(char)[] profile_name = null)
+Profile* parse_profile(ref ConfItem conf, const(char)[] profile_name = null)
 {
     Profile* profile = alloc!Profile();
 
@@ -1287,11 +1292,11 @@ Profile* parse_profile(ConfItem conf, const(char)[] profile_name = null)
             break;
 
         case "elements", "registers":
-            foreach (i, ref reg_item; root_item.sub_items)
+            foreach (ref reg_item; root_item.sub_items)
             {
                 ref ElementDesc e = profile.elements[item_count];
-                ref Profile.Lookup l = profile.lookup_table[item_count++];
-                l.index = cast(ushort)i;
+                ref Profile.Lookup l = profile.lookup_table[item_count];
+                l.index = cast(ushort)item_count++;
 
                 const(char)[] id, display_units, freq;
 
@@ -1649,7 +1654,7 @@ Profile* parse_profile(ConfItem conf, const(char)[] profile_name = null)
     return profile;
 }
 
-VoidEnumInfo* parse_enum(ConfItem conf, bool is_bitfield = false)
+VoidEnumInfo* parse_enum(ref ConfItem conf, bool is_bitfield = false)
 {
     const(char)[] enum_name = conf.value.unQuote;
     size_t count = conf.sub_items.length;

@@ -22,6 +22,7 @@ import manager.component;
 import manager.device;
 import manager.element;
 import manager.profile;
+import manager.profile.registry : ProfileModule;
 import manager.sample;
 import manager.series;
 
@@ -133,7 +134,7 @@ protected:
     {
         if (!_endpoint.running)
             return CompletionStatus.continue_;
-        if (!_zigbee_profile && g_app.acquire_profile("zigbee", _zigbee_profile) == CompletionStatus.continue_)
+        if (!_zigbee_profile && get_module!ProfileModule.acquire_profile("zigbee", _zigbee_profile) == CompletionStatus.continue_)
             return CompletionStatus.continue_;
         foreach (ref sample; _sample_elements.values)
             attach_model_element(sample.element, sample.access);
@@ -166,7 +167,7 @@ protected:
         // release, don't free: devices created from this profile borrow its strings
         if (_zigbee_profile)
         {
-            g_app.release_profile(_zigbee_profile);
+            get_module!ProfileModule.release_profile(_zigbee_profile);
             _zigbee_profile = null;
         }
 

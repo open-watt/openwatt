@@ -1,6 +1,7 @@
 module manager.config;
 
 import urt.array;
+import urt.log;
 import urt.string;
 
 nothrow @nogc:
@@ -26,7 +27,8 @@ struct ConfItem
     }
 }
 
-ConfItem parse_config(const(char)[] text)
+// false when the text is indented further than it can follow
+bool parse_config(const(char)[] text, out ConfItem root)
 {
     struct ParseStack
     {
@@ -34,19 +36,26 @@ ConfItem parse_config(const(char)[] text)
         ConfItem* item;
     }
 
-    ConfItem root;
     int depth = 0;
-    ParseStack[128] stack;
+    ParseStack[16] stack;
     stack[0].item = &root;
 
     while (!text.empty)
     {
         const(char)[] line = text.takeLine;
+        size_t width = line.length;
         ulong indent;
         line = line.strip_indentation(indent);
+        width -= line.length;
         line = line.trim_comment!CommentDelimiter;
         if (line.empty)
             continue;
+
+        if (width > max_indent_width || (indent > stack[depth].indent && depth + 1 == stack.length))
+        {
+            writeWarning("Config is nested too deeply at: ", line);
+            return false;
+        }
 
         const(char)[] key, value = line;
         if (line[0] == DirectiveDelimiter)
@@ -89,11 +98,14 @@ ConfItem parse_config(const(char)[] text)
             stack[depth].item.sub_items ~= ConfItem(key, value);
     }
 
-    return root;
+    return true;
 }
 
 
 private:
+
+// each character takes two bits of the indent pattern
+enum max_indent_width = ulong.sizeof * 4;
 
 const(char)[] strip_indentation(const(char)[] s, out ulong indent_pattern)
 {
@@ -130,4 +142,30 @@ inout(char)[] trim_comment(char Delimiter)(inout(char)[] s) pure
     while(i > 0 && (s[i-1] == ' ' || s[i-1] == '\t'))
         --i;
     return s[0 .. i];
+}
+
+unittest
+{
+    static bool parses(size_t levels)
+    {
+        char[256] text = void;
+        size_t length;
+        foreach (i; 0 .. levels)
+        {
+            text[length .. length + i] = '\t';
+            length += i;
+            text[length .. length + 3] = "a:\n";
+            length += 3;
+        }
+        ConfItem root;
+        return parse_config(text[0 .. length], root);
+    }
+    assert(parses(16));
+    assert(!parses(17));
+
+    ConfItem root;
+    enum string spaces = "                                ";
+    static assert(spaces.length == max_indent_width);
+    assert(parse_config("a:\n" ~ spaces ~ "b:\n", root));
+    assert(!parse_config("a:\n" ~ spaces ~ " b:\n", root));
 }

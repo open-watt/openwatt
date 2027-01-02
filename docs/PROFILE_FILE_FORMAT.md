@@ -340,6 +340,7 @@ device-template:
 ## Validation Rules
 
 1. **Profile Structure**:
+   - A file can nest 16 levels, counting the top one, and indent a line by 32 characters; past either limit the whole profile fails to load
    - Must define one of: `registers:`, `elements:`, or `requests:`
    - All source element IDs must be unique
    - Enums must be defined before use
