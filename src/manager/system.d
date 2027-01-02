@@ -281,6 +281,20 @@ void show_time(Session session)
     session.write_line(getDateTime());
 }
 
+version (IPQ4018)
+{
+    // Bench only: one frame to 01-80-C2-00-00-<last> out of ether4.
+    void txtest(Session session, uint last, uint type, uint size)
+    {
+        import urt.driver.ethernet : eth_hw_tx;
+        ubyte[1518] frame = 0x5a;
+        frame[0 .. 12] = [0x01, 0x80, 0xc2, 0, 0, cast(ubyte)last, 2, 0x13, 0x37, 0xe8, 0xb4, 0x65];
+        frame[12] = cast(ubyte)(type >> 8);
+        frame[13] = cast(ubyte)type;
+        session.write_line("TX ", eth_hw_tx(0, 3, frame[0 .. size], false));
+    }
+}
+
 CommandState reboot(Session session, Nullable!uint bootloader, Nullable!bool netboot, Nullable!bool crash, Nullable!bool hang)
 {
     static if (has_netboot)

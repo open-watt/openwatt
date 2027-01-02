@@ -460,6 +460,8 @@ nothrow @nogc:
         console.register_command!(show_time, "time")("/system", this);
         console.register_command!sleep("/system", this);
         console.register_command!reboot("/system", this);
+        version (IPQ4018)
+            console.register_command!txtest("/system", this);
 
         console.register_command!(config_export, "export")("/system/config", this);
         console.register_command!(config_save, "save")("/system/config", this);
