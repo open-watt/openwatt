@@ -26,11 +26,7 @@ else                     public import driver.baremetal.system;
 version (linux)
     enum bool has_ota = true;
 else
-{
     public import urt.driver.ota : has_ota, ota_supported, ota_partition_size, ota_begin, ota_write, ota_end, ota_abort;
-
-    void ota_push_policy(uint commit_secs, uint watchdog_ms, uint max_fail) nothrow @nogc {}
-}
 
 version (Windows) {}
 else version (linux) {}
