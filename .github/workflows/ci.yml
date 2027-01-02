@@ -346,15 +346,21 @@ jobs:
         run: |
           branch=refs/heads/binary-size-ledger
           ledger="$RUNNER_TEMP/sizes.md"
+          base=$(git rev-parse HEAD^1)
           if git ls-remote --exit-code origin "$branch"; then
-            git fetch --no-tags --depth=1 origin "$branch"
-            git show FETCH_HEAD:sizes.md > "$ledger"
+            # The base may have merged moments ago, with its own build still to publish.
+            for attempt in {0..12}; do
+              [ "$attempt" = 0 ] || sleep 15
+              git fetch --no-tags --depth=1 origin "$branch"
+              git show FETCH_HEAD:sizes.md > "$ledger"
+              ! grep -qF "/commit/$base)" "$ledger" || break
+            done
           else
             test "$?" = 2
           fi
           report="$RUNNER_TEMP/binary-size-report.md"
           status=0
-          python3 tools/size_ledger.py report "$ledger" "$(git rev-parse HEAD^1)" \
+          python3 tools/size_ledger.py report "$ledger" "$base" \
             | tee -a "$GITHUB_STEP_SUMMARY" "$report" || status=$?
           if [ -s "$report" ]; then
             echo "report-written=true" >> "$GITHUB_OUTPUT"
