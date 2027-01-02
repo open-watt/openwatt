@@ -226,8 +226,13 @@ nothrow @nogc:
         final switch (state)
         {
             case ParseState.Pending:
+                size_t newline = msg.findFirst('\n');
+                size_t length = newline > 0 && msg[newline - 1] == '\r' ? newline - 1 : newline;
+                if (length > max_line_length)
+                    return -1;
+                if (newline == msg.length)
+                    break;
                 int r = is_response(msg) ? read_status_line(msg, message) : read_request_line(msg, message);
-                // TODO: what if there is insufficient text to read the first line? we should stash the tail and wait for more data...
                 if (r != 0)
                     return -1;
                 state = ParseState.ReadingHeaders;
@@ -484,9 +489,6 @@ private:
             return -1;
 
         const size_t newline = msg.findFirst('\n');
-        if (newline == msg.length)
-            return -1;
-
         const size_t end_of_reason = msg[newline - 1] == '\r' ? newline - 1 : newline;
 
         message.reason = msg[1 .. end_of_reason].make_string();
@@ -500,11 +502,7 @@ private:
 
     static int read_request_line(ref const(char)[] msg, ref HTTPMessage message)
     {
-        size_t unread = msg.length;
         const(char)[] line = msg.takeLine;
-        if (line.length == unread || line.length > max_line_length)
-            return -1;
-
         const HTTPMethod* method = line.split!(' ', false).enum_from_key!HTTPMethod;
         if (!method)
             return -1;
@@ -839,4 +837,78 @@ Array!char format_message_head(ref HTTPMessage message, const(char)[] host, bool
         msg ~= "\r\n";
 
     return msg;
+}
+
+
+unittest
+{
+    static struct Sink
+    {
+    nothrow @nogc:
+        ushort status_code;
+        size_t content;
+        bool put;
+
+        int take(ref const HTTPMessage message)
+        {
+            status_code = message.status_code;
+            content = message.content.length;
+            put = message.method == HTTPMethod.PUT && message.request_target == "/ota";
+            return 1;
+        }
+    }
+
+    static int feed(const(char)[] text, size_t step, ref Sink sink)
+    {
+        HTTPParser parser = HTTPParser(&sink.take);
+        int result;
+        while (text.length && result == 0)
+        {
+            size_t n = step < text.length ? step : text.length;
+            result = parser.feed(cast(const(ubyte)[])text[0 .. n], null);
+            text = text[n .. $];
+        }
+        return result;
+    }
+
+    // a message may arrive in any pieces, its first line included
+    static immutable string[2] messages = [
+        "PUT /ota HTTP/1.1\r\nContent-Length: 2\r\n\r\nok",
+        "HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\n\r\nno"
+    ];
+    foreach (i, text; messages)
+    {
+        foreach (step; 1 .. text.length + 1)
+        {
+            Sink sink;
+            assert(feed(text, step, sink) == 1);
+            assert(sink.content == 2 && sink.put == (i == 0) && sink.status_code == (i == 0 ? 0 : 404));
+        }
+    }
+
+    // the limit counts a first line without its ending, in one piece or split between CR and LF
+    enum limit = HTTPParser.max_line_length;
+    static immutable string[2] starts = ["GET /", "HTTP/1.1 404 "];
+    static immutable string[2] ends = [" HTTP/1.1\r\n\r\n", "\r\n\r\n"];
+    foreach (i; 0 .. 2)
+    {
+        foreach (length; limit .. limit + 2)
+        {
+            char[limit + 5] line = 'x';
+            const(char)[] text = line[0 .. length + 4];
+            line[0 .. starts[i].length] = starts[i];
+            line[length + 4 - ends[i].length .. length + 4] = ends[i];
+            static immutable size_t[3] steps = [limit + 5, limit + 1, 1000];
+            foreach (step; steps)
+            {
+                Sink sink;
+                assert(feed(text, step, sink) == (length == limit ? 1 : -1));
+            }
+        }
+    }
+
+    // a first line that never ends is refused
+    char[limit + 1] endless = 'x';
+    Sink sink;
+    assert(feed(endless[], endless.length, sink) == -1);
 }
