@@ -9,7 +9,7 @@ permissions:
 
 env:
   BEFORE: aa103a5ac739b8c67eeabffeb5a3d89eed063fc1
-  AFTER: aa73524dde01f78ffd1352dae46f36f1ce4f2462
+  AFTER: 59171dbaf0885888cd9273619584409a475f2950
 
 jobs:
   measure:
