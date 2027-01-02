@@ -17,7 +17,6 @@ enum SNMPVersion : ubyte
 {
     v1 = 0,
     v2c = 1,
-    v3 = 3,
 }
 
 enum PDUType : ubyte
