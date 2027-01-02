@@ -1819,8 +1819,8 @@ unittest
     net.run(3.seconds);
     assert(net.connected && net.nodes[1].tree.is_root && !net.nodes[0].tree.is_root);
 
-    net.nodes[0].tree.remove(&net.nodes[0].ports[1]);
     net.nodes[0].segment[1] = ubyte.max;
+    net.nodes[0].tree.remove(&net.nodes[0].ports[1]);
     net.run(1.seconds);
     assert(net.connected);
     net.nodes[0].tree.remove(&net.nodes[0].ports[0]);

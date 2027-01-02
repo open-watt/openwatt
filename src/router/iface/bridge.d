@@ -20,9 +20,9 @@ version (bridge_rstp)
 {
     import urt.endian : bigEndianToNative;
     import router.iface.bridge_rstp;
+    version (wifi_radio)
+        import router.iface.wifi : WLANBaseInterface;
 }
-version (wifi_radio)
-    import router.iface.wifi : WLANBaseInterface;
 
 nothrow @nogc:
 
