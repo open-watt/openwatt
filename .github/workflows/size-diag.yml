@@ -1,0 +1,128 @@
+name: Bluetooth size and test images
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  BASE: 658787d3899895cf83963fb06fd7dc065452a818
+
+jobs:
+  firmware:
+    name: ${{ matrix.group }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: bl808
+            compare: true
+            compiler: ldc-1.43.0
+            toolchain: riscv64-unknown-elf
+            targets:
+              - { platform: bl808 }
+          - group: rtl8720
+            toolchain: arm-none-eabi
+            targets:
+              - { platform: rtl8720, image: km4_image2.bin }
+          - group: bk7258
+            toolchain: arm-none-eabi
+            targets:
+              - { platform: bk7258, image: app.bin }
+              - { platform: bk7239n, image: app.bin }
+          - group: bk7231
+            compare: true
+            toolchain: arm-none-eabi
+            uf_ref: 0eff617610cc97e0d134bb8136cebb518a2a403b
+            uf_sha256: de97f124582080a59e2640cf59831fe18562af3779c40325dbd23bd85be5173e
+            packer_version: '4.14.4'
+            targets:
+              - { platform: bk7231n, upload: openwatt.bin, ota: openwatt.rbl }
+              - { platform: bk7238, board: nicemcu-wb3s-v1, key: bk7238, artifact: bk7238, upload: openwatt.bin, ota: openwatt.rbl }
+    env:
+      TARGETS: ${{ toJSON(matrix.targets) }}
+      GCC: ${{ matrix.toolchain }}-gcc
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          submodules: recursive
+          fetch-depth: 1
+
+      - uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ${{ matrix.compiler || 'ldc' }}
+
+      - uses: ./.github/actions/setup-cross
+        with:
+          toolchain: ${{ matrix.toolchain }}
+
+      - if: matrix.group == 'bk7231'
+        uses: ./.github/actions/setup-beken-sdk
+        with:
+          runner-image: ubuntu-24.04
+          uf-ref: ${{ matrix.uf_ref }}
+          uf-sha256: ${{ matrix.uf_sha256 }}
+          packer-version: ${{ matrix.packer_version }}
+
+      - name: Build the candidate
+        id: measure
+        run: python3 .github/build_firmware.py
+
+      - name: Dump its symbols
+        run: &dump |
+          mkdir -p symbols
+          for elf in bin/*_release/openwatt; do
+            name=symbols/$(basename "$(dirname "$elf")")-${REVISION:-candidate}
+            ${{ matrix.toolchain }}-objdump -h "$elf" > "$name.sections"
+            ${{ matrix.toolchain }}-nm -S --size-sort "$elf" > "$name.symbols"
+          done
+
+      - name: Upload first image
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ fromJSON(steps.measure.outputs.artifact0).name }}
+          path: |
+            ${{ fromJSON(steps.measure.outputs.artifact0).path }}
+            ${{ fromJSON(steps.measure.outputs.artifact0).ota }}
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Upload second image
+        if: steps.measure.outputs.artifact1
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ fromJSON(steps.measure.outputs.artifact1).name }}
+          path: |
+            ${{ fromJSON(steps.measure.outputs.artifact1).path }}
+            ${{ fromJSON(steps.measure.outputs.artifact1).ota }}
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Build the base
+        if: matrix.compare
+        run: |
+          git fetch -q --depth=1 origin $BASE
+          git checkout -q $BASE -- src docs Makefile features.mk
+          urt=$(git ls-tree $BASE third_party/urt | awk '{print $3}')
+          git -C third_party/urt fetch -q --depth=1 origin $urt
+          git -C third_party/urt checkout -q $urt
+          rm -rf bin obj src/protocol/ble/hci.d src/driver/baremetal/ble_hci.d
+          export RUNNER_TEMP=$RUNNER_TEMP/base
+          mkdir $RUNNER_TEMP
+          GITHUB_OUTPUT=/dev/null python3 .github/build_firmware.py
+
+      - name: Dump the base's symbols
+        if: matrix.compare
+        env:
+          REVISION: base
+        run: *dump
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: symbols-${{ matrix.group }}
+          path: symbols
+          retention-days: 3
