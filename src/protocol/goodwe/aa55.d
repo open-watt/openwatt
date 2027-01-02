@@ -22,6 +22,7 @@ import manager.base;
 import manager.collection;
 
 import protocol.goodwe : GoodWeModule;
+import protocol.goodwe.message;
 
 import router.stream;
 
@@ -571,14 +572,19 @@ package:
     {
         _last_activity = getTime();
 
-        if (data.length < 9 || data[0] != 0xAA || data[1] != 0x55)
+        // tolerate bytes after the frame
+        if (data.length >= 9 && data.length > 9 + data[6])
+            data = data[0 .. 9 + data[6]];
+
+        AA55Message message;
+        if (!AA55Message.decode(data, message))
         {
             version (DebugAA55)
                 writeInfo("aa55: '", name, "' received invalid message: ", cast(void[])data);
             return;
         }
 
-        GoodWeControlCode control_code = cast(GoodWeControlCode)data[4];
+        GoodWeControlCode control_code = cast(GoodWeControlCode)message.control;
         if (control_code == GoodWeControlCode.execute)
         {
             version (DebugAA55)
@@ -592,39 +598,9 @@ package:
             return;
         }
 
-        // validate the message (UDP should already validate this no?)
-        ubyte data_len = data[6];
-        const expect_len = 7 + data_len + 2;
-        if (data.length != expect_len)
-        {
-            if (data.length > expect_len)
-                data = data[0 .. expect_len]; // we'll trim the tail, and see if the checksum checks out...
-            else
-            {
-                version (DebugAA55)
-                    writeInfo("aa55: '", name, "' received truncated message - expect ", expect_len, " got ", data.length);
-                return;
-            }
-        }
+        GoodWeFunctionCode function_code = cast(GoodWeFunctionCode)message.function_code;
 
-        ushort sum = 0;
-        foreach (i; 0 .. 7 + data_len)
-            sum += data[i];
-        if (data[7 + data_len] != cast(ubyte)(sum >> 8) ||
-            data[8 + data_len] != cast(ubyte)(sum & 0xFF))
-        {
-            version (DebugAA55)
-                writeInfo("aa55: '", name, "' received message with invalid checksum");
-            return;
-        }
-
-        // parse the message...
-        ubyte source_addr = data[2];
-        ubyte dest_addr = data[3];
-        GoodWeFunctionCode function_code = cast(GoodWeFunctionCode)data[5];
-        const(ubyte)[] payload = data[7 .. 7 + data_len];
-
-        if (source_addr != _inverter_addr)
+        if (message.source != _inverter_addr)
             return; // not for us!
 
         // confirm it's a response
@@ -642,7 +618,7 @@ package:
         {
             ref req = _pending_requests[i];
 
-            if (dest_addr != req.source_addr ||
+            if (message.destination != req.source_addr ||
                 control_code != req.control_code ||
                 function_code != req.function_code)
                 continue;
@@ -655,12 +631,12 @@ package:
             _pending_requests.remove(i);
 
             // TODO: there should be a list of callback/userdata's...
-            req.callback(true, t, now, payload, req.user_data);
+            req.callback(true, t, now, message.payload, req.user_data);
             return;
         }
 
         version (DebugAA55)
-            writeDebug("aa55: '", name, "' received unsolicited message: control=", control_code, " function=", function_code, " len=", data_len);
+            writeDebug("aa55: '", name, "' received unsolicited message: control=", control_code, " function=", function_code, " len=", message.payload.length);
     }
 
     const(char)[] get_address() const
@@ -711,26 +687,11 @@ private:
             return false;
         }
 
-        ubyte[260] buffer = void;
-        buffer[0] = 0xAA;
-        buffer[1] = 0x55;
-        buffer[2] = req.source_addr;
-        buffer[3] = req.dest_addr;
-        buffer[4] = req.control_code;
-        buffer[5] = req.function_code;
-        buffer[6] = cast(ubyte)data.length;
-
-        if (data.length > 0)
-            buffer[7 .. 7 + data.length] = data[];
-
-        ushort sum = 0;
-        foreach (i; 0 .. 7 + data.length)
-            sum += buffer[i];
-        buffer[7 + data.length] = cast(ubyte)(sum >> 8);
-        buffer[8 + data.length] = cast(ubyte)(sum & 0xFF);
+        ubyte[264] buffer = void;
+        size_t length = AA55Message(data, req.source_addr, req.dest_addr, req.control_code, req.function_code).encode(buffer);
 
         size_t sent;
-        Result r = socket.sendto(buffer[0 .. 9 + data.length], MsgFlags.none, &_remote, &sent);
+        Result r = socket.sendto(buffer[0 .. length], MsgFlags.none, &_remote, &sent);
         if (!r)
             return false;
 
@@ -823,4 +784,57 @@ unittest
 
     client._remote = InetAddress(IPAddr(192, 0, 2, 1), 8899);
     assert(client.get_address() == "192.0.2.1");
+}
+
+unittest
+{
+    import urt.mem : alloc, free;
+
+    static struct Receiver
+    {
+        uint calls;
+        const(ubyte)[] payload;
+
+        void receive(bool success, ref const AA55Request, MonoTime, const(ubyte)[] response, void*) nothrow @nogc
+        {
+            assert(success);
+            ++calls;
+            payload = response;
+        }
+    }
+    Receiver receiver;
+
+    AA55Client client = alloc!AA55Client(CID(1));
+    scope(exit) free(client);
+
+    bool accepts(const(ubyte)[] data)
+    {
+        AA55Request request;
+        request.control_code = GoodWeControlCode.read;
+        request.function_code = GoodWeFunctionCode.id_info;
+        request.callback = &receiver.receive;
+        client._pending_requests.clear();
+        client._pending_requests ~= request;
+        receiver = Receiver();
+        client.incoming_message(data, getTime());
+        assert(client._pending_requests.length + receiver.calls == 1);
+        return receiver.calls == 1;
+    }
+
+    immutable ubyte[3] payload = [1, 2, 3];
+    ubyte[16] buffer = 0xEE;
+    assert(AA55Message(payload, 0x7F, 0xC0, 1, 0x82).encode(buffer) == 12);
+    assert(accepts(buffer[0 .. 12]) && receiver.payload == payload);
+    assert(accepts(buffer) && receiver.payload == payload);
+    foreach (n; 0 .. 12)
+        assert(!accepts(buffer[0 .. n]));
+    buffer[8] ^= 1;
+    assert(!accepts(buffer[0 .. 12]));
+
+    static immutable ubyte[4][4] ignored = [[0x0D, 0xC0, 1, 0x82], [0x7F, 0xC1, 1, 0x82], [0x7F, 0xC0, 3, 0x82], [0x7F, 0xC0, 1, 2]];
+    foreach (ref header; ignored)
+    {
+        assert(AA55Message(payload, header[0], header[1], header[2], header[3]).encode(buffer) == 12);
+        assert(!accepts(buffer[0 .. 12]));
+    }
 }
