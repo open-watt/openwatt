@@ -254,6 +254,33 @@ def main():
                 assert rx.recv(2048) == unicast, "CPU-port learning survived the offload-to-software transition"
             command("/interface/bridge/set ethbridge vlan-filtering=false")
             command("/interface/bridge/port/remove eth-third")
+
+            wire_master = Path("/sys/class/net/ow503eth/master")
+
+            def reaches_third():
+                with socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x88B6)) as tx, socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x88B6)) as rx:
+                    tx.bind(("ow503peer", 0))
+                    rx.bind(("ow503peer3", 0))
+                    rx.settimeout(2)
+                    tx.send(frame)
+                    return rx.recv(2048) == frame
+
+            command(f"{bridges}/add name=nested disabled=true")
+            command(f"{ports}/add name=nested-third bridge=nested interface=wire3")
+            command(f"{ports}/add name=eth-nested bridge=ethbridge interface=nested")
+            assert wire_master.exists()
+            command(f"{bridges}/set nested disabled=false", delay=1)
+            assert not wire_master.exists(), "A running nested bridge must keep its parent in software"
+            assert reaches_third()
+            command(f"{bridges}/set nested disabled=true", delay=1)
+            assert wire_master.exists()
+            command(f"{bridges}/set nested disabled=false", delay=1)
+            assert not wire_master.exists()
+            command(f"{bridges}/remove nested", delay=1)
+            assert wire_master.exists()
+            command(f"{ports}/remove eth-nested")
+            command(f"{ports}/remove nested-third")
+            print("PASS parent offload follows a nested bridge", flush=True)
             command(f"{ether_path}/remove wire3")
             ip("link", "del", "ow503eth3")
             print("PASS learned unicast forwarding after offload removal", flush=True)
