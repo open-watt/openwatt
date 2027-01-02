@@ -1,0 +1,40 @@
+name: LAG on switch check
+on:
+  push:
+    branches: [lag/switch-check]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        kind: [unittest, hap-ac2, hap-ac2-nolag]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+      - uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ldc-1.43.0
+      - uses: ./.github/actions/apt-install
+        if: matrix.kind == 'unittest'
+        with:
+          key: mbedtls
+          packages: libmbedtls-dev
+      - uses: ./.github/actions/setup-cross
+        if: matrix.kind != 'unittest'
+        with:
+          toolchain: arm-none-eabi
+      - name: Unit tests
+        if: matrix.kind == 'unittest'
+        run: |
+          make -j4 ARCH=x86_64 OS=linux COMPILER=ldc CONFIG=unittest
+          ./bin/x86_64_linux_unittest/openwatt_test
+      - name: Firmware
+        if: matrix.kind != 'unittest'
+        run: |
+          make -j4 BOARD=hap-ac2 CONFIG=release ${{ matrix.kind == 'hap-ac2-nolag' && 'WITHOUT=lag' || '' }} build > build.log 2>&1 || { tail -40 build.log; exit 1; }
+          arm-none-eabi-size -A -d bin/*_release/openwatt | grep -E '^\.(text|rodata|data|bss|ARM)'
