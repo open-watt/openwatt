@@ -1,6 +1,7 @@
 module router.iface.bridge;
 
 import urt.array;
+import urt.attribute : optStrategy;
 import urt.log;
 import urt.map;
 import urt.mem;
@@ -16,6 +17,16 @@ import router.iface;
 import router.iface.address_table;
 import router.iface.ethernet;
 import router.iface.vlan;
+version (bridge_snooping)
+    import router.iface.bridge_snooping;
+version (bridge_rstp)
+{
+    import urt.attribute : noinline;
+    import urt.endian : bigEndianToNative;
+    import router.iface.bridge_rstp;
+    version (wifi_radio)
+        import router.iface.wifi : WLANBaseInterface;
+}
 
 nothrow @nogc:
 
@@ -47,10 +58,25 @@ void register_bridge_offload_hooks(PortsChangedHook ports_changed, CpuPromiscHoo
 // The attachment appears in both: it is where the domains meet.
 class BridgeInterface : EthernetStation
 {
+    version (bridge_rstp)
+        private alias TreeProperties = AliasSeq!(Prop!("rstp", rstp),
+                                                 Prop!("priority", priority),
+                                                 Prop!("root-id", root_id, "status"));
+    else
+        private alias TreeProperties = AliasSeq!();
+
+    version (bridge_snooping)
+        private alias SnoopingProperties = AliasSeq!(Prop!("igmp-snooping", igmp_snooping),
+                                                     Prop!("dhcp-snooping", dhcp_snooping));
+    else
+        private alias SnoopingProperties = AliasSeq!();
+
     alias Properties = AliasSeq!(Prop!("vlan-filtering", vlan_filtering),
                                  Prop!("pvid", pvid),
                                  Prop!("ingress-filtering", ingress_filtering),
-                                 Prop!("untagged-egress", untagged_egress));
+                                 Prop!("untagged-egress", untagged_egress),
+                                 TreeProperties,
+                                 SnoopingProperties);
 nothrow @nogc:
 
     enum type_name = "bridge";
@@ -101,11 +127,12 @@ nothrow @nogc:
     // Properties...
     final bool vlan_filtering() const
         => _vlan_filtering;
-    final void vlan_filtering(bool value)
+    final const(char)[] vlan_filtering(bool value)
     {
-        _vlan_filtering = value;
+        if (const(char)[] error = take_ports(_vlan_filtering, value))
+            return error;
         mark_set!(typeof(this), "vlan-filtering")();
-        ports_changed();
+        return null;
     }
 
     final ushort pvid() const
@@ -140,9 +167,106 @@ nothrow @nogc:
         mark_set!(typeof(this), "untagged-egress")();
     }
 
+    version (bridge_rstp)
+    {
+    @optStrategy("optsize"):
+
+        final bool rstp() const pure
+            => _rstp;
+        final const(char)[] rstp(bool value)
+        {
+            if (value != _rstp)
+            {
+                if (!value)
+                    stop_tree();
+                _rstp = value;
+                ports_changed();
+                if (value && any_offloaded)
+                {
+                    _rstp = false;
+                    return hardware_kept_ports;
+                }
+                if (value && running)
+                    start_tree();
+            }
+            mark_set!(typeof(this), "rstp")();
+            return null;
+        }
+
+        final ushort priority() const pure
+            => _priority;
+        final const(char)[] priority(ushort value)
+        {
+            if (value & 0xFFF)
+                return "priority must be a multiple of 4096";
+            _priority = value;
+            mark_set!(typeof(this), "priority")();
+            refresh_tree();
+            return null;
+        }
+
+        // The root's priority and address, as 8000.02:00:00:00:00:01
+        final const(char)[] root_id() const
+        {
+            import urt.string.format : tformat;
+
+            if (!_tree_running)
+                return null;
+            immutable ubyte[8] root = _tree.root_id;
+            immutable ubyte[6] address = root[2 .. 8];
+            return tformat("{0,04x}.{1}", root[0 .. 2].bigEndianToNative!ushort, MACAddress(address));
+        }
+    }
+
+    version (bridge_snooping)
+    {
+        final bool igmp_snooping() const pure
+            => _igmp_snooping;
+        final void igmp_snooping(bool value)
+        {
+            _igmp_snooping = value;
+            _snoop.clear();
+            ports_changed();
+            mark_set!(typeof(this), "igmp-snooping")();
+        }
+
+        final bool dhcp_snooping() const pure
+            => _dhcp_snooping;
+        final const(char)[] dhcp_snooping(bool value)
+        {
+            if (const(char)[] error = take_ports(_dhcp_snooping, value))
+                return error;
+            mark_set!(typeof(this), "dhcp-snooping")();
+            return null;
+        }
+    }
+
     // API...
 
     // --- kernel-bridge offload seam (driver.linux.bridge drives this) ---
+
+    // the kernel or a switch chip would forward these frames without our checks
+    final bool software_only() const pure
+    {
+        version (bridge_rstp)
+        {
+            if (_rstp)
+                return true;
+        }
+        version (bridge_snooping)
+        {
+            if (_dhcp_snooping)
+                return true;
+        }
+        return _vlan_filtering;
+    }
+
+    version (bridge_rstp)
+    {
+        // A port that a switch chip has let go of joins the tree, without any change of its link
+        final void ports_regrouped()
+            => refresh_tree();
+    }
 
     final size_t member_count() const
         => _members.length;
@@ -154,6 +278,8 @@ nothrow @nogc:
     // member stays in _members, keeping port indices and the address table stable).
     final void set_member_offloaded(BaseInterface iface, bool offloaded)
     {
+        version (bridge_snooping)
+            _snoop.clear();     // reports the kernel forwards don't all reach us
         foreach (ref m; _members)
         {
             if (m.iface is iface)
@@ -163,9 +289,6 @@ nothrow @nogc:
             }
         }
     }
-
-    final BridgePort member_port(size_t i)
-        => _members[i];
 
     final void attach_cpu_port(CpuPortSink sink)
     {
@@ -293,11 +416,25 @@ protected:
     {
         super.online();
         update_link_speed();
+        version (bridge_rstp)
+        {
+            if (_rstp)
+                start_tree();
+        }
+    }
+
+    override void offline()
+    {
+        version (bridge_rstp)
+            stop_tree();
+        super.offline();
     }
 
     override void on_slave_link_speed_changed()
     {
         update_link_speed();
+        version (bridge_rstp)
+            refresh_tree();
     }
 
     // a frame leaves by exactly one port, so the fastest member is what the bridge can actually do;
@@ -329,6 +466,14 @@ protected:
         ulong type = ulong(PacketType.ethernet) << 60;
         _address_table.remove(mac.ul | type);
         _address_table.insert(value.ul | type, _local_port);
+        version (bridge_rstp)
+        {
+            if (_tree_running)
+            {
+                _tree.set_identity(value, _priority);
+                tree_changed();
+            }
+        }
         return null;
     }
 
@@ -402,6 +547,25 @@ protected:
         BridgePort port = _members[src_port];
         ulong src_address;
 
+        version (bridge_rstp)
+        {
+            if (port._tree_port.number)
+            {
+                if (packet.type == PacketType.ethernet && packet.eth.dst == MACAddress.stp_multicast && packet.vlan_tag == VlanTag.none)
+                {
+                    // Here the type field holds the length, which leaves out the padding of a short frame
+                    immutable size_t length = packet.eth.ether_type;
+                    if (length > 1500 || length > packet.data.length)
+                        goto drop_packet;
+                    _tree.receive(&port._tree_port, cast(const(ubyte)[])packet.data[0 .. length]);
+                    tree_changed();
+                    return packet_free(packet);
+                }
+                if (port.state == PortState.discarding)
+                    goto drop_packet;
+            }
+        }
+
         // Bridges must not forward reserved link-local Ethernet frames.
         if (packet.type == PacketType.ethernet && packet.eth.dst.is_link_local)
             goto drop_packet;
@@ -412,9 +576,21 @@ protected:
                 goto drop_packet;
         }
 
+        version (bridge_snooping)
+        {
+            if (_dhcp_snooping && !port._trusted && may_be_dhcp_server(packet))
+                goto drop_packet;
+        }
+
         src_address = source_address(packet);
         if (!src_address.is_multicast_address && !is_own_address(src_address))
             _address_table.insert(src_address, src_port);
+
+        version (bridge_rstp)
+        {
+            if (port.state != PortState.forwarding)
+                goto drop_packet;
+        }
 
         debug
         {
@@ -484,14 +660,164 @@ private:
         {
             if (m !is member)
                 continue;
+            version (bridge_rstp)
+                remove_tree_port(member);
             _members.remove(i);
             _address_table.remove_port(cast(ubyte)i, _cpu_port);
+            version (bridge_snooping)
+                _snoop.clear();
             foreach (j; i .. _members.length)
                 if (auto iface = _members[j].iface)
                     iface.set_master(ObjectRef!BaseInterface(this), cast(byte)j);
             cancel_port(member.iface);
             ports_changed();
             return;
+        }
+    }
+
+    version (bridge_rstp)
+    {
+    @optStrategy("optsize"):
+
+        @noinline void start_tree()
+        {
+            _tree.on_send = &send_bpdu;
+            _tree.on_change = &tree_port_changed;
+            _tree.on_flush = &flush_tree_port;
+            _tree.root_changed = true;
+            _tree_running = true;
+            refresh_tree();
+            schedule_tree();
+        }
+
+        @noinline void stop_tree()
+        {
+            if (!_tree_running)
+                return;
+            foreach (ref m; _members)
+                remove_tree_port(m);
+            _tree.root_changed = true;
+            _tree_running = false;
+            tree_changed();
+            version (unittest)
+                if (!g_app)
+                    return;
+            g_app.cancel(&tree_timer);
+        }
+
+        // Tells the tree what has changed in the bridge, its ports and their links
+        @noinline void refresh_tree()
+        {
+            if (!_tree_running)
+                return;
+            _tree.set_identity(mac, _priority);
+            foreach (ref m; _members)
+            {
+                // Only ethernet members can hear other bridges
+                BaseInterface iface = m.iface;
+                if (!iface || !(iface.caps & InterfaceCaps.ethernet))
+                    continue;
+                if (!m._tree_port.number)
+                {
+                    _tree.add(&m._tree_port, free_tree_number());
+                    iface.subscribe(&member_state_changed);
+                }
+                PortConfig config = m.tree_config;
+                _tree.configure(&m._tree_port, config);
+                _tree.link_changed(&m._tree_port, m.tree_link);
+            }
+            tree_changed();
+        }
+
+        ushort free_tree_number()
+        {
+            ushort number = 1;
+            for (size_t i = 0; i < _members.length; ++i)
+            {
+                if (_members[i]._tree_port.number == number)
+                {
+                    ++number;
+                    i = size_t.max;
+                }
+            }
+            return number;
+        }
+
+        void remove_tree_port(BridgePort port)
+        {
+            if (!port._tree_port.number)
+                return;
+            if (auto iface = port.iface)
+                iface.unsubscribe(&member_state_changed);
+            _tree.remove(&port._tree_port);
+        }
+
+        void member_state_changed(ActiveObject, StateSignal signal)
+        {
+            if (signal != StateSignal.destroyed)
+                refresh_tree();
+        }
+
+        void send_bpdu(TreePort* port, const(ubyte)[] bpdu)
+        {
+            StackPacket packet;
+            ref eth = packet.init!Ethernet(bpdu);
+            eth.dst = MACAddress.stp_multicast;
+            eth.src = mac;
+            eth.ether_type = cast(ushort)bpdu.length;
+            BridgePort.of(port).iface.forward(&packet.packet);
+        }
+
+        void tree_port_changed(TreePort* port, PortState was)
+        {
+            BridgePort.of(port).mark_set!(BridgePort, [ "role", "state" ])();
+            _tree_opened |= port.state == PortState.forwarding && was != PortState.forwarding;
+        }
+
+        void flush_tree_port(TreePort* port)
+        {
+            version (bridge_snooping)
+                _snoop.clear();
+            foreach (i, ref m; _members)
+                if (&m._tree_port is port)
+                    _address_table.remove_port(cast(ubyte)i, cast(ubyte)i);
+        }
+
+        void schedule_tree()
+        {
+            version (unittest)
+                if (!g_app)
+                    return;
+            g_app.schedule(getTime() + 1.seconds, &tree_timer);
+        }
+
+        void tree_timer(MonoTime)
+        {
+            schedule_tree();
+            run_tree();
+        }
+
+        void run_tree()
+        {
+            _tree.tick();
+            tree_changed();
+        }
+
+        // Follows every call into the tree
+        @noinline void tree_changed()
+        {
+            if (_tree.root_changed)
+            {
+                _tree.root_changed = false;
+                mark_set!(typeof(this), "root-id")();
+            }
+
+            // the other stations couldn't hear us while the port discarded
+            if (_tree_opened)
+            {
+                _tree_opened = false;
+                station_link_up();
+            }
         }
     }
 
@@ -512,6 +838,38 @@ private:
         }
     }
 
+    enum hardware_kept_ports = "the kernel or a switch chip still switches the bridge's ports";
+
+    const(char)[] take_ports(ref bool setting, bool value)
+    {
+        immutable previous = setting;
+        setting = value;
+        ports_changed();
+        if (value && any_offloaded)
+        {
+            setting = previous;
+            return hardware_kept_ports;
+        }
+        return null;
+    }
+
+    bool any_offloaded()
+    {
+        version (linux)
+            enum can_offload = true;
+        else
+            enum can_offload = has!"eth_switch";
+        static if (can_offload)
+        {
+            foreach (ref m; _members)
+            {
+                if (m.offloaded || m.hw_domain)
+                    return true;
+            }
+        }
+        return false;
+    }
+
     void ports_changed()
     {
         if (running)
@@ -519,6 +877,8 @@ private:
             update_link_speed();
             if (g_bridge_ports_changed)
                 g_bridge_ports_changed(this);
+            version (bridge_rstp)
+                refresh_tree();
         }
     }
 
@@ -606,6 +966,20 @@ private:
     BridgePortConfig _bridge_port = BridgePortConfig(1, false, true);
     Array!(ObjectRef!BridgePort) _members;
     AddressTable _address_table;
+    version (bridge_snooping)
+    {
+        bool _igmp_snooping;
+        bool _dhcp_snooping;
+        MulticastSnoop _snoop;
+    }
+    version (bridge_rstp)
+    {
+        bool _rstp;
+        bool _tree_running;
+        bool _tree_opened;
+        ushort _priority = default_bridge_priority;
+        SpanningTree _tree;
+    }
 
     TagTracking* _tracking_free;
     TagTracking* _tracking_active;
@@ -709,6 +1083,19 @@ private:
         packet_free(packet);    // not a member of this vlan
     }
 
+    uint flood_ports(const(Packet)* packet, ubyte src_port, ulong address)
+    {
+        version (bridge_snooping)
+        {
+            if (_igmp_snooping && packet.type == PacketType.ethernet && address.is_multicast_address)
+                return _snoop.flood_ports(packet, src_port, (address >> 48) & 0xFFF);
+        }
+        return uint.max;
+    }
+
+    static bool floods_to(uint ports, size_t port) pure
+        => (ports >> (port & 31)) & 1;
+
     void send(Packet* packet, ubyte src_port) nothrow @nogc
     {
         if (!running)
@@ -753,7 +1140,7 @@ private:
                     if (_cpu.active && src_port != _cpu_port)
                         _cpu.send(packet);
                 }
-                else if (_members[dst_port].iface.running && !(src_domain && _members[dst_port].hw_domain == src_domain))
+                else if (_members[dst_port].passes_traffic && !(src_domain && _members[dst_port].hw_domain == src_domain))
                 {
                     if (_vlan_filtering && !prepare_egress(packet, _members[dst_port]))
                         return packet_free(packet);
@@ -766,9 +1153,10 @@ private:
         }
 
         // broadcast, or unknown destination: flood within the packet's switching domain
+        uint ports = flood_ports(packet, src_port, address);
         foreach (i, ref member; _members)
         {
-            if (i == src_port || member.offloaded || !member.iface.running || (src_domain && member.hw_domain == src_domain))
+            if (i == src_port || !floods_to(ports, i) || member.offloaded || !member.passes_traffic || (src_domain && member.hw_domain == src_domain))
                 continue;
             bool eth_member = (member.iface.caps & InterfaceCaps.ethernet) != 0;
             if (eth_member != is_eth)
@@ -873,6 +1261,7 @@ private:
 
         TagTracking* tracking = alloc_tracking();
         bool any_succeeded = false;
+        uint ports;
 
         ulong address = destination_address(packet);
         if (!address.is_multicast_address)
@@ -910,7 +1299,7 @@ private:
                 }
 
                 // unicast to known port
-                if (!_members[dst_port].iface.running)
+                if (!_members[dst_port].passes_traffic)
                 {
                     recycle_tracking(tracking);
                     return -1;
@@ -939,10 +1328,11 @@ private:
         }
 
         // broadcast / unknown destination: flood within the packet's switching domain
+        ports = flood_ports(packet, _local_port, address);
         foreach (i, ref member; _members)
         {
             bool eth_member = (member.iface.caps & InterfaceCaps.ethernet) != 0;
-            if (!member.iface.running || member.offloaded || eth_member != is_eth)
+            if (!floods_to(ports, i) || !member.passes_traffic || member.offloaded || eth_member != is_eth)
                 continue;
 
             StackPacket outgoing;
@@ -1015,24 +1405,36 @@ private struct BridgePortConfig
     bool untagged_egress = true;
 }
 
+// Any wired link down to 20 Mbps is preferred. A radio's rate never settles, and each change would rebuild the tree.
+version (bridge_rstp)
+private enum uint default_wifi_path_cost = 1_000_000;
+
 final class BridgePort : BaseObject
 {
+    version (bridge_rstp)
+        private alias TreeProperties = AliasSeq!(Prop!("path-cost", path_cost),
+                                                 Prop!("role", role, "status", "d"),
+                                                 Prop!("state", state, "status", "d"));
+    else
+        private alias TreeProperties = AliasSeq!();
+
+    version (bridge_snooping)
+        private alias SnoopingProperties = AliasSeq!(Prop!("trusted", trusted));
+    else
+        private alias SnoopingProperties = AliasSeq!();
+
     alias Properties = AliasSeq!(Prop!("bridge", bridge),
                                  Prop!("interface", interface_name),
                                  Prop!("pvid", pvid),
                                  Prop!("ingress-filtering", ingress_filtering),
-                                 Prop!("untagged-egress", untagged_egress));
+                                 Prop!("untagged-egress", untagged_egress),
+                                 TreeProperties,
+                                 SnoopingProperties);
 nothrow @nogc:
 
     ~this() {}
 
     alias ChangedHandler = void delegate(BridgePort) nothrow @nogc;
-
-    // Members sharing a non-zero domain are switched together in hardware, so the bridge does not forward between them.
-    static if (has!"eth_switch")
-        ubyte hw_domain;
-    else
-        enum ubyte hw_domain = 0;
 
     void subscribe(ChangedHandler handler)
     {
@@ -1140,6 +1542,39 @@ nothrow @nogc:
         changed();
     }
 
+    version (bridge_rstp)
+    {
+        // 0 follows the link speed
+        final uint path_cost() const pure
+            => _path_cost;
+        final const(char)[] path_cost(uint value)
+        {
+            if (value > 200_000_000)
+                return "path cost must be at most 200000000";
+            _path_cost = value;
+            mark_set!(typeof(this), "path-cost")();
+            changed();
+            return null;
+        }
+
+        final PortRole role() const pure
+            => _tree_port.role;
+
+        final PortState state() const pure
+            => _tree_port.state;
+    }
+
+    version (bridge_snooping)
+    {
+        bool trusted() const pure
+            => _trusted;
+        void trusted(bool value)
+        {
+            _trusted = value;
+            mark_set!(typeof(this), "trusted")();
+        }
+    }
+
 protected:
     override bool validate() const
         => bridge.length && interface_name.length;
@@ -1150,9 +1585,65 @@ private:
     ObjectRef!BaseInterface _iface;
     BridgePortConfig _config;
     bool offloaded;
+    version (bridge_snooping)
+        bool _trusted;
+    version (bridge_rstp)
+    {
+        uint _path_cost;
+        TreePort _tree_port;
+    }
 
     BaseInterface iface()
         => _iface;
+
+    static if (has!"eth_switch")
+    {
+        ubyte hw_domain()
+            => _iface ? _iface.hw_domain : 0;
+    }
+    else
+        enum ubyte hw_domain = 0;
+
+    bool passes_traffic()
+    {
+        version (bridge_rstp)
+        {
+            if (state != PortState.forwarding)
+                return false;
+        }
+        return _iface.running;
+    }
+
+    version (bridge_rstp)
+    {
+    @optStrategy("optsize"):
+
+        // A chip that hasn't let go may forward past us.
+        bool tree_link()
+            => _iface && _iface.running && _iface.link_up && !hw_domain;
+
+        PortConfig tree_config()
+        {
+            PortConfig config;
+            if (ulong speed = _iface.tx_link_speed)
+                config.path_cost = default_path_cost(speed);
+            version (wifi_radio)
+            {
+                if (auto wlan = dyn_cast!WLANBaseInterface(_iface.get))
+                {
+                    // Most access points only serve hosts. One with bridges behind it has them share its air.
+                    config.edge = config.shared_medium = wlan.is_ap;
+                    config.path_cost = default_wifi_path_cost;
+                }
+            }
+            if (_path_cost)
+                config.path_cost = _path_cost;
+            return config;
+        }
+
+        static inout(BridgePort) of(inout(TreePort)* port)
+            => cast(inout(BridgePort))(cast(inout(void)*)port - _tree_port.offsetof);
+    }
 
     BridgeInterface bridge_object()
         => _bridge.get;
@@ -1192,8 +1683,6 @@ private:
         if (_iface && _iface._master.name[] == bridge)
             _iface.set_master(ObjectRef!BaseInterface.init, 0);
         offloaded = false;
-        static if (has!"eth_switch")
-            hw_domain = 0;
     }
 
     void endpoint_created()
@@ -1242,6 +1731,13 @@ nothrow @nogc:
     {
         g_app.console.register_collection!BridgeInterface();
         g_app.console.register_collection!BridgePort();
+        version (bridge_rstp)
+        {
+            g_app.register_enum!PortRole();
+            g_app.register_enum!PortState();
+        }
+        version (bridge_snooping)
+            g_app.console.register_command!(mdb_print, "print")("/interface/bridge/mdb", &this);
         Collection!BridgePort().subscribe(&ports_changed);
         register_object_lifecycle_handler(&endpoint_changed);
     }
@@ -1257,6 +1753,25 @@ nothrow @nogc:
             port.unsubscribe(&port_changed);
         Collection!BridgePort().unsubscribe(&ports_changed);
         unregister_object_lifecycle_handler(&endpoint_changed);
+    }
+
+    version (bridge_snooping)
+    @optStrategy("optsize") CommandState mdb_print(Session session)
+    {
+        uint now = MulticastSnoop.coarse(getTime());
+        foreach (bridge; Collection!BridgeInterface().values)
+        {
+            foreach (ref e; bridge._snoop.entries)
+            {
+                if (!e.group || now >= e.expiry || e.port >= bridge._members.length)
+                    continue;
+                bool v6 = e.domain >> 12 != 0;
+                session.writef("{0}  vlan {1}  {2}s  {3}\n",
+                    MACAddress(v6 ? 0x33 : 0x01, v6 ? 0x33 : 0, cast(ubyte)(e.group >> 24), cast(ubyte)(e.group >> 16), cast(ubyte)(e.group >> 8), cast(ubyte)e.group),
+                    e.domain & 0xFFF, MulticastSnoop.seconds_left(e, now), bridge._members[e.port].interface_name);
+            }
+        }
+        return null;
     }
 
 private:
@@ -1298,8 +1813,6 @@ private:
                 if (auto b = port.bridge_object())
                     b.detach_port(port);
                 port.offloaded = false;
-                static if (has!"eth_switch")
-                    port.hw_domain = 0;
             }
         }
     }
@@ -1691,25 +2204,514 @@ unittest
         delivered = master.rx_packets;
         member.receive(&flood.packet);
         assert(peer.sends == peer_sends + 1 && master.rx_packets == delivered + 1);
-        port.hw_domain = 1;
-        peer_port.hw_domain = 1;
+        member.hw_domain = 1;
+        peer.hw_domain = 1;
         member.receive(&flood.packet);
         peer.receive(&answer.packet);
         assert(peer.sends == peer_sends + 1 && member.sends == member_sends && master.rx_packets == delivered + 3);
         flood_frame.dst = answer_frame.src;
         member.receive(&flood.packet);
         assert(peer.sends == peer_sends + 1);
-        peer_port.hw_domain = 2;
+        peer.hw_domain = 2;
         member.receive(&flood.packet);
         assert(peer.sends == peer_sends + 2);
-        peer_port.hw_domain = 1;
+        peer.hw_domain = 1;
         flood_frame.src = master.mac;
         flood_frame.dst = answer_frame.dst;
         assert(master.transmit(&flood.packet, null, null) == 0);
         assert(peer.sends == peer_sends + 3 && member.sends == member_sends + 1);
+
+        import driver.baremetal.eth_switch : group_ports;
+
+        struct Chip
+        {
+            BaseInterface[3] ports;
+            ubyte[3] groups;
+            uint refusals;
+        nothrow @nogc:
+            void regroup(BridgeInterface)
+            {
+                group_ports(ports[], 1, true, &write);
+            }
+            bool write(const(ubyte)[] value)
+            {
+                if (refusals)
+                {
+                    --refusals;
+                    return false;
+                }
+                groups[] = value[];
+                return true;
+            }
+        }
+        Chip chip;
+        chip.ports[0] = member;
+        chip.ports[1] = peer;
+        bool grouped(bool value)
+            => chip.groups[0] == value && chip.groups[1] == value && port.hw_domain == value && peer_port.hw_domain == value;
+
+        auto ports_hook = g_bridge_ports_changed;
+        g_bridge_ports_changed = &chip.regroup;
+        chip.regroup(master);
+        assert(grouped(true));
+        chip.refusals = 2;
+        assert(master.vlan_filtering(true) !is null && !master.vlan_filtering && grouped(true));
+        assert(master.vlan_filtering(true) is null && grouped(false));
+        assert(master.vlan_filtering(false) is null && grouped(true));
+        version (bridge_snooping)
+        {
+            master.igmp_snooping = true;
+            assert(grouped(false));
+            master.igmp_snooping = false;
+            assert(grouped(true));
+            chip.refusals = 2;
+            assert(master.dhcp_snooping(true) !is null && !master.dhcp_snooping && grouped(true));
+            assert(master.dhcp_snooping(true) is null && grouped(false));
+            assert(master.dhcp_snooping(false) is null && grouped(true));
+        }
+        version (bridge_rstp)
+        {
+            chip.refusals = 2;
+            assert(master.rstp(true) !is null && !master.rstp && !master._tree_running && grouped(true));
+            chip.refusals = 1;
+            assert(master.rstp(true) is null && master._tree_running && grouped(false));
+            assert(master.rstp(false) is null && grouped(true));
+
+            // A port that the chip still forwards for stays out of its next bridge's tree
+            auto tree = Collection!BridgeInterface().create("bridge-test-domain-tree");
+            assert(tree.rstp(true) is null && tree._tree_running);
+            chip.refusals = uint.max;
+            peer_sends = peer.sends;
+            assert(peer_port.bridge(tree.name[]) is null);
+            assert(tree.member_count == 1 && peer.hw_domain);
+            assert(peer_port.role == PortRole.disabled && peer_port.state == PortState.discarding && peer.sends == peer_sends);
+            chip.refusals = 0;
+            chip.regroup(tree);
+            assert(!peer.hw_domain);
+            assert(peer_port.role == PortRole.designated && peer_port.state == PortState.discarding && peer.sends > peer_sends);
+            assert(peer_port.bridge(master.name[]) is null && grouped(true));
+            tree.destroy();
+        }
+
+        static if (has!"lag")
+        {
+            import router.iface.lag : LAGInterface, LAGMode;
+
+            static final class Jack : EthernetInterface
+            {
+                enum type_name = "bridge-test-jack";
+            nothrow @nogc:
+
+                ~this() {}
+                this(CID id, ObjectFlags flags = ObjectFlags.none)
+                {
+                    super(collection_type_info!Jack, id, flags);
+                }
+
+                override bool carrier() const
+                    => true;
+                override int wire_send(const(ubyte)[])
+                    => 0;
+            }
+
+            // the chip sees a LAG as the one member that carries its traffic
+            Jack first = Collection!Jack().create("bridge-test-jack-a");
+            Jack second = Collection!Jack().create("bridge-test-jack-b");
+            LAGInterface lag = Collection!LAGInterface().create("bridge-test-lag");
+            assert(lag.interfaces(first, second) is null);
+            Collection!BaseInterface().update_all();
+            Collection!BaseInterface().update_all();
+            assert(lag.sole_active is first);
+            chip.ports[0] = first;
+            chip.ports[2] = second;
+            assert(port.interface_name(lag.name[]) is null);
+            assert(grouped(true) && !chip.groups[2]);
+
+            chip.refusals = 2;
+            lag.mode = LAGMode.balanced;
+            assert(lag.several_active && grouped(true));
+            chip.regroup(master);
+            assert(grouped(false) && !chip.groups[2]);
+            lag.mode = LAGMode.failover;
+            assert(grouped(true) && !chip.groups[2]);
+            first.disabled = true;
+            assert(chip.groups == [0, 2, 2] && port.hw_domain == 1 && peer_port.hw_domain == 1);
+        }
+
         peer_port.destroy();
-        peer.destroy();
         port.destroy();
+        assert(!member.hw_domain && !peer.hw_domain);
+        g_bridge_ports_changed = ports_hook;
+        peer.destroy();
+        static if (has!"lag")
+        {
+            assert(!lag.hw_domain);
+            lag.destroy();
+            first.destroy();
+            second.destroy();
+        }
+        master.destroy();
+    }
+
+    version (bridge_rstp)
+    {
+        static immutable string[3] leg_names = ["bridge-test-rstp-a", "bridge-test-rstp-b", "bridge-test-rstp-c"];
+        static immutable string[3] leg_port_names = ["bridge-test-rstp-pa", "bridge-test-rstp-pb", "bridge-test-rstp-pc"];
+        master = Collection!BridgeInterface().create("bridge-test-rstp");
+        TestPort[3] legs;
+        BridgePort[3] leg_ports;
+        foreach (i; 0 .. 3)
+        {
+            legs[i] = Collection!TestPort().create(leg_names[i]);
+            leg_ports[i] = Collection!BridgePort().alloc(leg_port_names[i]);
+            assert(leg_ports[i].bridge(master.name[]) is null);
+            assert(leg_ports[i].interface_name(legs[i].name[]) is null);
+            Collection!BridgePort().add(leg_ports[i]);
+            legs[i].start();
+        }
+
+        StackPacket data;
+        ref data_frame = data.init!Ethernet(null);
+        ulong source(size_t leg)
+            => MACAddress(2, 0, 0, 0, 1, cast(ubyte)leg).ul | (ulong(PacketType.ethernet) << 60);
+        uint sent_by(scope void delegate() nothrow @nogc act)
+        {
+            uint[3] earlier;
+            foreach (i, leg; legs)
+                earlier[i] = leg.sends;
+            act();
+            uint reached;
+            foreach (i, leg; legs)
+                reached |= (leg.sends - earlier[i]) << i;
+            return reached;
+        }
+        uint broadcast(size_t leg)
+        {
+            data_frame.dst = MACAddress.broadcast;
+            data_frame.src = MACAddress(2, 0, 0, 0, 1, cast(ubyte)leg);
+            return sent_by(() { legs[leg].receive(&data.packet); });
+        }
+        uint send_local(MACAddress dst, bool tracked)
+        {
+            data_frame.dst = dst;
+            data_frame.src = master.mac;
+            return sent_by(() { master.transmit(&data.packet, tracked ? &completion.completed : null, null); });
+        }
+        // A designated port of the bridge 1000.02:00:00:00:00:01 sends this, padded to the shortest ethernet frame
+        static ubyte[46] test_bpdu(ubyte port, ubyte flags)
+        {
+            ubyte[39] bpdu = [0x42, 0x42, 3, 0, 0, 2, 2, flags,
+                              0x10, 0, 2, 0, 0, 0, 0, 1, 0, 0, 0, 0,
+                              0x10, 0, 2, 0, 0, 0, 0, 1, 0x80, port,
+                              0, 0, 20, 0, 2, 0, 15, 0, 0];
+            ubyte[46] padded;
+            padded[0 .. bpdu.length] = bpdu[];
+            return padded;
+        }
+        void hear_root(size_t leg, ubyte flags = 0x3C, ushort length = 39)
+        {
+            ubyte[46] bpdu = test_bpdu(cast(ubyte)(leg + 1), flags);
+            StackPacket heard;
+            ref heard_frame = heard.init!Ethernet(bpdu[]);
+            heard_frame.dst = MACAddress.stp_multicast;
+            heard_frame.src = MACAddress(2, 0, 0, 0, 0, 1);
+            heard_frame.ether_type = length;
+            legs[leg].receive(&heard.packet);
+        }
+
+        struct Offload
+        {
+            BridgeInterface bridge;
+            bool released;
+        nothrow @nogc:
+            void ports_changed(BridgeInterface changed)
+            {
+                released |= changed is bridge && changed.software_only && !changed._tree_running;
+            }
+        }
+        auto offload = Offload(master);
+        auto ports_changed = g_bridge_ports_changed;
+        g_bridge_ports_changed = &offload.ports_changed;
+
+        assert(broadcast(0) == 0b110);
+        uint sent = legs[0].sends;
+        assert(master.rstp(true) is null && legs[0].sends > sent);
+        assert(master.software_only);
+
+        // Whatever switches for the bridge is told to stop before the tree starts
+        assert(offload.released);
+        g_bridge_ports_changed = ports_changed;
+
+        // Ports that discard neither forward, deliver nor learn
+        foreach (ref leg_port; leg_ports)
+            assert(leg_port.role == PortRole.designated && leg_port.state == PortState.discarding);
+        delivered = master.rx_packets;
+        master._address_table.remove(source(0));
+        assert(broadcast(0) == 0 && master.rx_packets == delivered && master._address_table.get(source(0)) == -1);
+        assert(send_local(MACAddress.broadcast, false) == 0 && send_local(MACAddress.broadcast, true) == 0);
+
+        // A type field that is no length, or is too long or too short for the BPDU, makes it no BPDU
+        static immutable ushort[4] bad_lengths = [EtherType.ip4, 47, 38, 0];
+        foreach (length; bad_lengths)
+        {
+            hear_root(0, 0x3C, length);
+            assert(leg_ports[0].role == PortRole.designated && master.rx_packets == delivered);
+        }
+
+        // Two links to the root: one is used. The third port hears nobody and becomes an edge port.
+        hear_root(0);
+        assert(leg_ports[0].role == PortRole.root);
+        hear_root(1);
+        foreach (_; 0 .. 4)
+            master.run_tree();
+        assert(master.root_id == "1000.02:00:00:00:00:01");
+        assert(leg_ports[0].role == PortRole.root && leg_ports[0].state == PortState.forwarding);
+        assert(leg_ports[1].role == PortRole.alternate && leg_ports[1].state == PortState.discarding);
+        assert(leg_ports[2].role == PortRole.designated && leg_ports[2].state == PortState.forwarding);
+        delivered = master.rx_packets;
+        assert(broadcast(1) == 0 && master.rx_packets == delivered && master._address_table.get(source(1)) == -1);
+        assert(broadcast(0) == 0b100 && master.rx_packets == delivered + 1 && master._address_table.get(source(0)) == 0);
+        assert(send_local(MACAddress.broadcast, false) == 0b101 && send_local(MACAddress.broadcast, true) == 0b101);
+        master._address_table.insert(source(1), 1);
+        assert(send_local(MACAddress(2, 0, 0, 0, 1, 1), false) == 0 && send_local(MACAddress(2, 0, 0, 0, 1, 1), true) == 0);
+        assert(send_local(MACAddress(2, 0, 0, 0, 1, 0), false) == 0b001 && send_local(MACAddress(2, 0, 0, 0, 1, 0), true) == 0b001);
+
+        // The other link takes over, and what was learned on the lost one is forgotten
+        legs[0].disabled = true;
+        assert(leg_ports[1].role == PortRole.root && leg_ports[0].state == PortState.discarding && leg_ports[1].state == PortState.forwarding);
+        assert(master._address_table.get(source(0)) == -1);
+
+        // Removing a port moves the others, but not their place in the tree
+        leg_ports[0].destroy();
+        assert(leg_ports[1].role == PortRole.root && leg_ports[1]._tree_port.number == 2 && broadcast(2) == 0b010);
+
+        assert(master.priority(4095) !is null && master.priority(0) is null);
+        assert(leg_ports[1].role == PortRole.designated);
+
+        assert(master.rstp(false) is null);
+        foreach (leg_port; leg_ports[1 .. 3])
+            assert(leg_port.role == PortRole.disabled && leg_port.state == PortState.forwarding);
+        assert(broadcast(1) == 0b100);
+
+        // A port that hears a bridge but gets no agreement learns for a while before it forwards
+        assert(master.rstp(true) is null);
+        hear_root(1, 0x0C);
+        foreach (_; 0 .. 4)
+            master.run_tree();
+        assert(leg_ports[1].state == PortState.discarding && leg_ports[2].state == PortState.forwarding);
+        foreach (_; 4 .. 21)
+            master.run_tree();
+        assert(leg_ports[1].state == PortState.learning);
+        master._address_table.remove(source(1));
+        delivered = master.rx_packets;
+        assert(broadcast(1) == 0 && master.rx_packets == delivered && master._address_table.get(source(1)) == 0);
+        assert(broadcast(2) == 0 && master.rx_packets == delivered + 1);
+        assert(send_local(MACAddress.broadcast, false) == 0b100 && send_local(MACAddress.broadcast, true) == 0b100);
+        assert(send_local(MACAddress(2, 0, 0, 0, 1, 1), false) == 0 && send_local(MACAddress(2, 0, 0, 0, 1, 1), true) == 0);
+        foreach (_; 21 .. 37)
+            master.run_tree();
+        assert(leg_ports[1].state == PortState.forwarding && broadcast(1) == 0b100 && broadcast(2) == 0b010);
+
+        leg_ports[1].destroy();
+        leg_ports[2].destroy();
+        foreach (leg; legs)
+            leg.destroy();
+        master.destroy();
+    }
+    version (bridge_snooping)
+    {
+        static immutable string[4] host_names = ["bridge-test-snoop-a", "bridge-test-snoop-b", "bridge-test-snoop-c", "bridge-test-snoop-d"];
+        static immutable string[4] port_names = ["bridge-test-snoop-pa", "bridge-test-snoop-pb", "bridge-test-snoop-pc", "bridge-test-snoop-pd"];
+        master = Collection!BridgeInterface().create("bridge-test-snoop");
+        master.igmp_snooping = true;
+        master.dhcp_snooping = true;
+        TestPort[4] hosts;
+        BridgePort[4] ports;
+        foreach (i; 0 .. 4)
+        {
+            hosts[i] = Collection!TestPort().create(host_names[i]);
+            ports[i] = Collection!BridgePort().alloc(port_names[i]);
+            assert(ports[i].bridge(master.name[]) is null);
+            assert(ports[i].interface_name(hosts[i].name[]) is null);
+            Collection!BridgePort().add(ports[i]);
+            hosts[i].start();
+        }
+
+        static immutable ubyte[4] group = [239, 1, 2, 3];
+        MonoTime now = getTime();
+        uint deliver(uint host, const(ubyte)[] ip, EtherType type, MACAddress dst)
+        {
+            StackPacket sent;
+            ref eth = sent.init!Ethernet(ip, now);
+            eth.dst = dst;
+            eth.src = MACAddress(2, 0, 0, 0, 0, cast(ubyte)host);
+            eth.ether_type = type;
+            uint[4] earlier;
+            foreach (i, h; hosts)
+                earlier[i] = h.sends;
+            hosts[host].receive(&sent.packet);
+            uint reached;
+            foreach (i, h; hosts)
+                reached |= (h.sends - earlier[i]) << i;
+            return reached;
+        }
+
+        uint carry(uint host, ubyte protocol, ubyte type, ubyte port, MACAddress dst)
+        {
+            ubyte[28] ip;
+            ip[0] = 0x45;
+            ip[3] = ip.length;
+            ip[9] = protocol;
+            ip[20] = type;
+            ip[21] = port;
+            if (type != 0x11)
+                ip[24 .. 28] = group[];
+            return deliver(host, ip[], EtherType.ip4, dst);
+        }
+
+        // a DHCPv6 advertise, or the solicit it answers
+        uint dhcp6(uint host, bool server)
+        {
+            ubyte[52] ip;
+            ip[0] = 0x60;
+            ip[5] = 12;
+            ip[6] = 17;
+            ip[7] = 64;
+            ip[8] = ip[24] = 0xFE;
+            ip[9] = ip[25] = 0x80;
+            ip[40] = ip[42] = 2;
+            ip[41] = server ? 35 : 34;
+            ip[43] = server ? 34 : 35;
+            ip[45] = 12;
+            ip[48] = server ? 2 : 1;
+            return deliver(host, ip[], EtherType.ip6, MACAddress(0x33, 0x33, 0, 1, 0, 2));
+        }
+
+        MACAddress group_mac = MACAddress(0x01, 0x00, 0x5E, 1, 2, 3);
+        foreach (i; 0 .. 2)
+        {
+            assert(carry(1, 2, 0x11, 0, group_mac) == 0b1101);
+            assert(carry(2, 2, 0x16, 0, group_mac) == 0b0010);
+            now = now + 132.seconds;
+        }
+        assert(carry(1, 17, 0, 0, group_mac) == 0b0100);
+        assert(carry(3, 17, 0, 0, group_mac) == 0b0110);
+        assert(carry(1, 17, 0, 0, MACAddress.broadcast) == 0b1101);
+
+        assert(carry(3, 17, 0, 67, MACAddress.broadcast) == 0);
+        assert(dhcp6(3, true) == 0 && dhcp6(3, false) == 0b0111);
+        ports[3].trusted = true;
+        assert(carry(3, 17, 0, 67, MACAddress.broadcast) == 0b0111);
+        assert(dhcp6(3, true) == 0b0111);
+
+        ports[0].destroy();
+        assert(carry(1, 17, 0, 0, group_mac) == 0b1100);
+
+        ports[1].destroy();
+        ports[2].destroy();
+        ports[3].destroy();
+        foreach (h; hosts)
+            h.destroy();
+        master.destroy();
+    }
+    version (bridge_rstp) version (wifi_radio)
+    {
+        final class TestWlan(bool ap) : WLANBaseInterface
+        {
+            enum type_name = ap ? "bridge-test-ap" : "bridge-test-wlan";
+        nothrow @nogc:
+
+            ~this() {}
+            this(CID id, ObjectFlags flags = ObjectFlags.none)
+            {
+                super(collection_type_info!(typeof(this)), id, flags, ap);
+            }
+
+            void start()
+            {
+                if (!running)
+                    set_state(State.validate);
+                set_state(State.starting);
+            }
+
+            override bool validate() const
+                => true;
+
+            override int wire_send(const(ubyte)[])
+            {
+                ++sends;
+                return 0;
+            }
+
+            uint sends;
+        }
+
+        void check_defaults(bool ap)()
+        {
+            auto wlan = Collection!(TestWlan!ap)().create("bridge-test-radio");
+            auto wlan_port = Collection!BridgePort().alloc("bridge-test-radio-port");
+            assert(wlan_port.interface_name(wlan.name[]) is null);
+            PortConfig config = wlan_port.tree_config;
+            assert(config.path_cost == 1_000_000 && config.edge == ap && config.shared_medium == ap);
+            assert(wlan_port.path_cost(5) is null);
+            assert(wlan_port.tree_config.path_cost == 5);
+            free(wlan_port);
+            wlan.destroy();
+        }
+        check_defaults!true();
+        check_defaults!false();
+
+        master = Collection!BridgeInterface().create("bridge-test-air");
+        assert(master.rstp(true) is null);
+        auto ap = Collection!(TestWlan!true)().create("bridge-test-air-ap");
+        auto ap_port = Collection!BridgePort().alloc("bridge-test-air-port");
+        assert(ap_port.bridge(master.name[]) is null);
+        assert(ap_port.interface_name(ap.name[]) is null);
+        Collection!BridgePort().add(ap_port);
+        ap.start();
+
+        void hear_air(MACAddress dst, ushort type, const(ubyte)[] payload)
+        {
+            ubyte[60] frame;
+            auto src = MACAddress(2, 0, 0, 0, 0, 1);
+            frame[0 .. 6] = dst.b[];
+            frame[6 .. 12] = src.b[];
+            frame[12] = cast(ubyte)(type >> 8);
+            frame[13] = cast(ubyte)type;
+            frame[14 .. 14 + payload.length] = payload[];
+            ap.on_radio_rx(frame[], getTime());
+        }
+        bool delivers()
+        {
+            auto earlier = master.rx_packets;
+            hear_air(MACAddress.broadcast, EtherType.ip4, null);
+            return master.rx_packets == earlier + 1;
+        }
+        bool reaches_air()
+        {
+            StackPacket data_out;
+            ref out_frame = data_out.init!Ethernet(null);
+            out_frame.dst = MACAddress.broadcast;
+            out_frame.src = master.mac;
+            uint earlier = ap.sends;
+            master.transmit(&data_out.packet, null, null);
+            return ap.sends == earlier + 1;
+        }
+
+        // An access point forwards at once, until a bridge behind it claims to forward as well
+        assert(master.priority(0) is null);
+        assert(ap_port.role == PortRole.designated && ap_port.state == PortState.forwarding && delivers() && reaches_air());
+        ubyte[46] bpdu = test_bpdu(1, 0x3C);
+        hear_air(MACAddress.stp_multicast, 39, bpdu[]);
+        assert(ap_port.role == PortRole.designated && ap_port.state == PortState.discarding && !delivers() && !reaches_air());
+
+        // One bridge's agreement says nothing about the others that may share the air
+        bpdu = test_bpdu(1, 0x78);
+        hear_air(MACAddress.stp_multicast, 39, bpdu[]);
+        assert(ap_port.state == PortState.discarding);
+
+        ap_port.destroy();
+        ap.destroy();
         master.destroy();
     }
     member.destroy();
