@@ -1,0 +1,61 @@
+name: M0P Bluetooth test image
+
+on:
+  push:
+    branches: [ "ble-hci/m0p-trial" ]
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      TARGETS: '[{ "platform": "bl618" }]'
+      GCC: riscv64-unknown-elf-gcc
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ldc
+
+      - uses: ./.github/actions/setup-cross
+        with:
+          toolchain: riscv64-unknown-elf
+
+      - uses: actions/checkout@v5
+        with:
+          repository: bouffalolab/bouffalo_sdk
+          ref: e6e8da79a50aeb4fcb67ac380c3bd8885cd56faf
+          path: .bouffalo-sdk
+          sparse-checkout: |
+            components/utils/log
+            components/wireless/bluetooth/btblecontroller
+            drivers/lhal/include
+            drivers/lhal/src/flash
+            drivers/rfparam
+            drivers/soc/bl616/std
+
+      - name: Build
+        run: python3 .github/build_firmware.py
+
+      - name: Dump symbols
+        run: |
+          mkdir symbols
+          riscv64-unknown-elf-objdump -h bin/bl618_release/openwatt > symbols/m0p.sections
+          riscv64-unknown-elf-nm -S --size-sort bin/bl618_release/openwatt > symbols/m0p.symbols
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: m0p-ble
+          path: |
+            bin/bl618_release/openwatt
+            bin/bl618_release/fw.bin
+            symbols
+          if-no-files-found: error
+          retention-days: 3
