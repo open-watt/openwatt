@@ -11,6 +11,7 @@ import urt.array;
 import urt.mem.temp;
 import urt.meta : AliasSeq;
 import urt.string;
+import urt.util : ctz;
 
 import manager;
 import manager.base;
@@ -22,6 +23,8 @@ import manager.plugin;
 import router.iface;
 static if (has!"bridge")
     import router.iface.bridge;
+static if (has!"lag")
+    import router.iface.lag;
 
 import driver.baremetal.ethernet;
 
@@ -232,20 +235,34 @@ private:
             BridgePort[max_ports] members;
             foreach (bridge; Collection!BridgeInterface().values)
             {
-                immutable offloadable = offload && bridge.running && !bridge.vlan_filtering;
-                ubyte group;
+                bool offloadable = offload && bridge.running && !bridge.vlan_filtering;
+                uint ports = 0;
                 foreach (i; 0 .. bridge.member_count)
                 {
-                    immutable index = port_index(_ports, bridge.member_iface(i));
+                    BaseInterface iface = bridge.member_iface(i);
+                    static if (has!"lag")
+                    {
+                        if (auto lag = dyn_cast!LAGInterface(iface))
+                        {
+                            if (bridge.member_port(i).hw_domain == _mac + 1)
+                                bridge.member_port(i).hw_domain = 0;
+                            // The LAG's ports would have to stay standalone, and the ac2's chip drops what a standalone
+                            // port receives for an address it learned on a grouped one.
+                            if (lag.several_active)
+                                offloadable = false;
+                            iface = lag.sole_active;
+                        }
+                    }
+                    immutable index = port_index(_ports, iface);
                     if (index == max_ports)
                         continue;
                     members[index] = bridge.member_port(i);
-                    if (!offloadable)
-                        continue;
-                    if (!group)
-                        group = cast(ubyte)(index + 1);
-                    groups[index] = group;
+                    ports |= 1u << index;
                 }
+                if (!offloadable)
+                    continue;
+                for (uint left = ports; left; left &= left - 1)
+                    groups[ctz(left)] = cast(ubyte)(ctz(ports) + 1);
             }
         }
 
