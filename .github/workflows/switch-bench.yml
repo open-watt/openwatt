@@ -11,8 +11,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: ess-full, ref: b122ca1474346830444aedf446e130307bc5b18a, platform: ipq4018, board: hap-ac2, pick: b8bcdb2d4e1bdf07f48c760e583e9b956b1942aa }
-          - { name: ess-plain, ref: b122ca1474346830444aedf446e130307bc5b18a, platform: ipq4018, board: hap-ac2, pick: b8bcdb2d4e1bdf07f48c760e583e9b956b1942aa, without: eth_switch }
+          - { name: sym-hex-master, ref: 0a6d82a3ef382953097f20d68762ca34b4785a70, platform: mt7621, board: rb760igs }
+          - { name: sym-hex-merged, ref: 0a6d82a3ef382953097f20d68762ca34b4785a70, platform: mt7621, board: rb760igs, urt: c7bb07363c0d8d9f458180bd1b89d7996410f6f4 }
+          - { name: sym-hex-change, ref: b122ca1474346830444aedf446e130307bc5b18a, platform: mt7621, board: rb760igs }
+          - { name: sym-ac2-master, ref: 0a6d82a3ef382953097f20d68762ca34b4785a70, platform: ipq4018, board: hap-ac2 }
+          - { name: sym-ac2-merged, ref: 0a6d82a3ef382953097f20d68762ca34b4785a70, platform: ipq4018, board: hap-ac2, urt: c7bb07363c0d8d9f458180bd1b89d7996410f6f4 }
+          - { name: sym-ac2-change, ref: b122ca1474346830444aedf446e130307bc5b18a, platform: ipq4018, board: hap-ac2 }
     steps:
       - uses: actions/checkout@v5
         with:
@@ -20,11 +24,9 @@ jobs:
           submodules: recursive
           fetch-depth: 1
       - name: Select uRT
-        if: matrix.pick
+        if: matrix.urt
         working-directory: third_party/urt
-        run: |
-          git fetch --depth 2 origin ${{ matrix.pick }}
-          git -c user.name=bench -c user.email=bench@localhost cherry-pick ${{ matrix.pick }}
+        run: git fetch --depth 1 origin ${{ matrix.urt }} && git checkout FETCH_HEAD
       - uses: dlang-community/setup-dlang@v2
         with:
           compiler: ${{ matrix.platform == 'mt7621' && 'ldc-1.43.0' || 'ldc' }}
@@ -38,6 +40,14 @@ jobs:
         run: |
           mkdir out
           cp bin/${{ matrix.platform }}_${{ matrix.board }}_release/kernel out/
+          elf=bin/${{ matrix.platform }}_${{ matrix.board }}_release/openwatt
+          pre=${{ matrix.platform == 'mt7621' && 'mipsel-linux-gnu-' || 'arm-none-eabi-' }}
+          ${pre}nm -S --size-sort "$elf" > out/nm.txt
+          ${pre}nm -n -S "$elf" > out/map.txt
+          test "$(wc -l < out/nm.txt)" -gt 1000
+          ${pre}readelf -SlW "$elf" > out/sections.txt
+          ${pre}readelf -SlW out/kernel > out/kernel.txt || true
+          stat -c %s out/kernel
           { echo "${{ matrix.name }}"; git rev-parse HEAD; git -C third_party/urt rev-parse HEAD; sha256sum out/kernel; } | tee out/build.txt
       - uses: actions/upload-artifact@v6
         with:
