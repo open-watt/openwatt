@@ -1107,7 +1107,7 @@ still scans, captures in monitor mode and sends raw frames.
 | `adapter` | read/write | Windows adapter name | required on Windows | Physical Windows WiFi adapter to manage. |
 
 `/interface/wifi/scan <radio>` scans once and lists each network's BSSID, channel, signal, authentication
-and name. Built with the `wifi_scan` module; Windows, the ESP32 boards and the NiceMCU 8720 V1 cannot scan and leave
+and name. Built with the `wifi_scan` module; Windows and the NiceMCU 8720 V1 cannot scan and leave
 it out, and Tiny builds have it only with `WITH=wifi_scan`.
 Ctrl-C cancels it. After a cancelled scan, a new one may be refused for a few seconds. The AUTH column shows
 `unknown` where the radio does not report it. On Linux the radio can be left out, and the list refreshes

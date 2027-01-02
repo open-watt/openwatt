@@ -12,6 +12,7 @@ import urt.mem : alloc_array, free;
 import urt.result;
 import urt.string.ascii : to_upper;
 import urt.time;
+import urt.util : min;
 
 import manager;
 import manager.base;
@@ -750,14 +751,13 @@ private:
                     if (!scanning)
                         break;
                     bool ok = event == WifiEvent.scan_done;
+                    size_t n = ok ? wifi_scan_get_results(_wifi, null) : 0;
                     WifiScanResult[] found;
-                    size_t n;
-                    while (ok && n == found.length)
+                    if (n)
                     {
-                        free(found);
-                        found = alloc_array!WifiScanResult(n ? n * 2 : 32);
+                        found = alloc_array!WifiScanResult(n);
                         ok = found !is null;
-                        n = ok ? wifi_scan_get_results(_wifi, found) : 0;
+                        n = ok ? min(wifi_scan_get_results(_wifi, found), n) : 0;
                     }
                     finish_scan(found[0 .. n], ok);
                     free(found);
