@@ -12,7 +12,8 @@ version (rdp):
 // Frame: [type:3 seq:5][sack:1 more:1 rsvd:1 ack:5] ([sack bitmap:16 LE])? payload [check:8]
 //   type 0 data, 1 ack-only, 2 open, 3 open-ack, 4 reset. ack is the cumulative point, bit n of the
 //   bitmap acknowledges ack+2+n. open and open-ack carry [flags][nonce][max-message/8] and their seq is the
-//   initial sequence; the first data frame follows it. more says the sender will send again before it
+//   initial sequence; the first data frame follows it. Flag bit 0 of an open says that its sender has no
+//   session for the data it was just sent. more says the sender will send again before it
 //   needs an ack, so the receiver holds its ack until a frame without it.
 //   check is a CRC-8 over both nonces, the generations (sequence / 32) of seq and ack, and the frame, so a
 //   frame held past a sequence cycle, or left over from an earlier session, is dropped. Handshake frames
@@ -460,11 +461,12 @@ enum ubyte type_open_ack = 3;
 enum ubyte type_reset = 4;
 enum ubyte flag_sack = 0x80;
 enum ubyte flag_more = 0x40;
+enum ubyte open_refuses = 1;
 enum ubyte item_continue = 0x80;
 enum ubyte item_abort = 0x08;
 enum ushort continuation = ushort.max;
 enum lane_budget = 127;
-// [type isn][0][0][nonce][max/8][check]
+// [type isn][0][flags][nonce][max/8][check]
 enum open_size = 6;
 // a header, a selective ack, one item header, a byte and the check
 enum min_frame = 4 + 3 + 1 + 1;
@@ -941,7 +943,7 @@ nothrow @nogc:
         send_frame(slot);
     }
 
-    void send_control(ubyte type, MonoTime now)
+    void send_control(ubyte type, MonoTime now, ubyte flags = 0)
     {
         ubyte[8] buf = void;
         size_t len;
@@ -955,7 +957,7 @@ nothrow @nogc:
         {
             buf[0] = cast(ubyte)(type << 5 | _isn);
             buf[1] = 0;
-            buf[2] = 0;
+            buf[2] = flags;
             buf[3] = _nonce;
             buf[4] = rdp_max_message / 8;
             len = 5;
@@ -1245,14 +1247,15 @@ nothrow @nogc:
                     fail_session(now, false);
             }
             else if (body.length >= pos + 3)
-                on_open(body[0] & 31, body[pos + 1], cast(ushort)(body[pos + 2] * 8), type == type_open_ack, now);
+                on_open(body[0] & 31, body[pos + 1], cast(ushort)(body[pos + 2] * 8), type == type_open_ack, (body[pos] & open_refuses) != 0, now);
             return;
         }
 
         if (_phase != Phase.established)
         {
+            // a reset could reach the session that our open has since made there
             if (type == type_data)
-                _ep.reset_peer(_peer);
+                _phase == Phase.opening ? send_control(type_open, now, open_refuses) : _ep.reset_peer(_peer);
             return;
         }
         ushort ack = expand(cast(ushort)(_tx_una - 1), body[1] & 31, window_max);
@@ -1266,17 +1269,27 @@ nothrow @nogc:
             on_data(seq, body, now);
     }
 
-    void on_open(ubyte isn, ubyte nonce, ushort peer_max, bool is_ack, MonoTime now)
+    void on_open(ubyte isn, ubyte nonce, ushort peer_max, bool is_ack, bool refuses, MonoTime now)
     {
         if (_phase == Phase.established)
         {
             if (nonce == _peer_nonce && isn == _peer_isn)
             {
-                if (!is_ack)
-                    send_control(type_open_ack, now);
-                return;
+                if (is_ack)
+                    return;
+                if (!_heard)
+                    return send_control(type_open_ack, now);
+                if (!refuses)
+                {
+                    // a live peer acks a frame, but a rebooted one that drew the same identity refuses it
+                    if (Frame* f = oldest_frame())
+                        resend(f, now);
+                    else
+                        cut_frame(now, true);
+                    return rearm(now);
+                }
             }
-            if (!_heard)
+            else if (!_heard)
             {
                 // nothing has been received or acked, so all that was sent goes again, after the answer
                 adopt(isn, nonce, peer_max);
@@ -2359,6 +2372,86 @@ unittest
             w.a.close();
             w.b.close();
         }
+    }
+
+    // a listener tells a stale open from a rebooted peer that drew the same identity, idle or with a full window
+    foreach (busy; 0 .. 2)
+    {
+        Wire w;
+        w.addr_a = wire.addr_a;
+        w.addr_b = wire.addr_b;
+        Sink sk;
+        Sink[2] unused;
+        Events ey;
+        Events[2] ex;
+        w.b = make_endpoint(w, sk, ey, null);
+        w.a = make_endpoint(w, unused[0], ex[0], &w.addr_b);
+        RDPSession* opener = w.a._sessions[0];
+        ubyte nonce = opener._nonce;
+        ubyte isn = opener._isn;
+        w.pump();
+        assert(w.a.send(make_message(0, 20, PCP.be), w.addr_b) > 0);
+        w.tick();
+        assert(sk.count == 1);
+
+        opener.send_open(g_test_time);
+        w.tick();
+        assert(ey.closed == 0 && ex[0].closed == 0 && w.a.established(w.addr_b) && w.b.established(w.addr_a), "a stale open costs a live peer nothing");
+
+        if (busy)
+        {
+            foreach (_; 0 .. 2)
+                assert(w.b.send(make_message(0, rdp_max_message, PCP.nc), w.addr_a) > 0);
+            assert(w.b._sessions[0].in_flight == window_max);
+        }
+        w.a.close();
+        w.clear();
+        w.a = make_endpoint(w, unused[1], ex[1], &w.addr_b);
+        w.clear();
+        RDPSession* reborn = w.a._sessions[0];
+        reborn._nonce = nonce;
+        reborn._isn = isn;
+        reborn._tx_una = reborn._tx_next = cast(ushort)(isn + 1);
+        reborn.send_open(g_test_time);
+        w.pump();
+        assert(ey.closed == 1 && ey.established == 2 && ex[1].closed == 0 && ex[1].established == 1);
+        sk.next[PCP.be] = 0;
+        assert(w.a.send(make_message(0, 20, PCP.be), w.addr_b) > 0);
+        w.tick();
+        assert(sk.count == 2 && sk.bad == 0 && unused[1].count == 0 && ex[1].closed == 0);
+        w.a.close();
+        w.b.close();
+    }
+
+    // data sent to the first attempt reaches the second after the peer has taken its open
+    {
+        Wire w;
+        w.addr_a = wire.addr_a;
+        w.addr_b = wire.addr_b;
+        Sink at_a, at_b;
+        Events ex, ey;
+        Completions sent;
+        w.b = make_endpoint(w, at_b, ey, null);
+        w.a = make_endpoint(w, at_a, ex, &w.addr_b);
+        ubyte nonce = w.a._sessions[0]._nonce;
+        w.flush(w.b);
+        assert(w.b.send(make_message(0, 20, PCP.be), w.addr_a, &sent.done) > 0);
+        assert(w.to_a.length == 2);
+        Wire.Datagram old = w.to_a[1].move;
+        w.a.close_session(w.addr_b);
+        w.clear();
+        RDPSession* s = w.a._sessions[0];
+        s._nonce = cast(ubyte)(nonce + 1);
+        s.send_open(g_test_time);
+        w.flush(w.b);
+        w.to_a.clear();
+        assert(old.bytes[0] >> 5 == type_data && s._phase == RDPSession.Phase.opening);
+        w.deliver(old, w.a);
+        w.tick(20);
+        assert(ey.established == 1 && ey.closed == 0 && ex.established == 1, "data from before resets the new session");
+        assert(at_a.count == 1 && at_a.bad == 0 && sent.complete == 1 && sent.other == 0);
+        w.a.close();
+        w.b.close();
     }
 
     // through real stations, endpoints and interface rounds: an egress queue that admits by class
