@@ -392,7 +392,10 @@ nothrow @nogc:
                 told_gap = true;
             }
             while (blk.count && blk.time(blk.count - 1) > to)
+            {
                 --blk.count;
+                ++p._records_read;
+            }
             if (!blk.count)
                 return true;
             uint sent = enc.encode_val_block(p, h, blk, seq);
@@ -424,7 +427,7 @@ nothrow @nogc:
         {
             if (p.tx_blocked())
                 return false;
-            uint n = mean_spans(e, from, to, width, sub.range_cursor, means[]);
+            uint n = mean_spans(e, from, to, width, sub.range_cursor, means[], p._records_read);
             if (!n)
                 return true;
             uint sent = enc.encode_samples(p, h, 0, n, &sample, sub.seq);
@@ -2571,10 +2574,21 @@ nothrow @nogc:
         else
         {
             bool told_gap;
-            done = send_records(p, enc, e, h, sub.range_cursor, told_gap, to, sub.seq, gen);
+            ulong position = sub.range_cursor;
+            done = send_records(p, enc, e, h, position, told_gap, to, sub.seq, gen);
+            p._records_read += cast(uint)(position - sub.range_cursor);
+            sub.range_cursor = position;
         }
         if (done)
+        {
             sub.range_cursor = ulong.max;
+            // not part way through an element, whose next records could outgrow their retention before the next pass
+            if (p._records_read >= SyncPeer.records_slice)
+            {
+                p._records_read = 0;
+                p._model_budget = 0;
+            }
+        }
         return done;
     }
 

@@ -187,6 +187,9 @@ with zero segments.
   they were created, and resumes at the next one after timers run on the next event-loop pass. Elements
   added while it is paused may arrive ahead of older ones. If the live queue fills, a fresh scan recovers
   additions to devices already visited.
+  Once a pass has read 2,048 records of history it stops at the next element, so a request for the
+  history of many elements is spread over several passes. Each element is read as it stands when its
+  turn comes, so records can age out of later elements in the meantime.
 - **`once`** makes the sub a read, answered per match by `val`s carrying the request's `seq`, on
   the control plane, so concurrent reads correlate. Without `from` the read is the latest record, a
   point read; with it, every record from the one holding at `from` through `to` (by default the
