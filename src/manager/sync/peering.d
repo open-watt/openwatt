@@ -593,6 +593,7 @@ private:
     }
 
     // both ends must have drawn a session nonce, though the proof only uses the member's
+    pragma(inline, false)
     bool claimable(SyncPeer p)
         => p.running && p._remote_role == PeerRole.member && p._remote_nonce_set && p._local_nonce_set &&
            p._remote_node_id && p._remote_node_id !in _issued;
