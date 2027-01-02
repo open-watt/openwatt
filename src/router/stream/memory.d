@@ -6,6 +6,7 @@ import urt.string;
 import urt.string.format;
 import urt.time;
 
+import manager : Application, g_app;
 import manager.base;
 import manager.collection;
 import manager.console;
@@ -149,22 +150,10 @@ protected:
         }
     }
 
-    // the writer of a shared FIFO raises nothing, so the RX side is polled
-    override Duration rx_poll_interval() const
-        => _rx_mode == MemoryMode.fifo || (_rx_mode == MemoryMode.buffer && _rx_cursor < _rx.length) ? msecs(10) : Duration.zero;
-
-    override void poll_rx(MonoTime now)
+    override void rx_handler_changed()
     {
-        if (_rx_mode == MemoryMode.buffer)
-        {
-            const(ubyte)[] rest = (cast(const(ubyte)[])_rx)[_rx_cursor .. $];
-            _rx_cursor = _rx.length;
-            incoming(rest, now);
-            return;
-        }
-        ubyte[512] buffer = void;
-        for (size_t got; (got = fifo_read(_rx, buffer[])) != 0; )
-            incoming(buffer[0 .. got], now);
+        if (running)
+            arm_rx(Duration.zero);
     }
 
     override bool validate() const pure
@@ -195,15 +184,22 @@ protected:
         _tx_cursor = 0;
         _rx_cursor = 0;
         _dynamic.clear();
+        arm_rx(Duration.zero);
         return CompletionStatus.complete;
     }
 
     override CompletionStatus shutdown()
     {
+        if (_rx_armed)
+            g_app.cancel(&receive);
+        _rx_armed = false;
         return CompletionStatus.complete;
     }
 
 private:
+    // the writer of a shared FIFO raises nothing, so its reader looks again at this interval
+    enum Duration fifo_interval = msecs(10);
+
     MemoryMode _tx_mode;
     MemoryMode _rx_mode;
 
@@ -212,8 +208,39 @@ private:
 
     size_t _tx_cursor;  // buffer mode: write position
     size_t _rx_cursor;  // buffer mode: read position
+    bool _rx_armed;
 
     Array!ubyte _dynamic;  // dynamic TX mode: owned output
+
+    void arm_rx(Duration delay)
+    {
+        bool source = _rx_mode == MemoryMode.fifo || (_rx_mode == MemoryMode.buffer && _rx_cursor < _rx.length);
+        if (_rx_armed || !rx_handler || !source)
+            return;
+        _rx_armed = true;
+        g_app.schedule(getTime() + delay, &receive);
+    }
+
+    void receive(MonoTime)
+    {
+        _rx_armed = false;
+        if (!running || !rx_handler)
+            return;
+        if (_rx_mode == MemoryMode.buffer)
+        {
+            const(ubyte)[] rest = (cast(const(ubyte)[])_rx)[_rx_cursor .. $];
+            _rx_cursor = _rx.length;
+            return incoming(rest, getTime());
+        }
+        ubyte[512] buffer = void;
+        while (running && rx_handler)
+        {
+            size_t got = fifo_read(_rx, buffer[]);
+            if (got == 0)
+                return arm_rx(fifo_interval);
+            incoming(buffer[0 .. got], getTime());
+        }
+    }
 
     // FIFO cursor accessors - cursors sit at buf[0] (read) and buf[$-4] (write).
 
@@ -428,5 +455,94 @@ unittest
         // 16-byte region many times over.
         assert(write_idx() == 140);
         assert(read_idx() == 140);
+    }
+}
+
+version (unittest)
+void test_memory_rx(Application app)
+{
+    static struct Sink
+    {
+    nothrow @nogc:
+        void take(Stream, const(void)[] data, MonoTime)
+        {
+            got ~= cast(const(ubyte)[])data;
+            ++calls;
+        }
+        Array!ubyte got;
+        size_t calls;
+    }
+
+    static MemoryStream open(const(char)[] name, MemoryMode mode, void[] rx)
+    {
+        auto stream = Collection!MemoryStream().alloc(name);
+        stream.rx_mode = mode;
+        stream.rx_ptr = cast(size_t)rx.ptr;
+        stream.rx_size = rx.length;
+        Collection!MemoryStream().add(stream);
+        Collection!Stream().update_all();
+        assert(stream.running);
+        return stream;
+    }
+
+    static void close(MemoryStream stream)
+    {
+        stream.destroy();
+        Collection!Stream().update_all();
+    }
+
+    // a buffer goes up once, on the pass after a handler attaches
+    {
+        ubyte[4] bytes = [1, 2, 3, 4];
+        Sink sink;
+        auto stream = open("memory-rx-buffer", MemoryMode.buffer, bytes[]);
+        stream.rx_handler(&sink.take);
+        assert(sink.calls == 0, "nothing is delivered inside the setter");
+        app.process_due();
+        assert(sink.calls == 1 && sink.got[] == bytes[]);
+        stream.release_rx_handler(&sink.take);
+        stream.rx_handler(&sink.take);
+        app.process_due();
+        assert(sink.calls == 1);
+
+        stream.restart();
+        Collection!Stream().update_all();
+        Collection!Stream().update_all();
+        assert(stream.running);
+        app.process_due();
+        assert(sink.calls == 2, "a restart plays the buffer again");
+        close(stream);
+    }
+
+    // a handler that leaves before the pass takes nothing, and the buffer waits for the next one
+    {
+        ubyte[2] bytes = [5, 6];
+        Sink sink;
+        auto stream = open("memory-rx-detach", MemoryMode.buffer, bytes[]);
+        stream.rx_handler(&sink.take);
+        stream.release_rx_handler(&sink.take);
+        app.process_due();
+        assert(sink.calls == 0);
+        stream.rx_handler(&sink.take);
+        app.process_due();
+        assert(sink.got[] == bytes[]);
+        close(stream);
+    }
+
+    // a FIFO is read while a handler takes its bytes
+    {
+        align(4) ubyte[24] ring;
+        ubyte[3] bytes = [7, 8, 9];
+        Sink sink;
+        auto stream = open("memory-rx-fifo", MemoryMode.fifo, ring[]);
+        MemoryStream.fifo_write(ring[], bytes[]);
+        app.process_due();
+        assert(MemoryStream.fifo_used(ring[]) == 3);
+        stream.rx_handler(&sink.take);
+        app.process_due();
+        assert(sink.got[] == bytes[] && stream._rx_armed);
+        stream.destroy();
+        assert(!stream._rx_armed);
+        Collection!Stream().update_all();
     }
 }
