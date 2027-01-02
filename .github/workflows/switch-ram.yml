@@ -12,9 +12,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { rev: 3ba0a119b49f67839a3ec67ac7e20e076513203b, urt: dbf5bb72d30700e0c80b83bfbd4452b30ffdc6a2, platform: mt7621, board: rb760igs, toolchain: mipsel-linux-gnu, packages: gcc-mipsel-linux-gnu meson ninja-build }
-          - { rev: 06b90c710efd448b420ebdf6aeff08e71d9aecc7, urt: c7c7d75194e82d07b83f64d1f6af603b1bd6d1c2, platform: ipq4018, board: hap-ac2, toolchain: arm-none-eabi }
-          - { rev: 06b90c710efd448b420ebdf6aeff08e71d9aecc7, urt: c7c7d75194e82d07b83f64d1f6af603b1bd6d1c2, platform: ipq6010, board: hap-ax2, toolchain: aarch64-none-elf }
+          - { rev: be8df9b2a8f56720c50d8a66a49c7d56f59a38e9, urt: dbf5bb72d30700e0c80b83bfbd4452b30ffdc6a2, platform: mt7621, board: rb760igs, toolchain: mipsel-linux-gnu, packages: gcc-mipsel-linux-gnu meson ninja-build }
+          - { rev: 44f6a8eb5e08b37595b13c536482f24fce51968d, urt: fe471a9493b7ec111d4c0c9f28e300acad73ad67, platform: ipq4018, board: hap-ac2, toolchain: arm-none-eabi }
+          - { rev: 44f6a8eb5e08b37595b13c536482f24fce51968d, urt: fe471a9493b7ec111d4c0c9f28e300acad73ad67, platform: ipq6010, board: hap-ax2, toolchain: aarch64-none-elf }
     steps:
       - uses: actions/checkout@v5
         with:
