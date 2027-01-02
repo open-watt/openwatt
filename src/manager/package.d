@@ -1711,6 +1711,12 @@ static if (has!"api" || has!"automation" || has!"mqtt" || has!"sync") unittest
             assert(counter.beats == before + 1);
         });
     }
+    version (Embedded) {}
+    else version (fs)
+    {
+        import manager.secret : test_dropping_passwords;
+        test_dropping_passwords();
+    }
     version (api)
     {
         import apps.api : test_get_long_path;
