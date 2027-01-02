@@ -210,6 +210,14 @@ nothrow @nogc:
         }
     }
 
+    final bool holds(const WLANBaseInterface ap, WifiVif vif) const pure
+    {
+        static if (wifi_max_aps > 1)
+            return _aps[vif - WifiVif.ap] is ap;
+        else
+            return true;
+    }
+
     override void bind_wlan(WLANBaseInterface wlan, bool remove)
     {
         if (wlan.is_ap)
