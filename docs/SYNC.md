@@ -64,7 +64,9 @@ tick where JSON favours a frame per element.
 `hello` is the first frame in each direction: protocol version, capability bits, `max_frame`,
 node-id, role and a fresh 16-byte nonce for peering, then `segment`. It has a fixed size of about 40
 bytes, so it fits every link but raw CAN; a peer that cannot fit it fails to start rather than run
-without a handshake. The hostname and cluster follow in `identity`, the next frame.
+without a handshake. When the secure random source fails, `hello` carries no nonce (JSON omits the
+key, binary sends a zero length): the session runs, but neither sends nor accepts claims. The
+hostname and cluster follow in `identity`, the next frame.
 Capability names the verb families this build serves: `objects` (the object mirror), `model` (the
 data-model plane), `console`, `logs`, `time`, `console_session` and `templates`.
 Value and log messages travel bundled, several to a frame, handled in order: on the JSON encoder a
