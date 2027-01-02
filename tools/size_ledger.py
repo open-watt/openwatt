@@ -30,25 +30,25 @@ ESP_TARGETS = {
     "esp32-c6": "`esp-idf-build PLATFORM=esp32-c6`.",
     "wt99p4c5-s1": "`esp-idf-build BOARD=wt99p4c5-s1`.",
 }
-RETIRED_TARGETS = {"esp32-h2-switch", "esp32-p4", "esp32-p4x"}
+RETIRED_TARGETS = {"esp32-h2-switch", "esp32-p4", "esp32-p4x", "nicemcu-8720-v1"}
+# By manufacturer, then by generation.
 TARGETS = {
-    "bl618": "`PLATFORM=bl618`, M0P base firmware image and static RAM.",
-    "bl808": "`PLATFORM=bl808`, combined M0+D0 flash image and M0 static RAM.",
-    "rtl8720": "`PLATFORM=rtl8720 FEATURES=switch-ip`, KM4 `km4_image2.bin` and static RAM.",
-    "nicemcu-8720-v1": "`BOARD=nicemcu-8720-v1`, KM4 `km4_image2.bin` with Wi-Fi and Bluetooth LE.",
     "rp2040": "`BOARD=rp2-02`, raw `fw.bin`.",
-    "bk7258": "`PLATFORM=bk7258`, packed `app.bin` and static RAM.",
-    "bk7239n": "`PLATFORM=bk7239n`, packed `app.bin` and static RAM.",
     "rp2350": "`PLATFORM=rp2350`, raw `fw.bin`.",
-    "hap-ax2": "`BOARD=hap-ax2`, stripped RouterBOOT `kernel` ELF.",
-    "hap-ac2": "`BOARD=hap-ac2`, stripped RouterBOOT `kernel` ELF.",
-    "rb760igs": "`BOARD=rb760igs`, stripped RouterBOOT `kernel` ELF.",
     "devebox-h7xx-m": "`BOARD=devebox-h7xx-m`, raw `fw.bin`.",
+    "ebyte-nb183": "`BOARD=ebyte-nb183`, deflate-packed flash image.",
+    **ESP_TARGETS,
+    "bl808": "`PLATFORM=bl808`, combined M0+D0 flash image and M0 static RAM.",
+    "bl618": "`PLATFORM=bl618`, M0P base firmware image and static RAM.",
     "bk7231n": "`PLATFORM=bk7231n`, deflate-packed flash image.",
     "bk7238": "`BOARD=nicemcu-wb3s-v1`, deflate-packed flash image.",
-    "ebyte-nb183": "`BOARD=ebyte-nb183`, deflate-packed flash image.",
+    "bk7258": "`PLATFORM=bk7258`, packed `app.bin` and static RAM.",
+    "bk7239n": "`PLATFORM=bk7239n`, packed `app.bin` and static RAM.",
+    "rtl8720": "`PLATFORM=rtl8720 FEATURES=switch-ip`, KM4 `km4_image2.bin` without padding and static RAM.",
+    "rb760igs": "`BOARD=rb760igs`, stripped RouterBOOT `kernel` ELF.",
+    "hap-ac2": "`BOARD=hap-ac2`, stripped RouterBOOT `kernel` ELF.",
+    "hap-ax2": "`BOARD=hap-ax2`, stripped RouterBOOT `kernel` ELF.",
     **HOST_TARGETS,
-    **ESP_TARGETS,
 }
 INTRO = [
     "# Binary size ledger",
@@ -165,8 +165,7 @@ def size_cell(size, limit):
 
 def update(path, metrics, sha, keep_target_specs=False, branch=""):
     intro, columns, rows = load_ledger(path)
-    targets = [key for key in columns[1:] if key != "Branch" and key not in RETIRED_TARGETS]
-    targets.extend(key for key in TARGETS if key not in targets)
+    targets = [*TARGETS, *(key for key in columns[1:] if key not in {"Branch", *RETIRED_TARGETS, *TARGETS})]
     specs = target_specs(intro)
     for key, build in TARGETS.items():
         specs.setdefault(key, (f"uses {build}", 0, ""))
@@ -176,8 +175,7 @@ def update(path, metrics, sha, keep_target_specs=False, branch=""):
     for key, (size, versions, limit) in metrics.items():
         row[key] = size
         if not keep_target_specs:
-            definition, old_limit, _ = specs[key]
-            specs[key] = definition, limit or old_limit, versions
+            specs[key] = f"uses {TARGETS[key]}", limit or specs[key][1], versions
     intro = [line for line in intro if not TARGET_SPEC.fullmatch(line)]
     while intro and not intro[-1]:
         intro.pop()
