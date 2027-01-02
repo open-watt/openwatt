@@ -1141,6 +1141,26 @@ unittest
     wire.medium_tx(own);
     assert(wire.sent_from is own_data - 14 && wire.sent[12] == 0x08);
 
+    // a vlan keeps the tag a frame already has under its own, which leaves the mac no checksum to complete
+    import router.iface.vlan : VLANInterface;
+    VLANInterface outer = Collection!VLANInterface().create("checksum-test-vlan");
+    assert(outer.iface(wire) is null && outer.vlan(6) is null && outer.tag(VlanTag._88a8) is null);
+    Collection!BaseInterface().update_all();
+    Collection!BaseInterface().update_all();
+    BaseInterface egress = outer;
+    foreach (ubyte vid; [0, 5])
+    {
+        udp.init!Ethernet(datagram[]).ether_type = EtherType.ip4;
+        udp.checksum_pending = true;
+        udp.vlan = 0xA000 | vid;
+        udp.vlan_tag = vid ? VlanTag.none : VlanTag._8100;
+        assert(egress.forward(&udp.packet) >= 0);
+        ubyte[10] tags = [0x88, 0xA8, 0xA0, 6, 0x81, 0, 0xA0, vid, 0x08, 0];
+        assert(!wire.mac_asked && wire.sent[12 .. 22] == tags[]);
+        assert(internet_checksum(wire.sent[42 .. 52], internet_checksum(pseudo[])) == 0);
+    }
+    outer.destroy();
+
     version (modbus)
     {
         import protocol.modbus.iface : ModbusFrame, ModbusFrameType;

@@ -295,7 +295,7 @@ protected:
         update_link_speed();
     }
 
-    override void on_slave_link_speed_changed()
+    override void on_slave_capacity_changed()
     {
         update_link_speed();
     }
@@ -344,10 +344,18 @@ protected:
         if (!super.bind_vlan(vlan_interface, remove))
             return false;
         ulong key = vlan_interface.mac.ul | (ulong(vlan_interface.vlan) << 48) | (ulong(PacketType.ethernet) << 60);
-        if (remove)
-            _address_table.remove(key);
-        else
+        if (!remove)
+        {
             _address_table.insert(key, _local_port);
+            return true;
+        }
+        // the bridge itself and vlans that differ only in tag can share the address
+        if (vlan_interface.vlan == _bridge_port.pvid && vlan_interface.mac == mac)
+            return true;
+        foreach (vif; _vlans[])
+            if (vif.vlan == vlan_interface.vlan && vif.mac == vlan_interface.mac)
+                return true;
+        _address_table.remove(key);
         return true;
     }
 
@@ -1140,11 +1148,16 @@ nothrow @nogc:
         changed();
     }
 
+package:
+    uint _last_walk;
+
 protected:
     override bool validate() const
         => bridge.length && interface_name.length;
 
 private:
+    enum cycle_error = "bridge membership would form a cycle";
+
     Array!ChangedHandler _subscribers;
     ObjectRef!BridgeInterface _bridge;
     ObjectRef!BaseInterface _iface;
@@ -1164,20 +1177,8 @@ private:
         foreach (p; Collection!BridgePort().values)
             if (p !is this && p.interface_name == member)
                 return "interface already has a bridge port";
-        const(char)[] ancestor = master;
-        for (uint depth = 0; ancestor.length; ++depth)
-        {
-            if (ancestor == member || depth > Collection!BridgePort().item_count)
-                return "bridge membership would form a cycle";
-            const(char)[] next;
-            foreach (p; Collection!BridgePort().values)
-                if (p !is this && p.interface_name == ancestor)
-                {
-                    next = p.bridge;
-                    break;
-                }
-            ancestor = next;
-        }
+        if (master.length && leads_to(member, master))
+            return cycle_error;
         uint count;
         foreach (p; Collection!BridgePort().values)
             if (p !is this && p.bridge == master)
@@ -1222,6 +1223,9 @@ private:
         }
         if (!_iface)
             return;
+        // a rename can close a cycle after the setter's check
+        if (leads_to(interface_name, bridge))
+            return log.warning(cycle_error);
         static if (has!"lag")
             if ((_iface.flags & ObjectFlags.slave) && _iface._master.get !is bridge_object())
                 return log.warning("interface already has a master");
@@ -1508,6 +1512,70 @@ unittest
     link_local.packet.vlan_tag = VlanTag._8100;
     member.receive(&link_local.packet);
     assert(master._address_table.get(own | (20UL << 48)) == 0);
+
+    // Two VLANs that differ only in tag share an address, which stays local until both are gone.
+    import manager.expression : NamedArgument;
+    VLANInterface inner = Collection!VLANInterface().create("bridge-test-8100", ObjectFlags.none, NamedArgument("interface", master), NamedArgument("vlan", 20));
+    VLANInterface outer = Collection!VLANInterface().alloc("bridge-test-88a8");
+    assert(outer.iface(master) is null && outer.vlan(20) is null && outer.tag(VlanTag._88a8) is null);
+    Collection!VLANInterface().add(outer);
+    auto neighbour = Collection!TestPort().create("bridge-test-neighbour");
+    auto vlan_port = Collection!BridgePort().alloc("bridge-test-vlan-port");
+    assert(vlan_port.bridge(master.name[]) is null && vlan_port.interface_name(neighbour.name[]) is null && vlan_port.pvid(20) is null);
+    Collection!BridgePort().add(vlan_port);
+    neighbour.start();
+    Collection!BaseInterface().update_all();
+    Collection!BaseInterface().update_all();
+    assert(inner.running && outer.running && inner.mac == master.mac);
+    outer.disabled = true;
+    Collection!BaseInterface().update_all();
+    link_frame.src = MACAddress(2, 0, 0, 0, 0, 8);
+    link_frame.dst = master.mac;
+    link_local.packet.vlan = 20;
+    link_local.packet.vlan_tag = VlanTag._8100;
+    delivered = inner.rx_packets;
+    uint flooded = neighbour.sends;
+    member.receive(&link_local.packet);
+    assert(inner.rx_packets == delivered + 1 && neighbour.sends == flooded);
+    inner.disabled = true;
+    Collection!BaseInterface().update_all();
+    link_local.packet.vlan = 20;
+    link_local.packet.vlan_tag = VlanTag._8100;
+    member.receive(&link_local.packet);
+    assert(neighbour.sends == flooded + 1);
+
+    // The bridge keeps its own address when a VLAN with the bridge's VLAN ID stops.
+    assert(master.pvid(20) is null);
+    inner.disabled = false;
+    Collection!BaseInterface().update_all();
+    Collection!BaseInterface().update_all();
+    assert(inner.running);
+    inner.disabled = true;
+    Collection!BaseInterface().update_all();
+    link_local.packet.vlan = 20;
+    link_local.packet.vlan_tag = VlanTag._8100;
+    delivered = master.rx_packets;
+    flooded = neighbour.sends;
+    member.receive(&link_local.packet);
+    assert(master.rx_packets == delivered + 1);
+    assert(neighbour.sends == flooded);
+    assert(master.pvid(1) is null);
+
+    // A rename can't put the bridge in itself.
+    auto waiting = Collection!BridgePort().alloc("bridge-test-waiting");
+    assert(waiting.bridge(master.name[]) is null && waiting.interface_name("bridge-test-later") is null);
+    Collection!BridgePort().add(waiting);
+    size_t members = master.member_count;
+    assert(inner.name("bridge-test-later") is null);
+    assert(waiting.pvid(20) is null);
+    assert(waiting.iface is inner && master.member_count == members && !(inner.flags & ObjectFlags.slave));
+    waiting.destroy();
+
+    inner.destroy();
+    outer.destroy();
+    vlan_port.destroy();
+    neighbour.destroy();
+    Collection!BaseInterface().update_all();
     port.ingress_filtering = true;
     master.vlan_filtering = false;
 

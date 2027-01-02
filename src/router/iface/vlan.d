@@ -1,7 +1,6 @@
 module router.iface.vlan;
 
 import urt.lifetime;
-import urt.mem.temp;
 import urt.string;
 
 import manager;
@@ -44,11 +43,9 @@ nothrow @nogc:
             return "invalid vlan id";
         if (value == _vlan)
             return null;
-        if (_interface !is null && _vlan != 0)
-            _interface.bind_vlan(this, true);
+        bind(false);
         _vlan = value;
-        if (_interface !is null)
-            _interface.bind_vlan(this, false);
+        bind(true);
         mark_set!(typeof(this), "vlan")();
         return null;
     }
@@ -74,17 +71,8 @@ nothrow @nogc:
             return "interface cannot be null";
         if (_interface is value)
             return null;
-        if (_interface !is null && _vlan != 0)
-            _interface.bind_vlan(this, true);
-        if (_vlan != 0)
-        {
-            if (!value.bind_vlan(this, false))
-            {
-                if (_interface !is null)
-                    _interface.bind_vlan(this, false);
-                return tconcat("interface ", value.name, " of type ", value.type, " does not support vlans");
-            }
-        }
+        if (leads_to(value.name[], name[]))
+            return loop_error;
         unsubscribe_parent();
         _interface = value;
         if (auto station = dyn_cast!EthernetStation(value))
@@ -122,7 +110,13 @@ protected:
         auto result = super.startup();
         if (result != CompletionStatus.complete)
             return result;
-        take_parent_limits();
+        // a rename can close a loop after the setter's check
+        if (leads_to(parent_name, name[]))
+        {
+            _fail_reason = loop_error;
+            return CompletionStatus.error;
+        }
+        take_parent_capacity();
         if (!_subscribed)
         {
             if (auto station = dyn_cast!EthernetStation(_interface.get))
@@ -132,6 +126,7 @@ protected:
             }
             _interface.subscribe(&parent_state_change);
             _subscribed = true;
+            bind(true);
         }
         return CompletionStatus.complete;
     }
@@ -146,15 +141,6 @@ protected:
     {
         const(BaseInterface) i = _interface.get;
         return i && i.link_up;
-    }
-
-    override void online()
-    {
-        super.online();
-
-        // later changes arrive by push from the parent's set_link_speed
-        if (BaseInterface i = _interface)
-            set_link_speed(i.tx_link_speed, i.rx_link_speed);
     }
 
     override const(char)[] apply_mac(ref MACAddress value)
@@ -183,11 +169,15 @@ protected:
     {
         if (packet.type != PacketType.ethernet)
             return super.forward(packet, callback, queue_policy);
+        immutable tagged = packet.vid != 0 || packet.vlan_tag != VlanTag.none;
+        if (tagged)
+            packet = packet_mutable(packet, 4);
         packet = admit(packet, callback);
         if (!packet)
             return -1;
 
-        debug assert(packet.vid == 0 && packet.vlan_tag == VlanTag.none, "packet already has a vlan tag");
+        if (tagged)
+            packet.bury_vlan_tag();
         packet.vlan = (packet.vlan & 0xF000) | (_vlan & 0xFFF);
         packet.vlan_tag = _tag;
 
@@ -201,6 +191,15 @@ protected:
     }
 
 package:
+    const(char)[] parent_name() const pure
+        => _interface.name[];
+
+    void take_parent_capacity()
+    {
+        set_l2mtu(inside_tag(_interface.l2mtu), inside_tag(_interface.max_l2mtu));
+        set_link_speed(_interface.tx_link_speed, _interface.rx_link_speed);
+    }
+
     final void vlan_incoming(Packet* packet)
     {
         assert(packet.vid == _vlan, "received packet for wrong vlan!");
@@ -210,6 +209,8 @@ package:
     }
 
 private:
+    enum loop_error = "interface leads back to this vlan";
+
     ObjectRef!BaseInterface _interface;
     ushort _vlan;
     VlanTag _tag = VlanTag._8100;
@@ -223,20 +224,13 @@ private:
     ushort inside_tag(ushort size) const pure
         => on_ethernet && size != ushort.max ? cast(ushort)(size - 4) : size;
 
-    // a parent settles its capacity as it comes up (a CPC handshake, a renegotiation), so it is taken again then
-    void take_parent_limits()
-        => set_l2mtu(inside_tag(_interface.l2mtu), inside_tag(_interface.max_l2mtu));
-
     void adopt_parent_mac(EthernetStation station)
     {
         if (mac == station.mac)
             return;
-        bool rebound = _interface !is null && _vlan != 0;
-        if (rebound)
-            _interface.bind_vlan(this, true);
+        bind(false);
         adopt_mac(station.mac);
-        if (rebound)
-            _interface.bind_vlan(this, false);
+        bind(true);
     }
 
     void parent_mac_changed(ref const SampleUpdate)
@@ -249,16 +243,21 @@ private:
     {
         if (signal == StateSignal.destroyed)
             restart();
-        else if (signal == StateSignal.online)
-            take_parent_limits();
         else if (running && (signal == StateSignal.link_up || signal == StateSignal.link_down))
             set_link(signal == StateSignal.link_up);
+    }
+
+    void bind(bool bound)
+    {
+        if (_subscribed && _interface)
+            _interface.bind_vlan(this, !bound);
     }
 
     void unsubscribe_parent()
     {
         if (!_subscribed)
             return;
+        bind(false);
         if (auto station = dyn_cast!EthernetStation(_interface.get))
             station.prop_element(prop_index!(EthernetStation, "mac")).unsubscribe(&parent_mac_changed);
         _interface.unsubscribe(&parent_state_change);
