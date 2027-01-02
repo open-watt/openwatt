@@ -186,6 +186,7 @@ private:
             _status.rx_dropped += dropped;
             mark_set!(typeof(this), "rx-dropped")();
         }
+        arm_deadline();
     }
 
     void send_next()
@@ -235,7 +236,11 @@ private:
             _deadline_armed = false;
         }
         MonoTime when;
-        if (_queue.next_due(when))
+        _queue.next_due(when);
+        const radio = wpan_service_deadline(_wpan);
+        if (radio && (!when || radio < when))
+            when = radio;
+        if (when)
         {
             g_app.schedule(when, &deadline_event);
             _deadline_armed = true;
@@ -246,7 +251,7 @@ private:
     {
         _deadline_armed = false;
         send_next();
-        arm_deadline();
+        service();
     }
 
     void on_rx(Page* page, ref const WpanRxInfo info)
