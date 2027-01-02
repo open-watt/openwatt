@@ -1,0 +1,39 @@
+name: LAG bench images
+on:
+  push:
+    branches: [lag/bench-images]
+permissions:
+  contents: read
+jobs:
+  image:
+    runs-on: ${{ matrix.runner || 'ubuntu-latest' }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { board: hap-ac2, toolchain: arm-none-eabi }
+          - { board: hap-ax2, toolchain: aarch64-none-elf }
+          - { board: rb760igs, toolchain: mipsel-linux-gnu, packages: gcc-mipsel-linux-gnu meson ninja-build, runner: ubuntu-24.04, compiler: ldc-1.43.0 }
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+      - uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ${{ matrix.compiler || 'ldc' }}
+      - uses: ./.github/actions/setup-cross
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          packages: ${{ matrix.packages }}
+      - name: Build
+        run: |
+          make -j4 BOARD=${{ matrix.board }} CONFIG=release build > build.log 2>&1 || { tail -40 build.log; exit 1; }
+          sha256sum bin/*_release/kernel
+      - uses: actions/upload-artifact@v6
+        with:
+          name: lag-${{ matrix.board }}
+          path: |
+            bin/*_release/kernel
+            bin/*_release/openwatt
+          if-no-files-found: error
