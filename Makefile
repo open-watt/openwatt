@@ -475,9 +475,6 @@ ifeq ($(PLATFORM),bl618)
   include platforms/bl618/radio.mk
   BAREMETAL_OBJS += $(BL618_RADIO_FRAME_OBJ)
   DFLAGS += $(BL618_RADIO_FLAGS) -L--start-group $(addprefix -L,$(BL618_RADIO_LIBS)) -L--end-group
-  ifeq ($(BL618_WIFI_TRACE),1)
-    DFLAGS += $(VERSION_FLAG)BL618WifiTrace
-  endif
 endif
 
 BUILD_STAMP = $(OBJDIR)/build.stamp
