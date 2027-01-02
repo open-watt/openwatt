@@ -30,8 +30,8 @@ nothrow @nogc:
 
 final class EthSwitch : ActiveObject
 {
-    alias Properties = AliasSeq!(Prop!("device", device),
-                                 Prop!("port-names", port_names));
+    alias Properties = AliasSeq!(Prop!("device", device, null, "d"),
+                                 Prop!("port-names", port_names, null, "d"));
 nothrow @nogc:
 
     ~this() {}
@@ -137,7 +137,7 @@ protected:
                     return fail("port name in use");
                 port.subscribe(&port_state_change);
             }
-            port.bind_switch_port(device_name, cast(ubyte)i);
+            port.bind_switch_port(this, device_name, cast(ubyte)i);
             if (create)
                 Collection!BuiltinEthernet().add(port);
         }
