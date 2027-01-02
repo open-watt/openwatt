@@ -48,7 +48,7 @@ struct PortConfig
     uint path_cost = 20_000;
     ubyte priority = default_port_priority;     // the top 4 bits count
     bool edge;                                  // starts as an edge port, until it hears a BPDU
-    bool auto_edge = true;                      // becomes an edge port when it hears no BPDU
+    bool auto_edge = true;                      // becomes an edge port if it has heard no BPDU since link up
     bool point_to_point = true;
 }
 
@@ -110,6 +110,7 @@ private:
     bool _enabled;
     bool _send_rstp;
     bool _oper_edge;
+    bool _heard;
     bool _learn, _learning;
     bool _forward, _forwarding;
     bool _updt_info;
@@ -217,6 +218,7 @@ nothrow @nogc:
         if (up)
         {
             port._send_rstp = true;
+            port._heard = false;
             port._migrate_delay = port._edge_delay = now + seconds(migrate_time);
             port._tx_count = 0;
             port._new_info = true;
@@ -240,7 +242,7 @@ nothrow @nogc:
             port._send_rstp = rapid;
             port._migrate_delay = now + seconds(migrate_time);
         }
-        port._edge_delay = now + seconds(migrate_time);
+        port._heard = true;
         port._oper_edge = false;
         port._message = message;
         port._rcvd_msg = true;
@@ -264,7 +266,7 @@ nothrow @nogc:
             if (!p._enabled)
                 continue;
             consider(p._hello_when);
-            if (p._proposing && !p._oper_edge)
+            if (p._proposing && !p._heard)
                 consider(p._edge_delay);
             consider(p._forward_delay);
             consider(p._recent_backup);
@@ -331,10 +333,11 @@ private:
         while (changed);
     }
 
-    // 17.25
+    // 17.25, except that a port which has heard a bridge is no edge until its link drops. The standard lets it become
+    // one after 3 s of silence, and a port that only stopped hearing its neighbour would close a loop.
     bool bridge_detection(TreePort* p, MonoTime now)
     {
-        if (p._oper_edge || !p._enabled || !p._config.auto_edge || !p._send_rstp || !p._proposing || now < p._edge_delay)
+        if (p._oper_edge || p._heard || !p._enabled || !p._config.auto_edge || !p._send_rstp || !p._proposing || now < p._edge_delay)
             return false;
         p._oper_edge = true;
         return true;
@@ -1936,7 +1939,7 @@ unittest
     net.run(10.seconds);
     net.nodes[2].deaf[1] = true;
     net.run(60.seconds);
-    assert(net.role(2, 1) == PortRole.designated && net.state(1, 1) == PortState.discarding);
+    assert(net.role(2, 1) == PortRole.designated && !net.nodes[2].ports[1].is_edge && net.state(1, 1) == PortState.discarding);
 }
 
 static immutable ubyte[4][9] mesh_cables = [
