@@ -11,7 +11,6 @@ static assert(wifi_supports_scan, "this radio driver cannot scan; add wifi_scan 
 import urt.mem;
 import urt.mem.temp;
 import urt.meta.enuminfo : enum_key_from_value;
-import urt.system : sleep;
 import urt.time;
 
 import manager;
@@ -124,7 +123,9 @@ nothrow @nogc:
 private:
 
 // Test image only: drives the uRT driver directly and never returns the radio to OpenWatt.
+import driver.watchdog : watchdog_feed;
 extern(C) int esp_get_free_heap_size() nothrow @nogc;
+extern(C) void vTaskDelay(uint) nothrow @nogc;
 extern(C) extern __gshared int probe_fail_read, probe_refuse_stop, probe_reads, probe_clears;
 
 enum Read : ubyte { all, none, sizes }
@@ -170,7 +171,8 @@ uint probe_wait(ref Wifi wifi, uint limit)
     do
     {
         wifi_service(wifi);
-        sleep(10.msecs);
+        watchdog_feed();
+        vTaskDelay(10);
         ms = cast(uint)(getTime() - start).as!"msecs";
     }
     while (!p_event && ms < limit);
@@ -191,12 +193,12 @@ bool probe_start(ref Wifi wifi, ubyte channel = 0)
 void probe_next(Session session, ref Wifi wifi, const(char)[] what)
 {
     uint waited;
-    while (!probe_start(wifi) && waited < 12_000)
+    while (!probe_start(wifi) && waited < 6_000)
     {
         p_event = 0;
         waited += probe_wait(wifi, 20);
     }
-    uint ms = probe_wait(wifi, 15_000);
+    uint ms = probe_wait(wifi, 8_000);
     session.write_line(tconcat("probe ", what, ": next accepted after ", waited, " ms, event ", p_event, " in ", ms, " ms, networks ", p_all));
 }
 
@@ -209,14 +211,14 @@ void run_probe(Session session, ref Wifi radio)
 
     p_read = Read.sizes;
     bool ok = probe_start(wifi);
-    ms = probe_wait(wifi, 15_000);
+    ms = probe_wait(wifi, 8_000);
     session.write_line(tconcat("probe sizes: start ", ok, " event ", p_event, " ", ms, " ms, empty ", p_null, " short ", p_short, " untouched ", p_untouched, " all ", p_all, " good ", p_good, " restart-in-callback ", p_restart));
     p_read = Read.all;
     probe_next(session, wifi, "sizes");
 
     probe_fail_read = 1;
     probe_start(wifi);
-    probe_wait(wifi, 15_000);
+    probe_wait(wifi, 8_000);
     session.write_line(tconcat("probe failed-read: event ", p_event, " returned ", p_all, " reads ", probe_reads, " clears ", probe_clears));
     probe_fail_read = -1;
     probe_next(session, wifi, "failed-read");
@@ -245,7 +247,7 @@ void run_probe(Session session, ref Wifi radio)
         probe_wait(wifi, 300);
         bool early = p_event != 0;
         bool mode = cast(bool)wifi_set_mode(wifi, modes[i]);
-        ms = probe_wait(wifi, 12_000);
+        ms = probe_wait(wifi, 6_000);
         session.write_line(tconcat("probe ", names[i], ": start ", ok, " early ", early, " mode ", mode, " event ", p_event, " after ", ms, " ms, networks ", p_all));
         probe_next(session, wifi, names[i]);
         wifi_set_mode(wifi, WifiMode.sta);

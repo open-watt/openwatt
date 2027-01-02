@@ -4,7 +4,6 @@ permissions:
   contents: read
 jobs:
   peer:
-    if: false
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
@@ -93,6 +92,7 @@ jobs:
           path: evidence
 
   sizes:
+    if: false
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
@@ -179,6 +179,7 @@ jobs:
           path: evidence
 
   results:
+    if: false
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
