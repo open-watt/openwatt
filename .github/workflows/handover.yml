@@ -1,0 +1,38 @@
+name: Bridge handover check
+on:
+  push:
+    branches: [ "ipv6/bridge-handover-check-3" ]
+permissions:
+  contents: read
+jobs:
+  handover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        setting: [ vlan-filtering, rstp ]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          fetch-depth: 1
+      - uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: dmd-2.114.0
+      - uses: ./.github/actions/apt-install
+        with:
+          key: mbedtls
+          packages: libmbedtls-dev
+      - run: make ARCH=x86_64 CONFIG=debug OS=linux COMPILER=dmd
+      - name: Handover
+        run: |
+          bin=$PWD/bin/x86_64_linux_debug/openwatt; src=$PWD/.github/handover; mkdir "$RUNNER_TEMP/ho"; cd "$RUNNER_TEMP/ho"
+          cc -shared -fPIC -o failshim.so "$src/failshim.c" -ldl
+          sudo timeout 120 unshare -nm --kill-child --pid --fork sh -c "mount -t sysfs s /sys; mkdir -p /run/netns; mount -t tmpfs t /run/netns; python3 $src/handover.py $bin $PWD/failshim.so ${{ matrix.setting }}"
+      - name: Linux interface tests
+        if: always() && matrix.setting == 'rstp'
+        timeout-minutes: 4
+        run: |
+          sudo modprobe vcan || { sudo apt-get update -q; sudo apt-get install -qy "linux-modules-extra-$(uname -r)"; sudo modprobe vcan; }
+          sudo timeout 180 unshare -nm --propagation private sh -c 'mount -t sysfs sysfs /sys && python3 test/test_linux_interfaces.py'
