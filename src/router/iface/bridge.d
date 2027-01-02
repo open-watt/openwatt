@@ -1080,8 +1080,12 @@ nothrow @nogc:
     final const(char)[] interface_name(const(char)[] value)
     {
         if (auto obj = Collection!BaseInterface().get(value))
+        {
             if (obj.flags & ObjectFlags.temporary)
                 return "temporary interfaces cannot be bridge ports";
+            if (obj !is _iface.get && obj._master.name.length)
+                return "interface already has a master";
+        }
         if (auto error = check_membership(bridge, value))
             return error;
         unbind();
@@ -1204,6 +1208,11 @@ private:
         }
         if (!_iface)
             return;
+        if (_iface._master.name.length && _iface._master.name[] != bridge)
+        {
+            log.warning("interface '", interface_name, "' already has a master");
+            return;
+        }
         if (auto b = bridge_object())
             b.attach_port(this);
         else
