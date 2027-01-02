@@ -717,8 +717,26 @@ learning source addresses and flooding broadcast and unknown traffic.
 | `pvid` | `1` | VLAN ID of the bridge's own port. |
 | `ingress-filtering` | `false` | Drop tagged frames for VLANs the bridge's own port does not belong to. |
 | `untagged-egress` | `true` | Strip the VLAN tag from frames delivered to the bridge's own port. |
+| `rstp` | `false` | Run the Rapid Spanning Tree Protocol, so that cabling bridges in a loop is safe. |
+| `priority` | `32768` | The bridge with the lowest priority becomes the root, then the one with the lowest MAC address. A multiple of 4096. |
+| `root-id` | read-only | Priority (hexadecimal) and address of the root bridge. Equal to this bridge's own when it is the root. |
+| `root-port` | read-only | Member that leads to the root. Empty on the root itself. |
+| `root-path-cost` | read-only | Sum of the path costs to the root. |
 | `igmp-snooping` | `false` | Send IPv4 and IPv6 multicast only to the ports that asked for it and to multicast routers. |
 | `dhcp-snooping` | `false` | Drop DHCP and DHCPv6 server traffic from member ports that are not `trusted`. |
+
+With `rstp` on, ports that would close a loop discard traffic until they are needed.
+A new port discards while it listens for other bridges, for 3 seconds, or 20 on a
+shared link. If it hears none it is taken for an edge port, one that leads only to
+hosts, and forwards. A port that leads to a bridge forwards as soon as that bridge
+agrees. On a shared link, or when the bridge doesn't answer, it waits up to 35
+seconds instead. A neighbour that only speaks the older STP is detected and answered
+in STP. Once a port has heard a bridge it is no edge port until its link drops, so
+replacing a bridge with a host behind an unmanaged switch costs the host 30 seconds.
+
+RSTP controls only ports that the bridge switches in software. With `rstp` on,
+neither the Linux kernel nor a switch chip switches for the bridge, which is slower.
+If they will not hand the ports back, setting it fails.
 
 Multicast snooping needs a querier on the network, usually the multicast router;
 the bridge sends no queries itself. Until a VLAN has heard one, separately for IPv4
@@ -743,6 +761,8 @@ what it has learned.
 /interface/bridge/port/add bridge=lan interface=ether1 trusted=true
 /interface/bridge/port/add bridge=lan interface=wlan1
 /interface/bridge/mdb/print
+/interface/bridge/set lan rstp=true priority=4096
+/interface/bridge/port/print
 ```
 
 ### `/interface/bridge/port`
@@ -757,6 +777,12 @@ A persistent membership collection with the standard `add`, `set`, `get`,
 | `pvid` | `1` | Port VLAN ID, `1` through `4094`. |
 | `ingress-filtering` | `true` | Apply ingress VLAN filtering when the bridge has VLAN filtering enabled. |
 | `untagged-egress` | `true` | Strip the port's VLAN tag on egress. |
+| `path-cost` | `0` | Cost of reaching the root through this port; RSTP prefers the lowest sum. `0` takes it from the link speed: 200000 at 100 Mbps, 20000 at 1 Gbps. |
+| `priority` | `128` | Breaks ties between ports of one bridge; the lowest wins. A multiple of 16. |
+| `edge` | `detect` | Whether the port leads only to hosts and may forward at once: `detect`, `no` or `yes`. A port set to `yes` still stops being one when it hears a bridge. |
+| `point-to-point` | `true` | Set to `false` on a hub or other link that several bridges share. |
+| `role` | read-only | RSTP role: `disabled`, `root`, `designated`, `alternate` or `backup`. |
+| `state` | read-only | `discarding`, `learning` or `forwarding`. Always `forwarding` with `rstp` off. |
 | `trusted` | `false` | Accept DHCP server traffic from this port when the bridge has `dhcp-snooping` on. Set it on the port facing the real server. |
 | `disabled` | `false` | Release the association while retaining its configuration. |
 
@@ -944,7 +970,7 @@ network, add them to the same bridge:
 ```
 
 The switch then passes traffic between them by itself, without loading the processor. With
-`vlan-filtering`, `igmp-snooping` or `dhcp-snooping` on, the processor does that work instead,
+`vlan-filtering`, `igmp-snooping`, `dhcp-snooping` or `rstp` on, the processor does that work instead,
 which is slower.
 
 - **If the switch doesn't start,** its status says why: for example, two ports have the same name, or
