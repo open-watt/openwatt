@@ -78,13 +78,8 @@ nothrow @nogc:
 
     override void heartbeat(MonoTime now)
     {
-        // the kernel never gives up on an absent peer
-        if (_connect_fd >= 0 && now - _connect_time > pending_connect_timeout)
-        {
-            log.warning("connection to ", _connect_peer, " timed out");
-            _connect_after = now + scan_window;
-            fail_pending_connect(MessageState.timeout);
-        }
+        if (_connect_tag >= 0)
+            expire_pending_connect(now);
         start_waiting_connects(now);
         super.heartbeat(now);
     }
@@ -147,11 +142,8 @@ protected:
     override CompletionStatus shutdown()
     {
         if (_connect_fd >= 0)
-        {
             close(_connect_fd);
-            _connect_fd = -1;
-            _connect_tag = -1;
-        }
+        clear_pending_connect();
         _waiting_connects.clear();
 
         LinuxBLEModule* m = get_module!LinuxBLEModule;
@@ -245,7 +237,7 @@ protected:
 
     override void abort_frame(ubyte tag)
     {
-        if (_connect_fd >= 0 && _connect_tag == tag)
+        if (_connect_tag == tag)
             close_pending_connect();
         foreach (i, waiting; _waiting_connects[])
         {
@@ -270,7 +262,7 @@ package:
     bool _scan_paused;
 
     // pending outbound connection (one at a time, like the builtin backend)
-    int _connect_fd = -1;
+    int _connect_fd = -1; // none between tries
     int _connect_tag = -1;
     sockaddr_l2 _connect_addr;
     MACAddress _connect_client;
@@ -368,6 +360,7 @@ private:
 
     enum Duration pending_connect_timeout = 10.seconds;
     enum Duration scan_window = 10.seconds; // the radio can't scan while connecting; hear advertisers between timeouts
+    enum Duration connect_retry_delay = 50.msecs; // the kernel refuses a new link until it has cleared the failed one
     enum max_waiting_connects = 32;
     MonoTime _connect_time;
     MonoTime _connect_after;
@@ -447,7 +440,7 @@ private:
     }
 
     bool can_connect(MonoTime now) const pure
-        => _connect_fd < 0 && now >= _connect_after;
+        => _connect_tag < 0 && now >= _connect_after;
 
     bool submit_connect(QueuedFrame* frame, ref BLEFrame f)
     {
@@ -529,15 +522,38 @@ private:
             if (_test_connect)
                 return _test_connect(addr);
         }
-        return connect(fd, &addr, sockaddr_l2.sizeof) < 0 ? last_errno() : 0;
+        if (connect(fd, &addr, sockaddr_l2.sizeof) == 0)
+            return 0;
+        int e = last_errno();
+        if (e == EINVAL_)
+        {
+            // all connect() says once an attempt has failed; the reason is in SO_ERROR
+            int reason;
+            uint len = reason.sizeof;
+            if (getsockopt(fd, sol_socket, so_error, &reason, &len) == 0 && reason != 0)
+                return reason;
+        }
+        return e;
+    }
+
+    int open_connect(ref const sockaddr_l2 dst)
+    {
+        int fd = open_l2cap();
+        if (fd < 0)
+            return -1;
+
+        int e = connect_l2cap(fd, dst);
+        if (e != 0 && e != EINPROGRESS_)
+        {
+            log.error("L2CAP connect failed: errno=", e);
+            close(fd);
+            return -1;
+        }
+        return fd;
     }
 
     bool start_connect(QueuedFrame* frame, ref BLEFrame f)
     {
-        int fd = open_l2cap();
-        if (fd < 0)
-            return false;
-
         ubyte* peer_type = f.dst in _addr_types;
 
         sockaddr_l2 dst;
@@ -546,13 +562,9 @@ private:
         dst.l2_bdaddr = mac_to_bdaddr(f.dst);
         dst.l2_bdaddr_type = peer_type ? *peer_type : bdaddr_le_public;
 
-        int e = connect_l2cap(fd, dst);
-        if (e != 0 && e != EINPROGRESS_)
-        {
-            log.error("L2CAP connect failed: errno=", e);
-            close(fd);
+        int fd = open_connect(dst);
+        if (fd < 0)
             return false;
-        }
 
         pause_scanning();
 
@@ -590,8 +602,41 @@ private:
         if (e == EALREADY_ || e == EINPROGRESS_ || e == EAGAIN_ || e == EINTR_)
             return;
 
+        // the kernel gives ENOSYS for every HCI error it has no errno for. In practice that is 0x3e, where
+        // the peer missed the start of the link; it's common and brief, so try again until the connect times out
+        if (e == ENOSYS_)
+        {
+            close(_connect_fd);
+            _connect_fd = -1;
+            fd_watch_changed();
+            g_app.schedule(getTime() + connect_retry_delay, &retry_connect);
+            return;
+        }
+
         log.error("connection to ", _connect_peer, " failed: errno=", e);
         fail_pending_connect(MessageState.failed);
+    }
+
+    void retry_connect(MonoTime)
+    {
+        if (expire_pending_connect(getTime()))
+            return;
+        _connect_fd = open_connect(_connect_addr);
+        if (_connect_fd >= 0)
+            fd_watch_changed();
+        else
+            fail_pending_connect(MessageState.failed);
+    }
+
+    // the kernel never gives up on an absent peer
+    bool expire_pending_connect(MonoTime now)
+    {
+        if (now - _connect_time <= pending_connect_timeout)
+            return false;
+        log.warning("connection to ", _connect_peer, " timed out");
+        _connect_after = now + scan_window;
+        fail_pending_connect(MessageState.timeout);
+        return true;
     }
 
     void fail_pending_connect(MessageState state)
@@ -603,7 +648,8 @@ private:
 
     void close_pending_connect()
     {
-        close(_connect_fd);
+        if (_connect_fd >= 0)
+            close(_connect_fd);
         clear_pending_connect();
         resume_scanning();
         fd_watch_changed();
@@ -611,6 +657,8 @@ private:
 
     void clear_pending_connect()
     {
+        if (g_app)
+            g_app.cancel(&retry_connect);
         _connect_fd = -1;
         _connect_tag = -1;
         _connect_client = MACAddress.init;
@@ -1113,6 +1161,8 @@ enum bdaddr_le_random = 2;
 
 enum sol_bluetooth = 274;
 enum bt_rcvmtu     = 13;
+enum sol_socket    = 1;
+enum so_error      = 4;
 
 enum addr_type_le = 0x06; // LE public | LE random
 
@@ -1203,6 +1253,8 @@ struct dirent
 enum int EAGAIN_      = 11;
 enum int EWOULDBLOCK_ = 11;
 enum int EINTR_       = 4;
+enum int EINVAL_      = 22;
+enum int ENOSYS_      = 38;
 enum int EISCONN_     = 106;
 enum int EALREADY_    = 114;
 enum int EINPROGRESS_ = 115;
@@ -1213,6 +1265,7 @@ extern(C) nothrow @nogc
     int bind(int fd, const(void)* addr, uint addrlen);
     int connect(int fd, const(void)* addr, uint addrlen);
     int socketpair(int domain, int type, int protocol, int* fds);
+    int getsockopt(int fd, int level, int optname, void* optval, uint* optlen);
     int setsockopt(int fd, int level, int optname, const(void)* optval, uint optlen);
     ptrdiff_t recv(int fd, void* buf, size_t len, int flags);
     ptrdiff_t send(int fd, const(void)* buf, size_t len, int flags);
@@ -1286,7 +1339,7 @@ unittest
         => ble._connect_fd >= 0 && ble._connect_peer == station(peer) && ble._scan_paused;
 
     bool scanning()
-        => ble._connect_fd < 0 && !ble._scan_paused;
+        => ble._connect_fd < 0 && ble._connect_tag < 0 && !ble._scan_paused;
 
     // a healthy peer (3) waits behind two absent ones
     reply = EINPROGRESS_;
@@ -1378,6 +1431,15 @@ unittest
     assert(scanning() && results.state[late] == MessageState.failed);
     assert(ble._waiting_connects.empty && ble.test_queue.in_flight_count == 0);
 
+    // a peer that turns the link down fails the connect at once
+    reply = EINPROGRESS_;
+    ubyte unwilling = connect(6);
+    ble.heartbeat(failed + ble.scan_window);
+    assert(connecting(6));
+    reply = ECONNREFUSED_;
+    ble.pump_pending_connect();
+    assert(scanning() && results.state[unwilling] == MessageState.failed);
+
     // waiting connects leave sessions their slots, and tags for a full queue
     reply = EINPROGRESS_;
     static immutable ubyte[2][5] limits = [[4, 32], [190, 32], [192, 31], [222, 1], [223, 0]];
@@ -1405,4 +1467,80 @@ unittest
         ble.close_pending_connect();
         ble.test_queue.abort_all();
     }
+}
+
+// Called from the manager's unittest because it needs a running application. run_timer runs the next
+// timer as if it were due, and returns false if there is none.
+version (unittest)
+public void test_connect_retry(scope bool delegate() nothrow @nogc run_timer)
+{
+    static struct Result
+    {
+    nothrow @nogc:
+        MessageState state;
+
+        void done(int, MessageState s)
+        {
+            state = s;
+        }
+    }
+
+    // each try starts, then ends with link_result
+    __gshared int calls, link_result;
+    static int kernel(ref const sockaddr_l2) nothrow @nogc
+        => ++calls & 1 ? EINPROGRESS_ : link_result;
+
+    LinuxBLEInterface ble = Collection!LinuxBLEInterface().create("ble-retry-test");
+    scope(exit) ble.destroy();
+    ble._test_connect = &kernel;
+    ble.test_queue.init(ble.max_in_flight);
+    Result result;
+
+    int fail_first_try()
+    {
+        calls = 0;
+        link_result = ENOSYS_;
+        result.state = MessageState.in_flight;
+        ble._connect_after = MonoTime();
+
+        StackPacket p;
+        ref f = p.init!BLEFrame(null);
+        f.src = MACAddress(0x02, 0, 0, 0, 0, 1);
+        f.dst = MACAddress(0x02, 0, 0, 0, 0, 2);
+        f.kind = BLEFrameKind.advert;
+        f.code = BLEAdvPDU.connect_ind;
+        int tag = ble.test_queue.enqueue(&p.packet, &result.done);
+        QueuedFrame* frame = ble.test_queue.dequeue();
+        assert(frame && frame.tag == tag && ble.submit_frame(frame) && ble._connect_fd >= 0);
+        ble.pump_pending_connect();
+        assert(ble._connect_fd < 0 && ble._connect_tag == tag && ble._scan_paused && result.state == MessageState.in_flight);
+        return tag;
+    }
+
+    bool idle()
+        => ble._connect_fd < 0 && ble._connect_tag < 0 && !ble._scan_paused && !run_timer();
+
+    // tries go on until the time limit, and a timer that runs after it doesn't start another
+    fail_first_try();
+    int before;
+    while (result.state == MessageState.in_flight)
+    {
+        before = calls;
+        ble._connect_time = ble._connect_time - 1.seconds;
+        assert(run_timer());
+        ble.pump_pending_connect();
+    }
+    assert(result.state == MessageState.timeout && calls == before && calls > 10 && idle());
+
+    // a cancelled connect isn't tried again
+    ble.abort(fail_first_try());
+    assert(result.state == MessageState.aborted && calls == 2 && idle());
+
+    // a later try completes the same connect
+    fail_first_try();
+    MonoTime started = ble._connect_time;
+    assert(run_timer() && ble._connect_fd >= 0 && ble._connect_time == started);
+    link_result = 0;
+    ble.pump_pending_connect();
+    assert(result.state == MessageState.complete && ble.find_session_by_peer(MACAddress(0x02, 0, 0, 0, 0, 2)) && idle());
 }
