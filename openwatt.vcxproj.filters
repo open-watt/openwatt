@@ -1153,6 +1153,12 @@
     <DCompile Include="src\router\iface\bridge.d">
       <Filter>src\router\iface</Filter>
     </DCompile>
+    <DCompile Include="src\router\iface\bridge_rstp.d">
+      <Filter>src\router\iface</Filter>
+    </DCompile>
+    <DCompile Include="src\router\iface\bridge_snooping.d">
+      <Filter>src\router\iface</Filter>
+    </DCompile>
     <DCompile Include="src\router\iface\checksum.d">
       <Filter>src\router\iface</Filter>
     </DCompile>
