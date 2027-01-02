@@ -150,6 +150,10 @@ Battery and solar terminals are DC-side meters, so inverter conversion losses la
 
 Daily energy tallies (`today.charge`, `today.import`, ...) accumulate from the source meters' energy counters since local midnight.
 
+**Missing readings.** A meter reading is unavailable when it has never arrived, when its device is offline, or when it is polled and more than 180 seconds old. Readings that a device sends on its own have no age limit. A missing reading is worked out from the other meters where possible; otherwise the accounts that need it are unavailable, never zero.
+
+A daily tally is unavailable while its source counter is, but keeps its starting point, so it resumes with the energy counted in between. The cumulative `boundary.*` counters hold their last value until the source returns.
+
 ## Policies: Declaring Intent
 
 Policies are layered intent that the allocator services every tick. Each policy names a target appliance, a tier, and a goal:
@@ -186,7 +190,14 @@ Each tick, per island:
 3. **Allocation** — in rank order, each policy's command is routed to a control surface (the target's own, or its paired EVSE's) and clamped against the physical route.
 4. **Actuation** — accepted commands are written through the protocol layer; the reason for every decision is published (`allocation.<policy>.reason`).
 
-**Control paths** make protection structural: for every controllable appliance the graph computes the route from its connection back toward the grid or a source root, and the minimum spare capacity along that route (`headroom`). A command can never exceed the headroom of its narrowest link, minus capacity already committed to higher-ranked policies in the same tick. Boolean loads with a known nameplate are refused when switching on would exceed the route's headroom.
+**Control paths** make protection structural: for every controllable appliance the graph computes the route from its connection back toward the grid or a source root, and the minimum spare capacity along that route (`headroom`). A command cannot exceed the headroom of its narrowest measured link, minus capacity already committed to higher-ranked policies in the same tick. Boolean loads with a known nameplate are refused when switching on would exceed the route's headroom.
+
+Protection needs a current reading, and a missing reading never lifts a limit:
+
+- **Metered link:** the load holds its last command until the link's own meter reports again; a current worked out from other meters does not count. `off` still acts.
+- **Grid power:** an `opportunistic` load holds its last command only if the allocator issued it and the load's own meter shows it consuming. Other `opportunistic` loads are released or not started. Higher tiers are not affected.
+- **State of charge or temperature:** a `floor` policy holds a command it issued itself. Other tiers release their load.
+- **Unmetered link:** it has no reading to lose, so it does not hold the load. A meter that cannot give a current for the phase it is read on, such as one that reports only power, counts as unmetered here.
 
 This is also where topology becomes opportunity: an EVSE behind a 20A inter-building link can still charge hard when the local inverter and battery supply the difference — the path headroom constrains *grid-side* draw, and local sources sit downstream of the constraint.
 

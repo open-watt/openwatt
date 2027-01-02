@@ -75,6 +75,7 @@ nothrow @nogc:
     Component meter;
     ubyte meter_phase;
     MeterSign meter_sign;
+    float measured_amps = float.nan;    // from the port's own meter, before inference
     MeterData meter_data;
     bool root;
     bool implicit;
@@ -240,39 +241,20 @@ struct BoundaryFlow
     float power_out_of_graph = 0;
 }
 
-// Corrected cumulative counters for one boundary, with the Element keys that
-// accounts use for reset-safe daily deltas. Counter direction follows
-// boundary shape: a dangling port's import counts into the graph.
-struct BoundaryEnergy
+Element* port_counter_element(Port* port, bool importing)
 {
-    Element* into_key;
-    Element* out_key;
-    double into_total = double.nan;
-    double out_total = double.nan;
-}
-
-BoundaryEnergy boundary_energy(Port* p)
-{
-    BoundaryEnergy e;
-    if (p is null || p.meter is null)
-        return e;
-    Element* import_e = p.meter.find_element("import");
-    Element* export_e = p.meter.find_element("export");
-    if (external_boundary(p))
-    {
-        e.into_key = import_e;
-        e.out_key = export_e;
-        e.into_total = p.meter_data.total_import_active[0];
-        e.out_total = p.meter_data.total_export_active[0];
-    }
-    else
-    {
-        e.into_key = export_e;
-        e.out_key = import_e;
-        e.into_total = p.meter_data.total_export_active[0];
-        e.out_total = p.meter_data.total_import_active[0];
-    }
-    return e;
+    if (!port.meter)
+        return null;
+    const(char)[] field = importing != (port.meter_sign == MeterSign.inverted) ? "import" : "export";
+    if (port.meter_phase == 0)
+        return port.meter.find_element(field);
+    char[7] name;
+    name[0 .. 6] = field[];
+    name[6] = cast(char)('0' + port.meter_phase);
+    Element* counter = port.meter.find_element(name[]);
+    if (!counter && port.meter_phase == 1 && get_meter_type(port.meter) == BusType.single_phase)
+        counter = port.meter.find_element(field);
+    return counter;
 }
 
 // Stable presentation key for a boundary: the group's declared name when it
@@ -351,13 +333,29 @@ float link_current_amps(Link* link) pure
     return float.nan;
 }
 
-float link_headroom_amps(Link* link) pure
+bool link_has_current_meter(Link* link)
+{
+    static bool reads(Port* p)
+        => p && p.meter && meter_reads_current(p.meter, p.meter_phase);
+
+    return (!link.port_a_is_hub && reads(link.port_a)) || reads(link.port_b);
+}
+
+float link_measured_amps(Link* link) pure
+{
+    if (link.port_a && !link.port_a_is_hub && link.port_a.measured_amps == link.port_a.measured_amps)
+        return link.port_a.measured_amps;
+    return link.port_b ? link.port_b.measured_amps : float.nan;
+}
+
+float link_headroom_amps(Link* link, out float current)
 {
     if (link is null || link.capacity_amps == 0)
         return float.nan;
-    float current = link_current_amps(link);
-    if (current != current)
-        return float.nan;
+    // a link with its own meter is protected by that reading alone; an inferred one can miss an unmetered load
+    current = link_measured_amps(link);
+    if (current != current && !link_has_current_meter(link))
+        current = link_current_amps(link);
     return link.capacity_amps - current;
 }
 
@@ -1011,6 +1009,7 @@ private:
             p.meter_data.reset_to_missing();
             if (p.meter)
                 p.meter_data = get_port_meter_data(p.meter, p.meter_phase, p.meter_sign);
+            p.measured_amps = meter_current_amps(p.meter_data);
         }
 
         foreach (a; Collection!Appliance().values)
@@ -1022,16 +1021,17 @@ private:
         }
     }
 
-    void update_path_limit(ref ControlPath path, Link* link) pure
+    void update_path_limit(ref ControlPath path, Link* link)
     {
-        float headroom = link_headroom_amps(link);
+        float current;
+        float headroom = link_headroom_amps(link, current);
         if (headroom != headroom)
             return;
         if (path.limiting_link is null || headroom < path.headroom_amps)
         {
             path.limiting_link = link;
             path.headroom_amps = headroom;
-            path.limiting_current_amps = link_current_amps(link);
+            path.limiting_current_amps = current;
             path.limiting_capacity_amps = link.capacity_amps;
         }
     }
@@ -1532,7 +1532,7 @@ private:
             member.group = retain_production_string(group);
             member.port = p;
             member.kind = ProductionContributionKind.member;
-            member.import_counter = port_import_counter(p);
+            member.import_counter = port_counter_element(p, true);
             member.meter = p.meter_data;
             if (member.meter.has(MeterField.power))
             {
@@ -1550,19 +1550,6 @@ private:
         }
 
         reconcile_productions(production_contributions, productions);
-    }
-
-    Element* port_import_counter(Port* port)
-    {
-        if (!port.meter)
-            return null;
-        const(char)[] field = port.meter_sign == MeterSign.inverted ? "export" : "import";
-        if (port.meter_phase == 0)
-            return port.meter.find_element(field);
-        char[7] name;
-        name[0 .. 6] = field[];
-        name[6] = cast(char)('0' + port.meter_phase);
-        return port.meter.find_element(name[]);
     }
 
     void add_production_aggregate_once(Appliance owner, const(char)[] group)
@@ -1812,7 +1799,7 @@ unittest
         Component selected_meter = builder.component("selected_meter", "EnergyMeter");
         auto format = register_value_format!float();
         builder.element(local_meter, "export2", format);
-        builder.element(selected_meter, "export", format);
+        Element* system_export = builder.element(selected_meter, "export", format);
         Element* phase_import = builder.element(selected_meter, "import2", format);
         Element* phase_export = builder.element(selected_meter, "export2", format);
         Bus* site = graph.ensure_bus("site");
@@ -1830,6 +1817,13 @@ unittest
         solar.meter_phase = 1;
         graph.rebuild_productions();
         assert(graph.production_contributions[0].import_counter is null);
+
+        builder.element(selected_meter, "type", register_value_format!string()).value("single-phase");
+        graph.rebuild_productions();
+        assert(graph.production_contributions[0].import_counter is system_export);
+        Element* phase1_export = builder.element(selected_meter, "export1", format);
+        graph.rebuild_productions();
+        assert(graph.production_contributions[0].import_counter is phase1_export && !phase1_export.has_value);
         graph.clear();
     }
 
@@ -1883,5 +1877,97 @@ unittest
         }
         assert(absf(into - out_of) <= 0.01f);
         g2.clear();
+    }
+
+    // a breaker whose own meter goes quiet has no headroom, though inference still fills its port
+    {
+        import urt.si.quantity : Quantity, Watts;
+        import urt.si.unit : Volt;
+        import urt.time : dur, getSysTime;
+        import manager.device : DeviceTable;
+        import manager.series : register_value_format;
+
+        alias Voltage = Quantity!(float, ScaledUnit(Volt));
+        DeviceTable devices;
+        auto builder = devices.create("quiet-breaker");
+        Component feed_meter = builder.component("feed", "EnergyMeter");
+        Element* power = builder.element(feed_meter, "power", register_value_format!Watts());
+        Element* voltage = builder.element(feed_meter, "voltage", register_value_format!Voltage());
+        power.sampling_mode = SamplingMode.poll;
+        voltage.sampling_mode = SamplingMode.poll;
+        Component load_meter = builder.component("load", "EnergyMeter");
+        builder.element(load_meter, "power", register_value_format!Watts()).value(Watts(1200));
+        builder.element(load_meter, "voltage", register_value_format!Voltage()).value(Voltage(240));
+        Component declare(const(char)[] id, const(char)[] type, const(char)[][] fields...)
+        {
+            Component c = builder.component(id, "EnergyMeter");
+            builder.element(c, "type", register_value_format!string()).value(type);
+            foreach (field; fields)
+            {
+                Element* e = field[0] == 'v' ? builder.element(c, field, register_value_format!Voltage())
+                                             : builder.element(c, field, register_value_format!Watts());
+                e.sampling_mode = SamplingMode.poll;
+            }
+            return c;
+        }
+        Component power_only = declare("power-only", "single-phase", "power");
+        Component system = declare("system", "single-phase", "power", "voltage");
+        Component mismatched = declare("mismatched", "three-phase", "power1", "voltage2");
+        Component paired = declare("paired", "three-phase", "power1", "voltage1", "voltage2");
+        Component full = declare("full", "three-phase", "power1", "power2", "power3", "voltage1");
+        builder.commit();
+
+        TopologyGraph g3;
+        Bus* upstream = g3.ensure_bus("upstream");
+        Bus* downstream = g3.ensure_bus("downstream");
+        Port* feed = g3.add_port(null, upstream, PortRole.parent, FlowDomain.bidirectional, feed_meter, 0, MeterSign.normal, "parent", "breaker");
+        Port* child = g3.add_port(null, downstream, PortRole.child, FlowDomain.bidirectional, null, 0, MeterSign.normal, "child", "breaker");
+        Link* quiet = g3.add_link(null, upstream, downstream, feed, child, 16, true, "breaker");
+        PortGroup* contacts = g3.add_group("breaker", PortGroupKind.switchgear, null, quiet);
+        g3.add_to_group(contacts, feed);
+        g3.add_to_group(contacts, child);
+        g3.add_to_group(g3.add_group("load", PortGroupKind.appliance),
+                        g3.add_port(null, downstream, PortRole.connection, FlowDomain.consume, load_meter, 0));
+
+        float current;
+        power.value(Watts(2400));
+        voltage.value(Voltage(240));
+        g3.refresh();
+        assert(absf(link_headroom_amps(quiet, current) - 6) <= 0.01f && absf(current - 10) <= 0.01f);
+
+        power.last_update = getSysTime() - dur!"seconds"(181);
+        voltage.last_update = power.last_update;
+        g3.refresh();
+        assert(feed.meter_data.is_inferred(MeterField.power) && absf(link_current_amps(quiet) - 5) <= 0.01f);
+        float headroom = link_headroom_amps(quiet, current);
+        assert(headroom != headroom && current != current && link_has_current_meter(quiet));
+
+        power.value(Watts(2400));
+        voltage.value(Voltage(240));
+        g3.refresh();
+        assert(absf(link_headroom_amps(quiet, current) - 6) <= 0.01f);
+
+        assert(!meter_reads_current(power_only, 0) && !meter_reads_current(mismatched, 1));
+        assert(meter_reads_current(system, 0) && meter_reads_current(system, 1) && !meter_reads_current(system, 2));
+        assert(meter_reads_current(paired, 1) && !meter_reads_current(paired, 2) && !meter_reads_current(paired, 0));
+        assert(meter_reads_current(full, 0) && !meter_reads_current(full, 2));
+
+        feed.meter_phase = 1;
+        feed.meter = mismatched;
+        mismatched.find_element("power1").value(Watts(2400));
+        mismatched.find_element("voltage2").value(Voltage(240));
+        g3.refresh();
+        assert(!link_has_current_meter(quiet) && feed.measured_amps != feed.measured_amps);
+
+        feed.meter = paired;
+        paired.find_element("power1").value(Watts(2400));
+        paired.find_element("voltage1").value(Voltage(240));
+        g3.refresh();
+        assert(absf(link_headroom_amps(quiet, current) - 6) <= 0.01f);
+        paired.find_element("power1").last_update = getSysTime() - dur!"seconds"(181);
+        g3.refresh();
+        headroom = link_headroom_amps(quiet, current);
+        assert(headroom != headroom && link_has_current_meter(quiet));
+        g3.clear();
     }
 }
