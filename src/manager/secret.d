@@ -534,6 +534,7 @@ private:
 // Wipe key material. The volatile store keeps the optimiser from eliding a
 // write to memory that is never read again, which a plain slice assignment
 // permits.
+pragma(inline, false)
 void secure_zero(ubyte[] buffer)
 {
     import core.volatile : volatileStore;

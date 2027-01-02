@@ -649,16 +649,13 @@ private:
         import manager.secret : secure_zero;
 
         ubyte[32] key = void;
-        char[64] hex = void;
-        scope(exit)
-        {
-            secure_zero(key[]);
-            secure_zero(cast(ubyte[])hex[]);
-        }
         if (!draw_random(key))
             return false;
+        char[64] hex = void;
         hex_encode(key[], hex[]);
         _secret = hex[].make_string();
+        secure_zero(key[]);
+        secure_zero(cast(ubyte[])hex[]);
         persist_allegiance();
         log.notice("minted the fleet key for cluster '", _cluster, "'");
         return true;

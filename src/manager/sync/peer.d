@@ -68,6 +68,7 @@ enum TxQueue : ubyte
     log,
 }
 
+pragma(inline, false)
 package bool draw_random(ubyte[] dst)
 {
     import urt.crypto.random : crypto_random_bytes;
@@ -80,7 +81,7 @@ package bool draw_random(ubyte[] dst)
     {
         dst[] = 0;
         if (!failing)
-            log.error("secure random source failed: no fleet key is minted, and new sessions neither send nor accept claims");
+            log.error("secure random source failed: no fleet claims");
     }
     failing = !ok;
     return ok;
