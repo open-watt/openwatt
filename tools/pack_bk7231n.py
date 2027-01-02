@@ -35,7 +35,7 @@ def main():
     else:
         board = Board("generic-bk7231n-qfn32-tuya")
         binary = BekenBinary(bytes.fromhex(board["build.bkcrypt_coeffs"]))
-        ota_limit = board.region("download")[1] - 32 * 1024
+        ota_limit = board.region("download")[1]
 
     ota = RBL(compression=OTACompression.GZIP, encryption=OTAEncryption.AES256)
     if signature:

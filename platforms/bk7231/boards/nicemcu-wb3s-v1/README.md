@@ -7,6 +7,18 @@ on the board's USB serial adapter at 115200 baud.
 
 The red and green light on P24 and P26 is the status light.
 
+## Wi-Fi and Bluetooth
+
+Run `python tools/fetch_beken_radio.py` once before building.
+The default build has Wi-Fi. For Bluetooth LE as well, choose the modules:
+
+```sh
+make BOARD=nicemcu-wb3s-v1 CONFIG=release WITH=dhcp_server \
+    MODULES="serial shell gpio ble ip_stack inet udp wifi_sta wifi_ap dhcp_client"
+```
+
+The default modules with `ble` added do not fit the update slot.
+
 ## Installing over serial
 
 Back up the full flash first. With `ltchiptool==4.14.4`, write `openwatt.bin` at
@@ -16,7 +28,7 @@ after every 32 bytes. Do not write to the loader or to anything from 0x132000 up
 ## Updates
 
 The build also produces `openwatt.rbl`, which the stock loader installs from the
-update slot. The default build is serial only and has no network upload service.
+update slot. The default build has no network upload service.
 Network updates need `FEATURES=switch-http`, or a build with the `ota` module,
 and a working network interface. Only staging the file directly and installing it
 with the loader have been tested on this board.

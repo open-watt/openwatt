@@ -252,7 +252,6 @@ jobs:
           - group: bk7231
             runner: ubuntu-24.04
             toolchain: arm-none-eabi
-            sdk_ref: 244bdfe86a1dd4324038814f3ebb8ebb24117dfb
             uf_ref: 0eff617610cc97e0d134bb8136cebb518a2a403b
             uf_sha256: de97f124582080a59e2640cf59831fe18562af3779c40325dbd23bd85be5173e
             packer_version: '4.14.4'
@@ -278,12 +277,11 @@ jobs:
           toolchain: ${{ matrix.toolchain }}
           packages: ${{ matrix.packages }}
 
-      - name: Setup BK7231N SDK
+      - name: Setup Beken SDK
         if: matrix.group == 'bk7231'
         uses: ./.github/actions/setup-beken-sdk
         with:
           runner-image: ${{ matrix.runner }}
-          sdk-ref: ${{ matrix.sdk_ref }}
           uf-ref: ${{ matrix.uf_ref }}
           uf-sha256: ${{ matrix.uf_sha256 }}
           packer-version: ${{ matrix.packer_version }}
