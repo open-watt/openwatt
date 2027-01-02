@@ -724,12 +724,16 @@ Multicast snooping needs a querier on the network, usually the multicast router;
 the bridge sends no queries itself. Until a VLAN has heard one, separately for IPv4
 and IPv6, its multicast floods as if snooping were off. Groups nobody asked for, and
 those sharing an address with `224.0.0.0/24` or the IPv6 all-nodes group, always
-flood. All of a bridge's VLANs share one table of 256 entries, and groups that do not
-fit flood too. A group takes an entry for each VLAN it is heard on, and so does each
-VLAN's querier, one for IPv4 and one for IPv6.
+flood.
+
+Whenever a VLAN gains its first querier, the whole bridge floods multicast for 260
+seconds, so that every listener is known before anything is held back. Removing a port
+makes the bridge learn everything again. So does filling its table, which holds 512
+entries: one for each port in each group on each VLAN, and one for each port with a
+querier.
 
 DHCP snooping also drops IP packets from ports that are not `trusted` when they are
-too damaged or cut short to tell whether they carry server traffic.
+too short to tell whether they carry server traffic.
 
 `/interface/bridge/mdb/print` lists the learned groups: bridge, group MAC, VLAN,
 port, and the time left before the entry expires.
