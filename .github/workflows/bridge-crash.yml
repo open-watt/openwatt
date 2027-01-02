@@ -1,0 +1,25 @@
+name: Bridge test crash
+on:
+  pull_request:
+    branches: [ "master" ]
+permissions:
+  contents: read
+jobs:
+  crash:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          fetch-depth: 1
+      - uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: dmd-2.114.0
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq libmbedtls-dev gdb
+      - run: make -j4 ARCH=x86_64 OS=linux COMPILER=dmd unittest 2>&1 | tail -3
+      - name: Backtrace
+        run: |
+          gdb -batch -ex 'set pagination off' -ex 'handle SIGPIPE SIGCHLD nostop noprint pass' -ex 'set follow-fork-mode parent' \
+            -ex run -ex 'bt 25' -ex 'info registers' -ex 'x/12i $pc-24' -ex 'info locals' \
+            ./bin/x86_64_linux_unittest/openwatt_test 2>&1 | tail -150
