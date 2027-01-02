@@ -2094,25 +2094,36 @@ unittest
         assert(peer.sends == peer_sends + 3 && member.sends == member_sends + 1);
 
         import driver.baremetal.eth_switch : group_ports;
+        import urt.driver.ethernet : EthSwitchPort;
 
         struct Chip
         {
             BaseInterface[3] ports;
-            ubyte[3] groups;
+            ubyte[3] groups, trunks;
             uint refusals;
+            bool has_trunks;
         nothrow @nogc:
             void regroup(BridgeInterface)
             {
                 group_ports(ports[], 1, true, &write);
             }
-            bool write(const(ubyte)[] value)
+            bool write(const(EthSwitchPort)[] value)
             {
                 if (refusals)
                 {
                     --refusals;
                     return false;
                 }
-                groups[] = value[];
+                foreach (ref p; value)
+                {
+                    if (p.trunk && !has_trunks)
+                        return false;
+                }
+                foreach (i, ref p; value)
+                {
+                    groups[i] = p.group;
+                    trunks[i] = p.trunk;
+                }
                 return true;
             }
         }
@@ -2188,13 +2199,16 @@ unittest
             assert(port.interface_name(lag.name[]) is null);
             assert(grouped(true) && !chip.groups[2]);
 
-            chip.refusals = 2;
+            chip.refusals = 3;
             lag.mode = LAGMode.balanced;
             assert(lag.several_active && grouped(true));
             chip.regroup(master);
             assert(grouped(false) && !chip.groups[2]);
+            chip.has_trunks = true;
+            chip.regroup(master);
+            assert(grouped(true) && chip.groups == [1, 1, 1] && chip.trunks == [1, 0, 1]);
             lag.mode = LAGMode.failover;
-            assert(grouped(true) && !chip.groups[2]);
+            assert(grouped(true) && !chip.groups[2] && chip.trunks == [0, 0, 0]);
             first.disabled = true;
             assert(chip.groups == [0, 2, 2] && port.hw_domain == 1 && peer_port.hw_domain == 1);
         }

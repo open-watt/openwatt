@@ -966,6 +966,9 @@ network, add them to the same bridge:
 The switch then passes traffic between them by itself, without loading the processor. With
 `vlan-filtering` or `rstp` on, the processor does that work instead, which is slower.
 
+A `balanced` LAG in the bridge stays in the switch on the hAP ac2 and hAP ax2, if all its members are
+ports of that switch. The hEX S can't do that, so the processor takes over the whole bridge.
+
 - **If the switch doesn't start,** its status says why: for example, two ports have the same name, or
   a name is already in use.
 - **Disabling the switch turns off all its ports,** including the one you may be connected through.
