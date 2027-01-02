@@ -139,7 +139,7 @@ A pluggable transceiver in a cage, such as an SFP module. Identity lives in the 
 Network connectivity information (read-only status).
 
 ### Optional
-- `mode: enum/string` - Active network mode/type: modbus, ethernet, wifi, cellular, zigbee
+- `mode: enum/string` - Active network mode/type: modbus, ethernet, wifi, cellular, zigbee, bluetooth
 
 ### Sub-components
 Can be nested for grouped parameters. Standard network sub-components:
@@ -174,6 +174,7 @@ Can be nested for grouped parameters. Standard network sub-components:
 ### bluetooth: Bluetooth
 - `status: enum/string` - Connection status
 - `mac_address: string` - MAC address
+- `rssi: dBm` - Signal strength of the last advertisement
 
 ### cellular: Cellular
 - `status: enum/string` - Connection status

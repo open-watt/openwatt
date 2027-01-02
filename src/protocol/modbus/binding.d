@@ -587,63 +587,13 @@ private:
             else
             {
                 _writing_from_poll = true;
-                sample_element(e, data[byte_offset .. byte_offset + e.length], cast(SysTime)response_time);
+                store_sample(e.element, data[byte_offset .. byte_offset + e.length], e.desc, cast(SysTime)response_time);
                 _writing_from_poll = false;
             }
 
             version (DebugModbusBindingRegs)
                 log.tracef("Got reg {0,04x}: {1} = {2}", e.register, e.element.id, e.element.value);
         }
-    }
-
-    bool sample_element(ref SampleElement e, const(void)[] wire, SysTime timestamp)
-    {
-        const(DataFormat)* fmt = e.desc.fmt;
-        if (fmt.is_scalar)
-        {
-            manager.series.Scalar scalar;
-            scalar.u = 0;
-            if (!sample_record(wire, e.desc, scalar.raw[0 .. fmt.stride]))
-                return false;
-            if (e.element.format == e.desc.format)
-                e.element.write_record(scalar.raw[0 .. fmt.stride], timestamp);
-            else
-                e.element.value(box_record(scalar.raw.ptr, *fmt), timestamp);
-            return true;
-        }
-        if (fmt.is_text)
-        {
-            char[256] buffer = void;
-            e.element.value(Variant(sample_text(wire, e.desc, buffer)), timestamp);
-            return true;
-        }
-        ubyte[256] record = void;
-        if (fmt.stride > record.length || !sample_record(wire, e.desc, record[0 .. fmt.stride]))
-            return false;
-        e.element.value(box_record(record.ptr, *fmt), timestamp);
-        return true;
-    }
-
-    bool emit_element(ref SampleElement e, void[] wire)
-    {
-        if (!e.element.has_value)
-            return false;
-        const(DataFormat)* fmt = e.desc.fmt;
-        Variant value = e.element.value();
-        if (fmt.is_text)
-            return value.isString && emit_text(value.asString, e.desc, wire);
-        if (fmt.is_scalar)
-        {
-            manager.series.Scalar scalar;
-            return unbox_scalar(value, *fmt, scalar)
-                && emit_record(scalar.raw[0 .. fmt.stride], e.desc, wire);
-        }
-        if (value.isBuffer)
-        {
-            const(void)[] record = value.asBuffer;
-            return record.length == fmt.stride && emit_record(record, e.desc, wire);
-        }
-        return false;
     }
 
     void error_handler(ModbusErrorType errorType, ref const ModbusPDU request, MonoTime request_time)
@@ -755,7 +705,7 @@ private:
             if (end > cast(uint)start + count)
                 continue;
             const uint byte_offset = (ent.register - start) * 2;
-            if (!emit_element(ent, tmpbuf[1 + byte_offset .. 1 + byte_offset + ent.length]))
+            if (!emit_sample(ent.element, ent.desc, tmpbuf[1 + byte_offset .. 1 + byte_offset + ent.length]))
                 return ExceptionCode.slave_device_failure;
             any_overlap = true;
         }
@@ -815,7 +765,7 @@ private:
         if (!(ent.access & Access.write))
             return ExceptionCode.illegal_function;
 
-        if (!sample_element(*ent, req.data[2 .. 2 + ent.length], getSysTime()))
+        if (!store_sample(ent.element, req.data[2 .. 2 + ent.length], ent.desc, getSysTime()))
             return ExceptionCode.illegal_data_value;
         flush_pending_writes();
 
@@ -864,7 +814,7 @@ private:
             if (end > cast(uint)start + count)
                 continue;
             const uint byte_offset = (ent.register - start) * 2;
-            if (!sample_element(ent, payload[byte_offset .. byte_offset + ent.length], ts))
+            if (!store_sample(ent.element, payload[byte_offset .. byte_offset + ent.length], ent.desc, ts))
                 return ExceptionCode.illegal_data_value;
         }
         flush_pending_writes();
@@ -1078,7 +1028,7 @@ private:
             {
                 const ubyte word_count = ent.seqLen;
                 buf[0 .. word_count * 2] = 0;
-                if (!emit_element(ent, buf[0 .. word_count * 2]))
+                if (!emit_sample(ent.element, ent.desc, buf[0 .. word_count * 2]))
                 {
                     // abandoning the run; clear the in-flight bits or these elements can never write again
                     foreach (ref r; run)

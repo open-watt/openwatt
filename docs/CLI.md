@@ -1224,7 +1224,23 @@ other source remains online, the device becomes offline until fresh activity.
 | Property | Values | Default | Description |
 | --- | --- | --- | --- |
 | `device` | device name | required | Device to create or populate. |
-| `offline-timeout` | duration | `0` (disabled; `30s` for CAN and Tesla TWC) | Marks the device offline when no data has arrived for this long, even while the transport stays up. |
+| `offline-timeout` | duration | `0` (disabled; `30s` for CAN and Tesla TWC; `60s` for BLE advertisements) | Marks the device offline when no data has arrived for this long, even while the transport stays up. |
+
+### `/binding/ble`
+
+Binds one Bluetooth LE device to a profile of BTHome advertisements, GATT
+characteristics or both.
+
+| Property | Values | Default | Description |
+| --- | --- | --- | --- |
+| `peer` | MAC address | required | Device address, as listed by `/protocol/ble/device/print`. |
+| `interface` | BLE interface name | none | Radio for GATT connections. Advertisements do not need one. |
+| `profile` | profile name | required | Device profile to materialise. |
+| `model` | model name | none | Model within a multi-model profile. |
+
+```text
+/binding/ble/add name=station peer=A1:B2:C3:D4:E5:F6 interface=ble1 profile=ecowitt_ws90 device=weather
+```
 
 ### `/binding/gpio`
 
