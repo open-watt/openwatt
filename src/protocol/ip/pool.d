@@ -373,6 +373,25 @@ nothrow @nogc:
         }
     }
 
+    // a /128 is a host address, anything shorter a delegated prefix
+    final IPv6NetworkAddress allocate(IPv6NetworkAddress preferred)
+        => preferred.prefix_len == 128 ? IPv6NetworkAddress(allocate_address(preferred.addr), 128) : allocate_prefix(preferred);
+
+    final bool reserve(IPv6NetworkAddress network)
+        => network.prefix_len == 128 ? reserve_address(network.addr) : reserve_prefix(network);
+
+    final void release(IPv6NetworkAddress network)
+    {
+        if (network.prefix_len == 128)
+            release_address(network.addr);
+        else
+            release_prefix(network);
+    }
+
+    // unique to each start of each pool; reservations from an earlier epoch are gone
+    final uint epoch() const pure
+        => _epoch;
+
     final uint addresses_used() const pure
     {
         uint n = 0;
@@ -413,6 +432,7 @@ protected:
             _acquired = true;
         }
         _tree.reset(hi_bits(_prefix.addr), _prefix.prefix_len);
+        _epoch = ++last_epoch;
         return CompletionStatus.complete;
     }
 
@@ -458,7 +478,10 @@ private:
     IPv6NetworkAddress _prefix;
     MonoTime _preferred_until = no_expiry;
     MonoTime _valid_until = no_expiry;
+    __gshared uint last_epoch;
+
     bool _acquired;
+    uint _epoch;
     ObjectRef!IPv6Pool _pool;
     PrefixTree!() _tree;
     Array!HostRange _hosts;
