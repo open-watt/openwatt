@@ -208,27 +208,29 @@ static if (has!"fs")
 
         void saved(ref ConfigRevisions io)
         {
-            import manager.secret : drop_unused_secrets;
-
             result = io.result;
-            bool saved_primary = result && primary;
             finish();
-            if (saved_primary && !config_unsaved())
-                drop_unused_secrets();
             advance();
         }
 
         void finish()
         {
             import manager.bootguard : boot_guard_config_saved;
+            import manager.secret : drop_unused_secrets;
 
             g_config_saves = next;
             if (primary)
             {
+                bool unsaved = config_unsaved();
                 if (result)
                     boot_guard_config_saved();
-                else if (!config_unsaved())
-                    g_app.config_dirty = true;
+                if (!unsaved)
+                {
+                    if (result)
+                        drop_unused_secrets();
+                    else
+                        g_app.config_dirty = true;
+                }
             }
             done = true;
             if (!command)

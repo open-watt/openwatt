@@ -32,8 +32,7 @@ nothrow @nogc:
 
     char[] data;
     int revision;
-    bool sole; // the revision loaded or saved next replaces every other one, with their .tmp and .bad files
-    bool leftover; // a sole revision is in place, but another file could not be deleted
+    bool sole; // once loaded or saved, a revision replaces every other one, with their .tmp and .bad files
 
     bool pending() const
         => _op != Op.idle;
@@ -114,7 +113,6 @@ void begin(ref ConfigRevisions job, Op op, const(char)[] base, const(char)[] dat
     job._op = op;
     job._result = Result.success;
     job._listed = false;
-    job.leftover = false;
     job.data = null;
     job.revision = 0;
     job._request.callback = &job.advance;
@@ -301,7 +299,6 @@ void next_remove(ref ConfigRevisions job)
         if (job.revision && !job._result)
         {
             log_warning("config", "could not delete every older '", job._base, "'");
-            job.leftover = true;
             job._result = Result.success;
         }
         return finish(job, job._result);
@@ -323,7 +320,6 @@ void list_failed(ref ConfigRevisions job, Result result)
     if (!job._listed)
         return finish(job, result);
     log_warning("config", "could not list '", job._base, "' to prune it");
-    job.leftover = job.sole;
     finish(job, Result.success);
 }
 
@@ -487,7 +483,7 @@ unittest
         load_config_revision(job, base);
         wait();
         job.sole = false;
-        assert(job.result && !job.leftover && job.revision == sole && job.data.startsWith("newer\n"));
+        assert(job.result && job.revision == sole && job.data.startsWith("newer\n"));
         free(job.data);
         assert(load().startsWith("newer\n") && job.revision == sole);
         free(job.data);

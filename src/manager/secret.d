@@ -610,20 +610,8 @@ static if (has!"fs")
     // Only while the saved configuration names the same secrets as the running one.
     void drop_unused_secrets()
     {
-        stored: foreach (kvp; g_secret_store[])
-        {
-            if (kvp.value.empty || kvp.key.length < 2*20)
-                continue;
-            foreach (secret; Collection!Secret().values)
-                if (tconcat_hex(secret._hash[]) == kvp.key[])
-                    continue stored;
-            secure_zero(kvp.value[]);
-            kvp.value.clear();
-            g_secret_store_dropped = true;
-        }
-        if (g_secret_store_dropped)
-            g_secret_store_dirty = true;
-        write_secret_store();
+        if (!g_secret_store.empty)
+            write_secret_store(true);
     }
 }
 
@@ -635,7 +623,6 @@ __gshared bool g_secret_store_dirty;
 
 static if (has!"fs")
 {
-    __gshared bool g_secret_store_dropped; // older files may still hold what was dropped
     __gshared ConfigRevisions* g_secret_io;
     __gshared MutableString!0 g_secret_text;
     __gshared SecretStoreCompletion g_secret_waiter;
@@ -657,6 +644,16 @@ const(char)[] tconcat_hex(const(ubyte)[] bytes)
 
 static if (has!"fs")
 {
+    bool secret_used(const(char)[] key)
+    {
+        if (key.length < 2*20)
+            return true;
+        foreach (secret; Collection!Secret().values)
+            if (tconcat_hex(secret._hash[]) == key)
+                return true;
+        return false;
+    }
+
     void wait_secret_store(SecretStoreCompletion done)
     {
         assert(!g_secret_waiter);
@@ -692,7 +689,6 @@ static if (has!"fs")
         void loaded(ref ConfigRevisions io)
         {
             Result result = io.result;
-            g_secret_store_dropped = io.leftover;
             if (!result)
                 log_error("secret", "cannot read '", secret_store_file, "'; secrets will not be saved this boot");
             else
@@ -724,7 +720,6 @@ static if (has!"fs")
         void written(ref ConfigRevisions io)
         {
             Result result = io.result;
-            bool leftover = io.leftover;
             release_secret_io();
             if (!result)
                 return secret_store_failed(result);
@@ -732,21 +727,26 @@ static if (has!"fs")
             g_secret_text.clear();
             if (g_secret_store_dirty)
                 return write_secret_store();
-            g_secret_store_dropped = leftover;
             settle_secret_store(Result.success);
         }
     }
     __gshared SecretEvents g_secret_events;
 
-    void write_secret_store()
+    // Dropping replaces every older file, even with nothing to drop, in case an earlier attempt failed.
+    void write_secret_store(bool drop_unused = false)
     {
         import urt.string.ascii : hex_digits;
 
-        if (g_secret_io || !g_secret_store_dirty || !g_secret_store_loaded)
+        if (g_secret_io || !(g_secret_store_dirty || drop_unused) || !g_secret_store_loaded)
             return;
         g_secret_store_dirty = false;
         foreach (ref kvp; g_secret_store[])
         {
+            if (drop_unused && !secret_used(kvp.key[]))
+            {
+                secure_zero(kvp.value[]);
+                kvp.value.clear();
+            }
             if (kvp.value.empty)
                 continue;
             g_secret_text.append(kvp.key[], ':');
@@ -756,7 +756,7 @@ static if (has!"fs")
         }
         if (!start_secret_io(&g_secret_events.written))
             return secret_store_failed(InternalResult.no_memory);
-        g_secret_io.sole = g_secret_store_dropped;
+        g_secret_io.sole = drop_unused;
         save_config_revision(*g_secret_io, secret_store_file, g_secret_text[]);
     }
 
@@ -1077,7 +1077,7 @@ package void test_dropping_passwords()
                 save_config_revision(revisions, other_file, "listed");
             process_file_completions(() => !revisions.pending);
             Faults.deny_relist = false;
-            assert(revisions.result && revisions.leftover && !!loads == (revisions.data !is null));
+            assert(revisions.result && !!loads == (revisions.data !is null));
             free(revisions.data);
         }
         revisions.sole = false;
