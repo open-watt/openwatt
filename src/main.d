@@ -309,10 +309,22 @@ nothrow @nogc:
     }
 
 private:
+    // What a RouterBOARD's jacks are and what they do first, for the way the build drives its switch.
+    static if (__traits(compiles, import("ports.conf")))
+    {
+        enum ports_conf = import("ports.conf");
+        enum network_conf = import("network.conf");
+    }
+    else
+    {
+        enum ports_conf = "";
+        enum network_conf = "";
+    }
+
     version (HapAc2)
-        static immutable system_conf = import("system.conf") ~ (has!"wifi_radio" ? "\n" ~ import("radios.conf") : "");
+        static immutable system_conf = import("system.conf") ~ ports_conf ~ (has!"wifi_radio" ? "\n" ~ import("radios.conf") : "");
     else version (ImportSystemConf)
-        static immutable system_conf = import("system.conf");
+        static immutable system_conf = import("system.conf") ~ ports_conf;
     else
         enum system_conf = "";
 
@@ -320,9 +332,9 @@ private:
     else version (BL618) enum bringup_available = has!"wifi_ap" && has!"inet" && has!"dhcp_server";
     else enum bringup_available = true;
     version (HapAc2)
-        static immutable default_conf = import("default.conf") ~ (has!"wifi_ap" && has!"bridge" ? "\n" ~ import("lan.conf") : "");
+        static immutable default_conf = import("default.conf") ~ network_conf ~ (has!"wifi_ap" && has!"bridge" ? "\n" ~ import("lan.conf") : "");
     else static if (bringup_available && __traits(compiles, import("default.conf")))
-        static immutable default_conf = import("default.conf");
+        static immutable default_conf = import("default.conf") ~ network_conf;
     else
         enum default_conf = "";
 

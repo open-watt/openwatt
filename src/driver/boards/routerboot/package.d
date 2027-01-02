@@ -26,6 +26,9 @@ version (routerboot)
     bool board_port_mac(ubyte controller, ubyte port, ref ubyte[6] address)
     {
         import urt.driver.ethernet : eth_ports;
+        // The CPU's port of a switch takes the board's first address.
+        if (controller == 0 && port == eth_ports(0))
+            port = 0;
         version (MT7621)
             enum sfp = true;
         else
