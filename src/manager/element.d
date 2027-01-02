@@ -350,42 +350,44 @@ nothrow @nogc:
     {
         assert(format.valid, "element has no data format");
         static if (is(immutable T == immutable Variant))
-            update_typed_series(v, timestamp, who);
+            try_set(v, timestamp, who);
         else
             write_sample(v, timestamp, who);
     }
 
+    // false only when an allocation kept the record out of history, so writing it again may succeed
     pragma(inline, true)
-    void write_sample(T)(T v, SysTime t = getSysTime(), Subscriber who = null)
+    bool write_sample(T)(T v, SysTime t = getSysTime(), Subscriber who = null)
     {
         static if (is(T == String))
-            store_sample(v.move, t, who);
+            return store_sample(v.move, t, who);
         else static if (is(T : const(char)[]))
-            store_sample(v, t, who);
+            return store_sample(v, t, who);
         else static if (is(Unqual!T == Quantity!(N, scale), N, ScaledUnit scale))
-            write_scalar(Scalar.of(v), value_type_of!N, v.unit, t, who);
+            return write_scalar(Scalar.of(v), value_type_of!N, v.unit, t, who);
         else static if (__traits(compiles, ValueType(scalar_type!T)))
-            write_scalar(Scalar.of(v), scalar_type!T, ScaledUnit(), t, who);
+            return write_scalar(Scalar.of(v), scalar_type!T, ScaledUnit(), t, who);
         else
         {
             Variant boxed = Variant(v);
-            update_typed_series(boxed, t, who);
+            const(char)[] error;
+            return update_typed_series(boxed, t, who, error);
         }
     }
 
-    private void write_scalar(Scalar s, ValueType type, ScaledUnit unit, SysTime t, Subscriber who)
+    private bool write_scalar(Scalar s, ValueType type, ScaledUnit unit, SysTime t, Subscriber who)
     {
         const(DataFormat)* f = data_format;
         bool same_unit = f.desc == DataFormat.Desc.quantity ? f.unit == unit : unit == ScaledUnit();
         if (type == f.type && same_unit)
         {
             debug assert(f.count == 1, "a single typed value must describe one record");
-            store_scalar(s, t, who);
-            return;
+            return store_scalar(s, t, who);
         }
         DataFormat src = DataFormat(type, SeriesKind.held, unit);
         Variant boxed = box_record(s.raw.ptr, src);
-        update_typed_series(boxed, t, who);
+        const(char)[] error;
+        return update_typed_series(boxed, t, who, error);
     }
 
     void write_record(const(void)[] record, SysTime t = getSysTime(), Subscriber who = null)
@@ -393,32 +395,37 @@ nothrow @nogc:
         store_record(record, t, who);
     }
 
-    // TB selects the timebase: SysTime wall timestamps, or ulong ticks in the format's clock domain
-    void write_samples(T, TB)(const(T)[] samples, const(TB)[] times, Subscriber who = null)
+    // TB selects the timebase: SysTime wall timestamps, or ulong ticks in the format's clock domain.
+    // Returns how many records were dealt with, always a prefix: do not send those again. A record the element can never hold
+    // (a text too large, a value that does not convert) is dropped and counts. Fewer than given means an allocation failed, and
+    // the rest may be written again. The value, last_update and the subscribers' update cover what was stored, except that a
+    // scalar write history took none of is still published whole: the live value outranks its history.
+    // Text and converted samples are each a write of their own.
+    size_t write_samples(T, TB)(const(T)[] samples, const(TB)[] times, Subscriber who = null)
         if (is(immutable TB == immutable SysTime) || is(immutable TB == immutable ulong))
     {
         enum wall = is(immutable TB == immutable SysTime);
         static if (is(T == String) || is(T : const(char)[]))
         {
             static assert(wall, "text samples cannot use device ticks");
-            store_samples(samples, times, who);
+            return store_samples(samples, times, who);
         }
         else
         {
             static assert(is(typeof(value_type_of!T)));
             if (value_type_of!T == data_format.type)
-                store_samples(samples, times, who);
-            else
+                return store_samples(samples, times, who);
+            debug assert(samples.length == times.length);
+            foreach (i, sample; samples)
             {
-                debug assert(samples.length == times.length);
-                foreach (i, sample; samples)
-                {
-                    static if (wall)
-                        write_sample(sample, times[i], who);
-                    else
-                        write_sample(sample, data_format.clock.to_wall(times[i]), who);
-                }
+                static if (wall)
+                    SysTime t = times[i];
+                else
+                    SysTime t = data_format.clock.to_wall(times[i]);
+                if (!write_sample(sample, t, who))
+                    return i;
             }
+            return samples.length;
         }
     }
 
@@ -429,9 +436,11 @@ nothrow @nogc:
             return;     // already unknown, since _last_update
         if (has_value && !_history && _sync_peers)
             create_sync_store();    // before _last_update moves: it seeds record 0 with the value's own time
+        // _last_update may trail last_update once the clock steps back; the gap follows the value's own time
+        if (t > _last_update)
+            _last_update = t;
         if (t > last_update)
             last_update = t;
-        _last_update = last_update;
         if (!has_value)
             return;     // never had a value: now unknown since t
         if (_history)
@@ -445,7 +454,8 @@ nothrow @nogc:
         update.element = &this;
         update.who = who;
         update.event = SeriesEvent.gap;
-        update.timestamp = _last_update;
+        if (!gap_before(record_count, update.timestamp))
+            update.timestamp = _last_update;
         submit(update, false);
     }
 
@@ -472,7 +482,9 @@ nothrow @nogc:
     const(char)[] try_set(ref const Variant v, SysTime timestamp = getSysTime(), Subscriber who = null)
     {
         assert(format.valid, "element has no data format");
-        return update_typed_series(v, timestamp, who);
+        const(char)[] error;
+        update_typed_series(v, timestamp, who, error);
+        return error;
     }
 
     void force_update(SysTime timestamp)
@@ -595,33 +607,33 @@ public:
         return held ? held[0 .. data_format.stride] : null;
     }
 
-    void store_sample(T)(T v, SysTime t = getSysTime(), Subscriber who = null)
+    bool store_sample(T)(T v, SysTime t = getSysTime(), Subscriber who = null)
     {
         static if (is(T == String))
-            write_text_sample(v[], t, who, v);
+            return write_text_sample(v[], t, who, v);
         else static if (is(T : const(char)[]))
-            write_text_sample(v, t, who);
+            return write_text_sample(v, t, who);
         else
         {
             debug assert(scalar_type!T == data_format.type);
             debug assert(data_format.count == 1, "a single typed value must describe one record");
             Scalar s = Scalar.of(v);
-            store_record(s.raw[0 .. data_format.stride], t, who);
+            return store_record(s.raw[0 .. data_format.stride], t, who);
         }
     }
 
     // untyped path for callers holding a record in a runtime-known DataFormat
-    void store_scalar(ref const Scalar s, SysTime t = getSysTime(), Subscriber who = null)
+    bool store_scalar(ref const Scalar s, SysTime t = getSysTime(), Subscriber who = null)
     {
         debug assert(data_format.is_scalar);
         if (held_repeat(s.raw == _latest.raw, t))
-            return;
+            return true;
         SysTime[1] time = t;
         SampleUpdate update = SampleUpdate(&this, s.raw[0 .. data_format.stride], time[], null, who);
-        commit_update(update, false);
+        return commit_update(update, false) != 0;
     }
 
-    void store_record(const(void)[] record, SysTime t = getSysTime(), Subscriber who = null)
+    bool store_record(const(void)[] record, SysTime t = getSysTime(), Subscriber who = null)
     {
         debug assert(record.length == data_format.stride);
         if (data_format.is_scalar)
@@ -630,20 +642,20 @@ public:
             s.u = 0;
             s.raw[0 .. data_format.stride] = cast(const(ubyte)[])record;
             if (held_repeat(s.raw == _latest.raw, t))
-                return;
+                return true;
         }
         else
         {
             assert(data_format.is_wide, "dynamic and non-pod records need their own entry");
             if (held_repeat(tail_equals(record), t))
-                return;
+                return true;
         }
         SysTime[1] time = t;
         SampleUpdate update = SampleUpdate(&this, record, time[], null, who);
-        commit_update(update, false);
+        return commit_update(update, false) != 0;
     }
 
-    void store_samples(T, TB)(const(T)[] samples, const(TB)[] times, Subscriber who = null)
+    size_t store_samples(T, TB)(const(T)[] samples, const(TB)[] times, Subscriber who = null)
         if (is(immutable TB == immutable SysTime) || is(immutable TB == immutable ulong))
     {
         static if (is(T == String) || is(T : const(char)[]))
@@ -651,21 +663,19 @@ public:
             static assert(is(immutable TB == immutable SysTime), "text samples cannot use device ticks");
             debug assert(samples.length == times.length);
             foreach (i, ref sample; samples)
-            {
-                static if (is(T == String))
-                    store_sample(sample[], times[i], who);
-                else
-                    store_sample(sample, times[i], who);
-            }
+                if (!write_text_sample(sample[], times[i], who))
+                    return i;
+            return samples.length;
         }
         else
         {
             check_sample_type!T(samples.length, times.length);
-            store_records((cast(const(void)*)samples.ptr)[0 .. samples.length * T.sizeof], times, who);
+            return store_records((cast(const(void)*)samples.ptr)[0 .. samples.length * T.sizeof], times, who);
         }
     }
 
-    void store_records(TB)(const(void)[] records, const(TB)[] times, Subscriber who = null)
+    // write_samples for untyped records, under the same contract
+    size_t store_records(TB)(const(void)[] records, const(TB)[] times, Subscriber who = null)
         if (is(immutable TB == immutable SysTime) || is(immutable TB == immutable ulong))
     {
         enum wall = is(immutable TB == immutable SysTime);
@@ -678,13 +688,13 @@ public:
             debug assert(data_format.uses_device_ticks);
         }
         if (times.length == 0)
-            return;
+            return 0;
         debug assert(records.length == times.length * data_format.stride);
         static if (wall)
             SampleUpdate update = SampleUpdate(&this, records, times, null, who);
         else
             SampleUpdate update = SampleUpdate(&this, records, null, times, who);
-        commit_update(update, true);
+        return commit_update(update, true);
     }
 
     // TODO: rethink regular writes: data might follow the last record, or a gap may need synthesising.
@@ -725,8 +735,7 @@ public:
         Bucket* b = _history.find_by_index(index - 1);
         if (!b || !b.ended || index != b.first_index + b.count)
             return false;
-        const(DataFormat)* f = format_info(b.format);
-        start = f.clock ? f.clock.to_wall(b.end_tick) : b.last_time;
+        start = b.last_time;
         return true;
     }
 
@@ -804,35 +813,39 @@ public:
         return _history.read(format, from_index, max_records);
     }
 
-    // a held series' record holding at t (its first if t precedes them all), an event series' first at or after t; ulong.max = nothing retained
+    // Where a reader of t onwards starts, though times may step back: at the first record at or after t. A held series
+    // instead answers the record before it, unless that one is at t: then the last of the run at t, the value that held.
+    // ulong.max = nothing retained
     ulong index_for_time(SysTime t)
     {
         if (!_history || !_history.buckets.length)
             return ulong.max;
-        size_t lo = 0, hi = _history.buckets.length;
-        while (lo < hi)
+        ulong at = _history.head;
+        foreach (b; _history.buckets[])
         {
-            size_t mid = (lo + hi) / 2;
-            if (_history.buckets[mid].first_time <= t)
-                lo = mid + 1;
-            else
-                hi = mid;
-        }
-        ulong first = _history.buckets[lo ? lo - 1 : 0].first_index;
-        bool held = data_format.kind != SeriesKind.point;
-        ulong at = first;
-        Cursor c = open_series_cursor(first);
-        for (RecordBlock blk = c.next(256); blk.count; blk = c.next(256))
-        {
-            uint i;
-            while (i < blk.count && (held ? blk.time(i) <= t : blk.time(i) < t))
-                ++i;
-            at = blk.first_index + i;
-            if (i < blk.count)
+            if (b.last_time >= t)
+            {
+                at = b.first_index;
                 break;
+            }
+        }
+        bool held = data_format.kind != SeriesKind.point;
+        bool reached;
+        Cursor c = open_series_cursor(at);
+        scan: for (RecordBlock blk = c.next(256); blk.count; blk = c.next(256))
+        {
+            at = blk.first_index;
+            foreach (i; 0 .. blk.count)
+            {
+                SysTime time = blk.time(i);
+                if (time < t ? reached : time > t || !held)
+                    break scan;
+                reached = time == t;
+                ++at;
+            }
         }
         close_series_cursor(c);
-        return held && at > first ? at - 1 : at;
+        return held && at > _history.first_index ? at - 1 : at;
     }
 
     Cursor open_series_cursor(ulong from_index = ulong.max, bool pin = false)
@@ -1037,14 +1050,15 @@ private:
         return null;
     }
 
-    const(char)[] update_typed_series(ref const Variant v, SysTime timestamp, Subscriber who)
+    // returns as write_sample does; a value the element cannot hold sets `error`, and trying it again would not help
+    bool update_typed_series(ref const Variant v, SysTime timestamp, Subscriber who, out const(char)[] error)
     {
         if (data_format.is_text)
         {
-            if (!v.isString)
-                return "incompatible value";
-            store_sample(v.asString(), timestamp, who);
-            return null;
+            if (v.isString)
+                return store_sample(v.asString(), timestamp, who);
+            error = "incompatible value";
+            return true;
         }
         if (data_format.is_wide)
         {
@@ -1052,18 +1066,16 @@ private:
             {
                 const(void)[] b = v.asBuffer;
                 if (b.length == data_format.stride)
-                {
-                    store_record(b, timestamp, who);
-                    return null;
-                }
+                    return store_record(b, timestamp, who);
             }
-            return "incompatible value";
+            error = "incompatible value";
+            return true;
         }
         Scalar s;
-        if (const(char)[] error = unbox_scalar_checked(v, *data_format, s))
-            return error;
-        store_record(s.raw[0 .. data_format.stride], timestamp, who);
-        return null;
+        error = unbox_scalar_checked(v, *data_format, s);
+        if (error)
+            return true;
+        return store_record(s.raw[0 .. data_format.stride], timestamp, who);
     }
 
     // Boxed values only serve subscriber payloads; unwatched elements never box.
@@ -1113,60 +1125,77 @@ private:
         return tail && cast(const(ubyte)[])tail == cast(const(ubyte)[])record;
     }
 
-    void commit_update(ref SampleUpdate update, bool batch)
+    size_t commit_update(ref SampleUpdate update, bool batch)
     {
         debug assert(update.element is &this);
         debug assert(update.count != 0);
         debug assert(data_format.is_scalar || data_format.is_wide, "managed records require typed sample handling");
         prepare_before(update);
-        if (!apply(update))
-            return;
+        size_t stored = apply(update);
+        if (!stored && data_format.is_wide)    // the store holds the only copy of a wide value
+            return 0;
         prepare_after(update);
         submit(update, batch);
+        return stored;
     }
 
-    bool apply(ref SampleUpdate update)
+    // cuts the update to the records history took
+    size_t apply(ref SampleUpdate update)
     {
         if (!_history && _sync_peers)
             create_sync_store();
+
+        size_t stored = update.times.length ? append(update.records, update.times) : append(update.records, update.ticks);
+        if (stored < update.count)
+        {
+            writeWarning("series records dropped (allocation failed): element '", id, "'");
+            if (stored)
+            {
+                update.records = update.records[0 .. stored * data_format.stride];
+                if (update.times.length)
+                    update.times = update.times[0 .. stored];
+                else
+                    update.ticks = update.ticks[0 .. stored];
+            }
+            else if (data_format.is_wide)
+                return 0;
+            else
+            {
+                _status |= Flags.unrecorded;
+                mark_dirty();
+            }
+        }
+
+        const(ubyte)[] newest = (cast(const(ubyte)[])update.records)[$ - data_format.stride .. $];
         if (data_format.is_scalar)
         {
             _latest.u = 0;
-            _latest.raw[0 .. data_format.stride] = (cast(const(ubyte)[])update.records)[$ - data_format.stride .. $];
+            _latest.raw[0 .. data_format.stride] = newest;
         }
         else if (!_history)
         {
             // no history: the newest record overwrites the register buffer in place, so a value
             // rewritten forever (a display buffer, a key) neither appends nor reallocates
-            set_wide_register((cast(const(ubyte)[])update.records)[$ - data_format.stride .. $]);
-        }
-
-        bool recorded = update.times.length ? append(update.records, update.times) : append(update.records, update.ticks);
-        if (!recorded)
-        {
-            writeWarning("series record dropped (allocation failed): element '", id, "'");
-            if (data_format.is_wide)    // the store held the only copy of a wide value
-                return false;
-            _status |= Flags.unrecorded;
-            mark_dirty();
+            set_wide_register(newest);
         }
         _status &= ~Flags.unset;
         _last_update = update.times.length ? update.times[$-1] : data_format.clock.to_wall(update.ticks[$-1]);
-        return true;
+        return stored;
     }
 
     // `handle` is the caller's String when it has one: with no store the register keeps it
     // rather than copying, which is what makes a profile literal cost nothing at all
-    void write_text_sample(const(char)[] v, SysTime t, Subscriber who, String handle = String())
+    // returns as write_sample does: a text too large for any bucket is refused for good, so true
+    bool write_text_sample(const(char)[] v, SysTime t, Subscriber who, String handle = String())
     {
         debug assert(data_format.is_text);
         if (v.length > MaxStringLen || heap_entry_bytes(v.length) > text_heap_limit)
         {
             writeWarning("text sample refused (exceeds the bucket heap): element '", id, "'");
-            return;
+            return true;
         }
         if (held_repeat(text_value() == v, t))
-            return;
+            return true;
         Variant previous;
         if (has_subscribers)
             previous = record_value();
@@ -1179,7 +1208,7 @@ private:
             if (!append_text(v, unix_time_ns(t) / 1000))
             {
                 writeWarning("text sample dropped (allocation failed): element '", id, "'");
-                return;
+                return false;
             }
         }
         else
@@ -1197,6 +1226,7 @@ private:
         update.previous_timestamp = previous_timestamp;
         prepare_after(update);
         submit(update, false);
+        return true;
     }
 
     // A non-scalar element with no store keeps its latest value in the record register instead:
@@ -1273,7 +1303,7 @@ private:
         (cast(ushort*)b.samples)[b.count] = cast(ushort)entry;
         b.offsets[b.count] = cast(uint)(tick - b.first_tick);
         ++b.count;
-        b.end_tick = tick;
+        b.end_at(tick);
 
         ++h.head;
         if (text_register().length)
@@ -1327,37 +1357,55 @@ private:
         return offset;
     }
 
-    // TB selects the timebase: SysTime wall timestamps, or ulong ticks in the format's clock domain
-    bool append(TB)(const(void)[] samples, const(TB)[] times)
+    // TB selects the timebase: SysTime wall timestamps, or ulong ticks in the format's clock domain;
+    // returns how many records landed, always a prefix
+    size_t append(TB)(const(void)[] samples, const(TB)[] times)
         if (is(immutable TB == immutable SysTime) || is(immutable TB == immutable ulong))
     {
         import urt.mem : alloca;
 
         enum wall = is(immutable TB == immutable SysTime);
-        uint[] ts;
-        if (times.length <= 512)
-            ts = (cast(uint*)alloca(times.length * uint.sizeof))[0 .. times.length];
-        else
-            ts = cast(uint[])alloc(times.length * uint.sizeof, uint.sizeof, MemFlags.fastest);
-        scope(exit) { if (times.length > 512) free(ts); }
+        enum max_block = 512;
+        size_t limit = times.length < max_block ? times.length : max_block;
+        uint[] ts = (cast(uint*)alloca(limit * uint.sizeof))[0 .. limit];
 
-        static if (wall)
-            ulong t0 = unix_time_ns(times[0]) / 1000;
-        else
-            ulong t0 = times[0];
-        foreach (i, t; times)
+        static ulong tick(TB t)
         {
             static if (wall)
-                ts[i] = cast(uint)(unix_time_ns(t) / 1000 - t0);
+                return unix_time_ns(t) / 1000;
             else
-                ts[i] = cast(uint)(t - t0);
+                return t;
         }
-        return append_block(samples, t0, ts);
+
+        // a block ends where a time precedes its first or outruns the uint offsets
+        size_t stride = data_format.stride;
+        size_t stored;
+        while (stored < times.length)
+        {
+            const(TB)[] rest = times[stored .. $];
+            ulong t0 = tick(rest[0]);
+            uint span;
+            ts[0] = 0;
+            size_t n = 1;
+            for (; n < rest.length && n < max_block; ++n)
+            {
+                ulong offset = tick(rest[n]) - t0;
+                if (offset > uint.max)
+                    break;
+                ts[n] = cast(uint)offset;
+                if (ts[n] > span)
+                    span = ts[n];
+            }
+            if (!append_block(samples[stored * stride .. (stored + n) * stride], t0, span, ts[0 .. n]))
+                break;
+            stored += n;
+        }
+        return stored;
     }
 
-    // t0 is the batch base tick, ts the batch-relative offsets; empty ts = regular series,
+    // t0 is the block's base and earliest tick, ts the offsets from it, span the largest of them; empty ts = regular series,
     // where the record index is the offset
-    bool append_block(const(void)[] samples, ulong t0, const(uint)[] ts)
+    bool append_block(const(void)[] samples, ulong t0, uint span, const(uint)[] ts)
     {
         ubyte stride = data_format.stride;
         uint n = cast(uint)(samples.length / stride);
@@ -1365,7 +1413,7 @@ private:
 
         if (_history)
         {
-            Bucket* b = writable_bucket(n, t0, t0 + (ts.length ? ts[$-1] : 0));
+            Bucket* b = writable_bucket(n, t0, t0 + span);
             if (!b)
                 return false;
             (cast(ubyte*)b.samples)[b.count*stride .. (b.count + n)*stride] = cast(const(ubyte)[])samples[];
@@ -1378,7 +1426,7 @@ private:
                     b.offsets[b.count + i] = base + (ts.length ? ts[i] : i);
             }
             b.count += n;
-            b.end_tick = b.first_tick + (b.offsets ? b.offsets[b.count - 1] : b.count - 1);
+            b.end_at(t0 + span);
 
             _history.head += n;
             if (data_format.is_wide && wide_register())
@@ -1398,7 +1446,7 @@ private:
         Bucket* tail = _history.buckets.length ? _history.buckets[$-1] : null;
         // roll when the new block's offset from this bucket's base would exceed the uint offset field:
         // a slow stream spanning >~71 min at 1 MHz, or a base discontinuity that would underflow it
-        bool overflow = tail && tail.offsets && tail.count && max_tick - tail.first_tick > uint.max;
+        bool overflow = tail && tail.offsets && tail.count && (next_tick < tail.first_tick || max_tick - tail.first_tick > uint.max);
         bool format_changed = tail && tail.format != format;
         if (tail && !(tail.ended || overflow || format_changed))
         {
@@ -1471,6 +1519,8 @@ private:
         ulong min_age_ticks = h.min_age ? to_ticks(h.min_age) : 0;
         ulong max_age_ticks = h.max_age ? to_ticks(h.max_age) : 0;
         ulong floor = h.pin_floor;
+        ulong newest = h.buckets[$-1].last_tick;
+        Bucket* step;
         for (size_t i = 0; i + 1 < h.buckets.length; )
         {
             Bucket* front = h.buckets[i];
@@ -1482,9 +1532,22 @@ private:
             }
             if (!front.sealed)
                 break;
-            ulong newest = h.buckets[$-1].last_tick;
+            ulong end = front.last_tick;
+            if (end > newest && (h.min_age || h.max_age))
+            {
+                // the clock stepped back past this bucket: it ages from the start of the first bucket after the last such one
+                if (!step)
+                {
+                    size_t n = h.buckets.length;
+                    do
+                        step = h.buckets[--n];
+                    while (h.buckets[n - 1].last_tick <= newest);
+                }
+                end = step.first_tick;
+            }
+            ulong age = newest - end;
             bool forced = (h.max_records && h.head - front.first_index > h.max_records)
-                       || (max_age_ticks && newest - front.last_tick > max_age_ticks);
+                       || (max_age_ticks && age > max_age_ticks);
             if (!forced)
             {
                 // with no floor a bucket goes once every pin is past the record after it, keeping a pin's unsent gap
@@ -1494,7 +1557,7 @@ private:
                     break;
                 if (h.min_records && h.head - front.first_index - front.count < h.min_records)
                     break;
-                if (min_age_ticks && newest - front.last_tick <= min_age_ticks)
+                if (min_age_ticks && age <= min_age_ticks)
                     break;
             }
             if (flushed)
@@ -1916,11 +1979,32 @@ private final class UpdateCounter
 {
 nothrow @nogc:
 
-    uint calls;
+    uint calls, records;
+    SysTime time;
 
-    void receive(ref const SampleUpdate)
+    void receive(ref const SampleUpdate update)
     {
         ++calls;
+        time = update.timestamp;
+        records = update.count;
+    }
+}
+
+version (unittest)
+private final class WriteBack
+{
+nothrow @nogc:
+
+    Element* element;
+    double trigger;
+    double reply;
+    SysTime reply_time;
+    bool stored;
+
+    void receive(ref const SampleUpdate update)
+    {
+        if (element.latest_record.f64_ == trigger)
+            stored = element.write_sample(reply, reply_time, &receive);
     }
 }
 
@@ -2122,6 +2206,110 @@ unittest
     assert(b.count == 3 && b.ts !is null && b.time(2) == from_unix_time_ns(13_000_000));
     e.close_series_cursor(c);
 
+    // one batch whose times outrun a bucket's offsets rolls between them, and still arrives as one update
+    Element sparse;
+    sparse.format = register_format(f64_held);
+    sparse.ensure_history();
+    SysTime[4] far = [from_unix_time_ns(1_000_000), from_unix_time_ns(7_200_000_000_000), from_unix_time_ns(7_201_000_000_000), from_unix_time_ns(90_000_000_000_000)];
+    double[4] far_vals = [1.0, 2.0, 3.0, 4.0];
+    UpdateCounter arrivals = alloc!UpdateCounter();
+    sparse.subscribe(&arrivals.receive);
+    sparse.write_samples(far_vals[], far[]);
+    assert(arrivals.calls == 1 && sparse.record_count == 4 && sparse.latest_record.f64_ == 4.0);
+    foreach (i; 0 .. 4)
+    {
+        RecordBlock far_block = sparse.read_records(i, 1);
+        assert(far_block.time(0) == far[i] && far_block.get!double(0) == far_vals[i]);
+    }
+    sparse.teardown();
+
+    static SysTime us(ulong t)
+        => from_unix_time_ns(t * 1000);
+
+    // every record of a batch must fit the open bucket's offsets, not only the last
+    static immutable ulong[3][2] strays = [[11, 4_294_967_306, 12], [90, 110, 95]];
+    static immutable ulong[2] bases = [10, 100];
+    foreach (i, ref stray; strays)
+    {
+        Element joined;
+        joined.format = register_format(f64_held);
+        joined.ensure_history();
+        joined.write_sample(0.0, us(bases[i]));
+        SysTime[3] stray_times = [us(stray[0]), us(stray[1]), us(stray[2])];
+        joined.write_samples(far_vals[0 .. 3], stray_times[]);
+        assert(joined.record_count == 4 && joined.bucket_count == 2);
+        foreach (j; 0 .. 3)
+            assert(joined.read_records(j + 1, 1).time(0) == stray_times[j]);
+        joined.teardown();
+    }
+
+    // finding a time where times step back, in one bucket or across them, written singly or as one batch
+    static immutable ulong[4][3] walks = [[100, 90, 110, 120], [90, 110, 95, 80], [100, 100, 100, 130]];
+    static immutable ulong[7] sought = [80, 90, 95, 100, 105, 110, 200];
+    static immutable ulong[7][3] held_at = [[0, 0, 0, 0, 1, 2, 3], [0, 0, 0, 0, 0, 1, 3], [0, 0, 0, 2, 2, 2, 3]];
+    static immutable ulong[7][3] point_at = [[0, 0, 0, 0, 2, 2, 4], [0, 0, 1, 1, 1, 1, 4], [0, 0, 0, 0, 3, 3, 4]];
+    static immutable DataFormat f64_point = DataFormat(ValueType.f64, SeriesKind.point);
+    foreach (w, ref walk; walks)
+    {
+        foreach (way; 0 .. 4)
+        {
+            Element back;
+            back.format = register_format(way & 1 ? f64_point : f64_held);
+            back.ensure_history();
+            SysTime[4] walk_times = [us(walk[0]), us(walk[1]), us(walk[2]), us(walk[3])];
+            if (way & 2)
+                back.write_samples(far_vals[], walk_times[]);
+            else foreach (i; 0 .. 4)
+                back.write_sample(far_vals[i], walk_times[i]);
+            foreach (i, t; sought)
+                assert(back.index_for_time(us(t)) == (way & 1 ? point_at : held_at)[w][i]);
+            back.teardown();
+        }
+    }
+
+    // a device clock's ticks are not wall time, so its buckets are sought by where the clock puts them
+    ClockDomain* sought_clock = alloc!ClockDomain();
+    sought_clock.nominal_rate = 1_000_000;
+    sought_clock.add_anchor(0, us(1_000_000_000));
+    DataFormat clocked_fmt = DataFormat(ValueType.f64, SeriesKind.sampled);
+    clocked_fmt.clock = sought_clock;
+    Element clocked;
+    clocked.format = register_format(clocked_fmt);
+    clocked.ensure_history();
+    foreach (i; 0 .. 3)
+    {
+        ulong[1] tick = i;
+        clocked.write_samples(far_vals[i .. i + 1], tick[]);
+        clocked._history.seal(clocked._history.buckets[$-1]);
+    }
+    assert(clocked.bucket_count == 3);
+    foreach (i; 0 .. 3)
+        assert(clocked.index_for_time(us(1_000_000_000 + i)) == i);
+    clocked.teardown();
+
+    // a batch longer than one block
+    Element lengthy;
+    lengthy.format = register_format(f64_held);
+    lengthy.ensure_history();
+    double[1100] long_vals = void;
+    SysTime[1100] long_times = void;
+    foreach (i; 0 .. 1100)
+    {
+        long_vals[i] = i;
+        long_times[i] = us(i + 1);
+    }
+    arrivals.calls = 0;
+    lengthy.subscribe(&arrivals.receive);
+    lengthy.write_samples(long_vals[], long_times[]);
+    assert(arrivals.calls == 1 && lengthy.record_count == 1100);
+    foreach (i; 0 .. 1100)
+    {
+        RecordBlock at = lengthy.read_records(i, 1);
+        assert(at.get!double(0) == i && at.time(0) == long_times[i]);
+    }
+    lengthy.teardown();
+    free(arrivals);
+
     // untyped record write: same flow as write_sample(), format known only at runtime
     double rv = 7.0;
     e.write_record((cast(const(void)*)&rv)[0 .. 8], from_unix_time_ns(14_000_000));
@@ -2308,6 +2496,67 @@ unittest
     a.write_sample(9.0, from_unix_time_ns(3_000_000_000L));
     assert(a._history.first_index == 3);
     a.teardown();
+
+    // a step back adds to no bucket's age, once, twice or recovered: one left ahead ages from the bucket after the last such
+    static immutable ushort[6][3] seconds_at = [[500, 501, 100, 105, 110, 112], [790, 200, 800, 300, 310, 312], [500, 100, 105, 505, 510, 511]];
+    static immutable ubyte[3] kept_at_last = [3, 4, 3];
+    foreach (run, ref times_at; seconds_at)
+    {
+        foreach (ceiling; [false, true])
+        {
+            Element stepped;
+            stepped.format = register_format(f64_held);
+            if (ceiling)
+                stepped.retention(1000.seconds, 10.seconds);
+            else
+                stepped.retention(10.seconds);
+            foreach (i, at; times_at)
+            {
+                SysTime t = from_unix_time_ns(at * 1_000_000_000L);
+                stepped.write_sample(double(i), t);
+                assert(stepped._history.first_index == (i == 5 ? kept_at_last[run] : 0));
+                if (at != 200)  // 200 and 800 share a bucket
+                    stepped.invalidate(t);
+            }
+            stepped.teardown();
+        }
+    }
+
+    // steps back inside the open bucket leave its end at its latest time, so they age nothing either
+    static immutable ushort[7] open_at = [790, 200, 800, 300, 700, 250, 801];
+    Element reopened;
+    reopened.format = register_format(f64_held);
+    reopened.retention(1000.seconds, 10.seconds);
+    foreach (i, at; open_at)
+    {
+        SysTime t = from_unix_time_ns(at * 1_000_000_000L);
+        reopened.write_sample(double(i), t);
+        assert(reopened._history.first_index == (i == 6 ? 1 : 0));
+        if (i == 0)
+            reopened.invalidate(t);
+    }
+    assert(reopened.bucket_count == 1);
+    reopened.teardown();
+
+    // a gap's event carries the time its history has, whether the step back rolled a bucket or stayed inside one
+    static immutable ushort[2] before_step = [500, 50];
+    UpdateCounter gaps = alloc!UpdateCounter();
+    foreach (first; before_step)
+    {
+        Element ending;
+        ending.format = register_format(f64_held);
+        ending.ensure_history();
+        ending.subscribe(&gaps.receive);
+        ending.write_sample(1.0, from_unix_time_ns(first * 1_000_000_000L));
+        ending.write_sample(2.0, from_unix_time_ns(500_000_000_000));
+        ending.write_sample(3.0, from_unix_time_ns(100_000_000_000));
+        ending.invalidate(from_unix_time_ns(105_000_000_000));
+        SysTime gap_at;
+        assert(ending.gap_before(3, gap_at) && gap_at == from_unix_time_ns(first == 500 ? 105_000_000_000 : 500_000_000_000));
+        assert(gaps.time == gap_at && ending.last_update == from_unix_time_ns(500_000_000_000));
+        ending.teardown();
+    }
+    free(gaps);
 
     // wide records: fixed vectors don't fit the Scalar register. With no history the register
     // owns one buffer that every write overwrites in place, so a value rewritten forever
@@ -2599,6 +2848,105 @@ unittest
         assert(fs.record_count == 2 && fs.last_update == from_unix_time_ns(4_000));
         fs.teardown();
 
+        // a scalar batch cut short is an update of the records that landed, and writing the rest stores each once
+        Element fb;
+        fb.format = register_format(f64_held_ft);
+        fb.ensure_history();
+        fb.write_sample(0.0, from_unix_time_ns(1_000));
+        UpdateCounter cut_counter = alloc!UpdateCounter();
+        fb.subscribe(&cut_counter.receive);
+        double[3] cut_vals = [1.0, 2.0, 3.0];
+        SysTime[3] cut_at = [from_unix_time_ns(2_000), from_unix_time_ns(3_000), from_unix_time_ns(7_200_000_000_000)];
+        g_fail_bucket_alloc = true;
+        assert(fb.write_samples(cut_vals[], cut_at[]) == 2);
+        assert(cut_counter.calls == 1 && cut_counter.records == 2);
+        assert(fb.latest_record.f64_ == 2.0 && fb.last_update == cut_at[1] && fb.record_count == 3);
+        assert(fb.write_samples(cut_vals[2 .. 3], cut_at[2 .. 3]) == 0);
+        assert(fb.latest_record.f64_ == 3.0 && fb.last_update == cut_at[2] && fb.record_count == 3);
+        g_fail_bucket_alloc = false;
+        assert(fb.write_samples(cut_vals[2 .. 3], cut_at[2 .. 3]) == 1 && fb.record_count == 4);
+        foreach (i; 0 .. 3)
+            assert(fb.read_records(i + 1, 1).get!double(0) == cut_vals[i] && fb.read_records(i + 1, 1).time(0) == cut_at[i]);
+
+        // likewise where each sample converts
+        int[2] whole = [4, 5];
+        SysTime[2] whole_at = [from_unix_time_ns(7_201_000_000_000), from_unix_time_ns(90_000_000_000_000)];
+        g_fail_bucket_alloc = true;
+        assert(fb.write_samples(whole[], whole_at[]) == 1);
+        g_fail_bucket_alloc = false;
+        assert(fb.write_samples(whole[1 .. 2], whole_at[1 .. 2]) == 1 && fb.record_count == 6);
+        assert(fb.read_records(4, 1).get!double(0) == 4.0 && fb.read_records(5, 1).get!double(0) == 5.0);
+        fb.teardown();
+        free(cut_counter);
+
+        // a subscriber's own write, landing while the sample it answers did not, leaves that sample to be retried
+        Element fr;
+        fr.format = register_format(f64_held_ft);
+        fr.ensure_history();
+        WriteBack echo = alloc!WriteBack();
+        echo.element = &fr;
+        echo.trigger = 5.0;
+        echo.reply = 50.0;
+        echo.reply_time = from_unix_time_ns(3_000);
+        fr.subscribe(&echo.receive);
+        int[3] ints = [4, 5, 6];
+        SysTime[3] ints_at = [from_unix_time_ns(2_000), from_unix_time_ns(7_200_000_000_000), from_unix_time_ns(7_201_000_000_000)];
+        fr.write_sample(0.0, from_unix_time_ns(1_000));
+        g_fail_bucket_alloc = true;
+        assert(fr.write_samples(ints[], ints_at[]) == 1);
+        g_fail_bucket_alloc = false;
+        assert(echo.stored && fr.record_count == 3 && fr.latest_record.f64_ == 50.0);
+        echo.trigger = double.nan;
+        assert(fr.write_samples(ints[1 .. 3], ints_at[1 .. 3]) == 2 && fr.record_count == 5);
+        static immutable double[5] kept = [0.0, 4.0, 50.0, 5.0, 6.0];
+        foreach (i, v; kept)
+            assert(fr.read_records(i, 1).get!double(0) == v);
+        assert(fr.read_records(3, 1).time(0) == ints_at[1] && fr.read_records(4, 1).time(0) == ints_at[2]);
+        fr.unsubscribe(&echo.receive);
+        fr.teardown();
+        free(echo);
+
+        // a value that can never convert is dropped and counted, so it cannot hold up the rest
+        int[3] mixed = [1, 1000, 2];
+        SysTime[3] mixed_at = [from_unix_time_ns(1_000), from_unix_time_ns(2_000), from_unix_time_ns(3_000)];
+        static immutable DataFormat u8_held_ft = DataFormat(ValueType.u8, SeriesKind.held);
+        Element fv;
+        fv.format = register_format(u8_held_ft);
+        fv.ensure_history();
+        assert(fv.write_samples(mixed[], mixed_at[]) == 3 && fv.record_count == 2);
+        assert(fv.read_records(0, 1).get!ubyte(0) == 1 && fv.read_records(1, 1).get!ubyte(0) == 2);
+        fv.teardown();
+
+        // and for text
+        Element ft;
+        ft.format = register_format(text_fmt);
+        ft.ensure_history();
+        const(char)[][2] cut_words = ["one", "two"];
+        SysTime[2] words_at = [from_unix_time_ns(1_000), from_unix_time_ns(7_200_000_000_000)];
+        ft.write_sample("zero", from_unix_time_ns(0));
+        g_fail_bucket_alloc = true;
+        assert(ft.write_samples(cut_words[], words_at[]) == 1);
+        g_fail_bucket_alloc = false;
+        assert(ft.write_samples(cut_words[1 .. 2], words_at[1 .. 2]) == 1 && ft.record_count == 3 && ft.text_value == "two");
+
+        // a text too large ever to store is dropped and counted, while one an allocation kept out is not
+        char[] vast = cast(char[])alloc(Element.text_heap_limit + 8);
+        assert(vast.ptr, "no buffer to build an oversize sample from");
+        vast[] = 'x';
+        const(char)[][3] around = ["three", vast, "four"];
+        SysTime[3] around_at = [from_unix_time_ns(7_201_000_000_000), from_unix_time_ns(7_202_000_000_000), from_unix_time_ns(7_203_000_000_000)];
+        assert(ft.write_samples(around[], around_at[]) == 3 && ft.record_count == 5);
+        assert(ft.read_records(3, 1).text(0) == "three" && ft.read_records(4, 1).text(0) == "four");
+        assert(ft.read_records(4, 1).time(0) == around_at[2] && ft.last_update == around_at[2]);
+        around_at[2] = from_unix_time_ns(90_000_000_000_000);
+        around[2] = "five";
+        g_fail_bucket_alloc = true;
+        assert(ft.write_samples(around[1 .. 3], around_at[1 .. 3]) == 1);
+        g_fail_bucket_alloc = false;
+        assert(ft.write_samples(around[2 .. 3], around_at[2 .. 3]) == 1 && ft.record_count == 6 && ft.text_value == "five");
+        free(vast);
+        ft.teardown();
+
         // the retry belongs to the scalar register, so a new format that discards it drops it too
         Element fc;
         fc.format = register_format(f64_held_ft);
@@ -2637,6 +2985,26 @@ unittest
         g_fail_bucket_alloc = false;
         assert(fw.record_count == 1 && cast(const(ubyte)[])fw.tail_record == w1[]);
         assert(fw.last_update == from_unix_time_ns(1_000) && counter.calls == before);
+
+        // a batch cut short is an update of the records that landed, so a repeat of the last adds nothing
+        fw.write_record(w1[], from_unix_time_ns(3_000));
+        ulong landed = fw.record_count;
+        before = counter.calls;
+        ubyte[32][3] cut = [w2, w1, w2];
+        SysTime[3] cut_times = [from_unix_time_ns(4_000), from_unix_time_ns(5_000), from_unix_time_ns(7_200_000_000_000)];
+        g_fail_bucket_alloc = true;
+        assert(fw.store_records(cut[], cut_times[]) == 2);
+        g_fail_bucket_alloc = false;
+        assert(fw.record_count == landed + 2 && cast(const(ubyte)[])fw.tail_record == w1[]);
+        assert(fw.last_update == cut_times[1] && counter.calls == before + 1 && counter.records == 2);
+        fw.write_record(cut[1][], cut_times[1]);
+        assert(fw.record_count == landed + 2);
+        g_fail_bucket_alloc = true;
+        assert(fw.store_records(cut[2 .. 3], cut_times[2 .. 3]) == 0 && counter.calls == before + 1);
+        g_fail_bucket_alloc = false;
+        assert(fw.store_records(cut[2 .. 3], cut_times[2 .. 3]) == 1 && fw.record_count == landed + 3);
+        foreach (i; 0 .. 3)
+            assert(cast(const(ubyte)[])fw.read_records(landed + i, 1).records == cut[i][] && fw.read_records(landed + i, 1).time(0) == cut_times[i]);
 
         fw.unsubscribe(&counter.receive);
         fw.teardown();

@@ -128,7 +128,10 @@ Retention is per element and profile-defaulted. `none` keeps the latest value an
 and nothing else; it is the dominant case once properties project, and costs exactly the element
 core. Otherwise buckets are held under record-count and age floors and ceilings and a byte budget,
 and budgets win: a cursor lapped by eviction takes a `records_lost` gap, marked at the drop site,
-so the reader knows where it is wrong rather than being wrong silently. Which elements record to
+so the reader knows where it is wrong rather than being wrong silently. Age is measured to the end of
+the newest bucket, which while open is its latest time. A bucket that ends later was left ahead by a
+clock stepping back, and ages from the start of the first bucket after the last such one, so a step
+back never adds to an age. Which elements record to
 disk, and under what intent, is the subject of [wip/RETENTION.draft.md](wip/RETENTION.draft.md).
 
 ## Identity

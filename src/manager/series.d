@@ -246,7 +246,7 @@ nothrow @nogc:
         // TODO: discipline: smooth to (offset, skew) segments, min-latency filtered
     }
 
-    SysTime to_wall(ulong index) const
+    SysTime to_wall(ulong index) const pure
     {
         if (anchors.empty)
             return SysTime();
@@ -549,7 +549,7 @@ struct Bucket
 {
     ulong first_index;
     ulong first_tick;
-    ulong end_tick;    // the last record's tick while open; once retired, when its final value stopped holding
+    ulong end_tick;    // the latest record's tick while open; once retired, when its final value stopped holding
     ulong file_offset; // container file offset of the encoded image; 0 = never flushed
     uint count;
     uint capacity;     // open builder only; == count once sealed
@@ -595,7 +595,11 @@ pure nothrow @nogc:
 
     ulong last_tick() const => end_tick;
     SysTime first_time() const => from_unix_time_ns(first_tick * 1000);
-    SysTime last_time() const => from_unix_time_ns(last_tick * 1000);
+    SysTime last_time() const
+    {
+        const(ClockDomain)* clock = format_info(format).clock;
+        return clock ? clock.to_wall(last_tick) : from_unix_time_ns(last_tick * 1000);
+    }
     SysTime get_time(size_t i) const => from_unix_time_ns((first_tick + (offsets ? offsets[i] : i)) * 1000);
 
     bool resident() const => samples !is null || packed !is null;
@@ -732,23 +736,6 @@ nothrow @nogc:
     }
 
     // TODO: byte budgets (== records * stride until variable-stride records land) and ring tier
-
-    Bucket* find_by_time(SysTime t)
-    {
-        // domain-clocked series: map through fmt.clock.from_wall and use find_by_index instead;
-        // bucket first/last_time are anchor estimates, not truth
-
-        size_t lo = 0, hi = buckets.length;
-        while (lo < hi)
-        {
-            size_t mid = (lo + hi) / 2;
-            if (buckets[mid].last_time < t)
-                lo = mid + 1;
-            else
-                hi = mid;
-        }
-        return lo < buckets.length ? buckets[lo] : null;
-    }
 
     Bucket* find_by_index(ulong index)
     {
