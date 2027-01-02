@@ -227,6 +227,7 @@
     <DCompile Include="src\protocol\dhcp\option.d" />
     <DCompile Include="src\protocol\dhcp\package.d" />
     <DCompile Include="src\protocol\dhcp\server.d" />
+    <DCompile Include="src\protocol\dns\client.d" />
     <DCompile Include="src\protocol\dns\message.d" />
     <DCompile Include="src\protocol\dns\mdns.d" />
     <DCompile Include="src\protocol\dns\package.d" />
