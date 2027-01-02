@@ -456,6 +456,8 @@ nothrow @nogc:
         console.register_command!(set_update_rate, "update-rate")("/system", this);
         console.register_command!(set_profile_path, "profile-path")("/system", this);
         console.register_command!uptime("/system", this);
+        console.register_command!rng("/system", this);
+        console.register_command!wcss("/system", this);
         console.register_command!sysinfo("/system", this);
         console.register_command!(show_time, "time")("/system", this);
         console.register_command!sleep("/system", this);
