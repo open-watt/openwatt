@@ -10,6 +10,7 @@ import urt.mem.reclaim;
 import urt.result;
 import urt.string;
 import urt.string.ansi;
+import urt.string.format : FormatArg, FormatArgLayout, format_layout, make_format_args;
 import urt.time;
 import urt.util;
 import urt.variant;
@@ -480,9 +481,11 @@ nothrow @nogc:
 
     void writef(Args...)(const(char)[] format, auto ref Args args)
     {
-        import urt.string.format;
+        pragma(inline, true);
 
-        write_output(tformat(format, forward!args), false);
+        FormatArg[Args.length] packed = void;
+        make_format_args(args, packed.ptr);
+        write_packed_format(format, packed.ptr, format_layout!Args);
     }
 
     // the stream pulls pages at its own pace; a session without one takes them as they are made
@@ -897,6 +900,12 @@ private:
     {
         import urt.mem.temp : tconcat_impl;
         write_output(tconcat_impl(packed, mask), true);
+    }
+
+    final void write_packed_format(const(char)[] format, FormatArg* packed, FormatArgLayout layout)
+    {
+        import urt.mem.temp : tformat_packed;
+        write_output(tformat_packed(format, packed, layout), false);
     }
 
     ObjectRef!Stream _stream;
