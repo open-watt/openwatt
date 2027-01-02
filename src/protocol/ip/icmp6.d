@@ -15,6 +15,7 @@ import manager.collection : CID;
 
 import router.iface;
 import router.iface.packet;
+import router.iface.ping;
 
 import protocol.ip : IPProtocol, IPv6Header, pseudo_header_checksum_v6;
 import protocol.ip.icmp : RateLimiter;
@@ -61,9 +62,6 @@ struct Icmp6Header
     ubyte[2] checksum;
 }
 static assert(Icmp6Header.sizeof == 4);
-
-alias Echo6Handler = void delegate(IPv6Addr from, Duration rtt) nothrow @nogc;
-alias Echo6ErrorHandler = void delegate(IPv6Addr from, ubyte type, ubyte code, uint data) nothrow @nogc;
 
 void icmp6_send_error(ref IPStack stack, ubyte type, ubyte code, const(Packet)* original, BaseInterface ingress, uint code_data = 0)
 {
@@ -126,25 +124,20 @@ void icmp6_send_error(ref IPStack stack, ubyte type, ubyte code, const(Packet)* 
         stack.output_v6(response);
 }
 
-ushort icmp6_echo_send(ref IPStack stack, IPv6Addr destination, BaseInterface iface_hint, Echo6Handler handler, Echo6ErrorHandler error_handler = null)
+bool icmp6_echo_send(ref IPStack stack, IPv6Addr destination, BaseInterface iface_hint, ushort sequence)
 {
     IPv6Addr source = stack.select_source_v6(destination, iface_hint);
-    if (source == IPv6Addr.any || _pending_echoes.length >= ushort.max)
-        return 0;
+    if (source == IPv6Addr.any)
+        return false;
     RouteResult6 route = stack.route_lookup_v6_dst(destination, iface_hint);
     if (iface_hint && route.out_iface !is iface_hint)
-        return 0;
-
-    ushort sequence;
-    do
-        sequence = _next_echo_sequence++;
-    while (sequence == 0 || echo_sequence_pending(sequence));
+        return false;
 
     enum size_t payload_length = 32;
     enum size_t message_length = 8 + payload_length;
     Packet* packet = alloc_datagram(IPv6Header.sizeof + message_length);
     if (!packet)
-        return 0;
+        return false;
     ubyte[] buffer = cast(ubyte[])packet.payload;
 
     auto ip = cast(IPv6Header*)buffer.ptr;
@@ -169,26 +162,11 @@ ushort icmp6_echo_send(ref IPStack stack, IPv6Addr destination, BaseInterface if
     ushort checksum = internet_checksum(message[0 .. message_length], pseudo);
     storeBigEndian(cast(ushort*)(message + 2), checksum);
 
-    CID scope_iface = iface_hint ? iface_hint.id : CID();
-    _pending_echoes ~= PendingEcho(destination, getTime(), handler, sequence, scope_iface, Array!IPv6Addr.init, source, error_handler);
-
     if (iface_hint && route.kind != RouteResult6.Kind.local)
         stack.output_v6_routed(packet, iface_hint, route.next_hop);
     else
         stack.output_v6(packet, iface_hint);
-    return sequence;
-}
-
-void icmp6_echo_cancel(ushort sequence)
-{
-    foreach (i, ref pending; _pending_echoes[])
-    {
-        if (pending.sequence == sequence)
-        {
-            _pending_echoes.removeSwapLast(i);
-            return;
-        }
-    }
+    return true;
 }
 
 void icmp6_input(ref IPStack stack, const(Packet)* packet, size_t offset, BaseInterface iface)
@@ -249,14 +227,6 @@ void icmp6_input(ref IPStack stack, const(Packet)* packet, size_t offset, BaseIn
 
 
 private:
-
-bool echo_sequence_pending(ushort sequence)
-{
-    foreach (ref pending; _pending_echoes[])
-        if (pending.sequence == sequence)
-            return true;
-    return false;
-}
 
 bool icmp6_error_allowed(ref IPStack stack, ubyte type, ubyte code, const(Packet)* original)
 {
@@ -333,36 +303,9 @@ void handle_echo_request(ref IPStack stack, const(Packet)* packet, size_t offset
 
 void handle_echo_reply(ref const IPv6Header ip, const(ubyte)[] message, BaseInterface iface)
 {
-    if (message.length < 8 || loadBigEndian(cast(const(ushort)*)(message.ptr + 4)) != echo_identifier)
+    if (message.length < 8 || loadBigEndian(cast(const(ushort)*)(message.ptr + 4)) != echo_identifier || ip.src_addr == IPv6Addr.any || ip.src_addr.is_multicast)
         return;
-    ushort sequence = loadBigEndian(cast(const(ushort)*)(message.ptr + 6));
-
-    foreach (i, ref pending; _pending_echoes[])
-    {
-        if (pending.sequence != sequence || pending.source != ip.dst_addr || (pending.scope_iface && (!iface || pending.scope_iface != iface.id)))
-            continue;
-        bool multicast = pending.destination.is_multicast;
-        if (!multicast && pending.destination != ip.src_addr)
-            continue;
-        if (multicast)
-        {
-            if (ip.src_addr == IPv6Addr.any || ip.src_addr.is_multicast)
-                return;
-            foreach (responder; pending.responders[])
-                if (responder == ip.src_addr)
-                    return;
-            if (pending.responders.length == max_echo_responders)
-                return;
-            pending.responders ~= ip.src_addr;
-        }
-        Echo6Handler handler = pending.handler;
-        MonoTime sent = pending.sent;
-        if (!multicast)
-            _pending_echoes.removeSwapLast(i);
-        if (handler)
-            handler(ip.src_addr, getTime() - sent);
-        return;
-    }
+    ping_reply(loadBigEndian(cast(const(ushort)*)(message.ptr + 6)), InetAddress(ip.src_addr, 0), iface);
 }
 
 void handle_echo_error(ref IPStack stack, ref const IPv6Header ip, const(ubyte)[] message, BaseInterface iface)
@@ -384,40 +327,9 @@ void handle_echo_error(ref IPStack stack, ref const IPv6Header ip, const(ubyte)[
     if (echo[0] != Icmp6Type.echo_request || echo[1] != 0 || loadBigEndian(cast(const(ushort)*)(echo.ptr + 4)) != echo_identifier)
         return;
     ushort sequence = loadBigEndian(cast(const(ushort)*)(echo.ptr + 6));
-    foreach (i, ref pending; _pending_echoes[])
-    {
-        if (pending.sequence != sequence || pending.source != quoted.src_addr || pending.destination != quoted.dst_addr || (pending.scope_iface && (!iface || pending.scope_iface != iface.id)))
-            continue;
-        bool multicast = pending.destination.is_multicast;
-        if (multicast)
-        {
-            foreach (source; pending.error_sources[])
-                if (source == ip.src_addr)
-                    return;
-            if (pending.error_sources.length == max_echo_responders)
-                return;
-            pending.error_sources ~= ip.src_addr;
-        }
-        Echo6ErrorHandler handler = pending.error_handler;
-        if (!multicast)
-            _pending_echoes.removeSwapLast(i);
-        if (handler)
-            handler(ip.src_addr, message[0], message[1], bigEndianToNative!uint(message[4 .. 8]));
-        return;
-    }
-}
-
-struct PendingEcho
-{
-    IPv6Addr destination;
-    MonoTime sent;
-    Echo6Handler handler;
-    ushort sequence;
-    CID scope_iface;
-    Array!IPv6Addr responders;
-    IPv6Addr source;
-    Echo6ErrorHandler error_handler;
-    Array!IPv6Addr error_sources;
+    bool mtu = message[0] == Icmp6Type.packet_too_big;
+    const(char)[] what = mtu ? "packet too big" : message[0] == Icmp6Type.dest_unreachable ? "destination unreachable" : message[0] == Icmp6Type.time_exceeded ? "time exceeded" : message[0] == Icmp6Type.parameter_problem ? "parameter problem" : "ICMPv6 error";
+    ping_error(sequence, InetAddress(quoted.dst_addr, 0), InetAddress(ip.src_addr, 0), iface, what, mtu ? "mtu=" : "code=", mtu ? message[4 .. 8].bigEndianToNative!uint : message[1]);
 }
 
 RateLimiter* rate_limiter_for(ubyte type)
@@ -433,10 +345,7 @@ RateLimiter* rate_limiter_for(ubyte type)
 }
 
 enum ushort echo_identifier = 0x4F57;
-enum size_t max_echo_responders = 64;
 
-__gshared Array!PendingEcho _pending_echoes;
-__gshared ushort _next_echo_sequence = 1;
 __gshared RateLimiter _dest_unreachable_limiter;
 __gshared RateLimiter _packet_too_big_limiter;
 __gshared RateLimiter _time_exceeded_limiter;
@@ -485,12 +394,12 @@ unittest
 
 unittest
 {
-    import urt.mem : alloc, free;
     import manager.base : ObjectFlags;
-    import manager.collection : collection_type_info;
+    import manager.collection : Collection, collection_type_info;
 
     static class Link : BaseInterface
     {
+        enum type_name = "icmp6-echo-test-link";
     nothrow @nogc:
 
         ~this() {}
@@ -498,48 +407,38 @@ unittest
         override int transmit(Packet* packet, MessageCallback callback, const(QueuePolicy)* policy) { packet_free(packet); return 0; }
     }
 
-    Link first = alloc!Link(CID(1));
-    scope(exit) free(first);
-    Link second = alloc!Link(CID(2));
-    scope(exit) free(second);
+    Link first = Collection!Link().create("icmp6-echo-test-first");
+    Link second = Collection!Link().create("icmp6-echo-test-second");
+    scope(exit)
+    {
+        first.destroy();
+        second.destroy();
+        Collection!BaseInterface().update_all();
+    }
     IPv6Header ip;
     ip.src_addr = IPv6Addr(0xfe80, 0, 0, 0, 0, 0, 0, 1);
     IPv6Addr local = IPv6Addr(0xfe80, 0, 0, 0, 0, 0, 0, 2);
     ip.dst_addr = local;
     align(ushort.sizeof) ubyte[8] message = [Icmp6Type.echo_reply, 0, 0, 0, 0x4f, 0x57, 0, 42];
-    struct Replies
-    {
-        uint count;
-        void receive(IPv6Addr, Duration) nothrow @nogc { ++count; }
-    }
-    Replies replies;
-    _pending_echoes ~= PendingEcho(ip.src_addr, getTime(), &replies.receive, 42, first.id, Array!IPv6Addr.init, local);
-    scope(exit) icmp6_echo_cancel(42);
+    PingProbe probe = PingProbe(first);
+    probe.expect(InetAddress(ip.src_addr, 0), 42);
     handle_echo_reply(ip, message[], second);
     handle_echo_reply(ip, message[], null);
-    ip.dst_addr = IPv6Addr.any;
+    assert(!probe.replies);
     handle_echo_reply(ip, message[], first);
-    ip.dst_addr = local;
-    assert(replies.count == 0);
     handle_echo_reply(ip, message[], first);
-    assert(replies.count == 1);
-    handle_echo_reply(ip, message[], first);
-    assert(replies.count == 1);
+    assert(probe.replies == 1);
 
-    IPv6Addr multicast = IPv6Addr(0xff02, 0, 0, 0, 0, 0, 0, 1);
-    _pending_echoes ~= PendingEcho(multicast, getTime(), &replies.receive, 42, first.id, Array!IPv6Addr.init, local);
+    probe.expect(InetAddress(IPv6Addr(0xff02, 0, 0, 0, 0, 0, 0, 1), 0), 42);
     handle_echo_reply(ip, message[], second);
-    assert(replies.count == 1);
-    foreach (ushort host; 1 .. max_echo_responders + 2)
+    assert(!probe.replies);
+    foreach (ushort host; 1 .. 66)
     {
         ip.src_addr = IPv6Addr(0xfe80, 0, 0, 0, 0, 0, 0, host);
         handle_echo_reply(ip, message[], first);
         handle_echo_reply(ip, message[], first);
     }
-    assert(replies.count == 1 + max_echo_responders);
-    icmp6_echo_cancel(42);
-    handle_echo_reply(ip, message[], first);
-    assert(replies.count == 1 + max_echo_responders);
+    assert(probe.replies == 64);
 }
 
 unittest
@@ -563,23 +462,8 @@ unittest
     ubyte[8] echo = [Icmp6Type.echo_request, 0, 0, 0, 0x4f, 0x57, 0, 42];
     data[96 .. 104] = echo[];
 
-    struct Errors
-    {
-        uint count;
-        ubyte type;
-        uint data;
-        void receive(IPv6Addr, ubyte type, ubyte code, uint data) nothrow @nogc
-        {
-            ++count;
-            this.type = type;
-            this.data = data;
-        }
-    }
-    Errors errors;
-    void pending(IPv6Addr destination) nothrow @nogc
-    {
-        _pending_echoes ~= PendingEcho(destination, getTime(), null, 42, CID(), Array!IPv6Addr.init, source, &errors.receive);
-    }
+    PingProbe probe = PingProbe(null);
+    InetAddress peer = InetAddress(destination, 0);
     void input(size_t length = data.length, bool corrupt = false) nothrow @nogc
     {
         storeBigEndian(cast(ushort*)ip.payload_length.ptr, cast(ushort)(length - 40));
@@ -592,14 +476,13 @@ unittest
         packet.init!RawFrame(data[0 .. length]);
         icmp6_input(stack, &packet.packet, 40, null);
     }
-    scope(exit) icmp6_echo_cancel(42);
-    pending(destination);
+    probe.expect(peer, 42);
     data[40] = Icmp6Type.packet_too_big;
     storeBigEndian(cast(uint*)(data.ptr + 44), uint(1280));
     input(data.length, true);
     foreach (length; 44 .. data.length)
         input(length);
-    assert(errors.count == 0);
+    assert(!probe.printed("from"));
     quoted.dst_addr = source;
     input();
     quoted.dst_addr = destination;
@@ -615,28 +498,21 @@ unittest
     quoted.ver_tc_flow[0] = 0x40;
     input();
     quoted.ver_tc_flow[0] = 0x60;
-    _pending_echoes[$ - 1].scope_iface = CID(1);
+    assert(!probe.printed("from"));
     input();
-    _pending_echoes[$ - 1].scope_iface = CID();
-    assert(errors.count == 0);
-    input();
-    input();
-    assert(errors.count == 1 && errors.type == Icmp6Type.packet_too_big && errors.data == 1280);
+    assert(probe.printed("packet too big from 2001:db8:3::1: mtu=1280") && !probe.command.targets[0].id);
     foreach (ubyte type; [1, 3, 4, 100])
     {
-        pending(destination);
+        probe.expect(peer, 42);
         data[40] = type;
         input();
-        assert(errors.type == type);
+        assert(probe.printed("code=0"));
     }
-    assert(errors.count == 5);
     quoted.dst_addr = IPv6Addr(0xff02, 0, 0, 0, 0, 0, 0, 1);
-    pending(quoted.dst_addr);
+    probe.expect(InetAddress(quoted.dst_addr, 0), 42);
     input();
+    assert(probe.printed("ICMPv6 error"));
+    probe.session.clearOutput();
     input();
-    assert(errors.count == 6);
-    assert(_pending_echoes[$ - 1].sequence == 42);
-    icmp6_echo_cancel(42);
-    input();
-    assert(errors.count == 6);
+    assert(!probe.printed("from"));
 }

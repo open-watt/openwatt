@@ -2540,245 +2540,28 @@ nothrow @nogc:
 
     version (UseInternalIPStack)
     {
-        PingState ping(Session session, InetAddress address, Nullable!uint count, BaseInterface iface = null)
+        // null once the request is on its way; the reply goes to ping_reply()
+        const(char)[] ping(ref const InetAddress to, BaseInterface iface, ushort id)
         {
-            if (address.addr_any)
+            bool sent;
+            if (auto peer = to.as_ipv4)
             {
-                session.write_line("ping requires a destination address");
-                return null;
+                import protocol.ip.icmp : icmp_echo_send;
+                if (!iface && (peer.addr.is_multicast || peer.addr == IPAddr.broadcast))
+                    return "group destinations need iface=<interface>";
+                sent = icmp_echo_send(_stack, peer.addr, iface, id);
             }
-            if (address.family == AddressFamily.ipv6)
+            else static if (has!"inet6")
             {
-                static if (!has!"inet6")
-                {
-                    session.write_line("IPv6 is unavailable in this build");
-                    return null;
-                }
-                if ((address._a.ipv6.addr.is_link_local || address._a.ipv6.addr.is_multicast) && !iface)
-                {
-                    session.write_line("scoped destinations need iface=<interface>");
-                    return null;
-                }
+                import protocol.ip.icmp6 : icmp6_echo_send;
+                const IPv6Addr peer = to._a.ipv6.addr;
+                if (!iface && (peer.is_link_local || peer.is_multicast))
+                    return "scoped destinations need iface=<interface>";
+                sent = icmp6_echo_send(_stack, peer, iface, id);
             }
-            else if ((address._a.ipv4.addr.is_multicast || address._a.ipv4.addr == IPAddr.broadcast) && !iface)
-            {
-                session.write_line("group destinations need iface=<interface>");
-                return null;
-            }
-            return alloc!PingState(&_stack, session, address, count ? count.value : 4, iface);
-        }
-
-        static class PingState : CommandState
-        {
-            import manager.base : ActiveObject, ObjectRef, StateSignal;
-        nothrow @nogc:
-
-            CommandCompletionState state = CommandCompletionState.in_progress;
-
-            this(IPStack* stack, Session session, InetAddress dst, uint count, BaseInterface iface)
-            {
-                super(session, null);
-                this.stack = stack;
-                this.dst = dst;
-                this.iface = iface;
-                this.count = count ? count : 1;
-                if (iface)
-                {
-                    if (!iface.running)
-                    {
-                        request_cancel();
-                        return;
-                    }
-                    iface.subscribe(&iface_state_change);
-                    subscribed = true;
-                }
-                send_round();
-            }
-
-            ~this()
-            {
-                cancel_round();
-                release_interface();
-            }
-
-            override CommandCompletionState update()
-            {
-                if (state == CommandCompletionState.cancel_requested)
-                {
-                    cancel_round();
-                    state = CommandCompletionState.cancelled;
-                    return state;
-                }
-                if (state != CommandCompletionState.in_progress)
-                    return state;
-                if (getTime() - last_send >= 1.seconds)
-                {
-                    cancel_round();
-                    if (sent >= count)
-                    {
-                        session.write_line(replies, " replies for ", sent, " requests");
-                        state = CommandCompletionState.finished;
-                    }
-                    else
-                        send_round();
-                }
-                return state;
-            }
-
-            override void request_cancel()
-            {
-                if (state == CommandCompletionState.in_progress)
-                {
-                    cancel_round();
-                    release_interface();
-                    state = CommandCompletionState.cancel_requested;
-                }
-            }
-
-        private:
-            IPStack* stack;
-            InetAddress dst;
-            ObjectRef!BaseInterface iface;
-            MonoTime last_send;
-            uint count;
-            uint sent;
-            uint replies;
-            ushort seq;
-            bool subscribed;
-
-            void cancel_round()
-            {
-                if (dst.family == AddressFamily.ipv4)
-                {
-                    import protocol.ip.icmp : icmp_echo_cancel;
-                    icmp_echo_cancel(seq);
-                }
-                else static if (has!"inet6")
-                {
-                    import protocol.ip.icmp6 : icmp6_echo_cancel;
-                    icmp6_echo_cancel(seq);
-                }
-                seq = 0;
-            }
-
-            void release_interface()
-            {
-                if (subscribed)
-                {
-                    if (auto i = iface.get)
-                        i.unsubscribe(&iface_state_change);
-                    subscribed = false;
-                }
-            }
-
-            void iface_state_change(ActiveObject, StateSignal signal)
-            {
-                if (signal == StateSignal.offline || signal == StateSignal.destroyed)
-                    request_cancel();
-            }
-
-            void send_round()
-            {
-                if (subscribed && iface is null)
-                {
-                    request_cancel();
-                    return;
-                }
-                ++sent;
-                last_send = getTime();
-                if (dst.family == AddressFamily.ipv4)
-                {
-                    import protocol.ip.icmp : icmp_echo_send;
-                    seq = icmp_echo_send(*stack, dst._a.ipv4.addr, iface, &on_reply!IPAddr, &on_error_v4);
-                }
-                else static if (has!"inet6")
-                {
-                    import protocol.ip.icmp6 : icmp6_echo_send;
-                    seq = icmp6_echo_send(*stack, dst._a.ipv6.addr, iface, &on_reply!IPv6Addr, &on_error_v6);
-                }
-                if (seq == 0)
-                    session.write_line("no source address or route for ", dst);
-            }
-
-            void on_reply(Addr)(Addr from, Duration rtt)
-            {
-                ++replies;
-                session.write_line("reply from ", from, ": time=", rtt);
-            }
-
-            void on_error_v4(IPAddr from, ubyte type, ubyte code, uint data)
-            {
-                import protocol.ip.icmp : IcmpType, IcmpDestUnreachableCode;
-                switch (type)
-                {
-                    case IcmpType.dest_unreachable:
-                        if (code == IcmpDestUnreachableCode.frag_needed)
-                            session.write_line("fragmentation needed from ", from, ": mtu=", data & 0xffff);
-                        else
-                            session.write_line("destination unreachable from ", from, ": code=", code);
-                        break;
-                    case IcmpType.time_exceeded: session.write_line("time exceeded from ", from, ": code=", code); break;
-                    case IcmpType.parameter_problem: session.write_line("parameter problem from ", from, ": code=", code, " pointer=", data >> 24); break;
-                    default: break;
-                }
-            }
-
-            static if (has!"inet6")
-            void on_error_v6(IPv6Addr from, ubyte type, ubyte code, uint data)
-            {
-                import protocol.ip.icmp6 : Icmp6Type;
-                switch (type)
-                {
-                    case Icmp6Type.dest_unreachable: session.write_line("destination unreachable from ", from, ": code=", code); break;
-                    case Icmp6Type.packet_too_big: session.write_line("packet too big from ", from, ": mtu=", data); break;
-                    case Icmp6Type.time_exceeded: session.write_line("time exceeded from ", from, ": code=", code); break;
-                    case Icmp6Type.parameter_problem: session.write_line("parameter problem from ", from, ": code=", code, " pointer=", data); break;
-                    default: session.write_line("ICMPv6 error from ", from, ": type=", type, " code=", code); break;
-                }
-            }
-        }
-
-        unittest
-        {
-            import urt.mem : free;
-
-            static class Link : BaseInterface
-            {
-                import router.iface.packet : Packet, QueuePolicy;
-                enum type_name = "ping-test-link";
-            nothrow @nogc:
-
-                ~this() {}
-                this(CID id, ObjectFlags flags = ObjectFlags.none)
-                {
-                    super(collection_type_info!Link, id, flags);
-                    _state = State.running;
-                }
-                override int transmit(Packet* packet, MessageCallback callback, const(QueuePolicy)* policy) { packet_free(packet); return 0; }
-            }
-
-            Link link = Collection!Link().create("ping-lifetime-test");
-            scope(exit)
-            {
-                if (link)
-                {
-                    link.destroy();
-                }
-            }
-            Console* console = alloc!Console(null, StringLit!"test.ping");
-            Session session = alloc!Session(CID(1), ObjectFlags.none, *console);
-            scope(exit) free(session);
-            IPStack stack;
-            PingState command = alloc!PingState(&stack, session, InetAddress(IPAddr.loopback, 0), 4, link);
-            scope(exit) free(command);
-            assert(command.subscribed && command.sent == 1);
-            link.disabled(true);
-            assert(!command.subscribed);
-            link.destroy();
-            link = null;
-            assert(command.update() == CommandCompletionState.cancelled);
-            command.last_send -= 2.seconds;
-            assert(command.update() == CommandCompletionState.cancelled && command.sent == 1);
+            else
+                return "IPv6 is unavailable in this build";
+            return sent ? null : "no source address or route";
         }
     }
 
