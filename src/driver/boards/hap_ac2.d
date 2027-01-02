@@ -15,6 +15,8 @@ nothrow @nogc:
     // Gives each radio its firmware and its own factory calibration.
     static void init()
     {
+        import driver.boards.rand_test : bench_start;
+        bench_start();
         import driver.boards.routerboot : board_wlan_calibration, wlan_block_size, wlan_record_size;
         import urt.driver.ipq4018.firmware : board_data_length;
         import urt.driver.ipq4018.radio : num_radios, RadioImages;
