@@ -2,6 +2,7 @@ module driver.baremetal.eth_switch;
 
 version (eth_switch):
 
+import urt.attribute : optStrategy;
 import urt.driver.ethernet;
 import urt.util : ctz;
 
@@ -16,6 +17,7 @@ static if (has!"lag")
     import router.iface.lag;
 
 
+@optStrategy("optsize")
 bool group_ports(const(BaseInterface)[] ports, ubyte domain, bool offload, scope bool delegate(const(ubyte)[] groups) nothrow @nogc write) nothrow @nogc
 {
     ubyte[max_ports] buffer;

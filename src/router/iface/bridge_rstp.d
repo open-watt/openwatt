@@ -5,6 +5,7 @@ module router.iface.bridge_rstp;
 
 version (bridge_rstp):
 
+import urt.attribute;
 import urt.endian;
 import urt.mem : memcmp;
 
@@ -30,7 +31,6 @@ enum PortState : ubyte
 }
 
 enum ushort default_bridge_priority = 0x8000;
-enum ubyte default_port_priority = 0x80;
 
 // The recommended cost of 802.1D-2004 table 17-3, which is inversely proportional to speed
 uint default_path_cost(ulong bits_per_second) pure
@@ -44,10 +44,8 @@ uint default_path_cost(ulong bits_per_second) pure
 struct PortConfig
 {
     uint path_cost = 20_000;
-    ubyte priority = default_port_priority;     // the top 4 bits count
-    bool edge;                                  // starts as an edge port, until it hears a BPDU
-    bool auto_edge = true;                      // becomes an edge port if it has heard no BPDU since link up
-    bool point_to_point = true;
+    bool edge;              // starts as an edge port, until it hears a BPDU
+    bool shared_medium;     // may lead to several bridges, so that one can't agree for the others
 }
 
 // A priority vector as a BPDU carries it, so that the lower one of two in byte order is the better one
@@ -122,8 +120,8 @@ private:
     Topology _topology;
     ubyte[Timer.max + 1] _timers;   // in seconds, and running down
 
-    Priority _port_priority, _designated_priority;
-    Times _port_times, _designated_times;
+    Priority _port_priority;
+    Times _port_times;
 
     bool _send_rstp;
     bool _oper_edge;
@@ -156,18 +154,16 @@ nothrow @nogc:
 
     @disable this(this);
 
-    ref const(Priority) root_priority() const pure return
-        => _root_priority;
+@optStrategy("optsize"):
 
-    const(TreePort)* root_port() const pure
-        => _root_port;
+    ref const(ubyte[8]) root_id() const pure return
+        => _designated.root;
 
     void set_identity(MACAddress mac, ushort priority)
     {
-        Priority own;
-        own.root[0 .. 2] = ushort(priority & 0xF000).nativeToBigEndian;
-        own.root[2 .. 8] = mac.b[];
-        own.bridge = own.root;
+        ubyte[8] own;
+        own[0 .. 2] = priority.nativeToBigEndian;
+        own[2 .. 8] = mac.b[];
         if (own == _own)
             return;
         _own = own;
@@ -180,10 +176,9 @@ nothrow @nogc:
         debug assert(number && number < 0x1000, "Port numbers are 12 bits, from 1");
 
         *port = TreePort.init;
-        port._id = cast(ushort)(default_port_priority << 8 | number);
+        port._id = 0x8000 | number;
         port._synced = true;
         port._send_rstp = true;
-        port._designated_times = bridge_times;
         port._next = _ports;
         _ports = port;
         set_state(port, PortState.discarding);
@@ -205,15 +200,12 @@ nothrow @nogc:
         }
     }
 
+    // `edge` counts from the next change of the link
     void configure(TreePort* port, ref const PortConfig config)
     {
         if (config == port._config)
             return;
-        immutable bool edge_changed = config.edge != port._config.edge;
         port._config = config;
-        port._id = (port._id & 0xFFF) | (config.priority & 0xF0) << 8;
-        if (port._info == TreePort.Info.disabled || (edge_changed && config.edge))
-            port._oper_edge = config.edge;
         _reselect = true;
         run();
     }
@@ -246,7 +238,7 @@ nothrow @nogc:
         const Bpdu* m = parse_bpdu(data);
         if (!m || port._info == TreePort.Info.disabled)
             return;
-        if (m.type != BpduType.topology_change && m.priority.bridge == _own.bridge && m.priority.port == port._designated_priority.port)
+        if (m.type != BpduType.topology_change && m.priority.bridge == _own && m.priority.port == port._id.nativeToBigEndian)
             return;
 
         immutable bool rapid = m.type == BpduType.rapid;
@@ -275,15 +267,15 @@ nothrow @nogc:
 
 private:
     TreePort* _ports;
-    Priority _own;
-    Priority _root_priority;
-    Times _root_times = bridge_times;
-    TreePort* _root_port;
+    ubyte[8] _own;
+    Priority _designated;       // what every port offers, but for its number
+    Times _times = bridge_times;
     bool _reselect;
     bool _transmitting;
     bool _changed;
 
-    pragma(inline, false)
+@optStrategy("optsize"):
+
     void run()
     {
         if (_reselect)
@@ -326,7 +318,7 @@ private:
     // one after 3 s of silence, and a port that only stopped hearing its neighbour would close a loop.
     bool bridge_detection(TreePort* p)
     {
-        if (p._oper_edge || p._heard || !p._config.auto_edge || !p._send_rstp || !p._proposing || p._timers[TreePort.Timer.edge_delay])
+        if (p._oper_edge || p._heard || !p._send_rstp || !p._proposing || p._timers[TreePort.Timer.edge_delay])
             return false;
         p._oper_edge = true;
         return true;
@@ -355,7 +347,7 @@ private:
         immutable int order = m.priority.compare(p._port_priority);
         if ((flags & BpduFlags.role) == BpduFlags.designated)
         {
-            immutable bool same_sender = is_same_bridge(m.priority, p._port_priority)
+            immutable bool same_sender = is_same_bridge(m.priority.bridge, p._port_priority.bridge)
                 && !((m.priority.port[0] ^ p._port_priority.port[0]) & 0xF) && m.priority.port[1] == p._port_priority.port[1];
             // Even a worse vector is superior when it comes from the port that sent the last one (17.6)
             immutable bool superior = order < 0 || (order == 0 ? times != p._port_times : same_sender);
@@ -383,7 +375,7 @@ private:
         }
         else if (order >= 0)
         {
-            p._agreed = p._config.point_to_point && (flags & BpduFlags.agreement);
+            p._agreed = !p._config.shared_medium && (flags & BpduFlags.agreement);
             if (p._agreed)
                 p._proposing = false;
         }
@@ -397,60 +389,55 @@ private:
     // 17.28, 17.21.25
     void select_roles()
     {
-        immutable Priority old_root = _root_priority;
-        const TreePort* old_port = _root_port;
-        _root_priority = _own;
-        _root_times = bridge_times;
-        _root_port = null;
+        Priority best;
+        best.root = best.bridge = _own;
+        _times = bridge_times;
+        TreePort* root_port;
         _reselect = false;
 
         for (TreePort* p = _ports; p; p = p._next)
         {
-            if (p._info != TreePort.Info.received || is_same_bridge(p._port_priority, _own))
+            if (p._info != TreePort.Info.received || is_same_bridge(p._port_priority.bridge, _own))
                 continue;
             Priority path = p._port_priority;
             path.cost = (path.cost.bigEndianToNative!uint + p._config.path_cost).nativeToBigEndian;
-            immutable int order = path.compare(_root_priority);
-            if (order > 0 || (order == 0 && p._id > _root_port._id))
+            immutable int order = path.compare(best);
+            if (order > 0 || (order == 0 && p._id > root_port._id))
                 continue;
-            _root_priority = path;
-            _root_times = p._port_times;
-            ++_root_times.message_age;
-            _root_port = p;
+            best = path;
+            _times = p._port_times;
+            _times.hello = bridge_times.hello;
+            ++_times.message_age;
+            root_port = p;
         }
-        root_changed |= old_port !is _root_port || old_root.compare(_root_priority) != 0;
+        root_changed |= best.root != _designated.root;
+        best.bridge = _own;
 
         for (TreePort* p = _ports; p; p = p._next)
         {
-            p._designated_priority = _root_priority;
-            p._designated_priority.bridge = _own.bridge;
-            p._designated_priority.port = p._id.nativeToBigEndian;
-            p._designated_times = _root_times;
-            p._designated_times.hello = bridge_times.hello;
-
+            p._selected_role = PortRole.disabled;
             if (p._info == TreePort.Info.disabled)
-            {
-                p._selected_role = PortRole.disabled;
                 continue;
-            }
-            immutable int order = p._designated_priority.compare(p._port_priority);
-            if (p._info == TreePort.Info.received && (p is _root_port || order >= 0))
+            best.port = p._id.nativeToBigEndian;
+            immutable int order = best.compare(p._port_priority);
+            if (p._info == TreePort.Info.received && (p is root_port || order >= 0))
             {
-                p._selected_role = p is _root_port ? PortRole.root : is_same_bridge(p._port_priority, _own) ? PortRole.backup : PortRole.alternate;
+                p._selected_role = p is root_port ? PortRole.root : is_same_bridge(p._port_priority.bridge, _own) ? PortRole.backup : PortRole.alternate;
                 continue;
             }
             p._selected_role = PortRole.designated;
             immutable bool was_mine = p._info == TreePort.Info.mine;
-            if (was_mine && !order && p._port_times == p._designated_times)
+            if (was_mine && !order && p._port_times == _times)
                 continue;
             p._info = TreePort.Info.mine;
             p._proposing = p._proposed = false;
             p._agreed = p._agreed && was_mine && order <= 0;
             p._synced = p._synced && p._agreed;
-            p._port_priority = p._designated_priority;
-            p._port_times = p._designated_times;
+            p._port_priority = best;
+            p._port_times = _times;
             p._new_info = true;
         }
+        _designated = best;
     }
 
     // 17.29
@@ -482,7 +469,7 @@ private:
         final switch (p._role)
         {
             case PortRole.disabled:
-                p._timers[TreePort.Timer.forward_delay] = p._designated_times.max_age;
+                p._timers[TreePort.Timer.forward_delay] = _times.max_age;
                 break;
             case PortRole.backup:
                 p._timers[TreePort.Timer.recent_backup] = 2 * bridge_times.hello;
@@ -491,7 +478,7 @@ private:
                 start_forward_delay(p);
                 break;
             case PortRole.root:
-                p._timers[TreePort.Timer.recent_root] = p._designated_times.forward_delay;
+                p._timers[TreePort.Timer.recent_root] = _times.forward_delay;
                 break;
             case PortRole.designated:
                 break;
@@ -504,7 +491,7 @@ private:
     // about a lost root can circulate for longer than that, and close a loop more often.
     void start_forward_delay(TreePort* p)
     {
-        p._timers[TreePort.Timer.forward_delay] = p._designated_times.forward_delay;
+        p._timers[TreePort.Timer.forward_delay] = _times.forward_delay;
     }
 
     bool rest(TreePort* p)
@@ -565,7 +552,7 @@ private:
         if (!forwarding && !p._agreed && !p._proposing && !p._oper_edge)
         {
             p._proposing = true;
-            p._timers[TreePort.Timer.edge_delay] = p._config.point_to_point ? migrate_time : p._designated_times.max_age;
+            p._timers[TreePort.Timer.edge_delay] = p._config.shared_medium ? _times.max_age : migrate_time;
             p._new_info = true;
             return true;
         }
@@ -690,7 +677,7 @@ private:
     {
         if (p._timers[TreePort.Timer.topology_change])
             return;
-        p._timers[TreePort.Timer.topology_change] = cast(ubyte)(p._send_rstp ? bridge_times.hello + 1 : _root_times.max_age + _root_times.forward_delay);
+        p._timers[TreePort.Timer.topology_change] = cast(ubyte)(p._send_rstp ? bridge_times.hello + 1 : _times.max_age + _times.forward_delay);
         p._new_info = true;
     }
 
@@ -752,11 +739,12 @@ private:
         ++p._timers[TreePort.Timer.transmit_count];
 
         m.flags = cast(ubyte)flags;
-        m.priority = p._designated_priority;
-        m.message_age[0] = p._designated_times.message_age;
-        m.max_age[0] = p._designated_times.max_age;
-        m.hello[0] = p._designated_times.hello;
-        m.forward_delay[0] = p._designated_times.forward_delay;
+        m.priority = _designated;
+        m.priority.port = p._id.nativeToBigEndian;
+        m.message_age[0] = _times.message_age;
+        m.max_age[0] = _times.max_age;
+        m.hello[0] = _times.hello;
+        m.forward_delay[0] = _times.forward_delay;
         on_send(p, (cast(const(ubyte)*)&m)[0 .. length]);
     }
 }
@@ -768,8 +756,8 @@ enum ubyte migrate_time = 3;
 enum ubyte tx_hold_count = 6;
 enum Times bridge_times = Times(0, 20, 2, 15);
 
-bool is_same_bridge(ref const Priority a, ref const Priority b) pure
-    => a.bridge[2 .. 8] == b.bridge[2 .. 8];
+bool is_same_bridge(ref const ubyte[8] a, ref const ubyte[8] b) pure
+    => a[2 .. 8] == b[2 .. 8];
 
 // Whole seconds
 struct Times
@@ -818,6 +806,7 @@ struct Bpdu
 }
 static assert(Bpdu.sizeof == 39 && Bpdu.alignof == 1);
 
+@optStrategy("optsize")
 const(Bpdu)* parse_bpdu(const(ubyte)[] data) pure
 {
     static immutable ubyte[5] header = [0x42, 0x42, 0x03, 0, 0];
@@ -882,16 +871,16 @@ ulong bridge_identifier(MACAddress mac, ushort priority)
 }
 
 ulong bridge_id(ref const SpanningTree tree)
-    => tree._own.root.bigEndianToNative!ulong;
+    => tree._own.bigEndianToNative!ulong;
 
-ulong root_id(ref const SpanningTree tree)
-    => tree.root_priority.root.bigEndianToNative!ulong;
+ulong root_of(ref const SpanningTree tree)
+    => tree.root_id.bigEndianToNative!ulong;
 
 uint root_path_cost(ref const SpanningTree tree)
-    => tree.root_priority.cost.bigEndianToNative!uint;
+    => tree._designated.cost.bigEndianToNative!uint;
 
 bool is_root(ref const SpanningTree tree)
-    => tree.root_id == tree.bridge_id;
+    => tree.root_of == tree.bridge_id;
 
 bool decode_bpdu(const(ubyte)[] data, out Message m)
 {
@@ -1599,7 +1588,7 @@ unittest
     b.tick(4);
     b.sent[0] = Message.init;
     b.hear(0, vector(root, 0, root, 0x8001), 0, BpduRole.unknown);
-    assert(b.tree.root_id == root && b.ports[0].role == PortRole.root && !b.ports[0].speaks_stp);
+    assert(b.tree.root_of == root && b.ports[0].role == PortRole.root && !b.ports[0].speaks_stp);
     assert(b.sent[0].type == BpduType.rapid && b.sent[0].role == BpduRole.root);
 }
 
@@ -1688,7 +1677,7 @@ unittest
         a.tree.link_changed(&a.ports[i], true);
         assert(a.ports[i].state == PortState.forwarding && (a.last.flags & BpduFlags.forwarding));
     }
-    assert(a.tree.is_root && b.tree.root_id == a.tree.bridge_id);
+    assert(a.tree.is_root && b.tree.root_of == a.tree.bridge_id);
     assert(b.ports[0].role == PortRole.root && b.ports[0].state == PortState.forwarding);
     assert(b.ports[1].role == PortRole.alternate && b.ports[1].state == PortState.discarding);
 }
@@ -1706,7 +1695,7 @@ unittest
     net.run(100.msecs);
     assert(net.connected);
     assert(net.nodes[0].tree.is_root && !net.nodes[1].tree.is_root);
-    assert(net.nodes[2].tree.root_id == net.nodes[0].tree.bridge_id && net.nodes[2].tree.root_path_cost == 20_000);
+    assert(net.nodes[2].tree.root_of == net.nodes[0].tree.bridge_id && net.nodes[2].tree.root_path_cost == 20_000);
     assert(net.role(1, 0) == PortRole.root && net.role(2, 0) == PortRole.root);
     assert(net.role(1, 1) == PortRole.designated);
     assert(net.role(2, 1) == PortRole.alternate && net.state(2, 1) == PortState.discarding);
@@ -1767,18 +1756,13 @@ unittest
     scope(exit) free_network(net);
     net.add_bridge(0, 0x8000);
     PortConfig edge = { edge: true };
-    PortConfig not_edge = { auto_edge: false };
     net.plug(0, 0, 0, edge);
     net.plug(1, 0, 1);
-    net.plug(2, 0, 2, not_edge);
     assert(net.state(0, 0) == PortState.forwarding);
     net.run(2900.msecs);
     assert(net.state(0, 1) == PortState.discarding);
     net.run(200.msecs);
     assert(net.state(0, 1) == PortState.forwarding && net.nodes[0].ports[1].is_edge);
-    assert(net.state(0, 2) == PortState.discarding);
-    net.run(36.seconds);
-    assert(net.state(0, 2) == PortState.forwarding && !net.nodes[0].ports[2].is_edge);
 
     net.add_bridge(1, 0x9000);
     net.cable(3, 1, 0, 1, 1);
@@ -1809,11 +1793,10 @@ unittest
     net.run(1.seconds);
     assert(net.connected && net.role(1, 1) == PortRole.root && net.role(1, 0) == PortRole.alternate);
 
-    PortConfig normal, preferred = { priority: 0x10 };
+    PortConfig normal;
     net.nodes[1].tree.configure(&net.nodes[1].ports[1], normal);
-    net.nodes[0].tree.configure(&net.nodes[0].ports[1], preferred);
     net.run(3.seconds);
-    assert(net.connected && net.role(1, 1) == PortRole.root);
+    assert(net.connected && net.role(1, 0) == PortRole.root);
 
     net.nodes[1].tree.set_identity(MACAddress(2, 0, 0, 0, 0, 1), 0x1000);
     net.run(3.seconds);
@@ -1832,7 +1815,7 @@ unittest
 {
     Network* net = new_network();
     scope(exit) free_network(net);
-    PortConfig shared_medium = { point_to_point: false };
+    PortConfig shared_medium = { shared_medium: true };
     foreach (ubyte n; 0 .. 3)
     {
         net.add_bridge(n, 0x8000);
@@ -1870,8 +1853,8 @@ unittest
         assert(net.connected);
         assert(net.nodes[1].ports[0].speaks_stp && net.nodes[2].ports[0].speaks_stp);
         assert(!net.nodes[1].ports[1].speaks_stp && !net.nodes[2].ports[1].speaks_stp);
-        assert(net.nodes[2].tree.root_id == (classic_root ? net.nodes[0].classic.id : net.nodes[1].tree.bridge_id));
-        assert(net.nodes[0].classic.root.root == net.nodes[2].tree.root_priority.root);
+        assert(net.nodes[2].tree.root_of == (classic_root ? net.nodes[0].classic.id : net.nodes[1].tree.bridge_id));
+        assert(net.nodes[0].classic.root.root == net.nodes[2].tree.root_id);
 
         immutable uint tcns = net.nodes[0].classic.tcns;
         net.set_segment(2, false);

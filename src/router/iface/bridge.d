@@ -18,6 +18,7 @@ import router.iface.ethernet;
 import router.iface.vlan;
 version (bridge_rstp)
 {
+    import urt.attribute : optStrategy;
     import urt.endian : bigEndianToNative;
     import router.iface.bridge_rstp;
     version (wifi_radio)
@@ -57,9 +58,7 @@ class BridgeInterface : EthernetStation
     version (bridge_rstp)
         private alias TreeProperties = AliasSeq!(Prop!("rstp", rstp),
                                                  Prop!("priority", priority),
-                                                 Prop!("root-id", root_id, "status"),
-                                                 Prop!("root-port", root_port, "status", "d"),
-                                                 Prop!("root-path-cost", root_path_cost, "status"));
+                                                 Prop!("root-id", root_id, "status"));
     else
         private alias TreeProperties = AliasSeq!();
 
@@ -166,6 +165,8 @@ nothrow @nogc:
 
     version (bridge_rstp)
     {
+    @optStrategy("optsize"):
+
         final bool rstp() const pure
             => _rstp;
         final const(char)[] rstp(bool value)
@@ -207,16 +208,10 @@ nothrow @nogc:
 
             if (!_tree_running)
                 return null;
-            ref const Priority root = _tree.root_priority();
-            immutable ubyte[6] address = root.root[2 .. 8];
-            return tformat("{0,04x}.{1}", root.root[0 .. 2].bigEndianToNative!ushort, MACAddress(address));
+            immutable ubyte[8] root = _tree.root_id;
+            immutable ubyte[6] address = root[2 .. 8];
+            return tformat("{0,04x}.{1}", root[0 .. 2].bigEndianToNative!ushort, MACAddress(address));
         }
-
-        final const(char)[] root_port() const
-            => _tree.root_port ? BridgePort.of(_tree.root_port).interface_name : null;
-
-        final uint root_path_cost() const pure
-            => _tree.root_priority.cost.bigEndianToNative!uint;
     }
 
     // API...
@@ -587,8 +582,6 @@ private:
             {
                 member.iface.set_master(ObjectRef!BaseInterface(this), cast(byte)i);
                 ports_changed();
-                version (bridge_rstp)
-                    refresh_tree();
                 return;
             }
         assert(_members.length < _cpu_port);
@@ -617,8 +610,6 @@ private:
         }
 
         ports_changed();
-        version (bridge_rstp)
-            refresh_tree();
         if (running && (iface.caps & InterfaceCaps.ethernet))
             station_link_up();
     }
@@ -638,14 +629,14 @@ private:
                     iface.set_master(ObjectRef!BaseInterface(this), cast(byte)j);
             cancel_port(member.iface);
             ports_changed();
-            version (bridge_rstp)
-                tree_changed();
             return;
         }
     }
 
     version (bridge_rstp)
     {
+    @optStrategy("optsize"):
+
         void start_tree()
         {
             _tree.on_send = &send_bpdu;
@@ -774,7 +765,7 @@ private:
             if (_tree.root_changed)
             {
                 _tree.root_changed = false;
-                mark_set!(typeof(this), [ "root-id", "root-port", "root-path-cost" ])();
+                mark_set!(typeof(this), "root-id")();
             }
 
             // the other stations couldn't hear us while the port discarded
@@ -829,6 +820,8 @@ private:
             update_link_speed();
             if (g_bridge_ports_changed)
                 g_bridge_ports_changed(this);
+            version (bridge_rstp)
+                refresh_tree();
         }
     }
 
@@ -1337,21 +1330,10 @@ private struct BridgePortConfig
 version (bridge_rstp)
 private enum uint default_wifi_path_cost = 1_000_000;
 
-version (bridge_rstp)
-enum PortChoice : ubyte
-{
-    detect,
-    no,
-    yes,
-}
-
 final class BridgePort : BaseObject
 {
     version (bridge_rstp)
         private alias TreeProperties = AliasSeq!(Prop!("path-cost", path_cost),
-                                                 Prop!("priority", priority),
-                                                 Prop!("edge", edge),
-                                                 Prop!("point-to-point", point_to_point),
                                                  Prop!("role", role, "status", "d"),
                                                  Prop!("state", state, "status", "d"));
     else
@@ -1490,36 +1472,6 @@ nothrow @nogc:
             return null;
         }
 
-        final ubyte priority() const pure
-            => _priority;
-        final const(char)[] priority(ubyte value)
-        {
-            if (value & 0xF)
-                return "priority must be a multiple of 16";
-            _priority = value;
-            mark_set!(typeof(this), "priority")();
-            changed();
-            return null;
-        }
-
-        final PortChoice edge() const pure
-            => _edge;
-        final void edge(PortChoice value)
-        {
-            _edge = value;
-            mark_set!(typeof(this), "edge")();
-            changed();
-        }
-
-        final PortChoice point_to_point() const pure
-            => _point_to_point;
-        final void point_to_point(PortChoice value)
-        {
-            _point_to_point = value;
-            mark_set!(typeof(this), "point-to-point")();
-            changed();
-        }
-
         final PortRole role() const pure
             => _tree_port.role;
 
@@ -1539,9 +1491,6 @@ private:
     bool offloaded;
     version (bridge_rstp)
     {
-        ubyte _priority = default_port_priority;
-        PortChoice _edge;
-        PortChoice _point_to_point;
         uint _path_cost;
         TreePort _tree_port;
     }
@@ -1569,6 +1518,8 @@ private:
 
     version (bridge_rstp)
     {
+    @optStrategy("optsize"):
+
         // A chip that hasn't let go may forward past us.
         bool tree_link()
             => _iface && _iface.running && _iface.link_up && !hw_domain;
@@ -1576,27 +1527,19 @@ private:
         PortConfig tree_config()
         {
             PortConfig config;
-            bool is_ap;
-            uint wifi_cost;
+            if (ulong speed = _iface.tx_link_speed)
+                config.path_cost = default_path_cost(speed);
             version (wifi_radio)
             {
                 if (auto wlan = dyn_cast!WLANBaseInterface(_iface.get))
                 {
-                    is_ap = wlan.is_ap;
-                    wifi_cost = default_wifi_path_cost;
+                    // Most access points only serve hosts. One with bridges behind it has them share its air.
+                    config.edge = config.shared_medium = wlan.is_ap;
+                    config.path_cost = default_wifi_path_cost;
                 }
             }
             if (_path_cost)
                 config.path_cost = _path_cost;
-            else if (wifi_cost)
-                config.path_cost = wifi_cost;
-            else if (ulong speed = _iface.tx_link_speed)
-                config.path_cost = default_path_cost(speed);
-            config.priority = _priority;
-            // Most access points only serve hosts. One with bridges behind it has them share its air.
-            config.edge = _edge == PortChoice.yes || (is_ap && _edge == PortChoice.detect);
-            config.auto_edge = _edge == PortChoice.detect;
-            config.point_to_point = _point_to_point == PortChoice.yes || (!is_ap && _point_to_point == PortChoice.detect);
             return config;
         }
 
@@ -1692,7 +1635,6 @@ nothrow @nogc:
         g_app.console.register_collection!BridgePort();
         version (bridge_rstp)
         {
-            g_app.register_enum!PortChoice();
             g_app.register_enum!PortRole();
             g_app.register_enum!PortState();
         }
@@ -2364,7 +2306,7 @@ unittest
         assert(broadcast(0) == 0b110);
         uint sent = legs[0].sends;
         assert(master.rstp(true) is null && legs[0].sends > sent);
-        assert(master.software_only && master.root_port.length == 0);
+        assert(master.software_only);
 
         // Whatever switches for the bridge is told to stop before the tree starts
         assert(offload.released);
@@ -2383,16 +2325,15 @@ unittest
         foreach (length; bad_lengths)
         {
             hear_root(0, 0x3C, length);
-            assert(master.root_port.length == 0 && master.rx_packets == delivered);
+            assert(leg_ports[0].role == PortRole.designated && master.rx_packets == delivered);
         }
 
         // Two links to the root: one is used. The third port hears nobody and becomes an edge port.
         hear_root(0);
-        assert(master.root_port == leg_names[0]);
+        assert(leg_ports[0].role == PortRole.root);
         hear_root(1);
         foreach (_; 0 .. 4)
             master.run_tree();
-        assert(master.root_port == leg_names[0] && master.root_path_cost == 20_000);
         assert(master.root_id == "1000.02:00:00:00:00:01");
         assert(leg_ports[0].role == PortRole.root && leg_ports[0].state == PortState.forwarding);
         assert(leg_ports[1].role == PortRole.alternate && leg_ports[1].state == PortState.discarding);
@@ -2407,15 +2348,15 @@ unittest
 
         // The other link takes over, and what was learned on the lost one is forgotten
         legs[0].disabled = true;
-        assert(master.root_port == leg_names[1] && leg_ports[0].state == PortState.discarding && leg_ports[1].state == PortState.forwarding);
+        assert(leg_ports[1].role == PortRole.root && leg_ports[0].state == PortState.discarding && leg_ports[1].state == PortState.forwarding);
         assert(master._address_table.get(source(0)) == -1);
 
         // Removing a port moves the others, but not their place in the tree
         leg_ports[0].destroy();
-        assert(master.root_port == leg_names[1] && leg_ports[1]._tree_port.number == 2 && broadcast(2) == 0b010);
+        assert(leg_ports[1].role == PortRole.root && leg_ports[1]._tree_port.number == 2 && broadcast(2) == 0b010);
 
         assert(master.priority(4095) !is null && master.priority(0) is null);
-        assert(master.root_port.length == 0 && master.root_path_cost == 0);
+        assert(leg_ports[1].role == PortRole.designated);
 
         assert(master.rstp(false) is null);
         foreach (leg_port; leg_ports[1 .. 3])
@@ -2485,12 +2426,9 @@ unittest
             auto wlan_port = Collection!BridgePort().alloc("bridge-test-radio-port");
             assert(wlan_port.interface_name(wlan.name[]) is null);
             PortConfig config = wlan_port.tree_config;
-            assert(config.path_cost == 1_000_000 && config.edge == ap && config.auto_edge && config.point_to_point == !ap);
-            wlan_port.edge = PortChoice.no;
-            wlan_port.point_to_point = PortChoice.yes;
+            assert(config.path_cost == 1_000_000 && config.edge == ap && config.shared_medium == ap);
             assert(wlan_port.path_cost(5) is null);
-            config = wlan_port.tree_config;
-            assert(config.path_cost == 5 && !config.edge && !config.auto_edge && config.point_to_point);
+            assert(wlan_port.tree_config.path_cost == 5);
             free(wlan_port);
             wlan.destroy();
         }
@@ -2545,9 +2483,6 @@ unittest
         bpdu = test_bpdu(1, 0x78);
         hear_air(MACAddress.stp_multicast, 39, bpdu[]);
         assert(ap_port.state == PortState.discarding);
-        ap_port.point_to_point = PortChoice.yes;
-        hear_air(MACAddress.stp_multicast, 39, bpdu[]);
-        assert(ap_port.state == PortState.forwarding && delivers() && reaches_air());
 
         ap_port.destroy();
         ap.destroy();
