@@ -1029,7 +1029,7 @@ private Expression* parse_equality_exp(ref Parser parser)
     {
         version (ExpressionDebug)
             writeDebug("EQ");
-        Type ty = parser.text.ptr[-1] == '=' ? Type.eq : Type.ne;
+        Type ty = parser.text.ptr[-2] == '=' ? Type.eq : Type.ne;
         parser.skip_whitespace();
         Expression* right = parse_relational_exp(parser);
         if (!right)
@@ -1557,6 +1557,8 @@ unittest
         builder.element("number", register_value_format!int());
         builder.constant("on", true);
         builder.constant("off", false);
+        builder.constant("two", 2);
+        builder.constant("text", "abc");
         builder.commit();
 
         Variant evaluate(const(char)[] expression)
@@ -1572,6 +1574,15 @@ unittest
         assert(evaluate("@off && @unseen") == Variant(false));
         assert(evaluate("@unseen || @on") == Variant(true));
         assert(evaluate("@number == null") == Variant(true));
+
+        foreach (equal; ["2 == 2", "@two == 2", "\"abc\" == \"abc\"", "@text == \"abc\"", "!0 == !0", "@on == @on", "null == null", "@number == null", "1 == 2 == 0", "@two == 3 == @off"])
+            assert(evaluate(equal) == Variant(true), equal);
+        foreach (unequal; ["2 != 2", "@two != 2", "\"abc\" != \"abc\"", "@text != \"abc\"", "!0 != !0", "@on != @on", "null != null", "@number != null", "1 != 2 == 0", "@two != 3 == @off", "@two == 2 != @on"])
+            assert(evaluate(unequal) == Variant(false), unequal);
+        foreach (unequal; ["2 != 3", "@two != 3", "\"abc\" != \"abd\"", "@text != \"abd\"", "!0 != !1", "@on != @off", "@two != null", "@text != null", "@off != null", "1 != 2 == 1", "@two != 3 == @on", "@two != 2 || @text != \"x\""])
+            assert(evaluate(unequal) == Variant(true), unequal);
+        foreach (relation; ["@two <= 2", "@two >= 2", "@two < 3", "@two > 1", "!(@two < 2)", "!(@two > 2)", "!(@two >= 3)", "!(@two <= 1)"])
+            assert(evaluate(relation) == Variant(true), relation);
         ctx.root = null;
     }
 
