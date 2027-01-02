@@ -1,50 +1,55 @@
-name: Temporary size comparison
+name: Temporary ac2 RAM test
 "on":
   pull_request:
     types: [opened, synchronize, reopened]
 permissions:
   contents: read
 jobs:
-  size:
+  ram:
     if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'mikrotik-wifi/hosted-size'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { name: before, commit: da707e093aa4c1c80cdef84cd7db8e4bc2190e41 }
-          - { name: mac, commit: 8cb2d2c1ebd5269612093a75a8301620c2ae7364 }
-          - { name: mac-driver, commit: 8df514901dc2f4c9b0bdd517e84576080c92b388 }
-          - { name: extras, commit: a4c66b3005a5040968170bc4bb4ed2e1aa52b382 }
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: ${{ matrix.commit }}
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: proposal
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: cccb54035ce70ad2090f9f96514a877516d3f922
+          path: target
           submodules: recursive
           persist-credentials: false
+      - name: Verify isolated sources
+        run: |
+          cd target
+          patch --batch --fuzz=0 -p1 < ../proposal/bench/ram.patch
+          sha256sum -c ../proposal/bench/inputs.sha256
       - uses: dlang-community/setup-dlang@v2
         with:
           compiler: ldc-1.43.0
-      - uses: ./.github/actions/apt-install
+      - uses: ./target/.github/actions/apt-install
         with:
           key: arm-none-eabi
           packages: gcc-arm-none-eabi picolibc-arm-none-eabi libnewlib-arm-none-eabi
-      - name: Build hap-ac2
+      - name: Build only hap-ac2
         shell: bash
         run: |
           set -euo pipefail
+          cd target
           mkdir out
-          timeout 480 make -j2 PLATFORM=ipq4018 BOARD=hap-ac2 CONFIG=release BUILD_ID=size 2>&1 | tail -40 > out/build.log
-          f=bin/ipq4018_hap-ac2_release/openwatt
-          arm-none-eabi-size -A $f > out/size.txt
-          arm-none-eabi-nm -S --size-sort $f > out/symbols.txt
-          arm-none-eabi-nm -n $f > out/addresses.txt
-          strings -n 4 $f | sort > out/strings.txt
-          arm-none-eabi-objcopy -O binary --only-section=.rodata $f out/rodata.bin || true
+          timeout 360 make -j2 PLATFORM=ipq4018 BOARD=hap-ac2 CONFIG=release BUILD_ID=ac2-stack-1 'WITHOUT=ip_forward fs' 2>&1 | tee out/build.log
+          cp bin/ipq4018_hap-ac2_release/kernel out/
+          cp platforms/ipq4018/vendor/hap-ac2/LICENSE.QualcommAtheros-ath10k out/
+          cp ../proposal/bench/inputs.sha256 out/
+          arm-none-eabi-nm -S --size-sort bin/ipq4018_hap-ac2_release/openwatt > out/symbols.txt
+          arm-none-eabi-size -A bin/ipq4018_hap-ac2_release/openwatt > out/size.txt
+          cd out
+          sha256sum kernel build.log symbols.txt size.txt LICENSE.QualcommAtheros-ath10k inputs.sha256 > SHA256SUMS
       - uses: actions/upload-artifact@v6
-        if: always()
         with:
-          name: size-${{ matrix.name }}
-          path: out/
-          retention-days: 2
+          name: ac2-stack-1
+          path: target/out/
+          retention-days: 1
+          if-no-files-found: error
