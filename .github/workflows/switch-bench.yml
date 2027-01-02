@@ -11,24 +11,27 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: hex-cut0, ref: 8de2504de71de5c970002ff5846fb991cc5c0398, platform: mt7621, board: rb760igs, cut: 0 }
-          - { name: hex-cut1, ref: 8de2504de71de5c970002ff5846fb991cc5c0398, platform: mt7621, board: rb760igs, cut: 1 }
-          - { name: hex-cut2, ref: 8de2504de71de5c970002ff5846fb991cc5c0398, platform: mt7621, board: rb760igs, cut: 2 }
-          - { name: ac2-cut0, ref: 8de2504de71de5c970002ff5846fb991cc5c0398, platform: ipq4018, board: hap-ac2, cut: 0 }
-          - { name: ac2-cut1, ref: 8de2504de71de5c970002ff5846fb991cc5c0398, platform: ipq4018, board: hap-ac2, cut: 1 }
-          - { name: ac2-cut2, ref: 8de2504de71de5c970002ff5846fb991cc5c0398, platform: ipq4018, board: hap-ac2, cut: 2 }
+          - { name: small-hex, ref: 95b15bdc07cfef425b32721a915ce84fbb9e5f4c, platform: mt7621, board: rb760igs, cut: 0 }
+          - { name: small-ac2, ref: 95b15bdc07cfef425b32721a915ce84fbb9e5f4c, platform: ipq4018, board: hap-ac2, cut: 0 }
+          - { name: small-ax2, ref: 95b15bdc07cfef425b32721a915ce84fbb9e5f4c, platform: ipq6010, board: hap-ax2, cut: 0 }
+          - { name: selftest, ref: 95b15bdc07cfef425b32721a915ce84fbb9e5f4c, platform: ipq4018, board: hap-ac2, urt: 80d224961dc7498a8af6faa8d647f955369c2aa3 }
+          - { name: selftest-faked, ref: 95b15bdc07cfef425b32721a915ce84fbb9e5f4c, platform: ipq4018, board: hap-ac2, urt: 80d224961dc7498a8af6faa8d647f955369c2aa3, fake: 3 }
     steps:
       - uses: actions/checkout@v5
         with:
           ref: ${{ matrix.ref }}
           submodules: recursive
           fetch-depth: 1
-      - uses: actions/checkout@v5
-        with:
-          path: bench
-          fetch-depth: 1
-      - name: Apply the size trial
-        run: python3 bench/.github/workflows/size_cut.py ${{ matrix.cut }} && git -C third_party/urt diff --stat
+      - name: Select uRT and log the retries
+        if: matrix.urt
+        run: |
+          (cd third_party/urt && git fetch --depth 1 origin ${{ matrix.urt }} && git checkout FETCH_HEAD)
+          u=third_party/urt/src/urt/driver/ipq4018
+          sed -i 's/^    ubyte retries;/    public ubyte retries;/' $u/psgmii.d
+          sed -i '0,/^private:/s//uint calibration_retries() => _calibration.retries;\r\n\r\nprivate:/' $u/ports.d
+          if [ -n "${{ matrix.fake }}" ]; then sed -i 's/if (!deaf || retries == max_retries)/if ((!deaf \&\& retries >= ${{ matrix.fake }}) || retries == max_retries)/' $u/psgmii.d; grep -c 'retries >= ${{ matrix.fake }}' $u/psgmii.d; fi
+          sed -i 's/^module driver.baremetal.ethernet;/module driver.baremetal.ethernet;\r\nimport bench_ports = urt.driver.ipq4018.ports;/; s/log.info("link up: ", /log.info("calibration retries ", bench_ports.calibration_retries(), ", link up: ", /' src/driver/baremetal/ethernet.d
+          grep -c "public ubyte retries" $u/psgmii.d; grep -n "calibration_retries" $u/ports.d src/driver/baremetal/ethernet.d
       - uses: dlang-community/setup-dlang@v2
         with:
           compiler: ${{ matrix.platform == 'mt7621' && 'ldc-1.43.0' || 'ldc' }}
@@ -43,7 +46,7 @@ jobs:
           mkdir out
           cp bin/${{ matrix.platform }}_${{ matrix.board }}_release/kernel out/
           elf=bin/${{ matrix.platform }}_${{ matrix.board }}_release/openwatt
-          pre=${{ matrix.platform == 'mt7621' && 'mipsel-linux-gnu-' || 'arm-none-eabi-' }}
+          pre=${{ matrix.platform == 'mt7621' && 'mipsel-linux-gnu-' || matrix.platform == 'ipq6010' && 'aarch64-none-elf-' || 'arm-none-eabi-' }}
           ${pre}nm -S --size-sort "$elf" > out/nm.txt
           ${pre}nm -n -S "$elf" > out/map.txt
           test "$(wc -l < out/nm.txt)" -gt 1000
