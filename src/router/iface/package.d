@@ -903,7 +903,7 @@ protected:
 
     void slave_incoming(Packet* packet, byte slave_id)
     {
-        assert(false, "Override this method to implement a _master interface");
+        drop(packet);
     }
 
     final void fire_subscribers(const(Packet)* packet, PacketDirection direction = PacketDirection.incoming)
@@ -1188,7 +1188,7 @@ private:
     void subscribe_master()
     {
         if (!_master_subscribed && running)
-            if (auto master = dyn_cast!(router.iface.bridge.BridgeInterface)(_master.get))
+            if (auto master = _master.get)
             {
                 master.subscribe(&master_state_change);
                 _master_subscribed = true;
