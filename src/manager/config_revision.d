@@ -6,6 +6,7 @@ import urt.algorithm : qsort;
 import urt.array : Array;
 import urt.conv : parse_int_fast;
 import urt.crc : calculate_crc, Algorithm;
+import urt.driver.nvs : has_nvs;
 import urt.log;
 import urt.mem;
 import urt.result;
@@ -16,6 +17,9 @@ import manager.fs;
 
 nothrow @nogc:
 
+
+// The boot guard keeps its state in revisions unless there is NVS. Nothing else reads or replaces them this way.
+enum bool boot_state_files = !has_nvs;
 
 alias RevisionValidator = bool function(const(char)[]) nothrow @nogc;
 alias RevisionCompletion = void delegate(ref ConfigRevisions job) nothrow @nogc;
@@ -40,7 +44,7 @@ nothrow @nogc:
         => _result;
 
 private:
-    enum Op : ubyte { idle, load, save, newest, erase }
+    enum Op : ubyte { idle, load, read, save, replace, append, newest, erase }
     enum Step : ubyte { open, read, close, load, retire, write, commit, discard, prune, remove }
 
     FileTransfer _transfer;
@@ -53,6 +57,7 @@ private:
     const(char)[] _path;
     RevisionValidator _validate;
     size_t _index;
+    int _keep;
     Result _result;
     char[path_capacity] _buffer = void;
     char[path_capacity] _destination = void;
@@ -83,6 +88,22 @@ void load_config_revision(ref ConfigRevisions job, const(char)[] base, RevisionV
 void save_config_revision(ref ConfigRevisions job, const(char)[] base, const(char)[] data)
     => begin(job, ConfigRevisions.Op.save, base, data);
 
+static if (boot_state_files)
+{
+    // As load_config_revision, but it only reads: unusable and surplus revisions stay.
+    void read_config_revision(ref ConfigRevisions job, const(char)[] base, RevisionValidator validate)
+        => begin(job, ConfigRevisions.Op.read, base, null, validate);
+
+    // As save_config_revision, for a checksum mount where `keep` is the one good revision, or 0 for none. The rest are deleted after
+    // the write, or to make room for a retry if it failed. Without clean_up nothing is deleted, and a full set of revisions whose
+    // newest is unusable refuses another.
+    void replace_config_revision(ref ConfigRevisions job, const(char)[] base, const(char)[] data, int keep, bool clean_up)
+    {
+        job._keep = keep;
+        begin(job, clean_up ? ConfigRevisions.Op.replace : ConfigRevisions.Op.append, base, data);
+    }
+}
+
 void newest_config_revision(ref ConfigRevisions job, const(char)[] base)
     => begin(job, ConfigRevisions.Op.newest, base);
 
@@ -99,6 +120,9 @@ enum revision_footer_size = 18;
 enum retained_config_revisions = 5;
 enum retained_checksum_revisions = 2;
 enum path_capacity = 256;
+
+bool guard_op(ref const ConfigRevisions job, Op op)
+    => boot_state_files && job._op == op;
 
 static immutable string[3] erase_suffixes = [ "", ".tmp", ".bad" ];
 
@@ -172,7 +196,7 @@ void step(ref ConfigRevisions job, Result result)
             job._listed = true;
             return list(job);
         case Step.discard:
-            return finish(job, job._result);
+            return start_prune(job, size_t.max);
         case Step.prune:
             if (!result)
                 log_warning("config", "could not prune revision '", job._path, "'");
@@ -193,6 +217,8 @@ void transfer_step(ref ConfigRevisions job, Result result)
 {
     if (job._step == Step.write)
     {
+        if (guard_op(job, Op.append))
+            return finish(job, result);
         if (!result)
         {
             job._result = result;
@@ -218,6 +244,11 @@ void transfer_step(ref ConfigRevisions job, Result result)
     if (!valid_revision(text) || (job._validate && !job._validate(text)) || job._rollback)
     {
         free(text);
+        if (guard_op(job, Op.read))
+        {
+            ++job._index;
+            return next_load(job);
+        }
         job._rollback = false;
         job._step = Step.retire;
         if (checksum(job))
@@ -227,7 +258,7 @@ void transfer_step(ref ConfigRevisions job, Result result)
     log_info("config", "loaded revision '", job._path, "'");
     job.data = text;
     job.revision = job._revisions[job._index];
-    if (!checksum(job))
+    if (guard_op(job, Op.read) || !checksum(job))
         return finish(job, Result.success);
     job._index += retained_checksum_revisions;
     next_prune(job);
@@ -244,44 +275,56 @@ void listed(ref ConfigRevisions job)
                 job.revision = job._revisions[0];
             return finish(job, Result.success);
         case Op.load:
+        case Op.read:
             job._index = 0;
             return next_load(job);
         case Op.erase:
             job._index = 0;
             return next_remove(job);
         case Op.save:
+        case Op.replace:
+        case Op.append:
+            if (guard_op(job, Op.append) && job._revisions.length >= retained_config_revisions && job._revisions[0] != job._keep)
+                return finish(job, InternalResult.failed);
             if (job._listed)
                 return start_prune(job, retained_config_revisions);
             if (!job._revisions.empty && job._revisions[0] == int.max)
                 return finish(job, InternalResult.failed);
             job.revision = job._revisions.empty ? 1 : job._revisions[0] + 1;
-            job._path = concat(job._buffer[], job._base, '.', job.revision, checksum(job) ? "" : ".tmp");
+            set_path(job, job.revision, checksum(job) ? "" : ".tmp");
             revision_footer(job._source, job._footer);
             job._step = Step.write;
             return save_file(job._transfer, job._path, job._source, job._footer[]);
     }
 }
 
+void set_path(ref ConfigRevisions job, int revision, string suffix = "")
+{
+    job._path = concat(job._buffer[], job._base, '.', revision, suffix);
+}
+
 void next_load(ref ConfigRevisions job)
 {
     if (job._index == job._revisions.length)
         return finish(job, Result.success);
-    job._path = concat(job._buffer[], job._base, '.', job._revisions[job._index]);
+    set_path(job, job._revisions[job._index]);
     job._step = Step.load;
     load_file(job._transfer, job._path);
 }
 
 void start_prune(ref ConfigRevisions job, size_t keep)
 {
-    job._index = keep;
+    job._index = guard_op(job, Op.replace) ? 0 : keep;
     next_prune(job);
 }
 
 void next_prune(ref ConfigRevisions job)
 {
+    if (guard_op(job, Op.replace) && job._index < job._revisions.length && job._revisions[job._index] == job._keep)
+        ++job._index;
     if (job._index >= job._revisions.length)
-        return finish(job, Result.success);
-    job._path = concat(job._buffer[], job._base, '.', job._revisions[job._index]);
+        return finish(job, job._result);
+    set_path(job, job._revisions[job._index]);
     job._step = Step.prune;
     delete_file(job._request, job._path);
 }
@@ -291,7 +334,7 @@ void next_remove(ref ConfigRevisions job)
     if (job._index == job._revisions.length * erase_suffixes.length)
         return finish(job, job._result);
     size_t i = job._index;
-    job._path = concat(job._buffer[], job._base, '.', job._revisions[i / erase_suffixes.length], erase_suffixes[i % erase_suffixes.length]);
+    set_path(job, job._revisions[i / erase_suffixes.length], erase_suffixes[i % erase_suffixes.length]);
     job._step = Step.remove;
     delete_file(job._request, job._path);
 }
@@ -466,6 +509,50 @@ unittest
         assert(job.result && !exists("owr/state.1.bad") && !exists("owr/state.3.bad"));
 
         assert(unmount_filesystem("owr"));
+
+        static if (boot_state_files)
+        {
+            import driver.fs : FileBackendOps;
+
+            // One job across operations and paths: the revision a replace keeps means nothing to the next operation.
+            FileBackend host = host_backend(root);
+            __gshared FileBackendOps flat;
+            flat.execute = host.ops.execute;
+            flat.start = host.ops.start;
+            flat.stop = host.ops.stop;
+            flat.caps = FileCaps.directories;
+            assert(mount_filesystem("owr", FileBackend(host.context, cast(immutable)&flat)));
+            void replace(const(char)[] path, int keep, bool clean_up)
+            {
+                replace_config_revision(job, path, "state", keep, clean_up);
+                wait();
+                assert(job.result);
+            }
+            foreach (clean_up; [ true, false ])
+            {
+                replace("owr/guard", 0, true);
+                replace("owr/guard", job.revision, clean_up);
+                assert(exists("owr/guard.1") && exists("owr/guard.2"));
+                save("first", 1);
+                save("second", 2);
+                save("third", 3);
+                assert(!exists("owr/state.1") && exists("owr/state.2"));
+                erase_config_revisions(job, base);
+                wait();
+
+                foreach (i; 0 .. 3)
+                    replace(base, 0, false);
+                replace("owr/guard", 1, clean_up);
+                assert(load().startsWith("state\n") && job.revision == 3);
+                free(job.data);
+                assert(!exists("owr/state.1") && exists("owr/state.2"));
+                erase_config_revisions(job, base);
+                wait();
+                erase_config_revisions(job, "owr/guard");
+                wait();
+            }
+            assert(unmount_filesystem("owr"));
+        }
         assert(host_remove_directory(root));
     }
 }

@@ -58,6 +58,14 @@ Five power-ons that each end within five seconds select bring-up defaults for on
 boot, skipping `user.conf` without erasing anything. On supported OTA platforms, a
 new firmware image that keeps crashing even with defaults can roll back.
 
+The guard counts a boot once the start-up storage steps that apply have returned, even with an
+error: mounting, listing the saved revisions, and reading `startup.conf` and the guard's own state.
+A crash before that is not counted and can repeat for ever. On storage without atomic replacement
+the guard keeps its state in numbered `conf/boot.state.<n>` files. After a crash it deletes none
+of them; that clean-up waits for a power-on, or a deliberate restart with no crashes outstanding.
+Some steps still use storage and can crash again: saving the state, loading secrets (on every step),
+and loading or replacing a saved revision.
+
 Restore requires referenced objects to exist. Settings for objects created during
 startup may not fully restore, including their disabled state. Recovery detects
 corrupt scripts and crashes; it does not verify remote connectivity.

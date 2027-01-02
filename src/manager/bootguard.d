@@ -1,7 +1,6 @@
 module manager.bootguard;
 
 import urt.driver.nvs;
-import urt.driver.reset : has_reset_record, reset_record_scratch;
 import urt.crc;
 import urt.log;
 import urt.result : SizeResult;
@@ -15,11 +14,21 @@ static if (has!"fs")
 {
     import urt.mem : alloc, free, memcpy;
 
-    import manager.config_revision : ConfigRevisions, RevisionCompletion, checksum_commit, load_config_revision, save_config_revision;
+    import manager.config_revision : ConfigRevisions, RevisionCompletion, boot_state_files, checksum_commit;
     import manager.fs : FileRequest, FileTransfer, delete_file, load_file, missing, mounted, rename_file, save_file;
 }
 
-import driver.system : ResetClass, ImageId, OtaImage, reset_class, reset_reason, ota_running_image, ota_accept_image, ota_previous_image, ota_revert, system_reboot;
+import driver.system : ResetClass, ImageId, OtaImage, reset_reason, ota_running_image, ota_accept_image, ota_previous_image, ota_revert, system_reboot;
+
+version (Embedded) {}
+else version (unittest) version = StandInReset;
+
+version (StandInReset) {}
+else
+{
+    import driver.system : reset_class;
+    import urt.driver.reset : has_reset_record, reset_record_scratch;
+}
 
 nothrow @nogc:
 
@@ -46,6 +55,7 @@ enum Duration healthy_uptime = 60.seconds;
 
 alias BootGuardReady = void delegate() nothrow @nogc;
 
+// Writes and deletes nothing: a crash here is not yet counted, so it would repeat for ever.
 void boot_guard_read(BootGuardReady ready)
 {
     static if (file_state)
@@ -58,7 +68,7 @@ void boot_guard_read(BootGuardReady ready)
             if (!checksum_commit(boot_state_path, true))
                 return load_file(_file_io, boot_state_path);
             if (start_revision_io(&_state_io.revision_loaded))
-                return load_config_revision(*_revision_io, boot_state_path, &valid_boot_state_revision);
+                return read_config_revision(*_revision_io, boot_state_path, &valid_boot_state_revision);
             _ready = null;
             unreadable_state();
         }
@@ -106,6 +116,8 @@ BootDecision boot_guard_begin(int newest_revision, bool has_startup)
     {
         case ResetClass.power:
             trial = Trial.init;
+            static if (file_state)
+                _clean_up = true;
             if (++_state.gesture >= gesture_count)
             {
                 _state.gesture = 0;
@@ -126,6 +138,9 @@ BootDecision boot_guard_begin(int newest_revision, bool has_startup)
 
         case ResetClass.deliberate:
             _state.gesture = 0;
+            // Not after a crash, even once healthy: a delete that always crashes would then restart the node every minute.
+            static if (file_state)
+                _clean_up = trial == Trial.init;
             break;
     }
     d.rung = d.one_shot ? Rung.defaults : first_existing(cast(Rung)trial.rung);
@@ -197,19 +212,26 @@ __gshared bool _have_stored;
 __gshared bool _image_known;
 __gshared bool _accept_pending;
 
-enum file_state = !has_nvs && has!"fs";
+static if (has!"fs")
+    enum file_state = boot_state_files;
+else
+    enum file_state = false;
 static if (file_state)
 {
+    import manager.config_revision : read_config_revision, replace_config_revision;
+
     __gshared ConfigRevisions* _revision_io;
     __gshared FileTransfer _file_io;
     __gshared FileRequest _state_request;
     __gshared BootRecord _record;
     __gshared size_t _record_size;
+    __gshared int _record_revision;
     __gshared BootGuardReady _ready;
     __gshared bool _storage;
     __gshared bool _persisted;
     __gshared bool _rewrite;
     __gshared bool _legacy_state;
+    __gshared bool _clean_up;
 }
 
 // The retained record carries the trial where the platform has one; checkpoint() writes it back.
@@ -220,6 +242,25 @@ static if (has_reset_record)
 }
 else
     ref Trial trial() => _state.trial;
+
+version (StandInReset)
+{
+    // No host keeps a reset record, so the tests supply one.
+    enum bool has_reset_record = true;
+    __gshared ResetClass _test_reset;
+    __gshared ubyte[2] _test_scratch;
+
+    ResetClass reset_class()
+        => _test_reset;
+
+    ubyte[2] reset_record_scratch()
+        => _test_scratch;
+
+    void reset_record_scratch(ubyte[2] value)
+    {
+        _test_scratch = value;
+    }
+}
 
 bool pending() => _image_known && _state.pending;
 
@@ -373,7 +414,7 @@ static if (file_state)
         }
         if (!start_revision_io(&_state_io.revision_saved))
             return state_written(false);
-        save_config_revision(*_revision_io, boot_state_path, cast(const(char)[])_record.bytes);
+        replace_config_revision(*_revision_io, boot_state_path, cast(const(char)[])_record.bytes, _record_revision, _clean_up);
     }
 
     bool start_revision_io(RevisionCompletion done)
@@ -413,8 +454,10 @@ static if (file_state)
         void revision_saved(ref ConfigRevisions io)
         {
             bool saved = !!io.result;
+            if (saved)
+                _record_revision = io.revision;
             release_revision_io();
-            if (!saved || !_legacy_state)
+            if (!saved || !_legacy_state || !_clean_up)
                 return state_written(saved);
             _state_request.callback = &legacy_state_removed;
             delete_file(_state_request, boot_state_path);
@@ -444,6 +487,7 @@ static if (file_state)
             bool loaded = !!io.result;
             char[] data = io.data;
             io.data = null;
+            _record_revision = io.revision;
             release_revision_io();
             if (!loaded)
                 unreadable_state();
@@ -628,6 +672,228 @@ static if (file_state)
         log_error("system", "boot guard: cannot read '", boot_state_path, "'; recovery state is not persisted this boot");
         _storage = false;
     }
+}
+
+version (unittest) static if (file_state)
+package void test_crash_loop_storage()
+{
+    import urt.file : FileAttributes, create_directory, get_file_attributes, remove_directory, remove = delete_file;
+    import driver.fs : FileBackendOps;
+    import driver.fs.host : host_backend;
+    import manager.fs : CommandKind, FileBackend, FileCaps, FileOpenMode, InternalResult, Result, mount_filesystem,
+        process_file_completions, run_file_request, run_file_transfer, unmount_filesystem;
+
+    enum root = "bootguard_crash_test.tmp";
+
+    // Flat storage without rename. A crash takes every later request with it until the next boot.
+    static struct Storage
+    {
+    static nothrow @nogc:
+        __gshared FileBackend host;
+        __gshared uint deletes;
+        __gshared uint writes;
+        __gshared bool crash_on_delete;
+        __gshared bool crashed;
+        __gshared bool full;
+
+        bool start(void*)
+            => host.ops.start(host.context);
+
+        void stop(void*)
+            => host.ops.stop(host.context);
+
+        void execute(void*, ref FileRequest request)
+        {
+            CommandKind kind = request.command.kind;
+            bool closes = kind == CommandKind.close || kind == CommandKind.close_directory;
+            if (crashed && !closes)
+                return request.complete(InternalResult.failed);
+            if (kind == CommandKind.remove)
+            {
+                ++deletes;
+                crashed = crash_on_delete;
+                if (crashed)
+                    return request.complete(InternalResult.failed);
+                const(char)[] path = tconcat(root, '/', request.command.path);
+                FileAttributes attributes;
+                bool occupied = get_file_attributes(path, attributes) && attributes.size;
+                Result removed = remove(path);
+                if (removed && occupied)
+                    full = false;
+                return request.complete(removed);
+            }
+            if (kind == CommandKind.write && full)
+                return request.complete(InternalResult.failed);
+            writes += kind == CommandKind.open && request.command.mode != FileOpenMode.ReadExisting;
+            host.ops.execute(host.context, request);
+        }
+
+        static immutable FileBackendOps ops = { execute: &execute, start: &start, stop: &stop, caps: FileCaps.directories };
+    }
+
+    static struct Ready
+    {
+    nothrow @nogc:
+        bool set;
+
+        void raise()
+        {
+            set = true;
+        }
+    }
+
+    static void cancel_timers()
+    {
+        g_app.cancel(&_timers.settled);
+        g_app.cancel(&_timers.healthy);
+        g_app.cancel(&_timers.retry);
+    }
+
+    const old_state = _state;
+    const old_stored = _stored;
+    const old_have_stored = _have_stored;
+    scope(exit)
+    {
+        cancel_timers();
+        _state = old_state;
+        _stored = old_stored;
+        _have_stored = old_have_stored;
+        _trial = Trial.init;
+        _why = null;
+        _storage = _begun = _has_saved = _has_startup = _trusted = _legacy_state = _clean_up = false;
+    }
+
+    assert(create_directory(root));
+    Storage.host = host_backend(root);
+    assert(mount_filesystem("conf", FileBackend(null, &Storage.ops)));
+    assert(checksum_commit(boot_state_path, true));
+
+    FileTransfer file;
+    static const(char)[] revision_path(uint number)
+        => number ? tconcat(boot_state_path, '.', number) : boot_state_path;
+    void put(uint number, const(void)[] data)
+    {
+        const(char)[] path = revision_path(number);
+        assert(run_file_transfer(file, (ref t) => save_file(t, path, data)));
+    }
+    static bool exists(uint number)
+    {
+        import urt.file : file_exists;
+        return file_exists(tconcat(root, revision_path(number)["conf".length .. $]));
+    }
+    static void finish_io()
+    {
+        process_file_completions(() => !_revision_io && !_state_request.pending);
+    }
+    BootDecision boot(ResetClass reset, int newest = 1)
+    {
+        cancel_timers();
+        Storage.crashed = false;
+        Storage.deletes = Storage.writes = 0;
+        _state = _stored = BootState.init;
+        _trial = Trial.init;
+        _why = null;
+        _have_stored = _persisted = _legacy_state = _clean_up = false;
+        _record_size = 0;
+        _test_reset = reset;
+        Ready ready;
+        boot_guard_read(&ready.raise);
+        process_file_completions(() => ready.set);
+        assert(!Storage.deletes && !Storage.writes, "storage was changed before the boot was counted");
+        assert(_storage);
+        BootDecision decision = boot_guard_begin(newest, true);
+        assert(_state.trusted_revision == 1, "the last good record was lost");
+        finish_io();
+        return decision;
+    }
+    static void retry()
+    {
+        _timers.retry(MonoTime());
+        finish_io();
+    }
+
+    _test_scratch = [0, 0];
+    BootState state;
+    state.trusted_revision = 1;
+    state.gesture = 1;
+    BootRecord record = BootRecord(state);
+    ConfigRevisions job;
+    replace_config_revision(job, boot_state_path, cast(const(char)[])record.bytes, 0, false);
+    process_file_completions(() => !job.pending);
+    assert(job.result && job.revision == 1);
+    put(2, "torn");
+
+    // The store is full, every delete crashes, and each boot finds the same state to replace.
+    Storage.full = Storage.crash_on_delete = true;
+    boot(ResetClass.deliberate);
+    assert(Storage.crashed && Storage.deletes == 1);
+    foreach (uint crashes; 1 .. 10)
+    {
+        BootDecision decision = boot(ResetClass.crash);
+        assert(decision.rung == (crashes < 3 ? Rung.saved : crashes < 6 ? Rung.startup : Rung.defaults));
+        assert(_test_scratch[0] == crashes % 3);
+        retry();
+        assert(!Storage.crashed && !Storage.deletes, "a boot after a crash cleaned up");
+        assert(!_persisted && Storage.full && exists(1) && exists(2) && !exists(6));
+    }
+    boot_guard_loaded(Rung.defaults, 0);
+    _timers.healthy(MonoTime());
+    finish_io();
+    assert(!Storage.crashed && _test_scratch == [0, 0]);
+
+    // A power-on tries the clean-up again; it costs one crash, not a loop.
+    boot(ResetClass.power);
+    assert(Storage.crashed && Storage.deletes == 1);
+    assert(boot(ResetClass.crash).rung == Rung.saved && !Storage.crashed && _test_scratch == [1, 0]);
+    boot(ResetClass.deliberate);
+    assert(!Storage.deletes && _test_scratch == [1, 0]);
+
+    // The third crash on an unproven revision clears the strikes and stays on the saved rung.
+    boot(ResetClass.crash, 2);
+    assert(boot(ResetClass.crash, 2).retire_revision && _test_scratch == [0, 0]);
+    assert(!Storage.deletes);
+
+    // Once deletes work, removing the stale file makes room and the retry lands.
+    Storage.crash_on_delete = false;
+    boot(ResetClass.power);
+    assert(!_persisted && !Storage.full && exists(1));
+    foreach (uint i; 2 .. 10)
+        assert(!exists(i));
+    retry();
+    assert(_persisted && exists(1) && exists(2) && !exists(3));
+
+    // With room, a boot after a crash saves once and leaves the older revisions.
+    boot(ResetClass.crash);
+    assert(_persisted && Storage.writes == 1 && !Storage.deletes && exists(1) && exists(3));
+    boot(ResetClass.crash);
+    assert(_persisted && !Storage.writes && !Storage.deletes);
+
+    // The gesture counts although every power-on crashes in the clean-up.
+    Storage.crash_on_delete = true;
+    foreach (uint count; 1 .. gesture_count + 1)
+    {
+        assert(boot(ResetClass.power).one_shot == (count == gesture_count));
+        assert(Storage.crashed && Storage.deletes == 1);
+    }
+    Storage.crash_on_delete = Storage.crashed = false;
+
+    void remove_all()
+    {
+        foreach (uint i; 0 .. 20)
+        {
+            const(char)[] path = revision_path(i);
+            FileRequest request;
+            run_file_request(request, (ref r) => delete_file(r, path));
+        }
+    }
+    remove_all();
+    put(0, record.bytes);
+    boot(ResetClass.crash);
+    assert(_persisted && !Storage.deletes && exists(0) && exists(1));
+
+    remove_all();
+    assert(unmount_filesystem("conf"));
+    assert(remove_directory(root));
 }
 
 unittest

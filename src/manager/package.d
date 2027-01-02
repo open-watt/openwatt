@@ -1717,6 +1717,15 @@ static if (has!"api" || has!"automation" || has!"mqtt" || has!"sync") unittest
         test_get_long_path();
     }
     version (automation) test_timer_release(app);
+    version (fs)
+    {
+        import manager.config_revision : boot_state_files;
+        static if (boot_state_files)
+        {
+            import manager.bootguard : test_crash_loop_storage;
+            test_crash_loop_storage();
+        }
+    }
     version (mqtt)
     {
         import protocol.mqtt.ha_discovery : test_ha_discovery;
