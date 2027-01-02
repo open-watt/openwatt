@@ -1,5 +1,7 @@
 module protocol.dhcp.client;
 
+version = DebugDHCP;
+
 version (dhcp_client):
 
 import urt.inet;

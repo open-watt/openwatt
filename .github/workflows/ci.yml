@@ -29,7 +29,7 @@ jobs:
           set -euo pipefail
           cd target
           mkdir out
-          timeout 360 make -j2 PLATFORM=ipq4018 BOARD=hap-ac2 CONFIG=release BUILD_ID=ac2-client-1 'WITHOUT=ip_forward fs' 2>&1 | tee out/build.log
+          timeout 360 make -j2 PLATFORM=ipq4018 BOARD=hap-ac2 CONFIG=release BUILD_ID=ac2-client-2 'WITHOUT=ip_forward fs' 2>&1 | tee out/build.log
           cp bin/ipq4018_hap-ac2_release/kernel out/
           cp platforms/ipq4018/vendor/hap-ac2/LICENSE.QualcommAtheros-ath10k out/
           arm-none-eabi-nm -S --size-sort bin/ipq4018_hap-ac2_release/openwatt > out/symbols.txt
@@ -38,7 +38,7 @@ jobs:
           sha256sum kernel build.log symbols.txt size.txt LICENSE.QualcommAtheros-ath10k > SHA256SUMS
       - uses: actions/upload-artifact@v6
         with:
-          name: ac2-client-1
+          name: ac2-client-2
           path: target/out/
           retention-days: 1
           if-no-files-found: error
