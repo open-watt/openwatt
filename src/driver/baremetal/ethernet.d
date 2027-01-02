@@ -377,32 +377,35 @@ nothrow @nogc:
     }
 }
 
-// Unnamed means the first MAC of the kind, so a board with one needs no device property.
+// Unnamed means the first device of the kind, so a board with one needs no device property.
 ubyte mac_resolve(const(char)[] device, bool is_switch)
 {
     foreach (ubyte mac; 0 .. num_ethernet)
     {
-        if (device.length ? eth_name(mac) == device : (eth_ports(mac) > 1) == is_switch)
+        if (device.length ? (is_switch ? eth_switch_name(mac) : eth_name(mac)) == device : !is_switch || eth_ports(mac) > 1)
             return mac;
     }
     return ubyte.max;
 }
 
-// A switch's port is bound while it has a device, and never falls back to a MAC of its own.
+// A switch's port is bound while it has a device, and never falls back to another switch.
 ubyte port_resolve(ref const MacPort p)
-    => p.switch_port && !p.device ? ubyte.max : mac_resolve(p.device[], false);
+    => p.switch_port && !p.device ? ubyte.max : mac_resolve(p.device[], p.switch_port);
 
 bool port_valid(ref const MacPort p)
 {
     immutable mac = port_resolve(p);
-    return mac < num_ethernet && (p.switch_port ? p.port < eth_ports(mac) : eth_ports(mac) == 1);
+    return mac < num_ethernet && (!p.switch_port || p.port < eth_ports(mac));
 }
 
 const(char)[] port_attach(ref MacPort p)
 {
     static if (has_eth_pages)
         p.config.rx_headroom = packet_prefix_size + 24;     // the header a forwarded frame gains, past the one it loses
-    if (eth_open(p.eth, port_resolve(p), p.port, p.config, &rx_thunk, &link_thunk, &p).failed)
+    // An interface on a switch's MAC is the CPU's own port, which connects all the front ports in hardware.
+    immutable mac = port_resolve(p);
+    immutable count = eth_ports(mac);
+    if (eth_open(p.eth, mac, !p.switch_port && count > 1 ? cast(ubyte)count : p.port, p.config, &rx_thunk, &link_thunk, &p).failed)
         return "ethernet MAC or PHY init failed";
     // A reopened MAC's clock starts over, so the last pairing no longer places its stamps.
     static if (has_eth_timestamp)

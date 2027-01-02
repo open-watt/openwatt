@@ -13,8 +13,8 @@ else version (linux)
     alias SFPPort = SFPInterface;
 else
 {
-    import driver.ethernet : has_builtin_ethernet;
-    static if (has_builtin_ethernet)
+    import urt.driver.ethernet : num_ethernet;
+    static if (num_ethernet > 0)
     {
         import driver.baremetal.sfp : BuiltinSFP;
         alias SFPPort = BuiltinSFP;

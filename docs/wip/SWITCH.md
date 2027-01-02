@@ -1,9 +1,9 @@
 # Switch chips behind an Ethernet MAC
 
 A SoC whose CPU MAC is wired to a managed switch: the switch is an object bound to a hardware
-device, and each front port is an ordinary ethernet interface. The CPU port has no interface. First
-target: MT7621 GE1 to the MT7530 CPU port on the MikroTik hEX S (ether1..ether5 are MT7530 ports
-0..4; sfp1 is GE2 through the PHY at MDIO 7 and is not a switch port). Delete this file once
+device, and each front port is an ordinary ethernet interface. The CPU port then has no interface.
+First target: MT7621 GE1 to the MT7530 CPU port on the MikroTik hEX S (ether1..ether5 are MT7530
+ports 0..4; sfp1 is GE2 through the PHY at MDIO 7 and is not a switch port). Delete this file once
 everything in it has run on hardware.
 
 ## Model
@@ -12,10 +12,15 @@ everything in it has run on hardware.
 /interface/switch add name=switch1 device=switch0 port-names=ether1,ether2,ether3,ether4,ether5
 ```
 
-- **Devices.** A device name is what the platform calls the thing. A MAC with more than one front
-  port is a switch device (`switch0`), never an ethernet device: an ethernet interface that names it
-  does not validate. A single-port MAC is an ethernet device (`ge2`, or `eth0` where the platform
-  names none). Unnamed means the first device of the class.
+- **Devices.** A device name is what the platform calls the thing. Every MAC is an ethernet device
+  (`ge1`, `ge2`, or `eth0` where the platform names none), and one with more than one front port has a
+  switch device too (`switch0`). Unnamed means the first device of the class.
+- **Two ways to use it.** An ethernet interface on the switch's MAC is the CPU port: every front port
+  is connected in hardware, as on an unmanaged switch, and its link is always up. A switch object
+  makes each front port an interface instead. `system.conf` chooses by creating one or the other.
+  The first to open has the switch, and the other fails to start. Without the `eth_switch` module
+  there is only the ethernet interface. `platforms/routerboot/plain` has the built-in configuration
+  for that build and `switched` the one for a build with the module.
 - **Switch** (`/interface/switch`, `driver.baremetal.eth_switch`, module `eth_switch`). Not an
   interface. Starting, it resolves its device and checks every port name before it touches anything:
   it fails with a status that says why if the device is unknown, is not a switch or is held by
@@ -50,7 +55,11 @@ everything in it has run on hardware.
 
 `urt.driver.ethernet` keeps the port as the handle: `EthPort {mac, port}` opens, sends, receives
 and reports link, and the tag format and register map never leave the platform driver.
-`eth_name(mac)` is the device name of a MAC, `eth0` where the backend does not name its own.
+`eth_name(mac)` is the device name of a MAC, `eth0` where the backend does not name its own, and
+`eth_switch_name(mac)` that of the switch behind it. Port `eth_ports(mac)` of a switch is the CPU's
+own. The front ports are isolated until something opens; opening the CPU port joins them and closing
+it parts them again. It and the front ports never open together, and the front ports open only after
+`eth_set_port_groups`, so a configuration that separates them never joins them on the way up.
 `eth_set_port_groups(mac, groups)` takes the complete forwarding state, one group per front port. A
 closed port, and a port alone in its group, is standalone. A change flushes the learned addresses. If
 the flush fails, the call fails with the ports confined to the peers their old and new groups share,
@@ -62,9 +71,9 @@ in fallback mode with learning on and a port matrix of the CPU and its open peer
 port runs in port-matrix mode with learning off and a matrix of the CPU alone. Every port has
 PVID 0 and is transparent to tags, and one VLAN 0 entry (independent learning, FID 1, every port
 a member) serves all groups, so they share an address table and only the matrix separates them.
-The CPU port never learns. A group change flushes every learned address in the chip. Traps
-send 802.1X PAE frames and the reserved addresses -00 to -03 and -0E to the CPU alone. The chip has
-no trap for the others, so each is a static entry in VLAN 0 for the CPU port.
+The CPU port learns only while the ports are joined. A group change flushes every learned address in
+the chip. Traps send 802.1X PAE frames and the reserved addresses -00 to -03 and -0E to the CPU
+alone. The chip has no trap for the others, so each is a static entry in VLAN 0 for the CPU port.
 
 ## Boards
 
@@ -110,6 +119,8 @@ What the hAP ac2 driver takes from OpenWrt's qca8k, ipqess and essedma without p
 
 - that a frame sent to one port bypasses lookup and the lookup members, which is inferred; no source
   states it;
+- that a frame sent to all five ports at once, which is how the CPU port sends, needs nothing more;
+  OpenWrt's ipqess does it without DSA;
 - the address flush of one port, ATU function 5 with a port (`qca8k_port_fast_age`);
 - `ether4` and `ether5` as ESS ports 2 and 1 (OpenWrt `qcom-ipq4018-hap-ac2.dts` with
   `707-arm-dts-ipq4019-add-switch-node.patch`).

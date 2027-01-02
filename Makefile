@@ -332,6 +332,11 @@ endif
 ifdef CONF_DIR
     DFLAGS := $(DFLAGS) -J $(CONF_DIR)
     CONF_SOURCES := $(wildcard $(CONF_DIR)/system.conf $(CONF_DIR)/default.conf)
+    ifneq ($(filter rb760igs hap-ac2 hap-ax2,$(BOARD)),)
+        PORTS_CONF_DIR := platforms/routerboot/$(if $(filter eth_switch,$(MOD_SET)),switched,plain)
+        DFLAGS += -J $(PORTS_CONF_DIR)
+        CONF_SOURCES += $(PORTS_CONF_DIR)/ports.conf $(PORTS_CONF_DIR)/network.conf
+    endif
     ifeq ($(BOARD),hap-ac2)
         CONF_SOURCES += $(CONF_DIR)/radios.conf $(CONF_DIR)/lan.conf
         ifneq ($(filter wifi_radio,$(MOD_SET)),)
