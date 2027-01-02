@@ -984,6 +984,30 @@ HTTPServer.Session* session_of(Stream stream)
 }
 
 
+version (unittest)
+final class Line : Stream
+{
+nothrow @nogc:
+    enum type_name = "http-test-line";
+    ~this() {}
+    this(CID id, ObjectFlags flags = ObjectFlags.none)
+    {
+        super(collection_type_info!Line, id, flags);
+    }
+    override size_t tx_request() const
+        => room;
+    override void queue_tx_page(Page* page)
+    {
+        room -= page.length;
+        output ~= cast(const(char)[])page.data;
+        page_free(page);
+    }
+    void activate() { set_state(State.running); }
+    void deactivate() { set_state(State.disabled); }
+    size_t room = size_t.max;
+    Array!char output;
+}
+
 unittest
 {
     static struct Text
@@ -1041,28 +1065,6 @@ unittest
         page = chunked.produce(req, status);
         output.clear();
         assert(status == TxStatus.end && take(page, output) == "0\r\n\r\n");
-    }
-
-    static class Line : Stream
-    {
-    nothrow @nogc:
-        enum type_name = "http-test-line";
-        ~this() {}
-        this(CID id, ObjectFlags flags = ObjectFlags.none)
-        {
-            super(collection_type_info!Line, id, flags);
-        }
-        override size_t tx_request() const
-            => room;
-        override void queue_tx_page(Page* page)
-        {
-            room -= page.length;
-            take(page, output);
-        }
-        void activate() { set_state(State.running); }
-        void deactivate() { set_state(State.disabled); }
-        size_t room = size_t.max;
-        Array!char output;
     }
 
     HTTPServer server = alloc!HTTPServer(CID(1));
@@ -1141,4 +1143,77 @@ unittest
         server.remove_uri_handler(HTTPMethod.PUT, &upload.begin);
     }
     line.deactivate();
+}
+
+// an upgrade is answered whatever the client offers with it, and nothing it sends reaches an assert
+version (unittest) version (websocket)
+public void test_ws_upgrade()
+{
+    import protocol.http.websocket : WebSocket, WebSocketServer;
+
+    HTTPServer http = Collection!HTTPServer().create("ws-test-http");
+    WebSocketServer ws_server = Collection!WebSocketServer().create("ws-test", ObjectFlags.none, NamedArgument("http-server", http));
+    assert(ws_server && ws_server.running);
+
+    // what the server answered; empty if it closed the connection without a word
+    static const(char)[] request(HTTPServer http, const(char)[] text, ref Array!char answer)
+    {
+        Line line = Collection!Line().create("ws-test-line");
+        assert(line && line.running);
+        http.accept_http_connection(line, InetAddress(), null);
+        HTTPServer.Session* session = http._sessions[$ - 1];
+        session.on_data(line, text, MonoTime());
+        answer = line.output[];
+        if (!answer.length)
+            assert(session._finished);
+        session._finished = true;
+        http.update();
+        Collection!BaseInterface().update_all();
+        foreach (ws; Collection!WebSocket().values)
+        {
+            assert(ws.running);
+            ws.destroy();
+        }
+        foreach (_; 0 .. 4)
+        {
+            Collection!BaseInterface().update_all();
+            Collection!Stream().update_all();
+        }
+        return answer[];
+    }
+
+    enum upgrade = "GET /ws HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n";
+    enum key = "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+    enum version_13 = "Sec-WebSocket-Version: 13\r\n";
+    Array!char answer;
+
+    foreach (const(char)[] offer; ["", "permessage-deflate", "permessage-deflate; server_no_context_takeover", "x-unknown; a=\"b;c\", ;;,", ";"])
+    {
+        const(char)[] accepted = request(http, tconcat(upgrade, key, version_13, "Sec-WebSocket-Extensions: ", offer, "\r\n\r\n"), answer);
+        assert(accepted.startsWith("HTTP/1.1 101 ") && accepted.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"));
+        assert(!accepted.contains("Sec-WebSocket-Extensions"));
+    }
+
+    foreach (const(char)[] bad; ["", "Sec-WebSocket-Key: \r\n", "Sec-WebSocket-Key: ab\r\n", "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQAA\r\n", "Sec-WebSocket-Key: !!!!!!!!!!!!!!!!!!!!!!==\r\n"])
+        assert(request(http, tconcat(upgrade, bad, version_13, "\r\n"), answer).startsWith("HTTP/1.1 400 "));
+    foreach (const(char)[] bad; ["", "Sec-WebSocket-Version: 8\r\n", "Sec-WebSocket-Version: 99999999999999999999\r\n"])
+    {
+        const(char)[] refused = request(http, tconcat(upgrade, key, bad, "\r\n"), answer);
+        assert(refused.startsWith("HTTP/1.1 426 ") && refused.contains("Sec-WebSocket-Version: 13\r\n"));
+    }
+
+    // a body the parser cannot decode, or one that would outgrow the limit, closes the connection
+    foreach (const(char)[] encoding; ["deflate", "br", "x-unknown"])
+        assert(request(http, tconcat(upgrade, key, version_13, "Content-Encoding: ", encoding, "\r\n\r\n"), answer).empty);
+    enum zeros_1000 = "\x1F\x8B\x08\x00\x00\x00\x00\x00\x02\x0A\x63\x60\x18\x05\xA3\x60\x14\x0C\x77\x00\x00\x80\x17\x0B\x06\xE8\x03\x00\x00";
+    http.max_request_body = 100;
+    assert(request(http, tconcat(upgrade, key, version_13, "Content-Encoding: gzip\r\nContent-Length: 29\r\n\r\n", zeros_1000), answer).empty);
+    http.max_request_body = 1000;
+    assert(request(http, tconcat(upgrade, key, version_13, "Content-Encoding: gzip\r\nContent-Length: 29\r\n\r\n", zeros_1000), answer).startsWith("HTTP/1.1 101 "));
+    assert(request(http, tconcat(upgrade, key, version_13, "Transfer-Encoding: chunked\r\n\r\n1\r\nx\r\n", size_t.sizeof == 8 ? "FFFFFFFFFFFFFFFF" : "FFFFFFFF", "\r\n"), answer).empty);
+
+    ws_server.destroy();
+    http.destroy();
+    Collection!WebSocketServer().update_all();
+    Collection!HTTPServer().update_all();
 }
