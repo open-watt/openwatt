@@ -342,6 +342,7 @@ protected:
     {
         import router.iface.bridge_rstp;
 
+        pragma(msg, "RSTP tree ", SpanningTree.sizeof, " port ", TreePort.sizeof);
         SpanningTree _tree;
         TreePort[2] _tree_ports;
         PortConfig _tree_config;

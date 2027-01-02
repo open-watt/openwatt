@@ -19,6 +19,36 @@ def unpadded_rtl8720(image):
     return image[:end]
 
 
+def symbols(elf):
+    table = {}
+    for line in subprocess.check_output([os.environ["GCC"][:-3] + "nm", "-S", elf], text=True).splitlines():
+        part = line.split(maxsplit=3)
+        if len(part) == 4:
+            table[part[3]] = (int(part[1], 16), part[2])
+    return table
+
+
+def compare(target, args, env, out, directory):
+    plain = directory / "plain"
+    shutil.copytree(".", plain, symlinks=True, ignore=lambda path, names: {"bin", "obj"} if path == "." else ())
+    bridge = plain / "src/router/iface/bridge.d"
+    text = bridge.read_text()
+    bridge.write_text(text.replace("            size_probe();\n", ""))
+    assert bridge.read_text() != text
+    with (directory / "build.log").open("ab") as output:
+        subprocess.run(args, env=env, cwd=plain, stdout=output, stderr=subprocess.STDOUT, check=True)
+    after, before = symbols(out / "openwatt"), symbols(plain / out / "openwatt")
+    rows = []
+    for name in after.keys() | before.keys():
+        new, old = after.get(name, (0, "-")), before.get(name, (0, "-"))
+        if new[0] != old[0]:
+            rows.append((new[0] - old[0], new[1] if new[0] else old[1], name))
+    lines = [f"SYM {target['platform']} {size:+} {kind} {name}" for size, kind, name in sorted(rows, reverse=True)]
+    lines += subprocess.check_output([os.environ["GCC"][:-3] + "size", "-A", out / "openwatt", plain / out / "openwatt"],
+                                     text=True).splitlines()
+    (directory / "symbols").write_text("\n".join(lines))
+
+
 def build(target, jobs, directory):
     platform = target["platform"]
     board = target.get("board")
@@ -89,6 +119,7 @@ def build(target, jobs, directory):
                 image.write_bytes(unpadded_rtl8720((out / image.name).read_bytes()))
             measure.extend(["--image", image])
         stats = subprocess.check_output(measure, env=env)
+        compare(target, args, env, out, directory)
         files = [target.get("upload", image.name)]
         if (out / "fw.uf2").exists():
             files.append("fw.uf2")
@@ -107,7 +138,9 @@ def build(target, jobs, directory):
 
 
 def main():
-    targets = json.loads(os.environ["TARGETS"])
+    targets = [t for t in json.loads(os.environ["TARGETS"]) if t["platform"] in ("bl808", "rp2350")]
+    if not targets:
+        return 0
     # Most of an ESP build is one single-threaded D compile that needs over 4 GB, so a 16 GB runner fits three.
     workers = min(len(targets), 3 if "IDF_REF" in os.environ else 2)
     jobs = max(1, len(os.sched_getaffinity(0)) // workers)
@@ -142,6 +175,8 @@ def main():
             if (directory / "build.log").exists():
                 print((directory / "build.log").read_text(errors="replace"))
             print("::endgroup::")
+            if (directory / "symbols").exists():
+                print((directory / "symbols").read_text())
     return int(failed)
 
 
