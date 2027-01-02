@@ -332,12 +332,12 @@ endif
 ifdef CONF_DIR
     DFLAGS := $(DFLAGS) -J $(CONF_DIR)
     CONF_SOURCES := $(wildcard $(CONF_DIR)/system.conf $(CONF_DIR)/default.conf)
-    ifeq ($(BOARD),hap-ac2)
+    ifneq ($(filter hap-ac2 hap-ax2,$(BOARD)),)
         CONF_SOURCES += $(CONF_DIR)/radios.conf $(CONF_DIR)/lan.conf
         ifneq ($(filter wifi_radio,$(MOD_SET)),)
-            AC2_RADIO_DIR := platforms/ipq4018/vendor/hap-ac2
-            DFLAGS += -J $(AC2_RADIO_DIR)
-            CONF_SOURCES += $(AC2_RADIO_DIR)/firmware-5.bin $(AC2_RADIO_DIR)/lzor-dictionary.bin
+            RADIO_DIR := platforms/$(PLATFORM)/vendor/$(BOARD)
+            DFLAGS += -J $(RADIO_DIR)
+            CONF_SOURCES += $(wildcard $(RADIO_DIR)/*.bin $(RADIO_DIR)/*.mdt $(RADIO_DIR)/*.b0?)
         endif
     endif
 endif
@@ -539,15 +539,14 @@ ifneq ($(filter ipq4018 ipq6010,$(PLATFORM)),)
     EXTRA_ARTEFACTS := $(TARGETDIR)/kernel
 endif
 
-ifdef AC2_RADIO_DIR
-    EXTRA_ARTEFACTS += $(TARGETDIR)/LICENSE.QualcommAtheros-ath10k
-endif
+RADIO_LICENCES := $(if $(RADIO_DIR),$(patsubst $(RADIO_DIR)/%,$(TARGETDIR)/%,$(wildcard $(RADIO_DIR)/LICENSE.*)))
+EXTRA_ARTEFACTS += $(RADIO_LICENCES)
 
 .PHONY: build
 build: $(TARGET) $(EXTRA_ARTEFACTS)
 
-ifdef AC2_RADIO_DIR
-$(TARGETDIR)/LICENSE.QualcommAtheros-ath10k: $(AC2_RADIO_DIR)/LICENSE.QualcommAtheros-ath10k | $(TARGET)
+ifneq ($(RADIO_LICENCES),)
+$(RADIO_LICENCES): $(TARGETDIR)/%: $(RADIO_DIR)/% | $(TARGET)
 	cp $< $@
 endif
 

@@ -36,6 +36,9 @@ import driver.system : reboot_pending;
 
 version (Embedded) version = ImportSystemConf;
 
+version (HapAc2)      version = BoardRadios;
+else version (HapAx2) version = BoardRadios;
+
 version (Windows)    version = SoftwareWatchdogFeed;
 else version (linux) version = SoftwareWatchdogFeed;
 
@@ -309,7 +312,7 @@ nothrow @nogc:
     }
 
 private:
-    version (HapAc2)
+    version (BoardRadios)
         static immutable system_conf = import("system.conf") ~ (has!"wifi_radio" ? "\n" ~ import("radios.conf") : "");
     else version (ImportSystemConf)
         static immutable system_conf = import("system.conf");
@@ -319,7 +322,7 @@ private:
     version (BK7231N) enum bringup_available = has!"wifi_ap" && has!"inet" && has!"dhcp_server";
     else version (BL618) enum bringup_available = has!"wifi_ap" && has!"inet" && has!"dhcp_server";
     else enum bringup_available = true;
-    version (HapAc2)
+    version (BoardRadios)
         static immutable default_conf = import("default.conf") ~ (has!"wifi_ap" && has!"bridge" ? "\n" ~ import("lan.conf") : "");
     else static if (bringup_available && __traits(compiles, import("default.conf")))
         static immutable default_conf = import("default.conf");
