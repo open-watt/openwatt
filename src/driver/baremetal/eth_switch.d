@@ -232,7 +232,7 @@ private:
             BridgePort[max_ports] members;
             foreach (bridge; Collection!BridgeInterface().values)
             {
-                immutable offloadable = offload && bridge.running && !bridge.vlan_filtering;
+                immutable offloadable = offload && bridge.running && !bridge.software_only;
                 ubyte group;
                 foreach (i; 0 .. bridge.member_count)
                 {
