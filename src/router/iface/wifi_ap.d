@@ -9,6 +9,7 @@ import manager.base;
 import manager.collection;
 import manager.plugin;
 
+import router.iface;
 import router.iface.wifi;
 
 nothrow @nogc:
@@ -54,16 +55,22 @@ nothrow @nogc:
         => _auth;
     final void auth(WifiAuth value)
     {
+        if (_auth == value)
+            return;
         _auth = value;
         mark_set!(typeof(this), "auth")();
+        restart();
     }
 
     final bool client_isolation() const pure
         => _client_isolation;
     final void client_isolation(bool value)
     {
+        if (_client_isolation == value)
+            return;
         _client_isolation = value;
         mark_set!(typeof(this), "client-isolation")();
+        restart();
     }
 
     final ubyte max_clients() const
@@ -77,8 +84,11 @@ nothrow @nogc:
         => _hidden;
     final void hidden(bool value)
     {
+        if (_hidden == value)
+            return;
         _hidden = value;
         mark_set!(typeof(this), "hidden")();
+        restart();
     }
 
     final WifiInstallation installation() const pure
@@ -91,6 +101,10 @@ nothrow @nogc:
 
 protected:
     void on_max_clients_changed(ubyte value) {}
+
+    // Starting can take many attempts, and the password may be taken away after the first.
+    override CompletionStatus startup()
+        => password_missing() ? CompletionStatus.error : super.startup();
 
 private:
     WifiAuth _auth;
@@ -110,4 +124,67 @@ nothrow @nogc:
         g_app.register_enum!WifiAuth();
         g_app.register_enum!WifiInstallation();
     }
+}
+
+
+unittest
+{
+    final class TestAp : APInterface
+    {
+        enum type_name = "wifi-test-ap";
+    nothrow @nogc:
+
+        ~this() {}
+        this(CID id, ObjectFlags flags = ObjectFlags.none)
+        {
+            super(collection_type_info!TestAp, id, flags);
+        }
+
+        override bool validate() const
+            => true;
+
+        override int wire_send(const(ubyte)[] frame)
+            => -1;
+
+        override CompletionStatus startup()
+        {
+            ++starts;
+            return CompletionStatus.complete;
+        }
+
+        uint starts;
+    }
+
+    auto ap = Collection!TestAp().create("wifi-test-ap");
+    scope(exit)
+    {
+        ap.destroy();
+        Collection!BaseInterface().update_all();
+    }
+
+    void settle()
+    {
+        foreach (i; 0 .. 8)
+            Collection!BaseInterface().update_all();
+    }
+
+    settle();
+    assert(ap.running && ap.starts == 1);
+
+    // A running access point only takes up new settings by starting again.
+    ap.auth = WifiAuth.wpa2;
+    settle();
+    assert(ap.running && ap.starts == 2);
+    ap.hidden = true;
+    settle();
+    assert(ap.running && ap.starts == 3);
+    ap.client_isolation = true;
+    settle();
+    assert(ap.running && ap.starts == 4);
+
+    ap.auth = WifiAuth.wpa2;
+    ap.hidden = true;
+    ap.client_isolation = true;
+    settle();
+    assert(ap.running && ap.starts == 4);
 }

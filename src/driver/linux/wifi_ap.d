@@ -94,7 +94,7 @@ protected:
 
     override bool validate() const
     {
-        if (radio is null || ssid.empty)
+        if (!super.validate())
             return false;
         auto r = dyn_cast!LinuxWifiRadio(radio);
         if (!r || !r.running)
@@ -115,7 +115,7 @@ protected:
             return "Waiting for radio";
         if (auto reason = r.would_accept(this))
             return reason;
-        if (!_ap.running)
+        if (!_ap.running && !password_missing())
             return _ap.status_message();
         return super.status_message();
     }
@@ -479,4 +479,57 @@ void sync_channel(WLANBaseInterface base, ubyte channel)
     auto ap = dyn_cast!LinuxAP(base);
     if (ap && ap.running && ap.running_channel != channel)
         ap.restart();
+}
+
+
+unittest
+{
+    import manager.secret : Secret;
+
+    // There is no radio hardware to start here, so this sets the state that the access point checks.
+    static abstract class RadioState : BaseInterface
+    {
+    nothrow @nogc:
+
+        ~this() {}
+        this(CID id)
+        {
+            super(collection_type_info!LinuxWifiRadio, id);
+        }
+
+        static void set(LinuxWifiRadio radio, bool running)
+        {
+            radio._state = running ? State.running : State.validate;
+        }
+    }
+
+    auto radio = Collection!LinuxWifiRadio().create("linux-ap-test-radio");
+    auto ap = Collection!LinuxAP().create("linux-ap-test");
+    auto secret = Collection!Secret().create("linux-ap-test-secret");
+    scope(exit)
+    {
+        RadioState.set(radio, false);
+        ap.destroy();
+        radio.destroy();
+        Collection!BaseInterface().update_all();
+        secret.destroy();
+    }
+
+    RadioState.set(radio, true);
+    ap.radio = radio;
+    ap.ssid = "network";
+    assert(ap.validate());
+
+    // Without its password a secured access point must stay down, and not start as an open one.
+    ap.secret = secret;
+    assert(!ap.validate() && ap.status_message() == "secret is not enabled for the wifi service");
+    String[1] services = [StringLit!"wifi"];
+    secret.services = services[];
+    assert(!ap.validate() && ap.status_message() == "secret has no usable password");
+    secret.password = "password";
+    assert(ap.validate());
+
+    // Taken away again before the access point has started.
+    secret.services = services[0 .. 0];
+    assert(ap.startup() == CompletionStatus.error && ap.status_message() == "secret is not enabled for the wifi service");
 }

@@ -765,6 +765,17 @@ An AP interface is one BSS served by a WiFi radio. Built with the `wifi_ap` modu
 | `hidden` | read/write | boolean | `false` | Suppresses SSID broadcast. |
 | `installation` | read/write | `any`, `indoor`, `outdoor` | `any` | Declared installation environment. |
 
+An access point whose `secret` has no password that the `wifi` service may use does not start.
+
+Changing a setting other than `max-clients` or `installation` restarts a running access point, and its
+clients have to join again.
+
+Two settings depend on the WiFi driver:
+
+- `client-isolation` only works on Linux built with `WIFI_AP_BACKEND=hostapd`. The default Linux backend and the
+  built-in radios of other boards ignore it.
+- The default Linux backend ignores `auth`. It uses WPA2 when `secret` is set, and is open when it isn't.
+
 ### `/interface/ble`
 
 A BLE interface is one Bluetooth LE radio. It scans continuously while running,
