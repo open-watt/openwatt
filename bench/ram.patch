@@ -1,0 +1,524 @@
+--- a/src/driver/boards/hap_ac2.d
++++ b/src/driver/boards/hap_ac2.d
+@@ -15,6 +15,9 @@
+ 
+ nothrow @nogc:
+ 
++// The test image restarts when nobody has asked for the uptime lately.
++__gshared MonoTime test_started, test_contact;
++
+ struct HapAc2Module
+ {
+     mixin DeclareStaticModule!"board.hap_ac2";
+@@ -22,6 +25,8 @@
+     static void init() nothrow @nogc
+     {
+         import core.volatile : volatileStore;
++        import driver.boards.rand_test : seed_entry;
++        seed_entry();
+         volatileStore(cast(uint*)0x0195_3000, 0u); // All five PHYs use PSGMII.
+         _switch.service(getTime());
+         version (wifi_radio)
+@@ -102,6 +107,12 @@
+     void service(MonoTime scheduled) nothrow @nogc
+     {
+         import urt.driver.ipq4018.datapath : switch_calibrated, set_calibrated_switch;
++        import driver.system : system_reboot;
++        const now = getTime();
++        if (test_started == MonoTime.init)
++            test_started = test_contact = now;
++        if (now - test_contact > seconds(600) || now - test_started > seconds(4500))
++            system_reboot();
+         if (!switch_calibrated())
+         {
+             ready = false;
+@@ -117,6 +128,8 @@
+         }
+         if (ready)
+         {
++            import driver.boards.rand_test : seed_step;
++            seed_step();
+             EthLinkInfo info;
+             immutable up = poll_link(info);
+             set_conduit_link(up, info);
+--- /dev/null
++++ b/src/driver/boards/rand_test.d
+@@ -0,0 +1,54 @@
++// Bench only. Keeps what the boot loader left in the random generator and the first two reads.
++module driver.boards.rand_test;
++
++version (HapAc2):
++
++import core.volatile : volatileLoad;
++import urt.crypto.random : crypto_random_bytes;
++import urt.driver.qualcomm.gcc;
++import urt.log : log_info;
++import urt.mem.temp : tformat;
++import urt.time;
++
++nothrow @nogc:
++
++void seed_entry()
++{
++    entry[0] = gcc(branch_ena_vote);
++    entry[1] = gcc(0x13004);
++    if (!(entry[1] & clock_off))
++    {
++        entry[2] = prng(0x004);
++        entry[3] = prng(0x100);
++        entry[4] = prng(0x104);
++    }
++    foreach (i; 0 .. 2)
++    {
++        const start = get_time();
++        good[i] = crypto_random_bytes(cast(ubyte[])first[i][]).succeeded;
++        took[i] = (get_time() - start).as!"nsecs";
++    }
++}
++
++void seed_step()
++{
++    if (++ticks != 50)
++        return;
++    log_info("seed", tformat("entry vote {0,08x} halt {1,08x} status {2,08x} lfsr {3,08x} config {4,08x}", entry[0], entry[1], entry[2], entry[3], entry[4]));
++    foreach (i; 0 .. 2)
++    {
++        const w = first[i];
++        log_info("seed", tformat("first {0} ok {1} {2} ns {3,08x} {4,08x} {5,08x} {6,08x} {7,08x} {8,08x} {9,08x} {10,08x}", i, good[i], took[i], w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]));
++    }
++}
++
++
++private:
++
++__gshared uint ticks;
++__gshared uint[5] entry;
++__gshared uint[8][2] first;
++__gshared long[2] took;
++__gshared bool[2] good;
++
++uint prng(uint offset) => volatileLoad(cast(uint*)(0x0002_2000 + offset));
+--- a/src/manager/system.d
++++ b/src/manager/system.d
+@@ -120,6 +120,11 @@
+ 
+ void uptime(Session session)
+ {
++    version (HapAc2)
++    {
++        import driver.boards.hap_ac2 : test_contact;
++        test_contact = getTime();
++    }
+     session.write_line(getAppTime());
+ }
+ 
+--- a/src/router/iface/wifi_ap.d
++++ b/src/router/iface/wifi_ap.d
+@@ -9,6 +9,7 @@
+ import manager.collection;
+ import manager.plugin;
+ 
++import router.iface;
+ import router.iface.wifi;
+ 
+ nothrow @nogc:
+@@ -54,16 +55,22 @@
+         => _auth;
+     final void auth(WifiAuth value)
+     {
++        if (_auth == value)
++            return;
+         _auth = value;
+         mark_set!(typeof(this), "auth")();
++        restart();
+     }
+ 
+     final bool client_isolation() const pure
+         => _client_isolation;
+     final void client_isolation(bool value)
+     {
++        if (_client_isolation == value)
++            return;
+         _client_isolation = value;
+         mark_set!(typeof(this), "client-isolation")();
++        restart();
+     }
+ 
+     final WifiClientCount max_clients() const
+@@ -77,8 +84,11 @@
+         => _hidden;
+     final void hidden(bool value)
+     {
++        if (_hidden == value)
++            return;
+         _hidden = value;
+         mark_set!(typeof(this), "hidden")();
++        restart();
+     }
+ 
+     final WifiInstallation installation() const pure
+@@ -111,3 +121,66 @@
+         g_app.register_enum!WifiInstallation();
+     }
+ }
++
++
++unittest
++{
++    final class TestAp : APInterface
++    {
++        enum type_name = "wifi-test-ap";
++    nothrow @nogc:
++
++        ~this() {}
++        this(CID id, ObjectFlags flags = ObjectFlags.none)
++        {
++            super(collection_type_info!TestAp, id, flags);
++        }
++
++        override bool validate() const
++            => true;
++
++        override int wire_send(const(ubyte)[] frame)
++            => -1;
++
++        override CompletionStatus startup()
++        {
++            ++starts;
++            return CompletionStatus.complete;
++        }
++
++        uint starts;
++    }
++
++    auto ap = Collection!TestAp().create("wifi-test-ap");
++    scope(exit)
++    {
++        ap.destroy();
++        Collection!BaseInterface().update_all();
++    }
++
++    void settle()
++    {
++        foreach (i; 0 .. 8)
++            Collection!BaseInterface().update_all();
++    }
++
++    settle();
++    assert(ap.running && ap.starts == 1);
++
++    // A running access point only takes up new settings by starting again.
++    ap.auth = WifiAuth.wpa2;
++    settle();
++    assert(ap.running && ap.starts == 2);
++    ap.hidden = true;
++    settle();
++    assert(ap.running && ap.starts == 3);
++    ap.client_isolation = true;
++    settle();
++    assert(ap.running && ap.starts == 4);
++
++    ap.auth = WifiAuth.wpa2;
++    ap.hidden = true;
++    ap.client_isolation = true;
++    settle();
++    assert(ap.running && ap.starts == 4);
++}
+--- /dev/null
++++ b/src/router/iface/wifi_ap.d.orig
+@@ -0,0 +1,113 @@
++module router.iface.wifi_ap;
++
++version (wifi_ap):
++
++import urt.driver.wifi : WifiClientCount, wifi_default_ap_clients, wifi_min_ap_clients, wifi_max_ap_clients;
++
++import manager;
++import manager.base;
++import manager.collection;
++import manager.plugin;
++
++import router.iface.wifi;
++
++nothrow @nogc:
++
++
++enum WifiAuth : byte
++{
++    open,
++    wpa2,
++    wpa3,
++    wpa2_wpa3,
++    wpa2_enterprise,
++    wpa3_enterprise,
++}
++
++enum WifiInstallation : byte
++{
++    any,
++    indoor,
++    outdoor,
++}
++
++
++abstract class APInterface : WLANBaseInterface
++{
++    alias Properties = AliasSeq!(Prop!("auth",             auth,             "configuration"),
++                                 Prop!("client-isolation", client_isolation, "configuration"),
++                                 Elem!("max-clients", WifiClientCount, Default!wifi_default_ap_clients, Min!wifi_min_ap_clients, Max!wifi_max_ap_clients, OnChange!max_clients_changed, Category!"configuration"),
++                                 Prop!("hidden",           hidden,           "configuration"),
++                                 Prop!("installation",     installation,     "configuration"));
++nothrow @nogc:
++
++    ~this() {}
++
++    protected this(const CollectionTypeInfo* typeInfo, CID id, ObjectFlags flags = ObjectFlags.none)
++    {
++        super(typeInfo, id, flags, true);
++    }
++
++    // Properties
++
++    final WifiAuth auth() const pure
++        => _auth;
++    final void auth(WifiAuth value)
++    {
++        _auth = value;
++        mark_set!(typeof(this), "auth")();
++    }
++
++    final bool client_isolation() const pure
++        => _client_isolation;
++    final void client_isolation(bool value)
++    {
++        _client_isolation = value;
++        mark_set!(typeof(this), "client-isolation")();
++    }
++
++    final WifiClientCount max_clients() const
++        => prop_read!(APInterface, "max-clients");
++    final void max_clients(WifiClientCount value)
++        => prop_write!(APInterface, "max-clients")(value);
++    final void max_clients_changed()
++        => on_max_clients_changed(max_clients);
++
++    final bool hidden() const pure
++        => _hidden;
++    final void hidden(bool value)
++    {
++        _hidden = value;
++        mark_set!(typeof(this), "hidden")();
++    }
++
++    final WifiInstallation installation() const pure
++        => _installation;
++    final void installation(WifiInstallation value)
++    {
++        _installation = value;
++        mark_set!(typeof(this), "installation")();
++    }
++
++protected:
++    void on_max_clients_changed(WifiClientCount value) {}
++
++private:
++    WifiAuth _auth;
++    bool _client_isolation;
++    bool _hidden;
++    WifiInstallation _installation;
++}
++
++
++struct WifiApModule
++{
++    mixin DeclareStaticModule!"interface.wifi.ap";
++nothrow @nogc:
++
++    static void init()
++    {
++        g_app.register_enum!WifiAuth();
++        g_app.register_enum!WifiInstallation();
++    }
++}
+--- a/third_party/urt/src/urt/crypto/random.d
++++ b/third_party/urt/src/urt/crypto/random.d
+@@ -70,6 +70,11 @@
+         import urt.driver.stm32.trng : trng_read;
+         return trng_read(dst) ? Result.success : InternalResult.failed;
+     }
++    else version (IPQ4018)
++    {
++        import urt.driver.qualcomm.trng : trng_read;
++        return trng_read(dst) ? Result.success : InternalResult.failed;
++    }
+     else
+         return InternalResult.unsupported;
+ }
+--- /dev/null
++++ b/third_party/urt/src/urt/driver/qualcomm/gcc.d
+@@ -0,0 +1,25 @@
++// The global clock controller. Offsets are from Linux's gcc-ipq4019.c and gcc-ipq6018.c.
++module urt.driver.qualcomm.gcc;
++
++import core.volatile : volatileLoad, volatileStore;
++
++nothrow @nogc:
++
++version (IPQ4018)
++    enum uint branch_ena_vote = 0x06000;
++else
++    enum uint branch_ena_vote = 0x0b004;
++
++enum uint clock_off = 1u << 31;
++
++uint gcc(uint offset) => volatileLoad(cast(uint*)(gcc_base + offset));
++
++void gcc(uint offset, uint value)
++{
++    volatileStore(cast(uint*)(gcc_base + offset), value);
++}
++
++
++private:
++
++enum size_t gcc_base = 0x0180_0000;
+--- a/third_party/urt/src/urt/driver/qualcomm/qup.d
++++ b/third_party/urt/src/urt/driver/qualcomm/qup.d
+@@ -1,6 +1,7 @@
+ // The BLSP1 QUP core, shared by its SPI and I2C modes: clocks, the state machine and the FIFOs. See Linux's IPQ clock drivers and spi-qup.c.
+ module urt.driver.qualcomm.qup;
+ 
++import urt.driver.qualcomm.gcc;
+ import urt.time : get_time, usecs;
+ 
+ import core.volatile : volatileLoad, volatileStore;
+@@ -108,30 +109,16 @@
+ private:
+ 
+ version (IPQ4018)
+-{
+     enum uint xo_hz = 48_000_000;
+-    enum uint branch_ena_vote = 0x06000;
+-}
+ else
+-{
+     enum uint xo_hz = 24_000_000;
+-    enum uint branch_ena_vote = 0x0b004;
+-}
+ enum uint gpll0_hz = 800_000_000;
+ enum uint rcg_src_xo = 0, rcg_src_gpll0 = 1;
+ // CFG is `source << 8 | divider`, with the divider in half steps less one.
+ enum uint rcg_divider_max = 31;
+ 
+-enum size_t gcc_base = 0x0180_0000;
+ enum uint blsp1_ahb_halt = 0x01008;
+ enum uint rcg_cfg = 4;
+ enum uint rcg_update = 1 << 0;
+-enum uint clock_enable = 1 << 0, clock_off = 1u << 31, blsp1_ahb_vote = 1 << 10;
++enum uint clock_enable = 1 << 0, blsp1_ahb_vote = 1 << 10;
+ enum uint state_valid = 1 << 2, state_mask = 3, state_clear = 2;
+-
+-uint gcc(uint offset) => volatileLoad(cast(uint*)(gcc_base + offset));
+-
+-void gcc(uint offset, uint value)
+-{
+-    volatileStore(cast(uint*)(gcc_base + offset), value);
+-}
+--- /dev/null
++++ b/third_party/urt/src/urt/driver/qualcomm/trng.d
+@@ -0,0 +1,95 @@
++// The IPQ4018's PRNG block, per Linux's qcom-rng.c.
++module urt.driver.qualcomm.trng;
++
++version (IPQ4018):
++
++import urt.driver.qualcomm.gcc;
++import urt.time : get_time, MonoTime, msecs;
++
++import core.volatile : volatileLoad, volatileStore;
++
++nothrow @nogc:
++
++// Takes at most 10 ms. After a failure, `dst` may be partly written and must not be used.
++bool trng_read(ubyte[] dst)
++{
++    immutable deadline = get_time() + 10.msecs;
++    if (!_enabled && !enable(deadline))
++        return false;
++
++    while (dst.length)
++    {
++        uint word;
++        if (!next(word, deadline))
++            return false;
++        const n = dst.length < 4 ? dst.length : 4;
++        foreach (i; 0 .. n)
++            dst[i] = cast(ubyte)(word >> (8 * i));
++        dst = dst[n .. $];
++    }
++    return true;
++}
++
++
++private:
++
++enum size_t prng_base = 0x0002_2000;
++
++enum uint prng_data_out = 0x0000;
++enum uint prng_status = 0x0004;
++enum uint prng_lfsr_cfg = 0x0100;
++enum uint prng_config = 0x0104;
++
++enum uint status_data_avail = 1 << 0;
++enum uint lfsr_cfg_mask = 0xffff, lfsr_cfg_clocks = 0xdddd;
++enum uint config_hw_enable = 1 << 1;
++
++enum uint prng_ahb_halt = 0x13004;
++enum uint prng_ahb_vote = 1 << 8;
++
++__gshared bool _enabled;
++__gshared uint _last;
++
++uint prng(uint offset) => volatileLoad(cast(uint*)(prng_base + offset));
++
++void prng(uint offset, uint value)
++{
++    volatileStore(cast(uint*)(prng_base + offset), value);
++}
++
++bool enable(MonoTime deadline)
++{
++    gcc(branch_ena_vote, gcc(branch_ena_vote) | prng_ahb_vote);
++    while (gcc(prng_ahb_halt) & clock_off)
++    {
++        if (get_time() >= deadline)
++            return false;
++    }
++
++    // The boot loader starts it. It must not be reset here: it stays silent after that.
++    prng(prng_lfsr_cfg, (prng(prng_lfsr_cfg) & ~lfsr_cfg_mask) | lfsr_cfg_clocks);
++    prng(prng_config, prng(prng_config) | config_hw_enable);
++
++    // The first word is never handed out; it primes the repetition check.
++    _enabled = raw(_last, deadline);
++    return _enabled;
++}
++
++bool raw(out uint word, MonoTime deadline)
++{
++    while (!(prng(prng_status) & status_data_avail))
++    {
++        if (get_time() >= deadline)
++            return false;
++    }
++    word = prng(prng_data_out);
++    return word != 0;
++}
++
++bool next(out uint word, MonoTime deadline)
++{
++    if (!raw(word, deadline) || word == _last)
++        return false;
++    _last = word;
++    return true;
++}

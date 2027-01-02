@@ -1,0 +1,9 @@
+4d384f0e9b1a2abd57fc7d56a5ede25f4e83eb6318620c22ef88a0a7c3dcfeb4  src/driver/boards/hap_ac2.d
+2edfcb5eade7af334fa47bd07d82d8860f9caf07b1e0af967f1807a76925af59  src/driver/boards/rand_test.d
+09bd2f3244415a896a8bc46a66bf1a7db8394ec6bfffd739954bda5febdc025d  src/manager/system.d
+b67a37bcb3b5d8e77872505f6d972bfc14efe6b4cf6303c597157b352714f664  src/router/iface/wifi_ap.d
+2e19f0559de565eaf1fb7e8664ca4a2c0cbc4244feff8cac092bd561480285e8  src/router/iface/wifi_ap.d.orig
+235040feb4c59fb089cb3353c408b8500671e1c044563edfdcaa83970adf515c  third_party/urt/src/urt/crypto/random.d
+99b1a90acdeab44533f039ad432f8bc9c63c629b4a2b34bd8cee5110802c26e7  third_party/urt/src/urt/driver/qualcomm/gcc.d
+1a65e857fc77c85eae4776416543260a12572f226c2cdfb072a89ccfb03bf411  third_party/urt/src/urt/driver/qualcomm/qup.d
+c12a7ec18afdbb40d36722589e97ce9ee0885b93de63d48c31f664ac4310d474  third_party/urt/src/urt/driver/qualcomm/trng.d
