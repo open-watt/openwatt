@@ -107,41 +107,23 @@ nothrow @nogc:
         version (DebugBLEClient)
             log.trace("write ", with_response ? "req" : "cmd", " handle=", handle, " ", data.length, " bytes");
 
-        if (!with_response)
-        {
-            // write command: not a request, no serialization or response
-            ubyte[max_att_pdu] pdu = void;
-            pdu[0] = ATTOpcode.write_cmd;
-            pdu[1 .. 3] = handle.nativeToLittleEndian;
-            pdu[3 .. 3 + data.length] = data[];
-            bool r = att_send(pdu[0 .. 3 + data.length]);
-            if (r && callback)
-                callback(null, ATTError.none);
-            return r;
-        }
+        if (with_response)
+            return submit_op(ATTOpcode.write_req, handle, data, callback);
 
-        UserOp op;
-        op.buf[0] = ATTOpcode.write_req;
-        op.buf[1 .. 3] = handle.nativeToLittleEndian;
-        op.buf[3 .. 3 + data.length] = data[];
-        op.len = cast(ushort)(3 + data.length);
-        op.cb = callback;
-        return submit_op(op);
+        // a command has no response, and does not wait its turn
+        ubyte[max_att_pdu] pdu = void;
+        if (!att_send(make_pdu(pdu, ATTOpcode.write_cmd, handle, data)))
+            return false;
+        if (callback)
+            callback(null, ATTError.none);
+        return true;
     }
 
     bool read(ushort handle, ATTResponseDelegate callback = null)
     {
         if (!_connected || handle == 0 || _att_phase != ATTPhase.ready)
             return false;
-        if (callback is null)
-            callback = &log_read_response;
-
-        UserOp op;
-        op.buf[0] = ATTOpcode.read_req;
-        op.buf[1 .. 3] = handle.nativeToLittleEndian;
-        op.len = 3;
-        op.cb = callback;
-        return submit_op(op);
+        return submit_op(ATTOpcode.read_req, handle, null, callback ? callback : &log_read_response);
     }
 
     final void on_notify(ushort handle, NotifyDelegate callback)
@@ -590,8 +572,19 @@ private:
         return true;
     }
 
-    bool submit_op(ref UserOp op)
+    static ubyte[] make_pdu(ref ubyte[max_att_pdu] buf, ATTOpcode op, ushort handle, const(ubyte)[] data)
     {
+        buf[0] = op;
+        buf[1 .. 3] = handle.nativeToLittleEndian;
+        buf[3 .. 3 + data.length] = data[];
+        return buf[0 .. 3 + data.length];
+    }
+
+    bool submit_op(ATTOpcode opcode, ushort handle, const(ubyte)[] data, ATTResponseDelegate callback)
+    {
+        UserOp op;
+        op.len = cast(ushort)make_pdu(op.buf, opcode, handle, data).length;
+        op.cb = callback;
         _user_ops ~= op;
         return send_next_op();
     }
@@ -614,79 +607,55 @@ private:
     }
 
     // --- discovery walk ---
+    //
+    // Services first, then the characteristics of each, then the descriptors of each. Every phase asks for the attributes
+    // from _walk_handle on until the peer has no more.
 
-    void request_services()
+    void start_walk()
+    {
+        _walk_handle = 1;
+        _att_phase = ATTPhase.services;
+        request_attributes();
+    }
+
+    ushort walk_end() const
+        => _att_phase == ATTPhase.services ? 0xFFFF : _services[_svc_cursor].end;
+
+    void request_attributes()
     {
         ubyte[7] pdu = void;
-        pdu[0] = ATTOpcode.read_by_group_type_req;
         pdu[1 .. 3] = _walk_handle.nativeToLittleEndian;
-        pdu[3 .. 5] = nativeToLittleEndian(ushort(0xFFFF));
-        pdu[5 .. 7] = nativeToLittleEndian(ushort(GattAttributeType.primary_service));
-        send_request(pdu[]);
-    }
-
-    void request_chars()
-    {
-        ubyte[7] pdu = void;
-        pdu[0] = ATTOpcode.read_by_type_req;
-        pdu[1 .. 3] = _walk_handle.nativeToLittleEndian;
-        pdu[3 .. 5] = _services[_svc_cursor].end.nativeToLittleEndian;
-        pdu[5 .. 7] = nativeToLittleEndian(ushort(GattAttributeType.characteristic));
-        send_request(pdu[]);
-    }
-
-    void request_descriptors()
-    {
-        ubyte[5] pdu = void;
-        pdu[0] = ATTOpcode.find_information_req;
-        pdu[1 .. 3] = _walk_handle.nativeToLittleEndian;
-        pdu[3 .. 5] = _services[_svc_cursor].end.nativeToLittleEndian;
-        send_request(pdu[]);
-    }
-
-    void next_service_chars()
-    {
-        for (++_svc_cursor; _svc_cursor < _services.length; ++_svc_cursor)
+        pdu[3 .. 5] = walk_end().nativeToLittleEndian;
+        if (_att_phase == ATTPhase.descriptors)
         {
-            ref const GattService s = _services[_svc_cursor];
-            if (s.start <= s.end)
-            {
-                _walk_handle = s.start;
-                request_chars();
-                return;
-            }
-        }
-        // all services walked; descriptor phase
-        _att_phase = ATTPhase.descriptors;
-        _svc_cursor = ushort.max; // next_service_descriptors pre-increments
-        next_service_descriptors();
-    }
-
-    void next_service_descriptors()
-    {
-        for (++_svc_cursor; _svc_cursor < _services.length; ++_svc_cursor)
-        {
-            ref const GattService s = _services[_svc_cursor];
-            if (s.start <= s.end)
-            {
-                _walk_handle = s.start;
-                request_descriptors();
-                return;
-            }
-        }
-        att_discovery_ready();
-    }
-
-    void begin_char_walk()
-    {
-        if (_services.length == 0)
-        {
-            att_discovery_ready();
+            pdu[0] = ATTOpcode.find_information_req;
+            send_request(pdu[0 .. 5]);
             return;
         }
-        _att_phase = ATTPhase.chars;
-        _svc_cursor = ushort.max;
-        next_service_chars();
+        const bool services = _att_phase == ATTPhase.services;
+        pdu[0] = services ? ATTOpcode.read_by_group_type_req : ATTOpcode.read_by_type_req;
+        pdu[5 .. 7] = nativeToLittleEndian(ushort(services ? GattAttributeType.primary_service : GattAttributeType.characteristic));
+        send_request(pdu[]);
+    }
+
+    // goes on with the next service, or with the next phase after the last one
+    void next_service()
+    {
+        for (;; _att_phase = cast(ATTPhase)(_att_phase + 1), _svc_cursor = ushort.max)
+        {
+            if (_att_phase == ATTPhase.services)
+                continue;
+            while (++_svc_cursor < _services.length)
+            {
+                ref const GattService s = _services[_svc_cursor];
+                if (s.start > s.end)
+                    continue;
+                _walk_handle = s.start;
+                return request_attributes();
+            }
+            if (_att_phase == ATTPhase.descriptors)
+                return att_discovery_ready();
+        }
     }
 
     void att_discovery_ready()
@@ -704,200 +673,72 @@ private:
 
     void on_error_rsp(ubyte req, ATTError error)
     {
-        final switch (_att_phase)
+        if (_att_phase == ATTPhase.ready)
+            complete_op(null, error);
+        else if (_att_phase == ATTPhase.mtu) // not supported; the default stands
+            start_walk();
+        else if (error == ATTError.attribute_not_found)
+            next_service();
+        else
         {
-            case ATTPhase.mtu:
-                // server doesn't support MTU exchange; default MTU stands
-                _walk_handle = 0x0001;
-                _att_phase = ATTPhase.services;
-                request_services();
-                return;
-
-            case ATTPhase.services:
-                if (error == ATTError.attribute_not_found)
-                {
-                    begin_char_walk();
-                    return;
-                }
-                break;
-
-            case ATTPhase.chars:
-                if (error == ATTError.attribute_not_found)
-                {
-                    next_service_chars();
-                    return;
-                }
-                break;
-
-            case ATTPhase.descriptors:
-                if (error == ATTError.attribute_not_found)
-                {
-                    next_service_descriptors();
-                    return;
-                }
-                break;
-
-            case ATTPhase.ready:
-                complete_op(null, error);
-                return;
-
-            case ATTPhase.idle:
-            case ATTPhase.failed:
-                return;
+            log.warning("ATT request ", req, " failed: error=", error);
+            att_fail();
         }
-
-        log.warning("ATT request ", req, " failed: error=", error);
-        att_fail();
     }
 
+    // the opcode is known to match the request, and so the phase
     void on_response(const(ubyte)[] pdu)
     {
-        final switch (_att_phase)
+        if (_att_phase == ATTPhase.ready)
+            complete_op(pdu.length > 1 ? pdu[1 .. $] : null, ATTError.none);
+        else if (_att_phase == ATTPhase.mtu)
         {
-            case ATTPhase.mtu:
-                if (pdu[0] == ATTOpcode.exchange_mtu_rsp && pdu.length >= 3)
-                {
-                    ushort server_mtu = pdu.ptr[1 .. 3].littleEndianToNative!ushort;
-                    ushort m = server_mtu < _preferred_mtu ? server_mtu : _preferred_mtu;
-                    _mtu = m > 23 ? m : 23;
-                }
-                _walk_handle = 0x0001;
-                _att_phase = ATTPhase.services;
-                request_services();
-                return;
-
-            case ATTPhase.services:
-                on_services_rsp(pdu);
-                return;
-
-            case ATTPhase.chars:
-                on_chars_rsp(pdu);
-                return;
-
-            case ATTPhase.descriptors:
-                on_descriptors_rsp(pdu);
-                return;
-
-            case ATTPhase.ready:
-                switch (pdu[0])
-                {
-                    case ATTOpcode.read_rsp:
-                        complete_op(pdu.length > 1 ? pdu[1 .. $] : null, ATTError.none);
-                        return;
-                    case ATTOpcode.write_rsp:
-                        complete_op(null, ATTError.none);
-                        return;
-                    default:
-                        return;
-                }
-
-            case ATTPhase.idle:
-            case ATTPhase.failed:
-                return;
+            if (pdu.length >= 3)
+            {
+                const ushort server_mtu = pdu.ptr[1 .. 3].littleEndianToNative!ushort;
+                const ushort m = server_mtu < _preferred_mtu ? server_mtu : _preferred_mtu;
+                _mtu = m > 23 ? m : 23;
+            }
+            start_walk();
         }
+        else
+            on_attributes(pdu);
     }
 
-    void on_services_rsp(const(ubyte)[] pdu)
+    void on_attributes(const(ubyte)[] pdu)
     {
-        if (pdu[0] != ATTOpcode.read_by_group_type_rsp || pdu.length < 2)
+        if (pdu.length < 2)
             return att_fail();
 
-        ubyte entry_len = pdu[1];
-        if (entry_len != 6 && entry_len != 20)
+        // each entry starts with a handle, and ends with a UUID of 2 or 16 bytes
+        const uint uuid_at = _att_phase == ATTPhase.services ? 4 : _att_phase == ATTPhase.chars ? 5 : 2;
+        const uint entry_len = _att_phase != ATTPhase.descriptors ? pdu[1] : pdu[1] == 1 ? 4 : pdu[1] == 2 ? 18 : 0;
+        if (entry_len != uuid_at + 2 && entry_len != uuid_at + 16)
             return att_fail();
 
-        const(ubyte)[] list = pdu[2 .. $];
-        ushort last_end = 0;
-        while (list.length >= entry_len)
+        ushort last = 0;
+        for (const(ubyte)[] e = pdu[2 .. $]; e.length >= entry_len; e = e[entry_len .. $])
         {
-            GattService s;
-            s.start = list.ptr[0 .. 2].littleEndianToNative!ushort;
-            s.end = list.ptr[2 .. 4].littleEndianToNative!ushort;
-            s.uuid = att_uuid_to_guid(list[4 .. entry_len]);
-            _services ~= s;
-            last_end = s.end;
-            list = list[entry_len .. $];
+            last = e.ptr[0 .. 2].littleEndianToNative!ushort;
+            const GUID uuid = att_uuid_to_guid(e[uuid_at .. entry_len]);
+            if (_att_phase == ATTPhase.services)
+            {
+                const ushort end = e.ptr[2 .. 4].littleEndianToNative!ushort;
+                _services ~= GattService(last, end, uuid);
+                last = end;
+            }
+            else if (_att_phase == ATTPhase.chars)
+                _chars ~= GattChar(last, e.ptr[3 .. 5].littleEndianToNative!ushort, 0, e[2], _svc_cursor, uuid);
+            else if (uuid == uuid16_to_guid(GattAttributeType.cccd))
+                assign_cccd(last);
         }
 
-        if (last_end >= 0xFFFF)
-        {
-            begin_char_walk();
-            return;
-        }
-        _walk_handle = cast(ushort)(last_end + 1);
-        request_services();
-    }
-
-    void on_chars_rsp(const(ubyte)[] pdu)
-    {
-        if (pdu[0] != ATTOpcode.read_by_type_rsp || pdu.length < 2)
-            return att_fail();
-
-        ubyte entry_len = pdu[1];
-        if (entry_len != 7 && entry_len != 21)
-            return att_fail();
-
-        const(ubyte)[] list = pdu[2 .. $];
-        ushort last_decl = 0;
-        while (list.length >= entry_len)
-        {
-            GattChar c;
-            c.decl = list.ptr[0 .. 2].littleEndianToNative!ushort;
-            c.props = list[2];
-            c.value_handle = list.ptr[3 .. 5].littleEndianToNative!ushort;
-            c.uuid = att_uuid_to_guid(list[5 .. entry_len]);
-            c.service = _svc_cursor;
-            _chars ~= c;
-            last_decl = c.decl;
-            list = list[entry_len .. $];
-        }
-
-        ref const GattService s = _services[_svc_cursor];
-        if (last_decl >= s.end)
-        {
-            next_service_chars();
-            return;
-        }
-        _walk_handle = cast(ushort)(last_decl + 1);
-        request_chars();
-    }
-
-    void on_descriptors_rsp(const(ubyte)[] pdu)
-    {
-        if (pdu[0] != ATTOpcode.find_information_rsp || pdu.length < 2)
-            return att_fail();
-
-        ubyte format = pdu[1];
-        if (format != 1 && format != 2)
-            return att_fail();
-        size_t entry_len = format == 1 ? 4 : 18;
-
-        const(ubyte)[] list = pdu[2 .. $];
-        ushort last_handle = 0;
-        while (list.length >= entry_len)
-        {
-            ushort handle = list.ptr[0 .. 2].littleEndianToNative!ushort;
-            bool is_cccd = false;
-            if (format == 1)
-                is_cccd = list.ptr[2 .. 4].littleEndianToNative!ushort == GattAttributeType.cccd;
-            else
-                is_cccd = att_uuid_to_guid(list[2 .. 18]) == uuid16_to_guid(GattAttributeType.cccd);
-
-            if (is_cccd)
-                assign_cccd(handle);
-
-            last_handle = handle;
-            list = list[entry_len .. $];
-        }
-
-        ref const GattService s = _services[_svc_cursor];
-        if (last_handle >= s.end)
-        {
-            next_service_descriptors();
-            return;
-        }
-        _walk_handle = cast(ushort)(last_handle + 1);
-        request_descriptors();
+        if (last < _walk_handle)
+            return att_fail(); // the walk would never end
+        if (last >= walk_end())
+            return next_service();
+        _walk_handle = cast(ushort)(last + 1);
+        request_attributes();
     }
 
     // a CCCD belongs to the characteristic (in the current service) with the
@@ -1140,6 +981,22 @@ unittest
     c.att_on_pdu(write_rsp[]);
     assert(c.writes_done == 3 && c.writes_failed == 3);
     assert(c._user_ops.empty && c._pending_req == 0 && !c.discovery_complete);
+
+    // a peer without MTU exchange or services still completes
+    c.send_ok = true;
+    c.att_start(247);
+    static immutable ubyte[5] no_mtu = [ATTOpcode.error_rsp, ATTOpcode.exchange_mtu_req, 0, 0, ATTError.request_not_supported];
+    c.att_on_pdu(no_mtu[]);
+    static immutable ubyte[5] no_services = [ATTOpcode.error_rsp, ATTOpcode.read_by_group_type_req, 1, 0, ATTError.attribute_not_found];
+    c.att_on_pdu(no_services[]);
+    assert(c.discovery_complete && c.ready_count == 2 && c.att_mtu == 23 && c.services.length == 0);
+
+    // one that goes backwards fails, where the walk would never end
+    c.att_start(247);
+    c.att_on_pdu(mtu_rsp[]);
+    c.att_on_pdu(svc_rsp2[]);
+    c.att_on_pdu(chr_rsp1[]);
+    assert(c._att_phase == c.ATTPhase.failed);
 }
 
 unittest
