@@ -21,7 +21,7 @@ def build(target, jobs, directory):
     log = directory / "build.log"
     env = dict(os.environ, TMPDIR=str(directory), GITHUB_OUTPUT=str(directory / "sizes"))
     args = ["make", f"-j{jobs}", "CONFIG=release", "BOARD=" + board if board else "PLATFORM=" + platform]
-    args.extend(["D0=0", "WITH=dhcp_server", "BUILD_ID=scan1-808",
+    args.extend(["D0=0", "WITH=dhcp_server", "BUILD_ID=scan2-808",
                  "MODULES=serial shell gpio wifi_ap wifi_sta ip_stack inet udp dhcp_client"])
     if platform == "rtl8720" and not board:
         args.extend(["FEATURES=switch-ip", "BOARD_KM4_BYTES=962560"])
