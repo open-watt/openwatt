@@ -76,6 +76,11 @@ bool group_ports(const(BaseInterface)[] ports, ubyte domain, bool offload, scope
             if (group)
                 members[i].hw_domain = domain;
         }
+        version (bridge_rstp)
+        {
+            foreach (bridge; Collection!BridgeInterface().values)
+                bridge.ports_regrouped();
+        }
     }
     return true;
 }
