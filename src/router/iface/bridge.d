@@ -334,6 +334,64 @@ protected:
         super.update();
         // TODO: AddressTable needs TTL mechanism...
 //        _address_table.update();
+        version (bridge_rstp)
+            size_probe();
+    }
+
+    version (bridge_rstp)
+    {
+        import router.iface.bridge_rstp;
+
+        SpanningTree _tree;
+        TreePort[2] _tree_ports;
+        PortConfig _tree_config;
+
+        void tree_send(TreePort*, const(ubyte)[] bpdu)
+        {
+            _tree_config.priority ^= bpdu[$ - 1];
+        }
+        void tree_state(TreePort* p, PortState state)
+        {
+            _tree_config.edge = state == PortState.forwarding && p.role == PortRole.root;
+        }
+        void tree_flush(TreePort*)
+        {
+            _tree_config.auto_edge ^= true;
+        }
+
+        pragma(inline, false) void size_probe()
+        {
+            immutable MonoTime now = getTime();
+            TreePort* p = &_tree_ports[_members.length & 1];
+            switch (_members.length)
+            {
+                case 0:
+                    _tree.on_send = &tree_send;
+                    _tree.on_state = &tree_state;
+                    _tree.on_flush = &tree_flush;
+                    _tree.set_identity(mac, default_bridge_priority, now);
+                    break;
+                case 1:
+                    _tree_config.path_cost = default_path_cost(tx_link_speed);
+                    _tree.remove(p, now);
+                    _tree.add(p, 1, _tree_config, now);
+                    break;
+                case 2:
+                    _tree.link_changed(p, running, now);
+                    break;
+                case 4:
+                    _tree.configure(p, _tree_config, now);
+                    break;
+                case 5:
+                    _tree.receive(p, (cast(const(ubyte)*)&_tree_config)[0 .. _tree_config.sizeof], now);
+                    break;
+                default:
+                    _tree.update(now);
+                    if (_tree.deadline(now) < now && _tree.root_id)
+                        _tree_config.path_cost = _tree.root_path_cost;
+                    break;
+            }
+        }
     }
 
     final override bool bind_vlan(VLANInterface vlan_interface, bool remove)
