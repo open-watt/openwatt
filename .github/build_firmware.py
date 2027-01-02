@@ -125,7 +125,8 @@ def build(target, jobs, directory):
                 image.write_bytes(unpadded_rtl8720((out / image.name).read_bytes()))
             measure.extend(["--image", image])
         stats = subprocess.check_output(measure, env=env)
-        compare(target, args, env, out, directory)
+        if platform in ("bl808", "rp2350"):
+            compare(target, args, env, out, directory)
         files = [target.get("upload", image.name)]
         if (out / "fw.uf2").exists():
             files.append("fw.uf2")
@@ -144,9 +145,7 @@ def build(target, jobs, directory):
 
 
 def main():
-    targets = [t for t in json.loads(os.environ["TARGETS"]) if t["platform"] in ("bl808", "rp2350")]
-    if not targets:
-        return 0
+    targets = json.loads(os.environ["TARGETS"])
     # Most of an ESP build is one single-threaded D compile that needs over 4 GB, so a 16 GB runner fits three.
     workers = min(len(targets), 3 if "IDF_REF" in os.environ else 2)
     jobs = max(1, len(os.sched_getaffinity(0)) // workers)

@@ -256,7 +256,7 @@ nothrow @nogc:
     MonoTime deadline() const pure
     {
         MonoTime next;
-        void consider(MonoTime when)
+        pragma(inline, false) void consider(MonoTime when)
         {
             if (when > _last_run && (!next || when < next))
                 next = when;
@@ -1480,9 +1480,9 @@ nothrow @nogc:
         }
     }
 
-    void hear(size_t port, Priority priority, ubyte flags = 0, Times times = bridge_times)
+    void hear(size_t port, Priority priority, ubyte flags = 0, BpduRole role = BpduRole.designated)
     {
-        Bpdu m = Bpdu(BpduKind.rapid, BpduRole.designated, flags, times, priority);
+        Bpdu m = Bpdu(BpduKind.rapid, role, flags, bridge_times, priority);
         ubyte[max_bpdu_length] buffer = void;
         tree.receive(&ports[port], encode_bpdu(m, buffer), now);
     }
@@ -1639,6 +1639,23 @@ unittest
     c.hear(0, Priority(root, 0, neighbour, 0x8001), all_forwarding);
     c.hear(0, Priority(root, 50_000, other, 0x8001), all_forwarding);
     assert(c.tree.root_path_cost == 20_000, "a worse vector from another bridge changes nothing");
+}
+
+// An agreement ends when what was agreed gets worse, and is only passed on once every other port has agreed or stopped
+unittest
+{
+    enum ulong root = 0x1000_0200_0000_0001, above = 0x8000_0200_0000_0002, below = 0x8000_0200_0000_000A;
+    Lone b;
+    b.start();
+    b.hear(0, Priority(root, 0, above, 0x8001), all_forwarding);
+    b.hear(1, Priority(root, 40_000, below, 0x8001), BpduFlags.agreement, BpduRole.root);
+    assert(b.ports[0].state == PortState.forwarding && b.ports[1].state == PortState.forwarding);
+
+    b.sent[0] = Bpdu.init;
+    b.hear(0, Priority(root, 50_000, above, 0x8001), all_forwarding);
+    assert(b.ports[1].state == PortState.forwarding && !(b.sent[0].flags & BpduFlags.agreement));
+    b.hear(0, Priority(root, 50_000, above, 0x8001), all_forwarding | BpduFlags.proposal);
+    assert(b.ports[1].state == PortState.discarding && (b.sent[0].flags & BpduFlags.agreement));
 }
 
 // The age of the root's information grows by a second per bridge, rounded to the nearest
@@ -2004,10 +2021,10 @@ unittest
     }
 }
 
-// Out-of-date information about a lost root is a second older at each bridge, and a port sends one BPDU a second
-// once it reaches its limit. So it is gone after Max Age, and by then RSTP may have closed a loop.
-enum Duration loop_limit = 20.seconds;
-// then ports without an agreement take two forward delays
+// RSTP can close a loop while out-of-date information about a lost root still circulates. The port that closed it
+// hears from its neighbour, or drops what it last heard, within three hello times.
+enum Duration loop_limit = 6.seconds;
+// Out-of-date information is gone after max age, and then ports without an agreement take two forward delays
 enum Duration recovery_limit = 50.seconds;
 
 // The root of a mesh loses power, loses its links or gets a worse priority, and comes back
