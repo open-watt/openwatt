@@ -272,6 +272,7 @@ private:
             if (e.control == request.control_code && e.fn == request.function_code)
                 e.flags &= 0xFE; // clear in-flight flag
         }
+        CommitScope frame = open_commit();
         report_poll(success);
         if (!success)
         {
@@ -321,6 +322,7 @@ private:
                 if (fmt.stride <= rec.length && sample_record(wire, e.desc, rec[0 .. fmt.stride]))
                     el.value(box_record(rec.ptr, *fmt), t);
             }
+            bound_commit();
 
             version (DebugGoodWeBinding)
                 log.debugf("sample - offset: {0} element: {1} = {2}", e.offset, el.id, el.value);
@@ -432,5 +434,67 @@ private:
         ubyte[1] zero;
         binding.response_handler(true, request, getTime(), zero[], null);
         assert(level.has_value && level.record_value().asLong == 0);
+    }
+    unittest
+    {
+        import urt.mem : alloc, free;
+        import protocol.goodwe : GoodWeModule, aa55_section_kind;
+
+        static struct Observer
+        {
+            Element* voltage, current;
+            uint calls, torn;
+
+            void receive(ref const SampleUpdate) nothrow @nogc
+            {
+                ++calls;
+                if (!current.has_value || current.read!ubyte() != voltage.read!ubyte() + 1)
+                    ++torn;
+            }
+        }
+
+        if (!aa55_section_kind)
+            aa55_section_kind = register_profile_section("aa55", alloc!GoodWeModule());
+        Profile* profile = parse_profile("elements:\n\taa55: 1, 0, u8\tdesc: voltage\n\taa55: 1, 1, u8\tdesc: broken\n\taa55: 1, 2, u8\tdesc: current\n", "goodwe-one-step");
+        assert(profile);
+        scope(exit) free(profile);
+        DeviceTable devices;
+        DeviceBuilder builder = devices.create("goodwe-one-step");
+        Element* online = builder.element("status.online", register_value_format!bool());
+        Device device = builder.device;
+        builder.commit();
+        GoodWeBinding binding = alloc!GoodWeBinding(CID(1));
+        scope(exit) free(binding);
+        binding._profile_data = profile;
+        binding._quiet_limit = Duration.zero;
+        binding._bound_device = device;
+
+        Element voltage, broken, current;
+        foreach (i, e; [&voltage, &broken, &current])
+            assert(binding.add_handler(null, e, profile.element_desc(i), 0).valid);
+        binding.elements[1].length = 0;     // fails to decode between the other two
+
+        Observer observer = Observer(&voltage, &current);
+        voltage.subscribe(&observer.receive);
+        online.subscribe(&observer.receive);
+
+        AA55Request request;
+        request.control_code = GoodWeControlCode.read;
+        request.function_code = GoodWeFunctionCode.running_info;
+        ubyte[3] response = [10, 0, 11];
+        binding.response_handler(true, request, getTime(), response[], null);
+        assert(observer.calls == 2 && observer.torn == 0);
+        response = [20, 0, 21];
+        binding.response_handler(true, request, getTime(), response[], null);
+        assert(observer.calls == 3 && observer.torn == 0 && !broken.has_value);
+
+        // no scope is left open: the next write is delivered at once
+        voltage.write_sample(ubyte(30));
+        assert(observer.calls == 4);
+
+        online.unsubscribe(&observer.receive);
+        voltage.teardown();
+        binding._bound_device = null;
+        binding._profile_data = null;
     }
 }
