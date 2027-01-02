@@ -585,7 +585,10 @@ static if (has!"fs")
     {
         wait_secret_store(done);
         if (start_secret_io(&g_secret_events.loaded))
-            return load_config_revision(*g_secret_io, secret_store_file, null, false, true);
+        {
+            g_secret_io.sole = true;
+            return load_config_revision(*g_secret_io, secret_store_file);
+        }
         log_error("secret", "cannot read '", secret_store_file, "'; secrets will not be saved this boot");
         settle_secret_store(InternalResult.no_memory);
     }
@@ -607,10 +610,13 @@ static if (has!"fs")
     // Only while the saved configuration names the same secrets as the running one.
     void drop_unused_secrets()
     {
-        foreach (kvp; g_secret_store[])
+        stored: foreach (kvp; g_secret_store[])
         {
-            if (kvp.value.empty || secret_used(kvp.key[]))
+            if (kvp.value.empty || kvp.key.length < 2*20)
                 continue;
+            foreach (secret; Collection!Secret().values)
+                if (tconcat_hex(secret._hash[]) == kvp.key[])
+                    continue stored;
             secure_zero(kvp.value[]);
             kvp.value.clear();
             g_secret_store_dropped = true;
@@ -651,16 +657,6 @@ const(char)[] tconcat_hex(const(ubyte)[] bytes)
 
 static if (has!"fs")
 {
-    bool secret_used(const(char)[] key)
-    {
-        if (key.length < 2*20)
-            return true;
-        foreach (secret; Collection!Secret().values)
-            if (tconcat_hex(secret._hash[]) == key)
-                return true;
-        return false;
-    }
-
     void wait_secret_store(SecretStoreCompletion done)
     {
         assert(!g_secret_waiter);
@@ -760,7 +756,8 @@ static if (has!"fs")
         }
         if (!start_secret_io(&g_secret_events.written))
             return secret_store_failed(InternalResult.no_memory);
-        save_config_revision(*g_secret_io, secret_store_file, g_secret_text[], g_secret_store_dropped);
+        g_secret_io.sole = g_secret_store_dropped;
+        save_config_revision(*g_secret_io, secret_store_file, g_secret_text[]);
     }
 
     void secret_store_failed(Result result)
@@ -916,11 +913,17 @@ package void test_dropping_passwords()
     static struct Faults
     {
         __gshared bool deny_delete;
+        __gshared bool deny_relist;
+        __gshared bool transferred;
         __gshared const(FileBackendOps)* host;
     nothrow @nogc:
         static void execute(void* context, ref FileRequest request)
         {
-            if (deny_delete && request.command.kind == CommandKind.remove)
+            CommandKind kind = request.command.kind;
+            if (kind == CommandKind.read || kind == CommandKind.write)
+                transferred = true;
+            bool lists = kind == CommandKind.open_directory || kind == CommandKind.open_directory_for_create;
+            if ((deny_delete && kind == CommandKind.remove) || (deny_relist && transferred && lists))
                 return request.complete(InternalResult.failed);
             host.execute(context, request);
         }
@@ -966,15 +969,16 @@ package void test_dropping_passwords()
         secret.password = password;
         return secret;
     }
-    // in any revision of the file
+    // in any revision of the file, or a .tmp or .bad one
     bool on_disk(const(ubyte)[] key)
     {
         process_file_completions(() => !g_secret_io);
         String hex = tconcat_hex(key).make_string();
         bool found;
-        foreach (i; 1 .. 100)
+        static immutable string[3] suffixes = [ "", ".tmp", ".bad" ];
+        foreach (i; 0 .. 300)
         {
-            if (!run_file_transfer(transfer, (ref t) => load_file(t, tconcat(secret_store_file, '.', i))))
+            if (!run_file_transfer(transfer, (ref t) => load_file(t, tconcat(secret_store_file, '.', i / 3 + 1, suffixes[i % 3]))))
                 continue;
             found |= (cast(const(char)[])transfer.data).contains(hex[]);
             free(transfer.data);
@@ -1042,7 +1046,7 @@ package void test_dropping_passwords()
         finish_save(command);
         assert(on_disk(gone_hash[]));
 
-        // older files that could not be deleted are tried again at each boot and save
+        // older files that could not be deleted are tried again at each save and boot
         gone.destroy();
         Faults.deny_delete = true;
         finish_save(start_save());
@@ -1053,10 +1057,30 @@ package void test_dropping_passwords()
         finish_save(start_save());
         assert(!on_disk(gone_hash[]));
         String hex = tconcat_hex(gone_hash[]).make_string();
-        assert(run_file_transfer(transfer, (ref t) => save_file(t, secret_store_file ~ ".1", hex[])));
-        assert(on_disk(gone_hash[]));
-        restart();
-        assert(!on_disk(gone_hash[]));
+        static immutable string[3] interrupted = [ ".1", ".98.tmp", ".99.bad" ];
+        foreach (suffix; interrupted)
+        {
+            assert(run_file_transfer(transfer, (ref t) => save_file(t, tconcat(secret_store_file, suffix), hex[])));
+            assert(on_disk(gone_hash[]));
+            restart();
+            assert(!on_disk(gone_hash[]));
+        }
+
+        revisions.sole = true;
+        foreach (loads; 0 .. 2)
+        {
+            Faults.transferred = false;
+            Faults.deny_relist = true;
+            if (loads)
+                load_config_revision(revisions, other_file);
+            else
+                save_config_revision(revisions, other_file, "listed");
+            process_file_completions(() => !revisions.pending);
+            Faults.deny_relist = false;
+            assert(revisions.result && revisions.leftover && !!loads == (revisions.data !is null));
+            free(revisions.data);
+        }
+        revisions.sole = false;
         assert(on_disk(used_hash[]) && on_disk(module_key[]));
 
         restart();

@@ -82,8 +82,6 @@ jobs:
             readelf -SW "$elf" > "$d/$1.sections"
             stat -c '%s %n' bin/*_release*/*.bin
           }
-          build base HEAD~3
-          build first HEAD~2
-          build fixed HEAD~1
-          python3 .github/sizes.py "$d" base first
+          build base b01d708c5
+          build fixed HEAD
           python3 .github/sizes.py "$d" base fixed

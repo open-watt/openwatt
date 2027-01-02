@@ -32,6 +32,7 @@ nothrow @nogc:
 
     char[] data;
     int revision;
+    bool sole; // the revision loaded or saved next replaces every other one, with their .tmp and .bad files
     bool leftover; // a sole revision is in place, but another file could not be deleted
 
     bool pending() const
@@ -62,7 +63,6 @@ private:
     Step _step;
     bool _rollback;
     bool _listed;
-    bool _sole;
 
     void advance(ref FileRequest request)
     {
@@ -78,19 +78,12 @@ private:
 enum max_revision_base = path_capacity - ".2147483647.tmp".length;
 
 // The base, at most max_revision_base long, is borrowed until the callback. Success without data means no usable revision; an error leaves every revision in place.
-// A sole revision, once loaded or saved, removes every other one with its .tmp and .bad files.
-void load_config_revision(ref ConfigRevisions job, const(char)[] base, RevisionValidator validate = null, bool rollback = false, bool sole = false)
-{
-    job._sole = sole;
-    begin(job, ConfigRevisions.Op.load, base, null, validate, rollback);
-}
+void load_config_revision(ref ConfigRevisions job, const(char)[] base, RevisionValidator validate = null, bool rollback = false)
+    => begin(job, ConfigRevisions.Op.load, base, null, validate, rollback);
 
 // The base and data are borrowed until the callback.
-void save_config_revision(ref ConfigRevisions job, const(char)[] base, const(char)[] data, bool sole = false)
-{
-    job._sole = sole;
-    begin(job, ConfigRevisions.Op.save, base, data);
-}
+void save_config_revision(ref ConfigRevisions job, const(char)[] base, const(char)[] data)
+    => begin(job, ConfigRevisions.Op.save, base, data);
 
 void newest_config_revision(ref ConfigRevisions job, const(char)[] base)
     => begin(job, ConfigRevisions.Op.newest, base);
@@ -179,8 +172,6 @@ void step(ref ConfigRevisions job, Result result)
                 job._result = result;
                 return discard(job);
             }
-            if (job._sole)
-                return remove_others(job);
             job._listed = true;
             return list(job);
         case Step.discard:
@@ -211,7 +202,7 @@ void transfer_step(ref ConfigRevisions job, Result result)
             return discard(job);
         }
         if (checksum(job))
-            return job._sole ? remove_others(job) : start_prune(job, retained_checksum_revisions - 1);
+            return start_prune(job, retained_checksum_revisions - 1);
         job._step = Step.commit;
         return rename_file(job._request, job._path, concat(job._destination[], job._path[0 .. $ - 4]));
     }
@@ -239,12 +230,9 @@ void transfer_step(ref ConfigRevisions job, Result result)
     log_info("config", "loaded revision '", job._path, "'");
     job.data = text;
     job.revision = job._revisions[job._index];
-    if (job._sole)
-        return remove_others(job);
-    if (!checksum(job))
+    if (!checksum(job) && !job.sole)
         return finish(job, Result.success);
-    job._index += retained_checksum_revisions;
-    next_prune(job);
+    start_prune(job, job._index + retained_checksum_revisions);
 }
 
 void listed(ref ConfigRevisions job)
@@ -265,7 +253,7 @@ void listed(ref ConfigRevisions job)
             return next_remove(job);
         case Op.save:
             if (job._listed)
-                return start_prune(job, retained_config_revisions);
+                return start_prune(job, retained_config_revisions - 1);
             if (!job._revisions.empty && job._revisions[0] == int.max)
                 return finish(job, InternalResult.failed);
             job.revision = job._revisions.empty ? 1 : job._revisions[0] + 1;
@@ -287,6 +275,12 @@ void next_load(ref ConfigRevisions job)
 
 void start_prune(ref ConfigRevisions job, size_t keep)
 {
+    if (job.sole)
+    {
+        job._op = Op.erase;
+        job._listed = true;
+        return list(job);
+    }
     job._index = keep;
     next_prune(job);
 }
@@ -300,28 +294,17 @@ void next_prune(ref ConfigRevisions job)
     delete_file(job._request, job._path);
 }
 
-void remove_others(ref ConfigRevisions job)
-{
-    job._op = Op.erase;
-    job._listed = true;
-    job.leftover = true;
-    list(job);
-}
-
-// The current revision stays; an erase has none.
 void next_remove(ref ConfigRevisions job)
 {
-    while (job._index < job._revisions.length * erase_suffixes.length && job._index % erase_suffixes.length == 0
-        && job._revisions[job._index / erase_suffixes.length] == job.revision)
-        ++job._index;
     if (job._index == job._revisions.length * erase_suffixes.length)
     {
-        if (!job.revision)
-            return finish(job, job._result);
-        job.leftover = !job._result;
-        if (job.leftover)
-            log_warning("config", "could not remove every older '", job._base, "'");
-        return finish(job, Result.success);
+        if (job.revision && !job._result)
+        {
+            log_warning("config", "could not delete every older '", job._base, "'");
+            job.leftover = true;
+            job._result = Result.success;
+        }
+        return finish(job, job._result);
     }
     size_t i = job._index;
     job._path = concat(job._buffer[], job._base, '.', job._revisions[i / erase_suffixes.length], erase_suffixes[i % erase_suffixes.length]);
@@ -340,6 +323,7 @@ void list_failed(ref ConfigRevisions job, Result result)
     if (!job._listed)
         return finish(job, result);
     log_warning("config", "could not list '", job._base, "' to prune it");
+    job.leftover = job.sole;
     finish(job, Result.success);
 }
 
@@ -373,7 +357,7 @@ void collect(ref ConfigRevisions job)
     if (incomplete && (suffix.endsWith(".tmp") || suffix.endsWith(".bad")))
         suffix = suffix[0 .. $ - 4];
     int number;
-    if (revision_number(suffix, number))
+    if (revision_number(suffix, number) && number != job.revision)
         job._revisions ~= number;
 }
 
@@ -499,8 +483,10 @@ unittest
         int sole = job.revision;
         save_file(file, "owr/state.90.tmp", "interrupted");
         wait();
-        load_config_revision(job, base, null, false, true);
+        job.sole = true;
+        load_config_revision(job, base);
         wait();
+        job.sole = false;
         assert(job.result && !job.leftover && job.revision == sole && job.data.startsWith("newer\n"));
         free(job.data);
         assert(load().startsWith("newer\n") && job.revision == sole);
