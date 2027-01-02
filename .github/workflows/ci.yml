@@ -23,48 +23,11 @@ jobs:
       - uses: ./.github/actions/setup-cross
         with:
           toolchain: arm-none-eabi
+      - run: bash third_party/urt/tools/fetch_beken_idk.sh third_party/urt/.bk-idk/bk7239n bk7239n
       - run: make -j4 BOARD=nicemcu-bw05s FEATURES=switch-http WITH=ble CONFIG=release GCC=arm-none-eabi-gcc BUILD_ID=h1-bw build || test -s bin/*/app.bin
       - uses: actions/upload-artifact@v6
         with:
           name: bench-h1-bw
           path: bin/*/app.bin
-          if-no-files-found: error
-          retention-days: 5
-  bl618:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          ref: 4f03c896f9fba20e4a7ba02b045d4214d56c75a0
-          submodules: recursive
-          fetch-depth: 1
-      - uses: dlang-community/setup-dlang@v2
-        with:
-          compiler: ldc
-      - uses: ./.github/actions/setup-cross
-        with:
-          toolchain: riscv64-unknown-elf
-      - uses: actions/checkout@v5
-        with:
-          repository: bouffalolab/bouffalo_sdk
-          ref: e6e8da79a50aeb4fcb67ac380c3bd8885cd56faf
-          path: .bouffalo-sdk
-          sparse-checkout: |
-            components/utils/log
-            components/wireless/bluetooth/btblecontroller
-            drivers/lhal/include
-            drivers/lhal/src/flash
-            drivers/rfparam
-            drivers/soc/bl616/std
-      - run: |
-          git -C third_party/urt fetch --depth 2 origin 10c1dcc6402375fc89aeae90edd31df3d85d1b30
-          git -C third_party/urt -c user.name=bench -c user.email=bench@localhost cherry-pick FETCH_HEAD
-          make -j4 CONFIG=release PLATFORM=bl618 BL618_SDK=.bouffalo-sdk "WITH=dhcp_server ble wpan" BUILD_ID=f2 build
-          ls -lR bin | head -40
-      - uses: actions/upload-artifact@v6
-        with:
-          name: bench-f2-bl618
-          path: bin/
           if-no-files-found: error
           retention-days: 5
