@@ -255,7 +255,9 @@ private:
             return;
         }
         Device owner = e.parent ? e.parent.root_device() : null;
-        if (!owner || !g_app.devices.node || owner.peer_id != g_app.devices.node)
+        // A board without a node ID still has its own system panel under
+        // the global system device created by the GPIO bindings.
+        if (!owner || owner !is g_app.devices.find("system", g_app.devices.node))
             return;
         char[64] buf = void;
         ptrdiff_t len = e.full_path(buf);
