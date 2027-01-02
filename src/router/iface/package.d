@@ -490,28 +490,27 @@ nothrow @nogc:
 
     final bool subscribe(InterfaceSubscriber.PacketHandler packet_handler, ref const PacketFilter filter, void* user_data = null)
     {
-        if (_num_subscribers >= _subscribers.length)
+        if (_num_subscribers >= max_subscribers)
         {
-            log.error("subscriber table full (", cast(uint)_subscribers.length, " slots); refusing subscription");
+            log.error("subscriber table full (", uint(max_subscribers), " slots); refusing subscription");
             return false;
         }
-        foreach (i, ref sub; _subscribers)
-        {
-            ubyte bit = cast(ubyte)(1 << i);
-            if (_subscriber_mask & bit)
-                continue;
-            sub = InterfaceSubscriber(filter, packet_handler, user_data);
-            _subscriber_mask |= bit;
-            if (++_num_subscribers == 1)
-                on_subscribers_changed(true);
-            return true;
-        }
-        return false;
+        uint slot = 0;
+        while (_subscriber_mask & (1 << slot))
+            ++slot;
+        if (slot == _subscribers.length)
+            _subscribers ~= InterfaceSubscriber(filter, packet_handler, user_data);
+        else
+            _subscribers[][slot] = InterfaceSubscriber(filter, packet_handler, user_data);
+        _subscriber_mask |= 1 << slot;
+        if (++_num_subscribers == 1)
+            on_subscribers_changed(true);
+        return true;
     }
 
     final void unsubscribe(InterfaceSubscriber.PacketHandler packet_handler)
     {
-        foreach (i, ref sub; _subscribers)
+        foreach (i, ref sub; _subscribers[])
         {
             ubyte bit = cast(ubyte)(1 << i);
             if ((_subscriber_mask & bit) && sub.recv_packet is packet_handler)
@@ -519,7 +518,6 @@ nothrow @nogc:
                 _subscriber_mask &= ~bit;
                 for (auto dispatch = _subscriber_dispatch; dispatch; dispatch = dispatch.previous)
                     dispatch.pending &= ~bit;
-                sub = InterfaceSubscriber.init;
                 if (--_num_subscribers == 0)
                     on_subscribers_changed(false);
                 return;
@@ -915,12 +913,13 @@ protected:
         scope (exit) _subscriber_dispatch = dispatch.previous;
 
         // Each active walk keeps its own membership; removal cancels pending deliveries even after slot reuse.
-        foreach (i, ref subscriber; _subscribers)
+        foreach (i; 0 .. _subscribers.length)
         {
             ubyte bit = cast(ubyte)(1 << i);
             if (!(dispatch.pending & bit))
                 continue;
             dispatch.pending &= ~bit;
+            ref subscriber = _subscribers[i];
             if ((subscriber.filter.direction & direction) && subscriber.filter.match(packet))
                 subscriber.recv_packet(packet, this, direction, subscriber.user_data);
         }
@@ -1067,8 +1066,10 @@ protected: // TODO: should probably be private?
         ubyte pending;
     }
 
+    enum max_subscribers = 8;
+
     SubscriberDispatch* _subscriber_dispatch;
-    InterfaceSubscriber[8] _subscribers;
+    Array!InterfaceSubscriber _subscribers;
     ubyte _subscriber_mask;
     ubyte _num_subscribers;
     bool _tx_admitted;
@@ -2732,9 +2733,18 @@ unittest
     StackPacket dispatched;
     dispatched.init!RawFrame(null);
 
-    foreach (ref watcher; watchers[0 .. 3])
+    foreach (ref watcher; watchers[0 .. 2])
         dispatch_port.subscribe(&watcher.recv, dispatch_filter);
+    // The table grows while a walk is still in it.
+    watchers[0].remove = &watchers[2];
+    watchers[0].resubscribe = true;
+    dispatch_port.feed(&dispatched.packet);
+    assert(watchers[0].calls == 1 && watchers[1].calls == 1 && watchers[2].calls == 0 && dispatch_port.count == 3);
+
+    foreach (ref watcher; watchers[0 .. 2])
+        watcher.calls = 0;
     watchers[0].remove = &watchers[0];
+    watchers[0].resubscribe = false;
     dispatch_port.feed(&dispatched.packet);
     assert(watchers[0].calls == 1 && watchers[1].calls == 1 && watchers[2].calls == 1);
     foreach (ref watcher; watchers[1 .. 3])
