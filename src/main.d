@@ -232,13 +232,10 @@ int main(string[] args)
             }
         }
 
-        version (BL618RadioProbe)
+        version (BL618WifiTrace)
         {
             import urt.driver.bl618.wifi_probe : service_wifi_probe;
             service_wifi_probe();
-        }
-        version (BL618WifiTrace)
-        {
             import urt.driver.bl618.wifi_trace : trace_checkpoint;
             trace_checkpoint(3);
         }

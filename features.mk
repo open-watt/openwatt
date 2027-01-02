@@ -87,7 +87,7 @@ MULTI_PORT := $(filter windows linux ubuntu,$(OS))$(filter mt7621 ipq4018 ipq601
 # What urt lacks on this platform cannot be selected; a board.mk drops more from its default set with BOARD_WITHOUT.
 override PLATFORM_WITHOUT += $(filter-out $(BOARD_MODULES),routerboot) $(if $(filter 1,$(USE_MBEDTLS))$(filter windows,$(OS)),,aes_gcm) \
     $(if $(FS_BACKEND),,fs) $(filter-out $(FS_MODULES),fs_host fs_littlefs fs_spiffs fs_tuya_uf) \
-    $(if $(filter windows linux ubuntu,$(OS))$(filter bk7231n bk7231t bk7238 bl808 rtl8720 bk7258 bk7239n esp32 esp32-s2 esp32-s3 esp32-s31 esp32-c2 esp32-c3 esp32-c5 esp32-c6 ipq4018,$(PLATFORM))$(filter bl618:1,$(PLATFORM):$(BL618_WIFI_ADAPTER)),,wifi_radio) \
+    $(if $(filter windows linux ubuntu,$(OS))$(filter bk7231n bk7231t bk7238 bl618 bl808 rtl8720 bk7258 bk7239n esp32 esp32-s2 esp32-s3 esp32-s31 esp32-c2 esp32-c3 esp32-c5 esp32-c6 ipq4018,$(PLATFORM)),,wifi_radio) \
     $(if $(filter windows,$(OS))$(filter bk7231t,$(PLATFORM)),wifi_ap) \
     $(if $(MULTI_PORT),,eth_switch) \
     $(if $(filter windows,$(OS))$(filter rtl8720 esp32%,$(PLATFORM)),wifi_scan)

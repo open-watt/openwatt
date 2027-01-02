@@ -142,7 +142,11 @@ protected:
             return CompletionStatus.continue_;
 
         BLEScanConfig scan_cfg;
-        ble_scan_start(_ble, scan_cfg);
+        if (!ble_scan_start(_ble, scan_cfg))
+        {
+            log.error("BLE scan start failed");
+            return CompletionStatus.error;
+        }
 
         log.info("BLE started on interface '", name, "'");
         return CompletionStatus.complete;
@@ -317,7 +321,8 @@ private:
                     return false;
                 if (BLEAdv* old = f.src in _adv_handles)
                 {
-                    if ((*old).is_valid)
+                    // A radio with one slot replaces the old advert in place and returns the same handle.
+                    if ((*old).is_valid && *old != adv)
                         ble_adv_stop(_ble, *old);
                     *old = adv;
                 }
