@@ -585,7 +585,7 @@ static if (has!"fs")
     {
         wait_secret_store(done);
         if (start_secret_io(&g_secret_events.loaded))
-            return load_config_revision(*g_secret_io, secret_store_file);
+            return load_config_revision(*g_secret_io, secret_store_file, null, false, true);
         log_error("secret", "cannot read '", secret_store_file, "'; secrets will not be saved this boot");
         settle_secret_store(InternalResult.no_memory);
     }
@@ -613,9 +613,10 @@ static if (has!"fs")
                 continue;
             secure_zero(kvp.value[]);
             kvp.value.clear();
-            g_secret_store_dirty = true;
             g_secret_store_dropped = true;
         }
+        if (g_secret_store_dropped)
+            g_secret_store_dirty = true;
         write_secret_store();
     }
 }
@@ -628,7 +629,7 @@ __gshared bool g_secret_store_dirty;
 
 static if (has!"fs")
 {
-    __gshared bool g_secret_store_dropped; // older revisions still hold what was dropped
+    __gshared bool g_secret_store_dropped; // older files may still hold what was dropped
     __gshared ConfigRevisions* g_secret_io;
     __gshared MutableString!0 g_secret_text;
     __gshared SecretStoreCompletion g_secret_waiter;
@@ -695,6 +696,7 @@ static if (has!"fs")
         void loaded(ref ConfigRevisions io)
         {
             Result result = io.result;
+            g_secret_store_dropped = io.leftover;
             if (!result)
                 log_error("secret", "cannot read '", secret_store_file, "'; secrets will not be saved this boot");
             else
@@ -726,6 +728,7 @@ static if (has!"fs")
         void written(ref ConfigRevisions io)
         {
             Result result = io.result;
+            bool leftover = io.leftover;
             release_secret_io();
             if (!result)
                 return secret_store_failed(result);
@@ -733,7 +736,7 @@ static if (has!"fs")
             g_secret_text.clear();
             if (g_secret_store_dirty)
                 return write_secret_store();
-            g_secret_store_dropped = false;
+            g_secret_store_dropped = leftover;
             settle_secret_store(Result.success);
         }
     }
@@ -910,6 +913,18 @@ package void test_dropping_passwords()
 
     enum root = "secret_store_test.tmp";
     enum other_file = "conf/other.conf";
+    static struct Faults
+    {
+        __gshared bool deny_delete;
+        __gshared const(FileBackendOps)* host;
+    nothrow @nogc:
+        static void execute(void* context, ref FileRequest request)
+        {
+            if (deny_delete && request.command.kind == CommandKind.remove)
+                return request.complete(InternalResult.failed);
+            host.execute(context, request);
+        }
+    }
     static immutable ubyte[8] module_key = [1, 2, 3, 4, 5, 6, 7, 8];
     static immutable ubyte[3] module_data = [9, 8, 7];
 
@@ -980,13 +995,14 @@ package void test_dropping_passwords()
     }
 
     assert(host_create_directory(root));
-    FileBackendOps no_rename = *host_backend(root).ops;
-    no_rename.caps = FileCaps.directories;
+    Faults.host = host_backend(root).ops;
+    FileBackendOps ops = *Faults.host;
+    ops.execute = &Faults.execute;
     foreach (renames; 0 .. 2)
     {
         FileBackend backend = host_backend(root);
-        if (!renames)
-            backend.ops = &no_rename;
+        ops.caps = renames ? Faults.host.caps : FileCaps.directories;
+        backend.ops = &ops;
         assert(mount_filesystem("conf", backend));
         restart();
 
@@ -1026,8 +1042,20 @@ package void test_dropping_passwords()
         finish_save(command);
         assert(on_disk(gone_hash[]));
 
+        // older files that could not be deleted are tried again at each boot and save
         gone.destroy();
+        Faults.deny_delete = true;
         finish_save(start_save());
+        assert(on_disk(gone_hash[]));
+        restart();
+        assert(on_disk(gone_hash[]) && lookup_secret_material(gone_hash[]).empty);
+        Faults.deny_delete = false;
+        finish_save(start_save());
+        assert(!on_disk(gone_hash[]));
+        String hex = tconcat_hex(gone_hash[]).make_string();
+        assert(run_file_transfer(transfer, (ref t) => save_file(t, secret_store_file ~ ".1", hex[])));
+        assert(on_disk(gone_hash[]));
+        restart();
         assert(!on_disk(gone_hash[]));
         assert(on_disk(used_hash[]) && on_disk(module_key[]));
 
