@@ -1251,7 +1251,8 @@ nothrow @nogc:
 
         if (_phase != Phase.established)
         {
-            if (type == type_data)
+            // while opening it was sent to an earlier session, or overtook the open-ack
+            if (type == type_data && _phase == Phase.closed)
                 _ep.reset_peer(_peer);
             return;
         }
@@ -2402,6 +2403,80 @@ unittest
         assert(w.a.send(make_message(0, 20, PCP.be), w.addr_b, &sent.done) > 0);
         w.tick();
         assert(ex.closed == 1 && at_b.count == count + 1 && sent.complete == 1, "a late answer costs more than one session");
+        w.a.close();
+        w.b.close();
+    }
+
+    // an earlier open and a repeat of the current one each replace the listener's session after its message arrived:
+    // no message completes that was not delivered
+    {
+        Wire w;
+        w.addr_a = wire.addr_a;
+        w.addr_b = wire.addr_b;
+        Sink at_a, at_b;
+        Events ex, ey;
+        Completions sent;
+        w.b = make_endpoint(w, at_b, ey, null);
+        w.a = make_endpoint(w, at_a, ex, &w.addr_b);
+        Array!(Wire.Datagram) opens = w.to_b.move;
+        w.a.close_session(w.addr_b, false);
+        assert(w.to_b.length == 1);
+        Wire.Datagram current;
+        current.bytes ~= w.to_b[0].bytes[];
+        current.from = w.addr_a;
+        opens ~= current.move;
+        w.flush(w.b);
+        assert(w.b.send(make_message(0, 20, PCP.be), w.addr_a, &sent.done) > 0);
+        w.flush(w.a);
+        assert(at_a.count == 1 && sent.complete == 0);
+        w.to_b.clear();
+        foreach (ref d; opens[])
+            w.deliver(d, w.b);
+        assert(ey.closed == 2 && sent.other == 1);
+        at_a.next[] = 0;
+        assert(w.b.send(make_message(0, 20, PCP.be), w.addr_a, &sent.done) > 0);
+        w.tick(60);
+        assert(sent.complete + 1 == at_a.count && sent.complete + sent.other == 2 && at_a.bad == 0, "a message completed undelivered");
+        at_a.next[] = 0;
+        at_b.next[] = 0;
+        Completions after;
+        assert(w.a.send(make_message(0, 20, PCP.be), w.addr_b, &after.done) > 0);
+        w.tick(60);
+        assert(at_b.count == 1 && after.complete == 1, "the two ends disagree on the session");
+        w.a.close();
+        w.b.close();
+    }
+
+    // data sent to the first attempt reaches the second after the peer has taken its open, and does not reset it
+    {
+        Wire w;
+        w.addr_a = wire.addr_a;
+        w.addr_b = wire.addr_b;
+        Sink at_a, at_b;
+        Events ex, ey;
+        Completions sent;
+        w.b = make_endpoint(w, at_b, ey, null);
+        w.a = make_endpoint(w, at_a, ex, &w.addr_b);
+        ubyte nonce = w.a._sessions[0]._nonce;
+        w.flush(w.b);
+        assert(w.b.send(make_message(0, 20, PCP.be), w.addr_a, &sent.done) > 0);
+        assert(w.to_a.length == 2);
+        Wire.Datagram old = w.to_a[1].move;
+        w.a.close_session(w.addr_b);
+        w.clear();
+        RDPSession* s = w.a._sessions[0];
+        s._nonce = cast(ubyte)(nonce + 1);
+        s.send_open(g_test_time);
+        w.flush(w.b);
+        w.to_a.clear();
+        assert(old.bytes[0] >> 5 == type_data && s._phase == RDPSession.Phase.opening);
+        w.deliver(old, w.a);
+        w.tick(20);
+        assert(ey.established == 2 && ey.closed == 1 && ex.established == 1, "data from before resets the new session");
+        assert(at_a.count == 0 && sent.complete == 0 && sent.other == 1);
+        assert(w.b.send(make_message(0, 20, PCP.be), w.addr_a, &sent.done) > 0);
+        w.tick();
+        assert(at_a.count == 1 && at_a.bad == 0 && sent.complete == 1);
         w.a.close();
         w.b.close();
     }
