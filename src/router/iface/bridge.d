@@ -101,11 +101,18 @@ nothrow @nogc:
     // Properties...
     final bool vlan_filtering() const
         => _vlan_filtering;
-    final void vlan_filtering(bool value)
+    final const(char)[] vlan_filtering(bool value)
     {
+        immutable previous = _vlan_filtering;
         _vlan_filtering = value;
-        mark_set!(typeof(this), "vlan-filtering")();
         ports_changed();
+        if (value && any_offloaded)
+        {
+            _vlan_filtering = previous;
+            return hardware_kept_ports;
+        }
+        mark_set!(typeof(this), "vlan-filtering")();
+        return null;
     }
 
     final ushort pvid() const
@@ -144,6 +151,10 @@ nothrow @nogc:
 
     // --- kernel-bridge offload seam (driver.linux.bridge drives this) ---
 
+    // the kernel or a switch chip would forward these frames without our checks
+    final bool software_only() const pure
+        => _vlan_filtering;
+
     final size_t member_count() const
         => _members.length;
 
@@ -163,9 +174,6 @@ nothrow @nogc:
             }
         }
     }
-
-    final BridgePort member_port(size_t i)
-        => _members[i];
 
     final void attach_cpu_port(CpuPortSink sink)
     {
@@ -512,6 +520,25 @@ private:
         }
     }
 
+    enum hardware_kept_ports = "the kernel or a switch chip still switches the bridge's ports";
+
+    bool any_offloaded()
+    {
+        version (linux)
+            enum can_offload = true;
+        else
+            enum can_offload = has!"eth_switch";
+        static if (can_offload)
+        {
+            foreach (ref m; _members)
+            {
+                if (m.offloaded || m.hw_domain)
+                    return true;
+            }
+        }
+        return false;
+    }
+
     void ports_changed()
     {
         if (running)
@@ -753,7 +780,7 @@ private:
                     if (_cpu.active && src_port != _cpu_port)
                         _cpu.send(packet);
                 }
-                else if (_members[dst_port].iface.running && !(src_domain && _members[dst_port].hw_domain == src_domain))
+                else if (_members[dst_port].passes_traffic && !(src_domain && _members[dst_port].hw_domain == src_domain))
                 {
                     if (_vlan_filtering && !prepare_egress(packet, _members[dst_port]))
                         return packet_free(packet);
@@ -768,7 +795,7 @@ private:
         // broadcast, or unknown destination: flood within the packet's switching domain
         foreach (i, ref member; _members)
         {
-            if (i == src_port || member.offloaded || !member.iface.running || (src_domain && member.hw_domain == src_domain))
+            if (i == src_port || member.offloaded || !member.passes_traffic || (src_domain && member.hw_domain == src_domain))
                 continue;
             bool eth_member = (member.iface.caps & InterfaceCaps.ethernet) != 0;
             if (eth_member != is_eth)
@@ -910,7 +937,7 @@ private:
                 }
 
                 // unicast to known port
-                if (!_members[dst_port].iface.running)
+                if (!_members[dst_port].passes_traffic)
                 {
                     recycle_tracking(tracking);
                     return -1;
@@ -942,7 +969,7 @@ private:
         foreach (i, ref member; _members)
         {
             bool eth_member = (member.iface.caps & InterfaceCaps.ethernet) != 0;
-            if (!member.iface.running || member.offloaded || eth_member != is_eth)
+            if (!member.passes_traffic || member.offloaded || eth_member != is_eth)
                 continue;
 
             StackPacket outgoing;
@@ -1027,12 +1054,6 @@ nothrow @nogc:
     ~this() {}
 
     alias ChangedHandler = void delegate(BridgePort) nothrow @nogc;
-
-    // Members sharing a non-zero domain are switched together in hardware, so the bridge does not forward between them.
-    static if (has!"eth_switch")
-        ubyte hw_domain;
-    else
-        enum ubyte hw_domain = 0;
 
     void subscribe(ChangedHandler handler)
     {
@@ -1154,6 +1175,19 @@ private:
     BaseInterface iface()
         => _iface;
 
+    static if (has!"eth_switch")
+    {
+        ubyte hw_domain()
+            => _iface ? _iface.hw_domain : 0;
+    }
+    else
+        enum ubyte hw_domain = 0;
+
+    bool passes_traffic()
+    {
+        return _iface.running;
+    }
+
     BridgeInterface bridge_object()
         => _bridge.get;
 
@@ -1192,8 +1226,6 @@ private:
         if (_iface && _iface._master.name[] == bridge)
             _iface.set_master(ObjectRef!BaseInterface.init, 0);
         offloaded = false;
-        static if (has!"eth_switch")
-            hw_domain = 0;
     }
 
     void endpoint_created()
@@ -1298,8 +1330,6 @@ private:
                 if (auto b = port.bridge_object())
                     b.detach_port(port);
                 port.offloaded = false;
-                static if (has!"eth_switch")
-                    port.hw_domain = 0;
             }
         }
     }
@@ -1691,26 +1721,120 @@ unittest
         delivered = master.rx_packets;
         member.receive(&flood.packet);
         assert(peer.sends == peer_sends + 1 && master.rx_packets == delivered + 1);
-        port.hw_domain = 1;
-        peer_port.hw_domain = 1;
+        member.hw_domain = 1;
+        peer.hw_domain = 1;
         member.receive(&flood.packet);
         peer.receive(&answer.packet);
         assert(peer.sends == peer_sends + 1 && member.sends == member_sends && master.rx_packets == delivered + 3);
         flood_frame.dst = answer_frame.src;
         member.receive(&flood.packet);
         assert(peer.sends == peer_sends + 1);
-        peer_port.hw_domain = 2;
+        peer.hw_domain = 2;
         member.receive(&flood.packet);
         assert(peer.sends == peer_sends + 2);
-        peer_port.hw_domain = 1;
+        peer.hw_domain = 1;
         flood_frame.src = master.mac;
         flood_frame.dst = answer_frame.dst;
         assert(master.transmit(&flood.packet, null, null) == 0);
         assert(peer.sends == peer_sends + 3 && member.sends == member_sends + 1);
+
+        import driver.baremetal.eth_switch : group_ports;
+
+        struct Chip
+        {
+            BaseInterface[3] ports;
+            ubyte[3] groups;
+            uint refusals;
+        nothrow @nogc:
+            void regroup(BridgeInterface)
+            {
+                group_ports(ports[], 1, true, &write);
+            }
+            bool write(const(ubyte)[] value)
+            {
+                if (refusals)
+                {
+                    --refusals;
+                    return false;
+                }
+                groups[] = value[];
+                return true;
+            }
+        }
+        Chip chip;
+        chip.ports[0] = member;
+        chip.ports[1] = peer;
+        bool grouped(bool value)
+            => chip.groups[0] == value && chip.groups[1] == value && port.hw_domain == value && peer_port.hw_domain == value;
+
+        auto ports_hook = g_bridge_ports_changed;
+        g_bridge_ports_changed = &chip.regroup;
+        chip.regroup(master);
+        assert(grouped(true));
+        chip.refusals = 2;
+        assert(master.vlan_filtering(true) !is null && !master.vlan_filtering && grouped(true));
+        assert(master.vlan_filtering(true) is null && grouped(false));
+        assert(master.vlan_filtering(false) is null && grouped(true));
+
+        static if (has!"lag")
+        {
+            import router.iface.lag : LAGInterface, LAGMode;
+
+            static final class Jack : EthernetInterface
+            {
+                enum type_name = "bridge-test-jack";
+            nothrow @nogc:
+
+                ~this() {}
+                this(CID id, ObjectFlags flags = ObjectFlags.none)
+                {
+                    super(collection_type_info!Jack, id, flags);
+                }
+
+                override bool carrier() const
+                    => true;
+                override int wire_send(const(ubyte)[])
+                    => 0;
+            }
+
+            // the chip sees a LAG as the one member that carries its traffic
+            Jack first = Collection!Jack().create("bridge-test-jack-a");
+            Jack second = Collection!Jack().create("bridge-test-jack-b");
+            LAGInterface lag = Collection!LAGInterface().create("bridge-test-lag");
+            assert(lag.interfaces(first, second) is null);
+            Collection!BaseInterface().update_all();
+            Collection!BaseInterface().update_all();
+            assert(lag.sole_active is first);
+            chip.ports[0] = first;
+            chip.ports[2] = second;
+            assert(port.interface_name(lag.name[]) is null);
+            assert(grouped(true) && !chip.groups[2]);
+
+            chip.refusals = 2;
+            lag.mode = LAGMode.balanced;
+            assert(lag.several_active && grouped(true));
+            chip.regroup(master);
+            assert(grouped(false) && !chip.groups[2]);
+            lag.mode = LAGMode.failover;
+            assert(grouped(true) && !chip.groups[2]);
+            first.disabled = true;
+            assert(chip.groups == [0, 2, 2] && port.hw_domain == 1 && peer_port.hw_domain == 1);
+        }
+
         peer_port.destroy();
-        peer.destroy();
         port.destroy();
+        assert(!member.hw_domain && !peer.hw_domain);
+        g_bridge_ports_changed = ports_hook;
+        peer.destroy();
+        static if (has!"lag")
+        {
+            assert(!lag.hw_domain);
+            lag.destroy();
+            first.destroy();
+            second.destroy();
+        }
         master.destroy();
     }
+
     member.destroy();
 }
