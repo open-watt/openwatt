@@ -759,6 +759,7 @@ protected:
 
     final void set_l2mtu(ushort value, ushort max)
     {
+        immutable changed = value != _l2mtu || max != _max_l2mtu;
         _l2mtu = value;
         _max_l2mtu = max;
         ulong dirty = prop_mask!(BaseInterface, [ "l2mtu", "max-l2mtu", "actual-mtu" ]);
@@ -768,6 +769,8 @@ protected:
             dirty |= prop_mask!(BaseInterface, [ "mtu" ]);
         }
         _mark_dirty(dirty);
+        if (changed)
+            capacity_changed();
     }
 
     override void online()
@@ -1015,17 +1018,22 @@ protected:
         _status.rx_link_speed = rx;
         mark_set!(typeof(this), [ "tx-link-speed", "rx-link-speed" ])();
 
-        // a tagged interface rides its parent's wire, so it inherits whatever rate we just learned
-        foreach (v; _vlans[])
-            v.set_link_speed(tx, rx);
-        if (_master)
-            _master.on_slave_link_speed_changed();
+        capacity_changed();
     }
 
     final void set_link_speed(ulong speed)
         => set_link_speed(speed, speed);
 
-    void on_slave_link_speed_changed() {}
+    final void capacity_changed()
+    {
+        // a tagged interface rides its parent's wire, so it inherits whatever size and rate we just learned
+        foreach (v; _vlans[])
+            v.take_parent_capacity();
+        if (_master)
+            _master.on_slave_capacity_changed();
+    }
+
+    void on_slave_capacity_changed() {}
 
     final void add_tx_frame(size_t bytes)
     {
@@ -2539,15 +2547,15 @@ unittest
     base.destroy();
     Collection!BaseInterface().update_all();
 
-    // a vlan takes its parent's capacity again each time the parent comes up
+    // a vlan follows its parent's capacity
     Port narrow = Collection!Port().alloc("link-test-narrow");
     narrow.set_l2mtu(256);
     Collection!Port().add(narrow);
     VLANInterface child = Collection!VLANInterface().create("link-test-child", ObjectFlags.none, NamedArgument("interface", narrow), NamedArgument("vlan", 30));
     assert(child && child.l2mtu == 256);
     narrow.set_l2mtu(180);
+    assert(child.l2mtu == 180 && child.max_l2mtu == 180);
     narrow.start();
-    assert(narrow.running && child.l2mtu == 180 && child.max_l2mtu == 180);
     narrow.disabled = true;
     narrow.set_l2mtu(120);
     narrow.disabled = false;

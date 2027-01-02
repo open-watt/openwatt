@@ -119,7 +119,7 @@ protected:
     override bool carrier() const
         => _active != 0;
 
-    override void on_slave_link_speed_changed()
+    override void on_slave_capacity_changed()
     {
         select_active();
     }

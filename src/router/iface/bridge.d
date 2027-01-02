@@ -295,7 +295,7 @@ protected:
         update_link_speed();
     }
 
-    override void on_slave_link_speed_changed()
+    override void on_slave_capacity_changed()
     {
         update_link_speed();
     }
