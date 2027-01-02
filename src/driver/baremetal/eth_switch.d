@@ -4,6 +4,7 @@ version (eth_switch):
 
 import urt.attribute : optStrategy;
 import urt.driver.ethernet;
+import urt.result : InternalResult, Result;
 import urt.util : ctz;
 
 import manager.base;
@@ -18,49 +19,24 @@ static if (has!"lag")
 
 
 @optStrategy("optsize")
-bool group_ports(const(BaseInterface)[] ports, ubyte domain, bool offload, scope bool delegate(const(ubyte)[] groups) nothrow @nogc write) nothrow @nogc
+bool group_ports(const(BaseInterface)[] ports, ubyte domain, bool offload, scope bool delegate(const(EthSwitchPort)[] settings) nothrow @nogc write) nothrow @nogc
 {
-    ubyte[max_ports] buffer;
-    ubyte[] groups = buffer[0 .. ports.length];
-    static if (has!"bridge")
+    EthSwitchPort[max_ports] buffer;
+    EthSwitchPort[] settings = buffer[0 .. ports.length];
+    BaseInterface[max_ports] members;
+    bool trunked = offload && assign_groups(ports, settings, members, true);
+    if (!write(settings))
     {
-        BaseInterface[max_ports] members;
-        foreach (bridge; Collection!BridgeInterface().values)
+        // without the trunks the chip may still take the other bridges
+        settings[] = EthSwitchPort.init;
+        if (trunked)
+            assign_groups(ports, settings, members, false);
+        if (!trunked || !write(settings))
         {
-            bool offloadable = offload && bridge.running && !bridge.software_only;
-            uint mask = 0;
-            foreach (i; 0 .. bridge.member_count)
-            {
-                BaseInterface iface = bridge.member_iface(i);
-                static if (has!"lag")
-                {
-                    if (auto lag = dyn_cast!LAGInterface(iface))
-                    {
-                        // The LAG's ports would have to stay standalone, and the ac2's chip drops what a standalone
-                        // port receives for an address it learned on a grouped one.
-                        if (lag.several_active)
-                            offloadable = false;
-                        iface = lag.sole_active;
-                    }
-                }
-                immutable index = port_index(ports, iface);
-                if (index == ports.length)
-                    continue;
-                members[index] = bridge.member_iface(i);
-                mask |= 1u << index;
-            }
-            if (!offloadable)
-                continue;
-            for (uint left = mask; left; left &= left - 1)
-                groups[ctz(left)] = cast(ubyte)(ctz(mask) + 1);
+            settings[] = EthSwitchPort.init;
+            if (!write(settings))
+                return false; // the chip may still forward in its old groups
         }
-    }
-
-    if (!write(groups))
-    {
-        groups[] = 0;
-        if (!write(groups))
-            return false; // the chip may still forward in its old groups
     }
 
     static if (has!"bridge")
@@ -70,9 +46,9 @@ bool group_ports(const(BaseInterface)[] ports, ubyte domain, bool offload, scope
             if (iface.hw_domain == domain)
                 iface.hw_domain = 0;
         }
-        foreach (i, group; groups)
+        foreach (i, ref port; settings)
         {
-            if (group)
+            if (port.group)
                 members[i].hw_domain = domain;
         }
         version (bridge_rstp)
@@ -85,6 +61,75 @@ bool group_ports(const(BaseInterface)[] ports, ubyte domain, bool offload, scope
 }
 
 private enum max_ports = 8;
+
+// Groups the ports of each bridge the chip can forward. Returns whether any LAG became a trunk; unless it may, its bridge
+// stays in software.
+@optStrategy("optsize")
+private bool assign_groups(const(BaseInterface)[] ports, EthSwitchPort[] settings, ref BaseInterface[max_ports] members, bool trunks) nothrow @nogc
+{
+    bool trunked = false;
+    static if (has!"bridge")
+    {
+        foreach (bridge; Collection!BridgeInterface().values)
+        {
+            bool offloadable = bridge.running && !bridge.software_only;
+            uint mask = 0;
+            foreach (i; 0 .. bridge.member_count)
+            {
+                BaseInterface iface = bridge.member_iface(i);
+                immutable carried = carriers(ports, iface);
+                immutable several = (carried & (carried - 1)) != 0;
+                static if (has!"lag")
+                {
+                    // The LAG's ports would have to stay standalone, and the ac2's chip drops what a standalone
+                    // port receives for an address it learned on a grouped one.
+                    auto lag = dyn_cast!LAGInterface(iface);
+                    if (lag && lag.several_active && !(several && trunks))
+                        offloadable = false;
+                }
+                mask |= carried;
+                for (uint left = carried; left; left &= left - 1)
+                {
+                    members[ctz(left)] = iface;
+                    settings[ctz(left)].trunk = several ? cast(ubyte)(ctz(carried) + 1) : 0;
+                }
+            }
+            for (uint left = mask; left; left &= left - 1)
+            {
+                ref port = settings[ctz(left)];
+                if (offloadable)
+                    port.group = cast(ubyte)(ctz(mask) + 1);
+                else
+                    port.trunk = 0;
+                trunked |= port.trunk != 0;
+            }
+        }
+    }
+    return trunked;
+}
+
+// The ports that carry an interface's traffic, as a mask; none if any of it goes another way
+private uint carriers(const(BaseInterface)[] ports, BaseInterface iface) nothrow @nogc
+{
+    static if (has!"lag")
+    {
+        if (auto lag = dyn_cast!LAGInterface(iface))
+        {
+            uint mask = 0;
+            auto active = lag.active;
+            foreach (ref member; active)
+            {
+                immutable carried = carriers(ports, member.get);
+                if (!carried)
+                    return 0;
+                mask |= carried;
+            }
+            return mask;
+        }
+    }
+    immutable index = port_index(ports, iface);
+    return index < ports.length ? 1u << index : 0;
+}
 
 // Out of line: the optimiser copies these into every step of the loops over the ports.
 pragma(inline, false)
@@ -300,12 +345,13 @@ private:
     bool program_groups(bool offload)
         => group_ports(_ports[0 .. eth_ports(_mac)], cast(ubyte)(_mac + 1), offload, &write_groups);
 
-    bool write_groups(const(ubyte)[] groups)
+    bool write_groups(const(EthSwitchPort)[] settings)
     {
-        if (eth_set_port_groups(_mac, groups).succeeded)
-            return true;
-        log.warning("switch refused its port groups");
-        return false;
+        Result result = eth_set_port_groups(_mac, settings);
+        // a chip without trunks leaves their bridges to the CPU
+        if (result.failed && result != InternalResult.unsupported)
+            log.warning("switch refused its port groups");
+        return result.succeeded;
     }
 }
 
