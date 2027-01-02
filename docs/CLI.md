@@ -1901,6 +1901,14 @@ upload with `503` while one is in progress. If the first client vanished without
 closing its connection, a new upload is accepted once ten seconds have passed without
 data from the old one.
 
+On Linux, a new version runs on trial, and these settings decide whether it stays:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `commit-time` | `30s` | How long it must run before it is trusted |
+| `max-fail` | `3` | Failed trials before the old version returns |
+| `watchdog` | `5s` | How long OpenWatt may hang before it is restarted. Also applies outside a trial |
+
 ### `/automation`
 
 A rule that runs a console script when a signal fires (see [AUTOMATION.md](AUTOMATION.md)).

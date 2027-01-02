@@ -13,8 +13,10 @@ import urt.driver.ota : ota_activation_unknown;
 import urt.lifetime;
 import urt.log;
 import urt.mem;
+import urt.result : StringResult;
 import urt.string;
 import urt.time;
+import urt.variant : Variant;
 
 import manager;
 import manager.base;
@@ -38,9 +40,7 @@ final class OTAUpdater : ActiveObject
                                  Prop!("uri", uri),
                                  Prop!("method", method),
                                  Prop!("reboot-delay", reboot_delay),
-                                 Prop!("commit-time", commit_time),
-                                 Prop!("watchdog", watchdog),
-                                 Prop!("max-fail", max_fail));
+                                 SupervisorProperties);
 nothrow @nogc:
 
     ~this() {}
@@ -53,9 +53,6 @@ nothrow @nogc:
     {
         super(collection_type_info!OTAUpdater, id, flags);
         _reboot_delay = 500.msecs;
-        _commit_time = 30.seconds;
-        _watchdog = 5.seconds;
-        _max_fail = 3;
     }
 
     inout(HTTPServer) http_server() inout pure
@@ -102,28 +99,50 @@ nothrow @nogc:
         mark_set!(typeof(this), "reboot-delay")();
     }
 
-    Duration commit_time() const pure
-        => _commit_time;
-    void commit_time(Duration value)
+    version (linux)
     {
-        _commit_time = value;
-        mark_set!(typeof(this), "commit-time")();
-    }
+        alias SupervisorProperties = AliasSeq!(Prop!("commit-time", commit_time),
+                                               Prop!("watchdog", watchdog),
+                                               Prop!("max-fail", max_fail));
 
-    Duration watchdog() const pure
-        => _watchdog;
-    void watchdog(Duration value)
-    {
-        _watchdog = value;
-        mark_set!(typeof(this), "watchdog")();
-    }
+        Duration commit_time() const pure
+            => _commit_time;
+        void commit_time(Duration value)
+        {
+            _commit_time = value;
+            mark_set!(typeof(this), "commit-time")();
+        }
 
-    uint max_fail() const pure
-        => _max_fail;
-    void max_fail(uint value)
+        Duration watchdog() const pure
+            => _watchdog;
+        void watchdog(Duration value)
+        {
+            _watchdog = value;
+            mark_set!(typeof(this), "watchdog")();
+        }
+
+        uint max_fail() const pure
+            => _max_fail;
+        void max_fail(uint value)
+        {
+            _max_fail = value;
+            mark_set!(typeof(this), "max-fail")();
+        }
+    }
+    else
     {
-        _max_fail = value;
-        mark_set!(typeof(this), "max-fail")();
+        alias SupervisorProperties = AliasSeq!();
+
+        // Older builds saved these on every platform, and refusing one would lose the whole updater.
+        override StringResult set_unknown_property(scope const(char)[] property, ref const Variant value)
+        {
+            if (property == "commit-time" || property == "watchdog" || property == "max-fail")
+            {
+                log.warning("ignored ", property, ", which only Linux uses");
+                return StringResult.success;
+            }
+            return super.set_unknown_property(property, value);
+        }
     }
 
 protected:
@@ -145,7 +164,8 @@ protected:
         _http_server.subscribe(&server_state_change);
         _subscribed = true;
 
-        ota_push_policy(cast(uint)_commit_time.as!"seconds", cast(uint)_watchdog.as!"msecs", _max_fail);
+        version (linux)
+            ota_push_policy(cast(uint)_commit_time.as!"seconds", cast(uint)_watchdog.as!"msecs", _max_fail);
         return CompletionStatus.complete;
     }
 
@@ -175,9 +195,12 @@ private:
     String _uri;
     HTTPMethod _method = HTTPMethod.PUT;
     Duration _reboot_delay;
-    Duration _commit_time;
-    Duration _watchdog;
-    uint _max_fail;
+    version (linux)
+    {
+        Duration _commit_time = 30.seconds;
+        Duration _watchdog = 5.seconds;
+        uint _max_fail = 3;
+    }
     bool _registered;
     bool _subscribed;
     Stream _uploader;
@@ -331,7 +354,6 @@ unittest
 {
     import apps.automation : Automation;
     import manager.expression : EvalContext, free_expression, parse_expression;
-    import urt.variant : Variant;
 
     auto app = create_application();
     scope(exit) shutdown_application();
