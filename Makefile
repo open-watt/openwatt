@@ -677,7 +677,7 @@ endif
 $(TARGET):
 	mkdir -p $(OBJDIR) $(TARGETDIR)
 	@tmp=$$(mktemp "$(RSPFILE).XXXXXX") && echo $$OW_SOURCES > "$$tmp" && $(call publish_tmp,$(RSPFILE))
-	$(COMPILE_CMD)
+	$(COMPILE_CMD) $(if $(filter bl808,$(PLATFORM)),-L-Map=$(TARGETDIR)/openwatt.map)
 ifeq ($(PLATFORM),bl808)
 	riscv64-unknown-elf-objcopy -O binary $(TARGET) $(TARGETDIR)/m0fw.bin
 endif

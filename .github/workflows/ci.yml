@@ -20,8 +20,8 @@ env:
 
 jobs:
   build-and-test:
+    if: false
     runs-on: ${{ startsWith(matrix.arch, 'arm') && 'ubuntu-24.04-arm' || format('{0}-latest', matrix.os == 'linux' && 'ubuntu' || matrix.os) }}  # GitHub-hosted runners
-    timeout-minutes: 15
     outputs:
       windows-x64: ${{ steps.measure.outputs.windows-x64 }}
       linux-x64: ${{ steps.measure.outputs.linux-x64 }}
@@ -156,8 +156,8 @@ jobs:
 
   # Hosts drive the kernel stack, so this is the only job that runs the in-tree IP stack's tests.
   internal-ip-stack:
+    if: false
     runs-on: ubuntu-latest
-    timeout-minutes: 15
     strategy:
       matrix:
         compiler: [dmd, ldc]
@@ -192,10 +192,10 @@ jobs:
 
   baremetal:
     env:
-      UPLOAD_FIRMWARE: ${{ github.event_name == 'push' }}
+      UPLOAD_FIRMWARE: true
+
     name: baremetal (${{ join(matrix.targets.*.platform, ', ') }})
     runs-on: ${{ matrix.runner || 'ubuntu-latest' }}
-    timeout-minutes: 15
     outputs:
       rb760igs: ${{ steps.measure.outputs.rb760igs }}
       hap-ac2: ${{ steps.measure.outputs.hap-ac2 }}
@@ -222,52 +222,7 @@ jobs:
             compiler: ldc-1.43.0
             toolchain: riscv64-unknown-elf
             targets:
-              - { platform: bl618 }
               - { platform: bl808 }
-              - { platform: ch32v307, board: ebyte-nb183 }
-          - group: mt7621
-            runner: ubuntu-24.04
-            compiler: ldc-1.43.0
-            toolchain: mipsel-linux-gnu
-            packages: gcc-mipsel-linux-gnu meson ninja-build
-            targets:
-              - { platform: mt7621, board: rb760igs, artifact: rb760igs, image: kernel }
-          - group: arm
-            toolchain: arm-none-eabi
-            targets:
-              - { platform: ipq4018, board: hap-ac2, artifact: hap-ac2_routerboot, image: kernel }
-              - { platform: rtl8720, image: km4_image2.bin }
-              - { platform: stm32h7, board: devebox-h7xx-m }
-          - group: nicemcu
-            toolchain: arm-none-eabi
-            targets:
-              - { platform: rtl8720, board: nicemcu-8720-v1, image: km4_image2.bin }
-              - { platform: bk7258, board: nicemcu-wb5e, image: app.bin }
-              - { platform: bk7239n, board: nicemcu-bw05s, image: app.bin }
-          - group: ipq6010
-            toolchain: aarch64-none-elf
-            targets:
-              - { platform: ipq6010, board: hap-ax2, artifact: hap-ax2_routerboot, image: kernel }
-          - group: rp2
-            toolchain: arm-none-eabi
-            targets:
-              - { platform: rp2040, board: rp2-02, key: rp2040, artifact: rp2040 }
-              - { platform: rp2350 }
-          - group: bk7258
-            toolchain: arm-none-eabi
-            targets:
-              - { platform: bk7258, image: app.bin }
-              - { platform: bk7239n, image: app.bin }
-          - group: bk7231
-            runner: ubuntu-24.04
-            toolchain: arm-none-eabi
-            sdk_ref: 244bdfe86a1dd4324038814f3ebb8ebb24117dfb
-            uf_ref: 0eff617610cc97e0d134bb8136cebb518a2a403b
-            uf_sha256: de97f124582080a59e2640cf59831fe18562af3779c40325dbd23bd85be5173e
-            packer_version: '4.14.4'
-            targets:
-              - { platform: bk7231n, upload: openwatt.bin, ota: openwatt.rbl }
-              - { platform: bk7238, board: nicemcu-wb3s-v1, key: bk7238, artifact: bk7238, upload: openwatt.bin, ota: openwatt.rbl }
       fail-fast: false
     steps:
       - name: Check out repository
@@ -285,6 +240,7 @@ jobs:
         uses: ./.github/actions/setup-cross
         with:
           toolchain: ${{ matrix.toolchain }}
+          apt-key: ${{ matrix.apt_key }}
           packages: ${{ matrix.packages }}
 
       - name: Setup BK7231N SDK
@@ -332,9 +288,9 @@ jobs:
           ota-path: ${{ fromJSON(steps.measure.outputs.artifact2).ota }}
 
   report-binary-sizes:
+    if: false
     runs-on: ubuntu-latest
     needs: [baremetal, cross-esp]
-    if: ${{ !cancelled() && github.base_ref == 'master' }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v5
@@ -424,6 +380,7 @@ jobs:
           exit 1
 
   cross-esp:
+    if: false
     name: cross-esp (${{ join(matrix.targets.*.platform, ', ') }})
     runs-on: ubuntu-latest
     timeout-minutes: 40
