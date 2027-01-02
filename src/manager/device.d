@@ -523,21 +523,39 @@ nothrow @nogc:
         => _online;
 
     // online while any source can reach it; `source` is an identity only, never dereferenced, and must stay stable until removed
-    void set_online(void* source, bool online)
+    // a relayed source gives its origin's time, and `home` if it is a session with the node that owns the device
+    void set_online(void* source, bool online, SysTime origin_time = SysTime(), bool home = false)
     {
-        foreach (ref s; _online_sources)
+        size_t i;
+        while (i < _online_sources.length && _online_sources[i].source !is source)
+            ++i;
+        if (i == _online_sources.length)
+            _online_sources ~= OnlineSource(source);
+        else if (_online_sources[i].online == online && _online_sources[i].origin_time == origin_time)
+            return;
+        ref s = _online_sources[i];
+        SysTime heard = s.origin_time;
+        bool was_online = s.online;
+        s.online = online;
+        s.home = home;
+        s.origin_time = origin_time;
+        // losing a path repeats the last time heard, so a newer false is the origin's own
+        SysTime shown = find_element("status.online").last_update;
+        bool newer = origin_time > shown;
+        bool refuted = !online && (home ? newer || _online != OnlineStatus.offline : newer && origin_time > heard);
+        if (refuted)
         {
-            if (s.source is source)
-            {
-                if (s.online == online)
-                    return;
-                s.online = online;
-                refresh_online();
-                return;
-            }
+            if (!newer)
+                origin_time = shown + 1.msecs;
+            _refuted_at = origin_time;
         }
-        _online_sources ~= OnlineSource(source, online);
-        refresh_online();
+        else if (home && online && origin_time < _refuted_at)
+            _refuted_at = SysTime();    // its clock went back
+        if (!online || s.direct || (origin_time >= _refuted_at && (_online != OnlineStatus.offline || newer)))
+            s.counts_at = MonoTime();
+        else if (!was_online)
+            s.counts_at = getTime() + relayed_hold;
+        refresh_online(origin_time, refuted);
     }
 
     void remove_online_source(void* source)
@@ -546,8 +564,9 @@ nothrow @nogc:
         {
             if (_online_sources[i].source is source)
             {
+                SysTime origin_time = _online_sources[i].origin_time;
                 _online_sources.remove(i);
-                refresh_online();
+                refresh_online(origin_time);
                 return;
             }
         }
@@ -597,7 +616,7 @@ nothrow @nogc:
         return find_element(r);
     }
 
-    void update()
+    void update(MonoTime tick = getTime())
     {
         SysTime now = getSysTime();
         foreach (ref c; computations)
@@ -609,7 +628,8 @@ nothrow @nogc:
             if (now - src.last_update >= 1.seconds)
                 src.force_update(now);
         }
-
+        if (_regain_at != MonoTime() && tick >= _regain_at)
+            refresh_online(find_element("status.online").last_update, false, tick);
     }
 
 package:
@@ -697,38 +717,68 @@ package:
     Array!(Element*) _created;
 
 private:
+    enum relayed_hold = 2.seconds;
+
     struct OnlineSource
     {
+    nothrow @nogc:
         void* source;
+        SysTime origin_time;
+        MonoTime counts_at;     // set while a relayed true, perhaps a stale copy or an echo, waits for the false that follows one
         bool online;
+        bool home;
+
+        bool direct() const pure
+            => home || origin_time == SysTime();
     }
 
     ulong _peer_id;
     Array!OnlineSource _online_sources;
+    SysTime _refuted_at;    // an origin's last false. An older relayed true is a stale copy if a node owns the device; a global one can have other origins
+    MonoTime _regain_at;    // the first counts_at still to come
     OnlineStatus _online;
     bool _private;
     ubyte _peer_binding_mask;
 
-    void refresh_online()
+    // losing a relayed source repeats its last time, which tells the next node that nothing newer was heard
+    void refresh_online(SysTime time, bool refuted = false, MonoTime now = getTime())
     {
-        OnlineStatus s = OnlineStatus.unknown;
+        bool online;
+        _regain_at = MonoTime();
         foreach (ref src; _online_sources)
         {
-            if (src.online)
+            if (!src.online)
+                continue;
+            if (refuted && !src.direct)
+                src.counts_at = now + relayed_hold;
+            if (!src.direct && _peer_id && src.origin_time < _refuted_at)
+                continue;
+            if (src.counts_at <= now)
             {
-                s = OnlineStatus.online;
-                break;
+                src.counts_at = MonoTime();
+                online = true;
             }
-            s = OnlineStatus.offline;
+            else if (_regain_at == MonoTime() || src.counts_at < _regain_at)
+                _regain_at = src.counts_at;
         }
-        if (s == OnlineStatus.unknown && _online != OnlineStatus.unknown)
-            s = OnlineStatus.offline;
+        Element* status = find_element("status.online");
+        OnlineStatus s = online ? OnlineStatus.online : _online_sources.length || _online != OnlineStatus.unknown ? OnlineStatus.offline : OnlineStatus.unknown;
         if (s == _online)
+        {
+            if (refuted)
+                status.restate(time);
             return;
+        }
         _online = s;
         if (s == OnlineStatus.unknown)
             return;
-        write_element("status.online", s == OnlineStatus.online);
+        // peers compare milliseconds, and a false no newer than its true reads as a loss
+        SysTime earliest = status.last_update;
+        if (time == SysTime())
+            earliest += 1.msecs;
+        if (time == SysTime())
+            time = getSysTime();
+        status.value(s == OnlineStatus.online, time > earliest ? time : earliest);
         notify(s == OnlineStatus.online ? ComponentEvent.online : ComponentEvent.offline);
     }
 }
@@ -1234,4 +1284,122 @@ unittest
     assert(ld.online_status == OnlineStatus.offline);
     ld.remove_online_source(&src_b);
     assert(ld.online_status == OnlineStatus.offline && !online.value.asBool());
+
+    // home is a session with the device's own node, relay repeats what it heard with the origin's time
+    Device rd = devices.create("relayed", 0xF993).device;
+    Element* status = rd.find_element("status.online");
+    int home, relay, other;
+    SysTime at(uint s) => from_unix_time_ns(1_800_000_000_000_000_000 + s * 1_000_000_000L);
+    rd.set_online(&home, true, at(1), true);
+    rd.set_online(&relay, true, at(2));
+    rd.set_online(&relay, false, at(2));
+    assert(status.value.asBool(), "a relay that lost its source refutes nothing");
+    rd.set_online(&relay, true, at(2));
+    rd.set_online(&home, false, at(5), true);
+    rd.remove_online_source(&home);
+    rd.update(getTime() + 3.seconds);
+    assert(!status.value.asBool() && status.last_update == at(5), "a relay's older true never undoes the origin's false");
+    rd.set_online(&home, true, at(9), true);
+    rd.set_online(&relay, false, at(5));
+    assert(status.value.asBool() && status.last_update == at(9));
+    rd.remove_online_source(&home);
+    assert(!status.value.asBool() && status.last_update == at(9), "a loss carries the last time heard");
+
+    // an equal true after a loss may be an echo
+    rd.set_online(&relay, true, at(9));
+    rd.update();
+    assert(!status.value.asBool());
+    rd.set_online(&relay, false, at(9));
+    rd.update(getTime() + 3.seconds);
+    assert(!status.value.asBool(), "a true that turned false while it waited never shows");
+    rd.set_online(&relay, true, at(9));
+    rd.remove_online_source(&relay);
+    rd.update(getTime() + 3.seconds);
+    assert(!status.value.asBool(), "nor does one whose source was lost while it waited");
+    rd.set_online(&relay, true, at(9));
+    rd.update(getTime() + 3.seconds);
+    assert(status.value.asBool() && status.last_update == at(9));
+    rd.remove_online_source(&relay);
+    rd.set_online(&relay, true, at(13));
+    assert(status.value.asBool(), "a newer true is believed at once");
+
+    rd.set_online(&other, true, at(11));
+    rd.set_online(&other, false, at(12));
+    assert(status.value.asBool(), "a relay's false older than the true shown is an echo too");
+    rd.set_online(&home, true, at(14), true);
+    rd.set_online(&home, false, at(15), true);
+    rd.set_online(&home, true, at(3), true);
+    assert(status.value.asBool(), "the device's own node is believed though its clock went back");
+    rd.set_online(&home, false, at(4), true);
+    rd.update(getTime() + 3.seconds);
+    assert(!status.value.asBool() && status.last_update == at(15) + 1.msecs);
+
+    // nobody owns a global device, so one node's false does not hide another node's source for good
+    Device gd = devices.create("shared").device;
+    gd.set_online(&relay, true, at(1));
+    gd.set_online(&other, true, at(2));
+    gd.set_online(&other, false, at(5));
+    assert(gd.online_status == OnlineStatus.offline, "it may be an echo");
+    gd.update(getTime() + 3.seconds);
+    assert(gd.online_status == OnlineStatus.online);
+    gd.remove_online_source(&other);
+    assert(gd.online_status == OnlineStatus.online);
+    gd.remove_online_source(&relay);
+    assert(gd.online_status == OnlineStatus.offline, "a source that had nothing new to say still withdraws");
+    gd.set_online(&other, true, at(9));
+    gd.set_online(&other, false, at(12));
+    gd.remove_online_source(&other);
+    gd.set_online(&other, true, at(3));
+    gd.update(getTime() + 3.seconds);
+    assert(gd.online_status == OnlineStatus.online, "a node may restart with an unset clock");
+    gd.remove_online_source(&other);
+    assert(gd.online_status == OnlineStatus.offline);
+
+    // a local source outlives a peer's newer false, which is passed on by its time alone
+    Device md = devices.create("mixed").device;
+    status = md.find_element("status.online");
+    md.set_online(&src_a, true);
+    SysTime shown = status.last_update;
+    md.set_online(&relay, true, shown);
+    md.set_online(&relay, false, shown + 1.seconds);
+    assert(md.online_status == OnlineStatus.online && status.value.asBool() && status.last_update == shown + 1.seconds);
+    md.remove_online_source(&src_a);
+    assert(md.online_status == OnlineStatus.offline && !status.value.asBool());
+    md.update(getTime() + 3.seconds);
+    assert(md.online_status == OnlineStatus.offline);
+
+    // each true waits for itself
+    void later(Duration time)
+    {
+        foreach (ref s; gd._online_sources)
+        {
+            if (s.counts_at != MonoTime())
+                s.counts_at -= time;
+        }
+        if (gd._regain_at != MonoTime())
+            gd._regain_at -= time;
+        gd.update();
+    }
+    foreach (genuine; 0 .. 2)
+    {
+        gd.set_online(&relay, true, at(4));
+        later(1800.msecs);
+        gd.set_online(&other, true, at(3));
+        gd.remove_online_source(&relay);
+        later(300.msecs);
+        assert(gd.online_status == OnlineStatus.offline, "a true borrowed another's wait");
+        if (!genuine)
+            gd.set_online(&other, false, at(5));
+        later(1800.msecs);
+        assert(gd.online_status == (genuine ? OnlineStatus.online : OnlineStatus.offline));
+        gd.remove_online_source(&other);
+        assert(gd.online_status == OnlineStatus.offline);
+    }
+    gd.set_online(&home, true, at(14));
+    gd.set_online(&relay, true, at(3));
+    gd.remove_online_source(&home);
+    assert(gd.online_status == OnlineStatus.offline, "nor does a stale true borrow another's newer one");
+    later(2.seconds);
+    assert(gd.online_status == OnlineStatus.online);
+    gd.remove_online_source(&relay);
 }

@@ -495,6 +495,14 @@ nothrow @nogc:
         submit(update, false);
     }
 
+    // records an equal value again, for when its time is the news
+    package(manager) void restate(SysTime timestamp)
+    {
+        _status |= Flags.unrecorded;
+        Scalar s = _latest;
+        store_scalar(s, timestamp);
+    }
+
     ptrdiff_t full_path(char[] buf) const nothrow @nogc
     {
         size_t pos;
