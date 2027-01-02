@@ -781,10 +781,10 @@ A persistent membership collection with the standard `add`, `set`, `get`,
 | `pvid` | `1` | Port VLAN ID, `1` through `4094`. |
 | `ingress-filtering` | `true` | Apply ingress VLAN filtering when the bridge has VLAN filtering enabled. |
 | `untagged-egress` | `true` | Strip the port's VLAN tag on egress. |
-| `path-cost` | `0` | Cost of reaching the root through this port; RSTP prefers the lowest sum. `0` takes it from the link speed: 200000 at 100 Mbps, 20000 at 1 Gbps. |
+| `path-cost` | `0` | Cost of reaching the root through this port; RSTP prefers the lowest sum. `0` sets it from the link speed: 200000 at 100 Mbps, 20000 at 1 Gbps. For WiFi `0` means 1000000 at any speed, so a wired link of 100 Mbps or more is preferred. |
 | `priority` | `128` | Breaks ties between ports of one bridge; the lowest wins. A multiple of 16. |
-| `edge` | `detect` | Whether the port leads only to hosts and may forward at once: `detect`, `no` or `yes`. A port set to `yes` still stops being one when it hears a bridge. |
-| `point-to-point` | `true` | Set to `false` on a hub or other link that several bridges share. |
+| `edge` | `detect` | Whether the port leads only to hosts and may forward at once: `detect`, `no` or `yes`. A port set to `yes` still stops being one when it hears a bridge. With `detect` an access point is an edge port from the start, so it forwards at once until it hears a bridge. |
+| `point-to-point` | `detect` | Whether the link leads to one other bridge at most: `detect`, `no` or `yes`. `detect` means `no` for an access point and `yes` for anything else, so set it to `no` on a hub. |
 | `role` | read-only | RSTP role: `disabled`, `root`, `designated`, `alternate` or `backup`. |
 | `state` | read-only | `discarding`, `learning` or `forwarding`. Always `forwarding` with `rstp` off. |
 | `trusted` | `false` | Accept DHCP server traffic from this port when the bridge has `dhcp-snooping` on. Set it on the port facing the real server. |
