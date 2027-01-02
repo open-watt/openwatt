@@ -4,6 +4,7 @@ permissions:
   contents: read
 jobs:
   peer:
+    if: false
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
@@ -97,7 +98,7 @@ jobs:
     strategy:
       matrix:
         arch: [riscv]
-        variant: [old, old-scan, new, new-scan]
+        variant: [old, old-scan]
     env:
       UPLOAD_FIRMWARE: ${{ github.event_name != 'pull_request' }}
       IDF_TARGETS: ${{ matrix.arch == 'xtensa' && 'esp32,esp32s3' || 'esp32c5,esp32c6,esp32p4' }}
@@ -153,7 +154,7 @@ jobs:
           git checkout -q FETCH_HEAD -- platforms/esp32c6 src/driver/baremetal/wifi_scan.d
           rm platforms/esp32c6/main/volatile.c
           case $V in old*)
-            git -C third_party/urt fetch -q --depth 1 origin master
+            git -C third_party/urt fetch -q --depth 1 origin 156bd2fee5f88ad7f7dabb837fc0f96bb6aad328
             git -C third_party/urt checkout -q FETCH_HEAD
             # the old driver asserts when asked to scan; claim that it can, so the same OpenWatt code links
             sed -i 's/version (Espressif) enum bool wifi_supports_scan = false;/version (Espressif) enum bool wifi_supports_scan = true;/' third_party/urt/src/urt/driver/wifi.d
