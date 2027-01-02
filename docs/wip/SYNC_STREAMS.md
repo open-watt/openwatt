@@ -1,6 +1,6 @@
 # Lossless, untorn sync streams
 
-Status: phase A (#852), B1a (#855) and the series corrections B1b needed (#862) landed; B1b (#857) and B2a in review. Delete this file when phase C lands; reconcile what remains
+Status: phase A (#852), B1a (#855) and the series corrections B1b needed (#862) landed; B1b (#857) and B2a in review. Delete this file when phase B lands; reconcile what remains
 into [TODO.md](../../TODO.md).
 
 ## Problem
@@ -97,13 +97,54 @@ reads, where a point read is the latest record and a held window starts with the
 Increments do not depend on on-demand production (TODO.md, "Sync produces on demand"); they work
 with today's push encoder, and on-demand production later changes only what drives it.
 
-### Logs become a text series
+### Logs stay out of the series store
 
-A log line is a text record `<severity digit> <tag> <object>: <message>`; the timestamp is the
-record's, the host is the node. `LogSink` reads through a pinned cursor, so text files, syslog and
-the console stay sinks with today's formatters. Peer logs arrive as each peer's own log element
-and are merged when read, never inserted: the series stays append-only. This deletes the log
-module's retention and consumers and the log sub verbs.
+Logs were to become a text series (`<severity digit> <tag> <object>: <message>`), replacing the log
+module's retention and consumers and the log verbs. Measured, it is a bad trade: `log.d` and the
+`log` plane stay.
+
+RAM was measured at 11fa060b in a 32-bit x86 Windows unit test (LDC 1.43) using the Tiny limits of `log.d`
+and `element.d`: 1000 lines averaging 58 bytes, one reader. Figures are bytes requested, without allocator
+overhead. The 64-bit figures are a DMD 2.112 build with desktop limits. The log baseline is taken after
+the module and its reader are set up, the series baseline before its store and cursor exist, so the log
+store's zero is RAM on top of a configured log module.
+
+- **RAM on Tiny.** `log.d` holds a line only while a reader still wants it, and Tiny keeps no
+  history by default. An open bucket holds up to 64 records and is never evicted, and its text sits in
+  one block that doubles as it fills, to 4 KB for 64 such lines. With a reader that keeps up, the log
+  store holds 0 bytes and peaks at 166, against 4.7 KB held and 9.5 KB peak. After a flood behind a
+  stalled reader the log store still holds 4.1 KB and the series 4.6 KB, with peaks of 4,145 and 9,460
+  bytes. The stalled runs measure the configured policies, not like for like: the series kept 40 records
+  where the log queue is capped at 32, and on desktop 104 against a cap of 128. With desktop history on,
+  1024 lines hold 70 KB as a series against 140 KB in the log store.
+- **Filtering.** Each `log.d` reader has its own severity and tag filter, and lines kept only for a
+  debug reader never displace history. One store has one ring, so a debug reader anywhere floods it. An
+  armed element sends every record, so a member would send lines nobody asked for. An element per
+  severity multiplies the RAM, loses the order between severities within a millisecond and still
+  has no tag filter; a filter on `sub` is a wire change, and its skipped records must not count as
+  lost.
+- **Priority.** Logs have their own bulk RDP lane. As `val`s they would share the lane of values and
+  control, and a burst of lines would widen the increment that holds values back.
+- **Recursion.** A series write that cannot allocate logs a warning, which would write the series
+  again without end. `log.d` counts the drop and says nothing.
+- **Flash.** Summing functions in x86 `-Oz` object code, an estimate and not a linked difference, the
+  store is 3.6 KB and the sync log plane with its parser 3.3 KB. A record parser, a filtered feed, a
+  reader merging the peers' elements by time and a recursion guard come out of that saving.
+
+What the series offered that logs lack, in the order worth doing:
+
+1. No wire change: `trim_history` visits every retained line on each new line and each module update.
+   Expire from the front, and apply a changed filter once, in `history_set`. Hold a record and its
+   text in one allocation, without this node's own hostname.
+
+   This changes what `max-age` promises, a retention policy choice that needs agreement. Today every
+   line goes once its own timestamp is older than `max-age`. From the front, a line stamped by a slow
+   clock stays past `max-age` until the lines ahead of it have gone, and one stamped by a fast clock
+   keeps the lines behind it past theirs. `max-messages` still bounds both. Expiry runs when a line is
+   stored, or history is read or its policy set, not on every module update, so an idle node keeps
+   expired lines until then.
+2. `log_sub` takes an optional `from`, answered out of the history, so a reconnecting peer or client
+   sees what it missed. Wire change, clients first; build it when a client wants it.
 
 ## Phases
 
@@ -117,7 +158,6 @@ Each phase is one PR.
 | B2a | One value path: a `once` sub answers each match with `val`s carrying the request's `seq`, bundled on the control plane, from one sample-frame encoder per encoding; a point read is the latest record, `from`/`to` a range from the record holding at `from`, `points` its span means. An armed sub's `from` seeds its position. `index_for_time` is exact. Protocol version 3. | `history_req`/`history` and the `history` capability, the value in `add`, `send_backfill` and the parked live cursor, the unarmed value retry, `SampleAggregator` |
 | B2b | Increments: the increment id in `seq` closed by `res`, the store's published head and staging, held delivery on receivers and clients, the pin advancing on delivery. | |
 | B3 | Sync store release, the freelist and demotion, if B1c's counters justify the first two. | |
-| C | Logs as a text series, `LogSink` on a cursor, merged reads. | `log.d` retention and consumers, log sub verbs |
 
 ## Candidates waiting on measurement
 
