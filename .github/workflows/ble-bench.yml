@@ -1,0 +1,50 @@
+name: BLE bench build
+on:
+  push:
+    branches: [ticket/T-764-build]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: candidate
+            source: b970bd755a2d0f6dfb69355090f9b19127aec50d
+          - target: control
+            source: 0a6d82a3ef382953097f20d68762ca34b4785a70
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ matrix.source }}
+          submodules: recursive
+          persist-credentials: false
+      - uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ldc
+      - uses: ./.github/actions/apt-install
+        with:
+          key: mbedtls
+          packages: libmbedtls-dev
+      - shell: bash
+        run: |
+          set -euo pipefail
+          test -z "$(git status --porcelain)"
+          id=blebench-$(git rev-parse --short=12 HEAD)
+          make -j4 ARCH=arm64 OS=linux CONFIG=release COMPILER=ldc MODULES="ble profile fs fs_host shell" BUILD_ID="$id"
+          mkdir output
+          cp bin/arm64_linux_release/openwatt output/
+          file output/openwatt | grep 'ARM aarch64'
+          grep -aFq "$id" output/openwatt
+          ! grep -aFq 'stale kernel entries' output/openwatt
+          cd output
+          git rev-parse HEAD > source.txt
+          sha256sum openwatt source.txt | tee SHA256SUMS
+      - uses: actions/upload-artifact@v6
+        with:
+          name: ble-${{ matrix.target }}
+          path: output/
+          retention-days: 2
