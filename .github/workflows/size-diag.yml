@@ -1,0 +1,35 @@
+name: Size breakdown
+on:
+  pull_request:
+    branches: [ "master" ]
+permissions:
+  contents: read
+jobs:
+
+  rdp-test:
+    name: test ${{ matrix.variant }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        variant: [ step1, step2 ]
+      fail-fast: false
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          fetch-depth: 50
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: dmd-2.114.0
+      - uses: ./.github/actions/apt-install
+        with:
+          key: mbedtls
+          packages: libmbedtls-dev
+      - name: Build
+        run: |
+          python3 .github/variant.py ${{ matrix.variant }} "b4532d91d 7bbe1cb5f c00848d1f 1b1f07c46 3d4c7c1b6 b466d4d88"
+          make -j2 ARCH=x86_64 OS=linux COMPILER=dmd unittest
+      - name: Test
+        run: ./bin/x86_64_linux_unittest/openwatt_test
