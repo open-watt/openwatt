@@ -10,9 +10,12 @@ import manager;
 import manager.base;
 import manager.collection;
 import manager.console;
+import manager.features : has;
 import manager.plugin;
 
 import router.iface;
+static if (has!"bridge" && has!"eth_switch")
+    import router.iface.bridge;
 import router.iface.ethernet;
 
 nothrow @nogc:
@@ -86,6 +89,10 @@ nothrow @nogc:
                 carrying ~= member;
         return carrying;
     }
+
+    // The port a switch chip can forward to for us, or null while several carry traffic.
+    BaseInterface sole_active()
+        => _active && !(_active & (_active - 1)) ? _members[ctz(_active)].get : null;
 
 protected:
 
@@ -237,6 +244,12 @@ private:
         if (!changed)
             return;
         mark_set!(typeof(this), "active")();
+        static if (has!"bridge" && has!"eth_switch")
+        {
+            auto bridge = dyn_cast!BridgeInterface(_master.get);
+            if (bridge && g_bridge_ports_changed)
+                g_bridge_ports_changed(bridge);
+        }
         if (!running)
             return;
         if (added && link_up)
@@ -565,6 +578,35 @@ unittest
 
     lag.mode = LAGMode.failover;
     assert(carries("lag-test-a") && lag.link_up);
+
+    static if (has!"bridge" && has!"eth_switch")
+    {
+        // a switch under the bridge regroups its ports whenever the sole active member changes
+        static struct Watcher
+        {
+        nothrow @nogc:
+            LAGInterface lag;
+            BaseInterface[4] seen;
+            uint count;
+
+            void regroup(BridgeInterface)
+            {
+                seen[count++ % 4] = lag.sole_active;
+            }
+        }
+        Watcher watcher = Watcher(lag);
+        auto bridge = Collection!BridgeInterface().create("lag-test-bridge");
+        lag.set_master(ObjectRef!BaseInterface(bridge), 0);
+        auto previous = g_bridge_ports_changed;
+        g_bridge_ports_changed = &watcher.regroup;
+        a.plug(false);
+        lag.mode = LAGMode.balanced;
+        b.plug(false);
+        g_bridge_ports_changed = previous;
+        assert(watcher.count == 3 && watcher.seen[0] is b && !watcher.seen[1] && watcher.seen[2] is c);
+        lag.set_master(ObjectRef!BaseInterface.init, 0);
+        bridge.destroy();
+    }
 
     lag.destroy();
     assert(!(a.flags & ObjectFlags.slave));

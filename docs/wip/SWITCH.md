@@ -39,6 +39,10 @@ everything in it has run on hardware.
   group 0. It hands the whole map to `eth_set_port_groups` and recomputes it when bridge membership
   or `vlan-filtering` changes, when a bridge starts or stops, and when the switch does. A port that
   closes drops out of its group's forwarding inside the driver.
+- **LAGs.** A LAG in a bridge joins the group through its active member while only one carries
+  traffic, and the switch recomputes the groups when that changes. Its standby members stay
+  standalone. With several active members, which would need a trunk in the chip, all of them stay
+  standalone and the bridge forwards the LAG's traffic in software.
 - **Hardware domains.** Each bridge member carries a hardware domain, 0 for none. The switch sets
   the ports it has grouped to its own domain once the chip has accepted the groups. The bridge
   neither forwards nor floods a frame received on a member of a domain to another member of that

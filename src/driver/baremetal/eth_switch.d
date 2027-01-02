@@ -22,6 +22,8 @@ import manager.plugin;
 import router.iface;
 static if (has!"bridge")
     import router.iface.bridge;
+static if (has!"lag")
+    import router.iface.lag;
 
 import driver.baremetal.ethernet;
 
@@ -236,7 +238,18 @@ private:
                 ubyte group;
                 foreach (i; 0 .. bridge.member_count)
                 {
-                    immutable index = port_index(_ports, bridge.member_iface(i));
+                    BaseInterface iface = bridge.member_iface(i);
+                    static if (has!"lag")
+                    {
+                        // the chip has no trunks, so a LAG is in the group only through a sole active member
+                        if (auto lag = dyn_cast!LAGInterface(iface))
+                        {
+                            if (bridge.member_port(i).hw_domain == _mac + 1)
+                                bridge.member_port(i).hw_domain = 0;
+                            iface = lag.sole_active;
+                        }
+                    }
+                    immutable index = port_index(_ports, iface);
                     if (index == max_ports)
                         continue;
                     members[index] = bridge.member_port(i);
