@@ -1722,6 +1722,11 @@ static if (has!"api" || has!"automation" || has!"mqtt" || has!"sync") unittest
         import protocol.mqtt.ha_discovery : test_ha_discovery;
         test_ha_discovery(app);
     }
+    version (dhcp_client)
+    {
+        import protocol.dhcp.client : test_client_answers;
+        test_client_answers(app);
+    }
     version (UseInternalIPStack) version (inet6)
     {
         import protocol.ip : test_udp6_links;
