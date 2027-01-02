@@ -388,7 +388,7 @@ protected:
                     break;
                 default:
                     _tree.update(now);
-                    if (_tree.deadline(now) < now && _tree.root_id)
+                    if (_tree.deadline() < now && _tree.root_id)
                         _tree_config.path_cost = _tree.root_path_cost;
                     break;
             }

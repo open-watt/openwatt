@@ -251,12 +251,12 @@ nothrow @nogc:
         => run(now);
 
     // When update() is next needed, or MonoTime.init for never
-    MonoTime deadline(MonoTime now) const pure
+    MonoTime deadline() const pure
     {
         MonoTime next;
         void consider(MonoTime when)
         {
-            if (when > now && (!next || when < next))
+            if (when > _last_run && (!next || when < next))
                 next = when;
         }
         for (const(TreePort)* p = _ports; p; p = p._next)
@@ -284,11 +284,13 @@ private:
     Times _root_times = bridge_times;
     TreePort* _root_port;
     bool _reselect;
+    MonoTime _last_run;
     bool _transmitting;
     bool _changed;
 
     void run(MonoTime now)
     {
+        _last_run = now;
         settle(now);
         _changed = true;
         // A neighbour in the same process may answer from inside on_send
@@ -1281,7 +1283,7 @@ nothrow @nogc:
     void run(Duration time)
     {
         immutable MonoTime end = now + time;
-        while (true)
+        do
         {
             MonoTime next = end;
             if (head != tail && frames[head % frames.length].at < next)
@@ -1290,14 +1292,12 @@ nothrow @nogc:
             {
                 if (!node.net || node.dead)
                     continue;
-                immutable due = node.is_classic ? node.classic.deadline() : node.tree.deadline(now);
+                immutable due = node.is_classic ? node.classic.deadline() : node.tree.deadline();
                 if (due && due < next)
                     next = due;
             }
             if (next > now)
                 now = next;
-            if (now >= end)
-                return;
 
             while (head != tail && frames[head % frames.length].at <= now)
             {
@@ -1317,6 +1317,7 @@ nothrow @nogc:
                 check();
             }
         }
+        while (now < end);
     }
 
     void deliver(ref const Frame f)
@@ -1507,6 +1508,7 @@ nothrow @nogc:
     Nested* peer;
     SpanningTree tree;
     TreePort[2] ports;
+    Bpdu last;
 
     void start(Nested* peer, ubyte n)
     {
@@ -1522,6 +1524,7 @@ nothrow @nogc:
 
     void send(TreePort* p, const(ubyte)[] bpdu)
     {
+        decode_bpdu(bpdu, last);
         peer.tree.receive(&peer.ports[p - ports.ptr], bpdu, MonoTime(1));
     }
 
@@ -1687,7 +1690,7 @@ unittest
 
     immutable MonoTime heard = b.now;
     b.tree.update(heard + 3999.msecs);
-    assert(b.ports[1].state == PortState.discarding && b.tree.deadline(heard + 3999.msecs) == heard + 4.seconds);
+    assert(b.ports[1].state == PortState.discarding && b.tree.deadline() == heard + 4.seconds);
     b.tree.update(heard + 4.seconds);
     assert(b.ports[1].state == PortState.forwarding);
 }
@@ -1702,9 +1705,9 @@ unittest
     {
         b.tree.link_changed(&b.ports[i], true, MonoTime(1));
         a.tree.link_changed(&a.ports[i], true, MonoTime(1));
+        assert(a.ports[i].state == PortState.forwarding && (a.last.flags & BpduFlags.forwarding));
     }
     assert(a.tree.is_root && b.tree.root_id == a.tree.bridge_id);
-    assert(a.ports[0].state == PortState.forwarding && a.ports[1].state == PortState.forwarding);
     assert(b.ports[0].role == PortRole.root && b.ports[0].state == PortState.forwarding);
     assert(b.ports[1].role == PortRole.alternate && b.ports[1].state == PortState.discarding);
 }
@@ -1840,7 +1843,7 @@ unittest
     net.run(1.seconds);
     assert(net.connected);
     net.nodes[0].tree.remove(&net.nodes[0].ports[0], net.now);
-    assert(net.nodes[0].tree.is_root && !net.nodes[0].tree.deadline(net.now));
+    assert(net.nodes[0].tree.is_root && !net.nodes[0].tree.deadline());
 }
 
 // Three bridges on one hub, two of them also cabled to each other
