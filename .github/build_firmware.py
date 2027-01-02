@@ -37,15 +37,21 @@ def compare(target, args, env, out, directory):
     assert bridge.read_text() != text
     with (directory / "build.log").open("ab") as output:
         subprocess.run(args, env=env, cwd=plain, stdout=output, stderr=subprocess.STDOUT, check=True)
-    after, before = symbols(out / "openwatt"), symbols(plain / out / "openwatt")
-    rows = []
-    for name in after.keys() | before.keys():
-        new, old = after.get(name, (0, "-")), before.get(name, (0, "-"))
-        if new[0] != old[0]:
-            rows.append((new[0] - old[0], new[1] if new[0] else old[1], name))
-    lines = [f"SYM {target['platform']} {size:+} {kind} {name}" for size, kind, name in sorted(rows, reverse=True)]
-    lines += subprocess.check_output([os.environ["GCC"][:-3] + "size", "-A", out / "openwatt", plain / out / "openwatt"],
-                                     text=True).splitlines()
+    lines = []
+    for image in [out] + [path for path in Path("bin").glob(target["platform"] + "_d0_release") if path != out]:
+        elf = image / "openwatt"
+        after, before = symbols(elf), symbols(plain / elf)
+        rows, outlined = [], 0
+        for name in after.keys() | before.keys():
+            new, old = after.get(name, (0, "-")), before.get(name, (0, "-"))
+            if name.startswith("OUTLINED_"):
+                outlined += new[0] - old[0]
+            elif new[0] != old[0]:
+                rows.append((new[0] - old[0], new[1] if new[0] else old[1], name))
+        lines.append(f"SYM {image.name} {outlined:+} t (outlined)")
+        lines += [f"SYM {image.name} {size:+} {kind} {name}" for size, kind, name in sorted(rows, reverse=True)]
+        lines += [line for line in subprocess.check_output([os.environ["GCC"][:-3] + "size", "-A", elf, plain / elf],
+                                                           text=True).splitlines() if not line.startswith(".debug")]
     (directory / "symbols").write_text("\n".join(lines))
 
 

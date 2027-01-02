@@ -360,7 +360,7 @@ protected:
             _tree_config.auto_edge ^= true;
         }
 
-        pragma(inline, false) void size_probe()
+        pragma(inline, false) final void size_probe()
         {
             immutable MonoTime now = getTime();
             TreePort* p = &_tree_ports[_members.length & 1];
