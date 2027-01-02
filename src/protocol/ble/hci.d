@@ -53,7 +53,11 @@ nothrow @nogc:
         if (_phase == Phase.failed)
             restart();
         else
+        {
+            static if (links_max > 0)
+                start_waiting_connects(now);
             pump();
+        }
         super.heartbeat(now);
     }
 
@@ -82,6 +86,8 @@ nothrow @nogc:
                 }
             }
             account_drops();
+            static if (links_max > 0)
+                start_waiting_connects(getTime());
             pump();
             super.service();
         }
@@ -174,6 +180,7 @@ protected:
         {
             free(_links);
             _links = null;
+            _waiting_connects.clear();
             _outgoing.clear();
             _sent = 0;
             _acl_credits = 0;
@@ -197,7 +204,7 @@ protected:
             {
                 case BLEFrameKind.advert:
                     if (f.code == BLEAdvPDU.connect_ind)
-                        return start_connect(tag);
+                        return submit_connect(frame);
                     if (!set_advert(f.adv_type, cast(const(ubyte)[])frame.packet.data))
                         return false;
                     break;
@@ -232,8 +239,27 @@ protected:
 
     static if (links_max > 0)
     {
+        final override bool can_connect() const
+            => _connect_tag < 0;
+
+        final override bool start_connect(QueuedFrame* frame)
+        {
+            if (!find_link(LinkState.free))
+            {
+                log.warning("no free link");
+                return false;
+            }
+            _connect_tag = frame.tag;
+            _connect_time = getTime();
+            _attempts = 0;
+            pump();
+            return true;
+        }
+
         final override void abort_frame(ubyte tag)
         {
+            if (drop_waiting_connect(tag))
+                return;
             if (tag == _connect_tag)
                 cancel_connect();
             foreach (i, t; _outgoing[])
@@ -358,6 +384,7 @@ private:
             {
                 log.warning("connection to ", connect_frame().dst, " timed out");
                 const ubyte tag = cast(ubyte)_connect_tag;
+                _connect_after = now + ble_scan_window;
                 cancel_connect();
                 _queue.complete(tag, MessageState.timeout);
             }
@@ -730,25 +757,6 @@ private:
                     return &link;
             }
             return null;
-        }
-
-        bool start_connect(ubyte tag)
-        {
-            if (_connect_tag >= 0)
-            {
-                log.warning("connection already in progress");
-                return false;
-            }
-            if (!find_link(LinkState.free))
-            {
-                log.warning("no free link");
-                return false;
-            }
-            _connect_tag = tag;
-            _connect_time = getTime();
-            _attempts = 0;
-            pump();
-            return true;
         }
 
         // The controller may still be busy with it. The next request waits for that to end.
@@ -1322,6 +1330,9 @@ version (unittest)
         const(ubyte)[] last()
             => sent[sent_count - 1][0 .. sent_length[sent_count - 1]];
 
+        uint waiting()
+            => cast(uint)_waiting_connects.length;
+
         bool has_sessions()
             => !_sessions.empty;
 
@@ -1525,7 +1536,10 @@ unittest
     r._addr_types[TestHci.target(5)] = ubyte(1);
     const int tag = r.connect(1);
     assert(tag >= 0 && r.op == Op.le_scan_enable && r.last[4] == 0);
-    assert(r.connect(2) >= 0 && r.outcome == MessageState.failed);
+    const int second = r.connect(2);
+    assert(r.waiting == 1 && r.outcome < MessageState.complete);
+    r.abort(second);
+    assert(r.waiting == 0 && r.outcome == MessageState.aborted);
     r.complete(Op.le_scan_enable);
     assert(r.op == Op.le_create_connection && r.last[9] == 1 && r.last[10] == 5 && r.last[15] == 0xC0);
     r.status(Op.le_create_connection);
@@ -1663,18 +1677,37 @@ unittest
     r.disconnected(0x40, 0x3E);
     assert(!r.has_sessions && r._attempt == r.Attempt.none && r._connect_tag < 0);
 
-    // an attempt that takes too long is given up
+    // a second client waits for the attempt to end, and then takes its turn
     r.connect(1);
     r.status(Op.le_create_connection);
-    r.check_timeouts(getTime() + 11.seconds);
+    r.connect(2, 6);
+    assert(r.waiting == 1);
+    r.connected(0x40);
+    r.status(Op.le_read_features);
+    r.features(0x40);
+    assert(r.waiting == 0 && r.op == Op.le_create_connection && r.last[10] == 6);
+
+    // an attempt that takes too long is given up, and the next one waits for a scan
+    r.status(Op.le_create_connection);
+    const MonoTime late = getTime() + 11.seconds;
+    r.check_timeouts(late);
     assert(r.outcome == MessageState.timeout);
     r.pump();
     assert(r.op == Op.le_cancel_connection);
     r.complete(Op.le_cancel_connection);
     r.connected(0, 0, 2);
+    const uint idle = r.sent_count;
+    const int next = r.connect(2, 6);
+    r.service();
+    assert(r.sent_count == idle && r.waiting == 1);
+    r.heartbeat(late + ble_scan_window);
+    assert(r.op == Op.le_create_connection && r.waiting == 0);
+    r.status(Op.le_create_connection);
+    r.abort(next);
+    r.complete(Op.le_cancel_connection);
+    r.connected(0, 0, 2);
 
     // closing the link of a client
-    r.join(1, 0x40);
     r.request(TestHci.station(1), TestHci.target(5), BLEFrameKind.control, BLEControl.disconnect);
     assert(r.op == Op.disconnect && r.outcome == MessageState.complete && !r.has_sessions);
     r.status(Op.disconnect);

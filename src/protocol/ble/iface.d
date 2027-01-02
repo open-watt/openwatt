@@ -13,6 +13,7 @@ import urt.string;
 version (pcap_cli)
     import urt.string.format : concat;
 import urt.time;
+import urt.util : min;
 import urt.uuid;
 
 import manager;
@@ -166,6 +167,9 @@ static assert(BLEFrame.sizeof <= 24);
 
 
 enum uint ble_queue_timeout = 5000; // milliseconds
+
+// most radios can't scan while connecting; hear advertisers between attempts that time out
+enum Duration ble_scan_window = 10.seconds;
 
 // LE 1M PHY symbol rate; LE 2M and coded PHYs exist but nothing here negotiates them yet
 enum ble_le_1m_bitrate = 1_000_000;
@@ -344,6 +348,14 @@ protected:
     {
     }
 
+    // Backend hooks for one that connects to a single peer at a time. It passes its connects to submit_connect, and calls
+    // start_waiting_connects when one may start. start_connect takes a frame as submit_frame does.
+    bool can_connect() const
+        => false;
+
+    bool start_connect(QueuedFrame* frame)
+        => false;
+
     // Backend hook: tear down the transport connection backing a session.
     void transport_close(BLESession* session)
     {
@@ -358,6 +370,10 @@ protected:
     ubyte _max_in_flight = 4;
 
     Array!(BLESession*) _sessions;
+
+    enum max_waiting_connects = 32;
+    Array!ubyte _waiting_connects; // tags, in the order they start
+    MonoTime _connect_after;
 
     PriorityPacketQueue _queue;
     Map!(ubyte, PendingMessage) _pending;
@@ -446,6 +462,51 @@ protected:
             else
                 _queue.complete(frame.tag, MessageState.failed);
         }
+    }
+
+    final bool submit_connect(QueuedFrame* frame)
+    {
+        if (_waiting_connects.empty && can_connect() && getTime() >= _connect_after)
+            return start_connect(frame);
+        if (_waiting_connects.length >= max_waiting_connects || _max_in_flight + _waiting_connects.length >= PriorityPacketQueue.max_slots)
+        {
+            log.warning("too many connections waiting");
+            return false;
+        }
+        _waiting_connects ~= frame.tag;
+        update_capacity();
+        return true;
+    }
+
+    final void start_waiting_connects(MonoTime now)
+    {
+        while (!_waiting_connects.empty && can_connect() && now >= _connect_after)
+        {
+            QueuedFrame* frame = _queue.find_in_flight(_waiting_connects[0]);
+            drop_waiting_connect(frame.tag);
+            if (!start_connect(frame))
+                _queue.complete(frame.tag, MessageState.failed);
+        }
+    }
+
+    final bool drop_waiting_connect(ubyte tag)
+    {
+        foreach (i, waiting; _waiting_connects[])
+        {
+            if (waiting == tag)
+            {
+                _waiting_connects.remove(i);
+                update_capacity();
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // a waiting connect isn't on the air, so it doesn't use a slot
+    final void update_capacity()
+    {
+        _queue.set_capacity(cast(ubyte)min(_max_in_flight + _waiting_connects.length, ubyte.max));
     }
 
     final void on_frame_complete(int tag, MessageState state)

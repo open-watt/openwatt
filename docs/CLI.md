@@ -797,7 +797,8 @@ A BLE interface is one Bluetooth LE radio. It scans continuously while running,
 feeding discovered advertisements to `/protocol/ble/device/print`, and carries
 connections opened by `/protocol/ble/client` entries. Scanning pauses while
 connecting, except on Windows and ESP32, and an attempt times out after about 10
-seconds. On Linux, about 10 seconds of scanning follow before the next one.
+seconds. Except on Windows and ESP32, connections wait their turn, and about 10
+seconds of scanning follow an attempt that timed out.
 
 | Property | Access | Values | Default | Description |
 | --- | --- | --- | --- | --- |
