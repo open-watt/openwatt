@@ -120,6 +120,11 @@ void get_hostname(Session session)
 
 void uptime(Session session)
 {
+    version (HapAc2)
+    {
+        import driver.boards.rand_test : test_contact;
+        test_contact = getTime();
+    }
     session.write_line(getAppTime());
 }
 
