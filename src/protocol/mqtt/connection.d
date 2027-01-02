@@ -62,7 +62,8 @@ nothrow @nogc:
     // Returns false when the broker should reap this connection.
     bool update()
     {
-        if (!stream || !stream.running)
+        // a TLS stream is not running until its handshake is done
+        if (!stream || (state != ConnectionState.waiting_connect && !stream.running))
             return false;
 
         MonoTime now = getTime();
@@ -168,6 +169,7 @@ private:
             return;
         stream.release_rx_handler(&stream_rx);
         stream.release_tx_handler(&produce);
+        stream.unsubscribe(&stream_state_change);
         stream.destroy();
         stream = null;
     }
@@ -277,7 +279,7 @@ private:
 
     void stream_state_change(ActiveObject obj, StateSignal signal)
     {
-        if (signal == StateSignal.offline)
+        if (signal == StateSignal.offline || signal == StateSignal.destroyed)
         {
             stream.unsubscribe(&stream_state_change);
             stream.release_tx_handler(&produce);
@@ -764,6 +766,49 @@ unittest
     {
     }
     assert(c.stream is null && c.state == ConnectionState.closing, "a full queue ends the connection rather than lose anything else");
+
+    Line late = Collection!Line().create("mqtt-test-handshake", ObjectFlags.disabled);
+    assert(!late.running);
+    Connection waiting = Connection(broker, late);
+    assert(waiting.update(), "the client may still be in its TLS handshake");
+    waiting.connect_deadline = getTime();
+    assert(!waiting.update(), "a handshake cannot outlast the connect deadline");
+    late.destroy();
     foreach (_; 0 .. 4)
         Collection!Stream().update_all();
+}
+
+version (tls) version (unittest)
+void test_mqtt_tls_failure()
+{
+    import manager.collection;
+    import manager.expression : NamedArgument;
+    import protocol.tls : Certificate, TLSStream;
+
+    static class Transport : Stream
+    {
+    nothrow @nogc:
+        ~this() {}
+        enum type_name = "mqtt-test-transport";
+        this(CID id, ObjectFlags flags = ObjectFlags.none)
+        {
+            super(collection_type_info!Transport, id, flags);
+        }
+    }
+
+    MQTTBroker broker = alloc!MQTTBroker(CID(1));
+    scope (exit) free(broker);
+    Transport transport = Collection!Transport().create("mqtt-test-transport");
+    BaseObject[1] certs = [Collection!Certificate().create("mqtt-test-cert")];
+    Connection client = Connection(broker, Collection!TLSStream().create("mqtt-test-tls", ObjectFlags.temporary,
+        NamedArgument("stream", cast(Stream)transport), NamedArgument("certificates", certs[])));
+    assert(client.stream && client.update());
+
+    transport.destroy();
+    foreach (_; 0 .. 4)
+        Collection!Stream().update_all();
+    assert(!client.stream && !client.update(), "a failed handshake ends the connection before its deadline");
+
+    certs[0].destroy();
+    Collection!Certificate().update_all();
 }

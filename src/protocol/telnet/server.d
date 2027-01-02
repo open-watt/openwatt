@@ -72,14 +72,13 @@ nothrow @nogc:
             _server = null;
         }
 
-        while (!_sessions.empty)
+        foreach (session; _sessions[])
         {
-            Session session = _sessions[$ - 1];
-            _sessions.popBack();
             session.unsubscribe(&session_state_change);
             if (!(session.flags & ObjectFlags.disabled))
                 g_app.console.destroy_session(session);
         }
+        _sessions.clear();
         return CompletionStatus.complete;
     }
 
@@ -115,5 +114,37 @@ private:
         Session session = dyn_cast!Session(object);
         session.unsubscribe(&session_state_change);
         _sessions.removeFirstSwapLast(session);
+    }
+}
+
+
+version (unittest)
+void test_telnet_shutdown()
+{
+    static class Line : Stream
+    {
+    nothrow @nogc:
+        ~this() {}
+        enum type_name = "telnet-test-line";
+        this(CID id, ObjectFlags flags = ObjectFlags.none)
+        {
+            super(collection_type_info!Line, id, flags);
+        }
+    }
+
+    TelnetServer server = Collection!TelnetServer().create("telnet-shutdown-test");
+    foreach (name; ["telnet-test-line1", "telnet-test-line2"])
+    {
+        InetAddress remote;
+        server.accept_connection(Collection!Line().create(name), remote, null);
+    }
+    Session session = server._sessions[0];
+    server.shutdown();
+    assert(server._sessions.empty && session.name[].length, "shutting down leaves its sessions to the console");
+    server.destroy();
+    foreach (_; 0 .. 4)
+    {
+        Collection!Session().update_all();
+        Collection!Stream().update_all();
     }
 }

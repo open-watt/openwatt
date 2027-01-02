@@ -206,7 +206,7 @@ nothrow @nogc:
                 // Server-mode: stream must be pre-assigned (by TLSServer.create_stream).
                 // If it's null here, something went wrong.
                 log.error("no underlying stream for server connection");
-                return CompletionStatus.error;
+                return fail_startup();
             }
 
             // Client-mode: bring up an owned TCP stream to connect outward.
@@ -222,7 +222,7 @@ nothrow @nogc:
             // Server-mode: the TCP stream was created already running.
             // If it's no longer running, the peer disconnected.
             if (is_server && _handshake_start != SysTime())
-                return CompletionStatus.error;
+                return fail_startup();
             return CompletionStatus.continue_;
         }
 
@@ -232,6 +232,12 @@ nothrow @nogc:
         // Start handshake timeout when the stream first becomes available.
         if (_handshake_start == SysTime())
             _handshake_start = getSysTime();
+        // Server-mode: timeout stalled handshakes (abandoned connections).
+        else if (is_server && getSysTime() - _handshake_start > seconds(15))
+        {
+            log.warning("handshake timeout");
+            return fail_startup();
+        }
 
         if (_handshake_state == HandshakeState.not_started)
         {
@@ -329,14 +335,7 @@ nothrow @nogc:
         if (_handshake_state == HandshakeState.failed)
         {
             log.warning("handshake failed");
-            return CompletionStatus.error;
-        }
-
-        // Server-mode: timeout stalled handshakes (abandoned connections).
-        if (is_server && getSysTime() - _handshake_start > seconds(15))
-        {
-            log.warning("handshake timeout");
-            return CompletionStatus.error;
+            return fail_startup();
         }
         return CompletionStatus.continue_;
     }
@@ -511,6 +510,14 @@ private:
             page_free(input);
             return null;
         }
+    }
+
+    // an accepted connection cannot be retried, and one that never ran has no offline to end it
+    CompletionStatus fail_startup()
+    {
+        if (flags & ObjectFlags.temporary)
+            destroy();
+        return CompletionStatus.error;
     }
 
     // a record may have advanced the cipher state before its ciphertext was lost, so the session cannot continue
@@ -1274,9 +1281,12 @@ version (MbedTLS)
             self._tx_captured += len;
             return cast(int)len;
         }
-        if (self._stream.send_bytes(buf[0 .. len]))
+        Stream stream = self._stream.get;
+        if (!stream)
+            return -1;
+        if (stream.send_bytes(buf[0 .. len]))
             return cast(int)len;
-        return self._stream.running ? MBEDTLS_ERR_SSL_WANT_WRITE : -1;
+        return stream.running ? MBEDTLS_ERR_SSL_WANT_WRITE : -1;
     }
 
 }
@@ -1359,6 +1369,8 @@ unittest
     assert(tls._handshake_state == TLSStream.HandshakeState.failed);
     ubyte[1] more;
     assert(!tls.send_bytes(more[]));
+    version (MbedTLS)
+        assert(tls_bio_send(cast(void*)tls, more.ptr, more.length) == -1, "the transport can go before the session closes");
 
     // once established, ciphertext that arrives with no consumer pauses the transport, so no more is read
     {
@@ -1373,4 +1385,36 @@ unittest
         assert(session._receive_buffer[] == record[] && transport.rx_handler is null);
         session._receive_buffer.clear();
     }
+}
+
+version (unittest)
+public void test_tls_handshake_deadline()
+{
+    static class Transport : Stream
+    {
+    nothrow @nogc:
+        ~this() {}
+        enum type_name = "tls-test-transport";
+        this(CID id, ObjectFlags flags = ObjectFlags.none)
+        {
+            super(collection_type_info!Transport, id, flags);
+        }
+    }
+
+    Transport transport = Collection!Transport().create("tls-test-transport");
+    BaseObject[1] certs = [Collection!Certificate().create("tls-test-cert")];
+    ObjectRef!TLSStream accepted = Collection!TLSStream().create("tls-test-accepted", ObjectFlags.temporary,
+        NamedArgument("stream", cast(Stream)transport), NamedArgument("certificates", certs[]));
+    static immutable ubyte[3] hello = [0x16, 3, 1];
+    accepted.get.inner_rx(transport, hello[], getTime());
+    Collection!Stream().update_all();
+    assert(accepted.get && transport.running);
+
+    accepted.get._handshake_start -= 16.seconds;
+    foreach (_; 0 .. 4)
+        Collection!Stream().update_all();
+    assert(!accepted.get, "a client that never finishes its hello is dropped at the deadline");
+
+    certs[0].destroy();
+    Collection!Certificate().update_all();
 }
