@@ -35,6 +35,7 @@ $(call module, ecdsa,         )
 
 $(call module, bridge,        )
 $(call module, bridge_rstp,   bridge)
+$(call module, bridge_snooping, bridge)
 $(call module, vlan,          )
 $(call module, rdp,           udp)
 $(call module, pcap_binary,   )

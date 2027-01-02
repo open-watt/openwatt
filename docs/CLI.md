@@ -720,6 +720,8 @@ learning source addresses and flooding broadcast and unknown traffic.
 | `rstp` | `false` | Run the Rapid Spanning Tree Protocol, so that cabling bridges in a loop is safe. |
 | `priority` | `32768` | The bridge with the lowest priority becomes the root, then the one with the lowest MAC address. A multiple of 4096. |
 | `root-id` | read-only | Priority (hexadecimal) and address of the root bridge. Equal to this bridge's own when it is the root. |
+| `igmp-snooping` | `false` | Send IPv4 and IPv6 multicast only to the ports that asked for it and to multicast routers. |
+| `dhcp-snooping` | `false` | Drop DHCP and DHCPv6 server traffic from member ports that are not `trusted`. Setting it fails if the kernel or a switch chip will not hand the ports back. |
 
 With `rstp` on, ports that would close a loop discard traffic until they are needed.
 A new port discards while it listens for other bridges. If it hears none within 3
@@ -748,6 +750,36 @@ waits until the chip has let go of it.
 /interface/bridge/port/print
 ```
 
+Multicast snooping needs a querier on the network, usually the multicast router;
+the bridge sends no queries itself. Until a VLAN has heard one, separately for IPv4
+and IPv6, its multicast floods as if snooping were off. Groups nobody asked for, and
+those sharing an address with `224.0.0.0/24` or the IPv6 all-nodes group, always
+flood.
+
+Whenever a VLAN gains its first querier, the whole bridge floods multicast for 260
+seconds, so that every listener is known before anything is held back. The bridge
+learns everything again when a port is removed, when RSTP moves traffic to another
+port, and when its table fills. The table holds 512 entries: one for each port in each
+group on each VLAN, and one for each port with a querier.
+
+DHCP snooping also drops IP packets from ports that are not `trusted` when they are
+too short to tell whether they carry server traffic. What it drops counts in the
+bridge's `rx-dropped`.
+
+`/interface/bridge/mdb/print` lists the learned groups, one line for each port: group
+MAC, VLAN, seconds until the entry expires, and port. VLAN 0 is untagged traffic.
+
+With `dhcp-snooping` on, neither the Linux kernel nor a switch chip switches for the
+bridge, and with `igmp-snooping` on a switch chip doesn't. The Linux kernel may, with
+its own multicast snooping, and `mdb/print` does not show what it has learned.
+
+```text
+/interface/bridge/add name=lan igmp-snooping=true dhcp-snooping=true
+/interface/bridge/port/add bridge=lan interface=ether1 trusted=true
+/interface/bridge/port/add bridge=lan interface=wlan1
+/interface/bridge/mdb/print
+```
+
 ### `/interface/bridge/port`
 
 A persistent membership collection with the standard `add`, `set`, `get`,
@@ -763,6 +795,7 @@ A persistent membership collection with the standard `add`, `set`, `get`,
 | `path-cost` | `0` | Cost of reaching the root through this port; RSTP prefers the lowest sum. `0` sets it from the link speed: 200000 at 100 Mbps, 20000 at 1 Gbps. For WiFi `0` means 1000000 at any speed, so a wired link of 100 Mbps or more is preferred. |
 | `role` | read-only | RSTP role: `disabled`, `root`, `designated`, `alternate` or `backup`. |
 | `state` | read-only | `discarding`, `learning` or `forwarding`. Always `forwarding` with `rstp` off. |
+| `trusted` | `false` | Accept DHCP server traffic from this port when the bridge has `dhcp-snooping` on. Set it on the port facing the real server. |
 | `disabled` | `false` | Release the association while retaining its configuration. |
 
 An enabled, fully configured row immediately reserves the member for its bridge.
@@ -964,7 +997,8 @@ network, add them to the same bridge:
 ```
 
 The switch then passes traffic between them by itself, without loading the processor. With
-`vlan-filtering` or `rstp` on, the processor does that work instead, which is slower.
+`vlan-filtering`, `rstp`, `igmp-snooping` or `dhcp-snooping` on, the processor does that work
+instead, which is slower.
 
 - **If the switch doesn't start,** its status says why: for example, two ports have the same name, or
   a name is already in use.

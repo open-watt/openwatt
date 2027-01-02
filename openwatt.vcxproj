@@ -335,6 +335,7 @@
     <DCompile Include="src\router\iface\address_table.d" />
     <DCompile Include="src\router\iface\bridge.d" />
     <DCompile Include="src\router\iface\bridge_rstp.d" />
+    <DCompile Include="src\router\iface\bridge_snooping.d" />
     <DCompile Include="src\router\iface\checksum.d" />
     <DCompile Include="src\router\iface\endpoint.d" />
     <DCompile Include="src\router\iface\ethernet.d" />

@@ -1,0 +1,66 @@
+name: Snooping size and tests
+on:
+  push:
+    branches: [ "ipv6/snoop-size2" ]
+permissions:
+  contents: read
+concurrency:
+  group: snoop-size2
+  cancel-in-progress: true
+env:
+  BASE: 2264dcd10
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+      - uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: dmd-2.114.0
+      - uses: ./.github/actions/apt-install
+        with:
+          key: mbedtls
+          packages: libmbedtls-dev
+      - run: make ARCH=x86_64 CONFIG=unittest OS=linux COMPILER=dmd USE_INTERNAL_IP_STACK=1
+      - run: timeout 300 ./bin/x86_64_linux_unittest/openwatt_test
+  size:
+    name: size (${{ matrix.target }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: BOARD=hap-ac2, dir: ipq4018_hap-ac2, toolchain: arm-none-eabi, compiler: ldc }
+          - { target: PLATFORM=rp2350, dir: rp2350, toolchain: arm-none-eabi, compiler: ldc }
+          - { target: PLATFORM=bl618, dir: bl618, toolchain: riscv64-unknown-elf, compiler: ldc-1.43.0 }
+          - { target: BOARD=rb760igs, dir: mt7621_rb760igs, toolchain: mipsel-linux-gnu, compiler: ldc-1.43.0, packages: gcc-mipsel-linux-gnu meson ninja-build }
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          fetch-depth: 0
+      - uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ${{ matrix.compiler }}
+      - uses: ./.github/actions/setup-cross
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          packages: ${{ matrix.packages }}
+      - name: Build both
+        run: |
+          build() {
+            timeout 600 make -j4 CONFIG=release ${{ matrix.target }} build > "$1.log" 2>&1 || { tail -40 "$1.log"; exit 1; }
+            elf=bin/${{ matrix.dir }}_release/openwatt
+            ${{ matrix.toolchain }}-nm -S "$elf" > "$1.nm"; ${{ matrix.toolchain }}-size "$elf"
+          }
+          build new
+          for f in $(awk '$4 ~ /mdb_print|MulticastSnoop(11flood_ports|7refresh)/ && $3 ~ /[tTwW]/ {print $4}' new.nm | sort -u); do
+            echo "== $f"; ${{ matrix.toolchain }}-objdump -dr --no-show-raw-insn "--disassemble=$f" bin/${{ matrix.dir }}_release/openwatt | grep -v '^$' | cut -f2- | cut -c1-110 | tail -n +4
+          done
+          rm -rf bin obj; git checkout -q $BASE -- src modules.mk; git rm -q --cached src/router/iface/bridge_snooping.d 2>/dev/null; rm -f src/router/iface/bridge_snooping.d
+          build base
+          python3 .github/scratch/symdiff.py base.nm new.nm

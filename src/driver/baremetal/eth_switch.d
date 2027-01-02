@@ -28,6 +28,9 @@ bool group_ports(const(BaseInterface)[] ports, ubyte domain, bool offload, scope
         foreach (bridge; Collection!BridgeInterface().values)
         {
             bool offloadable = offload && bridge.running && !bridge.software_only;
+            // The chip floods reports, and a host that hears another's withholds its own
+            version (bridge_snooping)
+                offloadable = offloadable && !bridge.igmp_snooping;
             uint mask = 0;
             foreach (i; 0 .. bridge.member_count)
             {
