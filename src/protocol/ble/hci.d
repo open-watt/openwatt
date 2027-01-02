@@ -200,7 +200,6 @@ protected:
                         return start_connect(tag);
                     if (!set_advert(f.adv_type, cast(const(ubyte)[])frame.packet.data))
                         return false;
-                    register_adv_source(f.src, f.src);
                     break;
 
                 case BLEFrameKind.control:
