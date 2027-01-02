@@ -1,0 +1,59 @@
+name: M0P test images
+
+on:
+  push:
+    branches: [ "bl618/next-images" ]
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    name: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { image: m0p-flash80, platform: bl618, options: '"WITH=dhcp_server ble wpan" "WITHOUT=esphome goodwe obd snmp tesla_twc tesla_vehicle"' }
+          - { image: bl808-flash80, platform: bl808, options: '' }
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ldc-1.43.0
+
+      - uses: ./.github/actions/setup-cross
+        with:
+          toolchain: riscv64-unknown-elf
+
+      - uses: actions/checkout@v5
+        with:
+          repository: bouffalolab/bouffalo_sdk
+          ref: e6e8da79a50aeb4fcb67ac380c3bd8885cd56faf
+          path: .bouffalo-sdk
+          sparse-checkout: |
+            components/utils/log
+            components/wireless/bluetooth/btblecontroller
+            drivers/lhal/include
+            drivers/lhal/src/flash
+            drivers/rfparam
+            drivers/soc/bl616/std
+
+      - name: Build
+        run: |
+          make PLATFORM=${{ matrix.platform }} CONFIG=release BUILD_ID=${{ matrix.image }} BL618_SDK=$PWD/.bouffalo-sdk ${{ matrix.options }} -j4
+          riscv64-unknown-elf-nm bin/${{ matrix.platform }}_release/openwatt | grep -iE 'Std2015Extra|lmac154_init|flash_|sflash' || true
+          riscv64-unknown-elf-size bin/${{ matrix.platform }}_release/openwatt
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: ${{ matrix.image }}
+          path: |
+            bin/${{ matrix.platform }}_release/openwatt
+            bin/${{ matrix.platform }}_release/*.bin
+          if-no-files-found: error
