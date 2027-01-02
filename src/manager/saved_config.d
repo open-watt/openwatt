@@ -208,8 +208,13 @@ static if (has!"fs")
 
         void saved(ref ConfigRevisions io)
         {
+            import manager.secret : drop_unused_secrets;
+
             result = io.result;
+            bool saved_primary = result && primary;
             finish();
+            if (saved_primary && !config_unsaved())
+                drop_unused_secrets();
             advance();
         }
 

@@ -556,6 +556,7 @@ Array!ubyte lookup_secret_material(const(ubyte)[] hash)
     return Array!ubyte();
 }
 
+// A key as long as a password digest is dropped once no Secret has that digest; a shorter one is kept.
 void store_secret_material(const(ubyte)[] hash, const(ubyte)[] plain)
 {
     String key = tconcat_hex(hash).make_string();
@@ -602,6 +603,21 @@ static if (has!"fs")
         wait_secret_store(done);
         return true;
     }
+
+    // Only while the saved configuration names the same secrets as the running one.
+    void drop_unused_secrets()
+    {
+        foreach (kvp; g_secret_store[])
+        {
+            if (kvp.value.empty || secret_used(kvp.key[]))
+                continue;
+            secure_zero(kvp.value[]);
+            kvp.value.clear();
+            g_secret_store_dirty = true;
+            g_secret_store_dropped = true;
+        }
+        write_secret_store();
+    }
 }
 
 private:
@@ -612,6 +628,7 @@ __gshared bool g_secret_store_dirty;
 
 static if (has!"fs")
 {
+    __gshared bool g_secret_store_dropped; // older revisions still hold what was dropped
     __gshared ConfigRevisions* g_secret_io;
     __gshared MutableString!0 g_secret_text;
     __gshared SecretStoreCompletion g_secret_waiter;
@@ -633,6 +650,16 @@ const(char)[] tconcat_hex(const(ubyte)[] bytes)
 
 static if (has!"fs")
 {
+    bool secret_used(const(char)[] key)
+    {
+        if (key.length < 2*20)
+            return true;
+        foreach (secret; Collection!Secret().values)
+            if (tconcat_hex(secret._hash[]) == key)
+                return true;
+        return false;
+    }
+
     void wait_secret_store(SecretStoreCompletion done)
     {
         assert(!g_secret_waiter);
@@ -706,6 +733,7 @@ static if (has!"fs")
             g_secret_text.clear();
             if (g_secret_store_dirty)
                 return write_secret_store();
+            g_secret_store_dropped = false;
             settle_secret_store(Result.success);
         }
     }
@@ -720,6 +748,8 @@ static if (has!"fs")
         g_secret_store_dirty = false;
         foreach (ref kvp; g_secret_store[])
         {
+            if (kvp.value.empty)
+                continue;
             g_secret_text.append(kvp.key[], ':');
             foreach (b; kvp.value[])
                 g_secret_text.append(hex_digits[b >> 4], hex_digits[b & 0xF]);
@@ -727,7 +757,7 @@ static if (has!"fs")
         }
         if (!start_secret_io(&g_secret_events.written))
             return secret_store_failed(InternalResult.no_memory);
-        save_config_revision(*g_secret_io, secret_store_file, g_secret_text[]);
+        save_config_revision(*g_secret_io, secret_store_file, g_secret_text[], g_secret_store_dropped);
     }
 
     void secret_store_failed(Result result)
@@ -858,4 +888,164 @@ Array!ubyte hash_password(const ubyte[] password, const ubyte[] salt, HashFuncti
             assert(false, "Unsupported hash function");
     }
     return hash;
+}
+
+// Called from the manager's unittest because it needs a running application.
+version (Embedded) {}
+else version (fs) version (unittest)
+package void test_dropping_passwords()
+{
+    import urt.file : host_create_directory = create_directory, host_remove_directory = remove_directory;
+    import urt.mem.temp : tconcat;
+    import urt.meta.nullable : Nullable;
+    import driver.fs : FileBackendOps;
+    import driver.fs.host : host_backend;
+    import manager : g_app;
+    import manager.config_revision : erase_config_revisions;
+    import manager.console : Console;
+    import manager.console.command : CommandCompletionState, CommandState;
+    import manager.console.session : Session, StringSession;
+    import manager.fs;
+    import manager.saved_config : config_save, saved_config_file;
+
+    enum root = "secret_store_test.tmp";
+    enum other_file = "conf/other.conf";
+    static immutable ubyte[8] module_key = [1, 2, 3, 4, 5, 6, 7, 8];
+    static immutable ubyte[3] module_data = [9, 8, 7];
+
+    static struct Loaded
+    {
+        bool set;
+    nothrow @nogc:
+        void settled(Result result)
+        {
+            assert(result);
+            set = true;
+        }
+    }
+
+    auto console = Console(null, StringLit!"secret-store-test");
+    auto session = console.createSession!StringSession();
+    scope(exit)
+    {
+        console.destroy_session(session);
+        Collection!Session().update_all();
+    }
+
+    FileTransfer transfer;
+    FileRequest request;
+    ConfigRevisions revisions;
+
+    void restart()
+    {
+        process_file_completions(() => !g_secret_io);
+        g_secret_store.clear();
+        Loaded loaded;
+        load_secret_store(&loaded.settled);
+        process_file_completions(() => loaded.set);
+    }
+    Secret add(const(char)[] name, const(char)[] password)
+    {
+        Secret secret = Collection!Secret().create(name);
+        secret.algorithm = HashFunction.sha256;
+        secret.password = password;
+        return secret;
+    }
+    // in any revision of the file
+    bool on_disk(const(ubyte)[] key)
+    {
+        process_file_completions(() => !g_secret_io);
+        String hex = tconcat_hex(key).make_string();
+        bool found;
+        foreach (i; 1 .. 100)
+        {
+            if (!run_file_transfer(transfer, (ref t) => load_file(t, tconcat(secret_store_file, '.', i))))
+                continue;
+            found |= (cast(const(char)[])transfer.data).contains(hex[]);
+            free(transfer.data);
+            transfer.data = null;
+        }
+        return found;
+    }
+    CommandState start_save(const(char)[] path = saved_config_file)
+    {
+        CommandState command = config_save(session, Nullable!(const(char)[])(path));
+        assert(command);
+        return command;
+    }
+    void finish_save(CommandState command)
+    {
+        process_file_completions(() => command.update() == CommandCompletionState.finished);
+        free(command);
+    }
+
+    assert(host_create_directory(root));
+    FileBackendOps no_rename = *host_backend(root).ops;
+    no_rename.caps = FileCaps.directories;
+    foreach (renames; 0 .. 2)
+    {
+        FileBackend backend = host_backend(root);
+        if (!renames)
+            backend.ops = &no_rename;
+        assert(mount_filesystem("conf", backend));
+        restart();
+
+        Secret used = add("store-used", "used password");
+        Secret gone = add("store-gone", "gone password");
+        Array!ubyte used_hash = used._hash[], gone_hash = gone._hash[];
+        String gone_password = gone.password.make_string();
+        Secret twin = Collection!Secret().create("store-twin");
+        twin.password = gone_password[];
+        store_secret_material(module_key[], module_data[]);
+        finish_save(start_save());
+
+        gone.destroy();
+        finish_save(start_save());
+        assert(on_disk(gone_hash[]));
+
+        // the saved configuration still names it until a save succeeds
+        twin.destroy();
+        restart();
+        assert(lookup_secret_material(gone_hash[])[] == cast(const(ubyte)[])"gone password");
+        finish_save(start_save(other_file));
+        assert(on_disk(gone_hash[]));
+        enum last_revision = saved_config_file ~ ".2147483647";
+        assert(run_file_transfer(transfer, (ref t) => save_file(t, last_revision, "full")));
+        finish_save(start_save());
+        assert(on_disk(gone_hash[]));
+        assert(run_file_request(request, (ref r) => delete_file(r, last_revision)));
+
+        // removed or back in use before the save lands
+        CommandState command = start_save();
+        g_app.config_dirty = true;
+        finish_save(command);
+        assert(on_disk(gone_hash[]));
+        command = start_save();
+        gone = Collection!Secret().create("store-back");
+        gone.password = gone_password[];
+        finish_save(command);
+        assert(on_disk(gone_hash[]));
+
+        gone.destroy();
+        finish_save(start_save());
+        assert(!on_disk(gone_hash[]));
+        assert(on_disk(used_hash[]) && on_disk(module_key[]));
+
+        restart();
+        assert(lookup_secret_material(gone_hash[]).empty);
+        assert(lookup_secret_material(used_hash[])[] == cast(const(ubyte)[])"used password");
+        assert(lookup_secret_material(module_key[])[] == module_data[]);
+
+        used.destroy();
+        g_secret_store.clear();
+        static immutable string[3] bases = [ saved_config_file, other_file, secret_store_file ];
+        foreach (base; bases)
+        {
+            erase_config_revisions(revisions, base);
+            process_file_completions(() => !revisions.pending);
+            assert(revisions.result);
+        }
+        assert(unmount_filesystem("conf"));
+    }
+    assert(host_remove_directory(root));
 }

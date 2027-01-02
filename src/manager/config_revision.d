@@ -61,6 +61,7 @@ private:
     Step _step;
     bool _rollback;
     bool _listed;
+    bool _sole;
 
     void advance(ref FileRequest request)
     {
@@ -79,9 +80,12 @@ enum max_revision_base = path_capacity - ".2147483647.tmp".length;
 void load_config_revision(ref ConfigRevisions job, const(char)[] base, RevisionValidator validate = null, bool rollback = false)
     => begin(job, ConfigRevisions.Op.load, base, null, validate, rollback);
 
-// The base and data are borrowed until the callback.
-void save_config_revision(ref ConfigRevisions job, const(char)[] base, const(char)[] data)
-    => begin(job, ConfigRevisions.Op.save, base, data);
+// The base and data are borrowed until the callback. A sole revision removes every older one.
+void save_config_revision(ref ConfigRevisions job, const(char)[] base, const(char)[] data, bool sole = false)
+{
+    job._sole = sole;
+    begin(job, ConfigRevisions.Op.save, base, data);
+}
 
 void newest_config_revision(ref ConfigRevisions job, const(char)[] base)
     => begin(job, ConfigRevisions.Op.newest, base);
@@ -199,7 +203,7 @@ void transfer_step(ref ConfigRevisions job, Result result)
             return discard(job);
         }
         if (checksum(job))
-            return start_prune(job, retained_checksum_revisions - 1);
+            return start_prune(job, job._sole ? 0 : retained_checksum_revisions - 1);
         job._step = Step.commit;
         return rename_file(job._request, job._path, concat(job._destination[], job._path[0 .. $ - 4]));
     }
@@ -251,7 +255,7 @@ void listed(ref ConfigRevisions job)
             return next_remove(job);
         case Op.save:
             if (job._listed)
-                return start_prune(job, retained_config_revisions);
+                return start_prune(job, job._sole ? 1 : retained_config_revisions);
             if (!job._revisions.empty && job._revisions[0] == int.max)
                 return finish(job, InternalResult.failed);
             job.revision = job._revisions.empty ? 1 : job._revisions[0] + 1;

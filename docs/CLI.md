@@ -64,7 +64,8 @@ corrupt scripts and crashes; it does not verify remote connectivity.
 
 Saved passwords use a separate `conf/secret.store.<revision>` file. Keep it with the
 configuration when backing up or restoring, and protect it: its contents are
-recoverable plaintext. Missing secrets must be re-entered.
+recoverable plaintext. Missing secrets must be re-entered. A removed password stays in the
+file until the configuration is next saved to the default path.
 
 **Platform notes**
 
