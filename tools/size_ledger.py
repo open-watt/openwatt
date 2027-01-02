@@ -39,6 +39,7 @@ TARGETS = {
     "rp2040": "`BOARD=rp2-02`, raw `fw.bin`.",
     "bk7258": "`PLATFORM=bk7258`, packed `app.bin` and static RAM.",
     "bk7239n": "`PLATFORM=bk7239n`, packed `app.bin` and static RAM.",
+    "nicemcu-t5": "`BOARD=nicemcu-t5`, packed `app.bin` and static RAM.",
     "rp2350": "`PLATFORM=rp2350`, raw `fw.bin`.",
     "hap-ax2": "`BOARD=hap-ax2`, stripped RouterBOOT `kernel` ELF.",
     "hap-ac2": "`BOARD=hap-ac2`, stripped RouterBOOT `kernel` ELF.",

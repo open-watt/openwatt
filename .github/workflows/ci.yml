@@ -209,6 +209,7 @@ jobs:
       bk7231n: ${{ steps.measure.outputs.bk7231n }}
       bk7258: ${{ steps.measure.outputs.bk7258 }}
       bk7239n: ${{ steps.measure.outputs.bk7239n }}
+      nicemcu-t5: ${{ steps.measure.outputs.nicemcu-t5 }}
       bk7238: ${{ steps.measure.outputs.bk7238 }}
       rp2040: ${{ steps.measure.outputs.rp2040 }}
       ebyte-nb183: ${{ steps.measure.outputs.ebyte-nb183 }}
@@ -254,6 +255,7 @@ jobs:
             targets:
               - { platform: bk7258, image: app.bin }
               - { platform: bk7239n, image: app.bin }
+              - { platform: bk7258, board: nicemcu-t5, image: app.bin }
           - group: bk7231
             runner: ubuntu-24.04
             toolchain: arm-none-eabi

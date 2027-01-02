@@ -107,6 +107,7 @@ network access and services for first boot.
 | **Development boards** | | | | |
 | [RP2-02](../platforms/rp2040/README.md) | `rp2-02` | `rp2040` | 4 MB | none |
 | [NiceMCU WB5E](../platforms/bk7258/boards/nicemcu-wb5e/README.md#flash-layout-and-recovery) | `nicemcu-wb5e` | `bk7258` | 8 MB | none |
+| [NiceMCU T5](../platforms/bk7258/boards/nicemcu-t5/README.md#flash-layout-and-recovery) | `nicemcu-t5` | `bk7258` | 8 MB | none |
 | [NiceMCU BW05S](../platforms/bk7239n/boards/nicemcu-bw05s/README.md#flash-layout-and-recovery) | `nicemcu-bw05s` | `bk7239n` | 4 MB | none |
 | [NiceMCU WB3S V1](../platforms/bk7231/boards/nicemcu-wb3s-v1/README.md#flash-layout) | `nicemcu-wb3s-v1` | `bk7238` | 2 MB | none |
 | ESP32-S31-Function-CoreBoard-1 | `esp32-s31-function-coreboard-1` | `esp32-s31` | 16 MB | 16 MB |
