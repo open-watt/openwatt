@@ -1112,7 +1112,7 @@ Radios differ in what they support. The NiceMCU 8720 V1 cannot scan, does not su
 
 ### `/interface/wpan`
 
-The raw IEEE 802.15.4 radio, present on the ESP32-C5, C6, H2 and S31 and on the BK7239N. On its own it delivers the beacon,
+The raw IEEE 802.15.4 radio, present on the ESP32-C5, C6, H2 and S31, the BK7239N and the BL808. On its own it delivers the beacon,
 data, acknowledgement and command frames it hears as `wpan` packets and transmits frames handed to
 it; Zigbee and Thread will layer on top. Multipurpose, fragment and extended frames are not parsed
 and count as `rx-dropped`. With the default `pan-id` and `short-address` the radio has no network
@@ -1131,6 +1131,11 @@ identity, so only broadcast frames and `promiscuous` capture reach the interface
 ```text
 /interface/wpan/add name=wpan1 channel=15 promiscuous=yes
 ```
+
+The BL808 hears either Wi-Fi or 802.15.4, so it takes turns while both are in use. Light Wi-Fi traffic gets
+through if the other end keeps resending, but heavy traffic slows to a crawl. None of its default
+configurations add this interface. It can't set `tx-power` either: with any value but `0` the interface
+does not start, and a change while it runs only logs a warning until the next start.
 
 ### `/interface/wlan`
 
