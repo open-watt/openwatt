@@ -1,0 +1,51 @@
+name: Build the three switch RAM kernels
+on:
+  push:
+    branches: [ow/switch-ram-1f33c457]
+permissions:
+  contents: read
+jobs:
+  kernels:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { rev: 3ba0a119b49f67839a3ec67ac7e20e076513203b, urt: dbf5bb72d30700e0c80b83bfbd4452b30ffdc6a2, platform: mt7621, board: rb760igs, toolchain: mipsel-linux-gnu, packages: gcc-mipsel-linux-gnu meson ninja-build }
+          - { rev: 06b90c710efd448b420ebdf6aeff08e71d9aecc7, urt: c7c7d75194e82d07b83f64d1f6af603b1bd6d1c2, platform: ipq4018, board: hap-ac2, toolchain: arm-none-eabi }
+          - { rev: 06b90c710efd448b420ebdf6aeff08e71d9aecc7, urt: c7c7d75194e82d07b83f64d1f6af603b1bd6d1c2, platform: ipq6010, board: hap-ax2, toolchain: aarch64-none-elf }
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ matrix.rev }}
+          submodules: recursive
+          persist-credentials: false
+      - uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ldc-1.43.0
+      - uses: ./.github/actions/setup-cross
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          packages: ${{ matrix.packages }}
+      - name: Build and record the release kernel
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ matrix.rev }}"
+          test "$(git -C third_party/urt rev-parse HEAD)" = "${{ matrix.urt }}"
+          mkdir out
+          cmd=(make -j2 PLATFORM=${{ matrix.platform }} BOARD=${{ matrix.board }} CONFIG=release)
+          { git rev-parse HEAD; git rev-parse HEAD:third_party/urt; git -C third_party/urt rev-parse HEAD; ldc2 --version; ${{ matrix.toolchain }}-gcc --version; make --version; echo "${cmd[*]}"; } > out/build.txt
+          "${cmd[@]}"
+          bin=bin/${{ matrix.platform }}_${{ matrix.board }}_release
+          cp $bin/kernel out/
+          (cd out && sha256sum kernel > SHA256SUMS)
+          elf=$(ls -S $bin/* | head -1)
+          ${{ matrix.toolchain }}-nm -S --size-sort "$elf" > out/nm.txt
+          ${{ matrix.toolchain }}-objdump -d --no-show-raw-insn "$elf" | gzip > out/dis.gz
+      - uses: actions/upload-artifact@v6
+        with:
+          name: ram-${{ matrix.board }}-${{ matrix.rev }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 3
