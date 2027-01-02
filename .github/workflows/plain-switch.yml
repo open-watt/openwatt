@@ -1,0 +1,45 @@
+name: Plain switch check
+on:
+  push:
+    branches: [ow/dumb-switch-without-module]
+permissions:
+  contents: read
+jobs:
+  routers:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        without: ["", eth_switch]
+        target:
+          - { platform: mt7621, board: rb760igs, toolchain: mipsel-linux-gnu, packages: gcc-mipsel-linux-gnu meson ninja-build, compiler: ldc-1.43.0 }
+          - { platform: ipq4018, board: hap-ac2, toolchain: arm-none-eabi, compiler: ldc }
+          - { platform: ipq6010, board: hap-ax2, toolchain: aarch64-none-elf, compiler: ldc }
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          fetch-depth: 1
+      - uses: dlang-community/setup-dlang@v2
+        with:
+          compiler: ${{ matrix.target.compiler }}
+      - uses: ./.github/actions/setup-cross
+        with:
+          toolchain: ${{ matrix.target.toolchain }}
+          packages: ${{ matrix.target.packages }}
+      - name: Build
+        run: make -j2 PLATFORM=${{ matrix.target.platform }} BOARD=${{ matrix.target.board }} CONFIG=release WITHOUT="${{ matrix.without }}"
+      - name: Sizes and switch symbols
+        run: |
+          mkdir out
+          bin=bin/${{ matrix.target.platform }}_${{ matrix.target.board }}_release
+          cp $bin/kernel out/
+          ${{ matrix.target.toolchain }}-size $bin/openwatt
+          ${{ matrix.target.toolchain }}-nm -S --size-sort $bin/openwatt > out/nm.txt
+          test "$(wc -l < out/nm.txt)" -gt 1000
+          { git rev-parse HEAD; git rev-parse HEAD:third_party/urt; echo "without: ${{ matrix.without }}"; sha256sum out/kernel; } | tee out/build.txt
+          grep -iE "driver(6mt7621|8qualcomm|7ipq4018|7ipq6010)8?(ethernet|3ess|3ppe|5ports|8datapath|4edma)|eth_switch|set_port_groups|EthSwitch" out/nm.txt || true
+      - uses: actions/upload-artifact@v6
+        with:
+          name: plain-${{ matrix.target.board }}-${{ matrix.without || 'full' }}
+          path: out
